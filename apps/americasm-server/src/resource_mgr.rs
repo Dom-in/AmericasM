@@ -53,6 +53,9 @@ pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 /// connected clients unload ONLY that resource without disconnecting.
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 
+/// Player flags by which a script takes responsibility for bringing a dead player back.
+pub(crate) const RESPAWN_FLAGS: [&str; 2] = ["player:downed", "death:respawnPending"];
+
 /// Result of flushing script side-effects at a tick or command boundary.
 #[derive(Default)]
 pub struct ScriptFlush {
@@ -143,13 +146,15 @@ pub struct ResourceManager {
 
 impl ResourceManager {
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
+        let host = InMemoryHostApi::new();
+        host.watch_player_flags(&RESPAWN_FLAGS);
         Self {
             catalog: ResourceCatalog::new(resources_dir),
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
             resource_runtimes: HashMap::new(),
-            host: InMemoryHostApi::new(),
+            host,
             require_signed_resources: false,
             trusted_signing_pubkeys: Vec::new(),
             signed_version_floor: BTreeMap::new(),
@@ -1097,6 +1102,52 @@ mod tests {
         .unwrap();
         std::fs::write(res.join("server/main.lua"), "print('legit')\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn quarantine_releases_both_pending_and_already_downed_players() {
+        let root = make_temp_bundle_root("downed");
+        std::fs::write(
+            root.join("signed_demo/server/main.lua"),
+            r#"
+            AddEventHandler("playerDied", function(pid)
+                if pid == 1 then
+                    SetStateBag("player:1", "player:downed", true, true)
+                else
+                    SetStateBag("player:2", "death:respawnPending", true, false)
+                    while true do end
+                end
+            end)
+        "#,
+        )
+        .unwrap();
+        let sandbox = LuaSandboxConfig {
+            hard_budget_us: 50_000,
+            ..LuaSandboxConfig::default()
+        };
+        let mut mgr = ResourceManager::new(&root, sandbox);
+        assert!(mgr.refresh().1.is_empty());
+        mgr.start("signed_demo").unwrap();
+        mgr.dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(1)])
+            .unwrap();
+        assert_eq!(mgr.drain_flush().dirty_state_bags.len(), 1);
+        assert!(mgr.host().drain_abandoned_player_flags().is_empty());
+        let err = mgr
+            .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
+        assert!(mgr.runtime().is_quarantined("signed_demo"));
+        let _ = mgr.drain_flush();
+        let mut lost = mgr.host().drain_abandoned_player_flags();
+        lost.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            lost,
+            vec![
+                (PlayerId(1), "player:downed"),
+                (PlayerId(2), "death:respawnPending")
+            ]
+        );
     }
 
     #[test]

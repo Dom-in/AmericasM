@@ -51,6 +51,82 @@ fn script_value_codec_roundtrip_and_bounds() {
 }
 
 #[test]
+fn disposed_player_flags_follow_the_last_writer_across_flushes() {
+    use americasm_proto::{PlayerId, StateBagStore};
+    let host = InMemoryHostApi::new();
+    host.watch_player_flags(&["held", "waiting"]);
+    let set = |res: &str, id, key: &str, value| {
+        host.set_state_bag(
+            res,
+            BagTarget::Player(PlayerId(id)),
+            key,
+            BagValue::Bool(value),
+            true,
+        )
+        .unwrap()
+    };
+    set("lost", 1, "held", true);
+    set("lost", 2, "held", true);
+    set("lost", 3, "waiting", true);
+    set("lost", 4, "other", true);
+    let mut store = StateBagStore::new();
+    for (target, key, value, rep) in host.drain_dirty_state_bags() {
+        store.apply_authoritative(target, key, value, rep);
+    }
+    host.sync_state_bags_from(&store);
+    set("healthy", 2, "held", true); // same value, different timer owner
+    set("lost", 3, "waiting", false);
+    host.dispose_resource("lost");
+    // A quarantined Lua VM is disposed before its final queued writes reach the host.
+    set("lost", 5, "waiting", true);
+    let mut abandoned = host.drain_abandoned_player_flags();
+    abandoned.sort();
+    assert_eq!(
+        abandoned,
+        vec![(PlayerId(1), "held"), (PlayerId(5), "waiting")]
+    );
+    assert!(host.drain_abandoned_player_flags().is_empty());
+    host.dispose_resource("healthy");
+    assert_eq!(
+        host.drain_abandoned_player_flags(),
+        vec![(PlayerId(2), "held")]
+    );
+}
+
+#[test]
+fn disposed_player_flags_forget_departed_players_and_cleared_values() {
+    use americasm_proto::{PlayerId, StateBagStore};
+    let host = InMemoryHostApi::new();
+    host.watch_player_flags(&["held"]);
+    for id in 1..=3 {
+        host.set_state_bag(
+            "lost",
+            BagTarget::Player(PlayerId(id)),
+            "held",
+            BagValue::Bool(true),
+            true,
+        )
+        .unwrap();
+    }
+    host.drain_dirty_state_bags();
+    let mut store = StateBagStore::new();
+    for id in 2..=3 {
+        store.apply_authoritative(
+            BagTarget::Player(PlayerId(id)),
+            "held",
+            BagValue::Bool(id == 3),
+            true,
+        );
+    }
+    host.sync_state_bags_from(&store);
+    host.dispose_resource("lost");
+    assert_eq!(
+        host.drain_abandoned_player_flags(),
+        vec![(PlayerId(3), "held")]
+    );
+}
+
+#[test]
 fn state_bag_writes_coalesce_and_deduplicate_per_tick() {
     let host = InMemoryHostApi::new();
     // 100 rapid writes to the same key within 1 tick collapse into ONE dirty entry!

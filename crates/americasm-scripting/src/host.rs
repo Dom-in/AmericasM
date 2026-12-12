@@ -659,6 +659,8 @@ struct HostState {
     state_bags: StateBagStore,
     state_bags_synced_from_store: bool,
     dirty_bags: CoalescedBagQueue,
+    player_flag_owners: BTreeMap<&'static str, BTreeMap<PlayerId, String>>,
+    disposed_flag_writers: BTreeSet<String>,
     players: BTreeMap<PlayerId, [f32; 3]>,
     player_identifiers: BTreeMap<PlayerId, String>,
     player_federated_identities: BTreeMap<PlayerId, Vec<String>>,
@@ -725,6 +727,8 @@ impl InMemoryHostApi {
                 state_bags: StateBagStore::new(),
                 state_bags_synced_from_store: false,
                 dirty_bags: CoalescedBagQueue::new(),
+                player_flag_owners: BTreeMap::new(),
+                disposed_flag_writers: BTreeSet::new(),
                 players: BTreeMap::new(),
                 player_identifiers: BTreeMap::new(),
                 player_federated_identities: BTreeMap::new(),
@@ -1143,10 +1147,50 @@ impl InMemoryHostApi {
         }
         *state_bags_synced_from_store = true;
         dirty_bags.reset_committed_from(state_bags);
+        // Authoritative revives and disconnects need not go through a script.
+        for (&key, owners) in &mut st.player_flag_owners {
+            owners.retain(|pid, _| {
+                matches!(
+                    store.get(BagTarget::Player(*pid), key),
+                    Some(BagValue::Bool(true))
+                )
+            });
+        }
     }
 
     pub fn drain_outbound_events(&self) -> Vec<OutboundEvent> {
         std::mem::take(&mut self.inner.lock().expect("host lock").outbound_events)
+    }
+
+    /// Track which resource currently holds a temporary player flag. The last writer
+    /// takes responsibility even when the value is unchanged on the wire.
+    pub fn watch_player_flags(&self, keys: &[&'static str]) {
+        let mut st = self.inner.lock().expect("host lock");
+        for key in keys {
+            st.player_flag_owners.entry(key).or_default();
+        }
+    }
+
+    /// Call after draining writes. Quarantine can dispose the VM before its last
+    /// queued writes arrive, so decide which flags it left set only at this point.
+    pub fn drain_abandoned_player_flags(&self) -> Vec<(PlayerId, &'static str)> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.disposed_flag_writers.is_empty() {
+            return Vec::new();
+        }
+        let disposed = std::mem::take(&mut st.disposed_flag_writers);
+        let mut abandoned = Vec::new();
+        for (&key, owners) in &mut st.player_flag_owners {
+            owners.retain(|pid, owner| {
+                if disposed.contains(owner) {
+                    abandoned.push((*pid, key));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        abandoned
     }
 
     pub fn drain_dirty_state_bags(&self) -> Vec<(BagTarget, String, BagValue, bool)> {
@@ -1308,13 +1352,22 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn set_state_bag(
         &self,
-        _resource: &str,
+        resource: &str,
         target: BagTarget,
         key: &str,
         value: BagValue,
         replicated: bool,
     ) -> Result<(), ScriptError> {
         let mut st = self.inner.lock().expect("host lock");
+        if let BagTarget::Player(pid) = target
+            && let Some(owners) = st.player_flag_owners.get_mut(key)
+        {
+            if matches!(value, BagValue::Bool(true)) {
+                owners.insert(pid, resource.to_owned());
+            } else {
+                owners.remove(&pid);
+            }
+        }
         let HostState {
             state_bags,
             dirty_bags,
@@ -2742,6 +2795,9 @@ impl ScriptHostApi for InMemoryHostApi {
     fn dispose_resource(&self, resource: &str) -> DisposalReport {
         let mut st = self.inner.lock().expect("host lock");
         let report = st.ownership.dispose_resource(resource);
+        if !st.player_flag_owners.is_empty() {
+            st.disposed_flag_writers.insert(resource.to_owned());
+        }
         st.commands.retain(|_, c| c.resource != resource);
         st.key_mappings.retain(|k| k.resource != resource);
         st.blips.retain(|_, b| b.resource != resource);
