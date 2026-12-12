@@ -1674,6 +1674,7 @@ pub struct AsiRuntime {
     last_script_tick: Option<Instant>,
     connected_at: Option<Instant>,
     last_connected_endpoint: String,
+    nui_cache_dir: Option<PathBuf>,
     last_connected_server_name: String,
     entered_world_notified: bool,
     /// When the loading screen may hand over: resources in, world loaded (see `join_gate`).
@@ -1749,6 +1750,7 @@ impl AsiRuntime {
         self.voice_range = VoiceRange::Normal;
         self.voice_radio_freq = 0;
         self.resources.unload_all();
+        self.nui_cache_dir = None;
         release_native_blips_on_game_thread(self);
         self.active_speakers.clear();
         self.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
@@ -1786,6 +1788,15 @@ impl AsiRuntime {
         } else {
             self.clear_session_intents();
         }
+        // Auto-connect and manual switches must select the same isolated
+        // profile. Resolving the host data directory probes the filesystem:
+        // do it once here, never on a movement tick.
+        self.last_connected_endpoint = normalize_server_endpoint(&self.config.server);
+        self.last_connected_server_name.clear();
+        self.nui_cache_dir = (std::env::var("AMERICASM_NUI").as_deref() != Ok("0")).then(|| {
+            let root = crate::isolation::resolve_data_dir(self.dll_dir.as_deref()).join("nui-cache");
+            americasm_nui::nui_profile_dir_for_server(&root, &self.last_connected_endpoint)
+        });
         self.transport = connected;
     }
 
@@ -1899,6 +1910,7 @@ impl AsiRuntime {
             last_script_tick: None,
             connected_at: None,
             last_connected_endpoint: String::new(),
+            nui_cache_dir: None,
             last_connected_server_name: String::new(),
             entered_world_notified: false,
             join: crate::join_gate::JoinTracker::default(),
@@ -2730,8 +2742,6 @@ fn finish_connect(
             rt.config.server = normalized.clone();
             rt.config.nickname = nickname.to_owned();
             rt.config.ped_model = ped_model;
-            rt.last_connected_endpoint = normalized.clone();
-            rt.last_connected_server_name.clear();
             rt.character_locked = false;
             rt.install_transport(connected, "switching server");
             rt.last_error = None;
@@ -6789,17 +6799,13 @@ fn run_script_tick_inner(paused: bool) {
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
             // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
             let captured_hwnd = crate::overlay_d3d12::captured_game_hwnd();
-            // A/B switch for input tests: `AMERICASM_NUI=0` leaves the WebView2 child window out.
-            if captured_hwnd != 0 && std::env::var("AMERICASM_NUI").as_deref() != Ok("0") {
-                let nui_cache_dir = americasm_nui::nui_profile_dir_for_server(
-                    &crate::isolation::resolve_data_dir(rt_ref.dll_dir.as_deref())
-                        .join("nui-cache"),
-                    &rt_ref.last_connected_endpoint,
-                );
-                let _ = rt_ref.resources.attach_nui_hwnd_with_dir(
+            if captured_hwnd != 0
+                && let Some(nui_cache_dir) = rt_ref.nui_cache_dir.as_deref()
+            {
+                let _ = rt_ref.resources.attach_nui_profile(
                     captured_hwnd,
                     nui_cache_dir,
-                    rt_ref.dll_dir.clone(),
+                    rt_ref.dll_dir.as_deref(),
                 );
                 let webview2_ok = matches!(
                     rt_ref.resources.nui().backend_mode(),
@@ -8142,6 +8148,34 @@ mod tests {
         let mut fresh = AsiRuntime::new();
         fresh.install_transport(ClientTransport::new(), "connect");
         assert!(!fresh.pending_despawn_all);
+    }
+
+    #[test]
+    fn auto_connect_selects_a_distinct_nui_profile_for_each_server() {
+        let mut rt = AsiRuntime::new();
+        let mut previous = None;
+        for server in ["first.example:30120", "second.example:30120"] {
+            rt.config.server = server.to_owned();
+            rt.install_transport(ClientTransport::new(), "reconnecting");
+            let root = Path::new("mp").join("nui-cache");
+            let profile =
+                americasm_nui::nui_profile_dir_for_server(&root, &rt.last_connected_endpoint);
+            let expected = americasm_nui::nui_profile_dir_for_server(&root, server);
+            assert_eq!(
+                profile, expected,
+                "wrong server profile on automatic connection"
+            );
+            if std::env::var("AMERICASM_NUI").as_deref() == Ok("0") {
+                assert!(rt.nui_cache_dir.is_none());
+            } else {
+                assert_eq!(
+                    rt.nui_cache_dir.as_deref().and_then(Path::file_name),
+                    expected.file_name()
+                );
+            }
+            assert_ne!(previous.as_ref(), Some(&profile));
+            previous = Some(profile);
+        }
     }
 
     #[test]

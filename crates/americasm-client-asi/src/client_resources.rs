@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -536,31 +536,40 @@ impl ClientResourceManager {
         nui_cache_dir: PathBuf,
         asi_dll_dir: Option<PathBuf>,
     ) -> bool {
+        self.attach_nui_profile(parent_hwnd, &nui_cache_dir, asi_dll_dir.as_deref())
+    }
+
+    pub(crate) fn attach_nui_profile(
+        &mut self,
+        parent_hwnd: usize,
+        nui_cache_dir: &Path,
+        asi_dll_dir: Option<&Path>,
+    ) -> bool {
         if parent_hwnd == 0
             || (self.nui_attached_hwnd == parent_hwnd
-                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir.as_path()))
+                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir))
         {
             return self.nui_attached_hwnd != 0;
         }
         let now = Instant::now();
         if let Some((hwnd, dir, retry_at, _)) = &self.nui_attach_retry
             && *hwnd == parent_hwnd
-            && *dir == nui_cache_dir
+            && dir == nui_cache_dir
             && now < *retry_at
         {
             return false;
         }
         if self.nui_attached_hwnd != 0
-            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir.as_path())
+            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir)
         {
             // Another server's profile: close the old browser before opening the new one.
             self.nui.detach_live_webview2();
             self.nui_attached_hwnd = 0;
             self.nui_attached_dir = None;
         }
-        let requested_dir = nui_cache_dir.clone();
+        let requested_dir = nui_cache_dir.to_owned();
         // The WebView2 user-data folder receives a full browser profile: SP-isolation guard it.
-        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(&nui_cache_dir) {
+        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(nui_cache_dir) {
             Ok(p) => p,
             Err(e) => {
                 crate::diag_log::log("nui_attach", &format!("nui-cache path rejected: {e}"));
@@ -578,7 +587,7 @@ impl ClientResourceManager {
         let attached = self.nui.try_attach_live_webview2_with_dir(
             parent_hwnd,
             nui_cache_dir,
-            asi_dll_dir,
+            asi_dll_dir.map(Path::to_owned),
             resolver,
         );
         crate::diag_log::log(
