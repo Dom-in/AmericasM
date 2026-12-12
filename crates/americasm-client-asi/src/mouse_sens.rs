@@ -56,6 +56,8 @@ static ENV_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static LAST_SLIDERS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Mouse reports scaled since install (diagnostics).
 pub static SCALED_REPORTS: AtomicU64 = AtomicU64::new(0);
+/// Mouse reports whose movement was dropped because the pause menu, map or settings were open.
+pub static PAUSED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Sub-count remainder per axis, kept on the thread that reads Raw Input.
@@ -260,8 +262,11 @@ unsafe extern "system" fn get_raw_input_data_hook(
     {
         return ret;
     }
-    let mult = current_mult();
-    if mult.iter().all(|m| (m - 1.0).abs() < 1e-4) {
+    // In MP the game keeps running under the pause menu, map and settings, so its camera would
+    // still turn with the mouse: hand it no movement while any of them is open.
+    let paused = crate::overlay_d3d12::is_game_paused();
+    let mult = if paused { [0.0, 0.0] } else { current_mult() };
+    if !paused && mult.iter().all(|m| (m - 1.0).abs() < 1e-4) {
         return ret;
     }
     let p = data as *mut u8;
@@ -275,6 +280,12 @@ unsafe extern "system" fn get_raw_input_data_hook(
         let dx = std::ptr::read_unaligned(p.add(OFF_LAST_X) as *const i32);
         let dy = std::ptr::read_unaligned(p.add(OFF_LAST_Y) as *const i32);
         if dx == 0 && dy == 0 {
+            return ret;
+        }
+        if paused {
+            std::ptr::write_unaligned(p.add(OFF_LAST_X) as *mut i32, 0);
+            std::ptr::write_unaligned(p.add(OFF_LAST_Y) as *mut i32, 0);
+            PAUSED_DROPPED.fetch_add(1, Ordering::Relaxed);
             return ret;
         }
         let (nx, ny) = CARRY.with(|c| {
@@ -319,6 +330,55 @@ pub fn install() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_mouse_ignores_only_relative_movement_and_resumes_on_close() {
+        // The real hook gets the report from user32. Provide a prefilled one instead.
+        unsafe extern "system" fn read_report(
+            _: *mut c_void,
+            _: u32,
+            _: *mut c_void,
+            _: *mut u32,
+            _: u32,
+        ) -> u32 {
+            RAWINPUT_MOUSE_LEN as u32
+        }
+        let mut relative = [0u8; RAWINPUT_MOUSE_LEN];
+        relative[28..32].copy_from_slice(&0x0078_0400u32.to_ne_bytes()); // wheel
+        relative[OFF_LAST_X..OFF_LAST_X + 4].copy_from_slice(&123i32.to_ne_bytes());
+        relative[OFF_LAST_Y..OFF_LAST_Y + 4].copy_from_slice(&(-42i32).to_ne_bytes());
+        let mut absolute = relative;
+        absolute[OFF_USFLAGS..OFF_USFLAGS + 2].copy_from_slice(&MOUSE_MOVE_ABSOLUTE.to_ne_bytes());
+        let report = |mut bytes: [u8; RAWINPUT_MOUSE_LEN]| {
+            let mut size = RAWINPUT_MOUSE_LEN as u32;
+            // SAFETY: the stub and the buffer agree on the signature and length.
+            let ret = unsafe {
+                get_raw_input_data_hook(
+                    std::ptr::null_mut(),
+                    RID_INPUT,
+                    bytes.as_mut_ptr().cast(),
+                    &mut size,
+                    24,
+                )
+            };
+            (ret, bytes)
+        };
+        let original =
+            ORIG_GET_RAW_INPUT_DATA.swap(read_report as *const () as usize, Ordering::AcqRel);
+        let was_paused = crate::overlay_d3d12::is_game_paused();
+        crate::overlay_d3d12::set_game_paused(true);
+        let paused = report(relative);
+        let cursor = report(absolute);
+        crate::overlay_d3d12::set_game_paused(false);
+        let resumed = report(relative);
+        crate::overlay_d3d12::set_game_paused(was_paused);
+        ORIG_GET_RAW_INPUT_DATA.store(original, Ordering::Release);
+        let mut expected = relative;
+        expected[OFF_LAST_X..OFF_LAST_Y + 4].fill(0);
+        assert_eq!(paused, (RAWINPUT_MOUSE_LEN as u32, expected));
+        assert_eq!(cursor.1, absolute);
+        assert_eq!(resumed.1, relative);
+    }
 
     #[test]
     fn unit_multiplier_passes_counts_through() {
