@@ -1429,7 +1429,7 @@ impl CompactVehicleBuffers {
 #[derive(Clone, Copy)]
 enum VehicleDelivery {
     Changed,
-    Settling(u32),
+    Settling { age: u32, occupied_stop: bool },
     Idle,
 }
 
@@ -1447,12 +1447,18 @@ impl VehicleDelivery {
             Entry::Occupied(mut slot) => {
                 let last = slot.get_mut();
                 if last.changed(veh) {
+                    // With occupants the car moves the riders too. A late
+                    // stop pulls them all back, including local passengers.
+                    let speed2 = |v: [f32; 3]| v.iter().map(|n| n * n).sum::<f32>();
+                    last.occupied_stop = !veh.seat_occupants.is_empty()
+                        && speed2(veh.vel) < 0.05 * 0.05
+                        && speed2(last.pose.2) >= 0.5 * 0.5;
                     last.record(veh);
                     last.next_repeat_age = 1;
                     Self::Changed
                 } else if last.next_repeat_age > 0 {
-                    // One observation per broadcast tick. Stop after two
-                    // opportunities even at the slowest spatial cadence.
+                    // One observation per broadcast tick. Limit the window
+                    // to two periods of the slowest spatial cadence.
                     let age = last.next_repeat_age;
                     last.next_repeat_age =
                         if age + 1 < 2 * crate::interest::InterestTier::Far.tick_divisor() {
@@ -1460,7 +1466,10 @@ impl VehicleDelivery {
                         } else {
                             0
                         };
-                    Self::Settling(age)
+                    Self::Settling {
+                        age,
+                        occupied_stop: last.occupied_stop,
+                    }
                 } else {
                     Self::Idle
                 }
@@ -1474,13 +1483,13 @@ impl VehicleDelivery {
                 Self::Changed => phase.is_multiple_of(tier.tick_divisor()),
                 // Vehicles have no per-car ACK. A final stop or seat change
                 // could fall between an observer's send slots, or be lost.
-                // Repeat the current state, never a saved packet. For nearby
-                // cars leave a tick between copies to tolerate a short burst.
-                Self::Settling(age) => {
+                // Repeat the current state, never a saved packet. Nearby
+                // riders also get the tick between copies on a moving stop.
+                Self::Settling { age, occupied_stop } => {
                     let divisor = tier.tick_divisor();
                     phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR)
                         || if divisor == 1 {
-                            age == 2
+                            age == 2 || (age == 1 && occupied_stop)
                         } else {
                             age < 2 * divisor && phase.is_multiple_of(divisor)
                         }
@@ -1493,6 +1502,7 @@ impl VehicleDelivery {
 #[derive(Default)]
 struct LastVehicleBroadcast {
     next_repeat_age: u32,
+    occupied_stop: bool,
     controls: (i8, [i16; 3]),
     pose: ([f32; 3], [f32; 4], [f32; 3], u16),
     owner: PlayerId,
@@ -16021,6 +16031,56 @@ mod tests {
         assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 6));
         assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 7));
         assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 8));
+    }
+
+    #[test]
+    fn vehicle_delivery_protects_occupied_stops_against_two_consecutive_losses() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        for phase in 0..30u32 {
+            let mut car = americasm_proto::VehicleState {
+                vel: [18., 0., 0.],
+                seat_occupants: vec![
+                    (0, americasm_proto::PlayerId(2)),
+                    (1, americasm_proto::PlayerId(3)),
+                ],
+                ..Default::default()
+            };
+            let mut history = std::collections::HashMap::new();
+            VehicleDelivery::observe(&mut history, &car);
+            car.vel = [0.; 3];
+            for age in 0..45 {
+                let delivery = VehicleDelivery::observe(&mut history, &car);
+                let heartbeat = (phase + age).is_multiple_of(super::IDLE_HEARTBEAT_DIVISOR);
+                assert_eq!(
+                    delivery.due(false, Near, phase + age),
+                    age <= 2 || heartbeat,
+                    "phase {phase}, age {age}"
+                );
+                for tier in [Mid, Far] {
+                    let divisor = tier.tick_divisor();
+                    let expected = (age < 2 * divisor && (phase + age).is_multiple_of(divisor))
+                        || (age > 0 && heartbeat);
+                    assert_eq!(delivery.due(false, tier, phase + age), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_delivery_does_not_repeat_a_stationary_riders_controls_at_full_rate() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::Near;
+        let mut car = americasm_proto::VehicleState {
+            seat_occupants: vec![(0, americasm_proto::PlayerId(3))],
+            ..Default::default()
+        };
+        let mut history = std::collections::HashMap::new();
+        VehicleDelivery::observe(&mut history, &car);
+        car.steer_angle = 0.6;
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 1));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 2));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 3));
     }
 
     #[test]
