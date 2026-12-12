@@ -4940,7 +4940,8 @@ impl Server {
     }
 
     fn process_server_world_ops(&mut self, ops: Vec<ServerWorldOp>, now: Instant) {
-        for op in ops {
+        let mut ops = ops.into_iter().peekable();
+        while let Some(op) = ops.next() {
             match op {
                 ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
                     self.apply_script_appearance(target_id, &patch, now);
@@ -4950,7 +4951,27 @@ impl Server {
                     pos,
                     heading,
                 } => {
-                    let _ = self.force_teleport_player(target_id, pos, heading, "script", now);
+                    // The hospital script sets coordinates immediately before reviving.
+                    // A separate ForceTeleport can reach a seated driver a frame earlier
+                    // and move the whole car. Let the on-foot respawn carry the destination.
+                    if matches!(ops.peek(), Some(ServerWorldOp::RevivePlayer {target_id: next, ..}) if *next == target_id)
+                        && self.is_respawning_player(target_id)
+                        && let Some(client) = self.clients.get_mut(&target_id)
+                    {
+                        client.latest_state.pos = pos;
+                        if let Some(heading) = heading {
+                            client.latest_state.heading = heading;
+                        }
+                        client.has_state = true;
+                        self.anticheat_v2.grant_teleport_grace(
+                            target_id,
+                            pos,
+                            now,
+                            RESPAWN_TELEPORT_GRACE,
+                        );
+                    } else {
+                        let _ = self.force_teleport_player(target_id, pos, heading, "script", now);
+                    }
                 }
                 ServerWorldOp::RevivePlayer { target_id, health } => {
                     self.script_revived_in_hook.insert(target_id);
@@ -4966,6 +4987,9 @@ impl Server {
                     else {
                         continue;
                     };
+                    if self.is_respawning_player(target_id) {
+                        self.leave_vehicle_on_respawn(target_id, now);
+                    }
                     let clamped_hp = health.clamp(1.0, 200.0);
                     self.lag_comp.reset_player_health(target_id, clamped_hp);
                     self.anticheat_v2.record_authorized_heal(
@@ -8921,45 +8945,7 @@ impl Server {
                 self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
             }
         } else if state.seat_idx < 0 || (state.veh_model == 0 && !state.veh_net_id.is_valid()) {
-            let prev_seat_veh =
-                if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
-                    self.entity_authority
-                        .player_seat(client_id)
-                        .map(|(net_id, _)| net_id)
-                } else {
-                    None
-                };
-            if let Some(prev_veh_id) = prev_seat_veh {
-                let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
-                    .clients
-                    .values()
-                    .filter(|c| c.has_state)
-                    .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
-                    .collect();
-                if let Some(transfer) = self.entity_authority.handoff_on_vehicle_exit(
-                    client_id,
-                    prev_veh_id,
-                    &candidates,
-                ) {
-                    self.onesync_epoch_migrations_total =
-                        self.onesync_epoch_migrations_total.saturating_add(1);
-                    let bucket = self.entity_authority.bucket_of(transfer.net_id);
-                    self.broadcast_reliable_in_bucket(
-                        bucket,
-                        ReliableMsg::OwnershipTransfer(OwnershipTransfer {
-                            net_id: transfer.net_id,
-                            old_owner: transfer.old_owner,
-                            new_owner: transfer.new_owner,
-                            reason: transfer.reason,
-                        }),
-                        None,
-                        now,
-                    );
-                }
-            } else {
-                let _ = self.entity_authority.release_player_seat(client_id);
-            }
-            self.park_owner_vehicle(client_id);
+            self.exit_player_vehicle(client_id, now);
             state.veh_net_id = NetEntityId::NONE;
         }
 
@@ -9030,6 +9016,64 @@ impl Server {
         }
     }
 
+    fn exit_player_vehicle(&mut self, client_id: PlayerId, now: Instant) {
+        let prev_seat_veh =
+            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
+                self.entity_authority
+                    .player_seat(client_id)
+                    .map(|(net_id, _)| net_id)
+            } else {
+                None
+            };
+        if let Some(prev_veh_id) = prev_seat_veh {
+            let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+                .collect();
+            if let Some(transfer) =
+                self.entity_authority
+                    .handoff_on_vehicle_exit(client_id, prev_veh_id, &candidates)
+            {
+                self.onesync_epoch_migrations_total =
+                    self.onesync_epoch_migrations_total.saturating_add(1);
+                let bucket = self.entity_authority.bucket_of(transfer.net_id);
+                self.broadcast_reliable_in_bucket(
+                    bucket,
+                    ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                        net_id: transfer.net_id,
+                        old_owner: transfer.old_owner,
+                        new_owner: transfer.new_owner,
+                        reason: transfer.reason,
+                    }),
+                    None,
+                    now,
+                );
+            }
+        } else {
+            let _ = self.entity_authority.release_player_seat(client_id);
+        }
+        self.park_owner_vehicle(client_id);
+    }
+
+    fn clear_player_seat(state: &mut PlayerState) {
+        state.flags &= !player_flags::IN_VEHICLE;
+        state.seat_idx = -1;
+        state.veh_net_id = NetEntityId::NONE;
+        state.veh_model = 0;
+        state.veh_pos = [0.0; 3];
+        state.veh_heading = 0.0;
+    }
+
+    fn leave_vehicle_on_respawn(&mut self, player_id: PlayerId, now: Instant) {
+        self.exit_player_vehicle(player_id, now);
+        if let Some(client) = self.clients.get_mut(&player_id) {
+            Self::clear_player_seat(&mut client.latest_state);
+            client.latest_state.flags &= !player_flags::DEAD;
+        }
+    }
+
     // Reserving an occupied seat is atomic: the previous seat, if any, is
     // still held. Publish that same result to observers instead of unseating
     // the avatar while the vehicle continues to list it as a passenger.
@@ -9052,12 +9096,7 @@ impl Server {
             state.veh_heading = 2.0 * car.rot_quat[2].atan2(car.rot_quat[3]);
         } else {
             self.entity_authority.release_player_seat(client_id);
-            state.flags &= !player_flags::IN_VEHICLE;
-            state.seat_idx = -1;
-            state.veh_net_id = NetEntityId::NONE;
-            state.veh_model = 0;
-            state.veh_pos = [0.0; 3];
-            state.veh_heading = 0.0;
+            Self::clear_player_seat(state);
         }
     }
 
@@ -11388,6 +11427,12 @@ impl Server {
         })
     }
 
+    // Environmental deaths can be owned by the hospital script without
+    // PvP damage. Its previous flags remain visible until world ops finish.
+    fn is_respawning_player(&self, player_id: PlayerId) -> bool {
+        self.lag_comp.is_dead(player_id) || self.has_pending_respawn(player_id)
+    }
+
     fn script_owns_respawn(&mut self, player_id: PlayerId) -> bool {
         self.script_revived_in_hook.remove(&player_id) || self.has_pending_respawn(player_id)
     }
@@ -11453,6 +11498,7 @@ impl Server {
             return;
         };
         let respawn = self.world_state.build_respawn(player_id, ped_model);
+        self.leave_vehicle_on_respawn(player_id, now);
         let target = BagTarget::Player(player_id);
         if matches!(
             self.state_bags.get(target, "spawn:alive"),
@@ -15208,6 +15254,235 @@ mod tests {
             "disconnect was discarded on socket teardown"
         );
         assert_eq!(server.entity_authority.player_seat(pid), None);
+    }
+
+    #[test]
+    fn hospital_respawn_sends_one_move_even_if_the_driver_has_a_passenger() {
+        use americasm_proto::WorldSyncEvent;
+        let mut server = review_server();
+        let (pid, mut driver) = review_connect(&mut server);
+        let (other, mut passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        let hospital = [750.0, -690.0, 40.0];
+        let now = Instant::now();
+        server.process_server_world_ops(
+            vec![
+                ServerWorldOp::TeleportPlayer {
+                    target_id: pid,
+                    pos: hospital,
+                    heading: Some(1.75),
+                },
+                ServerWorldOp::RevivePlayer {
+                    target_id: pid,
+                    health: 85.0,
+                },
+            ],
+            now,
+        );
+        let mut moves = Vec::new();
+        for _ in 0..15 {
+            server.step(Instant::now());
+            driver.poll();
+            passenger.poll();
+            for ev in driver.drain_world_events() {
+                if let WorldSyncEvent::ServerRespawn(r) = ev {
+                    moves.push((r.player_id, r.pos, r.heading, r.health));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(moves, vec![(pid, hospital, 1.75, 85.0)]);
+        assert!(
+            driver.drain_force_teleports().is_empty(),
+            "a car teleport must never race the on-foot hospital respawn"
+        );
+        assert!(passenger.drain_force_teleports().is_empty());
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, hospital);
+        assert!(server.entity_authority.player_seat(pid).is_none());
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert_eq!(
+            server.entity_authority.vehicle(car).unwrap().pos,
+            [1., 0., 30.]
+        );
+        server
+            .anticheat_v2
+            .validate_movement(
+                pid,
+                hospital,
+                crate::anticheat::MovementMode::OnFoot,
+                0,
+                false,
+                now + Duration::from_millis(100),
+            )
+            .unwrap();
+    }
+
+    fn seat_downed_driver(server: &mut Server, pid: PlayerId, other: PlayerId) -> NetEntityId {
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(other, car, 1)
+            .unwrap();
+        let c = server.clients.get_mut(&pid).unwrap();
+        c.has_state = true;
+        let state = &mut c.latest_state;
+        state.flags = player_flags::IN_VEHICLE | player_flags::DEAD;
+        state.pos = [1., 0., 30.];
+        state.seat_idx = 0;
+        state.veh_net_id = car;
+        state.veh_model = 0x1234;
+        state.veh_pos = state.pos;
+        state.veh_heading = 0.75;
+        state.vel = [0., 15., 0.];
+        server.lag_comp.set_player_health(pid, 0.);
+        car
+    }
+
+    #[test]
+    fn hospital_respawn_releases_the_old_seat_for_medic_and_core_respawns() {
+        for scripted in [true, false] {
+            let mut server = review_server();
+            server.config.onesync_population_mode = OneSyncPopulationMode::Infinity;
+            let (pid, _client) = review_connect(&mut server);
+            let (other, _passenger) = review_connect(&mut server);
+            let car = seat_downed_driver(&mut server, pid, other);
+            if scripted {
+                server.process_server_world_ops(
+                    vec![ServerWorldOp::RevivePlayer {
+                        target_id: pid,
+                        health: 100.,
+                    }],
+                    Instant::now(),
+                );
+            } else {
+                server.trigger_server_respawn(pid, Instant::now());
+            }
+            let state = &server.clients.get(&pid).unwrap().latest_state;
+            assert_eq!(
+                state.flags & (player_flags::DEAD | player_flags::IN_VEHICLE),
+                0
+            );
+            assert_eq!(state.seat_idx, -1);
+            assert_eq!(state.veh_net_id, NetEntityId::NONE);
+            assert_eq!(state.veh_model, 0);
+            assert_eq!(state.veh_pos, [0.; 3]);
+            assert_eq!(state.veh_heading, 0.);
+            assert_eq!(state.vel, [0.; 3]);
+            assert_eq!(server.entity_authority.player_seat(pid), None);
+            assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+            assert_eq!(server.entity_authority.vehicle(car).unwrap().owner, other);
+            server
+                .entity_authority
+                .try_reserve_seat(other, car, 0)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn hospital_respawn_keeps_an_unrelated_script_teleport() {
+        let mut server = review_server();
+        let (first, mut client) = review_connect(&mut server);
+        let (second, _other) = review_connect(&mut server);
+        let dest = [12., 25., 30.];
+        server.process_server_world_ops(
+            vec![
+                ServerWorldOp::TeleportPlayer {
+                    target_id: first,
+                    pos: dest,
+                    heading: None,
+                },
+                ServerWorldOp::RevivePlayer {
+                    target_id: second,
+                    health: 100.,
+                },
+            ],
+            Instant::now(),
+        );
+        for _ in 0..10 {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let moves = client.drain_force_teleports();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].pos, dest);
+    }
+
+    #[test]
+    fn hospital_respawn_after_a_crash_respects_script_downed_state_before_bag_clear() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let (other, _passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        // An environmental death dispatches playerDied without PvP damage.
+        server.lag_comp.reset_player_health(pid, 100.);
+        let host = server.resource_mgr.host();
+        host.set_state_bag(
+            "ems",
+            BagTarget::Player(pid),
+            "death:respawnPending",
+            BagValue::Bool(true),
+            false,
+        )
+        .unwrap();
+        server.flush_script_outputs(Instant::now());
+        let host = server.resource_mgr.host();
+        host.set_state_bag(
+            "ems",
+            BagTarget::Player(pid),
+            "death:respawnPending",
+            BagValue::Bool(false),
+            false,
+        )
+        .unwrap();
+        host.teleport_player("ems", pid, [140., 410., 30.], None)
+            .unwrap();
+        host.revive_player("ems", pid, 100.).unwrap();
+        server.flush_script_outputs(Instant::now());
+        for _ in 0..10 {
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(client.drain_force_teleports().is_empty());
+        assert_eq!(server.entity_authority.player_seat(pid), None);
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert!(!server.has_pending_respawn(pid));
+    }
+
+    #[test]
+    fn hospital_respawn_does_not_eject_a_healthy_player_on_in_place_heal() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        server.lag_comp.reset_player_health(pid, 65.);
+        server.clients.get_mut(&pid).unwrap().latest_state.flags &= !player_flags::DEAD;
+        server.process_server_world_ops(
+            vec![ServerWorldOp::RevivePlayer {
+                target_id: pid,
+                health: 100.,
+            }],
+            Instant::now(),
+        );
+        assert_eq!(server.entity_authority.player_seat(pid), Some((car, 0)));
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert_eq!(server.lag_comp.health(pid), 100.);
     }
 
     #[test]
