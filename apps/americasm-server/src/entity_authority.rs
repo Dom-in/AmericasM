@@ -345,12 +345,12 @@ impl EntityAuthority {
         true
     }
 
-    /// Deletes any vehicles, `ServerPed`s, or `WorldProp`s owned by `disconnected` whose
-    /// orphan mode is [`EntityOrphanMode::DeleteOnOwnerDisconnect`]. Returns the deleted IDs.
-    pub fn prune_orphaned_on_disconnect(&mut self, disconnected: PlayerId) -> Vec<NetEntityId> {
-        let mut deleted = Vec::new();
-
-        let veh_ids: Vec<NetEntityId> = self
+    /// Split out vehicles so the server can notify observers of precisely these IDs.
+    pub(crate) fn prune_orphaned_vehicles_on_disconnect(
+        &mut self,
+        disconnected: PlayerId,
+    ) -> Vec<NetEntityId> {
+        let mut veh_ids: Vec<NetEntityId> = self
             .vehicles
             .iter()
             .filter(|v| {
@@ -359,11 +359,14 @@ impl EntityAuthority {
             })
             .map(|v| v.net_id)
             .collect();
-        for net_id in veh_ids {
-            if self.delete_vehicle(net_id) {
-                deleted.push(net_id);
-            }
-        }
+        veh_ids.retain(|&id| self.delete_vehicle(id));
+        veh_ids
+    }
+
+    /// Deletes any vehicles, `ServerPed`s, or `WorldProp`s owned by `disconnected` whose
+    /// orphan mode is [`EntityOrphanMode::DeleteOnOwnerDisconnect`]. Returns the deleted IDs.
+    pub fn prune_orphaned_on_disconnect(&mut self, disconnected: PlayerId) -> Vec<NetEntityId> {
+        let mut deleted = self.prune_orphaned_vehicles_on_disconnect(disconnected);
 
         let ped_ids: Vec<NetEntityId> = self
             .peds

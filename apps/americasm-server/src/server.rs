@@ -5138,6 +5138,49 @@ impl Server {
         );
     }
 
+    fn on_vehicle_deleted(&mut self, net_id: NetEntityId) {
+        self.vehicles.remove(&net_id);
+        self.owner_vehicle.retain(|_, id| *id != net_id);
+        self.vehicle_relay_stamps.remove(&net_id);
+        self.last_broadcast_vehicles.remove(&net_id);
+        for client in self.clients.values_mut() {
+            if client.latest_state.veh_net_id == net_id {
+                Self::clear_player_seat(&mut client.latest_state);
+            }
+            client.recent_seated_frames.retain(|f| f.vehicle != net_id);
+            if client
+                .pending_vehicle_stamp
+                .is_some_and(|(id, _, _)| id == net_id)
+            {
+                client.pending_vehicle_stamp = None;
+            }
+            client.last_vehicle_update_at.remove(&net_id);
+            client.vehicle_rx_seq.remove(&net_id);
+        }
+        self.pending_vehicle_removals.push(net_id);
+        if !self.ephemeral_vehicles.remove(&net_id) {
+            self.world_vehicles_dirty = true;
+        }
+        let target = BagTarget::Entity(net_id);
+        for k in [
+            "veh:plate",
+            "veh:color_primary",
+            "veh:color_secondary",
+            "veh:body_hp",
+            "veh:engine_hp",
+            "veh:locked",
+            "veh:owner_identity",
+        ] {
+            if let Some(delta) =
+                self.state_bags
+                    .apply_authoritative_if_changed(target, k, BagValue::Null, true)
+            {
+                self.pending_state_bag_deltas
+                    .insert((delta.target, delta.key.clone()), delta);
+            }
+        }
+    }
+
     fn process_server_world_ops(&mut self, ops: Vec<ServerWorldOp>, now: Instant) {
         let mut ops = ops.into_iter().peekable();
         while let Some(op) = ops.next() {
@@ -5402,33 +5445,8 @@ impl Server {
                     }
                 }
                 ServerWorldOp::DeleteServerVehicle { net_id } => {
-                    let removed = self.entity_authority.delete_vehicle(net_id);
-                    let was_ephemeral = self.ephemeral_vehicles.remove(&net_id);
-                    if removed {
-                        self.pending_vehicle_removals.push(net_id);
-                        let target = BagTarget::Entity(net_id);
-                        for k in [
-                            "veh:plate",
-                            "veh:color_primary",
-                            "veh:color_secondary",
-                            "veh:body_hp",
-                            "veh:engine_hp",
-                            "veh:locked",
-                            "veh:owner_identity",
-                        ] {
-                            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                                target,
-                                k,
-                                BagValue::Null,
-                                true,
-                            ) {
-                                self.pending_state_bag_deltas
-                                    .insert((delta.target, delta.key.clone()), delta);
-                            }
-                        }
-                        if !was_ephemeral {
-                            self.world_vehicles_dirty = true;
-                        }
+                    if self.entity_authority.delete_vehicle(net_id) {
+                        self.on_vehicle_deleted(net_id);
                     }
                 }
                 ServerWorldOp::SetDoorState {
@@ -13155,11 +13173,13 @@ impl Server {
             .values()
             .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
             .collect();
-        let pruned_orphans = self
+        // The migration below also prunes orphaned peds and props. Only
+        // deleted vehicles belong in the reliable vehicle removal event.
+        for net_id in self
             .entity_authority
-            .prune_orphaned_on_disconnect(client_id);
-        for net_id in pruned_orphans {
-            self.vehicles.remove(&net_id);
+            .prune_orphaned_vehicles_on_disconnect(client_id)
+        {
+            self.on_vehicle_deleted(net_id);
         }
         let ownership_transfers = self
             .entity_authority
@@ -16618,6 +16638,65 @@ mod tests {
     }
 
     #[test]
+    fn deleted_car_on_owner_disconnect_leaves_the_passenger_transport() {
+        let mut server = review_server();
+        let (driver, mut owner) = review_connect(&mut server);
+        let (pid, mut passenger) = review_connect(&mut server);
+        let pos = [1., 0., 30.];
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos,
+                veh_pos: pos,
+                veh_model: 0x1234,
+                ..PlayerState::default()
+            },
+            Instant::now(),
+        );
+        let car = server.clients.get(&driver).unwrap().latest_state.veh_net_id;
+        assert!(server.entity_authority.set_entity_orphan_mode(
+            car,
+            crate::entity_authority::EntityOrphanMode::DeleteOnOwnerDisconnect,
+        ));
+        server.handle_local_state(
+            pid,
+            PlayerState {
+                player_id: pid,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 1,
+                pos,
+                veh_pos: pos,
+                veh_net_id: car,
+                ..PlayerState::default()
+            },
+            Instant::now(),
+        );
+        servernet_pump(&mut server, &mut [&mut owner, &mut passenger]);
+        assert_eq!(server.entity_authority.player_seat(pid), Some((car, 1)));
+        assert!(passenger.vehicles().contains_key(&car));
+        assert_eq!(server.entity_authority.owner_of(car), Some(driver));
+        server.world_vehicles_dirty = false;
+        server.end_client_session(driver, "bye", Instant::now(), true);
+        assert!(server.entity_authority.vehicle(car).is_none());
+        let dirty = server.world_vehicles_dirty;
+        servernet_pump(&mut server, &mut [&mut passenger]);
+        assert!(
+            !passenger.vehicles().contains_key(&car),
+            "passenger retained a deleted car until the stale timeout"
+        );
+        assert!(dirty, "persist the deletion of a non-ephemeral car");
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.seat_idx, -1);
+        server.shutdown();
+    }
+
+    #[test]
     fn registration_does_not_replace_a_deleted_car_from_late_driver_or_passenger_reports() {
         for driver_first in [true, false] {
             let mut server = review_server();
@@ -16656,6 +16735,14 @@ mod tests {
             );
             server.flush_vehicle_removals(now);
             assert!(server.entity_authority.is_empty());
+
+            // Observers must not see a passenger on a missing car even if
+            // the passenger's next pose is delayed or lost.
+            let pose = &server.clients.get(&pid).unwrap().latest_state;
+            assert_eq!(pose.seat_idx, -1);
+            assert_eq!(pose.veh_net_id, NetEntityId::NONE);
+            assert_eq!(pose.flags & player_flags::IN_VEHICLE, 0);
+            assert_eq!(pose.veh_model, 0);
 
             // The client can read the remaining passenger as the driver for
             // several frames before processing the server's removal event.
