@@ -397,3 +397,93 @@ fn a_buffered_curve_recovers_even_when_one_relay_tick_is_missing() {
         assert_eq!(at.vel[0], 0.);
     }
 }
+
+fn frozen_relay_then_final_stop(
+    final_x: f32,
+    confirm_after: u64,
+    final_model: u64,
+) -> RemotePlayer {
+    let mut observer = RemotePlayer::new(PlayerId(3), "Late stop", 0);
+    for (i, x) in [0.0, 0.165, 0.165, 0.165, final_x, final_x]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 5 && confirm_after == 0 {
+            break;
+        }
+        let mut state = runner();
+        state.seq = u32::try_from(i + 1).unwrap();
+        state.pos[0] = x;
+        if i > 0 {
+            state.vel = [0.; 3];
+        }
+        state.ped_model = if i < 4 { 1 } else { final_model };
+        let ms = if i == 5 {
+            160 + confirm_after
+        } else {
+            u64::try_from(i).unwrap() * 40
+        };
+        observer.push_snapshot_with_server_time(state, ms + 20, ms);
+    }
+    observer
+}
+
+#[test]
+fn a_delayed_confirmed_stop_does_not_add_a_second_burst_of_running() {
+    // At 25 Hz the relay hit the projection limit, then received the final
+    // stopped position 53 cm farther along. Both resting poses are buffered.
+    let peer = frozen_relay_then_final_stop(0.695, 40, 1);
+    let at = |t| peer.sample_at_server_time(t).unwrap().pos[0];
+    let mut peak = 0.0_f32;
+    for ms in (5..=200).step_by(5) {
+        let v = (at(ms) - at(ms - 5)) * 200.;
+        assert!(v >= -0.001);
+        peak = peak.max(v);
+    }
+    println!("peak forward speed at delayed stop {peak:.3} m/s");
+    assert!(peak < 6.51);
+    assert_eq!(at(160), 0.695);
+    assert_eq!(peer.sample_at_server_time(180).unwrap().vel, [0.; 3]);
+    assert_eq!(peer.snapshots_iter().nth(2).unwrap().2.pos[0], 0.165);
+}
+
+#[test]
+fn an_unconfirmed_stop_a_real_pause_or_a_different_body_keeps_the_hold() {
+    for (x, confirmed, model) in [
+        (0.695, 0, 1),
+        (0.695, 16, 1),
+        (0.695, 40, 2),
+        (0.21, 40, 1),
+        (-0.55, 40, 1),
+        (1.66, 40, 1),
+    ] {
+        let peer = frozen_relay_then_final_stop(x, confirmed, model);
+        let sampled = peer.sample_at_server_time(80).unwrap();
+        assert_eq!(sampled.pos[0], 0.165);
+        assert_eq!(sampled.vel, [0.; 3]);
+    }
+}
+
+#[test]
+fn two_reports_from_one_sender_frame_do_not_establish_a_held_position() {
+    // At 60 Hz one input can cover several ticks. The relay held for
+    // only 34 ms before a confirmed stop, too short to identify a stall.
+    let mut observer = RemotePlayer::new(PlayerId(3), "Running", 0);
+    for (ms, x) in [
+        (0u32, 0.),
+        (50, 0.135),
+        (67, 0.135),
+        (84, 0.135),
+        (100, 0.54),
+        (150, 0.54),
+    ] {
+        let mut state = runner();
+        state.seq = ms + 1;
+        state.pos[0] = x;
+        if ms > 0 {
+            state.vel = [0.; 3];
+        }
+        observer.push_snapshot_with_server_time(state, u64::from(ms) + 20, u64::from(ms));
+    }
+    assert_eq!(observer.sample_at_server_time(67).unwrap().pos[0], 0.135);
+}

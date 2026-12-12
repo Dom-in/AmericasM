@@ -14,6 +14,9 @@ pub const MAX_EXTRAPOLATION_MS: u64 = 150;
 /// Maximum number of recent snapshots retained per remote player.
 const MAX_SNAPSHOT_HISTORY: usize = 16;
 
+// A pair of adjacent reports at 60 Hz can come from the same input frame.
+const STOP_CONFIRM_MS: u64 = 40;
+
 /// Squared displacement threshold (5.0 m) above which on-foot / transition interpolation snaps.
 const TELEPORT_SNAP_ON_FOOT_SQ: f32 = 25.0;
 
@@ -263,15 +266,42 @@ impl RemotePlayer {
 
     // When the sender goes quiet the relay stops projecting after 120 ms.
     // The following live sample can already be in the playout buffer. Use
-    // it only when the two measured velocities explain the entire distance.
+    // it only when two measured strides or a confirmed delayed stop explain
+    // the whole displacement.
     // Do not edit the received history or extend the extrapolation horizon.
     fn bridge_stride(&mut self) {
         let moving = |s: &PlayerState| s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] >= 0.25;
-        let right = self.snapshots.len() - 1;
-        if right < 2
-            || !moving(&self.snapshots[right].state)
-            || moving(&self.snapshots[right - 1].state)
-        {
+        let newest = self.snapshots.len() - 1;
+        let braking = !moving(&self.snapshots[newest].state);
+        let right = if braking {
+            // A held relay position can be followed by a jump to the real
+            // stop. Require two equal samples on either side of that jump.
+            let stationary_pair = |end: usize| {
+                let a = &self.snapshots[end - 1].state;
+                let b = &self.snapshots[end].state;
+                vel_sq(a.vel) < 0.05 * 0.05
+                    && vel_sq(b.vel) < 0.05 * 0.05
+                    && dist_sq(a.pos, b.pos) < 1e-6
+            };
+            if newest < 4
+                || self.snapshots[newest]
+                    .server_time_ms
+                    .saturating_sub(self.snapshots[newest - 1].server_time_ms)
+                    < STOP_CONFIRM_MS
+                || !stationary_pair(newest)
+                || dist_sq(
+                    self.snapshots[newest - 1].state.pos,
+                    self.snapshots[newest - 2].state.pos,
+                ) < 1e-6
+                || !stationary_pair(newest - 2)
+            {
+                return;
+            }
+            newest - 1
+        } else {
+            newest
+        };
+        if right < 2 || moving(&self.snapshots[right - 1].state) {
             return;
         }
         let mut left = right - 2;
@@ -300,15 +330,41 @@ impl RemotePlayer {
         if !(0.04..=2.5).contains(&distance) {
             return;
         }
-        for state in [a, b] {
-            // The older velocity can be tangent to the start of the bend.
-            // Test speed and alignment separately so a real pause or reversal
-            // cannot be hidden by the allowance for turning.
-            let speed = state.vel[0].hypot(state.vel[1]);
-            if (speed * dt - distance).abs() > 0.12 * distance + 0.01
-                || dx * state.vel[0] + dy * state.vel[1] < 0.92 * distance * speed
+        let mut initial_travel = distance;
+        if braking {
+            // Never front-load a normal restart. Only absorb a forward
+            // discontinuity that would require accelerating above the
+            // original speed, and that fits a monotonic braking curve.
+            let held = &self.snapshots[right - 1];
+            let jump_dt = last.server_time_ms.saturating_sub(held.server_time_ms) as f32 * 0.001;
+            let jump = (b.pos[0] - held.state.pos[0]).hypot(b.pos[1] - held.state.pos[1]);
+            let speed = a.vel[0].hypot(a.vel[1]);
+            initial_travel = speed * dt;
+            if held
+                .server_time_ms
+                .saturating_sub(self.snapshots[left + 1].server_time_ms)
+                < STOP_CONFIRM_MS
+                || jump <= speed * jump_dt + 0.02
+                || !(0.5 * initial_travel..=initial_travel).contains(&distance)
+                || dx * a.vel[0] + dy * a.vel[1] < 0.92 * distance * speed
+                || self
+                    .snapshots
+                    .range(left + 1..right)
+                    .any(|s| dist_sq(s.state.pos, held.state.pos) > 1e-6)
             {
                 return;
+            }
+        } else {
+            for state in [a, b] {
+                // The older velocity can be tangent to the start of the bend.
+                // Test speed and alignment separately so a real pause or reversal
+                // cannot be hidden by the allowance for turning.
+                let speed = state.vel[0].hypot(state.vel[1]);
+                if (speed * dt - distance).abs() > 0.12 * distance + 0.01
+                    || dx * state.vel[0] + dy * state.vel[1] < 0.92 * distance * speed
+                {
+                    return;
+                }
             }
         }
         // The relay projects a moving anchor up to one horizon ahead.
@@ -318,7 +374,7 @@ impl RemotePlayer {
         let overlap = a.vel[0].hypot(a.vel[1])
             * (crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS as f32 * 0.001);
         let mut previous_along = -overlap * distance;
-        for sample in self.snapshots.range(left..=right) {
+        for sample in self.snapshots.range(left..=newest) {
             let state = &sample.state;
             if state.seat_idx >= 0
                 || state.veh_net_id.is_valid()
@@ -348,8 +404,14 @@ impl RemotePlayer {
         let (p0, p1, v0, v1) = (a.pos, b.pos, a.vel, b.vel);
         for sample in self.snapshots.range_mut(left + 1..right) {
             let t = sample.server_time_ms.saturating_sub(start) as f32 / interval as f32;
+            // Quadratic ease out from the measured speed. Equal distances
+            // reduce to linear interpolation for uninterrupted strides.
+            let fraction = t + (initial_travel / distance - 1.0) * t * (1.0 - t);
             sample.stride = Some(Stride {
-                pos: [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])],
+                pos: [
+                    p0[0] + fraction * (p1[0] - p0[0]),
+                    p0[1] + fraction * (p1[1] - p0[1]),
+                ],
                 vel: [v0[0] + t * (v1[0] - v0[0]), v0[1] + t * (v1[1] - v0[1])],
             });
         }
@@ -404,7 +466,7 @@ impl RemotePlayer {
         }
         if let Some(at) = stop_ms
             && at.saturating_sub(start.server_time_ms) <= horizon + self.snapshot_interval_ms
-            && latest.server_time_ms.saturating_sub(at) >= 40
+            && latest.server_time_ms.saturating_sub(at) >= STOP_CONFIRM_MS
         {
             rendered.pos[..2].copy_from_slice(&latest.state.pos[..2]);
             rendered.vel[..2].fill(0.0);
