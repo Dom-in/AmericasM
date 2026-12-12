@@ -685,3 +685,161 @@ fn a_large_gap_is_closed_before_the_next_stop() {
         assert!(peak < 17.0 && residual < 0.1);
     }
 }
+
+#[test]
+fn continuous_turns_keep_native_headings_in_one_revolution() {
+    use std::f32::consts::PI;
+    let start = Instant::now();
+    for sign in [-1.0_f32, 1.0] {
+        let mut st = RemotePedLocoState::default();
+        let mut last = 0.0;
+        for i in 0..1650 {
+            let angle = sign * i as f32 * (6.5 / 4.5 / 30.);
+            let (s, c) = angle.sin_cos();
+            let pos = [4.5 * c, 4.5 * s, 0.];
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                pos,
+                last,
+                pos,
+                s.atan2(c),
+                [-6.5 * s, 6.5 * c, 0.],
+                1. / 30.,
+                false,
+                start + Duration::from_secs_f32(i as f32 / 30.),
+            );
+            let (LocomotionCommand::GoToPoint {
+                desired_heading, ..
+            }
+            | LocomotionCommand::HoldNativeTask {
+                desired_heading, ..
+            }) = cmd
+            else {
+                panic!("unexpected command {cmd:?}");
+            };
+            assert!(
+                desired_heading.abs() <= PI,
+                "frame {i}: native heading {desired_heading}"
+            );
+            let delta = americasm::world_sync::angle_delta_rad(desired_heading, last);
+            assert!((delta - if i == 0 { 0. } else { sign * 6.5 / 4.5 / 30. }).abs() < 0.00005);
+            last = desired_heading;
+        }
+    }
+}
+
+#[test]
+fn an_active_runner_facing_away_retries_without_restarting_the_move_task() {
+    // At 26.73 s in the VPS reversal test the engine still faced east,
+    // even though the last command and remote heading both faced west.
+    let mut st = RemotePedLocoState::with_initial_heading(1.57);
+    let start = Instant::now();
+    for (i, actual) in [1.57, -1.58, -1.12, 1.53].into_iter().enumerate() {
+        let pos = [-0.2167 * i as f32, 0., 0.];
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            pos,
+            actual,
+            pos,
+            1.57,
+            [-6.5, 0., 0.],
+            1. / 30.,
+            false,
+            start + Duration::from_secs_f32(i as f32 / 30.),
+        );
+        if i == 0 {
+            assert!(matches!(cmd, LocomotionCommand::GoToPoint { .. }));
+            continue;
+        }
+        let LocomotionCommand::HoldNativeTask { update_heading, .. } = cmd else {
+            panic!("must keep the running task {cmd:?}")
+        };
+        assert_eq!(update_heading, i < 3, "frame {i} engine facing {actual}");
+        let steer = st.moving_heading_step();
+        if i < 3 {
+            let next = steer.expect("the stale native heading needs a direct turn step");
+            let turn = americasm::world_sync::angle_delta_rad(next, actual);
+            assert!(turn.abs() <= 6.5 / 30. + 0.0001);
+            let error = |h| americasm::world_sync::angle_delta_rad(1.57, h).abs();
+            assert!(error(next) < error(actual));
+        } else {
+            assert!(steer.is_none());
+        }
+    }
+}
+
+#[test]
+fn repeated_native_turns_towards_an_old_goal_do_not_cancel_the_rendered_turn() {
+    let start = Instant::now();
+    for fps in [21, 30, 60, 120] {
+        let dt = 1.0 / fps as f32;
+        let mut st = RemotePedLocoState::with_initial_heading(-1.58);
+        let mut last = -1.58;
+        let delta = americasm::world_sync::angle_delta_rad;
+        // The native task keeps restoring its old yaw before each script tick.
+        // Each rendered frame must still advance the turn, including across -PI.
+        for i in 0..fps {
+            let at = i as f32 * dt;
+            let pos = [-6.5 * at, 0., 0.];
+            let _cmd = plan_remote_ped_locomotion(
+                &mut st,
+                pos,
+                -1.58,
+                pos,
+                1.57,
+                [-6.5, 0., 0.],
+                dt,
+                false,
+                start + Duration::from_secs_f32(at),
+            );
+            let shown = st.moving_heading_step().unwrap_or(-1.58);
+            assert!(delta(shown, last).abs() <= 6.5 * dt + 0.0001);
+            last = shown;
+        }
+        let error = delta(1.57, last).abs();
+        println!("{fps} Hz residual yaw {:.1} deg", error.to_degrees());
+        assert!(error < 0.05);
+        st.reset_after_snap();
+        assert_eq!(st.moving_heading_step(), None);
+    }
+}
+
+#[test]
+fn unavailable_native_tasks_do_not_drop_placed_strides() {
+    let start = Instant::now();
+    let mut st = RemotePedLocoState::default();
+    let first = plan_remote_ped_locomotion(
+        &mut st,
+        [0.; 3],
+        2.,
+        [0.; 3],
+        0.,
+        [6.5, 0., 0.],
+        0.033,
+        false,
+        start,
+    );
+    assert!(matches!(first, LocomotionCommand::GoToPoint { .. }));
+    // The fallback still places the actor and sets heading directly.
+    st.rollback_failed_move_task();
+    assert_eq!(st.moving_heading_step(), None);
+    let next = plan_remote_ped_locomotion(
+        &mut st,
+        [0.; 3],
+        0.,
+        [0.2145, 0., 0.],
+        0.,
+        [0.; 3],
+        0.033,
+        false,
+        start + Duration::from_millis(33),
+    );
+    let LocomotionCommand::GoToPoint {
+        damped_pos: Some(p),
+        ..
+    } = next
+    else {
+        panic!("lost stride on reissue: {next:?}");
+    };
+    assert!((p[0] - 0.2145).abs() < 0.001);
+}

@@ -175,9 +175,31 @@ struct MovingSample {
     velocity: [f32; 2],
     time: Instant,
     last_confirmed: Instant,
+    steered: Option<f32>,
 }
 
 impl MovingSample {
+    // A native task may keep steering back to an old goal before each
+    // script tick. Continue the rendered turn from our last correction,
+    // unless the engine itself has already advanced farther.
+    fn steer(previous: Option<Self>, measured: f32, desired: f32, dt: f32) -> Option<f32> {
+        let last = previous.and_then(|step| step.steered);
+        let error = angle_delta_rad(desired, measured).abs();
+        let tolerance = if last.is_some() {
+            0.05
+        } else {
+            LOCO_HEADING_TURN_RAD
+        };
+        if !measured.is_finite() || error < tolerance {
+            return None;
+        }
+        let from = last
+            .filter(|yaw| angle_delta_rad(desired, *yaw).abs() < error)
+            .unwrap_or(measured);
+        let next = slerp_heading(from, desired, dt.min(0.05));
+        Some(angle_delta_rad(next, 0.0))
+    }
+
     /// A missing physics read also lowers the interpolated velocities on
     /// either side of it. Coast briefly along the measured stride only while
     /// positions independently confirm forward travel at a comparable speed.
@@ -284,7 +306,16 @@ impl RemotePedLocoState {
         self.turn_tries = 0;
     }
 
+    /// One authoritative turn step, only for a diverging native task.
+    pub fn moving_heading_step(&self) -> Option<f32> {
+        self.moving.and_then(|sample| sample.steered)
+    }
+
     pub fn rollback_failed_move_task(&mut self) {
+        // The fallback still places the stride but sets the heading directly.
+        if let Some(sample) = &mut self.moving {
+            sample.steered = None;
+        }
         self.active_move_task = false;
         self.last_task_at = None;
         self.last_gait = GaitTier::Idle;
@@ -523,7 +554,7 @@ pub fn plan_remote_ped_locomotion(
     let dz = sanitize_f32(target_pos[2]) - sanitize_f32(engine_pos[2]);
     let horiz_drift_sq = dx * dx + dy * dy;
     let vz = sanitize_f32(vel[2]);
-    let target_hdg = sanitize_f32(target_heading);
+    let target_hdg = angle_delta_rad(target_heading, 0.0);
     let airborne_z_snap = dz.abs() >= LOCO_HARD_SNAP_DIST_M && vz.abs() > 0.5;
 
     if force_snap || horiz_drift_sq > LOCO_HARD_SNAP_DIST_SQ || airborne_z_snap {
@@ -559,6 +590,9 @@ pub fn plan_remote_ped_locomotion(
     // A restart is a normal stride, not a licence to traverse a fixed
     // distance in one frame. Use the same tolerance as a continuing step.
     let exact_limit = 0.002 + (horiz_speed + 0.4) * dt;
+    // Keep the shortest turn, but do not accumulate full turns in the
+    // native motion packet when a runner circles the observer.
+    let smooth_hdg = angle_delta_rad(slerp_heading(state.smoothed_heading, target_hdg, dt_s), 0.0);
     let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
         // Only use the live engine position to start tracking. Switching back to
         // it during a correction can keep an avatar behind a runner indefinitely.
@@ -573,6 +607,7 @@ pub fn plan_remote_ped_locomotion(
             velocity: [vx, vy],
             time: now,
             last_confirmed,
+            steered: MovingSample::steer(previous, current_heading, smooth_hdg, dt),
         });
         state.track_vel_xy = [vx, vy];
         (Some(shown), Some([vx, vy]), horiz_speed)
@@ -601,7 +636,6 @@ pub fn plan_remote_ped_locomotion(
     let gait = gait_with_hysteresis(gait_speed, state.last_gait);
     let blend_ratio = move_blend_ratio_in_gait(gait_speed, gait);
 
-    let smooth_hdg = slerp_heading(state.smoothed_heading, target_hdg, dt_s);
     state.smoothed_heading = smooth_hdg;
 
     if gait != GaitTier::Idle {
@@ -648,7 +682,8 @@ pub fn plan_remote_ped_locomotion(
             };
         }
 
-        let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02;
+        let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02
+            || state.moving_heading_step().is_some();
         if update_heading {
             state.last_applied_heading = smooth_hdg;
         }

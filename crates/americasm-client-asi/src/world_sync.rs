@@ -4736,6 +4736,16 @@ impl StandaloneWorldSync {
                 force_snap,
                 now,
             );
+            let turn_step = av.loco.moving_heading_step();
+            let apply_heading = |desired: f32| {
+                // Both paths operate on the avatar validated for this script tick.
+                let accepted = unsafe {
+                    crate::locomotion::set_ped_desired_heading(base, ext, av.handle, desired)
+                };
+                if let Some(step) = turn_step.or_else(|| (!accepted).then_some(desired)) {
+                    unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, step) };
+                }
+            };
             // Use the planner's actual horizontal stride. Adding another correction
             // from the pre-write position would accelerate the ped a second time.
             if let crate::locomotion::LocomotionCommand::GoToPoint {
@@ -4781,18 +4791,7 @@ impl StandaloneWorldSync {
                         )
                     };
                     if ok {
-                        if !unsafe {
-                            crate::locomotion::set_ped_desired_heading(
-                                base,
-                                ext,
-                                av.handle,
-                                desired_heading,
-                            )
-                        } {
-                            unsafe {
-                                engine_set_ped_heading(base, ws, av.ped_ptr, desired_heading)
-                            };
-                        }
+                        apply_heading(desired_heading);
                         if let Some(pos) = damped_pos {
                             let (update_portal, warp) = should_update_ped_portal(
                                 av.last_pos,
@@ -4915,18 +4914,7 @@ impl StandaloneWorldSync {
                         write_ped_velocity(base, ext, av.handle, blended_net_vel, write_vel_z);
                     }
                     if update_heading {
-                        if !unsafe {
-                            crate::locomotion::set_ped_desired_heading(
-                                base,
-                                ext,
-                                av.handle,
-                                desired_heading,
-                            )
-                        } {
-                            unsafe {
-                                engine_set_ped_heading(base, ws, av.ped_ptr, desired_heading)
-                            };
-                        }
+                        apply_heading(desired_heading);
                         av.last_heading = desired_heading;
                     }
                 }
