@@ -2106,9 +2106,10 @@ impl VehicleInterpBuffer {
             let gap = server_at.saturating_duration_since(latest.recv_at);
             let resting = dist_sq_3d(latest.vel, [0.0; 3]) < 0.05 * 0.05;
             let moved = dist_sq_3d(latest.pos, sample.pos) > 1e-6;
-            if gap > interval * 2
-                && resting
+            if resting
                 && moved
+                && !self.bridge_relay_hold(latest, sample)
+                && gap > interval * 2
                 && let Some(anchor_at) = server_at.checked_sub(interval)
             {
                 self.push_raw(VehicleInterpSample {
@@ -2118,6 +2119,85 @@ impl VehicleInterpBuffer {
             }
         }
         self.push_raw(sample);
+    }
+
+    // At the relay horizon a car can be reported stationary for a few ticks.
+    // Once motion resumes, use both measured velocities to distinguish this
+    // from a real stop. Only repair the render history, never extrapolate.
+    fn bridge_relay_hold(&mut self, held: VehicleInterpSample, next: VehicleInterpSample) -> bool {
+        if self.len < 2 || dist_sq_3d(next.vel, [0.; 3]) < 0.25 {
+            return false;
+        }
+        let mut first = self.len - 1;
+        let mut start = held;
+        let prev = loop {
+            if first == 0 {
+                return false;
+            }
+            let Some(s) = self.ring[(self.head + first - 1) % VEH_INTERP_RING_CAP] else {
+                return false;
+            };
+            if dist_sq_3d(s.vel, [0.; 3]) > 0.05 * 0.05 {
+                break s;
+            }
+            // The idle heartbeat may repeat a held pose.
+            if dist_sq_3d(s.pos, held.pos) > 0.0001
+                || quat_angle_between_rad(s.rot_quat, held.rot_quat) > 0.01
+            {
+                return false;
+            }
+            start = s;
+            first -= 1;
+        };
+        let duration = next.recv_at.saturating_duration_since(prev.recv_at);
+        let d2 = dist_sq_3d(next.pos, prev.pos);
+        if duration > Duration::from_millis(2 * VEH_DEAD_RECKON_MAX_MS)
+            || !(0.01..=100.0).contains(&d2)
+        {
+            return false;
+        }
+        let dt = duration.as_secs_f32();
+        // Both tangents must point along the chord and cover its length.
+        // Comparing speed separately allows for the curvature of a bend.
+        let chord: [f32; 3] = std::array::from_fn(|i| next.pos[i] - prev.pos[i]);
+        let length = d2.sqrt();
+        let dot = |v: [f32; 3]| chord[0] * v[0] + chord[1] * v[1] + chord[2] * v[2];
+        for vel in [prev.vel, next.vel] {
+            let speed = dist_sq_3d(vel, [0.; 3]).sqrt();
+            if (speed * dt - length).abs() > 0.08 * length + 0.02
+                || dot(vel) < 0.98 * length * speed
+            {
+                return false;
+            }
+        }
+        // Never cut across a lateral move or an excursion past the endpoint.
+        let u = dot(std::array::from_fn(|i| held.pos[i] - prev.pos[i])) / d2;
+        let closest = std::array::from_fn(|i| prev.pos[i] + u * chord[i]);
+        if !(-0.02..=1.02).contains(&u) || dist_sq_3d(held.pos, closest) > 0.01 * d2 + 0.0004 {
+            return false;
+        }
+
+        // If part of the hold was already visible, carry the offset at the
+        // last rendered instant through the existing correction decay.
+        if let Some(at) = self.last_sample_at
+            && at > prev.recv_at
+            && at < next.recv_at
+            && self.dr_basis.is_none_or(|s| s.recv_at >= start.recv_at)
+        {
+            let (old_pos, old_rot, _) = vehicle_pose_between(prev, start, at);
+            let (pos, rot, _) = vehicle_pose_between(prev, next, at);
+            self.absorb_correction(old_pos, old_rot, pos, rot);
+            self.was_dead_reckoning = false;
+            self.dr_basis = None;
+        }
+        for i in first..self.len {
+            if let Some(s) = &mut self.ring[(self.head + i) % VEH_INTERP_RING_CAP] {
+                let (pos, rot, _) = vehicle_pose_between(prev, next, s.recv_at);
+                s.pos = pos;
+                s.rot_quat = rot;
+            }
+        }
+        true
     }
 
     fn newest_sample(&self) -> Option<VehicleInterpSample> {
@@ -12403,6 +12483,90 @@ mod layout_tests {
             })
             .count();
         assert_eq!(held, 0);
+    }
+
+    #[test]
+    fn vehicle_gap_follows_confirmed_motion_across_a_relay_hold_and_heartbeat() {
+        let start = Instant::now();
+        for (resume, duplicate) in [(120, false), (320, true)] {
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut buf = VehicleInterpBuffer::default();
+            let mut sample = |ms, x, speed| {
+                let yaw: f32 = x * 0.02;
+                buf.push_server_sample(
+                    at(ms),
+                    [x, 0., 0.],
+                    [0., 0., (yaw * 0.5).sin(), (yaw * 0.5).cos()],
+                    [speed, 0., 0.],
+                    [0., 0., speed * 0.02],
+                    0.,
+                    Duration::from_millis(40),
+                );
+            };
+            sample(0, 0., 18.);
+            sample(40, 0.036, 0.);
+            if duplicate {
+                sample(160, 0.036, 0.);
+            }
+            sample(resume, resume as f32 * 0.018, 18.);
+            for ms in (0..=resume).step_by(8) {
+                let pose = buf.sample_at(at(ms), 0.).unwrap();
+                let x = 0.018 * ms as f32;
+                assert!((pose.pos[0] - x).abs() < 0.002, "{ms} ms: {pose:?}");
+                assert!((2. * pose.rot_quat[2].atan2(pose.rot_quat[3]) - x * 0.02).abs() < 0.001);
+            }
+        }
+    }
+
+    fn send_gap_sample(buf: &mut VehicleInterpBuffer, at: Instant, pos: [f32; 3], vel: [f32; 3]) {
+        buf.push_server_sample(
+            at,
+            pos,
+            [0., 0., 0., 1.],
+            vel,
+            [0.; 3],
+            0.,
+            Duration::from_millis(40),
+        );
+    }
+
+    #[test]
+    fn vehicle_gap_keeps_the_pose_already_displayed_before_recovery() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        send_gap_sample(&mut buf, at(0), [0.; 3], [18., 0., 0.]);
+        send_gap_sample(&mut buf, at(80), [0.036, 0., 0.], [0.; 3]);
+        let old = buf.sample_at(at(50), 0.).unwrap().pos[0];
+        send_gap_sample(&mut buf, at(200), [3.6, 0., 0.], [18., 0., 0.]);
+        let same = buf.sample_at(at(50), 0.).unwrap().pos[0];
+        assert!(
+            (old - same).abs() < 0.001,
+            "changed an already rendered frame"
+        );
+        let delta = buf.sample_at(at(66), 0.).unwrap().pos[0] - old;
+        assert!((0.2..0.45).contains(&delta), "moved {delta} m in 16 ms");
+        assert!(buf.take_max_correction() > 0.8);
+    }
+
+    #[test]
+    fn vehicle_gap_preserves_a_stop_reversal_side_step_and_long_pause() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, held, end, vel) in [
+            (120, [0.04, 0., 0.], [0.04, 0., 0.], [0.; 3]),
+            (120, [0.04, 0., 0.], [0.35, 0., 0.], [3., 0., 0.]),
+            (120, [0.04, 0., 0.], [-2.16, 0., 0.], [-18., 0., 0.]),
+            (120, [0.04, 1., 0.], [2.16, 0., 0.], [18., 0., 0.]),
+            (120, [0.04, 0., 0.], [2.16, 0., 0.], [0., 18., 0.]),
+            (600, [0.04, 0., 0.], [10.8, 0., 0.], [18., 0., 0.]),
+        ] {
+            let mut buf = VehicleInterpBuffer::default();
+            send_gap_sample(&mut buf, at(0), [0.; 3], [18., 0., 0.]);
+            send_gap_sample(&mut buf, at(40), held, [0.; 3]);
+            send_gap_sample(&mut buf, at(ms), end, vel);
+            assert!(dist_sq_3d(buf.sample_at(at(40), 0.).unwrap().pos, held) < 1e-6);
+        }
     }
 
     #[test]
