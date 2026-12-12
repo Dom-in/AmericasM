@@ -1850,7 +1850,16 @@ impl AsiRuntime {
         synced_ptr_nid: Option<NetEntityId>,
         now: Instant,
     ) -> Option<LocalVehicleReport> {
+        // The world step consumes a fresh engine read every frame. Only
+        // transmitting is paced. A passenger must keep their car in scope
+        // between datagrams, including a seat change or a new binding.
         if !self.state_send.due(now) {
+            state.veh_net_id =
+                if state.flags & player_flags::IN_VEHICLE != 0 && local_veh_ptr.is_some() {
+                    synced_ptr_nid.unwrap_or(NetEntityId::NONE)
+                } else {
+                    NetEntityId::NONE
+                };
             return None;
         }
         let local_pid = self.transport.local_player_id().unwrap_or(PlayerId::NONE);
@@ -8603,6 +8612,62 @@ mod tests {
         );
         assert_eq!(state.veh_net_id, replacement);
         assert!(rt.local_veh_motion.is_none());
+    }
+
+    #[test]
+    fn vehicle_frame_keeps_passenger_binding_between_actual_datagrams() {
+        let start = Instant::now();
+        for fps in [30, 60, 120] {
+            let mut rt = AsiRuntime::new();
+            rt.state_send = state_send::StateSendPacer::new(start);
+            let mut sends = 0;
+            let mut missing = 0;
+            for k in 1..=fps {
+                // A fresh local read every frame, as on the game thread.
+                let mut local = PlayerState {
+                    flags: player_flags::IN_VEHICLE,
+                    seat_idx: 1,
+                    veh_model: 0x2134,
+                    ..PlayerState::default()
+                };
+                let now = start + Duration::from_secs_f64(f64::from(k) / f64::from(fps));
+                let id = NetEntityId(if k <= fps / 2 { 19 } else { 35 });
+                let send = rt.prepare_local_frame(&mut local, Some(0x5080), Some(id), now);
+                if let Some(report) = send {
+                    assert_eq!(report, LocalVehicleReport::Skip);
+                    sends += 1;
+                }
+                missing += i32::from(local.veh_net_id != id);
+            }
+            assert_eq!(sends, 30, "{fps} FPS");
+            assert_eq!(missing, 0, "{fps} FPS");
+        }
+    }
+
+    #[test]
+    fn vehicle_frame_supplies_a_bound_driver_id_before_the_next_send_but_never_on_foot() {
+        let start = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            veh_model: 0x2134,
+            ..PlayerState::default()
+        };
+        let id = NetEntityId(19);
+        assert!(
+            rt.prepare_local_frame(&mut state, Some(0x5080), Some(id), start)
+                .is_none()
+        );
+        assert_eq!(state.veh_net_id, id);
+        state.flags = 0;
+        state.seat_idx = -1;
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, start + Duration::from_millis(8))
+                .is_none()
+        );
+        assert_eq!(state.veh_net_id, NetEntityId::NONE);
     }
 
     #[test]
