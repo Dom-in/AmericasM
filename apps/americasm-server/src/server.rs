@@ -1433,6 +1433,21 @@ struct LastVehicleBroadcast {
     seats: Vec<(i8, PlayerId)>,
 }
 
+impl LastVehicleBroadcast {
+    fn changed(&self, veh: &VehicleState) -> bool {
+        vehicle_state_changed(&self.pose, veh)
+            || self.owner != veh.owner
+            || self.seats != veh.seat_occupants
+    }
+
+    fn record(&mut self, veh: &VehicleState) {
+        self.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
+        self.owner = veh.owner;
+        // Reuse storage as the car moves with the same passengers.
+        self.seats.clone_from(&veh.seat_occupants);
+    }
+}
+
 /// Checks whether a `VehicleState` meaningfully changed compared to its last broadcast pose.
 #[inline]
 fn vehicle_state_changed(prev: &([f32; 3], [f32; 4], [f32; 3], u16), cur: &VehicleState) -> bool {
@@ -12336,17 +12351,12 @@ impl Server {
                 let dirty = self
                     .last_broadcast_vehicles
                     .get(&veh.net_id)
-                    .is_none_or(|prev| {
-                        vehicle_state_changed(&prev.pose, veh)
-                            || prev.owner != veh.owner
-                            || prev.seats != veh.seat_occupants
-                    });
+                    .is_none_or(|prev| prev.changed(veh));
                 if dirty {
-                    let saved = self.last_broadcast_vehicles.entry(veh.net_id).or_default();
-                    saved.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
-                    saved.owner = veh.owner;
-                    // Reuse storage as the car moves with the same passengers.
-                    saved.seats.clone_from(&veh.seat_occupants);
+                    self.last_broadcast_vehicles
+                        .entry(veh.net_id)
+                        .or_default()
+                        .record(veh);
                 }
                 self.compact_vehicles.push_vehicle(veh, dirty, bucket);
             }
