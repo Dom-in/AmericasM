@@ -624,3 +624,64 @@ fn a_real_direction_change_and_stop_are_not_delayed_by_a_stray_pose_guard() {
         }
     }
 }
+
+// At 30 Hz a single held pose followed by a half-metre update used to
+// re-enter exact follow, briefly doubling or tripling the runner's speed.
+#[test]
+fn accelerating_out_of_a_network_hold_does_not_snap_a_half_metre() {
+    for fps in [21, 30, 60, 120] {
+        let t0 = Instant::now();
+        let dt = 1.0 / fps as f32;
+        let mut st = RemotePedLocoState::default();
+        let mut shown = [0.; 3];
+        let mut peak = 0.0_f32;
+        let mut final_error = 0.0;
+        for i in 0..=fps {
+            let (x, vx) = match i {
+                0 => (0., 6.5),
+                1 => (0., 0.),
+                _ => (0.5 + (i - 2) as f32 * dt * 6.5, 6.5),
+            };
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                shown,
+                0.,
+                [x, 0., 0.],
+                0.,
+                [vx, 0., 0.],
+                dt,
+                false,
+                t0 + Duration::from_secs_f32(i as f32 * dt),
+            );
+            let step = match cmd {
+                LocomotionCommand::GoToPoint {
+                    damped_pos: Some(pos),
+                    ..
+                }
+                | LocomotionCommand::HoldNativeTask {
+                    damped_pos: Some(pos),
+                    ..
+                } => pos,
+                LocomotionCommand::StopAt { .. } if i == 1 => shown,
+                _ => panic!("unexpected restart command {cmd:?}"),
+            };
+            peak = peak.max((step[0] - shown[0]) / dt);
+            shown = step;
+            final_error = (x - shown[0]).abs();
+        }
+        println!("{fps} fps late restart: {peak:.2} m/s, residual {final_error:.4} m");
+        assert!(peak < 10. && final_error < 0.01);
+    }
+}
+
+// A large correction can arrive just a second before a stop. A limit tuned
+// for centimetre-scale packet jitter must not strand the ped metres away.
+#[test]
+fn a_large_gap_is_closed_before_the_next_stop() {
+    for fps in [21, 30, 60, 120] {
+        let (_, peak, _, residual) =
+            sprint_with_corrections(fps, |f| if f > 3 * fps { 6.0 } else { 0.0 }, false);
+        println!("{fps} fps six-metre correction: {peak:.2} m/s, residual {residual:.4} m");
+        assert!(peak < 17.0 && residual < 0.1);
+    }
+}

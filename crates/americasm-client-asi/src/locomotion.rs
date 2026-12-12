@@ -63,8 +63,9 @@ const LOCO_MAX_LEAD_M: f32 = 12.0;
 /// Residual position error above which an idle ped walks into its exact target position.
 const LOCO_SETTLE_DIST_SQ: f32 = 0.35 * 0.35;
 
-/// Radius in which the first moving sample starts directly on the network path.
-const LOCO_EXACT_FOLLOW_MAX_DRIFT_M: f32 = 0.6;
+/// Maximum extra speed to recover the last metre of a gap. Larger errors
+/// still close faster, so a delayed player does not permanently trail the path.
+const LOCO_NEAR_CATCHUP_MPS: f32 = 3.25;
 
 /// Heading error threshold above which a standing ped triggers native `AchieveHeading`.
 const LOCO_HEADING_TURN_RAD: f32 = 0.22;
@@ -237,7 +238,8 @@ impl MovingSample {
         if error <= 0.002 + 0.4 * dt {
             return target;
         }
-        let fraction = (1.0 - (-dt / 0.075).exp()).min(6.5 * dt / error);
+        let catchup = LOCO_NEAR_CATCHUP_MPS * error.clamp(1.0, 3.0);
+        let fraction = (1.0 - (-dt / 0.075).exp()).min(catchup * dt / error);
         [px + dx * fraction, py + dy * fraction, target[2]]
     }
 }
@@ -554,7 +556,9 @@ pub fn plan_remote_ped_locomotion(
     let [vx, vy, _] = vel;
     let horiz_speed = vx.hypot(vy);
     let moving = horiz_speed >= LOCO_WALK_SPEED_MIN_MPS;
-    let exact_limit = LOCO_EXACT_FOLLOW_MAX_DRIFT_M.max(2.0 * horiz_speed * dt);
+    // A restart is a normal stride, not a licence to traverse a fixed
+    // distance in one frame. Use the same tolerance as a continuing step.
+    let exact_limit = 0.002 + (horiz_speed + 0.4) * dt;
     let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
         // Only use the live engine position to start tracking. Switching back to
         // it during a correction can keep an avatar behind a runner indefinitely.
