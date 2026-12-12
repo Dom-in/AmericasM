@@ -236,3 +236,50 @@ fn recovered_samples_keep_their_stride_when_the_preceding_pose_is_evicted() {
         }
     }
 }
+
+// Sender time 0 is projected forward to server time 60. The sender's
+// next step arrives late with no physics velocity and isn't projected.
+// Its *raw* x is newer, but 17.55 cm behind the last relayed x.
+#[test]
+fn a_delayed_unprojected_step_does_not_reverse_a_buffered_runner() {
+    let mut observer = RemotePlayer::new(PlayerId(3), "Running", 0);
+    for (sent, relayed, moving) in [(0, 60, true), (33, 100, false), (133, 140, true)] {
+        let mut pose = runner();
+        pose.seq = sent + 1;
+        pose.pos[0] += 6.5 * sent as f32 * 0.001;
+        if !moving {
+            pose.vel = [0.0; 3];
+        }
+        let stamp = u64::from(relayed);
+        let sample = resample_player_state(&pose, u64::from(relayed - sent));
+        observer.push_snapshot_with_server_time(sample, stamp + 50, stamp);
+    }
+
+    let before = observer.sample_at_server_time(60).unwrap();
+    let middle = observer.sample_at_server_time(100).unwrap();
+    let after = observer.sample_at_server_time(140).unwrap();
+    let speeds = [
+        (middle.pos[0] - before.pos[0]) / 0.04,
+        (after.pos[0] - middle.pos[0]) / 0.04,
+    ];
+    println!("overlapping projection: {speeds:?} m/s");
+    assert!(speeds.iter().all(|v| (v - 6.5).abs() < 0.01));
+    assert_eq!(middle.vel, before.vel);
+    let received = observer.snapshots_iter().nth(1).unwrap().2;
+    assert!(received.pos[0] < before.pos[0] && received.vel[0] == 0.0);
+}
+
+#[test]
+fn a_backstep_outside_relay_projection_is_still_shown() {
+    for (end, vel, held) in [
+        (2.3, 6.5, 0.49),  // farther back than 120 ms of projection
+        (1.62, 6.5, 1.36), // real stop and restart
+        (2.3, -6.5, 1.36), // heading back
+        (1.36, 0., 1.36),  // real stop after overshoot
+    ] {
+        let peer = runner_after_gap(end, vel, 200, held);
+        let pose = peer.sample_at_server_time(120).unwrap();
+        assert_eq!(pose.pos[0], held);
+        assert_eq!(pose.vel[0], 0.);
+    }
+}

@@ -308,6 +308,13 @@ impl RemotePlayer {
                 return;
             }
         }
+        // The relay projects a moving anchor up to one horizon ahead.
+        // A newer zero-velocity step is sent unprojected and may therefore
+        // trail that anchor. Only bridge it with a confirmed end pose and
+        // within the distance the relay itself could have added.
+        let overlap = a.vel[0].hypot(a.vel[1])
+            * (crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS as f32 * 0.001);
+        let mut previous_along = -overlap * distance;
         for sample in self.snapshots.range(left..=right) {
             let state = &sample.state;
             if state.seat_idx >= 0
@@ -322,11 +329,15 @@ impl RemotePlayer {
             let x = state.pos[0] - a.pos[0];
             let y = state.pos[1] - a.pos[1];
             let along = x * dx + y * dy;
-            if along < -0.02 * distance
+            if along < previous_along - 0.02 * distance
                 || along > (distance + 0.02) * distance
                 || (x * dy - y * dx).abs() > 0.12 * distance
+                || state.vel[0] * dx + state.vel[1] * dy < -0.05 * distance
             {
                 return;
+            }
+            if sample.server_time_ms != start {
+                previous_along = along;
             }
         }
         // Save the visual samples once. The left anchor may leave the ring
