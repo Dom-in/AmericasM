@@ -10584,7 +10584,9 @@ fn local_seat_from_entries(seats: &[u32], ped_handle: u32, driver_idx: Option<i8
         .count();
     match seat_of_handle(seats, ped_handle) {
         Some(idx) if occupants == 1 || driver_idx == Some(idx) => 0,
-        Some(idx) if driver_idx.is_some() => idx.max(1),
+        // Number passengers in list order, reserving zero for the driver.
+        // Count empty slots too, so another passenger leaving cannot renumber us.
+        Some(idx) if driver_idx.is_some_and(|driver| idx < driver) => idx + 1,
         Some(idx) => idx,
         None if occupants == 0 => 0,
         None => 1,
@@ -12305,6 +12307,19 @@ mod layout_tests {
         assert_eq!(local_seat_from_entries(&seats, 0x0046_003E, None), 1);
         assert_eq!(local_seat_from_entries(&seats, 0x0046_003E, Some(0)), 1);
         assert_eq!(local_seat_from_entries(&seats, 0x0086_0014, Some(0)), 0);
+    }
+
+    #[test]
+    fn local_seat_numbers_do_not_merge_two_passengers_before_the_driver() {
+        let handles = [0x0046_003E, 0x0086_0014, 0x0086_0000, 0x0046_003F];
+        let entries = handles.map(seat_entry_of_handle);
+        for driver in 0..4 {
+            let seats = handles.map(|h| local_seat_from_entries(&entries, h, Some(driver)));
+            assert_eq!(seats[usize::try_from(driver).unwrap()], 0);
+            let mut sorted = seats;
+            sorted.sort_unstable();
+            assert_eq!(sorted, [0, 1, 2, 3], "driver {driver}, reported {seats:?}");
+        }
     }
 
     #[test]
