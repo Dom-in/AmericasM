@@ -5280,8 +5280,9 @@ impl Server {
                     else {
                         continue;
                     };
-                    if self.economy.grant_weapon(identity_id.as_str(), weapon_hash) {
-                        self.persist_economy(identity_id.as_str());
+                    if !self.set_equipment_grant(identity_id.as_str(), weapon_hash, true) {
+                        tracing::warn!(%target_id, "equipment grant rejected by economy store");
+                        continue;
                     }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) = encode_script_args(&[
@@ -5310,11 +5311,9 @@ impl Server {
                     else {
                         continue;
                     };
-                    if self
-                        .economy
-                        .revoke_weapon(identity_id.as_str(), weapon_hash)
-                    {
-                        self.persist_economy(identity_id.as_str());
+                    if !self.set_equipment_grant(identity_id.as_str(), weapon_hash, false) {
+                        tracing::warn!(%target_id, "equipment removal rejected by economy store");
+                        continue;
                     }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) =
@@ -6548,8 +6547,9 @@ impl Server {
                 else {
                     return (format!("No real player with id #{player_id}."), false);
                 };
-                self.economy.grant_weapon(&cta_id, weapon_hash);
-                self.persist_economy(&cta_id);
+                if !self.set_equipment_grant(&cta_id, weapon_hash, true) {
+                    return (format!("Could not save equipment for #{player_id}."), false);
+                }
                 let now = Instant::now();
                 self.sync_player_economy_bag(player_id, &cta_id, now);
                 let pkt = self.clients.get_mut(&player_id).map(|c| {
@@ -14009,6 +14009,24 @@ impl Server {
         }
     }
 
+    fn set_equipment_grant(&mut self, cta_id: &str, weapon_hash: u32, granted: bool) -> bool {
+        let changed = if granted {
+            self.economy.grant_weapon(cta_id, weapon_hash)
+        } else {
+            self.economy.revoke_weapon(cta_id, weapon_hash)
+        };
+        if changed {
+            self.persist_economy(cta_id);
+            return true;
+        }
+        // The store returns false for both a no-op and a failed save that
+        // rolled back. Only repeat the event if the exact grant already matches.
+        self.economy
+            .get(cta_id)
+            .is_some_and(|account| account.weapons.contains(&weapon_hash))
+            == granted
+    }
+
     fn persist_economy(&self, cta_id: &str) {
         if let Some(acc) = self.economy.get(cta_id) {
             self.economy_bridge.mirror_account(acc.clone());
@@ -16445,6 +16463,83 @@ mod tests {
         assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, advanced);
         assert_eq!(server.vehicle_relay_stamps.get(&id), Some(&(pid, 150)));
         server.shutdown();
+    }
+
+    #[test]
+    fn inventory_delivery_follows_the_saved_loadout_after_a_write_failure() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let id = server.clients.get(&pid).unwrap().identity_id.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-loadout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("economy.json");
+        let barrier = dir.join("economy.json.tmp");
+        server.economy = crate::economy::EconomyStore::load(&file).unwrap();
+        assert!(server.economy.grant_weapon(id.as_str(), 11));
+        std::fs::create_dir(&barrier).unwrap();
+        let ops = || {
+            vec![
+                ServerWorldOp::GivePlayerWeapon {
+                    target_id: pid,
+                    weapon_hash: 22,
+                    ammo: 10,
+                },
+                ServerWorldOp::RemovePlayerWeapon {
+                    target_id: pid,
+                    weapon_hash: 11,
+                },
+            ]
+        };
+        let read_events = |client: &mut americasm_proto::ClientTransport, server: &mut Server| {
+            let mut events = Vec::new();
+            for _ in 0..30 {
+                server.step(Instant::now());
+                for event in client.poll().events {
+                    if let ClientEvent::NetEvent { name, .. } = event
+                        && matches!(
+                            name.as_str(),
+                            "admin:giveweapon" | "combat:give_weapon" | "combat:remove_weapon"
+                        )
+                    {
+                        events.push(name);
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            events.sort();
+            events
+        };
+        server.process_server_world_ops(ops(), Instant::now());
+        let (reply, _) = server.execute_command(ServerCommand::GiveWeapon {
+            player_id: pid,
+            weapon_hash: 33,
+        });
+        assert!(server.economy.owns_weapon(id.as_str(), 11));
+        assert!(!server.economy.owns_weapon(id.as_str(), 22));
+        assert!(!server.economy.owns_weapon(id.as_str(), 33));
+        let rejected = read_events(&mut client, &mut server);
+        std::fs::remove_dir(&barrier).unwrap();
+        server.process_server_world_ops(ops(), Instant::now());
+        let delivered = read_events(&mut client, &mut server);
+        let saved = crate::economy::EconomyStore::load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(saved.owns_weapon(id.as_str(), 22));
+        assert!(!saved.owns_weapon(id.as_str(), 11));
+        assert_eq!(delivered, ["combat:give_weapon", "combat:remove_weapon"]);
+        assert!(
+            rejected.is_empty(),
+            "client received rolled-back changes: {rejected:?}"
+        );
+        assert!(!reply.contains("Granted"), "false success: {reply}");
     }
 
     #[test]
