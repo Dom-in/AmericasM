@@ -321,6 +321,15 @@ pub fn is_idle_server_vehicle(st: &VehicleState) -> bool {
         && st.vel.iter().map(|v| v * v).sum::<f32>() < 0.25
 }
 
+// Called inside the short grace window after a local driver leaves.
+fn hold_parked_pose(
+    live_pos: [f32; 3],
+    st: &VehicleState,
+    _local_player: Option<PlayerId>,
+) -> bool {
+    dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0
+}
+
 /// Whether a local street car stood still since the last sweep (`prev` = its spot then).
 pub fn ambient_car_stood_still(prev: Option<[f32; 3]>, pos: [f32; 3]) -> bool {
     prev.is_some_and(|p| dist_sq_3d(p, pos) <= PROMOTE_STILL_M * PROMOTE_STILL_M)
@@ -5444,7 +5453,7 @@ impl StandaloneWorldSync {
             if let Some(until) = rv.driver_exit_grace_until {
                 if now < until {
                     let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
-                    if dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0 {
+                    if hold_parked_pose(live_pos, st, local_player_id) {
                         rv.last_pos = live_pos;
                         unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
                         continue;
