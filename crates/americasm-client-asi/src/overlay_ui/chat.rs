@@ -154,7 +154,20 @@ impl StandaloneOverlayUi {
             layout.pending = 0;
         }
         let extra = if self.chat_open { 44 } else { 14 };
-        let cap = if self.chat_open { 12 } else { 6 };
+        // A wide message can wrap past six rows and hide its own sender.
+        // Expand only for the newest message, within the open history limit.
+        let cap = if self.chat_open {
+            12
+        } else {
+            layout
+                .rows
+                .iter()
+                .rev()
+                .take(12)
+                .take_while(|(index, _)| *index + 1 == self.chat_history.len())
+                .count()
+                .max(6) as i32
+        };
         let count = ((room - extra) / 20).min(cap).max(0) as usize;
         layout.scroll = layout.scroll.min(layout.rows.len().saturating_sub(count));
         let end = layout.rows.len() - layout.scroll;

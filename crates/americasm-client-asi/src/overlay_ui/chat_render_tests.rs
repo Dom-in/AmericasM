@@ -163,3 +163,24 @@ fn scrolling_remains_anchored_when_another_message_arrives() {
     ui.push_chat_line(long_line("torget"));
     assert!(frame(&mut ui, size) == reading);
 }
+
+#[test]
+fn closed_chat_shows_sender_and_tail_of_a_single_wide_message() {
+    for size in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+        let draw = |sender: &str, end: &str| {
+            let mut ui = chat_ui();
+            let body = "W".repeat(MAX_CHAT_INPUT_LEN - 1);
+            ui.push_chat_line(format!("{sender}: {body}{end}"));
+            frame(&mut ui, size)
+        };
+        let original = draw("Linn Åström", "C");
+        assert!(
+            original != draw("Maja Östman", "C"),
+            "missing sender at {size:?}"
+        );
+        assert!(
+            original != draw("Linn Åström", "A"),
+            "missing tail at {size:?}"
+        );
+    }
+}
