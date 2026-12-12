@@ -2037,6 +2037,16 @@ impl ClientTransport {
                     {
                         vehicle.model = prev.model;
                     }
+                    // Leave and movement travel independently. A later datagram
+                    // can carry a newer pose but still list a departed driver.
+                    if !self.recently_left.is_empty() {
+                        vehicle
+                            .seat_occupants
+                            .retain(|&(_, pid)| !self.recently_left.contains_key(&pid));
+                        if self.recently_left.contains_key(&vehicle.owner) {
+                            vehicle.owner = PlayerId::NONE;
+                        }
+                    }
                     self.vehicle_last_seen
                         .insert(vehicle.net_id, (server_tick, now));
                     count += 1;
@@ -2298,6 +2308,9 @@ impl ClientTransport {
                 }
             }
             ReliableMsg::OwnershipTransfer(transfer) => {
+                if self.recently_left.contains_key(&transfer.new_owner) {
+                    return;
+                }
                 if let Some(veh) = self.vehicles.get_mut(&transfer.net_id) {
                     veh.owner = transfer.new_owner;
                 }
@@ -3141,6 +3154,96 @@ mod tests {
         v.model = 5;
         assert_eq!(c.vehicles().get(&v.net_id), Some(&v));
         assert_eq!(first_seen, c.vehicle_last_seen.get(&v.net_id).copied());
+    }
+
+    #[test]
+    fn vehicle_leave_filters_late_seat_and_owner_updates_until_the_player_returns() {
+        for reason in ["routing_bucket", "quit"] {
+            let mut c = connected_client_with_peers(&[2, 3]);
+            let now = Instant::now();
+            let mut events = Vec::new();
+            let pid = PlayerId(2);
+            let mut v = VehicleState {
+                net_id: NetEntityId(19),
+                pos: [12., 10., 20.],
+                model: 65,
+                owner: pid,
+                seat_occupants: vec![(0, pid), (1, PlayerId(3))],
+                ..VehicleState::default()
+            };
+            c.handle_packet(vehicle_update(40, vec![v.clone()]), now, 2000, &mut events);
+            c.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: pid,
+                    reason: reason.into(),
+                },
+                now,
+                2001,
+                &mut events,
+            );
+            v.pos[0] += 0.5;
+            c.handle_packet(vehicle_update(41, vec![v.clone()]), now, 2050, &mut events);
+            let parked = &c.vehicles()[&v.net_id];
+            assert_eq!(
+                parked.seat_occupants,
+                vec![(1, PlayerId(3))],
+                "old driver returned after {reason}"
+            );
+            assert_eq!(parked.owner, PlayerId::NONE);
+            assert_eq!(parked.pos, v.pos);
+            c.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id: pid,
+                        nickname: "Back".into(),
+                        ped_model: 123,
+                    },
+                },
+                now,
+                2090,
+                &mut events,
+            );
+            c.handle_packet(vehicle_update(42, vec![v.clone()]), now, 2120, &mut events);
+            assert_eq!(c.vehicles()[&v.net_id], v);
+        }
+    }
+
+    #[test]
+    fn vehicle_leave_ignores_a_stale_ownership_transfer_to_an_absent_driver() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let v = VehicleState {
+            net_id: NetEntityId(19),
+            pos: [12., 10., 20.],
+            model: 65,
+            owner: PlayerId(3),
+            ..VehicleState::default()
+        };
+        c.handle_packet(vehicle_update(40, vec![v.clone()]), now, 2000, &mut events);
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "quit".into(),
+            },
+            now,
+            2001,
+            &mut events,
+        );
+        c.drain_world_events();
+        c.handle_reliable(
+            ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                net_id: v.net_id,
+                old_owner: PlayerId(3),
+                new_owner: PlayerId(2),
+                reason: "driver_seat_handoff".into(),
+            }),
+            now,
+            2010,
+            &mut events,
+        );
+        assert_eq!(c.vehicles()[&v.net_id].owner, PlayerId(3));
+        assert!(c.drain_world_events().is_empty());
     }
 
     #[test]
