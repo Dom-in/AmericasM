@@ -843,3 +843,163 @@ fn unavailable_native_tasks_do_not_drop_placed_strides() {
     };
     assert!((p[0] - 0.2145).abs() < 0.001);
 }
+
+#[test]
+fn braking_does_not_restart_the_legs_or_drag_the_avatar_out_of_place() {
+    // Measured horizontal root motion after StopAt on a real remote avatar.
+    let mut st = RemotePedLocoState::default();
+    let start = Instant::now();
+    let dt = 1. / 30.;
+    let mut shown = [0., 0., 4.];
+    let mut peak = 0_f32;
+    let mut starts = 0;
+    for i in 0..55 {
+        let residual = match i {
+            0 => 0.,
+            1..=16 => -0.045,
+            17..=26 => -0.038,
+            _ => 0.,
+        };
+        let engine = [shown[0] + residual, 0., 4.];
+        let vel = if i == 0 { [-6.5, 0., 0.] } else { [0.; 3] };
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            engine,
+            0.,
+            [0., 0., 4.],
+            0.,
+            vel,
+            dt,
+            false,
+            start + Duration::from_secs_f32(i as f32 * dt),
+        );
+        if i > 0 && matches!(cmd, LocomotionCommand::GoToPoint { .. }) {
+            starts += 1;
+        }
+        shown = match cmd {
+            LocomotionCommand::GoToPoint { damped_pos, .. }
+            | LocomotionCommand::HoldNativeTask { damped_pos, .. } => damped_pos.unwrap_or(engine),
+            LocomotionCommand::HardSnap { .. } => panic!("a stop cannot teleport"),
+            _ => engine,
+        };
+        if let Some([x, y]) = st.settling_xy() {
+            shown[..2].copy_from_slice(&[x, y]);
+        }
+        peak = peak.max(shown[0].abs());
+    }
+    println!(
+        "after braking: peak {peak:.3} m, restarts {starts}, final {:.3} m",
+        shown[0]
+    );
+    assert!(peak < 0.05 && shown[0].abs() < 0.02);
+    assert_eq!(starts, 0);
+    assert_eq!(st.settling_xy(), None, "do not keep pinning idle bodies");
+}
+
+#[test]
+fn one_missing_stride_does_not_pull_a_runner_back_while_clearing_the_task() {
+    // 35.265 s of rough4: one projected pose 9 cm behind the last shown
+    // position, and 4 cm of engine travel against the direction of motion.
+    let mut st = RemotePedLocoState::default();
+    let start = Instant::now();
+    let at = |i: u64| start + Duration::from_millis(i * 33);
+    let _ = plan_remote_ped_locomotion(
+        &mut st,
+        [0.; 3],
+        0.,
+        [0.; 3],
+        0.,
+        [4.37, 0., 0.],
+        0.033,
+        false,
+        at(0),
+    );
+    let cmd = plan_remote_ped_locomotion(
+        &mut st,
+        [-0.041, 0., 0.],
+        0.,
+        [-0.089, 0., 0.],
+        0.,
+        [0.; 3],
+        0.033,
+        false,
+        at(1),
+    );
+    assert!(matches!(cmd, LocomotionCommand::StopAt { .. }));
+    let shown = st.settling_xy().unwrap_or([-0.041, 0.]);
+    assert!((0.0..0.01).contains(&shown[0]), "backwards {shown:?}");
+    let _ = plan_remote_ped_locomotion(
+        &mut st,
+        [0.; 3],
+        0.,
+        [0.52, 0., 0.],
+        0.,
+        [6.42, 0., 0.],
+        0.033,
+        false,
+        at(2),
+    );
+    assert_eq!(st.settling_xy(), None);
+}
+
+#[test]
+fn braking_yields_to_obstacles_and_clears_on_warps() {
+    let now = Instant::now();
+    for reset in [false, true] {
+        let mut st = RemotePedLocoState::default();
+        for (frame, (x, speed)) in [(0.0, 6.5), (0.04, 0.), (0.32, 0.)].into_iter().enumerate() {
+            let at = now + Duration::from_millis(frame as u64 * 33);
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                [x, 0., 0.],
+                0.,
+                [0.; 3],
+                0.,
+                [speed, 0., 0.],
+                0.033,
+                reset && frame == 2,
+                at,
+            );
+            if frame == 1 {
+                assert!(st.settling_xy().is_some());
+            }
+            if frame == 2 {
+                assert_eq!(matches!(cmd, LocomotionCommand::HardSnap { .. }), reset);
+                assert!(st.settling_xy().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_stop_behind_a_projected_step_settles_without_a_reverse_walk() {
+    for fps in [21, 30, 60, 120] {
+        let mut st = RemotePedLocoState::default();
+        let now = Instant::now();
+        let dt = 1. / fps as f32;
+        let mut shown = [0.; 3];
+        for i in 0..fps {
+            let moving = i == 0;
+            let target = if moving { [0.; 3] } else { [-0.22, 0., 0.] };
+            let speed = if moving { 6.5 } else { 0. };
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                shown,
+                0.,
+                target,
+                0.,
+                [speed, 0., 0.],
+                dt,
+                false,
+                now + Duration::from_secs_f32(i as f32 * dt),
+            );
+            if !moving {
+                assert!(!matches!(cmd, LocomotionCommand::GoToPoint { .. }));
+                let xy = st.settling_xy().unwrap();
+                assert!((xy[0] - shown[0]).abs() <= 3.25 * dt + 0.001);
+                shown[..2].copy_from_slice(&xy);
+            }
+        }
+        assert!((shown[0] + 0.22).abs() < 0.005);
+    }
+}

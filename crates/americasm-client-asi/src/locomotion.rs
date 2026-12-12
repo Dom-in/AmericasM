@@ -266,6 +266,46 @@ impl MovingSample {
     }
 }
 
+/// A cleared move task can keep walking for several frames. Settle only
+/// that last stride and yield if physics holds the body against a surface.
+#[derive(Clone, Copy, Debug)]
+struct BrakingPose {
+    shown: [f32; 2],
+    started: Instant,
+    hold_backstep: bool,
+}
+
+impl BrakingPose {
+    fn new(step: MovingSample, target: [f32; 3], now: Instant) -> Self {
+        let [x, y] = step.shown;
+        let [vx, vy] = step.velocity;
+        Self {
+            shown: step.shown,
+            started: now,
+            hold_backstep: (target[0] - x) * vx + (target[1] - y) * vy < 0.0,
+        }
+    }
+
+    fn settle(mut self, engine: [f32; 3], target: [f32; 3], dt: f32, now: Instant) -> Option<Self> {
+        let age = now.saturating_duration_since(self.started);
+        let engine_step = (engine[0] - self.shown[0]).hypot(engine[1] - self.shown[1]);
+        if age >= Duration::from_secs(1)
+            || engine_step > (0.02 + LOCO_NEAR_CATCHUP_MPS * dt).min(0.18)
+        {
+            return None;
+        }
+        // A projected stride can be one relay horizon ahead of the stop.
+        // Leave the feet planted while a short, contrary correction settles.
+        if !self.hold_backstep
+            || age >= Duration::from_millis(americasm_proto::MAX_RELAY_EXTRAPOLATION_MS)
+        {
+            let [x, y, _] = MovingSample::follow(self.shown, target, [0.; 2], dt);
+            self.shown = [x, y];
+        }
+        Some(self)
+    }
+}
+
 /// Per-avatar native locomotion state.
 #[derive(Clone, Debug, Default)]
 pub struct RemotePedLocoState {
@@ -282,6 +322,7 @@ pub struct RemotePedLocoState {
     pub track_vel_xy: [f32; 2],
     pub active_move_task: bool,
     moving: Option<MovingSample>,
+    braking: Option<BrakingPose>,
     /// Turn tasks given since the standing ped last faced the right way.
     pub turn_tries: u8,
 }
@@ -302,6 +343,7 @@ impl RemotePedLocoState {
         self.last_gait = GaitTier::Idle;
         self.track_vel_xy = [0.0; 2];
         self.moving = None;
+        self.braking = None;
         self.active_move_task = false;
         self.turn_tries = 0;
     }
@@ -309,6 +351,11 @@ impl RemotePedLocoState {
     /// One authoritative turn step, only for a diverging native task.
     pub fn moving_heading_step(&self) -> Option<f32> {
         self.moving.and_then(|sample| sample.steered)
+    }
+
+    /// Horizontal position while native root motion is winding down.
+    pub fn settling_xy(&self) -> Option<[f32; 2]> {
+        self.braking.map(|pose| pose.shown)
     }
 
     pub fn rollback_failed_move_task(&mut self) {
@@ -593,6 +640,7 @@ pub fn plan_remote_ped_locomotion(
     // Keep the shortest turn, but do not accumulate full turns in the
     // native motion packet when a runner circles the observer.
     let smooth_hdg = angle_delta_rad(slerp_heading(state.smoothed_heading, target_hdg, dt_s), 0.0);
+    let braking = state.braking.take();
     let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
         // Only use the live engine position to start tracking. Switching back to
         // it during a correction can keep an avatar behind a runner indefinitely.
@@ -612,7 +660,10 @@ pub fn plan_remote_ped_locomotion(
         state.track_vel_xy = [vx, vy];
         (Some(shown), Some([vx, vy]), horiz_speed)
     } else if horiz_drift_sq < LOCO_SETTLE_DIST_SQ {
-        // Leave an idle ped where the engine holds it against a wall or stair.
+        state.braking = previous
+            .map(|step| BrakingPose::new(step, target_pos, now))
+            .or(braking)
+            .and_then(|pose| pose.settle(engine_pos, target_pos, dt, now));
         state.track_vel_xy = [0.0; 2];
         (None, None, horiz_speed)
     } else {

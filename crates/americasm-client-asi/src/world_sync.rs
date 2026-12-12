@@ -4919,15 +4919,27 @@ impl StandaloneWorldSync {
                     }
                 }
             }
-            // Standing tasks may not write a position. Cover a jump in place or
-            // a single ledge correction, skipping any height already applied.
-            if (height_action == PedHeightAction::Place || jump_z.is_some())
+            // Combine the last bit of braking with a jump in place or
+            // a ledge correction. Do not write Z solely to stop a stride.
+            let braking = av.loco.settling_xy();
+            let adjust_height = height_action == PedHeightAction::Place || jump_z.is_some();
+            if (braking.is_some() || adjust_height)
                 && let Some(now_pos) = read_entity_pos(av.ped_ptr)
-                && (now_pos[2] - final_z).abs() > PED_HEIGHT_WRITE_EPS_M
             {
-                let pos = [now_pos[0], now_pos[1], final_z];
-                unsafe { engine_set_ped_pos(base, ws, av.ped_ptr, pos, false, false) };
-                av.last_pos = pos;
+                let mut pos = now_pos;
+                if let Some([x, y]) = braking
+                    && (x - now_pos[0]).hypot(y - now_pos[1]) > 0.005
+                {
+                    pos[0] = x;
+                    pos[1] = y;
+                }
+                if adjust_height && (now_pos[2] - final_z).abs() > PED_HEIGHT_WRITE_EPS_M {
+                    pos[2] = final_z;
+                }
+                if pos != now_pos {
+                    unsafe { engine_set_ped_pos(base, ws, av.ped_ptr, pos, false, false) };
+                    av.last_pos = pos;
+                }
             }
         }
     }
