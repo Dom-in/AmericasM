@@ -1578,6 +1578,13 @@ impl SeatTry {
         local_seat: Option<(usize, i8)>,
         vehicles: &HashMap<NetEntityId, RemoteVehicle>,
     ) -> bool {
+        // F can transiently give the local ped the seat another peer holds.
+        // Wait for the local seat change before asking the engine to put the
+        // remote ped back. Both warps can otherwise run in the same frame.
+        let (_, seat, car) = self.target;
+        if local_seat == Some((car, seat)) {
+            return true;
+        }
         // A warp first reads the car the ped is leaving. Never use an
         // untracked remote car for that operation.
         matches!(before, PedSeatState::InVehicle { veh, .. }
@@ -4592,7 +4599,8 @@ impl StandaloneWorldSync {
                                 .record(av.ped_ptr, veh_ptr, self.tick_counter, now);
                         }
                         let after = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
-                        let seated = matches!(after, PedSeatState::InVehicle { veh, .. }
+                        let seated = !blocked
+                            && matches!(after, PedSeatState::InVehicle { veh, .. }
                             if veh == veh_ptr);
                         let attempt = t.tries.saturating_add(1);
                         if seated || should_log_seat_attempt(attempt) {
@@ -12267,6 +12275,29 @@ mod layout_tests {
         assert!(retry.blocked(leaving, Some((0x400000, 1)), &vehicles));
         assert!(!retry.blocked(leaving, Some((0x200000, 1)), &vehicles));
         assert!(!retry.blocked(PedSeatState::OnFoot, Some((0x100000, 1)), &vehicles));
+    }
+
+    #[test]
+    fn seat_warp_waits_for_the_local_player_to_clear_that_exact_seat() {
+        let vehicles = HashMap::new();
+        let car = 0x100000;
+        for seat in [0_i8, 1, 3] {
+            let retry = SeatTry::new((NetEntityId(77), seat, car), Instant::now());
+            let taken = Some((car, seat));
+            assert!(retry.blocked(PedSeatState::OnFoot, taken, &vehicles));
+            assert!(retry.blocked(
+                PedSeatState::InVehicle {
+                    veh: car,
+                    comp: 0x130000
+                },
+                taken,
+                &vehicles
+            ));
+            // Same car in another seat or the same seat in a different car is fine.
+            assert!(!retry.blocked(PedSeatState::OnFoot, Some((car, seat + 1)), &vehicles));
+            assert!(!retry.blocked(PedSeatState::OnFoot, Some((0x200000, seat)), &vehicles));
+            assert!(!retry.blocked(PedSeatState::OnFoot, None, &vehicles));
+        }
     }
 
     #[test]
