@@ -92,6 +92,16 @@ OnTick(function(_dtMs)
     refreshDownedCountdown()
 end)
 
+local function clearDistress(pid)
+    local blip = distressBlips[pid]
+    if blip then
+        blip:remove()
+        distressBlips[pid] = nil
+    end
+end
+
+RegisterNetEvent("cta:death:clearDistress", clearDistress)
+
 RegisterNetEvent("cta:death:emsDistress", function(info)
     if type(info) ~= "table" or not info.patientId then
         return
@@ -101,9 +111,7 @@ RegisterNetEvent("cta:death:emsDistress", function(info)
         return
     end
     if type(lib) == "table" and type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-        if distressBlips[pid] ~= nil then
-            pcall(function() distressBlips[pid]:remove() end)
-        end
+        clearDistress(pid)
         distressBlips[pid] = lib.blips.add({
             x = info.x,
             y = info.y,

@@ -55,7 +55,24 @@ end
 -- A permission lookup crosses resource VMs and can query persistence on first use.
 -- Share it across simultaneous patients, but never cache a grant across ticks.
 local pendingDistress = {} -- [responderId][patientId] = alert
-local function cancelDistress(pid)
+local activeDistress = {} -- [responderId][patientId] = true after delivery
+local pendingClears = {} -- [responderId][patientId] = true until sent
+local function cancelDistress(pid, dropped)
+    local entry = downedPlayers[pid]
+    if entry and entry.alerted and not dropped then
+        TriggerClientEvent("cta:death:clearDistress", pid, pid)
+    end
+    for responder, patients in pairs(activeDistress) do
+        if patients[pid] then
+            patients[pid] = nil
+            if next(patients) == nil then
+                activeDistress[responder] = nil
+            end
+            local clears = pendingClears[responder] or {}
+            clears[pid] = true
+            pendingClears[responder] = clears
+        end
+    end
     for responder, patients in pairs(pendingDistress) do
         patients[pid] = nil
         if next(patients) == nil then
@@ -66,6 +83,18 @@ end
 
 local function dispatchDistress()
     local checked, sent = 0, 0
+    -- Clear old markers before any new alerts for a reused patient ID on the same ordered lane.
+    for responder, patients in pairs(pendingClears) do
+        for pid in pairs(patients) do
+            if sent == 16 then
+                return
+            end
+            TriggerClientEvent("cta:death:clearDistress", responder, pid)
+            patients[pid] = nil
+            sent = sent + 1
+        end
+        pendingClears[responder] = nil
+    end
     for responder, patients in pairs(pendingDistress) do
         if checked == 8 or sent == 16 then
             break
@@ -77,6 +106,9 @@ local function dispatchDistress()
                     return -- leave the rest queued and recheck this responder next tick
                 end
                 TriggerClientEvent("cta:death:emsDistress", responder, distress)
+                local active = activeDistress[responder] or {}
+                active[pid] = true
+                activeDistress[responder] = active
                 patients[pid] = nil
                 sent = sent + 1
             end
@@ -187,6 +219,7 @@ local function markPlayerDowned(playerId, x, y, z)
             hospitalLabel = hospital.label,
         }
         TriggerClientEvent("cta:death:emsDistress", pid, distress)
+        entry.alerted = true
         for _, rawTarget in ipairs(GetPlayers()) do
             local target = parsePlayerId(rawTarget)
             if target and target ~= pid then
@@ -283,6 +316,7 @@ end)
 
 OnTick(function(_dtMs)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
+        dispatchDistress()
         return
     end
     local now = os.time()
@@ -309,13 +343,17 @@ AddEventHandler("onResourceStop", function(resName)
     end
     downedPlayers = {}
     pendingDistress = {}
+    activeDistress = {}
+    pendingClears = {}
 end)
 
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
         pendingDistress[pid] = nil
-        cancelDistress(pid)
+        activeDistress[pid] = nil
+        pendingClears[pid] = nil
+        cancelDistress(pid, true)
         downedPlayers[pid] = nil
     end
 end)

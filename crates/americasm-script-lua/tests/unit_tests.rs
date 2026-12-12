@@ -5357,3 +5357,140 @@ fn death_ems_duplicate_report_does_not_repeat_alerts_before_revive() {
     .unwrap();
     assert_eq!(report(&mut rt), [1, 64]);
 }
+
+#[test]
+fn death_ems_removes_only_the_resolved_patients_markers() {
+    let (mut server, host) = ems_session();
+    ems_group(&mut server, &host, 64, "ems");
+    let mut clients = [1, 64].map(|id| {
+        let local = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+        load_real_server_resources(
+            &mut rt,
+            &local,
+            &["americasm-lib", "americasm-death-respawn"],
+        );
+        (PlayerId(id), rt, local)
+    });
+    let mut deliver = || {
+        for event in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = event
+                && name.starts_with("cta:death:")
+            {
+                let EventTarget::Player(pid) = target else {
+                    panic!("medical events must be private: {name}");
+                };
+                if let Some((_, rt, local)) = clients.iter_mut().find(|(id, ..)| *id == pid) {
+                    rt.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: Some(PlayerId::SERVER),
+                            args,
+                        },
+                        local,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        clients.each_ref().map(|(_, _, local)| {
+            let mut labels: Vec<_> = local
+                .blips()
+                .into_iter()
+                .filter_map(|b| b.label.strip_prefix("EMS Distress #").map(str::to_owned))
+                .collect();
+            labels.sort();
+            labels
+        })
+    };
+    ems_death(&mut server, &host, 1);
+    ems_death(&mut server, &host, 2);
+    for _ in 0..10 {
+        server.tick(40, &host).unwrap();
+    }
+    assert_eq!(deliver(), [vec!["1"], vec!["1", "2"]]);
+    server
+        .call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+    // The patient clears immediately. Responder work shares the per-tick alert budget.
+    assert!(deliver()[0].is_empty());
+    server.tick(40, &host).unwrap();
+    assert_eq!(deliver(), [vec![], vec!["2"]]);
+    server
+        .call_export(
+            "americasm-death-respawn",
+            "RespawnPlayer",
+            vec![ScriptValue::Int(2), ScriptValue::Bool(true)],
+            &host,
+        )
+        .unwrap();
+    server.tick(40, &host).unwrap();
+    assert!(deliver().iter().all(Vec::is_empty));
+}
+
+#[test]
+fn death_ems_bounds_cleanup_and_preserves_a_reused_patients_new_alert() {
+    let (mut rt, host) = ems_session();
+    for player in 3..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host).len(), 63);
+    for id in [1, 64] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".into(),
+                source: None,
+                args: vec![ScriptValue::Int(id)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    // Both slots return while old cleanup is pending. The new responder never saw the old marker.
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    assert_eq!(distress_targets(&host), [1]);
+    let mut cleared = Vec::new();
+    let mut alerted = Vec::new();
+    for _ in 0..16 {
+        rt.tick(40, &host).unwrap();
+        let mut sent = 0;
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = ev
+                && name.starts_with("cta:death:")
+            {
+                let EventTarget::Player(pid) = target else {
+                    panic!("unexpected broadcast: {name}");
+                };
+                sent += 1;
+                match name.as_str() {
+                    "cta:death:clearDistress" => {
+                        assert_eq!(args, [ScriptValue::Int(1)]);
+                        assert!(!alerted.contains(&pid.0), "late clear for {pid:?}");
+                        cleared.push(pid.0);
+                    }
+                    "cta:death:emsDistress" => alerted.push(pid.0),
+                    _ => panic!("unexpected medical event: {name}"),
+                }
+            }
+        }
+        assert!(sent <= 16, "{sent} medical messages in one tick");
+    }
+    cleared.sort_unstable();
+    alerted.sort_unstable();
+    assert_eq!(cleared, (3..=63).collect::<Vec<_>>());
+    assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
+}
