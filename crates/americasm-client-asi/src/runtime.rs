@@ -1852,12 +1852,18 @@ impl AsiRuntime {
         now: Instant,
     ) -> LocalVehicleReport {
         let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
-        if in_veh && state.seat_idx > 0 {
+        // Pressing F can place us in another player's driver seat before
+        // the engine moves us to a free passenger seat. The driver alone
+        // should publish car transforms, including the final parking report.
+        let yielding = self
+            .seat_yield
+            .is_some_and(|y| local_veh_ptr == Some(y.veh) && state.seat_idx == y.seat);
+        if in_veh && (state.seat_idx > 0 || yielding) {
             if let Some(nid) = synced_ptr_nid {
                 state.veh_net_id = nid;
             }
-            // Passenger (`seat_idx > 0`) MUST NOT transmit driver vehicle transform overrides.
             self.local_driven_veh = None;
+            self.local_veh_motion = None;
             LocalVehicleReport::Skip
         } else if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
             // Check if player just entered an already-synced server parked vehicle first!
@@ -1880,7 +1886,11 @@ impl AsiRuntime {
             let cur_ptr = local_veh_ptr.unwrap_or(0);
             let veh_net_id: NetEntityId;
             let should_send = match &mut self.local_driven_veh {
-                Some((m, nid, last_create, ptr)) if *m == state.veh_model && *ptr == cur_ptr => {
+                Some((m, nid, last_create, ptr))
+                    if *m == state.veh_model
+                        && *ptr == cur_ptr
+                        && (!nid.is_valid() || synced_ptr_nid.is_none_or(|id| id == *nid)) =>
+                {
                     if !nid.is_valid()
                         && let Some(found) = existing_owned
                     {
@@ -1898,6 +1908,7 @@ impl AsiRuntime {
                     }
                 }
                 _ => {
+                    self.local_veh_motion = None;
                     let nid = existing_owned.unwrap_or(NetEntityId::NONE);
                     veh_net_id = nid;
                     self.local_driven_veh = Some((state.veh_model, nid, now, cur_ptr));
@@ -8499,6 +8510,93 @@ mod tests {
         assert_eq!(state.veh_net_id, id);
         state.flags = 0;
         assert_eq!(report(&mut state, None, 3120), LocalVehicleReport::Park);
+    }
+
+    #[test]
+    fn vehicle_report_does_not_drive_or_park_through_another_players_seat() {
+        let now = Instant::now();
+        for gave_up in [false, true] {
+            let mut rt = runtime_with_a_driver();
+            rt.seat_yield.as_mut().unwrap().gave_up = gave_up;
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                veh_model: 0x2134,
+                seat_idx: 0,
+                ..PlayerState::default()
+            };
+            let car = NetEntityId(19);
+            let report =
+                rt.prepare_vehicle_send(&mut state, Some(0x5080), Some(car), PlayerId(2), now);
+            assert_eq!(report, LocalVehicleReport::Skip);
+            assert!(rt.local_driven_veh.is_none());
+            assert!(rt.local_veh_motion.is_none());
+            assert!(rt.take_parked_vehicle(PlayerId(2)).is_none());
+            // The other driver actually left while we waited. The next frame is valid.
+            rt.seat_yield = None;
+            assert_eq!(
+                rt.prepare_vehicle_send(
+                    &mut state,
+                    Some(0x5080),
+                    Some(car),
+                    PlayerId(2),
+                    now + Duration::from_millis(40)
+                ),
+                LocalVehicleReport::Drive {
+                    veh_net_id: car,
+                    cur_ptr: 0x5080
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_report_clears_the_driver_sample_when_moving_to_a_passenger_seat() {
+        let mut rt = runtime_with_a_driver();
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 1,
+            ..PlayerState::default()
+        };
+        let car = NetEntityId(19);
+        let report = rt.prepare_vehicle_send(
+            &mut state,
+            Some(0x5080),
+            Some(car),
+            PlayerId(2),
+            Instant::now(),
+        );
+        assert_eq!(report, LocalVehicleReport::Skip);
+        assert!(rt.local_veh_motion.is_none());
+        assert_eq!(state.veh_net_id, car);
+    }
+
+    #[test]
+    fn vehicle_report_changes_ids_and_resets_velocity_when_a_vehicle_slot_is_rebound() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let replacement = NetEntityId(35);
+        assert_eq!(
+            rt.prepare_vehicle_send(
+                &mut state,
+                Some(0x5080),
+                Some(replacement),
+                PlayerId(2),
+                Instant::now()
+            ),
+            LocalVehicleReport::Drive {
+                veh_net_id: replacement,
+                cur_ptr: 0x5080
+            }
+        );
+        assert_eq!(state.veh_net_id, replacement);
+        assert!(rt.local_veh_motion.is_none());
     }
 
     #[test]
