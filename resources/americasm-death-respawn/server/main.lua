@@ -59,7 +59,7 @@ local activeDistress = {} -- [responderId][patientId] = true after delivery
 local pendingClears = {} -- [responderId][patientId] = true until sent
 local function cancelDistress(pid, dropped)
     local entry = downedPlayers[pid]
-    if entry and entry.alerted and not dropped then
+    if entry and entry.distressBucket ~= nil and not dropped then
         TriggerClientEvent("cta:death:clearDistress", pid, pid)
     end
     for responder, patients in pairs(activeDistress) do
@@ -82,35 +82,49 @@ local function cancelDistress(pid, dropped)
 end
 
 local function dispatchDistress()
-    local checked, sent = 0, 0
+    local checked, processed = 0, 0
     -- Clear old markers before any new alerts for a reused patient ID on the same ordered lane.
     for responder, patients in pairs(pendingClears) do
         for pid in pairs(patients) do
-            if sent == 16 then
+            if processed == 16 then
                 return
             end
             TriggerClientEvent("cta:death:clearDistress", responder, pid)
             patients[pid] = nil
-            sent = sent + 1
+            processed = processed + 1
         end
         pendingClears[responder] = nil
     end
+    if next(pendingDistress) == nil or processed == 16 then
+        return
+    end
+    -- Read each player from the local routing snapshot at most once this tick.
+    local buckets = {}
+    local function currentBucket(pid)
+        buckets[pid] = buckets[pid] or GetPlayerRoutingBucket(pid)
+        return buckets[pid]
+    end
     for responder, patients in pairs(pendingDistress) do
-        if checked == 8 or sent == 16 then
+        if checked == 8 or processed == 16 then
             break
         end
         checked = checked + 1
         if hasMedicalPermission(responder) then
+            local bucket = currentBucket(responder)
             for pid, distress in pairs(patients) do
-                if sent == 16 then
+                if processed == 16 then
                     return -- leave the rest queued and recheck this responder next tick
                 end
-                TriggerClientEvent("cta:death:emsDistress", responder, distress)
-                local active = activeDistress[responder] or {}
-                active[pid] = true
-                activeDistress[responder] = active
+                -- Coordinates belong to the original world even if both players moved together.
+                local entry = downedPlayers[pid]
+                if entry and entry.distressBucket == bucket and currentBucket(pid) == bucket then
+                    TriggerClientEvent("cta:death:emsDistress", responder, distress)
+                    local active = activeDistress[responder] or {}
+                    active[pid] = true
+                    activeDistress[responder] = active
+                end
                 patients[pid] = nil
-                sent = sent + 1
+                processed = processed + 1
             end
         end
         pendingDistress[responder] = nil
@@ -219,7 +233,7 @@ local function markPlayerDowned(playerId, x, y, z)
             hospitalLabel = hospital.label,
         }
         TriggerClientEvent("cta:death:emsDistress", pid, distress)
-        entry.alerted = true
+        entry.distressBucket = GetPlayerRoutingBucket(pid)
         for _, rawTarget in ipairs(GetPlayers()) do
             local target = parsePlayerId(rawTarget)
             if target and target ~= pid then

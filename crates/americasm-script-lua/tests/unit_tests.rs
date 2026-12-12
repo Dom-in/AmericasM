@@ -5494,3 +5494,47 @@ fn death_ems_bounds_cleanup_and_preserves_a_reused_patients_new_alert() {
     assert_eq!(cleared, (3..=63).collect::<Vec<_>>());
     assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
 }
+
+#[test]
+fn death_ems_coordinates_stay_in_the_patients_original_routing_bucket() {
+    let (mut rt, host) = ems_session();
+    for player in 61..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    let mut buckets = [
+        (PlayerId(1), 9),
+        (PlayerId(2), 9),
+        (PlayerId(61), 9),
+        (PlayerId(62), 9),
+        (PlayerId(63), 12),
+    ];
+    rt.sync_routing_buckets(buckets.into());
+    ems_death(&mut rt, &host, 1);
+    ems_death(&mut rt, &host, 2);
+    assert_eq!(distress_targets(&host), [1, 2]);
+    // The second patient and one responder switch worlds before the first dispatch.
+    // Even in their new shared world, the old coordinates belong to world 9.
+    buckets[1].1 = 12;
+    buckets[3].1 = 12;
+    rt.sync_routing_buckets(buckets.into());
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    let mut delivered = Vec::new();
+    for event in host.drain_outbound_events() {
+        if let OutboundEvent::Client {
+            target, name, args, ..
+        } = event
+            && name == "cta:death:emsDistress"
+        {
+            let [ScriptValue::Map(info)] = args.as_slice() else {
+                panic!("unexpected distress payload: {args:?}");
+            };
+            delivered.push((target, info["patientId"].clone()));
+        }
+    }
+    assert_eq!(
+        delivered,
+        [(EventTarget::Player(PlayerId(61)), ScriptValue::Int(1))]
+    );
+}
