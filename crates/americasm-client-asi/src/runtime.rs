@@ -1777,6 +1777,25 @@ impl AsiRuntime {
         false
     }
 
+    fn should_revive_settled_body(&mut self, now: Instant, dead_now: bool) -> bool {
+        if dead_now && self.engine_alive_since.take().is_some() {
+            // The game briefly brought us back. Wait out this new death too.
+            self.engine_dead_since = Some(now);
+        }
+        dead_now
+            && self.engine_death_revives < ENGINE_DEATH_MAX_REVIVES
+            && self
+                .engine_dead_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= ENGINE_DEATH_SETTLE)
+    }
+
+    fn needs_downed_ragdoll(&self, now: Instant) -> bool {
+        self.downed_anchor.is_none()
+            && self
+                .downed_ragdoll_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_RAGDOLL_RENEW)
+    }
+
     fn reset_downed_timers(&mut self) {
         self.local_engine_dead = false;
         self.engine_dead_since = None;
@@ -5255,13 +5274,12 @@ fn run_script_tick_inner(paused: bool) {
         // player stays on the floor until the respawn (12:49Z: straight to the hospital with no
         // death to see). Not sooner: touching the body while the engine's death ran crashed the
         // game twice (03:35Z, 11:48Z).
-        if hold_downed
+        let still_dead = hold_downed
             && rt.local_engine_dead
-            && rt.engine_death_revives < ENGINE_DEATH_MAX_REVIVES
-            && rt
-                .engine_dead_since
-                .is_some_and(|t| now.saturating_duration_since(t) >= ENGINE_DEATH_SETTLE)
-        {
+            && unsafe {
+                engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
+            };
+        if hold_downed && rt.local_engine_dead && rt.should_revive_settled_body(now, still_dead) {
             rt.engine_death_revives += 1;
             rt.engine_dead_since = None;
             let revived = unsafe {
@@ -5316,43 +5334,32 @@ fn run_script_tick_inner(paused: bool) {
         // The game brought the engine-dead downed body back by itself: in 1.2.0 the player then
         // walked and shot while the server still had them downed (13:38:37Z, after the third
         // revive). Once it has stayed alive for a moment, hold it down again like a server kill.
-        if hold_downed && rt.local_engine_dead {
-            let dead_now = unsafe {
-                engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
-            };
-            if dead_now {
+        if hold_downed && rt.local_engine_dead && !still_dead {
+            let since = *rt.engine_alive_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ENGINE_SELF_REVIVE_CONFIRM {
                 rt.engine_alive_since = None;
-            } else {
-                let since = *rt.engine_alive_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= ENGINE_SELF_REVIVE_CONFIRM {
-                    rt.engine_alive_since = None;
-                    unsafe {
-                        let _ = engine_set_ped_downed(
-                            title.base,
-                            &title.combat_veh_sync,
-                            local_ped,
-                            true,
-                        );
-                        let _ = engine_set_ped_health(
-                            title.base,
-                            &title.combat_veh_sync,
-                            local_ped,
-                            0.0,
-                            true,
-                        );
-                    }
-                    rt.band_guard_ped = 0;
-                    rt.local_engine_dead = false;
-                    rt.engine_dead_since = None;
-                    rt.downed_ragdoll_at = None;
-                    rt.downed_walk_since = None;
-                    rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
-                    rt.dead_threshold_at = None;
-                    crate::diag_log::log(
-                        "engine_self_revive_downed",
-                        &format!("held down again revives={}", rt.engine_death_revives),
+                unsafe {
+                    let _ =
+                        engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, true);
+                    let _ = engine_set_ped_health(
+                        title.base,
+                        &title.combat_veh_sync,
+                        local_ped,
+                        0.0,
+                        true,
                     );
                 }
+                rt.band_guard_ped = 0;
+                rt.local_engine_dead = false;
+                rt.engine_dead_since = None;
+                rt.downed_ragdoll_at = None;
+                rt.downed_walk_since = None;
+                rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
+                rt.dead_threshold_at = None;
+                crate::diag_log::log(
+                    "engine_self_revive_downed",
+                    &format!("held down again revives={}", rt.engine_death_revives),
+                );
             }
         }
         if hold_downed
@@ -5417,9 +5424,7 @@ fn run_script_tick_inner(paused: bool) {
             && !rt.local_engine_dead
             && let Some(ref lp) = local_state
         {
-            let renew = rt
-                .downed_ragdoll_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_RAGDOLL_RENEW);
+            let renew = rt.needs_downed_ragdoll(now);
             let ragdolled = renew
                 && read_u32_safe(local_ped + ENTITY_HANDLE_OFF).is_some_and(|h| unsafe {
                     crate::world_sync::engine_request_ped_ragdoll(
@@ -8337,6 +8342,50 @@ mod tests {
         rt.end_session_state();
         assert!(rt.foot_anchor.is_none());
         assert!(!rt.foot_blocked_logged);
+    }
+
+    #[test]
+    fn downed_hold_never_revives_a_body_that_is_already_back_up() {
+        let start = Instant::now();
+        let now = start + ENGINE_DEATH_SETTLE;
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.engine_dead_since = Some(start);
+        assert!(rt.should_revive_settled_body(now, true));
+        assert!(!rt.should_revive_settled_body(now, false));
+        assert!(!rt.should_revive_settled_body(now - Duration::from_millis(1), true));
+        rt.engine_death_revives = ENGINE_DEATH_MAX_REVIVES;
+        assert!(!rt.should_revive_settled_body(now, true));
+    }
+
+    #[test]
+    fn downed_hold_requires_a_full_settle_interval_after_a_second_death() {
+        let start = Instant::now();
+        let now = start + ENGINE_DEATH_SETTLE;
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.engine_dead_since = Some(start);
+        rt.engine_alive_since = Some(now - Duration::from_millis(50));
+        assert!(!rt.should_revive_settled_body(now, true));
+        assert!(rt.engine_alive_since.is_none());
+        assert_eq!(rt.engine_dead_since, Some(now));
+        assert!(rt.should_revive_settled_body(now + ENGINE_DEATH_SETTLE, true));
+    }
+
+    #[test]
+    fn downed_hold_does_not_stack_a_ragdoll_on_a_frozen_body() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        assert!(rt.needs_downed_ragdoll(now));
+        rt.downed_ragdoll_at = Some(now);
+        assert!(!rt.needs_downed_ragdoll(now));
+        assert!(rt.needs_downed_ragdoll(now + DOWNED_RAGDOLL_RENEW));
+        rt.downed_ragdoll_at = None;
+        rt.downed_anchor = Some(([1., 2., 3.], 0.));
+        assert!(!rt.needs_downed_ragdoll(now));
     }
 
     fn pending_hospital_arrival() -> AsiRuntime {
