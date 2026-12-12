@@ -283,3 +283,80 @@ fn a_backstep_outside_relay_projection_is_still_shown() {
         assert_eq!(pose.vel[0], 0.);
     }
 }
+
+// The sender stops at 100 ms. Its update arrives after the relay has
+// projected a further 60 ms of running. Both resting poses are in the
+// buffer before this section is displayed.
+#[test]
+fn a_buffered_stop_caps_projected_steps_before_they_reverse() {
+    let mut observer = RemotePlayer::new(PlayerId(3), "Brake", 0);
+    for (ms, sent) in [
+        (0_u32, 0_u32),
+        (40, 40),
+        (80, 80),
+        (120, 80),
+        (160, 80),
+        (200, 100),
+        (240, 133),
+    ] {
+        let mut pose = runner();
+        pose.seq = ms + 1;
+        pose.pos[0] += 6.5 * sent.min(100_u32) as f32 * 0.001;
+        if sent >= 100 {
+            pose.vel = [0.; 3];
+        }
+        let sample = resample_player_state(&pose, u64::from(ms - sent));
+        observer.push_snapshot_with_server_time(sample, u64::from(ms) + 50, u64::from(ms));
+    }
+    let raw_pos = observer.snapshots_iter().nth(4).unwrap().2.pos[0];
+    assert!(
+        (raw_pos - 2.04).abs() < 0.001,
+        "raw projected history is preserved"
+    );
+    let mut peak = 0.0_f32;
+    let mut previous = 0.;
+    let mut reverse = 0.0_f32;
+    for t in (40..=240).step_by(5) {
+        let shown = observer.sample_at_server_time(t).unwrap().pos[0];
+        peak = peak.max(shown - 1.65);
+        reverse = reverse.max(previous - shown);
+        previous = shown;
+    }
+    println!("confirmed stop excess {peak:.3}m, largest reverse step {reverse:.3}m");
+    assert!(peak < 0.005 && reverse < 0.001 && (previous - 1.65).abs() < 0.001);
+}
+
+// A held sample has no measured forward speed. It is not a stop if
+// either position is still advancing or belongs to a different ped.
+#[test]
+fn braking_does_not_cross_a_model_change_or_a_single_missing_velocity() {
+    for case in 0..4 {
+        let mut peer = RemotePlayer::new(PlayerId(3), "Running", 0);
+        for (i, (ms, x)) in [(0, 1.0), (40, 1.26), (80, 1.52), (120, 1.34), (160, 1.34)]
+            .into_iter()
+            .enumerate()
+        {
+            if i == 4 && case == 0 {
+                break;
+            }
+            let mut pose = runner();
+            pose.seq = i as u32 + 1;
+            pose.ped_model = 3;
+            pose.pos[0] = x;
+            if i >= 3 {
+                pose.vel = [0.; 3];
+            }
+            if i == 4 {
+                match case {
+                    1 => pose.pos[0] += 0.12,
+                    2 => pose.ped_model = 42,
+                    _ => pose.flags = player_flags::DEAD,
+                }
+            }
+            peer.push_snapshot_with_server_time(pose, ms + 30, ms);
+        }
+        let at = peer.sample_at_server_time(80).unwrap();
+        assert_eq!(at.pos[0], 1.52);
+        assert_eq!(at.vel[0], 6.5);
+    }
+}

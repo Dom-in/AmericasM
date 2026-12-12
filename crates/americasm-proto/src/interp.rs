@@ -352,6 +352,62 @@ impl RemotePlayer {
         }
     }
 
+    // A server can project a moving pose past the point at which the
+    // sender stopped. Only brake early when the buffer already contains
+    // two matching resting positions, not just a missing velocity read.
+    fn cap_at_stop(&self, left: usize, rendered: &mut InterpolatedState) {
+        let start = &self.snapshots[left];
+        let [vx, vy, _] = start.state.vel;
+        let speed_sq = vx * vx + vy * vy;
+        if speed_sq < 0.25 || start.stride.is_some() {
+            return;
+        }
+        let latest = &self.snapshots[self.snapshots.len() - 1];
+        let resting = |s: &PlayerState| s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] < 0.05 * 0.05;
+        if !resting(&latest.state) {
+            return;
+        }
+        let horizon = crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS;
+        let dx = rendered.pos[0] - latest.state.pos[0];
+        let dy = rendered.pos[1] - latest.state.pos[1];
+        if dx * vx + dy * vy <= 0.0
+            || dx * dx + dy * dy > speed_sq * (horizon as f32 * 0.001).powi(2)
+            || (dx * vy - dy * vx).powi(2) > 0.10 * 0.10 * speed_sq
+        {
+            return;
+        }
+        let mut stop_ms = None;
+        for next in self.snapshots.range(left..) {
+            let pose = &next.state;
+            if next.stride.is_some()
+                || pose.seat_idx >= 0
+                || pose.veh_net_id.is_valid()
+                || pose.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                || pose.ped_model != start.state.ped_model
+                || (pose.pos[2] - start.state.pos[2]).abs() > 0.5
+            {
+                return;
+            }
+            if resting(pose) {
+                if (pose.pos[0] - latest.state.pos[0]).hypot(pose.pos[1] - latest.state.pos[1])
+                    >= 0.02
+                {
+                    return;
+                }
+                stop_ms.get_or_insert(next.server_time_ms);
+            } else if stop_ms.is_some() || vx * pose.vel[0] + vy * pose.vel[1] <= 0.0 {
+                return;
+            }
+        }
+        if let Some(at) = stop_ms
+            && at.saturating_sub(start.server_time_ms) <= horizon + self.snapshot_interval_ms
+            && latest.server_time_ms.saturating_sub(at) >= 40
+        {
+            rendered.pos[..2].copy_from_slice(&latest.state.pos[..2]);
+            rendered.vel[..2].fill(0.0);
+        }
+    }
+
     fn sample_on_timeline<F: Fn(&TimedSnapshot) -> u64>(
         &self,
         target_ms: u64,
@@ -386,7 +442,9 @@ impl RemotePlayer {
                 } else {
                     ((target_ms - a_ts) as f32 / span as f32).clamp(0.0, 1.0)
                 };
-                return Some(interpolate(&a.for_render(), &b.for_render(), alpha));
+                let mut pose = interpolate(&a.for_render(), &b.for_render(), alpha);
+                self.cap_at_stop(i, &mut pose);
+                return Some(pose);
             }
         }
 
