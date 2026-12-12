@@ -1429,6 +1429,7 @@ impl CompactVehicleBuffers {
 #[derive(Clone, Copy)]
 enum VehicleDelivery {
     Changed,
+    Settling(u32),
     Idle,
 }
 
@@ -1447,7 +1448,19 @@ impl VehicleDelivery {
                 let last = slot.get_mut();
                 if last.changed(veh) {
                     last.record(veh);
+                    last.next_repeat_age = 1;
                     Self::Changed
+                } else if last.next_repeat_age > 0 {
+                    // One observation per broadcast tick. Stop after two
+                    // opportunities even at the slowest spatial cadence.
+                    let age = last.next_repeat_age;
+                    last.next_repeat_age =
+                        if age + 1 < 2 * crate::interest::InterestTier::Far.tick_divisor() {
+                            age + 1
+                        } else {
+                            0
+                        };
+                    Self::Settling(age)
                 } else {
                     Self::Idle
                 }
@@ -1459,6 +1472,19 @@ impl VehicleDelivery {
         first
             || match self {
                 Self::Changed => phase.is_multiple_of(tier.tick_divisor()),
+                // Vehicles have no per-car ACK. A final stop or seat change
+                // could fall between an observer's send slots, or be lost.
+                // Repeat the current state, never a saved packet. For nearby
+                // cars leave a tick between copies to tolerate a short burst.
+                Self::Settling(age) => {
+                    let divisor = tier.tick_divisor();
+                    phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR)
+                        || if divisor == 1 {
+                            age == 2
+                        } else {
+                            age < 2 * divisor && phase.is_multiple_of(divisor)
+                        }
+                }
                 Self::Idle => phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR),
             }
     }
@@ -1466,6 +1492,7 @@ impl VehicleDelivery {
 
 #[derive(Default)]
 struct LastVehicleBroadcast {
+    next_repeat_age: u32,
     controls: (i8, [i16; 3]),
     pose: ([f32; 3], [f32; 4], [f32; 3], u16),
     owner: PlayerId,
@@ -15930,6 +15957,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vehicle_delivery_repeats_a_stop_for_each_distance_even_if_the_first_copy_is_lost() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        for tier in [Near, Mid, Far] {
+            for phase in 0..30u32 {
+                let mut history = std::collections::HashMap::new();
+                let mut car = americasm_proto::VehicleState {
+                    vel: [18., 0., 0.],
+                    ..Default::default()
+                };
+                VehicleDelivery::observe(&mut history, &car);
+                car.vel = [0.; 3];
+                let mut sent = Vec::new();
+                for age in 0..45 {
+                    if VehicleDelivery::observe(&mut history, &car).due(false, tier, phase + age) {
+                        sent.push(age);
+                    }
+                }
+                let divisor = tier.tick_divisor();
+                assert!(
+                    sent[0] < divisor,
+                    "skipped the next {tier:?} slot at {phase}: {sent:?}"
+                );
+                assert!(
+                    sent[1] <= (2 * divisor - 1).max(2),
+                    "first packet lost at {phase} in {tier:?}: {sent:?}"
+                );
+                let tail: Vec<_> = (10..45)
+                    .filter(|age| (phase + age).is_multiple_of(super::IDLE_HEARTBEAT_DIVISOR))
+                    .collect();
+                assert_eq!(
+                    sent.iter()
+                        .copied()
+                        .filter(|age| *age >= 10)
+                        .collect::<Vec<_>>(),
+                    tail
+                );
+                assert!(sent.len() <= 5, "excess traffic after a stop: {sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_delivery_repeats_only_the_current_seat_and_control_state() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::Near;
+        let mut history = std::collections::HashMap::new();
+        let mut car = americasm_proto::VehicleState::default();
+        VehicleDelivery::observe(&mut history, &car);
+        car.seat_occupants.push((1, americasm_proto::PlayerId(2)));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 1));
+        car.seat_occupants.clear();
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 2));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 3));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 4));
+        assert!(history[&car.net_id].seats.is_empty());
+        car.steer_angle = 0.4;
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 5));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 6));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 7));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 8));
     }
 
     #[test]
