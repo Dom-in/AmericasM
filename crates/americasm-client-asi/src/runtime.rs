@@ -56,7 +56,7 @@ use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
     PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
     PED_VEHICLE_PTR_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
-    compute_local_player_flags, engine_create_coord_blip, engine_detect_local_vehicle_seat,
+    compute_local_player_flags, detect_seat_with_driver, engine_create_coord_blip,
     engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs,
     engine_read_ped_health, engine_read_ped_weapon_hash, engine_remove_native_blip,
     engine_set_ped_downed, engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash,
@@ -4996,6 +4996,7 @@ fn run_script_tick_inner(paused: bool) {
             &title.combat_veh_sync,
             local_ped,
             rt.local_downed,
+            &rt.world_sync,
         )
     } else {
         (None, None)
@@ -5247,11 +5248,18 @@ fn run_script_tick_inner(paused: bool) {
                     veh,
                 )
             };
-            let occupied: Vec<bool> = entries.map_or_else(Vec::new, |e| {
-                e.iter().map(|&v| v & 0x1_FFFF != 0x1_FFFF).collect()
+            let occupied = entries.as_ref().map(|seats| {
+                crate::world_sync::occupied_for_yield(
+                    seats,
+                    rt.world_sync.observed_driver_entry(veh),
+                )
             });
             let target = if y.attempt < SEAT_YIELD_MAX_ATTEMPTS {
-                crate::world_sync::local_seat_yield_target(&held, &occupied, y.attempt)
+                crate::world_sync::local_seat_yield_target(
+                    &held,
+                    occupied.as_ref().map_or(&[], |v| v.as_slice()),
+                    y.attempt,
+                )
             } else {
                 None
             };
@@ -5973,6 +5981,7 @@ fn run_script_tick_inner(paused: bool) {
                 &title.combat_veh_sync,
                 local_ped,
                 rt.local_downed,
+                &rt.world_sync,
             );
             synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         } else if let Some(respawn) = rt.pending_respawn.take() {
@@ -6066,6 +6075,7 @@ fn run_script_tick_inner(paused: bool) {
                 &title.combat_veh_sync,
                 local_ped,
                 rt.local_downed,
+                &rt.world_sync,
             );
             synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         }
@@ -8023,6 +8033,7 @@ fn read_local_player_state_with_vehicle(
     cv: &ResolvedCombatVehicleSync,
     ped: usize,
     local_downed: bool,
+    world: &StandaloneWorldSync,
 ) -> (Option<PlayerState>, Option<usize>) {
     let Some(mut state) = read_local_player_state(ped) else {
         return (None, None);
@@ -8098,7 +8109,15 @@ fn read_local_player_state_with_vehicle(
             state.veh_model = veh_st.ped_model;
             state.veh_pos = veh_st.pos;
             state.veh_heading = veh_st.heading;
-            state.seat_idx = unsafe { engine_detect_local_vehicle_seat(base, cv, veh_ptr, ped) };
+            state.seat_idx = unsafe {
+                detect_seat_with_driver(
+                    base,
+                    cv,
+                    veh_ptr,
+                    ped,
+                    world.observed_driver_entry(veh_ptr),
+                )
+            };
             veh_ptr_out = Some(veh_ptr);
         }
     }

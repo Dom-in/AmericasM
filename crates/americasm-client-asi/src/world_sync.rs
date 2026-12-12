@@ -2596,6 +2596,8 @@ struct RemoteVehicle {
     last_engine_hp: Option<f32>,
     spawned_at: Instant,
     was_local_driver: bool,
+    /// Observed seat-list entry for this exact car's driver, scoped to its handle.
+    driver_entry: Option<i8>,
     driver_exit_grace_until: Option<Instant>,
     /// `car_physics = wake`: when this car was first fed its network velocity, and whether its
     /// body was checked again a second later (v10.20).
@@ -2889,6 +2891,11 @@ impl StandaloneWorldSync {
                 rv.veh_ptr == veh_ptr && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
             })
             .map(|(&vid, _)| vid)
+    }
+
+    pub(crate) fn observed_driver_entry(&self, veh_ptr: usize) -> Option<i8> {
+        let id = self.net_id_for_veh_ptr(veh_ptr)?;
+        self.vehicles.get(&id)?.driver_entry
     }
 
     pub fn queue_env_state(&mut self, env: WorldEnvState) {
@@ -4917,6 +4924,17 @@ impl StandaloneWorldSync {
                             );
                         }
                         if seated {
+                            if seat_idx == 0
+                                && warped
+                                && let Some(rv) = self.vehicles.get_mut(&veh_nid)
+                                && rv.veh_ptr == veh_ptr
+                                && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
+                                && let Some(seats) =
+                                    unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }
+                                && let Some(entry) = seat_of_handle(&seats, av.handle)
+                            {
+                                rv.driver_entry = Some(entry);
+                            }
                             av.seated_veh = Some(target);
                         } else {
                             t.refused(now);
@@ -5677,6 +5695,7 @@ impl StandaloneWorldSync {
                             last_engine_hp: None,
                             spawned_at: now,
                             was_local_driver: false,
+                            driver_entry: None,
                             driver_exit_grace_until: None,
                             physics_fed_at: None,
                             physics_checked: false,
@@ -5709,6 +5728,17 @@ impl StandaloneWorldSync {
             // Never overwrite transform while the local player is the DRIVER (`seat_idx == 0`) of
             // this exact synced vehicle! Passengers (`seat_idx > 0`) MUST receive driver updates.
             if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
+                // Capture our slot before a passenger joins. A nearby owner
+                // of a parked car is not necessarily its driver.
+                if rv.driver_entry.is_none()
+                    && let Some(pid) = local_player_id
+                    && st.seat_occupants.contains(&(0, pid))
+                    && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
+                    && let Some(seats) =
+                        unsafe { read_vehicle_seat_occupants(base, cv, rv.veh_ptr) }
+                {
+                    rv.driver_entry = seat_of_handle(&seats, handle);
+                }
                 if rv.damage_proof {
                     // Our car now: the engine's own damage applies again.
                     // SAFETY: live tracked car on the script thread; verified RVA.
@@ -5926,6 +5956,7 @@ impl StandaloneWorldSync {
                 last_engine_hp: None,
                 spawned_at: now,
                 was_local_driver: false,
+                driver_entry: None,
                 driver_exit_grace_until: None,
                 physics_fed_at: None,
                 physics_checked: false,
@@ -10920,6 +10951,18 @@ pub unsafe fn engine_detect_local_vehicle_seat(
     veh_ptr: usize,
     ped_ptr: usize,
 ) -> i8 {
+    unsafe { detect_seat_with_driver(base, cv, veh_ptr, ped_ptr, None) }
+}
+
+/// # Safety
+/// Same live pointers and thread as [`engine_detect_local_vehicle_seat`].
+pub(crate) unsafe fn detect_seat_with_driver(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    ped_ptr: usize,
+    observed: Option<i8>,
+) -> i8 {
     if !is_plausible_user_ptr(ped_ptr) {
         return 0;
     }
@@ -10930,7 +10973,7 @@ pub unsafe fn engine_detect_local_vehicle_seat(
         return 0;
     };
     let driver_idx = unsafe { read_vehicle_driver_seat_index(base, cv, veh_ptr) };
-    local_seat_from_entries(&seats, ped_handle, driver_idx)
+    seat_with_observed_driver(&seats, ped_handle, driver_idx, observed)
 }
 
 /// The seat-list index of a car's driver's seat, or `None` when it cannot be read.
@@ -10955,6 +10998,51 @@ unsafe fn read_vehicle_driver_seat_index(
     }
     let idx = (read_u32_safe(comp + VEH_SEAT_DRIVER_IDX_OFF)? & 0xFF) as u8 as i8;
     (0..VEH_SEAT_COUNT as i8).contains(&idx).then_some(idx)
+}
+
+pub(crate) fn occupied_for_yield(
+    seats: &[u32; VEH_SEAT_COUNT],
+    observed: Option<i8>,
+) -> [bool; VEH_SEAT_COUNT] {
+    let driver = observed
+        .filter(|v| (0..=MAX_VEHICLE_SEAT_IDX).contains(v))
+        .unwrap_or(0);
+    let mut occupied = [false; VEH_SEAT_COUNT];
+    for (idx, &entry) in (0..=MAX_VEHICLE_SEAT_IDX).zip(seats) {
+        let seat = observed_seat_number(idx, driver);
+        occupied[usize::from(seat.unsigned_abs())] = entry & HANDLE_INDEX_MASK != HANDLE_INDEX_MASK;
+    }
+    occupied
+}
+
+// An occupied vehicle has a stronger signal than a model guess. A driver
+// actually placed at the wheel has appeared at entry 0 or 2 on different
+// copies of the same model. Keep the mapping when the driver disconnects.
+// The adjacent front passenger is 1. Leave other passengers in list order.
+fn observed_seat_number(idx: i8, driver: i8) -> i8 {
+    if idx == driver {
+        0
+    } else if idx == driver + 1 {
+        1
+    } else if idx < driver {
+        idx + if driver < MAX_VEHICLE_SEAT_IDX { 2 } else { 1 }
+    } else {
+        idx
+    }
+}
+
+fn seat_with_observed_driver(
+    seats: &[u32],
+    ped_handle: u32,
+    driver_idx: Option<i8>,
+    observed: Option<i8>,
+) -> i8 {
+    if let Some(driver) = observed
+        && let Some(idx) = seat_of_handle(seats, ped_handle)
+    {
+        return observed_seat_number(idx, driver);
+    }
+    local_seat_from_entries(seats, ped_handle, driver_idx)
 }
 
 /// The local player's seat (`0` = driver) from a car's seat entries and the index of its driver's
@@ -12689,6 +12777,7 @@ mod layout_tests {
                 last_engine_hp: None,
                 spawned_at: Instant::now(),
                 was_local_driver: false,
+                driver_entry: None,
                 driver_exit_grace_until: None,
                 physics_fed_at: None,
                 physics_checked: false,
@@ -13070,6 +13159,72 @@ mod layout_tests {
         for speed in [(held - previous) / 0.033, (resumed - held) / 0.033] {
             assert!((12.0..21.0).contains(&speed), "speed={speed}");
         }
+    }
+
+    #[test]
+    fn observed_car_driver_keeps_yield_from_using_an_occupied_passenger_seat() {
+        let mut entries = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        entries[2] = 0x80048;
+        entries[3] = 0x40000;
+        let taken = occupied_for_yield(&entries, Some(2));
+        assert_eq!(local_seat_yield_target(&[0], &taken, 0), Some(2));
+        assert_eq!(
+            occupied_for_yield(&entries, None),
+            entries.map(|v| v != HANDLE_INDEX_MASK)
+        );
+        for driver in 0..=MAX_VEHICLE_SEAT_IDX {
+            let mut numbers = (0..=MAX_VEHICLE_SEAT_IDX)
+                .map(|i| observed_seat_number(i, driver))
+                .collect::<Vec<_>>();
+            numbers.sort_unstable();
+            assert_eq!(numbers, (0..=MAX_VEHICLE_SEAT_IDX).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn observed_car_driver_resolves_the_pair_even_if_the_driver_leaves() {
+        let (driver, passenger) = (0x0106_0048, 0x0086_0000);
+        let mut entries = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        entries[2] = seat_entry_of_handle(driver);
+        entries[3] = seat_entry_of_handle(passenger);
+        // Same engine vehicle. The successful warps into 0 and 1 appear
+        // in slots 2 and 3, while the component still reports driver 0.
+        assert_eq!(
+            seat_with_observed_driver(&entries, passenger, Some(0), Some(2)),
+            1
+        );
+        assert_eq!(
+            seat_with_observed_driver(&entries, driver, Some(0), Some(2)),
+            0
+        );
+        entries[2] = HANDLE_INDEX_MASK;
+        assert_eq!(
+            seat_with_observed_driver(&entries, passenger, Some(0), Some(2)),
+            1
+        );
+        // The game can later slide the passenger over to the empty wheel.
+        entries.swap(2, 3);
+        assert_eq!(
+            seat_with_observed_driver(&entries, passenger, Some(0), Some(2)),
+            0
+        );
+    }
+
+    #[test]
+    fn observed_car_driver_does_not_promote_a_passenger_until_their_entry_moves() {
+        let passenger = 0x0086_0000;
+        let mut seats = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        seats[1] = seat_entry_of_handle(passenger);
+        assert_eq!(
+            seat_with_observed_driver(&seats, passenger, Some(0), Some(0)),
+            1
+        );
+        assert_eq!(
+            seat_with_observed_driver(&seats, passenger, None, Some(0)),
+            1
+        );
+        // For an unfamiliar car with no confirmed driver, keep the old fallback.
+        assert_eq!(seat_with_observed_driver(&seats, passenger, None, None), 0);
     }
 
     #[test]
