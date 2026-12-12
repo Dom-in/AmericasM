@@ -1572,6 +1572,19 @@ impl SeatTry {
         }
     }
 
+    fn blocked(
+        &self,
+        before: PedSeatState,
+        local_seat: Option<(usize, i8)>,
+        vehicles: &HashMap<NetEntityId, RemoteVehicle>,
+    ) -> bool {
+        // A warp first reads the car the ped is leaving. Never use an
+        // untracked remote car for that operation.
+        matches!(before, PedSeatState::InVehicle { veh, .. }
+            if veh != self.target.2
+                && !is_known_live_vehicle(vehicles, local_seat.map(|(ptr, _)| ptr), veh))
+    }
+
     /// Records a refused attempt and schedules the next one.
     fn refused(&mut self, now: Instant) {
         self.tries = self.tries.saturating_add(1);
@@ -3337,7 +3350,7 @@ impl StandaloneWorldSync {
                 &cv,
                 &title.world_3d_sync,
                 local_pos,
-                local_veh_ptr,
+                local_veh_ptr.map(|veh| (veh, local_seat_idx)),
                 local_veh_net_id,
                 remote_players,
                 now,
@@ -4184,11 +4197,12 @@ impl StandaloneWorldSync {
         cv: &ResolvedCombatVehicleSync,
         w3d: &ResolvedWorld3dSync,
         local_pos: [f32; 3],
-        local_veh_ptr: Option<usize>,
+        local_seat: Option<(usize, i8)>,
         local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
         now: Instant,
     ) {
+        let local_veh_ptr = local_seat.map(|(veh, _)| veh);
         self.scratch_live_peds.clear();
         for &(id, _) in remote_players {
             self.scratch_live_peds.insert(id);
@@ -4564,13 +4578,8 @@ impl StandaloneWorldSync {
                         _ => SeatTry::new(target, now),
                     };
                     if now >= t.next_at {
-                        // The engine first takes the ped out of the vehicle it sits in, which
-                        // reads that vehicle: never warp out of one this client no longer knows
-                        // is alive.
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
-                        let blocked = matches!(before, PedSeatState::InVehicle { veh, .. }
-                            if veh != veh_ptr
-                                && !is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh));
+                        let blocked = t.blocked(before, local_seat, &self.vehicles);
                         let warped = !blocked
                             && unsafe {
                                 engine_warp_ped_into_vehicle_seat(
@@ -12243,6 +12252,21 @@ mod layout_tests {
         assert!(eng.abs() < 1e-6);
         // Standing network position: no sample.
         assert_eq!(engine_walk_step(o, [0.5, 0.0, 0.0], o, o), (0.0, 0.0));
+    }
+
+    #[test]
+    fn seat_warp_never_leaves_a_vehicle_that_may_have_been_deleted() {
+        let vehicles = HashMap::new();
+        let target = (NetEntityId(77), 0, 0x100000);
+        let retry = SeatTry::new(target, Instant::now());
+        let leaving = PedSeatState::InVehicle {
+            veh: 0x200000,
+            comp: 0x300000,
+        };
+        assert!(retry.blocked(leaving, None, &vehicles));
+        assert!(retry.blocked(leaving, Some((0x400000, 1)), &vehicles));
+        assert!(!retry.blocked(leaving, Some((0x200000, 1)), &vehicles));
+        assert!(!retry.blocked(PedSeatState::OnFoot, Some((0x100000, 1)), &vehicles));
     }
 
     #[test]
