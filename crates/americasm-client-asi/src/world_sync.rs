@@ -2217,17 +2217,7 @@ impl VehicleInterpBuffer {
         self.sample_at(render_at, VEH_ORIENT_DEADZONE_RAD)
     }
 
-    /// Samples the vehicle pose at `render_at` on the buffer's timeline: linear position +
-    /// shortest-arc SLERP + steering between the bracketing snapshots, or bounded `<= 250 ms`
-    /// dead-reckoning past the newest one. When a newer snapshot contradicts a dead-reckoned
-    /// path, the difference is kept as a correction that fades out over
-    /// [`VEH_ERROR_DECAY_SECS`] (genuine `> 10 m` warps still snap). `orient_deadzone_rad > 0`
-    /// holds the previous orientation until the change exceeds it.
-    pub fn sample_at(
-        &mut self,
-        render_at: Instant,
-        orient_deadzone_rad: f32,
-    ) -> Option<VehicleSampledPose> {
+    fn raw_at(&self, render_at: Instant) -> Option<VehicleSampledPose> {
         if self.len == 0 {
             return None;
         }
@@ -2235,7 +2225,7 @@ impl VehicleInterpBuffer {
         let oldest = get(0)?;
         let latest = get(self.len - 1)?;
 
-        let (raw_pos, raw_quat, steer_angle, dead_reckoned) =
+        let (pos, rot_quat, steer_angle, dead_reckoned) =
             if self.len == 1 || render_at >= latest.recv_at {
                 let (pos, rot) = dead_reckon_vehicle(&latest, render_at);
                 let moved = render_at > latest.recv_at;
@@ -2258,6 +2248,33 @@ impl VehicleInterpBuffer {
                 let (pos, rot, steer) = vehicle_pose_between(a, b, render_at);
                 (pos, rot, steer, false)
             };
+
+        Some(VehicleSampledPose {
+            pos,
+            rot_quat,
+            steer_angle,
+            dead_reckoned,
+        })
+    }
+
+    /// Samples the vehicle pose at `render_at` on the buffer's timeline: linear position +
+    /// shortest-arc SLERP + steering between the bracketing snapshots, or bounded `<= 250 ms`
+    /// dead-reckoning past the newest one. When a newer snapshot contradicts a dead-reckoned
+    /// path, the difference is kept as a correction that fades out over
+    /// [`VEH_ERROR_DECAY_SECS`] (genuine `> 10 m` warps still snap). `orient_deadzone_rad > 0`
+    /// holds the previous orientation until the change exceeds it.
+    pub fn sample_at(
+        &mut self,
+        render_at: Instant,
+        orient_deadzone_rad: f32,
+    ) -> Option<VehicleSampledPose> {
+        let latest = self.newest_sample()?;
+        let VehicleSampledPose {
+            pos: raw_pos,
+            rot_quat: raw_quat,
+            steer_angle,
+            dead_reckoned,
+        } = self.raw_at(render_at)?;
 
         // A newer snapshot replaced the one the previous frame extrapolated from: keep the old
         // prediction on screen and let the difference decay instead of snapping.
