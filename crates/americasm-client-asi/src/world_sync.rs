@@ -5948,7 +5948,14 @@ impl StandaloneWorldSync {
         );
     }
 
-    ///
+    // A seat change can outlive the old network binding. Its deferred
+    // destruction still refers to the same live handle and vtable.
+    fn can_adopt_local_vehicle(&self, veh_ptr: usize) -> bool {
+        !self.seat_fence.holds(veh_ptr)
+            && !self.seat_fence.is_parked(veh_ptr)
+            && !self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
+    }
+
     /// A car with someone in it is never bound: its game driver would keep pulling it away from
     /// the server's pose.
     ///
@@ -5964,9 +5971,7 @@ impl StandaloneWorldSync {
     ) -> Option<(usize, u32, usize)> {
         let mut near: Vec<(f32, usize)> = scan_veh_pool_live(veh_pool_global)
             .into_iter()
-            .filter(|&(veh_ptr, m, _, _)| {
-                m == model_hash && !self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
-            })
+            .filter(|&(veh_ptr, m, _, _)| m == model_hash && self.can_adopt_local_vehicle(veh_ptr))
             .map(|(veh_ptr, _, vpos, _)| (dist_sq_3d(vpos, pos), veh_ptr))
             .filter(|&(d2, _)| d2 <= ADOPT_MATCH_RADIUS_M * ADOPT_MATCH_RADIUS_M)
             .collect();
@@ -13133,6 +13138,35 @@ mod layout_tests {
     fn v9_3_remote_cars_are_created_as_mission_cars() {
         // 5 (random ambient) let the engine's population manager delete server cars by itself.
         assert_eq!(VEH_POP_TYPE_MISSION, 7);
+    }
+
+    #[test]
+    fn a_vehicle_waiting_for_a_seat_job_cannot_be_adopted_as_another_car() {
+        let now = Instant::now();
+        let mut world = StandaloneWorldSync::new();
+        let car = 0x2000;
+        world.seat_fence.record(0x1000, car, 2, now);
+        assert!(world.can_adopt_local_vehicle(0x3000));
+        assert!(
+            !world.can_adopt_local_vehicle(car),
+            "a seat job still owns the car"
+        );
+        let retired = DeferredDestroy {
+            kind: DeferredKind::Vehicle,
+            ptr: car,
+            handle: 47,
+            vtable: 0x10000,
+        };
+        assert!(world.seat_fence.park_if_held(retired));
+        world
+            .seat_fence
+            .expire(2 + SEAT_CHANGE_FENCE_TICKS, now + SEAT_CHANGE_FENCE);
+        assert!(
+            !world.can_adopt_local_vehicle(car),
+            "an outstanding delete would free the replacement"
+        );
+        assert_eq!(world.seat_fence.take_released(), [retired]);
+        assert!(world.can_adopt_local_vehicle(car));
     }
 
     #[test]
