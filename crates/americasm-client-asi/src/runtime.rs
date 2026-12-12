@@ -1843,16 +1843,30 @@ impl AsiRuntime {
         self.seat_yield = None;
     }
 
+    fn yielding_seat(&self, vehicle: Option<usize>, seat: i8) -> bool {
+        self.seat_yield
+            .is_some_and(|y| vehicle == Some(y.veh) && seat == y.seat)
+    }
+
     fn correction_vehicle(
         &self,
         local_veh_ptr: Option<usize>,
-        _state: Option<&PlayerState>,
-        _synced_ptr_nid: Option<NetEntityId>,
+        state: Option<&PlayerState>,
+        synced_ptr_nid: Option<NetEntityId>,
     ) -> Option<usize> {
-        local_veh_ptr.filter(|&veh| {
-            self.local_driven_veh
-                .is_some_and(|(_, _, _, driven_ptr)| driven_ptr == veh)
-        })
+        // The last drive report may predate a seat change. Corrections run
+        // before the next report can clear the cached car or update its ID.
+        let (model, id, _, driven_ptr) = self.local_driven_veh?;
+        let state = state?;
+        let veh = local_veh_ptr?;
+        (veh != 0
+            && veh == driven_ptr
+            && state.flags & player_flags::IN_VEHICLE != 0
+            && state.seat_idx == 0
+            && state.veh_model == model
+            && (!id.is_valid() || synced_ptr_nid.is_none_or(|current| current == id))
+            && !self.yielding_seat(local_veh_ptr, state.seat_idx))
+        .then_some(veh)
     }
 
     fn prepare_local_frame(
@@ -1891,9 +1905,7 @@ impl AsiRuntime {
         // Pressing F can place us in another player's driver seat before
         // the engine moves us to a free passenger seat. The driver alone
         // should publish car transforms, including the final parking report.
-        let yielding = self
-            .seat_yield
-            .is_some_and(|y| local_veh_ptr == Some(y.veh) && state.seat_idx == y.seat);
+        let yielding = self.yielding_seat(local_veh_ptr, state.seat_idx);
         if in_veh && (state.seat_idx > 0 || yielding) {
             if let Some(nid) = synced_ptr_nid {
                 state.veh_net_id = nid;
@@ -8711,6 +8723,68 @@ mod tests {
         assert_eq!(rt.correction_vehicle(None, Some(&driver), id), None);
         rt.reset_local_seat();
         assert_eq!(rt.correction_vehicle(Some(0x5080), Some(&driver), id), None);
+    }
+
+    #[test]
+    fn vehicle_correction_cannot_move_a_car_after_a_seat_change_before_the_next_send() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 1,
+            ..PlayerState::default()
+        };
+        let id = Some(NetEntityId(19));
+        let ptr = Some(0x5080);
+        assert_eq!(rt.correction_vehicle(ptr, Some(&state), id), None);
+        state.seat_idx = -1;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&state), id), None);
+        state.seat_idx = 0;
+        state.flags = 0;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&state), id), None);
+        assert_eq!(rt.correction_vehicle(ptr, None, id), None);
+    }
+
+    #[test]
+    fn vehicle_correction_cannot_move_a_contested_car_while_yielding_the_wheel() {
+        let mut rt = runtime_with_a_driver();
+        let driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let id = Some(NetEntityId(19));
+        for gave_up in [false, true] {
+            rt.seat_yield.as_mut().unwrap().gave_up = gave_up;
+            assert_eq!(rt.correction_vehicle(Some(0x5080), Some(&driver), id), None);
+        }
+        rt.seat_yield.as_mut().unwrap().veh = 0x5088;
+        assert_eq!(
+            rt.correction_vehicle(Some(0x5080), Some(&driver), id),
+            Some(0x5080)
+        );
+    }
+
+    #[test]
+    fn vehicle_correction_rejects_a_rebound_slot_but_accepts_a_new_network_binding() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let mut driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let ptr = Some(0x5080);
+        let id = Some(NetEntityId(20));
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), id), None);
+        rt.local_driven_veh.as_mut().unwrap().1 = NetEntityId::NONE;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), id), ptr);
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), None), ptr);
+        driver.veh_model = 0x2155;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), None), None);
     }
 
     #[test]
