@@ -406,7 +406,9 @@ pub struct ClientTransport {
     state_bags: StateBagStore,
     pending_bag_deltas: Vec<StateBagDelta>,
     vehicles: BTreeMap<NetEntityId, VehicleState>,
-    vehicle_last_seen: BTreeMap<NetEntityId, Instant>,
+    /// Last accepted broadcast tick and local receipt time for each car.
+    /// Vehicles are spread over independent datagrams and update cadences.
+    vehicle_last_seen: BTreeMap<NetEntityId, (u32, Instant)>,
     /// Vehicles the server deleted: server tick of the deletion and when we heard. A reordered
     /// snapshot from before the deletion cannot bring them back while the entry lasts.
     removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
@@ -437,7 +439,6 @@ pub struct ClientTransport {
     first_unreliable_seq: u32,
     seen_unreliable_seq: u32,
     seen_unreliable_bits: u64,
-    last_rx_vehicle_tick: u32,
     last_rx_unreliable_seq: u32,
     pending_snapshot_tick: Option<u32>,
     pending_snapshot_seen: BTreeSet<PlayerId>,
@@ -531,7 +532,6 @@ impl ClientTransport {
             first_unreliable_seq: 0,
             seen_unreliable_seq: 0,
             seen_unreliable_bits: 0,
-            last_rx_vehicle_tick: 0,
             last_rx_unreliable_seq: 0,
             pending_snapshot_tick: None,
             pending_snapshot_seen: BTreeSet::new(),
@@ -824,7 +824,6 @@ impl ClientTransport {
         self.first_unreliable_seq = 0;
         self.seen_unreliable_seq = 0;
         self.seen_unreliable_bits = 0;
-        self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
@@ -1525,7 +1524,7 @@ impl ClientTransport {
             let last_seen = &mut self.vehicle_last_seen;
             let stamps = &mut self.vehicle_server_ms;
             self.vehicles.retain(|net_id, _| {
-                let keep = last_seen.get(net_id).is_some_and(|&ts| {
+                let keep = last_seen.get(net_id).is_some_and(|&(_, ts)| {
                     now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
@@ -1999,30 +1998,9 @@ impl ClientTransport {
                 if self.status != ConnectionStatus::Connected {
                     return;
                 }
-                if self.last_rx_vehicle_tick != 0
-                    && server_tick != 0
-                    && (server_tick.wrapping_sub(self.last_rx_vehicle_tick) as i32) < 0
-                {
-                    // Reordered packet: drop its stale pose, but keep a model we have not learned yet.
-                    for v in &vehicles {
-                        if v.model != 0
-                            && let Some(known) = self.vehicles.get_mut(&v.net_id)
-                            && known.model == 0
-                        {
-                            known.model = v.model;
-                        }
-                    }
-                    return;
-                }
-                if server_tick != 0
-                    && (self.last_rx_vehicle_tick == 0
-                        || (server_tick.wrapping_sub(self.last_rx_vehicle_tick) as i32) > 0)
-                {
-                    self.last_rx_vehicle_tick = server_tick;
-                }
                 let fallback_ms = self.render_clock.server_now_ms(now_ms).unwrap_or(0);
                 let vehicle_ms = self.server_ms_for_tick(server_tick, fallback_ms);
-                let count = vehicles.len();
+                let mut count = 0;
                 for mut vehicle in vehicles {
                     if !vehicle.net_id.is_valid() {
                         continue;
@@ -2034,6 +2012,22 @@ impl ClientTransport {
                     if deleted {
                         continue;
                     }
+                    // A more recent update for B must not invalidate A's latest
+                    // driver change, even if they share this older datagram.
+                    if self
+                        .vehicle_last_seen
+                        .get(&vehicle.net_id)
+                        .is_some_and(|&(tick, _)| (server_tick.wrapping_sub(tick) as i32) < 0)
+                    {
+                        // Only the first sync and periodic refresh carry the model.
+                        if vehicle.model != 0
+                            && let Some(known) = self.vehicles.get_mut(&vehicle.net_id)
+                            && known.model == 0
+                        {
+                            known.model = vehicle.model;
+                        }
+                        continue;
+                    }
                     let exists = self.vehicles.contains_key(&vehicle.net_id);
                     if !exists && self.vehicles.len() >= MAX_CLIENT_VEHICLES {
                         continue;
@@ -2043,16 +2037,20 @@ impl ClientTransport {
                     {
                         vehicle.model = prev.model;
                     }
-                    self.vehicle_last_seen.insert(vehicle.net_id, now);
+                    self.vehicle_last_seen
+                        .insert(vehicle.net_id, (server_tick, now));
+                    count += 1;
                     let stamp = self.vehicle_server_ms.entry(vehicle.net_id).or_insert(0);
                     *stamp = (*stamp).max(vehicle_ms);
                     self.vehicles.insert(vehicle.net_id, vehicle);
                 }
-                push_bounded_vec(
-                    &mut self.pending_world_events,
-                    WorldSyncEvent::VehicleSnapshot { server_tick, count },
-                    MAX_PENDING_WORLD_EVENTS,
-                );
+                if count > 0 {
+                    push_bounded_vec(
+                        &mut self.pending_world_events,
+                        WorldSyncEvent::VehicleSnapshot { server_tick, count },
+                        MAX_PENDING_WORLD_EVENTS,
+                    );
+                }
             }
             PacketPayload::Unreliable(UnreliableMsg::VoiceFrame(frame)) => {
                 if self.status != ConnectionStatus::Connected {
@@ -2082,9 +2080,24 @@ impl ClientTransport {
         self.removed_vehicles
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < CLIENT_VEHICLE_STALE_TTL);
         for &id in ids {
-            self.vehicles.remove(&id);
-            self.vehicle_last_seen.remove(&id);
-            self.vehicle_server_ms.remove(&id);
+            if self
+                .removed_vehicles
+                .get(&id)
+                .is_some_and(|&(tick, _)| (server_tick.wrapping_sub(tick) as i32) < 0)
+            {
+                continue;
+            }
+            // A delayed leave from the old routing bucket must not erase a
+            // car already received again in a newer snapshot.
+            if self
+                .vehicle_last_seen
+                .get(&id)
+                .is_none_or(|&(tick, _)| (server_tick.wrapping_sub(tick) as i32) >= 0)
+            {
+                self.vehicles.remove(&id);
+                self.vehicle_last_seen.remove(&id);
+                self.vehicle_server_ms.remove(&id);
+            }
             if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
                 || self.removed_vehicles.contains_key(&id)
             {
@@ -2641,7 +2654,6 @@ impl ClientTransport {
         self.first_unreliable_seq = 0;
         self.seen_unreliable_seq = 0;
         self.seen_unreliable_bits = 0;
-        self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
@@ -2995,6 +3007,140 @@ mod tests {
             1,
             "tick 2 with dropped chunk 2 must NOT be promoted on seq gap"
         );
+    }
+
+    #[test]
+    fn vehicle_order_does_not_drop_a_different_cars_latest_driver_and_seats() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        c.record_tick_time(50, 2000);
+        let mut events = Vec::new();
+        let mut a = VehicleState {
+            net_id: NetEntityId(19),
+            pos: [12., 10., 20.],
+            model: 65,
+            owner: PlayerId(2),
+            seat_occupants: vec![(0, PlayerId(2))],
+            ..VehicleState::default()
+        };
+        let mut b = VehicleState {
+            net_id: NetEntityId(22),
+            pos: [3., 12., 31.],
+            model: 91,
+            ..VehicleState::default()
+        };
+        c.handle_packet(
+            vehicle_update(48, vec![a.clone(), b.clone()]),
+            now,
+            2000,
+            &mut events,
+        );
+        b.pos[1] += 9.;
+        c.handle_packet(vehicle_update(51, vec![b.clone()]), now, 2050, &mut events);
+        a.pos[0] += 0.85;
+        a.model = 0;
+        a.seat_occupants.push((1, PlayerId(3)));
+        // A's only update is bundled with a superseded copy of B.
+        let mut stale = b.clone();
+        stale.pos[1] -= 3.;
+        c.handle_packet(
+            vehicle_update(50, vec![a.clone(), stale]),
+            now,
+            2075,
+            &mut events,
+        );
+        assert_eq!(c.vehicles()[&b.net_id], b);
+        a.model = 65;
+        assert_eq!(c.vehicles()[&a.net_id], a);
+        assert_eq!(c.vehicle_server_time_ms(a.net_id), Some(2000));
+    }
+
+    fn vehicle_update(server_tick: u32, vehicles: Vec<VehicleState>) -> Packet {
+        Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::UNRELIABLE,
+                seq: server_tick,
+                ack: 0,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot {
+                server_tick,
+                vehicles,
+            }),
+        }
+    }
+
+    #[test]
+    fn vehicle_order_keeps_a_newer_car_during_a_delayed_removal_and_tick_wrap() {
+        let mut c = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let id = NetEntityId(19);
+        let mut v = VehicleState {
+            net_id: id,
+            pos: [6., 7., 8.],
+            model: 2,
+            ..VehicleState::default()
+        };
+        c.handle_packet(
+            vehicle_update(u32::MAX - 2, vec![v.clone()]),
+            now,
+            100,
+            &mut events,
+        );
+        v.pos[0] = 23.;
+        v.model = 4;
+        c.handle_packet(vehicle_update(0, vec![v.clone()]), now, 230, &mut events);
+        c.drop_removed_vehicles(u32::MAX - 1, &[id], now);
+        assert_eq!(
+            c.vehicles().get(&id),
+            Some(&v),
+            "late bucket exit erased the returning car"
+        );
+        let mut stale = v.clone();
+        stale.pos[0] = 0.;
+        c.handle_packet(
+            vehicle_update(u32::MAX, vec![stale.clone()]),
+            now,
+            240,
+            &mut events,
+        );
+        assert_eq!(c.vehicles().get(&id), Some(&v));
+        c.drop_removed_vehicles(3, &[id], now);
+        c.drop_removed_vehicles(1, &[id], now);
+        c.handle_packet(vehicle_update(2, vec![stale]), now, 260, &mut events);
+        assert!(
+            !c.vehicles().contains_key(&id),
+            "a late removal weakened a newer deletion"
+        );
+    }
+
+    #[test]
+    fn vehicle_order_can_recover_a_missing_model_without_rewinding_or_refreshing_the_pose() {
+        let mut c = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut v = VehicleState {
+            net_id: NetEntityId(38),
+            pos: [40., 5., 12.],
+            model: 0,
+            ..VehicleState::default()
+        };
+        c.handle_packet(vehicle_update(52, vec![v.clone()]), now, 100, &mut events);
+        let first_seen = c.vehicle_last_seen.get(&v.net_id).copied();
+        let mut initial = v.clone();
+        initial.pos[0] = 4.;
+        initial.model = 5;
+        c.handle_packet(
+            vehicle_update(50, vec![initial]),
+            now + Duration::from_secs(2),
+            2100,
+            &mut events,
+        );
+        v.model = 5;
+        assert_eq!(c.vehicles().get(&v.net_id), Some(&v));
+        assert_eq!(first_seen, c.vehicle_last_seen.get(&v.net_id).copied());
     }
 
     #[test]
