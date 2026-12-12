@@ -2027,6 +2027,45 @@ impl AsiRuntime {
         })
     }
 
+    fn apply_inventory_removal(&mut self, payload: &[u8]) {
+        use americasm_proto::game_weapons::game_item_for;
+        let Ok(args) = decode_script_args(payload) else {
+            return;
+        };
+        let Some(ScriptValue::Int(raw)) = args.first() else {
+            return;
+        };
+        let Ok(hash) = u32::try_from(*raw) else {
+            return;
+        };
+        if hash == 0 || !self.granted_weapons.remove(&hash) {
+            return;
+        }
+
+        // Two script IDs can name the same engine item. Keep the selection
+        // while another grant still covers it, including a queued draw.
+        let item = game_item_for(hash);
+        if crate::world_sync::weapon_allowed(item, &self.granted_weapons) {
+            return;
+        }
+        let removed = |id| game_item_for(id) == item;
+        self.owned_weapons.retain(|entry| !removed(entry.hash));
+        self.owned_weapons_read_at = None;
+        if self
+            .local_weapon_check
+            .is_some_and(|(id, _, _)| removed(id))
+        {
+            self.local_weapon_check = None;
+        }
+        if self.pending_local_weapon.is_some_and(removed) {
+            self.pending_local_weapon = None;
+        }
+        if removed(self.held_weapon) {
+            self.held_weapon = 0;
+            self.pending_local_weapon.get_or_insert(0);
+        }
+    }
+
     // Inventory reads and delayed equip retries refer to one engine body.
     // The server's grants and event sequence live for the whole connection.
     fn reset_body_inventory(&mut self) {
@@ -4251,7 +4290,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     }
                     continue;
                 } else if sender_id == PlayerId::SERVER && name == "combat:remove_weapon" {
-                    rt.pending_local_weapon = Some(0);
+                    rt.apply_inventory_removal(&payload);
                 } else if sender_id == PlayerId::SERVER
                     && name == "cta:vehicles:spawned"
                     && let Ok(args) = decode_script_args(&payload)
@@ -9187,6 +9226,92 @@ mod tests {
         rt.local_shot_seq = 87;
         rt.prev_fire_key_down = true;
         rt
+    }
+
+    #[test]
+    fn inventory_removal_stops_a_delayed_equip_and_removes_only_the_named_item() {
+        let mut rt = runtime_with_cached_inventory();
+        let other = 0x9abc_def0;
+        rt.granted_weapons.insert(other);
+        rt.owned_weapons.push(americasm_scripting::OwnedWeapon {
+            hash: other,
+            group: "test".into(),
+            label: "new".into(),
+        });
+        let payload =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(rt.held_weapon))])
+                .unwrap();
+        rt.apply_inventory_removal(&payload);
+        assert!(rt.local_weapon_check.is_none());
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.pending_local_weapon, Some(0));
+        assert_eq!(rt.granted_weapons, std::collections::HashSet::from([other]));
+        assert_eq!(rt.owned_weapons.len(), 1);
+        assert_eq!(rt.owned_weapons[0].hash, other);
+    }
+
+    #[test]
+    fn inventory_removal_does_not_cancel_an_unrelated_item_or_its_new_selection() {
+        let mut rt = runtime_with_cached_inventory();
+        let other = 0x9abc_def0;
+        rt.granted_weapons.insert(other);
+        let payload =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(other))]).unwrap();
+        rt.apply_inventory_removal(&payload);
+        assert_eq!(rt.pending_local_weapon, Some(0x01234567));
+        assert!(rt.local_weapon_check.is_some());
+        assert_eq!(rt.held_weapon, 0x01234567);
+        assert!(!rt.granted_weapons.contains(&other));
+
+        rt.granted_weapons.insert(other);
+        rt.pending_local_weapon = Some(other);
+        let old =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(rt.held_weapon))])
+                .unwrap();
+        rt.apply_inventory_removal(&old);
+        assert_eq!(rt.pending_local_weapon, Some(other));
+        assert!(rt.local_weapon_check.is_none());
+        assert!(rt.granted_weapons.contains(&other));
+    }
+
+    #[test]
+    fn inventory_removal_ignores_invalid_item_ids() {
+        let mut rt = runtime_with_cached_inventory();
+        for payload in [
+            vec![0xff],
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(0)]).unwrap(),
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(-1)]).unwrap(),
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(0x101234567)]).unwrap(),
+        ] {
+            rt.apply_inventory_removal(&payload);
+            assert_eq!(rt.pending_local_weapon, Some(0x01234567));
+            assert!(rt.granted_weapons.contains(&0x01234567));
+        }
+    }
+
+    #[test]
+    fn inventory_removal_preserves_an_item_until_its_last_grant_is_gone() {
+        let mut rt = AsiRuntime::new();
+        let alias = 0x1B06_D571;
+        let item = americasm_proto::game_weapons::game_item_for(alias);
+        assert_ne!(item, alias);
+        rt.granted_weapons.extend([item, alias]);
+        rt.held_weapon = item;
+        let payload = |hash: u32| {
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(hash))]).unwrap()
+        };
+        rt.apply_inventory_removal(&payload(item));
+        assert_eq!(rt.held_weapon, item);
+        assert!(rt.pending_local_weapon.is_none());
+        assert!(!rt.granted_weapons.contains(&item));
+        assert!(crate::world_sync::weapon_allowed(item, &rt.granted_weapons));
+        rt.apply_inventory_removal(&payload(alias));
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.pending_local_weapon, Some(0));
+        assert!(!crate::world_sync::weapon_allowed(
+            item,
+            &rt.granted_weapons
+        ));
     }
 
     #[test]
