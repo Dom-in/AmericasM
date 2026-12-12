@@ -5333,3 +5333,27 @@ fn death_ems_resumes_burst_without_duplicate_or_stale_alerts() {
     }
     assert_eq!(distress_targets(&host), [21]);
 }
+
+#[test]
+fn death_ems_duplicate_report_does_not_repeat_alerts_before_revive() {
+    let (mut rt, host) = ems_session();
+    ems_group(&mut rt, &host, 64, "ems");
+    let report = |rt: &mut LuaScriptRuntime| {
+        ems_death(rt, &host, 1);
+        for _ in 0..10 {
+            rt.tick(40, &host).unwrap();
+        }
+        distress_targets(&host)
+    };
+    assert_eq!(report(&mut rt), [1, 64]);
+    // The local engine can report death before the server's death reaches the client.
+    assert_eq!(report(&mut rt), Vec::<u16>::new());
+    rt.call_export(
+        "americasm-death-respawn",
+        "RevivePlayer",
+        vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+        &host,
+    )
+    .unwrap();
+    assert_eq!(report(&mut rt), [1, 64]);
+}

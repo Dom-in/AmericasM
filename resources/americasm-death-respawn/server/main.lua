@@ -268,7 +268,8 @@ end)
 
 AddEventHandler("playerDied", function(playerId, a, b, c, d, e)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
-    if pid ~= nil then
+    -- An engine report can arrive after the server death. Keep the first timer and alerts.
+    if pid ~= nil and downedPlayers[pid] == nil then
         -- Support both V2.2 6-arg `(victimId, killerId, weaponHash, x, y, z)` and legacy 4-arg `(playerId, x, y, z)`.
         local x, y, z
         if d ~= nil and e ~= nil then
