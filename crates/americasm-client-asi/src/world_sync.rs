@@ -1646,6 +1646,13 @@ struct DeferredDestroy {
     vtable: usize,
 }
 
+impl DeferredDestroy {
+    fn may_delete(self, valid: bool, local_vehicle: Option<usize>) -> bool {
+        // The player can enter the car again while the old seat job drains.
+        valid && (self.kind != DeferredKind::Vehicle || local_vehicle != Some(self.ptr))
+    }
+}
+
 /// Keeps a ped and its vehicle alive until the engine's queued seat job has run, and parks
 /// deletions that come in before then.
 #[derive(Debug, Default)]
@@ -3490,7 +3497,7 @@ impl StandaloneWorldSync {
         let cv = title.combat_veh_sync;
         let w3d = title.world_3d_sync;
         self.tick_counter = self.tick_counter.wrapping_add(1);
-        unsafe { self.flush_seat_fence(title.base, &ws, now) };
+        unsafe { self.flush_seat_fence(title.base, &ws, local_veh_ptr, now) };
 
         // 0. Enable `CanAttackFriendly` (flag 121) once per local ped so melee lock-on works
         //    against remote MP players when `ped_comp_config_flags` is AOB-resolved.
@@ -3595,6 +3602,7 @@ impl StandaloneWorldSync {
                 &ws,
                 &ext,
                 &cv,
+                local_ped,
                 local_veh_ptr,
                 local_is_driver,
                 local_pos,
@@ -3969,7 +3977,12 @@ impl StandaloneWorldSync {
     ///
     /// Returns `false` while a ped just taken out of its seat, or its vehicle, still waits to be
     /// deleted (a few frames); call it again on later frames until it returns `true`.
-    pub unsafe fn despawn_all(&mut self, title: DiscoveredTitle) -> bool {
+    pub unsafe fn despawn_all(
+        &mut self,
+        title: DiscoveredTitle,
+        local_ped: usize,
+        mut local_veh_ptr: Option<usize>,
+    ) -> bool {
         let Some(ws) = title.world_sync else {
             self.clear_tracking();
             return true;
@@ -3983,7 +3996,11 @@ impl StandaloneWorldSync {
         }
         let vehicles: Vec<RemoteVehicle> = self.vehicles.drain().map(|(_, rv)| rv).collect();
         for rv in vehicles {
-            if is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable) {
+            if is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
+                && release_local_occupant(&mut local_veh_ptr, rv.veh_ptr, || unsafe {
+                    self.unseat_local_ped(title.base, &ext, &cv, local_ped, rv.veh_ptr, now)
+                })
+            {
                 unsafe { self.destroy_vehicle_fenced(title.base, &ws, &rv) };
             }
         }
@@ -4018,7 +4035,7 @@ impl StandaloneWorldSync {
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
-        unsafe { self.flush_seat_fence(title.base, &ws, now) };
+        unsafe { self.flush_seat_fence(title.base, &ws, local_veh_ptr, now) };
         self.seat_fence.is_idle()
     }
 
@@ -4282,7 +4299,13 @@ impl StandaloneWorldSync {
         outcome
     }
 
-    unsafe fn flush_seat_fence(&mut self, base: usize, ws: &ResolvedWorldSync, now: Instant) {
+    unsafe fn flush_seat_fence(
+        &mut self,
+        base: usize,
+        ws: &ResolvedWorldSync,
+        local_veh_ptr: Option<usize>,
+        now: Instant,
+    ) {
         self.seat_fence.expire(self.tick_counter, now);
         if self.seat_fence.is_idle() {
             return;
@@ -4292,7 +4315,7 @@ impl StandaloneWorldSync {
                 DeferredKind::Ped => is_valid_ped_entity(d.ptr, d.handle, d.vtable),
                 DeferredKind::Vehicle => is_valid_vehicle_entity(d.ptr, d.handle, d.vtable),
             };
-            if alive {
+            if d.may_delete(alive, local_veh_ptr) {
                 match d.kind {
                     DeferredKind::Ped => unsafe { engine_destroy_ped(base, ws, d.ptr) },
                     DeferredKind::Vehicle => unsafe { engine_destroy_vehicle(base, ws, d.ptr) },
@@ -5341,6 +5364,7 @@ impl StandaloneWorldSync {
         ws: &ResolvedWorldSync,
         ext: &ResolvedExtendedSync,
         cv: &ResolvedCombatVehicleSync,
+        local_ped: usize,
         mut local_veh_ptr: Option<usize>,
         local_is_driver: bool,
         local_pos: [f32; 3],
@@ -5392,10 +5416,16 @@ impl StandaloneWorldSync {
                     self.last_local_veh_ptr = Some((rv.veh_ptr, now));
                     continue;
                 }
-                forget_if_same(&mut local_veh_ptr, rv.veh_ptr);
+                // SAFETY: the tick owns the current ped and the vehicle passed
+                // its handle check. An exit records a fence before destruction.
+                let released = release_local_occupant(&mut local_veh_ptr, rv.veh_ptr, || unsafe {
+                    self.unseat_local_ped(base, ext, cv, local_ped, rv.veh_ptr, now)
+                });
                 unsafe {
                     self.unseat_avatars_from(base, ext, cv, vid, rv.veh_ptr, now);
-                    self.destroy_vehicle_fenced(base, ws, &rv);
+                    if released {
+                        self.destroy_vehicle_fenced(base, ws, &rv);
+                    }
                 }
                 let listed = remote_vehicles.iter().any(|&(id, _)| id == vid);
                 log_remote_veh_despawn(
@@ -5458,10 +5488,16 @@ impl StandaloneWorldSync {
                         self.vehicles.len(),
                     );
                     if was_valid {
-                        forget_if_same(&mut local_veh_ptr, old.veh_ptr);
+                        // SAFETY: both entities are live on this script tick.
+                        let released =
+                            release_local_occupant(&mut local_veh_ptr, old.veh_ptr, || unsafe {
+                                self.unseat_local_ped(base, ext, cv, local_ped, old.veh_ptr, now)
+                            });
                         unsafe {
                             self.unseat_avatars_from(base, ext, cv, vid, old.veh_ptr, now);
-                            self.destroy_vehicle_fenced(base, ws, &old);
+                            if released {
+                                self.destroy_vehicle_fenced(base, ws, &old);
+                            }
                         }
                     } else if now.saturating_duration_since(old.spawned_at) < VEH_EARLY_EVICT_WINDOW
                     {
@@ -7107,6 +7143,23 @@ pub fn is_valid_ped_entity(ped_ptr: usize, expected_handle: u32, expected_vtable
         && read_u32_safe(ped_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
 }
 
+// Only forget a local seat after the engine confirms the exit. On failure
+// leave the occupied car to the game, just as for a lost driver binding.
+fn release_local_occupant(
+    local: &mut Option<usize>,
+    removed: usize,
+    unseat: impl FnOnce() -> UnseatOutcome,
+) -> bool {
+    if *local != Some(removed) {
+        return true;
+    }
+    if !matches!(unseat(), UnseatOutcome::Unseated | UnseatOutcome::OnFoot) {
+        return false;
+    }
+    forget_if_same(local, removed);
+    true
+}
+
 /// Drops the cached local vehicle pointer when that exact vehicle is about to be destroyed, so
 /// nothing later in the same tick dereferences or warps into the freed `CVehicle`.
 fn forget_if_same(local_veh_ptr: &mut Option<usize>, destroyed: usize) {
@@ -7831,7 +7884,8 @@ unsafe fn engine_unseat_ped_now(
     unsafe { f(comp as *mut u8, PED_LEAVE_VEHICLE_INSTANT_FLAGS) };
     let outcome = match read_ped_seat_state(base, ext, ped_ptr, ped_handle) {
         PedSeatState::InVehicle { .. } => UnseatOutcome::StillSeated,
-        _ => UnseatOutcome::Unseated,
+        PedSeatState::Unknown => UnseatOutcome::Unknown,
+        PedSeatState::OnFoot => UnseatOutcome::Unseated,
     };
     (outcome, veh)
 }
@@ -13207,6 +13261,80 @@ mod layout_tests {
             [d(DeferredKind::Ped, ped), d(DeferredKind::Vehicle, veh)]
         );
         assert!(f.is_idle() && !f.holds(veh));
+    }
+
+    #[test]
+    fn retired_vehicle_requires_a_confirmed_exit_before_forgetting_a_passenger() {
+        let car = 0x2000;
+        for outcome in [
+            UnseatOutcome::Unavailable,
+            UnseatOutcome::Unknown,
+            UnseatOutcome::VehicleGone,
+            UnseatOutcome::StillSeated,
+            UnseatOutcome::Unseated,
+            UnseatOutcome::OnFoot,
+        ] {
+            let mut local = Some(car);
+            let mut requested = false;
+            let may_delete = release_local_occupant(&mut local, car, || {
+                requested = true;
+                outcome
+            });
+            assert!(requested, "forgot the passenger before requesting an exit");
+            let exited = matches!(outcome, UnseatOutcome::Unseated | UnseatOutcome::OnFoot);
+            assert_eq!(may_delete, exited);
+            assert_eq!(local, (!exited).then_some(car));
+        }
+        for previous in [None, Some(0x3000)] {
+            let mut local = previous;
+            assert!(release_local_occupant(&mut local, car, || panic!(
+                "unrelated car"
+            )));
+            assert_eq!(local, previous);
+        }
+    }
+
+    #[test]
+    fn retired_vehicle_stays_alive_for_the_passengers_queued_exit_job() {
+        let now = Instant::now();
+        let car = 0x2000;
+        let mut local = Some(car);
+        let mut fence = SeatChangeFence::default();
+        let retired = DeferredDestroy {
+            kind: DeferredKind::Vehicle,
+            ptr: car,
+            handle: 47,
+            vtable: 0x10000,
+        };
+        assert!(release_local_occupant(&mut local, car, || {
+            fence.record(0x1000, car, 1, now);
+            UnseatOutcome::Unseated
+        }));
+        assert!(fence.park_if_held(retired));
+        assert!(fence.take_released().is_empty());
+        fence.expire(1 + SEAT_CHANGE_FENCE_TICKS, now + SEAT_CHANGE_FENCE);
+        assert_eq!(fence.take_released(), [retired]);
+    }
+
+    #[test]
+    fn retired_vehicle_rechecks_the_current_seat_when_its_delay_expires() {
+        let retired = DeferredDestroy {
+            kind: DeferredKind::Vehicle,
+            ptr: 0x2000,
+            handle: 47,
+            vtable: 0x10000,
+        };
+        assert!(!retired.may_delete(true, Some(0x2000)));
+        assert!(retired.may_delete(true, Some(0x3000)));
+        assert!(retired.may_delete(true, None));
+        assert!(!retired.may_delete(false, None));
+        assert!(
+            DeferredDestroy {
+                kind: DeferredKind::Ped,
+                ..retired
+            }
+            .may_delete(true, Some(0x2000))
+        );
     }
 
     #[test]

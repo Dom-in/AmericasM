@@ -6744,7 +6744,7 @@ fn run_script_tick_inner(paused: bool) {
                 None
             };
             let (avatars, vehicles) = rt.world_sync.tracked_counts();
-            let finished = unsafe { rt.world_sync.despawn_all(title) };
+            let finished = unsafe { rt.world_sync.despawn_all(title, local_ped, local_veh_ptr) };
             if !finished {
                 rt.pending_despawn_all = true;
             }
