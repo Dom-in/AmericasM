@@ -217,3 +217,59 @@ fn stale_relay_does_not_send_a_car_past_its_last_projected_driver() {
         }
     }
 }
+
+#[test]
+fn local_vehicle_motion_does_not_project_residual_motion_from_an_unchanged_pose() {
+    let now = Instant::now();
+    let prev = LocalVehicleMotion {
+        ptr: 0x1000,
+        at: now,
+        pos: [-5352., 3420., 66.],
+        rot_quat: yaw(0.7),
+        vel: [18., 0., 0.],
+        ang_vel: [0., 0., 0.4],
+    };
+    let at = now + Duration::from_millis(33);
+    let stopped = prev.velocities_to(prev.ptr, at, prev.pos, prev.rot_quat, [0.; 3]);
+    assert_eq!(
+        stopped,
+        ([0.; 3], [0.; 3]),
+        "two identical poses should not keep predicting forward"
+    );
+    let (rolling, turning) = prev.velocities_to(
+        prev.ptr,
+        at,
+        [prev.pos[0] + 0.5, prev.pos[1], prev.pos[2]],
+        prev.rot_quat,
+        [0.; 3],
+    );
+    assert!(rolling[0] > 15.);
+    assert_eq!(
+        turning, [0.; 3],
+        "straight motion must not inherit the previous turn"
+    );
+    let (stationary, spin) = prev.velocities_to(prev.ptr, at, prev.pos, yaw(0.73), [0.; 3]);
+    assert_eq!(stationary, [0.; 3], "turning in place must not slide");
+    assert!(spin[2] > 0.);
+}
+
+#[test]
+fn local_vehicle_motion_does_not_stop_on_a_repeated_read_when_physics_is_still_moving() {
+    let now = Instant::now();
+    let prev = LocalVehicleMotion {
+        ptr: 0x1000,
+        at: now,
+        pos: [1., 2., 3.],
+        rot_quat: yaw(0.),
+        vel: [18., 0., 0.],
+        ang_vel: [0.; 3],
+    };
+    let (vel, _) = prev.velocities_to(
+        prev.ptr,
+        now + Duration::from_millis(33),
+        prev.pos,
+        prev.rot_quat,
+        [18., 0., 0.],
+    );
+    assert!(vel[0] > 0.);
+}

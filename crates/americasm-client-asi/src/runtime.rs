@@ -7799,7 +7799,20 @@ impl LocalVehicleMotion {
                 [0.0; 3]
             }
         };
-        (blend(self.vel, raw_vel), blend(self.ang_vel, raw_ang))
+        // The relay projects these values forward. Once two poses agree,
+        // carrying 40% of the old speed sends a stopped car past the curb.
+        // Keep filtering a repeated read if physics still reports motion.
+        let vel = if dist_sq == 0.0 && fallback_vel.iter().all(|v| v.abs() < 0.05) {
+            [0.0; 3]
+        } else {
+            blend(self.vel, raw_vel)
+        };
+        let angular = if raw_ang == [0.0; 3] {
+            [0.0; 3]
+        } else {
+            blend(self.ang_vel, raw_ang)
+        };
+        (vel, angular)
     }
 }
 
