@@ -1843,6 +1843,18 @@ impl AsiRuntime {
         self.seat_yield = None;
     }
 
+    fn correction_vehicle(
+        &self,
+        local_veh_ptr: Option<usize>,
+        _state: Option<&PlayerState>,
+        _synced_ptr_nid: Option<NetEntityId>,
+    ) -> Option<usize> {
+        local_veh_ptr.filter(|&veh| {
+            self.local_driven_veh
+                .is_some_and(|(_, _, _, driven_ptr)| driven_ptr == veh)
+        })
+    }
+
     fn prepare_local_frame(
         &mut self,
         state: &mut PlayerState,
@@ -5834,10 +5846,7 @@ fn run_script_tick_inner(paused: bool) {
             rt.reset_foot_motion();
             // A driver is corrected by moving the car: teleporting only the ped leaves the
             // car, and the driver in it, where it was, so the client could never comply.
-            let driven = local_veh_ptr.filter(|&veh| {
-                rt.local_driven_veh
-                    .is_some_and(|(_, _, _, driven_ptr)| driven_ptr == veh)
-            });
+            let driven = rt.correction_vehicle(local_veh_ptr, local_state.as_ref(), synced_ptr_nid);
             let ok = match driven {
                 // SAFETY: script tick thread; `veh` is the live car the local player drives.
                 Some(veh) => unsafe {
@@ -8681,6 +8690,27 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.veh_net_id, NetEntityId::NONE);
+    }
+
+    #[test]
+    fn vehicle_correction_only_uses_the_cached_driver_car_at_its_current_address() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let id = Some(NetEntityId(19));
+        assert_eq!(
+            rt.correction_vehicle(Some(0x5080), Some(&driver), id),
+            Some(0x5080)
+        );
+        assert_eq!(rt.correction_vehicle(Some(0x5088), Some(&driver), id), None);
+        assert_eq!(rt.correction_vehicle(None, Some(&driver), id), None);
+        rt.reset_local_seat();
+        assert_eq!(rt.correction_vehicle(Some(0x5080), Some(&driver), id), None);
     }
 
     #[test]
