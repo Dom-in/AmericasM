@@ -4645,6 +4645,8 @@ impl StandaloneWorldSync {
             let was_jumping = av.height.is_jumping();
             let was_blocked = av.height.up_blocked(now);
             let (final_z, height_action) = av.height.step(engine_pos[2], st.pos[2], st.vel[2], now);
+            let jump_z = av.height.visual_jump_z(final_z, now);
+            let final_z = jump_z.unwrap_or(final_z);
             let z_snapped = height_action == PedHeightAction::Snap;
             self.feel.ped_max_height_off_m = self
                 .feel
@@ -4929,9 +4931,9 @@ impl StandaloneWorldSync {
                     }
                 }
             }
-            // The move above may not have written a position (a standing ped is left where the
-            // engine holds it): a roof or a ledge still needs its height, written once.
-            if height_action == PedHeightAction::Place
+            // Standing tasks may not write a position. Cover a jump in place or
+            // a single ledge correction, skipping any height already applied.
+            if (height_action == PedHeightAction::Place || jump_z.is_some())
                 && let Some(now_pos) = read_entity_pos(av.ped_ptr)
                 && (now_pos[2] - final_z).abs() > PED_HEIGHT_WRITE_EPS_M
             {
@@ -6071,7 +6073,7 @@ const PED_HEIGHT_NO_SURFACE_HOLD: Duration = Duration::from_secs(10);
 const PED_HEIGHT_DOWN_EVERY: Duration = Duration::from_secs(2);
 /// Upward speed (m/s) that marks a jump. Walking up stairs stays well below it. A jump's height
 /// is not copied (written heights made the engine play a fall and a ragdoll landing, live
-/// 2026-12-10); it only keeps the rules above from moving the ped mid-jump.
+/// 2026-12-10). Draw a short arc from local ground instead.
 pub const PED_JUMP_UP_SPEED_MPS: f32 = 2.5;
 /// A jump counts as landed once its vertical speed is this small (m/s) again ...
 const PED_JUMP_LANDED_VZ_MPS: f32 = 0.5;
@@ -6107,11 +6109,33 @@ pub struct PedHeightFollow {
     last_down_place: Option<Instant>,
     /// No surface on this client where the sender stands: no move up until then.
     up_blocked_until: Option<Instant>,
-    /// A jump in progress: when it started, and whether it fell yet.
-    jump: Option<(Instant, bool)>,
+    jump: Option<RemoteJump>,
+    last_height: Option<(f32, Instant)>,
+    rise_origin: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemoteJump {
+    started: Instant,
+    fell: bool,
+    ground_z: f32,
+    speed: f32,
 }
 
 impl PedHeightFollow {
+    // Movement tasks keep the remote ped grounded even after a velocity impulse.
+    // Draw one short arc relative to its local ground, never chase airborne
+    // packet heights. Return control on a new surface or a stale frame.
+    fn visual_jump_z(&self, engine_z: f32, now: Instant) -> Option<f32> {
+        let jump = self.jump?;
+        let t = now.saturating_duration_since(jump.started).as_secs_f32();
+        if t > 0.7 || !(-0.3..=0.8).contains(&(engine_z - jump.ground_z)) {
+            return None;
+        }
+        let rise = jump.speed.clamp(3.0, 4.0) * t * (1.0 - t / 0.6).max(0.0);
+        Some(jump.ground_z + rise)
+    }
+
     pub fn is_jumping(&self) -> bool {
         self.jump.is_some()
     }
@@ -6135,19 +6159,57 @@ impl PedHeightFollow {
             *self = Self::default();
             return (ground_z, PedHeightAction::Snap);
         }
-        let vz = if net_vz.is_finite() { net_vz } else { 0.0 };
-
-        if vz > PED_JUMP_UP_SPEED_MPS && !matches!(self.jump, Some((_, false))) {
-            self.jump = Some((now, false));
-        }
-        if let Some((started, fell)) = self.jump.as_mut() {
-            if vz < PED_JUMP_FELL_VZ_MPS {
-                *fell = true;
+        // Some physics reads do not report the upward velocity. Require a
+        // sustained rise over multiple samples, never a single step up a curb.
+        let previous = self.last_height.replace((net_z, now));
+        let rising = previous.and_then(|(z, time)| {
+            let dt = now.saturating_duration_since(time).as_secs_f32();
+            if !(0.004..=0.15).contains(&dt) {
+                return None;
             }
-            let age = now.saturating_duration_since(*started);
+            let speed = (net_z - z) / dt;
+            // After a long frame the second sample is already near the apex.
+            // Still require a fast first rise and a second independent increase.
+            let min = if self.rise_origin.is_some() { 1.7 } else { 3.0 };
+            (min..=6.5).contains(&speed).then_some((z, speed))
+        });
+        let inferred = match rising {
+            Some((z, speed)) => {
+                let (origin, initial) = *self.rise_origin.get_or_insert((z, speed));
+                (net_z - origin >= 0.22 && z > origin).then_some(initial)
+            }
+            None => {
+                self.rise_origin = None;
+                None
+            }
+        };
+        let vz = if net_vz.is_finite() { net_vz } else { 0.0 };
+        let launch = if vz > PED_JUMP_UP_SPEED_MPS && vz <= 6.5 {
+            Some(vz)
+        } else if vz.abs() < PED_JUMP_LANDED_VZ_MPS {
+            inferred
+        } else {
+            None
+        };
+        if let Some(speed) = launch
+            && self.jump.is_none()
+            && (-0.2..=0.85).contains(&(net_z - engine_z))
+        {
+            self.jump = Some(RemoteJump {
+                started: now,
+                fell: false,
+                ground_z: engine_z,
+                speed,
+            });
+        }
+        if let Some(jump) = self.jump.as_mut() {
+            if vz < PED_JUMP_FELL_VZ_MPS {
+                jump.fell = true;
+            }
+            let age = now.saturating_duration_since(jump.started);
             let landed = age >= PED_JUMP_MIN
                 && vz.abs() < PED_JUMP_LANDED_VZ_MPS
-                && (*fell || age >= PED_JUMP_LEDGE_AFTER);
+                && (jump.fell || age >= PED_JUMP_LEDGE_AFTER);
             if landed || age >= PED_JUMP_MAX {
                 self.jump = None;
             }
@@ -12534,6 +12596,175 @@ mod layout_tests {
             h.step(f32::NAN, 14.0, 0.0, t0 + Duration::from_secs(3)).1,
             PedHeightAction::Snap
         );
+    }
+
+    #[test]
+    fn missing_vz_after_a_long_frame_still_uses_a_jump_instead_of_a_ledge() {
+        let start = Instant::now();
+        let mut h = PedHeightFollow::default();
+        let mut peak = 0.0_f32;
+        let mut final_z = 0.0_f32;
+        let mut placements = 0;
+        // A 245 ms frame straddled launch, followed by a 123 ms frame.
+        for (ms, height) in [
+            (0, 66.750),
+            (245, 66.891),
+            (368, 67.278),
+            (417, 67.369),
+            (532, 67.518),
+            (584, 67.539),
+            (653, 67.537),
+            (724, 67.480),
+            (789, 67.388),
+            (880, 67.216),
+            (977, 66.945),
+            (1033, 66.775),
+            (1098, 66.750),
+        ] {
+            let at = start + Duration::from_millis(ms);
+            let (z, action) = h.step(66.818, height, 0.0, at);
+            placements += usize::from(action == PedHeightAction::Place);
+            final_z = h.visual_jump_z(z, at).unwrap_or(z);
+            peak = peak.max(final_z - 66.818);
+        }
+        assert_eq!(placements, 0, "jump treated as a ledge");
+        assert!((0.3..=0.65).contains(&peak));
+        assert_eq!(final_z, 66.818);
+    }
+
+    #[test]
+    fn remote_jump_lifts_a_grounded_avatar_once_and_lands_even_on_lost_updates() {
+        let start = Instant::now();
+        for fps in [20, 30, 60, 120] {
+            for missing in [false, true] {
+                let mut h = PedHeightFollow::default();
+                let mut peak = 0.0_f32;
+                let mut launches = 0;
+                let mut previous = 10.0_f32;
+                let mut descending = false;
+                for k in 0..=fps {
+                    let t = k as f32 / fps as f32;
+                    let at = start + Duration::from_secs_f32(t);
+                    // Reproduce the measured behaviour: the engine holds the avatar
+                    // at ground height regardless of the physics velocity written.
+                    let z = 10.0 + (4.0 * t - 5.0 * t * t).max(0.0);
+                    let vz = if missing || t >= 0.8 {
+                        0.0
+                    } else {
+                        4.0 - 10.0 * t
+                    };
+                    let (ground, _) = h.step(10.0, z, vz, at);
+                    let shown = h.visual_jump_z(ground, at).unwrap_or(ground);
+                    launches += u32::from(h.jump.is_some_and(|jump| jump.started == at));
+                    if shown < previous {
+                        descending = true;
+                    }
+                    if descending {
+                        assert!(shown <= previous, "jump restarted on descent");
+                    }
+                    assert!((shown - previous).abs() <= 5.0 / fps as f32);
+                    peak = peak.max(shown - 10.0);
+                    previous = shown;
+                }
+                assert_eq!(launches, 1);
+                assert!(
+                    (0.3..=0.65).contains(&peak),
+                    "{fps} fps, missing={missing}, peak={peak}"
+                );
+                assert_eq!(previous, 10.0);
+                assert_eq!(h.visual_jump_z(10.0, start + Duration::from_secs(3)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_jump_cannot_lift_the_avatar_off_a_new_surface() {
+        let start = Instant::now();
+        let mut h = PedHeightFollow::default();
+        h.step(10.0, 10.05, 4.0, start);
+        assert!(
+            h.visual_jump_z(10.0, start + Duration::from_millis(220))
+                .is_some()
+        );
+        assert_eq!(
+            h.visual_jump_z(9.0, start + Duration::from_millis(240)),
+            None
+        );
+        h.step(10.0, 30.0, 4.0, start + Duration::from_millis(300));
+        assert_eq!(
+            h.visual_jump_z(30.0, start + Duration::from_millis(300)),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_jump_launches_once_and_rearms_after_landing() {
+        let start = Instant::now();
+        let mut h = PedHeightFollow::default();
+        let mut launches = Vec::new();
+        for (ms, engine, height, speed) in [
+            (0, 10.0, 10.0, 0.0),
+            (40, 10.0, 10.12, 4.0),
+            (80, 10.1, 10.25, 3.8),
+            (140, 10.3, 10.45, 3.3),
+            (420, 10.8, 10.85, 0.0),
+            (640, 10.5, 10.5, -2.0),
+            (760, 10.05, 10.0, 0.0),
+            (1000, 10.0, 10.08, 3.9),
+        ] {
+            let at = start + Duration::from_millis(ms);
+            assert_eq!(
+                h.step(engine, height, speed, at),
+                (engine, PedHeightAction::Ground)
+            );
+            if let Some(jump) = h.jump.filter(|jump| jump.started == at) {
+                launches.push((ms, jump.speed));
+            }
+        }
+        assert_eq!(launches, [(40, 4.0), (1000, 3.9)]);
+    }
+
+    #[test]
+    fn remote_jump_can_be_seen_from_height_when_vertical_velocity_is_missing() {
+        let start = Instant::now();
+        for (step, expected) in [(0.15, 1), (0.045, 0), (0.0, 0)] {
+            let mut h = PedHeightFollow::default();
+            let mut launches = 0;
+            for k in 0..=5 {
+                let height = 10.0 + k as f32 * step;
+                let at = start + Duration::from_millis(k * 40);
+                h.step(10.0, height, 0.0, at);
+                if let Some(jump) = h.jump.filter(|jump| jump.started == at) {
+                    assert!((3.0..=4.5).contains(&jump.speed));
+                    launches += 1;
+                }
+            }
+            assert_eq!(launches, expected, "vertical step {step}");
+        }
+    }
+
+    #[test]
+    fn remote_jump_rejects_a_curb_an_outlier_and_a_warp() {
+        let start = Instant::now();
+        let mut h = PedHeightFollow::default();
+        for (k, height, speed) in [
+            (0, 10.0, 0.0),
+            (1, 10.18, 0.0),
+            (2, 10.18, 0.0),
+            (3, 10.18, 25.0),
+            (4, 10.18, 0.0),
+            (5, 10.18, f32::NAN),
+        ] {
+            let at = start + Duration::from_millis(k * 40);
+            h.step(10.0, height, speed, at);
+            assert!(h.visual_jump_z(10.0, at).is_none());
+        }
+        assert_eq!(
+            h.step(10.0, 30.0, 4.0, start + Duration::from_millis(250))
+                .1,
+            PedHeightAction::Snap
+        );
+        assert!(!h.is_jumping());
     }
 
     #[test]
