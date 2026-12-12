@@ -6,7 +6,7 @@
 //! - the current owner moves farther than [`OWNERSHIP_MIGRATION_DISTANCE_M`] (200 m) from the
 //!   entity while another player is closer (with hysteresis to prevent ping-ponging).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use americasm_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState, vehicle_flags};
 pub use americasm_scripting::EntityOrphanMode;
@@ -198,6 +198,7 @@ pub struct EpochOwnershipTransfer {
 #[derive(Default)]
 pub struct EntityAuthority {
     vehicles: Vec<VehicleState>,
+    retired_vehicles: VecDeque<NetEntityId>,
     /// Server-authoritative replicated `WorldProp`s capped at [`MAX_WORLD_PROPS`] (512) and
     /// [`MAX_WORLD_PROPS_PER_ZONE`] (64) per 160 m spatial zone.
     props: BTreeMap<NetEntityId, WorldProp>,
@@ -242,6 +243,7 @@ impl EntityAuthority {
 
     pub fn clear(&mut self) {
         self.vehicles.clear();
+        self.retired_vehicles.clear();
         self.props.clear();
         self.peds.clear();
         self.buckets.clear();
@@ -747,16 +749,31 @@ impl EntityAuthority {
         Some(net_id)
     }
 
+    // A nonzero ID can still arrive on either pose stream after a script removes
+    // the car. Remember one full table of deletions, without keeping the cars.
+    fn retire_vehicle_at(&mut self, idx: usize) {
+        let net_id = self.vehicles.remove(idx).net_id;
+        if self.retired_vehicles.len() == MAX_AUTHORITATIVE_VEHICLES {
+            self.retired_vehicles.pop_front();
+        }
+        self.retired_vehicles.push_back(net_id);
+        self.buckets.remove(&net_id);
+        self.orphan_modes.remove(&net_id);
+        self.leases.remove(&net_id);
+        self.last_active_tick.remove(&net_id);
+    }
+
+    /// Only consulted for untracked IDs. Live IDs always take precedence.
+    pub(crate) fn recently_retired(&self, net_id: NetEntityId) -> bool {
+        net_id.is_valid() && self.retired_vehicles.contains(&net_id)
+    }
+
     /// Removes an authoritative vehicle and cleanly releases all seat reservations inside it.
     pub fn delete_vehicle(&mut self, net_id: NetEntityId) -> bool {
         let Ok(idx) = self.find_idx(net_id) else {
             return false;
         };
-        self.vehicles.remove(idx);
-        self.buckets.remove(&net_id);
-        self.orphan_modes.remove(&net_id);
-        self.leases.remove(&net_id);
-        self.last_active_tick.remove(&net_id);
+        self.retire_vehicle_at(idx);
         let seated: Vec<(i8, PlayerId)> = self
             .seat_occupants
             .iter()
@@ -873,11 +890,7 @@ impl EntityAuthority {
                         continue;
                     }
                 }
-                self.vehicles.remove(idx);
-                self.buckets.remove(&net_id);
-                self.orphan_modes.remove(&net_id);
-                self.leases.remove(&net_id);
-                self.last_active_tick.remove(&net_id);
+                self.retire_vehicle_at(idx);
                 evicted.push(net_id);
             } else {
                 idx += 1;

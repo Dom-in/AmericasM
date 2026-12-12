@@ -9135,6 +9135,8 @@ impl Server {
                         self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
                     }
                 }
+            } else if self.entity_authority.recently_retired(state.veh_net_id) {
+                self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
             } else if state.veh_model != 0 {
                 // This packet describes the vehicle centre. The previous packet may
                 // still be a footstep next to the door or an uninitialised spawn.
@@ -9501,6 +9503,9 @@ impl Server {
         let is_new_spawn =
             !state.net_id.is_valid() || self.entity_authority.vehicle(state.net_id).is_none();
         if is_new_spawn {
+            if self.entity_authority.recently_retired(state.net_id) {
+                return;
+            }
             let policy = self.config.rate_limit;
             let action = match self.clients.get_mut(&client_id) {
                 Some(c) => c.guard.allow_event(&policy, now),
@@ -16540,6 +16545,94 @@ mod tests {
             "client received rolled-back changes: {rejected:?}"
         );
         assert!(!reply.contains("Granted"), "false success: {reply}");
+    }
+
+    #[test]
+    fn registration_does_not_replace_a_deleted_car_from_late_driver_or_passenger_reports() {
+        for driver_first in [true, false] {
+            let mut server = review_server();
+            let (pid, _client) = review_connect(&mut server);
+            let car = server
+                .entity_authority
+                .spawn_server_vehicle(
+                    NetEntityId(10),
+                    0x1234,
+                    [1., 0., 30.],
+                    0.,
+                    0,
+                    0,
+                    &mut server.next_vehicle_id,
+                )
+                .unwrap();
+            let now = Instant::now();
+            let passenger = PlayerState {
+                player_id: pid,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 3,
+                pos: [1., 0.4, 30.],
+                veh_pos: [1., 0., 30.],
+                veh_net_id: car,
+                veh_model: 0x1234,
+                ..PlayerState::default()
+            };
+            server.handle_local_state(pid, passenger.clone(), now);
+            assert_eq!(server.entity_authority.player_seat(pid), Some((car, 3)));
+            let stale = server.entity_authority.vehicle(car).unwrap().clone();
+            server.process_server_world_ops(
+                vec![ServerWorldOp::DeleteServerVehicle { net_id: car }],
+                now,
+            );
+            server.flush_vehicle_removals(now);
+            assert!(server.entity_authority.is_empty());
+
+            // The client can read the remaining passenger as the driver for
+            // several frames before processing the server's removal event.
+            for i in 1..=7 {
+                let t = now + Duration::from_millis(33 * i as u64);
+                let mut driver = passenger.clone();
+                driver.seq += i;
+                driver.tick_ms += i * 33;
+                driver.seat_idx = 0;
+                if driver_first {
+                    server.handle_local_state(pid, driver, t);
+                    server.handle_local_vehicle_state(pid, stale.clone(), i + 1, t);
+                } else {
+                    server.handle_local_vehicle_state(pid, stale.clone(), i + 1, t);
+                    server.handle_local_state(pid, driver, t);
+                }
+            }
+            assert_eq!(
+                server.entity_authority.len(),
+                0,
+                "retired id became a new car, driver_first={driver_first}"
+            );
+            assert_eq!(server.entity_authority.player_seat(pid), None);
+            assert!(
+                !server
+                    .clients
+                    .get(&pid)
+                    .unwrap()
+                    .latest_state
+                    .veh_net_id
+                    .is_valid()
+            );
+
+            // A real, new car of the same model at this spot must still register.
+            server.handle_local_vehicle_state(
+                pid,
+                VehicleState {
+                    net_id: NetEntityId::NONE,
+                    ..stale
+                },
+                10,
+                now + Duration::from_millis(300),
+            );
+            assert_eq!(server.entity_authority.len(), 1);
+            assert!(server.entity_authority.vehicle(car).is_none());
+            server.shutdown();
+        }
     }
 
     #[test]
