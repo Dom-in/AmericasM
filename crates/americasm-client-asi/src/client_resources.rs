@@ -21,7 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use americasm_nui::{
-    AssetResolver, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX, VirtualHostMapper,
+    AssetResolver, NuiBackendMode, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX,
+    VirtualHostMapper,
 };
 use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
 use americasm_resources::{
@@ -304,8 +305,8 @@ pub struct ClientResourceManager {
     cached_hit_count: usize,
     pending_notifications: Vec<String>,
     pending_help_text: Option<String>,
-    /// A stopped resource took the NUI focus with it: the next flush tells the overlay.
-    nui_focus_released: bool,
+    /// An owner or browser changed outside a script flush. Refresh input routing next time.
+    nui_focus_dirty: bool,
     /// Server events a resource sent from its start handlers, sent with the next flush.
     pending_server_events: Vec<(String, Vec<u8>)>,
     /// Engine-loadable stream files of loaded resources, for [`crate::engine_stream`].
@@ -355,7 +356,7 @@ impl ClientResourceManager {
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
             pending_help_text: None,
-            nui_focus_released: false,
+            nui_focus_dirty: false,
             pending_server_events: Vec::new(),
             pending_stream_plans: Vec::new(),
             failed_resources: BTreeMap::new(),
@@ -559,6 +560,9 @@ impl ClientResourceManager {
         {
             return false;
         }
+        // A retry can make an already requested panel visible. If attachment
+        // fails, release input even when its resource has not sent another update.
+        self.nui_focus_dirty = true;
         if self.nui_attached_hwnd != 0
             && self.nui_attached_dir.as_deref() != Some(nui_cache_dir)
         {
@@ -663,7 +667,7 @@ impl ClientResourceManager {
             guard.remove(name);
         }
         let _ = self.drain_flush();
-        self.nui_focus_released |= focus_released;
+        self.nui_focus_dirty |= focus_released;
     }
 
     /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and
@@ -1504,7 +1508,7 @@ impl ClientResourceManager {
                 .nui
                 .send_nui_message_to(&msg.resource, &msg.payload_json);
         }
-        let mut focus_changed = std::mem::take(&mut self.nui_focus_released);
+        let mut focus_changed = std::mem::take(&mut self.nui_focus_dirty);
         for upd in self.host.drain_nui_focus_updates() {
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
@@ -1515,7 +1519,12 @@ impl ClientResourceManager {
             focus_changed = true;
         }
         if focus_changed {
-            flush.nui_focus = Some(self.nui.focus());
+            // Preserve the resource's request for a future successful attach.
+            // A headless surface cannot receive keyboard or pointer events.
+            flush.nui_focus = Some(match self.nui.backend_mode() {
+                NuiBackendMode::WebView2DirectComposition => self.nui.focus(),
+                NuiBackendMode::HeadlessFallback => NuiFocusState::default(),
+            });
         }
         flush
     }
@@ -2505,6 +2514,31 @@ mod asset_port_tests {
 #[cfg(test)]
 mod nui_attach_tests {
     use super::*;
+
+    #[test]
+    fn headless_welcome_keeps_the_request_but_never_captures_input() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host
+            .set_nui_focus("americasm-welcome", true, true)
+            .unwrap();
+        let flush = mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), Some("americasm-welcome"));
+        assert!(
+            mgr.nui.focus().has_focus,
+            "a later live attachment needs the pending request"
+        );
+        assert_eq!(
+            flush.nui_focus,
+            Some(NuiFocusState::default()),
+            "an invisible page cannot accept clicks or keys"
+        );
+        assert!(mgr.drain_flush().nui_focus.is_none());
+        mgr.host
+            .set_nui_focus("americasm-welcome", false, false)
+            .unwrap();
+        assert_eq!(mgr.drain_flush().nui_focus, Some(NuiFocusState::default()));
+        assert!(!mgr.nui.focus().has_focus);
+    }
 
     #[test]
     fn a_failed_nui_attach_is_not_reported_as_attached_and_backs_off() {
