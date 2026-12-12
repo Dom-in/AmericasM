@@ -4509,6 +4509,8 @@ impl StandaloneWorldSync {
                 av.downed = is_dead;
             }
             if av.downed && desired_seat.is_none() {
+                av.loco.reset_after_snap();
+                av.height = PedHeightFollow::default();
                 // Lying on the floor on everyone's screen, like the local player: a ragdoll
                 // renewed before it settles, and no movement tasks or position snaps.
                 if just_downed
@@ -4524,6 +4526,8 @@ impl StandaloneWorldSync {
             // skip on-foot position writes so driver and passengers ride together. The engine
             // refuses the warp until the vehicle has its seat component, so it is retried.
             if let Some(target) = desired_seat {
+                av.loco.reset_after_snap();
+                av.height = PedHeightFollow::default();
                 let (veh_nid, seat_idx, veh_ptr) = target;
                 if av.seated_veh == Some(target) {
                     // The engine can put the ped out on its own: check about once a second and
@@ -4697,14 +4701,14 @@ impl StandaloneWorldSync {
             let has_reaction = unsafe { has_active_hit_reaction_or_ragdoll(base, ext, av.handle) };
             if should_yield_for_hit_reaction(has_reaction, drift_sq, force_snap) {
                 av.last_pos = engine_pos;
-                av.loco.track_vel_xy = [0.0; 2];
+                av.loco.reset_after_snap();
                 continue;
             }
 
             // Compute FiveM `NetBlenderPedNetworkVelocity` preserving live engine `curVel.z`
             // (gravity / stairs / curbs) unless vertical divergence exceeds `1.5 m`.
             let cur_vel = read_ped_velocity(base, ext, av.handle).unwrap_or([0.0; 3]);
-            let (blended_net_vel, write_vel_z) = crate::locomotion::blend_ped_network_velocity(
+            let (mut blended_net_vel, write_vel_z) = crate::locomotion::blend_ped_network_velocity(
                 engine_pos,
                 cur_vel,
                 st.pos,
@@ -4730,6 +4734,17 @@ impl StandaloneWorldSync {
                 force_snap,
                 now,
             );
+            // Use the planner's actual horizontal stride. Adding another correction
+            // from the pre-write position would accelerate the ped a second time.
+            if let crate::locomotion::LocomotionCommand::GoToPoint {
+                tracking_vel_xy: Some(xy), ..
+            }
+            | crate::locomotion::LocomotionCommand::HoldNativeTask {
+                tracking_vel_xy: Some(xy), ..
+            } = cmd
+            {
+                blended_net_vel[..2].copy_from_slice(&xy);
+            }
             match cmd {
                 crate::locomotion::LocomotionCommand::HardSnap { pos, heading } => {
                     self.feel.ped_snaps = self.feel.ped_snaps.saturating_add(1);

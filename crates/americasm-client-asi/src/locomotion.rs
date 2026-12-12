@@ -63,9 +63,7 @@ const LOCO_MAX_LEAD_M: f32 = 12.0;
 /// Residual position error above which an idle ped walks into its exact target position.
 const LOCO_SETTLE_DIST_SQ: f32 = 0.35 * 0.35;
 
-/// While the remote player moves, the avatar is placed exactly on its network position each
-/// frame as long as it is within this distance (or two frames of travel, if more); further away
-/// it is pulled in gradually instead of popping.
+/// Radius in which the first moving sample starts directly on the network path.
 const LOCO_EXACT_FOLLOW_MAX_DRIFT_M: f32 = 0.6;
 
 /// Heading error threshold above which a standing ped triggers native `AchieveHeading`.
@@ -167,6 +165,60 @@ pub enum GaitTier {
     Sprint,
 }
 
+/// A position rendered on the previous script tick. Native walking has already
+/// displaced the engine entity by a noisy fraction of a stride by the next tick.
+#[derive(Clone, Copy, Debug)]
+struct MovingSample {
+    shown: [f32; 2],
+    target: [f32; 2],
+    velocity: [f32; 2],
+    time: Instant,
+    last_confirmed: Instant,
+}
+
+impl MovingSample {
+    /// A missing physics read also lowers the interpolated velocities on
+    /// either side of it. Coast briefly along the measured stride only while
+    /// positions independently confirm forward travel at a comparable speed.
+    fn coast(self, target: [f32; 3], vel: [f32; 3], dt: f32, now: Instant) -> Option<[f32; 2]> {
+        let [vx, vy] = self.velocity;
+        let speed = vx.hypot(vy);
+        if now.saturating_duration_since(self.last_confirmed) > Duration::from_millis(120)
+            || vel[0].hypot(vel[1]) >= 0.8 * speed
+            || vel[0] * vx + vel[1] * vy < 0.0
+        {
+            return None;
+        }
+        let dx = target[0] - self.target[0];
+        let dy = target[1] - self.target[1];
+        let distance = dx.hypot(dy);
+        let expected = speed * dt;
+        if distance < 0.005
+            || !(0.45 * expected..=1.6 * expected).contains(&distance)
+            || dx * vx + dy * vy < 0.9 * speed * distance
+        {
+            return None;
+        }
+        Some([speed * dx / distance, speed * dy / distance])
+    }
+
+    /// Predict one stride, then close only the residual. This preserves a clean
+    /// path without another frame of latency and bounds a late packet's correction
+    /// in metres per second, independent of the receiver's frame rate.
+    fn follow(shown: [f32; 2], target: [f32; 3], velocity: [f32; 2], dt: f32) -> [f32; 3] {
+        let px = shown[0] + velocity[0] * dt;
+        let py = shown[1] + velocity[1] * dt;
+        let dx = target[0] - px;
+        let dy = target[1] - py;
+        let error = dx.hypot(dy);
+        if error <= 0.002 + 0.4 * dt {
+            return target;
+        }
+        let fraction = (1.0 - (-dt / 0.075).exp()).min(6.5 * dt / error);
+        [px + dx * fraction, py + dy * fraction, target[2]]
+    }
+}
+
 /// Per-avatar native locomotion state.
 #[derive(Clone, Debug, Default)]
 pub struct RemotePedLocoState {
@@ -182,6 +234,7 @@ pub struct RemotePedLocoState {
     /// Internal critically-damped spring velocity (`m/s` in XY) for zero-overshoot tracking.
     pub track_vel_xy: [f32; 2],
     pub active_move_task: bool,
+    moving: Option<MovingSample>,
     /// Turn tasks given since the standing ped last faced the right way.
     pub turn_tries: u8,
 }
@@ -201,6 +254,7 @@ impl RemotePedLocoState {
         self.last_heading_task_at = None;
         self.last_gait = GaitTier::Idle;
         self.track_vel_xy = [0.0; 2];
+        self.moving = None;
         self.active_move_task = false;
         self.turn_tries = 0;
     }
@@ -461,37 +515,52 @@ pub fn plan_remote_ped_locomotion(
         };
     }
 
-    let vx = sanitize_f32(vel[0]);
-    let vy = sanitize_f32(vel[1]);
-    let horiz_speed = (vx * vx + vy * vy).sqrt();
-
-    let (damped_pos, tracking_vel_xy, effective_speed) = compute_critically_damped_tracking_vel(
-        engine_pos,
-        target_pos,
-        vel,
-        &mut state.track_vel_xy,
-        dt_s,
-    );
-    // Where the avatar is drawn. The engine moves the ped by its own walk step before our sync
-    // runs (measured in-game: about half the network speed, +-4 cm per frame, whatever velocity
-    // we write), so pulling gradually from there made the drawn step vary by ~19 % per frame at
-    // 3 m/s. While the player moves, draw it exactly on the network path instead; the legs keep
-    // animating from the move task. A standing ped within the settle distance is left where the
-    // engine holds it: pulling it toward a spot the engine will not let it reach (an obstacle,
-    // the stand-still task) only made it twitch every frame.
+    let dt = sanitize_f32(dt_s).clamp(0.004, 0.12);
+    let previous = state.moving.take().filter(|sample| {
+        now.saturating_duration_since(sample.time) <= Duration::from_millis(150)
+    });
+    let mut vel = vel.map(sanitize_f32);
+    let target_pos = target_pos.map(sanitize_f32);
+    let mut last_confirmed = now;
+    if let Some(sample) = previous
+        && let Some(coast) = sample.coast(target_pos, vel, dt, now)
+    {
+        vel[..2].copy_from_slice(&coast);
+        last_confirmed = sample.last_confirmed;
+    }
+    let [vx, vy, _] = vel;
+    let horiz_speed = vx.hypot(vy);
     let moving = horiz_speed >= LOCO_WALK_SPEED_MIN_MPS;
-    let exact_limit = LOCO_EXACT_FOLLOW_MAX_DRIFT_M.max(2.0 * horiz_speed * dt_s.clamp(0.0, 0.12));
-    let damped_pos = if moving && horiz_drift_sq <= exact_limit * exact_limit {
+    let exact_limit = LOCO_EXACT_FOLLOW_MAX_DRIFT_M.max(2.0 * horiz_speed * dt);
+    let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
+        // Only use the live engine position to start tracking. Switching back to
+        // it during a correction can keep an avatar behind a runner indefinitely.
+        let shown = match previous {
+            Some(sample) => MovingSample::follow(sample.shown, target_pos, [vx, vy], dt),
+            None if horiz_drift_sq <= exact_limit * exact_limit => target_pos,
+            None => MovingSample::follow([engine_pos[0], engine_pos[1]], target_pos, [vx, vy], dt),
+        };
+        state.moving = Some(MovingSample {
+            shown: [shown[0], shown[1]],
+            target: [target_pos[0], target_pos[1]],
+            velocity: [vx, vy],
+            time: now,
+            last_confirmed,
+        });
         state.track_vel_xy = [vx, vy];
-        Some([
-            sanitize_f32(target_pos[0]),
-            sanitize_f32(target_pos[1]),
-            sanitize_f32(target_pos[2]),
-        ])
-    } else if !moving && horiz_drift_sq < LOCO_SETTLE_DIST_SQ {
-        None
+        (Some(shown), Some([vx, vy]), horiz_speed)
+    } else if horiz_drift_sq < LOCO_SETTLE_DIST_SQ {
+        // Leave an idle ped where the engine holds it against a wall or stair.
+        state.track_vel_xy = [0.0; 2];
+        (None, None, horiz_speed)
     } else {
-        damped_pos
+        compute_critically_damped_tracking_vel(
+            engine_pos,
+            target_pos,
+            vel,
+            &mut state.track_vel_xy,
+            dt,
+        )
     };
 
     // Speed the legs should show: the sender's, or faster while catching up a visible drift.

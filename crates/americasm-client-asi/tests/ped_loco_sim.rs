@@ -394,3 +394,128 @@ fn a_standing_avatar_that_does_not_turn_gets_its_heading_set() {
         assert!(!matches!(cmd, LocomotionCommand::AchieveHeading { .. }));
     }
 }
+
+/// The engine has already walked half a step before the script tick. A single
+/// corrected sample must not make an otherwise steady sprint run backwards,
+/// nor cause a pop when the error falls back below the exact-follow radius.
+fn sprint_with_corrections(fps: u32, residual: impl Fn(u32) -> f32, drop_velocity: bool) -> (f32, f32, u32, f32) {
+    let t0 = Instant::now();
+    let mut st = RemotePedLocoState::with_initial_heading(0.0);
+    let dt = 1.0 / fps as f32;
+    let speed = 6.5;
+    let mut shown = -5310.0;
+    let (mut min_speed, mut max_speed, mut stops, mut end_error) = (speed, speed, 0, 0.0);
+    for frame in 1..=4 * fps {
+        let t = frame as f32 * dt;
+        let x = -5310.0 + speed * t + residual(frame);
+        let vx = if drop_velocity && (frame % 14 < 2) { 0.0 } else { speed };
+        let engine = [shown + 0.45 * speed * dt, 3300.0, 67.0];
+        let cmd = plan_remote_ped_locomotion(
+            &mut st, engine, 0.0, [x, 3300.0, 67.0], 0.0, [vx, 0.0, 0.0], dt,
+            false, t0 + Duration::from_secs_f32(t),
+        );
+        let placed = match cmd {
+            LocomotionCommand::GoToPoint { damped_pos, .. }
+            | LocomotionCommand::HoldNativeTask { damped_pos, .. } => damped_pos.unwrap_or(engine),
+            LocomotionCommand::StopAt { .. } => {
+                stops += 1;
+                engine
+            }
+            LocomotionCommand::AchieveHeading { .. } => engine,
+            LocomotionCommand::HardSnap { .. } => panic!("a short correction is not a teleport"),
+        };
+        if frame > 2 {
+            let v = (placed[0] - shown) / dt;
+            min_speed = f32::min(min_speed, v);
+            max_speed = f32::max(max_speed, v);
+        }
+        shown = placed[0];
+        end_error = (x - shown).abs();
+    }
+    (min_speed, max_speed, stops, end_error)
+}
+
+#[test]
+fn forward_sprint_survives_a_late_position_correction() {
+    for fps in [60, 35, 21, 120] {
+        // Position revised backwards by 50 ms for up to 80 ms, then restored.
+        let (min, max, _, end) = sprint_with_corrections(fps, |f| {
+            if (fps..=fps + fps / 13).contains(&f) { -0.325 } else { 0.0 }
+        }, false);
+        println!("{fps} fps late sample: {min:.2}..{max:.2} m/s, residual {end:.4} m");
+        assert!(min >= 0.0 && max < 13.0 && end < 0.01);
+    }
+}
+
+#[test]
+fn closing_a_gap_does_not_pop_back_into_exact_follow() {
+    for fps in [60, 35, 21, 120] {
+        let (min, max, _, end) = sprint_with_corrections(fps, |f| {
+            if f >= fps { 1.5 } else { 0.0 }
+        }, false);
+        println!("{fps} fps gap: {min:.2}..{max:.2} m/s, residual {end:.4} m");
+        assert!(min >= 0.0 && max < 14.0 && end < 0.01);
+    }
+}
+
+#[test]
+fn zero_speed_samples_during_forward_progress_do_not_restart_the_legs() {
+    for fps in [60, 35, 21, 120] {
+        let (min, max, stops, end) = sprint_with_corrections(fps, |_| 0.0, true);
+        println!("{fps} fps velocity gaps: {min:.2}..{max:.2} m/s, {stops} stops, residual {end:.4} m");
+        assert_eq!(stops, 0);
+        assert!(min > 5.0 && max < 8.0 && end < 0.01);
+    }
+}
+
+/// Short section of an orbit in the two-peer game test, translated to the
+/// origin. The relay's interpolated velocity fades out before the two zeros,
+/// while the positions keep advancing. Speeds are in m/s and times in us.
+#[test]
+fn interpolated_velocity_dropout_on_a_curve_preserves_momentum() {
+    let samples: [(u64, f32, f32, f32, f32); 15] = [
+        (0, 0.00000, 0.00000, 4.5406, -4.6578),
+        (33197, 0.14630, -0.16280, 4.3344, -4.8383),
+        (66671, 0.28150, -0.32980, 4.1531, -5.0062),
+        (100240, 0.41300, -0.50780, 3.9469, -5.1688),
+        (134583, 0.53100, -0.69160, 3.5938, -5.4062),
+        (167392, 0.62400, -0.85150, 2.2465, -3.7652),
+        (202570, 0.70100, -0.99460, 0.0000, 0.0000),
+        (234643, 0.77900, -1.14960, 0.0000, 0.0000),
+        (268425, 0.91040, -1.45430, 2.1117, -5.1000),
+        (302015, 0.98660, -1.67380, 2.0941, -6.1477),
+        (333842, 1.04570, -1.87420, 1.7652, -6.2559),
+        (366691, 1.09900, -2.08350, 1.5203, -6.3203),
+        (399625, 1.14200, -2.29250, 1.2734, -6.3809),
+        (433965, 1.17650, -2.51050, 1.0078, -6.4207),
+        (467083, 1.19900, -2.72830, 0.7422, -6.4605),
+    ];
+    let mut st = RemotePedLocoState::default();
+    let t0 = Instant::now();
+    let mut shown = [0.0; 3];
+    let mut last_time = 0;
+    let (mut low, mut high, mut stops) = (6.5_f32, 6.5_f32, 0);
+    for (us, x, y, vx, vy) in samples {
+        let dt = Duration::from_micros(us - last_time).as_secs_f32();
+        let cmd = plan_remote_ped_locomotion(
+            &mut st, shown, 0.0, [x, y, 0.0], 0.0, [vx, vy, 0.0],
+            dt, false, t0 + Duration::from_micros(us),
+        );
+        let placed = match cmd {
+            LocomotionCommand::GoToPoint { damped_pos, .. }
+            | LocomotionCommand::HoldNativeTask { damped_pos, .. } => damped_pos.unwrap_or(shown),
+            _ => { stops += 1; shown }
+        };
+        if dt > 0.0 {
+            let speed = (placed[0] - shown[0]).hypot(placed[1] - shown[1]) / dt;
+            low = low.min(speed);
+            high = high.max(speed);
+        }
+        shown = placed;
+        last_time = us;
+    }
+    println!("curve with missing velocity: {low:.2}..{high:.2} m/s, {stops} stops");
+    assert_eq!(stops, 0);
+    assert!(low > 3.0 && high < 10.0);
+    assert!((shown[0] - 1.199).hypot(shown[1] + 2.7283) < 0.04);
+}
