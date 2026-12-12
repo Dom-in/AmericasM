@@ -267,6 +267,7 @@ pub struct ClientScriptFlush {
     pub state_bag_writes: Vec<(BagTarget, String, BagValue, bool)>,
     pub logs: Vec<(String, String)>,
     pub notifications: Vec<String>,
+    pub proximity_chat: Option<String>,
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
     pub nui_callbacks_processed: usize,
@@ -1058,10 +1059,11 @@ impl ClientResourceManager {
             }
             return self.drain_flush();
         }
-        if self.active_bundles.is_empty() {
+        let proximity = sender_id == PlayerId::SERVER && name == "cta:chat:proximity";
+        if self.active_bundles.is_empty() && !proximity {
             return ClientScriptFlush::default();
         }
-        let args = match decode_script_args(payload) {
+        let mut args = match decode_script_args(payload) {
             Ok(decoded) => decoded,
             Err(_) => {
                 if payload.is_empty() {
@@ -1085,6 +1087,27 @@ impl ClientResourceManager {
             }
             return self.drain_flush();
         }
+        // The server already checked range and formatted the sender. A
+        // notification loses the end at the HUD byte or character limit.
+        let proximity_chat = if proximity
+            && args.len() == 7
+            && let Some(ScriptValue::Str(line)) = args.get(2)
+            && !line.trim().is_empty()
+        {
+            let full = line.clone();
+            // Local-only optional argument. The same Lua bundle must still
+            // show a notification on clients without native proximity chat.
+            args.push(ScriptValue::Bool(true));
+            Some(full)
+        } else {
+            None
+        };
+        if self.active_bundles.is_empty() {
+            return ClientScriptFlush {
+                proximity_chat,
+                ..Default::default()
+            };
+        }
         let _ = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
@@ -1093,7 +1116,9 @@ impl ClientResourceManager {
             },
             &self.host,
         );
-        self.drain_flush()
+        let mut flush = self.drain_flush();
+        flush.proximity_chat = proximity_chat;
+        flush
     }
 
     pub fn dispatch_chat_command(
@@ -2508,6 +2533,86 @@ mod asset_port_tests {
             advertised_asset_http_addr(server, Some(&BagValue::Str("8080".into()))),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proximity_chat_tests {
+    use super::*;
+
+    #[test]
+    fn native_proximity_keeps_the_whole_line_without_a_second_short_toast() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+        let mut manager = ClientResourceManager::new();
+        for name in ["americasm-lib", "americasm-chat"] {
+            manager
+                .load_verified_bundle(ResourceBundle::load_from_dir(&root.join(name)).unwrap())
+                .unwrap();
+        }
+        let _ = manager.drain_flush();
+        let body = format!("{}{}!", "Å".repeat(76), "W".repeat(99));
+        assert_eq!(body.len() + "/me ".len(), americasm_proto::MAX_STRING_LEN);
+        for (kind, line) in [
+            ("me", format!("* Linn Åström {body}")),
+            ("do", format!("** {body} (( Linn Åström ))")),
+        ] {
+            assert!(line.len() > americasm_scripting::MAX_HUD_TEXT_BYTES);
+            let payload = encode_script_args(&[
+                ScriptValue::Int(7),
+                ScriptValue::Str(kind.into()),
+                ScriptValue::Str(line.clone()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ])
+            .unwrap();
+            let event = "cta:chat:proximity";
+            let out = manager.dispatch_server_net_event(PlayerId::SERVER, event, &payload);
+            assert_eq!(
+                out.proximity_chat,
+                Some(line),
+                "toasts={:?}",
+                out.notifications
+            );
+            assert!(out.notifications.is_empty());
+            assert!(
+                manager
+                    .dispatch_server_net_event(PlayerId(7), event, &payload)
+                    .proximity_chat
+                    .is_none()
+            );
+            let mut loading = ClientResourceManager::new();
+            assert_eq!(
+                loading
+                    .dispatch_server_net_event(PlayerId::SERVER, event, &payload)
+                    .proximity_chat,
+                out.proximity_chat
+            );
+        }
+        let payload = encode_script_args(&[ScriptValue::Str("invalid appearance".into())]).unwrap();
+        let warning = manager.dispatch_server_net_event(
+            PlayerId::SERVER,
+            "cta:chat:appearanceRejected",
+            &payload,
+        );
+        assert!(warning.proximity_chat.is_none());
+        assert_eq!(warning.notifications, ["[RP-LOCK] invalid appearance"]);
+        // Old clients invoke this Lua bundle without a native-render flag.
+        // Leave the original alert in place for them.
+        let old = manager.dispatch_local_event(
+            "cta:chat:proximity",
+            vec![
+                ScriptValue::Int(7),
+                ScriptValue::Str("me".into()),
+                ScriptValue::Str("* legacy".into()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ],
+        );
+        assert_eq!(old.notifications, ["* legacy"]);
     }
 }
 

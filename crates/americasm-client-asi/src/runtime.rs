@@ -3967,6 +3967,9 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     for (target, key, value, replicated) in flush.state_bag_writes {
         let _ = rt.transport.set_state_bag(target, key, value, replicated);
     }
+    if let Some(line) = flush.proximity_chat {
+        crate::overlay_d3d12::push_incoming_chat(line);
+    }
     for toast in flush.notifications {
         crate::overlay_d3d12::push_toast(toast);
     }

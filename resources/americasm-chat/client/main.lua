@@ -23,10 +23,12 @@ local function notify(msg, kind)
     end
 end
 
-RegisterNetEvent("cta:chat:proximity", function(senderId, kind, formattedText, x, y, z, radius)
+RegisterNetEvent("cta:chat:proximity", function(senderId, kind, formattedText, x, y, z, radius, nativeChat)
     pushHistory(kind, formattedText)
     print("[" .. string.upper(tostring(kind or "RP")) .. "] " .. tostring(formattedText))
-    notify(formattedText, "info")
+    if nativeChat ~= true then
+        notify(formattedText, "info")
+    end
 end)
 
 RegisterNetEvent("cta:chat:appearanceRejected", function(reason)
