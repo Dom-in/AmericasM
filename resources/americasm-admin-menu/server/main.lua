@@ -165,18 +165,18 @@ local function executeAdminAction(src, action, args)
         if model == nil then
             return false, "usage: /car <model> (alphanumeric/underscore/dash, 2-48 chars)"
         end
-        local spawnedNetId = nil
-        if type(SpawnServerVehicle) == "function" and type(GetPlayerCoords) == "function" then
-            local px, py, pz = GetPlayerCoords(actorPid)
-            if px ~= nil then
-                local okSpawn, netId = pcall(SpawnServerVehicle, model, px + 2.5, py, pz, 0.0, {
-                    plate = "STAFF" .. tostring(actorPid % 1000),
-                    persist = false,
-                })
-                if okSpawn and type(netId) == "number" and netId > 0 then
-                    spawnedNetId = netId
-                end
-            end
+        local px, py, pz = GetPlayerCoords(actorPid)
+        if not AdminIsFiniteNumber(px) or not AdminIsFiniteNumber(py) or not AdminIsFiniteNumber(pz) then
+            return false, "Vehicle spawn failed. Wait for your character to enter the world."
+        end
+        local ok, spawnedNetId = pcall(SpawnServerVehicle, model, px + 2.5, py, pz, 0.0, {
+            plate = "STAFF" .. tostring(actorPid % 1000),
+            persist = false,
+            routing_bucket = GetPlayerRoutingBucket(actorPid),
+        })
+        if not ok or not AdminIsFiniteNumber(spawnedNetId) or spawnedNetId <= 0 then
+            appendAudit(actorPid, "car_failed", model)
+            return false, "Vehicle spawn failed. Please try again."
         end
         TriggerClientEvent("cta:adminmenu:spawnVehicle", actorPid, { model = model, net_id = spawnedNetId })
         appendAudit(actorPid, "car", model)

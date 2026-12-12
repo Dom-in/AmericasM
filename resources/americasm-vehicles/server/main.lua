@@ -1,6 +1,5 @@
 -- Server-authoritative vehicle spawning, lock/unlock, seat management & despawn cleanup (/dv).
 
-local nextNetId = 1000
 local vehiclesById = {}      -- [netId] = { id, owner, model, label, maxSeats, locked, seats = { [seatIdx] = playerId }, pos = {x,y,z} }
 local playerOwnedVehicle = {} -- [playerId] = netId
 local playerCurrentSeat = {}  -- [playerId] = { netId, seat }
@@ -22,8 +21,34 @@ local function parsePlayerId(raw)
     return parseFiniteInt(raw, 1, 65535)
 end
 
+-- Vehicle actors and these UI events must have the same audience.
+local function tellVehicleWorld(veh, name, ...)
+    local players = GetPlayers()
+    local all = true
+    for i, raw in ipairs(players) do
+        local pid = parsePlayerId(raw)
+        if pid and GetPlayerRoutingBucket(pid) == veh.bucket then
+            players[i] = pid
+        else
+            players[i] = false
+            all = false
+        end
+    end
+    -- The host snapshots all connected clients before dispatch. Encode
+    -- the payload once when everyone is in the same world.
+    if all and #players > 0 then
+        TriggerClientEvent(name, -1, ...)
+    else
+        for _, pid in ipairs(players) do
+            if pid then
+                TriggerClientEvent(name, pid, ...)
+            end
+        end
+    end
+end
+
 local function isNearVehicle(pid, veh)
-    if veh == nil or veh.pos == nil or type(GetPlayerCoords) ~= "function" then
+    if veh == nil or veh.pos == nil or GetPlayerRoutingBucket(pid) ~= veh.bucket then
         return false
     end
     local px, py, pz = GetPlayerCoords(pid)
@@ -85,7 +110,7 @@ local function despawnVehicle(netId, reason)
 
     vehiclesById[netId] = nil
     GlobalState.active_vehicles = countActiveVehicles()
-    TriggerClientEvent("cta:vehicles:despawned", -1, netId, tostring(reason or "despawn"))
+    tellVehicleWorld(veh, "cta:vehicles:despawned", netId, tostring(reason or "despawn"))
     return true
 end
 
@@ -99,17 +124,13 @@ local function spawnVehicleForPlayer(playerId, modelName)
         return nil, "unknown vehicle model (try: cheetah, sultan, buffalo, granger, comet, sanchez)"
     end
 
-    -- Enforce single personal vehicle limit by cleaning up previous vehicle first.
     local prevId = playerOwnedVehicle[pid]
-    if prevId then
-        despawnVehicle(prevId, "replaced")
-    end
-    clearPlayerSeat(pid)
-
     local x, y, z = GetPlayerCoords(pid)
-    if x == nil then
-        x, y, z = -5354.0, 3489.0, 66.8
+    if not isFiniteInRange(x, -1e6, 1e6) or not isFiniteInRange(y, -1e6, 1e6)
+        or not isFiniteInRange(z, -1e6, 1e6) then
+        return nil, "Vehicle spawn failed. Wait for your character to enter the world."
     end
+    local bucket = GetPlayerRoutingBucket(pid)
     local hdg = (type(GetPlayerHeading) == "function" and GetPlayerHeading(pid)) or 0.0
     -- Spawn 4.8m ahead of the player and offset laterally if another vehicle occupies the bay.
     local spawnX = x - math.sin(hdg) * 4.8
@@ -121,8 +142,8 @@ local function spawnVehicleForPlayer(playerId, modelName)
         local cx = spawnX + rightX * (attempt * 6.5)
         local cy = spawnY + rightY * (attempt * 6.5)
         local occupied = false
-        for _, existing in pairs(vehiclesById) do
-            if existing.pos then
+        for id, existing in pairs(vehiclesById) do
+            if id ~= prevId and existing.bucket == bucket and existing.pos then
                 local dx = existing.pos.x - cx
                 local dy = existing.pos.y - cy
                 if (dx * dx + dy * dy) < (6.0 * 6.0) then
@@ -139,25 +160,25 @@ local function spawnVehicleForPlayer(playerId, modelName)
     end
     local vehHeading = hdg + 1.5707963
 
-    local netId = nextNetId
-    nextNetId = nextNetId + 1
-
-    local serverEntityNetId = nil
-    if type(SpawnServerVehicle) == "function" then
-        local spawnModel = spec.hash or spec.model
-        local okSpawn, srvNet = pcall(SpawnServerVehicle, spawnModel, spawnX, spawnY, spawnZ, vehHeading, {
-            plate = "AM" .. tostring(netId % 100000),
-            locked = false,
-            persist = false,
-        })
-        if okSpawn and type(srvNet) == "number" and srvNet > 0 then
-            serverEntityNetId = srvNet
-        end
+    -- Queue the replacement first. A refused spawn leaves the existing car
+    -- and all its occupants intact. Keep the host id for bags and commands.
+    local ok, netId = pcall(SpawnServerVehicle, spec.hash or spec.model, spawnX, spawnY, spawnZ, vehHeading, {
+        plate = "AM" .. tostring(pid),
+        locked = false,
+        persist = false,
+        routing_bucket = bucket,
+    })
+    if not ok or not parseFiniteInt(netId, 1, 0xFFFFFFFF) then
+        return nil, "Vehicle spawn failed. Please try again."
     end
-
+    if prevId then
+        despawnVehicle(prevId, "replaced")
+    end
+    clearPlayerSeat(pid)
     local veh = {
         id = netId,
-        serverEntityNetId = serverEntityNetId,
+        serverEntityNetId = netId,
+        bucket = bucket,
         owner = pid,
         model = spec.model,
         label = spec.label,
@@ -183,7 +204,7 @@ local function spawnVehicleForPlayer(playerId, modelName)
 
     GlobalState.active_vehicles = countActiveVehicles()
 
-    TriggerClientEvent("cta:vehicles:spawned", -1, {
+    tellVehicleWorld(veh, "cta:vehicles:spawned", {
         net_id = netId,
         owner = pid,
         model = spec.model,
@@ -206,10 +227,8 @@ local function toggleVehicleLock(playerId)
     local veh = vehiclesById[netId]
     veh.locked = not veh.locked
     SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
-    -- The server enforces locks from the authoritative "veh:locked" bag (seat and ownership claims).
-    -- That bag lives on the real server entity id, not this script's local registry id.
-    SetStateBag("entity:" .. tostring(veh.serverEntityNetId or netId), "veh:locked", veh.locked, true)
-    TriggerClientEvent("cta:vehicles:lockChanged", -1, netId, veh.locked)
+    SetStateBag("entity:" .. tostring(netId), "veh:locked", veh.locked, true)
+    tellVehicleWorld(veh, "cta:vehicles:lockChanged", netId, veh.locked)
     return veh.locked, nil
 end
 
@@ -240,7 +259,7 @@ local function assignSeat(playerId, netId, seatIndex)
     veh.seats[seat] = pid
     playerCurrentSeat[pid] = { netId = vid, seat = seat }
     SetStateBag("player:" .. tostring(pid), "vehicle:seat", seat, true)
-    TriggerClientEvent("cta:vehicles:seatChanged", -1, vid, pid, seat)
+    tellVehicleWorld(veh, "cta:vehicles:seatChanged", vid, pid, seat)
     return true, "moved to seat " .. tostring(seat)
 end
 
