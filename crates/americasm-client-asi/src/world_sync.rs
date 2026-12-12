@@ -2210,6 +2210,31 @@ impl VehicleInterpBuffer {
         true
     }
 
+    fn predicted_stop_time(
+        basis: VehicleInterpSample,
+        stop: VehicleInterpSample,
+    ) -> Option<Instant> {
+        let speed2 = dist_sq_3d(basis.vel, [0.; 3]);
+        let along = (0..3)
+            .map(|k| (stop.pos[k] - basis.pos[k]) * basis.vel[k])
+            .sum::<f32>();
+        if speed2 < 0.25
+            || along < 0.
+            || along * along < 0.98 * speed2 * dist_sq_3d(stop.pos, basis.pos)
+            || quat_angle_between_rad(basis.rot_quat, stop.rot_quat) > 0.2
+        {
+            return None;
+        }
+        let seconds = along / speed2;
+        let limit = Duration::from_millis(VEH_DEAD_RECKON_MAX_MS);
+        if !(0.0..=limit.as_secs_f32()).contains(&seconds) {
+            return None;
+        }
+        let crossing = basis.recv_at + Duration::from_secs_f32(seconds);
+        (crossing <= stop.recv_at && stop.recv_at.duration_since(crossing) <= limit)
+            .then_some(crossing)
+    }
+
     // The relay projects a driver's pose by up to one relay horizon. If a
     // stopped pose later arrives behind those estimates, don't play the
     // overshoot and then drive the car backward to the actual stop.
@@ -2219,6 +2244,23 @@ impl VehicleInterpBuffer {
         }
         let horizon =
             Duration::from_millis(americasm_proto::net_timeline::MAX_RELAY_EXTRAPOLATION_MS);
+        // A missing moving packet can leave only the display prediction
+        // beyond the stop. Find the crossing on the same straight segment
+        // before interpolating to a later stationary server timestamp.
+        if let Some(basis) = self.dr_basis
+            && self.newest_at() == Some(basis.recv_at)
+            && let Some(previous) = self.last_sample_at
+            && let Some(crossing) = Self::predicted_stop_time(basis, stop)
+        {
+            let shown = self.raw_at(previous);
+            if crossing > basis.recv_at && crossing < stop.recv_at {
+                self.push_raw(VehicleInterpSample {
+                    recv_at: crossing,
+                    ..stop
+                });
+            }
+            return shown;
+        }
         let mut first = None;
         for i in (0..self.len).rev() {
             let Some(s) = self.ring[(self.head + i) % VEH_INTERP_RING_CAP] else {
@@ -12798,6 +12840,94 @@ mod layout_tests {
             Some(123),
             Some([31.9, 3.0, 1.0])
         ));
+    }
+
+    #[test]
+    fn vehicle_stop_received_during_prediction_adds_no_unseen_forward_step() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for sign in [1.0, -1.0] {
+            for last_ms in [50, 75, 100] {
+                let mut buf = VehicleInterpBuffer::default();
+                send_gap_sample(&mut buf, at(0), [0.; 3], [18. * sign, 0., 0.]);
+                let displayed = sign * buf.sample_at(at(last_ms), 0.).unwrap().pos[0];
+                // The last real packet was still short of the stop. Only our
+                // prediction could have passed it when the update arrives.
+                send_gap_sample(&mut buf, at(80), [sign, 0., 0.], [0.; 3]);
+                let frame = sign * buf.sample_at(at(last_ms + 33), 0.).unwrap().pos[0];
+                assert!(
+                    frame <= displayed.max(1.) + 0.001,
+                    "last={last_ms} sign={sign} shown={displayed} next={frame}"
+                );
+                assert!(frame >= 0.999);
+                if displayed > 1.0 {
+                    assert!(frame > 1.0 && frame < displayed, "keep a smooth correction");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_stop_does_not_brake_early_when_the_final_position_is_still_ahead() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        send_gap_sample(&mut buf, at(0), [0.; 3], [18., 0., 0.]);
+        buf.sample_at(at(30), 0.).unwrap();
+        send_gap_sample(&mut buf, at(120), [2.16, 0., 0.], [0.; 3]);
+        for ms in [50, 80, 105, 120, 180] {
+            let frame = buf.sample_at(at(ms), 0.).unwrap();
+            assert!((frame.pos[0] - 0.018 * ms.min(120) as f32).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn vehicle_stop_received_ahead_of_playout_does_not_add_a_second_roll_forward() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for last_ms in [58, 106, 138] {
+            let mut buf = VehicleInterpBuffer::default();
+            send_gap_sample(&mut buf, at(0), [0.; 3], [18., 0., 0.]);
+            let shown = buf.sample_at(at(last_ms), 0.).unwrap().pos[0];
+            // Two delayed car frames are missing. The final stationary state
+            // arrives while the render clock is still inside that gap.
+            send_gap_sample(&mut buf, at(200), [1.8, 0., 0.], [0.; 3]);
+            let mut prev = shown;
+            for step in 0..=45 {
+                let ms = last_ms + step * 17;
+                let x = buf.sample_at(at(ms), 0.).unwrap().pos[0];
+                assert!(
+                    x <= 1.8_f32.max(prev) + 0.001,
+                    "t={ms} last={last_ms} prev={prev} x={x}"
+                );
+                assert!(x + 0.001 >= 1.8_f32.min(prev));
+                prev = x;
+            }
+            assert!((prev - 1.8).abs() < 0.005);
+        }
+    }
+
+    #[test]
+    fn vehicle_stop_requires_a_contact_point_on_the_predicted_path() {
+        let start = Instant::now();
+        let basis =
+            clean_vehicle_sample(start, [0.; 3], [0., 0., 0., 1.], [18., 0., 0.], [0.; 3], 0.);
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, pos) in [
+            (100, [2.4, 0., 0.]),  // still ahead of the forecast
+            (160, [-0.5, 0., 0.]), // reverse
+            (160, [1.8, 1., 0.]),  // sideways
+            (380, [5.4, 0., 0.]),  // outside the prediction window
+            (500, [1.8, 0., 0.]),  // much later correction
+        ] {
+            let stop = VehicleInterpSample {
+                recv_at: at(ms),
+                pos,
+                vel: [0.; 3],
+                ..basis
+            };
+            assert_eq!(VehicleInterpBuffer::predicted_stop_time(basis, stop), None);
+        }
     }
 
     #[test]
