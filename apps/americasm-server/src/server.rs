@@ -1846,6 +1846,8 @@ fn prune_ac_clips(dir: &std::path::Path, max_age: Duration) -> usize {
 
 struct DriverFrame {
     vehicle: NetEntityId,
+    /// Unreliable header of the pose used to position a car awaiting its first ID.
+    provisional_seq: Option<u32>,
     client_ms: u64,
     pos: [f32; 3],
     at: Instant,
@@ -8640,7 +8642,7 @@ impl Server {
                     !self.scratch_ordered_msgs.is_empty()
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalState(state)) => {
-                    self.handle_local_state(client_id, state, now);
+                    self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked {
@@ -8651,7 +8653,7 @@ impl Server {
                     // A tick the server has not sent yet would pin the baseline in the future
                     // (later real acks are then never newer), so every peer stays "dirty".
                     if !snapshot_ack_plausible(acked_snapshot_tick, self.server_tick) {
-                        self.handle_local_state(client_id, state, now);
+                        self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                         return;
                     }
                     client.has_acked_snapshot = true;
@@ -8661,7 +8663,7 @@ impl Server {
                     } else if acked_snapshot_tick == client.acked_snapshot_tick {
                         client.acked_bits |= ack_bits;
                     }
-                    self.handle_local_state(client_id, state, now);
+                    self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(state)) => {
@@ -8717,7 +8719,18 @@ impl Server {
         }
     }
 
-    fn handle_local_state(&mut self, client_id: PlayerId, mut state: PlayerState, now: Instant) {
+    #[cfg(test)]
+    fn handle_local_state(&mut self, client_id: PlayerId, state: PlayerState, now: Instant) {
+        self.handle_local_state_packet(client_id, state, 0, now);
+    }
+
+    fn handle_local_state_packet(
+        &mut self,
+        client_id: PlayerId,
+        mut state: PlayerState,
+        pkt_seq: u32,
+        now: Instant,
+    ) {
         // Also with the anticheat off: NaN/inf must never reach grids, history or peers.
         if !player_state_finite(&state) {
             return;
@@ -9072,6 +9085,7 @@ impl Server {
         // Authoritative vehicle NetEntityId allocation, exclusive seat locking (bucket + 15 m
         // proximity checked), & driver handoff.
         let seat_check_pos = state.pos;
+        let mut provisional_seq = None;
         if state.seat_idx == 0 && (state.veh_model != 0 || state.veh_net_id.is_valid()) {
             let existing_tracked = state.veh_net_id.is_valid()
                 && (self.entity_authority.vehicle(state.veh_net_id).is_some()
@@ -9139,6 +9153,7 @@ impl Server {
                     state.veh_heading,
                 );
                 state.veh_net_id = net_id;
+                provisional_seq = Some(pkt_seq);
                 // Checked: a seat (and with it the vehicle envelope) only for a vehicle the server
                 // tracks, in this bucket, near the player. The legacy fallback id gets no seat.
                 let _ = self.entity_authority.try_reserve_seat_checked(
@@ -9190,6 +9205,10 @@ impl Server {
                 if state.seat_idx == 0
                     && self.entity_authority.player_seat(client_id) == Some((state.veh_net_id, 0))
                 {
+                    if provisional_seq.is_some() {
+                        // ensure_owner_vehicle_at already moved the car to this frame.
+                        exact_vehicle_stamp = Some((state.veh_net_id, client_ms));
+                    }
                     if let Some((vid, veh_pos, at)) = client.pending_vehicle_stamp
                         && vid == state.veh_net_id
                         && now.saturating_duration_since(at) <= VEHICLE_STAMP_PAIR_WINDOW
@@ -9203,6 +9222,7 @@ impl Server {
                     }
                     client.recent_seated_frames.push_back(DriverFrame {
                         vehicle: state.veh_net_id,
+                        provisional_seq,
                         client_ms,
                         pos: state.veh_pos,
                         at: now,
@@ -9218,10 +9238,10 @@ impl Server {
             client.latest_state = state;
         }
         if let Some((vid, client_ms)) = exact_vehicle_stamp
-            && let Some(stamp) = self.vehicle_relay_stamps.get_mut(&vid)
-            && stamp.0 == client_id
+            && self.entity_authority.owner_of(vid) == Some(client_id)
         {
-            stamp.1 = client_ms;
+            self.vehicle_relay_stamps
+                .insert(vid, (client_id, client_ms));
         }
         let now_ms = self.elapsed_ms_u32(now);
         self.lag_comp.record_sample(client_id, now_ms, pos);
@@ -9380,12 +9400,33 @@ impl Server {
             && let Some(car) = self.entity_authority.vehicle(id)
             && car.model == state.model
             && car.owner == client_id
-            && c.recent_seated_frames
+        {
+            // Game clients send the anonymous car before the player pose. If a
+            // subsequent provisional pose has already advanced this same car,
+            // don't rewind it or spawn a second copy, even if a pose was lost.
+            if pkt_seq != 0
+                && let Some(latest) = c.recent_seated_frames.back()
+                && latest.recent(id, now)
+                && let Some(driver_seq) = latest.provisional_seq
+                && driver_seq != 0
+                && seq_is_stale(driver_seq, pkt_seq)
+                && !same_vehicle_frame(latest.pos, state.pos)
+                && americasm_proto::sync::nearest_owned_vehicle(
+                    std::iter::once(car),
+                    client_id,
+                    state.model,
+                    state.pos,
+                ) == Some(id)
+            {
+                return;
+            }
+            if c.recent_seated_frames
                 .iter()
                 .rev()
                 .any(|frame| frame.recent(id, now) && same_vehicle_frame(frame.pos, state.pos))
-        {
-            state.net_id = id;
+            {
+                state.net_id = id;
+            }
         }
         if pkt_seq != 0
             && state.net_id.is_valid()
@@ -16335,6 +16376,74 @@ mod tests {
             now + Duration::from_millis(70),
         );
         assert_eq!(server.vehicle_relay_stamps[&pending.0], previously);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_late_initial_packet_does_not_rewind_a_moving_driver() {
+        check_delayed_registration(false);
+    }
+
+    #[test]
+    fn registration_missing_first_driver_frame_does_not_duplicate_a_moving_car() {
+        check_delayed_registration(true);
+    }
+
+    fn check_delayed_registration(lose_first_driver_frame: bool) {
+        use super::{ReliableChannel, UnreliableMsg};
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut channel = ReliableChannel::new();
+        let now = Instant::now();
+        let start = [100.0, 100.0, 30.0];
+        let advanced = [100.0, 100.5, 30.0];
+        let car = VehicleState {
+            owner: pid,
+            model: 456,
+            pos: start,
+            vel: [0., 10., 0.],
+            ..VehicleState::default()
+        };
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: start,
+            veh_pos: start,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        // Same order as the game client. Both player reports precede the
+        // server ID reaching the client. The car packet takes the slow route.
+        let delayed = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car));
+        let current = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: driver.clone(),
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        let later = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: PlayerState {
+                seq: 2,
+                tick_ms: 150,
+                pos: advanced,
+                veh_pos: advanced,
+                ..driver
+            },
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        if !lose_first_driver_frame {
+            server.handle_client_packet(pid, current, now);
+        }
+        server.handle_client_packet(pid, later, now + Duration::from_millis(50));
+        let (id, _) = server.entity_authority.player_seat(pid).unwrap();
+        assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, advanced);
+        server.handle_client_packet(pid, delayed, now + Duration::from_millis(80));
+        assert_eq!(server.entity_authority.len(), 1);
+        assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, advanced);
+        assert_eq!(server.vehicle_relay_stamps.get(&id), Some(&(pid, 150)));
         server.shutdown();
     }
 
