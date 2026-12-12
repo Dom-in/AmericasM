@@ -1808,6 +1808,7 @@ impl AsiRuntime {
     /// death or health reading on the previous body applies to this one.
     fn on_local_ped_recreated(&mut self) {
         self.reset_foot_motion();
+        self.reset_local_seat();
         self.band_guard_ped = 0;
         self.health_max_ped = 0;
         self.dead_threshold_at = None;
@@ -1825,7 +1826,15 @@ impl AsiRuntime {
         }
     }
 
+    fn reset_local_seat(&mut self) {
+        self.local_driven_veh = None;
+        self.local_veh_motion = None;
+        self.last_seat_log = None;
+        self.seat_yield = None;
+    }
+
     fn clear_session_intents(&mut self) {
+        self.reset_local_seat();
         self.pending_console_commands.clear();
         self.server_join_spawn = None;
         self.last_respawn_exec = None;
@@ -1862,7 +1871,6 @@ impl AsiRuntime {
         self.pending_local_weapon = None;
         self.pending_open_creator = false;
         self.creator_auto_swapped = false;
-        self.local_driven_veh = None;
         self.local_health = 100.0;
         self.local_downed = false;
         self.env_death_at = None;
@@ -3114,7 +3122,6 @@ pub fn detach() {
         rt.creator_frozen_ped = 0;
         rt.creator_preview_appearance = None;
         rt.creator_preview_dirty = false;
-        rt.local_driven_veh = None;
         rt.local_health = 100.0;
         rt.local_downed = false;
         rt.prev_fire_key_down = false;
@@ -8329,6 +8336,50 @@ mod tests {
         assert!(script_tick_stalled(true, None, now));
         // No tick source at all: always poll.
         assert!(script_tick_stalled(false, fresh, now));
+    }
+
+    #[test]
+    fn local_seat_cannot_follow_a_player_into_a_new_session() {
+        let mut rt = runtime_with_a_driver();
+        rt.end_session_state();
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.seat_yield.is_none());
+        assert!(rt.last_seat_log.is_none());
+    }
+
+    #[test]
+    fn local_seat_cannot_follow_a_recreated_ped_at_the_same_address() {
+        let mut rt = runtime_with_a_driver();
+        rt.on_local_ped_recreated();
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.seat_yield.is_none());
+        assert!(rt.last_seat_log.is_none());
+    }
+
+    fn runtime_with_a_driver() -> AsiRuntime {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        let ptr = 0x5080;
+        rt.local_driven_veh = Some((0x2134, NetEntityId(19), now, ptr));
+        rt.local_veh_motion = Some(LocalVehicleMotion {
+            ptr,
+            at: now,
+            pos: [3., 25., 81.],
+            rot_quat: [0., 0., 0.6, 0.8],
+            vel: [0., 11., 0.],
+            ang_vel: [0., 0., 0.3],
+        });
+        rt.seat_yield = Some(LocalSeatYield {
+            veh: ptr,
+            seat: 0,
+            attempt: 2,
+            next_at: now,
+            gave_up: true,
+        });
+        rt.last_seat_log = Some((ptr, 0));
+        rt
     }
 
     #[test]
