@@ -1426,6 +1426,13 @@ impl CompactVehicleBuffers {
     }
 }
 
+#[derive(Default)]
+struct LastVehicleBroadcast {
+    pose: ([f32; 3], [f32; 4], [f32; 3], u16),
+    owner: PlayerId,
+    seats: Vec<(i8, PlayerId)>,
+}
+
 /// Checks whether a `VehicleState` meaningfully changed compared to its last broadcast pose.
 #[inline]
 fn vehicle_state_changed(prev: &([f32; 3], [f32; 4], [f32; 3], u16), cur: &VehicleState) -> bool {
@@ -2218,7 +2225,7 @@ pub struct Server {
     vehicles: HashMap<NetEntityId, VehicleRecord>,
     owner_vehicle: HashMap<PlayerId, NetEntityId>,
     ephemeral_vehicles: BTreeSet<NetEntityId>,
-    last_broadcast_vehicles: HashMap<NetEntityId, ([f32; 3], [f32; 4], [f32; 3], u16)>,
+    last_broadcast_vehicles: HashMap<NetEntityId, LastVehicleBroadcast>,
     /// `(owner, owner clock ms)` of the latest accepted update per vehicle, for relaying each
     /// vehicle as of the broadcast instant on its driver's own timeline.
     vehicle_relay_stamps: HashMap<NetEntityId, (PlayerId, u64)>,
@@ -12165,10 +12172,17 @@ impl Server {
                 let dirty = self
                     .last_broadcast_vehicles
                     .get(&veh.net_id)
-                    .is_none_or(|prev| vehicle_state_changed(prev, veh));
+                    .is_none_or(|prev| {
+                        vehicle_state_changed(&prev.pose, veh)
+                            || prev.owner != veh.owner
+                            || prev.seats != veh.seat_occupants
+                    });
                 if dirty {
-                    self.last_broadcast_vehicles
-                        .insert(veh.net_id, (veh.pos, veh.rot_quat, veh.vel, veh.flags));
+                    let saved = self.last_broadcast_vehicles.entry(veh.net_id).or_default();
+                    saved.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
+                    saved.owner = veh.owner;
+                    // Reuse storage as the car moves with the same passengers.
+                    saved.seats.clone_from(&veh.seat_occupants);
                 }
                 self.compact_vehicles.push_vehicle(veh, dirty, bucket);
             }
@@ -15649,6 +15663,51 @@ mod tests {
             }
         }
         (players, vehicles)
+    }
+
+    #[test]
+    fn servernet_a_stationary_vehicle_relays_seat_changes_before_the_idle_heartbeat() {
+        let (mut server, pid, rx, mut peer) = servernet_capture_client();
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        // Keep every sample strictly between idle heartbeat slots.
+        let now = Instant::now();
+        let mut tick = u32::from(pid.raw()) + car.raw();
+        let mut sent = |server: &mut Server| {
+            tick += 1;
+            server.server_tick = tick;
+            server.broadcast_snapshots_and_vehicles(
+                now + Duration::from_millis(u64::from(tick) * 40),
+            );
+            servernet_drain(&rx, &mut peer).1.contains(&car.raw())
+        };
+        assert!(sent(&mut server), "first sync");
+        assert!(!sent(&mut server), "no traffic while parked");
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 1)
+            .unwrap();
+        assert!(sent(&mut server), "passenger boarded");
+        assert!(!sent(&mut server), "unchanged passenger");
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        assert!(sent(&mut server), "passenger became the driver");
+        server.entity_authority.release_player_seat(pid);
+        assert!(sent(&mut server), "driver left");
+        assert!(!sent(&mut server), "empty again");
+        server.shutdown();
     }
 
     #[test]
