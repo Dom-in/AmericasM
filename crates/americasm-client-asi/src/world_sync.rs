@@ -2605,7 +2605,9 @@ impl StandaloneWorldSync {
         }
         self.vehicles
             .iter()
-            .find(|(_, rv)| rv.veh_ptr == veh_ptr)
+            .find(|(_, rv)| {
+                rv.veh_ptr == veh_ptr && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
+            })
             .map(|(&vid, _)| vid)
     }
 
@@ -2728,7 +2730,8 @@ impl StandaloneWorldSync {
 
     /// Returns the live tracked vehicle pointer for a server `NetEntityId`, if spawned.
     pub fn veh_ptr_for_net_id(&self, net_id: NetEntityId) -> Option<usize> {
-        self.vehicles.get(&net_id).map(|rv| rv.veh_ptr)
+        let rv = self.vehicles.get(&net_id)?;
+        is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable).then_some(rv.veh_ptr)
     }
 
     /// Queues a non-blocking async local player ped model swap (`CGame::CreatePlayer`) executed on
@@ -4350,9 +4353,7 @@ impl StandaloneWorldSync {
                 && (0..=MAX_VEHICLE_SEAT_IDX).contains(&st.seat_idx)
             {
                 let vptr = self
-                    .vehicles
-                    .get(&st.veh_net_id)
-                    .map(|rv| rv.veh_ptr)
+                    .veh_ptr_for_net_id(st.veh_net_id)
                     .or_else(|| {
                         (local_veh_net_id.is_valid() && local_veh_net_id == st.veh_net_id)
                             .then_some(local_veh_ptr)
@@ -12298,6 +12299,53 @@ mod layout_tests {
             assert!(!retry.blocked(PedSeatState::OnFoot, Some((0x200000, seat)), &vehicles));
             assert!(!retry.blocked(PedSeatState::OnFoot, None, &vehicles));
         }
+    }
+
+    #[test]
+    fn vehicle_binding_does_not_follow_the_address_into_the_next_engine_handle() {
+        let mut world = StandaloneWorldSync::new();
+        let id = NetEntityId(19);
+        let mut slot = [0u8; 256];
+        let ptr = slot.as_ptr() as usize;
+        let vtable = 0x1234_9870usize;
+        let handle = 0x20000027u32;
+        let rot = [0., 0., 0., 1.];
+        slot[..size_of::<usize>()].copy_from_slice(&vtable.to_ne_bytes());
+        slot[ENTITY_TYPE_OFF] = ENTITY_TYPE_VEHICLE;
+        slot[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&handle.to_ne_bytes());
+        world.vehicles.insert(
+            id,
+            RemoteVehicle {
+                veh_ptr: ptr,
+                handle,
+                vtable,
+                model_hash: 0x4321,
+                last_pos: [0.; 3],
+                last_rot_quat: rot,
+                interp: VehicleInterpBuffer::new(rot),
+                last_flags: 0,
+                steer_seen: false,
+                last_plate: String::new(),
+                last_color_primary: None,
+                last_color_secondary: None,
+                last_body_hp: None,
+                last_engine_hp: None,
+                spawned_at: Instant::now(),
+                was_local_driver: false,
+                driver_exit_grace_until: None,
+                physics_fed_at: None,
+                physics_checked: false,
+                damage_proof: false,
+            },
+        );
+        let both = |world: &StandaloneWorldSync| {
+            (world.net_id_for_veh_ptr(ptr), world.veh_ptr_for_net_id(id))
+        };
+        assert_eq!(both(&world), (Some(id), Some(ptr)));
+        // A new entity of the same model has taken over the slot before the next world step.
+        slot[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&(handle + 1).to_ne_bytes());
+        assert_eq!(both(&world), (None, None));
+        std::hint::black_box(slot);
     }
 
     #[test]
