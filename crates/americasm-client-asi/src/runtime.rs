@@ -1909,7 +1909,13 @@ impl AsiRuntime {
         // between datagrams, including a seat change or a new binding.
         // Skipping just the vehicle report still sends a LocalState claiming
         // the other player's seat. Keep the world tick informed while we move over.
-        if !self.state_send.due(now)
+        // A new guard or a put-back invalidates the pose read earlier this tick.
+        // Sending it would let the server anchor its next correction to a point
+        // below the map. Leave the send slot due for the first fresh sample.
+        if self
+            .landing_guard
+            .is_some_and(|guard| guard.stable_since.is_none())
+            || !self.state_send.due(now)
             || (state.flags & player_flags::IN_VEHICLE != 0
                 && self.yielding_seat(local_veh_ptr, state.seat_idx))
         {
@@ -6006,14 +6012,15 @@ fn run_script_tick_inner(paused: bool) {
             synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         }
 
-        if let Some(mut guard) = rt.landing_guard.take()
-            && let Some(ref lp) = local_state
+        if let Some(ref lp) = local_state
+            && let Some(mut guard) = rt.landing_guard.take()
         {
             let ground = unsafe {
                 StandaloneWorldSync::engine_ground_z(title, guard.target[0], guard.target[1])
             };
             match guard.step(lp.pos[2], ground, now) {
                 crate::world_sync::LandingAction::PutBack => {
+                    rt.reset_foot_motion();
                     if lp.pos[2] > guard.target[2] + crate::world_sync::LANDING_RISE_M {
                         crate::diag_log::log(
                             "landing_fallback",
@@ -8911,6 +8918,102 @@ mod tests {
             Some(LocalVehicleReport::Skip)
         );
         assert_eq!((state.veh_net_id, state.seat_idx), (id, 1));
+    }
+
+    #[test]
+    fn landing_frame_does_not_send_a_position_that_the_guard_just_rejected() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let start = Instant::now();
+        for (height, ground, fallback) in [
+            (62.59, Some(68.87841), None),
+            (59.4, Some(68.88943), None),
+            (55.6, None, None),
+            (70.8, Some(70.4), Some(([-5349.0, 3500.0, 65.7], 0.0))),
+        ] {
+            let mut rt = AsiRuntime::new();
+            rt.state_send = state_send::StateSendPacer::new(start);
+            let mut guard = LandingGuard::new([-5350.9, 3501.2, 65.7], 0.0, start);
+            guard.fallback = fallback;
+            let now = start + Duration::from_millis(34);
+            let mut state = PlayerState {
+                pos: [-5350.9, 3501.2, height],
+                ..PlayerState::default()
+            };
+            assert_eq!(
+                guard.step(state.pos[2], ground, now),
+                LandingAction::PutBack
+            );
+            rt.landing_guard = Some(guard);
+            assert_eq!(
+                rt.prepare_local_frame(&mut state, None, None, now),
+                None,
+                "the server would anchor the next correction to z={height}"
+            );
+            // The very next valid engine frame must reach the server.
+            state.pos = guard.target;
+            let landed = now + Duration::from_millis(34);
+            assert_eq!(
+                guard.step(state.pos[2], ground, landed),
+                LandingAction::Wait
+            );
+            rt.landing_guard = Some(guard);
+            assert!(
+                rt.prepare_local_frame(&mut state, None, None, landed)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn landing_frame_keeps_sending_a_real_descent_to_lower_ground() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let mut rt = AsiRuntime::new();
+        let start = Instant::now();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut guard = LandingGuard::new([10., 14., 1000.], 0.0, start);
+        for (i, z) in [405.0, 402.5, 400.0].into_iter().enumerate() {
+            let now = start + Duration::from_millis(35 * (i as u64 + 1));
+            let mut state = PlayerState {
+                pos: [10., 14., z],
+                ..PlayerState::default()
+            };
+            assert_eq!(guard.step(z, Some(65.), now), LandingAction::Wait);
+            rt.landing_guard = Some(guard);
+            assert!(
+                rt.prepare_local_frame(&mut state, None, None, now)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn landing_frame_waits_for_a_fresh_read_after_leaving_the_creator() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let start = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut guard = LandingGuard::new([-5350.9, 3501.2, 65.7], 0.0, start);
+        rt.landing_guard = Some(guard);
+        let mut state = PlayerState {
+            pos: [-200.0, 12.0, 405.0],
+            ..PlayerState::default()
+        };
+        let moved = start + Duration::from_millis(34);
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, moved)
+                .is_none()
+        );
+        let next = moved + Duration::from_millis(9);
+        state.pos = guard.target;
+        assert_eq!(
+            guard.step(state.pos[2], Some(65.), next),
+            LandingAction::Wait
+        );
+        rt.landing_guard = Some(guard);
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, next)
+                .is_some()
+        );
     }
 
     #[test]
