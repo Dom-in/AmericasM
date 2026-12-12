@@ -10393,6 +10393,11 @@ impl Server {
                     self.apply_client_strike_action(client_id, "death event flood", action);
                     return;
                 }
+                // A server death can reach the game after it sent its own
+                // report. The active hospital already owns this life.
+                if self.has_pending_respawn(client_id) {
+                    return;
+                }
                 let server_confirmed_dead =
                     self.lag_comp.is_dead(client_id) || self.lag_comp.health(client_id) <= 0.0;
                 let env_cooldown_ok = last_self_report.is_none_or(|prev| {
@@ -15244,6 +15249,71 @@ mod tests {
                 .any(|msg| {
                     matches!(msg, ReliableMsg::PlayerJoin { player } if player.player_id == other)
                 })
+        );
+    }
+
+    #[test]
+    fn pending_respawn_ignores_an_in_flight_death_report() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, _patient) = review_connect(&mut server);
+        let (peer, _observer) = review_connect(&mut server);
+        let now = Instant::now();
+        let report = || {
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1., 0., 30.],
+            })
+        };
+        let queued = |s: &Server| s.clients.get(&peer).unwrap().reliable.in_flight_count();
+        for (key, replicate) in [("player:downed", true), ("death:respawnPending", false)] {
+            server.lag_comp.set_player_health(pid, 0.0);
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    "hospital",
+                    BagTarget::Player(pid),
+                    key,
+                    BagValue::Bool(true),
+                    replicate,
+                )
+                .unwrap();
+            server.flush_script_outputs(now);
+            assert!(server.has_pending_respawn(pid));
+            let before = queued(&server);
+            server.handle_client_reliable(pid, report(), now);
+            assert_eq!(queued(&server), before, "duplicate broadcast for {key}");
+            assert!(
+                server
+                    .clients
+                    .get(&pid)
+                    .unwrap()
+                    .last_self_death_report
+                    .is_none()
+            );
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    "hospital",
+                    BagTarget::Player(pid),
+                    key,
+                    BagValue::Bool(false),
+                    replicate,
+                )
+                .unwrap();
+            server.flush_script_outputs(now);
+        }
+        server.lag_comp.reset_player_health(pid, 100.0);
+        let before = queued(&server);
+        server.handle_client_reliable(pid, report(), now);
+        assert!(queued(&server) > before);
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_self_death_report,
+            Some(now)
         );
     }
 
