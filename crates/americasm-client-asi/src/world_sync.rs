@@ -2102,8 +2102,11 @@ impl VehicleInterpBuffer {
             if server_at <= latest.recv_at {
                 return;
             }
-            displayed = self.trim_braking_overshoot(sample);
             let gap = server_at.saturating_duration_since(latest.recv_at);
+            // A single on-time stationary sample can be the relay reaching
+            // its prediction cap. Allow for fractional tick rounding.
+            let missing_frame = gap >= interval + interval / 2;
+            displayed = self.trim_braking_overshoot(sample, missing_frame);
             let resting = dist_sq_3d(latest.vel, [0.0; 3]) < 0.05 * 0.05;
             let moved = dist_sq_3d(latest.pos, sample.pos) > 1e-6;
             if resting
@@ -2238,7 +2241,11 @@ impl VehicleInterpBuffer {
     // The relay projects a driver's pose by up to one relay horizon. If a
     // stopped pose later arrives behind those estimates, don't play the
     // overshoot and then drive the car backward to the actual stop.
-    fn trim_braking_overshoot(&mut self, stop: VehicleInterpSample) -> Option<VehicleSampledPose> {
+    fn trim_braking_overshoot(
+        &mut self,
+        stop: VehicleInterpSample,
+        missing_frame: bool,
+    ) -> Option<VehicleSampledPose> {
         if dist_sq_3d(stop.vel, [0.; 3]) > 0.0001 || dist_sq_3d(stop.ang_vel, [0.; 3]) > 0.0001 {
             return None;
         }
@@ -2247,7 +2254,8 @@ impl VehicleInterpBuffer {
         // A missing moving packet can leave only the display prediction
         // beyond the stop. Find the crossing on the same straight segment
         // before interpolating to a later stationary server timestamp.
-        if let Some(basis) = self.dr_basis
+        if missing_frame
+            && let Some(basis) = self.dr_basis
             && self.newest_at() == Some(basis.recv_at)
             && let Some(previous) = self.last_sample_at
             && let Some(crossing) = Self::predicted_stop_time(basis, stop)
@@ -2316,7 +2324,15 @@ impl VehicleInterpBuffer {
                 .map(|k| (stop.pos[k] - prev.pos[k]) * (beyond.pos[k] - prev.pos[k]))
                 .sum::<f32>();
             let span = beyond.recv_at.saturating_duration_since(prev.recv_at);
-            if span <= horizon
+            // A burst loss can lengthen the preceding segment even though
+            // only its tail overshot. Keep the path already on screen when
+            // the start velocity independently puts the stop within reach.
+            let visible_approach = self.last_sample_at.is_some_and(|at| {
+                at > prev.recv_at
+                    && at < beyond.recv_at
+                    && Self::predicted_stop_time(prev, stop).is_some()
+            });
+            if (span <= horizon || visible_approach)
                 && path2 > 1e-6
                 && distance > 0.
                 && distance < path2
@@ -12927,6 +12943,50 @@ mod layout_tests {
                 ..basis
             };
             assert_eq!(VehicleInterpBuffer::predicted_stop_time(basis, stop), None);
+        }
+    }
+
+    #[test]
+    fn vehicle_stop_after_a_missing_segment_does_not_shorten_the_visible_approach() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        send_gap_sample(&mut buf, at(0), [0.; 3], [18., 0., 0.]);
+        assert!(buf.sample_at(at(146), 0.).unwrap().dead_reckoned);
+        // A burst loss combines a long interpolation segment with one
+        // projected packet. Neither end is the last rendered position.
+        send_gap_sample(&mut buf, at(280), [5.04, 0., 0.], [18., 0., 0.]);
+        for ms in [163, 180, 196, 213] {
+            let frame = buf.sample_at(at(ms), 0.).unwrap();
+            assert!((frame.pos[0] - 0.018 * ms as f32).abs() < 0.001);
+        }
+        let stop = 3.87;
+        send_gap_sample(&mut buf, at(360), [stop, 0., 0.], [0.; 3]);
+        for ms in [213, 230, 263, 280, 320, 360, 410] {
+            let x = buf.sample_at(at(ms), 0.).unwrap().pos[0];
+            assert!(
+                (x - stop.min(0.018 * ms as f32)).abs() < 0.001,
+                "at {ms}: x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_gap_does_not_invent_an_early_stop_on_one_normal_relay_interval() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        send_gap_sample(&mut buf, at(0), [0.; 3], [18., 0., 0.]);
+        let previous = buf.sample_at(at(9), 0.).unwrap().pos[0];
+        // Straight 18 m/s run with a 180 ms uplink gap. The next timely
+        // downlink sample just ran out of relay prediction. No moving
+        // sample is missing on this segment.
+        send_gap_sample(&mut buf, at(40), [0.342, 0., 0.], [0.; 3]);
+        let held = buf.sample_at(at(42), 0.).unwrap().pos[0];
+        send_gap_sample(&mut buf, at(160), [2.88, 0., 0.], [18., 0., 0.]);
+        let resumed = buf.sample_at(at(75), 0.).unwrap().pos[0];
+        for speed in [(held - previous) / 0.033, (resumed - held) / 0.033] {
+            assert!((12.0..21.0).contains(&speed), "speed={speed}");
         }
     }
 
