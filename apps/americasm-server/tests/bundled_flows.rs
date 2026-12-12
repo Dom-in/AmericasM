@@ -247,6 +247,95 @@ fn plate_from(reply: &str) -> String {
 }
 
 #[test]
+fn two_players_receive_entire_utf8_chat_lines_and_nearby_actions() {
+    fn actions(player: &Player) -> Vec<(String, String)> {
+        player
+            .log
+            .iter()
+            .filter_map(|event| {
+                let ClientEvent::NetEvent { name, payload, .. } = event else {
+                    return None;
+                };
+                if name != "cta:chat:proximity" {
+                    return None;
+                }
+                let args = decode_script_args(payload).unwrap();
+                let [_, ScriptValue::Str(kind), ScriptValue::Str(message), ..] = &args[..] else {
+                    panic!("unexpected nearby chat payload {args:?}")
+                };
+                Some((kind.clone(), message.clone()))
+            })
+            .collect()
+    }
+    let dir = std::env::temp_dir().join(format!("americasm-chat-flow-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let mut server = boot_starter(&dir.join("chat.db"), WorldPreset::RpStarter);
+        let mut alice = Player::new(&PlayerIdentity::generate().unwrap());
+        let mut bob = Player::new(&PlayerIdentity::generate().unwrap());
+        connect_both(&mut server, &mut alice, &mut bob);
+        alice
+            .client
+            .send_character_create(&americasm_proto::CharacterCreateRequest {
+                appearance: test_appearance(),
+            })
+            .unwrap();
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_secs(5),
+            |_, players| players[0].client.character_locked()
+        ));
+        alice.stand_at(MARKET);
+        bob.stand_at(DELIVERY_STOP_1);
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(300),
+        );
+
+        // Exactly 180 characters and 256 UTF-8 bytes, including the final '!'.
+        let line = format!("{}{}!", "Å".repeat(76), "W".repeat(103));
+        assert_eq!(line.len(), americasm_proto::MAX_STRING_LEN);
+        let action = &line[4..];
+        for text in [
+            &line,
+            &line,
+            &format!("/me {action}"),
+            &format!("/do {action}"),
+        ] {
+            alice.client.send_chat(text).unwrap();
+        }
+        let delivered = pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_secs(5),
+            |_, players| {
+                players
+                    .iter()
+                    .all(|p| p.chat_from("Rosa Backup").len() >= 2 && actions(p).len() >= 2)
+            },
+        );
+        for player in [&alice, &bob] {
+            assert_eq!(
+                player.chat_from("Rosa Backup"),
+                [line.clone(), line.clone()]
+            );
+            assert_eq!(
+                actions(player),
+                [
+                    ("me".to_owned(), format!("* Rosa Backup {action}")),
+                    ("do".to_owned(), format!("** {action} (( Rosa Backup ))")),
+                ]
+            );
+        }
+        assert!(delivered);
+        server.shutdown();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
     check_roleplay(boot, false);
 }

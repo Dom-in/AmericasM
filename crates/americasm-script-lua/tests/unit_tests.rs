@@ -4308,8 +4308,25 @@ fn rp_chat_uses_the_authoritative_character_name() {
 }
 
 #[test]
+fn rp_chat_keeps_valid_multibyte_text_past_the_old_default() {
+    for msg in [
+        format!("{}Ö", "a".repeat(239)),
+        format!("{}Ö", "a".repeat(americasm_proto::MAX_STRING_LEN - 2)),
+    ] {
+        let messages = run_chat("ooc", &msg);
+        assert!(
+            messages
+                .iter()
+                .any(|(_, name, args)| name == "cta:ui:chatMessage"
+                    && args.last() == Some(&ScriptValue::Str(msg.clone()))),
+            "{messages:?}"
+        );
+    }
+}
+
+#[test]
 fn rp_chat_does_not_cut_a_utf8_character_at_the_byte_limit() {
-    let prefix = "a".repeat(239);
+    let prefix = "a".repeat(americasm_proto::MAX_STRING_LEN - 1);
     let messages = run_chat("ooc", &format!("{prefix}Ö"));
     assert!(
         messages

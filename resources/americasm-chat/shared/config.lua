@@ -1,7 +1,7 @@
 -- Shared chat configuration, RP emotes catalog & message sanitization helpers.
 
 ChatConfig = {
-    maxLength = 240,
+    maxLength = 256, -- UTF-8 bytes, matching americasm_proto::MAX_STRING_LEN
     proximityRadius = 25.0,
     rpLockAppearanceMessage = "Character appearance is RP-locked after first login. Visit a Clothing Store or Barber Shop zone to change clothes or hair.",
     emotes = {
