@@ -30,13 +30,23 @@ impl TextMetrics {
         }
     }
 
-    fn advance(self, ch: char) -> i32 {
-        get_or_rasterize_glyph(OverlayFont::SegoeUi, self.px, self.weight, ch)
+    fn advances(self) -> impl FnMut(char) -> i32 {
+        let mut cache = glyph_cache_for_run();
+        move |ch| {
+            get_or_rasterize_glyph(
+                cache.as_deref_mut(),
+                OverlayFont::SegoeUi,
+                self.px,
+                self.weight,
+                ch,
+            )
             .advance
             .max(1)
+        }
     }
 
     fn rows(self, text: &str, mut emit: impl FnMut(Range<usize>)) {
+        let mut advance = self.advances();
         let mut start = 0;
         while start < text.len() {
             let mut width = 0;
@@ -48,7 +58,7 @@ impl TextMetrics {
                     end = at + 1;
                     break;
                 }
-                width += self.advance(ch);
+                width += advance(ch);
                 if width > self.width && offset != 0 {
                     end = word_break.unwrap_or(at);
                     break;
@@ -65,23 +75,24 @@ impl TextMetrics {
     }
 
     fn prompt(self, input: &str) -> String {
-        let mut space = self.width - self.advance('>') - self.advance(' ') - self.advance('_');
+        let mut advance = self.advances();
+        let mut space = self.width - advance('>') - advance(' ') - advance('_');
         let mut start = input.len();
         for (index, ch) in input.char_indices().rev() {
-            space -= self.advance(ch);
+            space -= advance(ch);
             if space < 0 {
                 break;
             }
             start = index;
         }
         if start > 0 {
-            space -= self.advance('…');
+            space -= advance('…');
             for ch in input[start..].chars() {
                 if space >= 0 {
                     break;
                 }
                 start += ch.len_utf8();
-                space += self.advance(ch);
+                space += advance(ch);
             }
             format!("> …{}_", &input[start..])
         } else {
@@ -261,4 +272,22 @@ impl ChatLayout {
         self.revision = self.revision.wrapping_add(1);
         self.pending = self.pending.saturating_add(1);
     }
+}
+
+#[test]
+fn wrapped_history_and_prompt_use_one_cache_lock_each() {
+    let metrics = TextMetrics {
+        width: 110,
+        px: 15,
+        weight: 400,
+    };
+    let text = "Långa meddelanden med flera ord måste få plats i spelchatten.";
+    CACHE_LOCKS.set(0);
+    let mut count = 0;
+    metrics.rows(text, |_| count += 1);
+    assert!(count > 1);
+    assert_eq!(CACHE_LOCKS.get(), 1);
+    let prompt = metrics.prompt(text);
+    assert!(prompt.ends_with("._"));
+    assert_eq!(CACHE_LOCKS.get(), 2);
 }
