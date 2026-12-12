@@ -84,9 +84,9 @@ use crate::db::{
 };
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{
-    EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SERVER_PEDS_PER_ZONE,
-    ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed, VEHICLE_FLAG_AMBIENT_PROMOTE,
-    VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
+    EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SEAT_INTERACT_DIST_M,
+    MAX_SERVER_PEDS_PER_ZONE, ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed,
+    VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 use crate::interest::{
     CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
@@ -1844,6 +1844,20 @@ fn prune_ac_clips(dir: &std::path::Path, max_age: Duration) -> usize {
     kept
 }
 
+struct DriverFrame {
+    vehicle: NetEntityId,
+    client_ms: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+impl DriverFrame {
+    fn recent(&self, vehicle: NetEntityId, now: Instant) -> bool {
+        self.vehicle == vehicle
+            && now.saturating_duration_since(self.at) <= VEHICLE_STAMP_PAIR_WINDOW
+    }
+}
+
 struct ClientSlot {
     player_id: PlayerId,
     addr: SocketAddr,
@@ -1885,8 +1899,8 @@ struct ClientSlot {
     latest_state_client_ms: u64,
     /// Vehicle update still waiting for the `LocalState` of its frame (matched on position).
     pending_vehicle_stamp: Option<(NetEntityId, [f32; 3], Instant)>,
-    /// `(tick_ms, veh_pos, received)` of this client's recent seated `LocalState`s.
-    recent_seated_frames: VecDeque<(u64, [f32; 3], Instant)>,
+    /// Recent driver poses, keyed by the car that actually accepted the driver.
+    recent_seated_frames: VecDeque<DriverFrame>,
     /// Paced post-join reliable messages (overflow peers / state bags / doors) drained smoothly
     /// across ticks so large 64-player servers never overflow `ReplayWindow` (256) on join.
     pending_join_msgs: VecDeque<ReliableMsg>,
@@ -9108,7 +9122,22 @@ impl Server {
                     }
                 }
             } else if state.veh_model != 0 {
-                let net_id = self.ensure_owner_vehicle(client_id, state.veh_model);
+                // This packet describes the vehicle centre. The previous packet may
+                // still be a footstep next to the door or an uninitialised spawn.
+                let d2 = (state.pos[0] - state.veh_pos[0]).powi(2)
+                    + (state.pos[1] - state.veh_pos[1]).powi(2)
+                    + (state.pos[2] - state.veh_pos[2]).powi(2);
+                if d2 > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M {
+                    state.veh_pos = state.pos;
+                    state.veh_heading = state.heading;
+                }
+                let net_id = self.ensure_owner_vehicle_at(
+                    client_id,
+                    client_bucket,
+                    state.veh_model,
+                    state.veh_pos,
+                    state.veh_heading,
+                );
                 state.veh_net_id = net_id;
                 // Checked: a seat (and with it the vehicle envelope) only for a vehicle the server
                 // tracks, in this bucket, near the player. The legacy fallback id gets no seat.
@@ -9158,8 +9187,11 @@ impl Server {
             let client_ms = u64::from(state.tick_ms);
             if client_ms != 0 {
                 client.send_timeline.observe(client_ms, server_ms);
-                if state.seat_idx >= 0 || state.veh_net_id.is_valid() {
+                if state.seat_idx == 0
+                    && self.entity_authority.player_seat(client_id) == Some((state.veh_net_id, 0))
+                {
                     if let Some((vid, veh_pos, at)) = client.pending_vehicle_stamp
+                        && vid == state.veh_net_id
                         && now.saturating_duration_since(at) <= VEHICLE_STAMP_PAIR_WINDOW
                         && same_vehicle_frame(veh_pos, state.veh_pos)
                     {
@@ -9169,11 +9201,15 @@ impl Server {
                     if client.recent_seated_frames.len() >= VEHICLE_STAMP_RECENT_FRAMES {
                         client.recent_seated_frames.pop_front();
                     }
-                    client
-                        .recent_seated_frames
-                        .push_back((client_ms, state.veh_pos, now));
+                    client.recent_seated_frames.push_back(DriverFrame {
+                        vehicle: state.veh_net_id,
+                        client_ms,
+                        pos: state.veh_pos,
+                        at: now,
+                    });
                 } else {
                     client.recent_seated_frames.clear();
+                    client.pending_vehicle_stamp = None;
                 }
             }
             client.latest_state_client_ms = client_ms;
@@ -9332,6 +9368,24 @@ impl Server {
                 || state.pos[2] > MAX_WORLD_Z)
         {
             return;
+        }
+        // Before the first ID reaches the driver, LocalState and LocalVehicleState
+        // can arrive in either order. Match only a car this sender is driving, then
+        // apply the same sequence, ownership and motion checks as any other update.
+        if !state.net_id.is_valid()
+            && state.flags & VEHICLE_FLAG_AMBIENT_PROMOTE == 0
+            && let Some((id, 0)) = self.entity_authority.player_seat(client_id)
+            && let Some(c) = self.clients.get(&client_id)
+            && self.entity_authority.bucket_of(id) == c.routing_bucket
+            && let Some(car) = self.entity_authority.vehicle(id)
+            && car.model == state.model
+            && car.owner == client_id
+            && c.recent_seated_frames
+                .iter()
+                .rev()
+                .any(|frame| frame.recent(id, now) && same_vehicle_frame(frame.pos, state.pos))
+        {
+            state.net_id = id;
         }
         if pkt_seq != 0
             && state.net_id.is_valid()
@@ -9505,24 +9559,29 @@ impl Server {
                         // arrives, estimate it from how far the car moved since the driver's
                         // newest LocalState; the arrival time on the driver's clock is the last
                         // resort, as it runs late by this packet's share of the uplink jitter.
-                        let fresh = |at: &Instant| {
-                            now.saturating_duration_since(*at) <= VEHICLE_STAMP_PAIR_WINDOW
-                        };
-                        let exact =
-                            c.recent_seated_frames.iter().rev().find(|(_, pos, at)| {
-                                fresh(at) && same_vehicle_frame(*pos, update_pos)
-                            });
-                        if let Some(&(client_ms, _, _)) = exact {
+                        let exact = c.recent_seated_frames.iter().rev().find(|frame| {
+                            frame.recent(net_id, now) && same_vehicle_frame(frame.pos, update_pos)
+                        });
+                        if let Some(frame) = exact {
                             self.vehicle_relay_stamps
-                                .insert(net_id, (client_id, client_ms.max(1)));
-                            c.pending_vehicle_stamp = None;
+                                .insert(net_id, (client_id, frame.client_ms.max(1)));
+                            if c.pending_vehicle_stamp
+                                .is_some_and(|(id, _, _)| id == net_id)
+                            {
+                                c.pending_vehicle_stamp = None;
+                            }
                         } else {
                             let by_motion = c
                                 .recent_seated_frames
                                 .back()
-                                .filter(|(_, _, at)| fresh(at))
-                                .and_then(|&(client_ms, pos, _)| {
-                                    stamp_from_motion(client_ms, pos, update_pos, update_vel)
+                                .filter(|frame| frame.recent(net_id, now))
+                                .and_then(|frame| {
+                                    stamp_from_motion(
+                                        frame.client_ms,
+                                        frame.pos,
+                                        update_pos,
+                                        update_vel,
+                                    )
                                 });
                             let server_ms =
                                 now.saturating_duration_since(self.started_at).as_millis() as u64;
@@ -11232,7 +11291,7 @@ impl Server {
         for i in 0..self.scratch_mirror_ids.len() {
             let bot_id = self.scratch_mirror_ids[i];
             if anchor_driving {
-                let net_id = self.ensure_owner_vehicle(bot_id, anchor_state.veh_model);
+                let net_id = self.ensure_bot_vehicle(bot_id, anchor_state.veh_model);
                 self.scratch_mirror_vehs.push((bot_id, net_id));
             } else if self.owner_vehicle.contains_key(&bot_id) {
                 self.release_owner_vehicle(bot_id);
@@ -11270,7 +11329,7 @@ impl Server {
                 .map(|rec| rec.model)
                 .filter(|&m| m != 0)
                 .unwrap_or(default_drive_model);
-            let net_id = self.ensure_owner_vehicle(bot_id, model);
+            let net_id = self.ensure_bot_vehicle(bot_id, model);
             drive_vehs.push((bot_id, net_id, model));
         }
         // A mirror bot's car copies the anchor car's rotation and velocities.
@@ -11312,7 +11371,7 @@ impl Server {
                     continue;
                 };
                 let car = if sample.state.veh_model != 0 && sample.state.seat_idx >= 0 {
-                    self.ensure_owner_vehicle(bot_id, sample.state.veh_model)
+                    self.ensure_bot_vehicle(bot_id, sample.state.veh_model)
                 } else {
                     if self.owner_vehicle.contains_key(&bot_id) {
                         self.release_owner_vehicle(bot_id);
@@ -11571,18 +11630,23 @@ impl Server {
         }
     }
 
-    fn ensure_owner_vehicle(&mut self, owner: PlayerId, model: u64) -> NetEntityId {
+    fn ensure_bot_vehicle(&mut self, owner: PlayerId, model: u64) -> NetEntityId {
         let (bucket, pos, heading) = self
-            .clients
+            .bots
             .get(&owner)
-            .map(|c| (c.routing_bucket, c.latest_state.pos, c.latest_state.heading))
-            .or_else(|| {
-                self.bots
-                    .get(&owner)
-                    .map(|b| (b.routing_bucket, b.latest_state.pos, b.latest_state.heading))
-            })
+            .map(|b| (b.routing_bucket, b.latest_state.pos, b.latest_state.heading))
             .unwrap_or((DEFAULT_ROUTING_BUCKET, [0.0; 3], 0.0));
+        self.ensure_owner_vehicle_at(owner, bucket, model, pos, heading)
+    }
 
+    fn ensure_owner_vehicle_at(
+        &mut self,
+        owner: PlayerId,
+        bucket: u32,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> NetEntityId {
         // Unify driver `StateSnapshot.veh_net_id` and `VehicleSnapshot.net_id` under `EntityAuthority` (`P0-08`).
         if let Ok(net_id) = self.entity_authority.ensure_driver_vehicle(
             owner,
@@ -16081,6 +16145,197 @@ mod tests {
         assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 1));
         assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 2));
         assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 3));
+    }
+
+    #[test]
+    fn registration_driver_before_car_has_one_authority() {
+        check_driver_registration(true);
+    }
+
+    #[test]
+    fn registration_car_before_driver_keeps_its_pose() {
+        check_driver_registration(false);
+    }
+
+    fn check_driver_registration(driver_first: bool) {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let on_foot = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            pos: [1., 0., 30.],
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, on_foot, now);
+        let car = VehicleState {
+            owner: pid,
+            model: 0x1234,
+            pos: [2., 0., 30.],
+            vel: [0., 2., 0.],
+            steer_angle: 0.2,
+            ..VehicleState::default()
+        };
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 2,
+            tick_ms: 160,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: [1.6, 0., 30.],
+            veh_pos: car.pos,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        let first = now + Duration::from_millis(60);
+        let second = first + Duration::from_millis(15);
+        if driver_first {
+            server.handle_local_state(pid, driver, first);
+            server.handle_local_vehicle_state(pid, car.clone(), 5, second);
+        } else {
+            server.handle_local_vehicle_state(pid, car.clone(), 5, first);
+            server.handle_local_state(pid, driver, second);
+        }
+        let client = server.clients.get(&pid).unwrap();
+        let id = client.latest_state.veh_net_id;
+        assert!(id.is_valid());
+        assert_eq!(server.entity_authority.player_seat(pid), Some((id, 0)));
+        assert_eq!(server.entity_authority.len(), 1, "one physical car");
+        let stored = server.entity_authority.vehicle(id).unwrap();
+        assert_eq!(
+            stored.pos, car.pos,
+            "use the vehicle centre, not the driver's last footstep"
+        );
+        assert_eq!(stored.vel, car.vel);
+        assert_eq!(stored.steer_angle, car.steer_angle);
+        assert_eq!(server.vehicle_relay_stamps.get(&id), Some(&(pid, 160)));
+        assert_eq!(client.vehicle_rx_seq.get(&id), Some(&5));
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_ignores_a_stale_car_packet_even_before_the_id_returns() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [0.0, 0.0, 30.0];
+        let car = VehicleState {
+            owner: pid,
+            model: 123,
+            pos,
+            steer_angle: 0.15,
+            ..VehicleState::default()
+        };
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos,
+            veh_pos: pos,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, driver, now);
+        let (id, _) = server.entity_authority.player_seat(pid).unwrap();
+        server.handle_local_vehicle_state(
+            pid,
+            VehicleState {
+                net_id: id,
+                ..car.clone()
+            },
+            6,
+            now + Duration::from_millis(5),
+        );
+        server.handle_local_vehicle_state(
+            pid,
+            VehicleState {
+                steer_angle: 0.8,
+                ..car.clone()
+            },
+            5,
+            now + Duration::from_millis(20),
+        );
+        assert_eq!(server.entity_authority.len(), 1);
+        assert_eq!(
+            server.entity_authority.vehicle(id).unwrap().steer_angle,
+            car.steer_angle
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().vehicle_rx_seq[&id], 6);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_missing_car_centre_falls_back_to_current_driver() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [200.0, 150.0, 30.0];
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos,
+            veh_model: 123,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, driver, now);
+        let (id, _) = server.entity_authority.player_seat(pid).unwrap();
+        assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, pos);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_stamps_are_bound_to_the_specific_car() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [0.0, 0.0, 30.0];
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos,
+            veh_pos: pos,
+            veh_model: 123,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, driver.clone(), now);
+        let (first, _) = server.entity_authority.player_seat(pid).unwrap();
+        let other = VehicleState {
+            owner: pid,
+            model: 456,
+            pos,
+            ..VehicleState::default()
+        };
+        server.handle_local_vehicle_state(pid, other, 5, now + Duration::from_millis(45));
+        assert_eq!(server.entity_authority.len(), 2);
+        let pending = server
+            .clients
+            .get(&pid)
+            .unwrap()
+            .pending_vehicle_stamp
+            .expect("second model has no matching driver frame");
+        assert_ne!(pending.0, first);
+        let previously = server.vehicle_relay_stamps[&pending.0];
+        server.handle_local_state(
+            pid,
+            PlayerState {
+                seq: 2,
+                tick_ms: 170,
+                veh_net_id: first,
+                ..driver
+            },
+            now + Duration::from_millis(70),
+        );
+        assert_eq!(server.vehicle_relay_stamps[&pending.0], previously);
+        server.shutdown();
     }
 
     #[test]
