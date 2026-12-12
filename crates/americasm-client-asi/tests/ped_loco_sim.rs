@@ -1003,3 +1003,74 @@ fn a_confirmed_stop_behind_a_projected_step_settles_without_a_reverse_walk() {
         assert!((shown[0] + 0.22).abs() < 0.005);
     }
 }
+
+#[test]
+fn a_walk_to_a_late_resting_position_finishes_the_last_thirty_centimetres() {
+    // When the final at-rest position arrives more than 35 cm away the
+    // normal tracking spring walks up to it, without a moving snapshot.
+    for fps in [21, 30, 60, 120] {
+        let start = Instant::now();
+        let dt = 1.0 / fps as f32;
+        let mut st = RemotePedLocoState::default();
+        let mut shown = [0.; 3];
+        let goal = [0.535, 0., 0.];
+        let mut turns = 0;
+        for i in 0..2 * fps {
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                shown,
+                0.,
+                goal,
+                0.,
+                [0.; 3],
+                dt,
+                false,
+                start + Duration::from_secs_f32(i as f32 * dt),
+            );
+            let old = shown;
+            match cmd {
+                LocomotionCommand::GoToPoint { damped_pos, .. }
+                | LocomotionCommand::HoldNativeTask { damped_pos, .. } => {
+                    shown = damped_pos.unwrap_or(shown)
+                }
+                LocomotionCommand::HardSnap { .. } => panic!("a short catch-up cannot teleport"),
+                LocomotionCommand::StopAt { .. } => turns += 1,
+                _ => {}
+            }
+            if let Some([x, y]) = st.settling_xy() {
+                assert!(
+                    (x - old[0]).abs() <= dt + 0.001,
+                    "finish at walking pace, step {}",
+                    x - old[0]
+                );
+                shown[..2].copy_from_slice(&[x, y]);
+            }
+            assert!(shown[0] >= old[0] - 0.0001 && shown[0] <= goal[0] + 0.001);
+        }
+        let error = goal[0] - shown[0];
+        println!("{fps} Hz residual after walking to a stop = {error:.4} m");
+        assert_eq!(turns, 1);
+        assert!(error < 0.005);
+        assert!(st.settling_xy().is_none());
+    }
+}
+
+#[test]
+fn idle_peers_do_not_chase_small_independent_physics_drifts() {
+    let now = Instant::now();
+    let mut st = RemotePedLocoState::default();
+    for frame in 0..40 {
+        plan_remote_ped_locomotion(
+            &mut st,
+            [0.; 3],
+            0.,
+            [0.3, 0., 0.],
+            0.,
+            [0.; 3],
+            0.033,
+            false,
+            now + Duration::from_millis(frame * 33),
+        );
+        assert_eq!(st.settling_xy(), None);
+    }
+}

@@ -230,7 +230,7 @@ impl MovingSample {
     /// component, only for a short correction while both samples still
     /// agree on the direction of travel. Keep lateral and turn corrections.
     fn advance(self, target: [f32; 3], velocity: [f32; 2], dt: f32) -> [f32; 3] {
-        let mut next = Self::follow(self.shown, target, velocity, dt);
+        let mut next = Self::follow(self.shown, target, velocity, dt, LOCO_NEAR_CATCHUP_MPS);
         let [vx, vy] = velocity;
         let progress = (next[0] - self.shown[0]) * vx + (next[1] - self.shown[1]) * vy;
         if progress < 0.0 && self.velocity[0] * vx + self.velocity[1] * vy > 0.0 {
@@ -251,7 +251,13 @@ impl MovingSample {
     /// Predict one stride, then close only the residual. This preserves a clean
     /// path without another frame of latency and bounds a late packet's correction
     /// in metres per second, independent of the receiver's frame rate.
-    fn follow(shown: [f32; 2], target: [f32; 3], velocity: [f32; 2], dt: f32) -> [f32; 3] {
+    fn follow(
+        shown: [f32; 2],
+        target: [f32; 3],
+        velocity: [f32; 2],
+        dt: f32,
+        limit: f32,
+    ) -> [f32; 3] {
         let px = shown[0] + velocity[0] * dt;
         let py = shown[1] + velocity[1] * dt;
         let dx = target[0] - px;
@@ -260,7 +266,7 @@ impl MovingSample {
         if error <= 0.002 + 0.4 * dt {
             return target;
         }
-        let catchup = LOCO_NEAR_CATCHUP_MPS * error.clamp(1.0, 3.0);
+        let catchup = limit * error.clamp(1.0, 3.0);
         let fraction = (1.0 - (-dt / 0.075).exp()).min(catchup * dt / error);
         [px + dx * fraction, py + dy * fraction, target[2]]
     }
@@ -273,6 +279,7 @@ struct BrakingPose {
     shown: [f32; 2],
     started: Instant,
     hold_backstep: bool,
+    correction_mps: f32,
 }
 
 impl BrakingPose {
@@ -283,6 +290,7 @@ impl BrakingPose {
             shown: step.shown,
             started: now,
             hold_backstep: (target[0] - x) * vx + (target[1] - y) * vy < 0.0,
+            correction_mps: LOCO_NEAR_CATCHUP_MPS,
         }
     }
 
@@ -299,7 +307,8 @@ impl BrakingPose {
         if !self.hold_backstep
             || age >= Duration::from_millis(americasm_proto::MAX_RELAY_EXTRAPOLATION_MS)
         {
-            let [x, y, _] = MovingSample::follow(self.shown, target, [0.; 2], dt);
+            let [x, y, _] =
+                MovingSample::follow(self.shown, target, [0.; 2], dt, self.correction_mps);
             self.shown = [x, y];
         }
         Some(self)
@@ -647,7 +656,13 @@ pub fn plan_remote_ped_locomotion(
         let shown = match previous {
             Some(sample) => sample.advance(target_pos, [vx, vy], dt),
             None if horiz_drift_sq <= exact_limit * exact_limit => target_pos,
-            None => MovingSample::follow([engine_pos[0], engine_pos[1]], target_pos, [vx, vy], dt),
+            None => MovingSample::follow(
+                [engine_pos[0], engine_pos[1]],
+                target_pos,
+                [vx, vy],
+                dt,
+                LOCO_NEAR_CATCHUP_MPS,
+            ),
         };
         state.moving = Some(MovingSample {
             shown: [shown[0], shown[1]],
@@ -663,6 +678,18 @@ pub fn plan_remote_ped_locomotion(
         state.braking = previous
             .map(|step| BrakingPose::new(step, target_pos, now))
             .or(braking)
+            // Closing a larger gap to a resting peer uses the spring,
+            // which has no moving sample. Finish that same approach once
+            // inside the idle radius, without pulling a resting body back.
+            .or_else(|| {
+                let [vx, vy] = state.track_vel_xy;
+                (state.active_move_task && dx * vx + dy * vy > 0.0).then_some(BrakingPose {
+                    shown: [engine_pos[0], engine_pos[1]],
+                    started: now,
+                    hold_backstep: false,
+                    correction_mps: 1.0, // finish the approach at walking pace
+                })
+            })
             .and_then(|pose| pose.settle(engine_pos, target_pos, dt, now));
         state.track_vel_xy = [0.0; 2];
         (None, None, horiz_speed)
