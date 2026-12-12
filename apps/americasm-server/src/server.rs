@@ -1372,8 +1372,8 @@ const JOIN_DRAIN_PER_TICK: usize = 24;
 /// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
 #[derive(Default)]
 struct CompactVehicleBuffers {
-    /// `(net_id_raw, pos, is_dirty, routing_bucket)`
-    meta: Vec<(u32, [f32; 3], bool, u32)>,
+    /// (net_id_raw, pos, delivery, routing_bucket)
+    meta: Vec<(u32, [f32; 3], VehicleDelivery, u32)>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
@@ -1393,7 +1393,7 @@ impl CompactVehicleBuffers {
         self.near_first_spans.clear();
     }
 
-    fn push_vehicle(&mut self, veh: &VehicleState, dirty: bool, routing_bucket: u32) {
+    fn push_vehicle(&mut self, veh: &VehicleState, delivery: VehicleDelivery, routing_bucket: u32) {
         let ns_start = self.near_steady.len() as u32;
         if append_compact_vehicle_state_wire(veh, true, false, &mut self.near_steady).is_err() {
             self.near_steady.truncate(ns_start as usize);
@@ -1419,10 +1419,48 @@ impl CompactVehicleBuffers {
         let nf_end = self.near_first.len() as u32;
 
         self.meta
-            .push((veh.net_id.raw(), veh.pos, dirty, routing_bucket));
+            .push((veh.net_id.raw(), veh.pos, delivery, routing_bucket));
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VehicleDelivery {
+    Changed,
+    Idle,
+}
+
+impl VehicleDelivery {
+    fn observe(
+        history: &mut HashMap<NetEntityId, LastVehicleBroadcast>,
+        veh: &VehicleState,
+    ) -> Self {
+        use std::collections::hash_map::Entry;
+        match history.entry(veh.net_id) {
+            Entry::Vacant(slot) => {
+                slot.insert(LastVehicleBroadcast::default()).record(veh);
+                Self::Changed
+            }
+            Entry::Occupied(mut slot) => {
+                let last = slot.get_mut();
+                if last.changed(veh) {
+                    last.record(veh);
+                    Self::Changed
+                } else {
+                    Self::Idle
+                }
+            }
+        }
+    }
+
+    fn due(self, first: bool, tier: crate::interest::InterestTier, phase: u32) -> bool {
+        first
+            || match self {
+                Self::Changed => phase.is_multiple_of(tier.tick_divisor()),
+                Self::Idle => phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR),
+            }
     }
 }
 
@@ -12436,17 +12474,8 @@ impl Server {
                     .map(|age| resample_vehicle_state(stored, age));
                 let veh = resampled.as_ref().unwrap_or(stored);
                 let bucket = self.entity_authority.bucket_of(veh.net_id);
-                let dirty = self
-                    .last_broadcast_vehicles
-                    .get(&veh.net_id)
-                    .is_none_or(|prev| prev.changed(veh));
-                if dirty {
-                    self.last_broadcast_vehicles
-                        .entry(veh.net_id)
-                        .or_default()
-                        .record(veh);
-                }
-                self.compact_vehicles.push_vehicle(veh, dirty, bucket);
+                let delivery = VehicleDelivery::observe(&mut self.last_broadcast_vehicles, veh);
+                self.compact_vehicles.push_vehicle(veh, delivery, bucket);
             }
             if self.last_broadcast_vehicles.len() > self.entity_authority.len() {
                 let auth = &self.entity_authority;
@@ -14271,9 +14300,6 @@ fn send_compact_vehicles_for_client(
     }
     let recipient_raw = u32::from(client.player_id.raw());
     let recipient_pos = client.latest_state.pos;
-    let near_sq = crate::interest::NEAR_RADIUS_M * crate::interest::NEAR_RADIUS_M;
-    let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
-
     let recipient_bucket = client.routing_bucket;
     let limited = max_egress_bps > 0;
     let actor_reserve = if limited
@@ -14299,7 +14325,7 @@ fn send_compact_vehicles_for_client(
 
     for step in 0..total {
         let idx = (start + step) % total;
-        let (raw_vid, vpos, is_dirty, veh_bucket) = vehicles.meta[idx];
+        let (raw_vid, vpos, delivery, veh_bucket) = vehicles.meta[idx];
         if veh_bucket != recipient_bucket {
             continue;
         }
@@ -14308,22 +14334,10 @@ fn send_compact_vehicles_for_client(
         let dx = recipient_pos[0] - vpos[0];
         let dy = recipient_pos[1] - vpos[1];
         let dist_sq = dx * dx + dy * dy;
-        let is_near = dist_sq <= near_sq;
-
-        if !first_sync {
-            if !is_dirty {
-                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
-                    continue;
-                }
-            } else if !is_near {
-                if dist_sq <= mid_sq {
-                    if (phase & 1) != 0 {
-                        continue;
-                    }
-                } else if (phase % 5) != 0 {
-                    continue;
-                }
-            }
+        let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
+        let is_near = tier == crate::interest::InterestTier::Near;
+        if !delivery.due(first_sync, tier, phase) {
+            continue;
         }
 
         // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5, 15) guarantees recovery
@@ -15888,6 +15902,37 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_delivery_keeps_the_existing_cadence_for_moving_and_parked_cars() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        let mut history = std::collections::HashMap::new();
+        let mut car = americasm_proto::VehicleState::default();
+        for tick in 1..=150u32 {
+            car.pos[0] += 0.5;
+            let delivery = VehicleDelivery::observe(&mut history, &car);
+            for tier in [Near, Mid, Far] {
+                assert!(delivery.due(true, tier, tick));
+                assert_eq!(
+                    delivery.due(false, tier, tick),
+                    tick.is_multiple_of(tier.tick_divisor())
+                );
+            }
+        }
+        let mut parked = std::collections::HashMap::new();
+        VehicleDelivery::observe(&mut parked, &car);
+        for tick in 1..=150u32 {
+            let delivery = VehicleDelivery::observe(&mut parked, &car);
+            for tier in [Near, Mid, Far] {
+                assert!(delivery.due(true, tier, tick));
+                assert_eq!(
+                    delivery.due(false, tier, tick),
+                    tick.is_multiple_of(super::IDLE_HEARTBEAT_DIVISOR)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn review_respawn_accepts_first_authorized_position() {
         use crate::anticheat::MovementMode::OnFoot;
         let mut server = review_server();
@@ -16842,7 +16887,7 @@ mod tests {
                     vel: [10.0, 0.0, 0.0],
                     ..VehicleState::default()
                 };
-                vehicles.push_vehicle(&veh, true, 0);
+                vehicles.push_vehicle(&veh, super::VehicleDelivery::Changed, 0);
             }
             for p in 1..=PLAYERS {
                 let st = PlayerState {
@@ -16935,7 +16980,7 @@ mod tests {
                 rot_quat: [0.0, 0.0, 0.0, 1.0],
                 ..VehicleState::default()
             },
-            true,
+            super::VehicleDelivery::Changed,
             0,
         );
         let (mut tx_buf, mut wire, mut cands, mut sent) =
