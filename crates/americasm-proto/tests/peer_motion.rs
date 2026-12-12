@@ -105,3 +105,134 @@ fn entering_and_leaving_a_vehicle_are_atomic_on_the_render_clock() {
         assert_eq!(seen.vel, expected.vel);
     }
 }
+
+fn runner_after_gap(end_x: f32, end_vx: f32, end_ms: u64, mid_x: f32) -> RemotePlayer {
+    let source = runner();
+    let mut observer = RemotePlayer::new(source.player_id, "Gap", 0);
+    for (ms, x, vx, z) in [
+        (0, 1.0, 6.5, 2.0),
+        (40, 1.26, 6.5, 2.0),
+        (80, 1.52, 6.5, 2.0),
+        (120, mid_x, 0.0, 2.5),
+        (160, mid_x, 0.0, 2.3),
+        (end_ms, end_x, end_vx, 2.0),
+    ] {
+        let pose = PlayerState {
+            seq: ms as u32 + 1,
+            pos: [x, 0.0, z],
+            vel: [vx, 0.0, 0.0],
+            ..source.clone()
+        };
+        observer.push_snapshot_with_server_time(pose, ms + 30, ms);
+    }
+    observer
+}
+
+#[test]
+fn short_uplink_stall_does_not_stop_and_relaunch_a_continuous_sprint() {
+    // At 120 ms the relay has to hold. The observer already has the next
+    // real pose by the time the held samples are played out.
+    let peer = runner_after_gap(2.30, 6.5, 200, 1.78);
+    let mut before = peer.sample_at_server_time(80).unwrap();
+    let mut min = f32::MAX;
+    let mut max = 0.0_f32;
+    let mut stops = 0;
+    for ms in (90..=200).step_by(10) {
+        let pose = peer.sample_at_server_time(ms).unwrap();
+        let speed = (pose.pos[0] - before.pos[0]) * 100.0;
+        min = min.min(speed);
+        max = max.max(speed);
+        stops += u32::from(pose.vel[0] < 1.0);
+        if ms == 120 {
+            assert_eq!(pose.pos[2], 2.5, "keep vertical motion");
+        }
+        before = pose;
+    }
+    println!("180 ms interruption min={min:.3} max={max:.3} stopped samples={stops}");
+    assert!(min > 6.49 && max < 6.51 && stops == 0);
+    assert_eq!(
+        peer.snapshots_iter().nth(4).unwrap().2.pos[0],
+        1.78,
+        "keep received samples"
+    );
+}
+
+#[test]
+fn gap_recovery_preserves_real_stops_turns_and_changes_of_surface() {
+    for (end, vel, ms, held) in [
+        (1.80, 6.5, 200, 1.78),
+        (2.30, -6.5, 200, 1.78),
+        (2.30, 0.0, 200, 1.78),
+        (4.12, 6.5, 480, 1.78),
+        (2.30, 6.5, 200, 14.0),
+    ] {
+        let observed = runner_after_gap(end, vel, ms, held)
+            .sample_at_server_time(140)
+            .unwrap();
+        assert_eq!(observed.pos[0], held);
+        assert_eq!(observed.vel[0], 0.0);
+    }
+}
+
+#[test]
+fn relay_hold_on_a_curve_preserves_a_continuous_stride() {
+    // At 30 Hz the sender misses five consecutive updates. At 933ms the
+    // observer already has the 1000ms pose when rendering 100ms behind.
+    let mut peer = RemotePlayer::new(PlayerId(3), "Curve", 0);
+    peer.set_snapshot_interval_ms(33);
+    let mut last = runner();
+    let mut sent = 0;
+    let mut previous: Option<([f32; 3], u64)> = None;
+    let mut min = f32::MAX;
+    let mut max = 0.0_f32;
+    for frame in 0..=45_u64 {
+        let now = frame * 1000 / 30;
+        if !(820..1000).contains(&now) {
+            sent = now;
+            let (s, c) = (6.5 * now as f32 / 4500.0).sin_cos();
+            last.pos = [4.5 * s, 4.5 * c, 66.0];
+            last.vel = [6.5 * c, -6.5 * s, 0.0];
+        }
+        let mut snapshot = resample_player_state(&last, now - sent);
+        snapshot.seq = frame as u32 + 1;
+        peer.push_snapshot_with_server_time(snapshot, now + 25, now);
+        if now < 200 {
+            continue;
+        }
+        let pose = peer.sample_at_server_time(now - 100).unwrap();
+        if let Some((before, ms)) = previous {
+            let speed = (pose.pos[0] - before[0]).hypot(pose.pos[1] - before[1]) * 1000.0
+                / (now - ms) as f32;
+            min = min.min(speed);
+            max = max.max(speed);
+        }
+        previous = Some((pose.pos, now));
+    }
+    println!("relay curve speed range {min:.2}..{max:.2} m/s");
+    assert!(min > 5.5 && max < 7.5, "sprint stalled at the curve");
+}
+
+#[test]
+fn recovered_samples_keep_their_stride_when_the_preceding_pose_is_evicted() {
+    let mut peer = RemotePlayer::new(PlayerId(3), "History", 0);
+    peer.set_snapshot_interval_ms(17);
+    let mut prev = None;
+    for frame in 0..=90_u64 {
+        let now = frame * 1000 / 60;
+        let sent = if (750..1000).contains(&now) { 733 } else { now };
+        let raw = PlayerState {
+            seq: frame as u32 + 1,
+            pos: [6.5 * sent as f32 / 1000.0, 0.0, 0.0],
+            ..runner()
+        };
+        peer.push_snapshot_with_server_time(resample_player_state(&raw, now - sent), now + 22, now);
+        if now >= 300 {
+            let at = now - 150;
+            let x = peer.sample_at_server_time(at).unwrap().pos[0];
+            if let Some(before) = prev {
+                assert!(x >= before && x - before < 0.13, "{before} -> {x} at {at}");
+            }
+            prev = Some(x);
+        }
+    }
+}
