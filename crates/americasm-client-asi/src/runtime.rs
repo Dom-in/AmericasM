@@ -1819,6 +1819,7 @@ impl AsiRuntime {
     fn on_local_ped_recreated(&mut self) {
         self.reset_foot_motion();
         self.reset_local_seat();
+        self.reset_body_inventory();
         self.band_guard_ped = 0;
         self.health_max_ped = 0;
         self.dead_threshold_at = None;
@@ -2026,8 +2027,29 @@ impl AsiRuntime {
         })
     }
 
+    // Inventory reads and delayed equip retries refer to one engine body.
+    // The server's grants and event sequence live for the whole connection.
+    fn reset_body_inventory(&mut self) {
+        self.local_weapon_check = None;
+        self.local_item_try = None;
+        self.owned_weapons.clear();
+        self.held_weapon = 0;
+        self.unowned_holstered = 0;
+        self.owned_weapons_read_at = None;
+        crate::world_sync::set_local_gadget(0);
+    }
+
     fn clear_session_intents(&mut self) {
         self.reset_local_seat();
+        self.reset_body_inventory();
+        self.pending_local_weapon = None;
+        self.local_weapon_ammo = LOCAL_WEAPON_DEFAULT_AMMO;
+        self.granted_weapons.clear();
+        self.hook_fired_weapons.clear();
+        self.local_shot_seq = 0;
+        self.last_local_shot_at = None;
+        self.prev_fire_key_down = false;
+        PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         self.pending_console_commands.clear();
         self.server_join_spawn = None;
         self.last_respawn_exec = None;
@@ -2061,7 +2083,6 @@ impl AsiRuntime {
         self.pending_force_teleport = None;
         self.pending_local_health = None;
         self.health_ref = None;
-        self.pending_local_weapon = None;
         self.pending_open_creator = false;
         self.creator_auto_swapped = false;
         self.local_health = 100.0;
@@ -2070,8 +2091,6 @@ impl AsiRuntime {
         // The script tick still needs the old freeze marker to release a live ped.
         self.reset_downed_timers();
         self.engine_death_revives = 0;
-        self.prev_fire_key_down = false;
-        PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         self.world_sync.queue_env_release();
         crate::world_sync::set_block_ambient_vehicles(false);
     }
@@ -3306,7 +3325,6 @@ pub fn detach() {
         rt.pending_force_teleport = None;
         rt.pending_local_health = None;
         rt.health_ref = None;
-        rt.pending_local_weapon = None;
         rt.pending_open_creator = false;
         rt.creator_auto_swapped = false;
         rt.creator_anchor = None;
@@ -9099,6 +9117,76 @@ mod tests {
                 "at {ms}ms"
             );
         }
+    }
+
+    #[test]
+    fn inventory_session_forgets_grants_and_retries_before_a_reconnect() {
+        for end in [true, false] {
+            let mut rt = runtime_with_cached_inventory();
+            if end {
+                rt.end_session_state();
+            } else {
+                rt.clear_session_intents();
+            }
+            assert!(!crate::world_sync::weapon_allowed(
+                0x01234567,
+                &rt.granted_weapons
+            ));
+            assert!(rt.granted_weapons.is_empty());
+            assert!(rt.pending_local_weapon.is_none());
+            assert_eq!(rt.local_weapon_ammo, LOCAL_WEAPON_DEFAULT_AMMO);
+            assert!(rt.hook_fired_weapons.is_empty());
+            assert_eq!(rt.local_shot_seq, 0);
+            assert!(rt.last_local_shot_at.is_none());
+            assert!(!rt.prev_fire_key_down);
+            assert_no_inventory_from_old_body(&rt);
+        }
+    }
+
+    #[test]
+    fn inventory_session_refreshes_the_wheel_on_a_new_body_but_keeps_current_grants() {
+        let mut rt = runtime_with_cached_inventory();
+        rt.on_local_ped_recreated();
+        assert_no_inventory_from_old_body(&rt);
+        assert!(rt.granted_weapons.contains(&0x01234567));
+        assert_eq!(rt.pending_local_weapon, Some(0x01234567));
+        assert_eq!(
+            rt.local_shot_seq, 87,
+            "model swaps do not restart a connection"
+        );
+    }
+
+    fn assert_no_inventory_from_old_body(rt: &AsiRuntime) {
+        assert!(rt.local_item_try.is_none());
+        assert!(rt.local_weapon_check.is_none());
+        assert!(rt.owned_weapons.is_empty());
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.unowned_holstered, 0);
+        assert!(rt.owned_weapons_read_at.is_none());
+    }
+
+    fn runtime_with_cached_inventory() -> AsiRuntime {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        let item = 0x01234567;
+        rt.granted_weapons.insert(item);
+        rt.pending_local_weapon = Some(item);
+        rt.local_weapon_ammo = 7;
+        rt.local_weapon_check = Some((item, now, false));
+        rt.local_item_try = Some(crate::world_sync::ItemHoldTry::new(0xABC123, now));
+        rt.owned_weapons.push(americasm_scripting::OwnedWeapon {
+            hash: item,
+            group: "test".into(),
+            label: "QA".into(),
+        });
+        rt.owned_weapons_read_at = Some(now);
+        rt.held_weapon = item;
+        rt.unowned_holstered = item;
+        rt.hook_fired_weapons.insert(item);
+        rt.last_local_shot_at = Some(now);
+        rt.local_shot_seq = 87;
+        rt.prev_fire_key_down = true;
+        rt
     }
 
     #[test]
