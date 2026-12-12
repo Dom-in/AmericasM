@@ -4853,6 +4853,7 @@ impl Server {
                 }
             }
         }
+        self.recover_abandoned_respawns(now);
     }
 
     /// Server-authoritative teleport of a connected player: grants anticheat grace, resets the
@@ -7719,6 +7720,7 @@ impl Server {
             }
         }
         self.apply_script_state_bags(flush.dirty_state_bags);
+        self.recover_abandoned_respawns(now);
         for (convar_key, convar_val) in flush.replicated_convars {
             for bag_key in [
                 format!(
@@ -11371,14 +11373,73 @@ impl Server {
         net_id
     }
 
+    fn has_pending_respawn(&self, player_id: PlayerId) -> bool {
+        crate::resource_mgr::RESPAWN_FLAGS.iter().any(|key| {
+            matches!(
+                self.state_bags.get(BagTarget::Player(player_id), key),
+                Some(BagValue::Bool(true))
+            )
+        })
+    }
+
     fn script_owns_respawn(&mut self, player_id: PlayerId) -> bool {
-        self.script_revived_in_hook.remove(&player_id)
-            || ["player:downed", "death:respawnPending"].iter().any(|key| {
-                matches!(
-                    self.state_bags.get(BagTarget::Player(player_id), key),
-                    Some(BagValue::Bool(true))
-                )
-            })
+        self.script_revived_in_hook.remove(&player_id) || self.has_pending_respawn(player_id)
+    }
+
+    /// The VM that owned a queued timer may have been stopped, reloaded or
+    /// quarantined. Resolve its final writes before deciding who still needs
+    /// the built-in respawn, including earlier patients of the same resource.
+    fn recover_abandoned_respawns(&mut self, now: Instant) {
+        let abandoned = self.resource_mgr.host().drain_abandoned_player_flags();
+        if abandoned.is_empty() {
+            return;
+        }
+        let mut affected = BTreeMap::new();
+        for (pid, key) in abandoned {
+            let target = BagTarget::Player(pid);
+            if !self.clients.contains_key(&pid)
+                || !matches!(self.state_bags.get(target, key), Some(BagValue::Bool(true)))
+            {
+                continue;
+            }
+            *affected.entry(pid).or_insert(false) |= key == "player:downed";
+            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                target,
+                key,
+                BagValue::Bool(false),
+                key == "player:downed",
+            ) && delta.replicated
+            {
+                self.pending_state_bag_deltas
+                    .insert((target, delta.key.clone()), delta);
+            }
+        }
+        for (pid, had_prompt) in affected {
+            if self.has_pending_respawn(pid)
+                || self.script_revived_in_hook.contains(&pid)
+                || !(self.sp_switches.server_controls_respawn || self.lag_comp.is_dead(pid))
+            {
+                continue;
+            }
+            self.trigger_server_respawn(pid, now);
+            // Close a downed prompt after any last messages the VM queued.
+            // No hospital metadata: this is the server's fallback spawn.
+            if had_prompt && let Ok(payload) = encode_script_args(&[]) {
+                self.queue_client_reliable(
+                    pid,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(pid),
+                        name: "cta:death:respawnAt".into(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+            // The death hook may still be on the stack. Its fallback must not run twice.
+            self.script_revived_in_hook.insert(pid);
+        }
     }
 
     fn trigger_server_respawn(&mut self, player_id: PlayerId, now: Instant) {
@@ -11386,6 +11447,19 @@ impl Server {
             return;
         };
         let respawn = self.world_state.build_respawn(player_id, ped_model);
+        let target = BagTarget::Player(player_id);
+        if matches!(
+            self.state_bags.get(target, "spawn:alive"),
+            Some(BagValue::Bool(false))
+        ) && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+            target,
+            "spawn:alive",
+            BagValue::Bool(true),
+            true,
+        ) {
+            self.pending_state_bag_deltas
+                .insert((target, delta.key.clone()), delta);
+        }
         self.anticheat_v2
             .grant_teleport_grace(player_id, respawn.pos, now, RESPAWN_TELEPORT_GRACE);
         self.lag_comp.reset_player_health(player_id, respawn.health);
@@ -14857,6 +14931,172 @@ mod tests {
                     matches!(msg, ReliableMsg::PlayerJoin { player } if player.player_id == other)
                 })
         );
+    }
+
+    #[test]
+    fn abandoned_respawn_timers_recover_once_without_affecting_a_live_owner() {
+        use americasm_proto::WorldSyncEvent;
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (first, mut observer) = review_connect(&mut server);
+        let (second, _second_client) = review_connect(&mut server);
+        let (third, _third_client) = review_connect(&mut server);
+        for id in [first, second, third] {
+            server.lag_comp.set_player_health(id, 0.0);
+        }
+        let now = Instant::now();
+        let hold = |server: &Server, resource: &str, id, key, rep| {
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    resource,
+                    BagTarget::Player(id),
+                    key,
+                    BagValue::Bool(true),
+                    rep,
+                )
+                .unwrap();
+        };
+        hold(&server, "lost", first, "player:downed", true);
+        hold(&server, "healthy", third, "player:downed", true);
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "spawns",
+                BagTarget::Player(first),
+                "spawn:alive",
+                BagValue::Bool(false),
+                true,
+            )
+            .unwrap();
+        server.flush_script_outputs(now);
+        assert!(server.script_owns_respawn(first));
+        server.resource_mgr.host().dispose_resource("lost");
+        hold(&server, "lost", second, "death:respawnPending", false);
+        server.flush_script_outputs(now);
+        // Same post-hook check as both playerDied paths. A second fallback here would send two spawns.
+        if !server.script_owns_respawn(second) {
+            server.trigger_server_respawn(second, now);
+        }
+        server.flush_script_outputs(now);
+        assert!(!server.lag_comp.is_dead(first));
+        assert!(!server.lag_comp.is_dead(second));
+        assert!(server.lag_comp.is_dead(third));
+        assert!(server.script_owns_respawn(third));
+        for (id, key) in [(first, "player:downed"), (second, "death:respawnPending")] {
+            assert_eq!(
+                server.state_bags.get(BagTarget::Player(id), key),
+                Some(&BagValue::Bool(false))
+            );
+        }
+        assert_eq!(
+            server
+                .state_bags
+                .get(BagTarget::Player(first), "spawn:alive"),
+            Some(&BagValue::Bool(true))
+        );
+        assert!(
+            !server
+                .pending_state_bag_deltas
+                .contains_key(&(BagTarget::Player(second), "death:respawnPending".to_owned()))
+        );
+        let mut respawns = Vec::new();
+        for _ in 0..15 {
+            server.step(Instant::now());
+            observer.poll();
+            for ev in observer.drain_world_events() {
+                if let WorldSyncEvent::ServerRespawn(r) = ev {
+                    respawns.push(r.player_id);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        respawns.sort();
+        assert_eq!(respawns, vec![first, second]);
+    }
+
+    #[test]
+    fn abandoned_respawn_timers_close_the_patients_prompt_after_the_last_script_message() {
+        use americasm_proto::ClientEvent;
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, mut patient) = review_connect(&mut server);
+        let (_, mut other) = review_connect(&mut server);
+        server.lag_comp.set_player_health(pid, 0.);
+        let host = server.resource_mgr.host();
+        let medical = "americasm-death-respawn";
+        host.dispose_resource(medical);
+        host.set_state_bag(
+            medical,
+            BagTarget::Player(pid),
+            "player:downed",
+            BagValue::Bool(true),
+            true,
+        )
+        .unwrap();
+        host.trigger_client_event(
+            medical,
+            "cta:death:downed",
+            EventTarget::Player(pid),
+            Vec::new(),
+        )
+        .unwrap();
+        server.flush_script_outputs(Instant::now());
+        let mut seen: [Vec<String>; 2] = Default::default();
+        for _ in 0..15 {
+            server.step(Instant::now());
+            for (i, c) in [&mut patient, &mut other].into_iter().enumerate() {
+                for ev in c.poll().events {
+                    if let ClientEvent::NetEvent {
+                        sender_id, name, ..
+                    } = ev
+                        && sender_id == PlayerId::SERVER
+                        && name.starts_with("cta:death:")
+                    {
+                        seen[i].push(name);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen[0], ["cta:death:downed", "cta:death:respawnAt"]);
+        assert!(seen[1].is_empty());
+    }
+
+    #[test]
+    fn abandoned_respawn_timers_do_not_override_a_replacement_or_disabled_policy() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (id, _client) = review_connect(&mut server);
+        let target = BagTarget::Player(id);
+        server.lag_comp.set_player_health(id, 0.0);
+        let host = server.resource_mgr.host();
+        host.set_state_bag("lost", target, "player:downed", BagValue::Bool(true), true)
+            .unwrap();
+        host.set_state_bag(
+            "healthy",
+            target,
+            "death:respawnPending",
+            BagValue::Bool(true),
+            false,
+        )
+        .unwrap();
+        host.dispose_resource("lost");
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(
+            server.state_bags.get(target, "player:downed"),
+            Some(&BagValue::Bool(false))
+        );
+        assert!(server.lag_comp.is_dead(id));
+        assert!(server.script_owns_respawn(id));
+        server.sp_switches.server_controls_respawn = false;
+        server.lag_comp.set_player_health(id, 51.0);
+        server.resource_mgr.host().dispose_resource("healthy");
+        server.flush_script_outputs(Instant::now());
+        assert!(!server.script_owns_respawn(id));
+        assert_eq!(server.lag_comp.health(id), 51.0);
     }
 
     #[test]
