@@ -430,23 +430,29 @@ fn now_unix_ms() -> u64 {
 /// render automatically through the native DX12 overlay.
 pub fn sync_proton_fallback_webview2(webview2_available: bool) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
-        let host_env = detect_host_runtime_env();
-        let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
-        if st.proton_bridge.mode() != desired {
-            st.proton_bridge = ProtonFallbackBridge::new(host_env, webview2_available);
-            if st.proton_bridge.is_proton_dx12_fallback() {
-                st.proton_bridge.set_banner(
-                    "proton_mode",
-                    "Proton Native DX12 NUI Fallback",
-                    "WebView2 absent — rendering NUI overlays via DX12",
-                    0x2F80_EDFF,
-                );
-            }
-            crate::diag_log::log(
-                "nui_proton_fallback",
-                &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+        update_webview_mode(&mut st.proton_bridge, webview2_available);
+    }
+}
+
+fn update_webview_mode(bridge: &mut ProtonFallbackBridge, webview2_available: bool) {
+    // The host is fixed at overlay creation. Re-probing ntdll here would
+    // enter the Windows loader on the script thread with the overlay locked.
+    let host_env = bridge.host_env();
+    let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
+    if bridge.mode() != desired {
+        *bridge = ProtonFallbackBridge::new(host_env, webview2_available);
+        if bridge.is_proton_dx12_fallback() {
+            bridge.set_banner(
+                "proton_mode",
+                "Proton Native DX12 NUI Fallback",
+                "WebView2 absent — rendering NUI overlays via DX12",
+                0x2F80_EDFF,
             );
         }
+        crate::diag_log::log(
+            "nui_proton_fallback",
+            &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+        );
     }
 }
 
@@ -2710,6 +2716,27 @@ mod nui_emergency_release_tests {
         set_nui_focus_state,
     };
     use crate::overlay_ui::OverlayCommand;
+
+    #[test]
+    fn repeated_frame_updates_keep_the_selected_host_when_webview_changes() {
+        use americasm_nui::{FallbackRenderMode, HostRuntimeEnv, ProtonFallbackBridge};
+        // An environment re-probe here would choose the process hosting
+        // the tests instead of the host selected at overlay initialisation.
+        let other = match super::detect_host_runtime_env() {
+            HostRuntimeEnv::NativeWindows => HostRuntimeEnv::ProtonSteamDeck,
+            _ => HostRuntimeEnv::NativeWindows,
+        };
+        let mut bridge = ProtonFallbackBridge::new(other, false);
+        super::update_webview_mode(&mut bridge, true);
+        assert_eq!(bridge.mode(), FallbackRenderMode::WebView2DirectComposition);
+        assert_eq!(bridge.host_env(), other);
+        super::update_webview_mode(&mut bridge, false);
+        assert_eq!(bridge.host_env(), other);
+        assert_eq!(
+            bridge.mode(),
+            americasm_nui::select_fallback_render_mode(other, false)
+        );
+    }
 
     #[test]
     fn chat_and_toast_survive_a_busy_present_thread_once() {
