@@ -1843,6 +1843,21 @@ impl AsiRuntime {
         self.seat_yield = None;
     }
 
+    fn prepare_local_frame(
+        &mut self,
+        state: &mut PlayerState,
+        local_veh_ptr: Option<usize>,
+        synced_ptr_nid: Option<NetEntityId>,
+        now: Instant,
+    ) -> Option<LocalVehicleReport> {
+        if !self.state_send.due(now) {
+            return None;
+        }
+        let local_pid = self.transport.local_player_id().unwrap_or(PlayerId::NONE);
+        state.player_id = local_pid;
+        Some(self.prepare_vehicle_send(state, local_veh_ptr, synced_ptr_nid, local_pid, now))
+    }
+
     fn prepare_vehicle_send(
         &mut self,
         state: &mut PlayerState,
@@ -5085,11 +5100,12 @@ fn run_script_tick_inner(paused: bool) {
     // Another player holds the seat the game just put us in: pressing F at a car someone drives
     // makes the game pull their character out on this screen, while the server keeps them in
     // the seat and rejects ours. Move over to a free seat (or out) so both screens agree.
+    let mut synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
     let held_seat = local_veh_ptr
         .zip(local_state.as_ref().map(|s| s.seat_idx))
         .filter(|&(_, seat)| in_play && rt.world_ready && seat >= 0)
         .and_then(|(veh, seat)| {
-            let nid = rt.world_sync.net_id_for_veh_ptr(veh)?;
+            let nid = synced_ptr_nid?;
             let held: Vec<_> = rt.transport.remote_vehicle_seats(nid).collect();
             held.contains(&seat).then_some((veh, seat, held))
         });
@@ -5842,6 +5858,7 @@ fn run_script_tick_inner(paused: bool) {
                 local_ped,
                 rt.local_downed,
             );
+            synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         } else if let Some(respawn) = rt.pending_respawn.take() {
             // Clear downed/ragdoll state and restore authoritative health on respawn or in-place medic revive.
             // A downed ped's ragdoll pulls an earlier teleport back to where it fell, so a respawn
@@ -5934,6 +5951,7 @@ fn run_script_tick_inner(paused: bool) {
                 local_ped,
                 rt.local_downed,
             );
+            synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         }
 
         if let Some(mut guard) = rt.landing_guard.take()
@@ -6482,12 +6500,10 @@ fn run_script_tick_inner(paused: bool) {
     if let Some(ref mut state) = local_state
         && rt.world_ready
         && rt.transport.status() == ConnectionStatus::Connected
-        && rt.state_send.due(now)
+        && let Some(report) = rt.prepare_local_frame(state, local_veh_ptr, synced_ptr_nid, now)
     {
-        let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
-        state.player_id = local_pid;
+        let local_pid = state.player_id;
 
-        // Resolve canonical `veh_net_id` for ANY seated player (driver OR passenger).
         let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
         // A ped pushing into a wall or a door keeps its walk velocity while it stands still;
         // the other players' copy then ran off to find a way round. Send what it really does.
@@ -6511,8 +6527,7 @@ fn run_script_tick_inner(paused: bool) {
             rt.foot_anchor = Some(anchor);
             state.vel = vel;
         }
-        let synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
-        match rt.prepare_vehicle_send(state, local_veh_ptr, synced_ptr_nid, local_pid, now) {
+        match report {
             LocalVehicleReport::Drive {
                 veh_net_id,
                 cur_ptr,
