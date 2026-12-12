@@ -384,6 +384,11 @@ function GetPlayerIdentifier(playerId) end
 ---@return string[]
 function GetPlayerIdentifiers(playerId) end
 
+--- [shared] Returns a character's display name, or nil until the appearance is available.
+---@param playerId integer Connected player ID (`1..=65535`).
+---@return string?
+function GetPlayerCharacterName(playerId) end
+
 --- [shared] Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
 ---@param playerId? integer Optional PlayerId (defaults to the local player on client).
 ---@return number?, number?, number?

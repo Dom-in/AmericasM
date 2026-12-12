@@ -25,7 +25,10 @@ function SanitizeChatText(text)
     cleaned = string.gsub(cleaned, "^%s+", "")
     cleaned = string.gsub(cleaned, "%s+$", "")
     if #cleaned > ChatConfig.maxLength then
-        cleaned = string.sub(cleaned, 1, ChatConfig.maxLength)
+        -- Lua counts bytes. Start of the first excluded codepoint can fall
+        -- before maxLength when the limit would split a multibyte character.
+        local firstExcluded = utf8.offset(cleaned, 0, ChatConfig.maxLength + 1)
+        cleaned = string.sub(cleaned, 1, firstExcluded - 1)
     end
     return cleaned
 end

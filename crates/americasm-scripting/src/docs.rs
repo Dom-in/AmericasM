@@ -320,6 +320,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local ids = GetPlayerIdentifiers(source)",
     },
     ApiDocEntry {
+        name: "GetPlayerCharacterName",
+        category: "Players",
+        side: "shared",
+        summary: "Returns a character's display name, or nil until the appearance is available.",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "Connected player ID (`1..=65535`).",
+        }],
+        returns: "string?",
+        example: "local name = GetPlayerCharacterName(source)",
+    },
+    ApiDocEntry {
         name: "GetPlayerCoords",
         category: "Players",
         side: "shared",

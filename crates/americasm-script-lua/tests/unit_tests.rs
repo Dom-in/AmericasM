@@ -4230,6 +4230,96 @@ fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi,
     }
 }
 
+fn run_chat(command: &str, msg: &str) -> Vec<(EventTarget, String, Vec<ScriptValue>)> {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    load_real_server_resources(&mut rt, &host, &["americasm-lib", "americasm-chat"]);
+    let sender = PlayerId(7);
+    let character = americasm_proto::CharacterAppearance {
+        first_name: "  Märta ".into(),
+        last_name: "von \"Älg\"".into(),
+        ..Default::default()
+    };
+    rt.sync_host_cache(
+        [
+            (sender, [100.0, 40.0, 21.0]),
+            (PlayerId(8), [115.0, 60.0, 21.0]),  // exactly 25 m
+            (PlayerId(9), [115.0, 60.0, 22.0]),  // above the 3D boundary
+            (PlayerId(10), [100.0, 40.0, 21.0]), // same spot, other world
+        ]
+        .into(),
+        [(
+            BagTarget::Player(sender),
+            "character:appearance".to_string(),
+            BagValue::Str(character.to_state_bag_json()),
+        )],
+    );
+    rt.sync_routing_buckets([(sender, 12), (PlayerId(8), 12), (PlayerId(9), 12)].into());
+    host.drain_outbound_events();
+    assert!(
+        rt.dispatch_command_checked(
+            sender,
+            false,
+            command,
+            &[msg.into()],
+            &format!("/{command} {msg}"),
+            &host
+        )
+        .unwrap()
+    );
+    host.drain_outbound_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            OutboundEvent::Client {
+                target, name, args, ..
+            } => Some((target, name, args)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rp_chat_obeys_three_dimensional_radius_and_routing_bucket() {
+    for command in ["me", "do"] {
+        let messages = run_chat(command, "vinkar");
+        let recipients: Vec<_> = messages
+            .iter()
+            .filter(|(_, name, _)| name == "cta:chat:proximity")
+            .map(|(target, _, _)| *target)
+            .collect();
+        assert_eq!(
+            recipients,
+            [
+                EventTarget::Player(PlayerId(7)),
+                EventTarget::Player(PlayerId(8))
+            ],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn rp_chat_uses_the_authoritative_character_name() {
+    for command in ["me", "do"] {
+        let messages = run_chat(command, "vinkar");
+        assert!(messages.iter().any(|(_, name, args)| name == "cta:chat:proximity" &&
+            matches!(args.get(2), Some(ScriptValue::Str(body)) if body.contains("Märta von \"Älg\"") && body.contains("vinkar"))), "{messages:?}");
+    }
+}
+
+#[test]
+fn rp_chat_does_not_cut_a_utf8_character_at_the_byte_limit() {
+    let prefix = "a".repeat(239);
+    let messages = run_chat("ooc", &format!("{prefix}Ö"));
+    assert!(
+        messages
+            .iter()
+            .any(|(_, name, args)| name == "cta:ui:chatMessage"
+                && args.last() == Some(&ScriptValue::Str(prefix.clone()))),
+        "{messages:?}"
+    );
+}
+
 #[test]
 fn death_respawn_console_revive_export_only_for_trusted_callers_and_lib_hides_callback_errors() {
     let host = InMemoryHostApi::new();

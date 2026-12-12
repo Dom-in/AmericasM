@@ -239,6 +239,23 @@ pub struct CharacterAppearance {
     pub outfit: u32,
 }
 
+/// Format a character for public chat, including partial names in older saves.
+/// Keep a name on one line even if it originally contained a control character.
+pub fn character_display_name(first: &str, last: &str) -> Option<String> {
+    let mut name = String::new();
+    for field in [first, last] {
+        for word in field.split(|c: char| c.is_whitespace() || c.is_control()) {
+            if !word.is_empty() {
+                if !name.is_empty() {
+                    name.push(' ');
+                }
+                name.push_str(word);
+            }
+        }
+    }
+    (!name.is_empty()).then_some(name)
+}
+
 impl CharacterAppearance {
     /// Compact JSON representation replicated via State Bags (`character:appearance`).
     pub fn to_state_bag_json(&self) -> String {

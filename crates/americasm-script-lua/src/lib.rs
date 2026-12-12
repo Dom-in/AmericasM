@@ -2288,6 +2288,32 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerCharacterName",
+                lua.create_function(move |_, raw: u16| {
+                    let appearance = {
+                        let br = bridge.lock_recover();
+                        match br.get_bag(BagTarget::Player(PlayerId(raw)), "character:appearance") {
+                            Some(BagValue::Str(json)) => json.clone(),
+                            _ => return Ok(None),
+                        }
+                    };
+                    let Ok(ScriptValue::Map(fields)) = ScriptValue::from_json(&appearance) else {
+                        return Ok(None);
+                    };
+                    let part = |key: &str| match fields.get(key) {
+                        Some(ScriptValue::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    Ok(americasm_proto::sync::character_display_name(
+                        part("first"),
+                        part("last"),
+                    ))
+                })?,
+            )?;
+        }
         // `GetLocalPlayerServerId()` -> this client's server player id (nil before join).
         {
             let bridge = self.bridge.clone();
