@@ -1679,6 +1679,9 @@ struct ClientSlot {
     rtt_ms: u32,
     has_state: bool,
     latest_state: PlayerState,
+    /// Until the first live on-foot report, old UDP frames may still describe
+    /// the body or car at the scene of the death.
+    awaiting_respawn_until: Option<Instant>,
     last_broadcast_state: Option<PlayerState>,
     last_changed_tick: u32,
     acked_snapshot_tick: u32,
@@ -4874,6 +4877,7 @@ impl Server {
             .guard
             .grant_teleport_grace(now + Duration::from_secs(5));
         client.guard.reset_accepted_pos(pos, now);
+        client.awaiting_respawn_until = None;
         client.latest_state.pos = pos;
         client.has_state = true;
         let heading = heading.unwrap_or(client.latest_state.heading);
@@ -8258,6 +8262,7 @@ impl Server {
                 rtt_ms: 0,
                 has_state: false,
                 latest_state: initial_state,
+                awaiting_respawn_until: None,
                 last_broadcast_state: None,
                 last_changed_tick: self.server_tick.max(1),
                 acked_snapshot_tick: 0,
@@ -8525,13 +8530,28 @@ impl Server {
             return;
         }
         // Reordered/duplicate UDP state must not roll back seat/vehicle/lag-comp.
-        if let Some(c) = self.clients.get(&client_id)
-            && c.has_state
-            && state.seq != 0
-            && c.latest_state.seq != 0
-            && (state.seq.wrapping_sub(c.latest_state.seq) as i32) <= 0
-        {
-            return;
+        if let Some(c) = self.clients.get(&client_id) {
+            if c.has_state
+                && state.seq != 0
+                && c.latest_state.seq != 0
+                && (state.seq.wrapping_sub(c.latest_state.seq) as i32) <= 0
+            {
+                return;
+            }
+            // A packet sent before the client saw the respawn can still have
+            // a newer sequence number. Ignore it before updating seats, both
+            // movement validators or the lag-compensation history. The engine
+            // resolves ground height separately while the new area streams.
+            if c.awaiting_respawn_until.is_some_and(|until| now <= until) {
+                let dx = state.pos[0] - c.latest_state.pos[0];
+                let dy = state.pos[1] - c.latest_state.pos[1];
+                if state.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                    || state.seat_idx >= 0
+                    || dx * dx + dy * dy > crate::anticheat::SNAPBACK_ACCEPT_RADIUS_M.powi(2)
+                {
+                    return;
+                }
+            }
         }
         // A ragdoll or crash can hand the game an absurd velocity for a frame. Velocity only
         // feeds the peers' extrapolation, so cap it rather than refuse the whole state.
@@ -8978,6 +8998,7 @@ impl Server {
                 }
             }
             client.latest_state_client_ms = client_ms;
+            client.awaiting_respawn_until = None;
             client.has_state = true;
             client.latest_state = state;
         }
@@ -9071,6 +9092,10 @@ impl Server {
         if let Some(client) = self.clients.get_mut(&player_id) {
             Self::clear_player_seat(&mut client.latest_state);
             client.latest_state.flags &= !player_flags::DEAD;
+            client.awaiting_respawn_until = Some(now + RESPAWN_TELEPORT_GRACE);
+            client.latest_state_client_ms = 0;
+            client.recent_seated_frames.clear();
+            client.pending_vehicle_stamp = None;
         }
     }
 
@@ -15483,6 +15508,163 @@ mod tests {
         assert_eq!(server.entity_authority.player_seat(pid), Some((car, 0)));
         assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
         assert_eq!(server.lag_comp.health(pid), 100.);
+    }
+
+    #[test]
+    fn in_flight_seat_packet_cannot_reverse_a_hospital_respawn() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        let mut late = server.clients.get(&pid).unwrap().latest_state.clone();
+        late.player_id = pid;
+        late.seq = 61;
+        late.tick_ms = 2100;
+        // Already revived locally once by the base game, still in the car.
+        late.flags = player_flags::IN_VEHICLE;
+        let now = Instant::now();
+        server.trigger_server_respawn(pid, now);
+        let hospital = server.clients.get(&pid).unwrap().latest_state.pos;
+        server.handle_local_state(pid, late, now + Duration::from_millis(75));
+        assert_eq!(
+            server.entity_authority.player_seat(pid),
+            None,
+            "the delayed frame must not re-board the former driver"
+        );
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, hospital);
+        // The first valid on-foot report after arrival must work immediately.
+        let mut arrived = server.clients.get(&pid).unwrap().latest_state.clone();
+        arrived.seq = 65;
+        arrived.tick_ms = 2230;
+        arrived.pos[1] += 0.8;
+        server.handle_local_state(pid, arrived.clone(), now + Duration::from_millis(175));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.pos,
+            arrived.pos
+        );
+    }
+
+    #[test]
+    fn in_flight_ped_packet_cannot_reverse_a_hospital_respawn() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut previous = PlayerState {
+            player_id: pid,
+            ped_model: 1,
+            pos: [140., 40., 110.],
+            seq: 100,
+            tick_ms: 8400,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        server.handle_local_state(pid, previous.clone(), now);
+        server.lag_comp.set_player_health(pid, 0.);
+        let dest = [410., 790., 70.];
+        server.process_server_world_ops(
+            vec![
+                ServerWorldOp::TeleportPlayer {
+                    target_id: pid,
+                    pos: dest,
+                    heading: None,
+                },
+                ServerWorldOp::RevivePlayer {
+                    target_id: pid,
+                    health: 100.,
+                },
+            ],
+            now + Duration::from_millis(50),
+        );
+        previous.seq += 1;
+        previous.tick_ms += 33;
+        server.handle_local_state(pid, previous.clone(), now + Duration::from_millis(140));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.pos,
+            dest,
+            "lag compensation must not move back to the crash site"
+        );
+        previous.seq += 7;
+        previous.tick_ms += 230;
+        previous.pos = dest;
+        previous.pos[0] += 0.5;
+        server.handle_local_state(pid, previous.clone(), now + Duration::from_millis(290));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.pos,
+            previous.pos
+        );
+    }
+
+    #[test]
+    fn in_flight_filter_releases_on_new_authoritative_moves_and_expires() {
+        for replaced in [true, false] {
+            let mut server = review_server();
+            server.config.enable_anticheat = false;
+            let (pid, _client) = review_connect(&mut server);
+            let now = Instant::now();
+            server.trigger_server_respawn(pid, now);
+            let when = if replaced {
+                assert!(server.force_teleport_player(pid, [190., 40., 110.], None, "script", now));
+                now + Duration::from_millis(50)
+            } else {
+                now + RESPAWN_TELEPORT_GRACE + Duration::from_millis(1)
+            };
+            let state = PlayerState {
+                player_id: pid,
+                ped_model: 1,
+                pos: [190.25, 40., 110.],
+                seq: 101,
+                tick_ms: 8400,
+                ..Default::default()
+            };
+            server.handle_local_state(pid, state.clone(), when);
+            assert_eq!(
+                server.clients.get(&pid).unwrap().latest_state.pos,
+                state.pos
+            );
+        }
+    }
+
+    #[test]
+    fn in_flight_filter_clears_after_the_first_accepted_live_frame_in_place() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _pass) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        let now = Instant::now();
+        server.process_server_world_ops(
+            vec![ServerWorldOp::RevivePlayer {
+                target_id: pid,
+                health: 100.,
+            }],
+            now,
+        );
+        let mut frame = PlayerState {
+            player_id: pid,
+            seq: 42,
+            tick_ms: 9200,
+            ped_model: 1,
+            flags: player_flags::DEAD,
+            pos: [1., 0., 30.],
+            ..Default::default()
+        };
+        server.handle_local_state(pid, frame.clone(), now + Duration::from_millis(50));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.flags & player_flags::DEAD,
+            0
+        );
+        frame.seq += 1;
+        frame.tick_ms += 33;
+        frame.flags = 0;
+        server.handle_local_state(pid, frame.clone(), now + Duration::from_millis(85));
+        frame.seq += 1;
+        frame.tick_ms += 34;
+        frame.flags = player_flags::IN_VEHICLE;
+        frame.veh_net_id = car;
+        frame.veh_model = 0x1234;
+        frame.veh_pos = frame.pos;
+        frame.seat_idx = 0;
+        server.handle_local_state(pid, frame, now + Duration::from_millis(115));
+        assert_eq!(server.entity_authority.player_seat(pid), Some((car, 0)));
     }
 
     #[test]
