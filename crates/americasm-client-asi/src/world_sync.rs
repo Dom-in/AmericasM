@@ -2175,20 +2175,7 @@ impl VehicleInterpBuffer {
                     }
                 }
                 let (a, b) = pair;
-                let span_s = b.recv_at.saturating_duration_since(a.recv_at).as_secs_f32();
-                let t = if span_s > 1e-6 {
-                    (render_at.saturating_duration_since(a.recv_at).as_secs_f32() / span_s)
-                        .clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let pos = [
-                    a.pos[0] + (b.pos[0] - a.pos[0]) * t,
-                    a.pos[1] + (b.pos[1] - a.pos[1]) * t,
-                    a.pos[2] + (b.pos[2] - a.pos[2]) * t,
-                ];
-                let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
-                let steer = a.steer_angle + (b.steer_angle - a.steer_angle) * t;
+                let (pos, rot, steer) = vehicle_pose_between(a, b, render_at);
                 (pos, rot, steer, false)
             };
 
@@ -2199,25 +2186,7 @@ impl VehicleInterpBuffer {
             && latest.recv_at != basis.recv_at
         {
             let (old_pos, old_rot) = dead_reckon_vehicle(&basis, render_at);
-            let jump = [
-                old_pos[0] - raw_pos[0],
-                old_pos[1] - raw_pos[1],
-                old_pos[2] - raw_pos[2],
-            ];
-            let jump_sq = dist_sq_3d(jump, [0.0; 3]);
-            if jump_sq <= 10.0 * 10.0 {
-                self.err_pos = [
-                    self.err_pos[0] + jump[0],
-                    self.err_pos[1] + jump[1],
-                    self.err_pos[2] + jump[2],
-                ];
-                let conj_raw = [-raw_quat[0], -raw_quat[1], -raw_quat[2], raw_quat[3]];
-                self.err_rot = quat_mul(self.err_rot, quat_mul(old_rot, conj_raw));
-                self.max_correction_m = self.max_correction_m.max(jump_sq.sqrt());
-            } else {
-                self.err_pos = [0.0; 3];
-                self.err_rot = [0.0, 0.0, 0.0, 1.0];
-            }
+            self.absorb_correction(old_pos, old_rot, raw_pos, raw_quat);
         }
 
         let dt_frame = self
@@ -2262,6 +2231,55 @@ impl VehicleInterpBuffer {
             dead_reckoned,
         })
     }
+
+    fn absorb_correction(
+        &mut self,
+        old_pos: [f32; 3],
+        old_rot: [f32; 4],
+        raw_pos: [f32; 3],
+        raw_quat: [f32; 4],
+    ) {
+        let jump = [
+            old_pos[0] - raw_pos[0],
+            old_pos[1] - raw_pos[1],
+            old_pos[2] - raw_pos[2],
+        ];
+        let jump_sq = dist_sq_3d(jump, [0.0; 3]);
+        if jump_sq <= 10.0 * 10.0 {
+            self.err_pos = [
+                self.err_pos[0] + jump[0],
+                self.err_pos[1] + jump[1],
+                self.err_pos[2] + jump[2],
+            ];
+            let conj_raw = [-raw_quat[0], -raw_quat[1], -raw_quat[2], raw_quat[3]];
+            self.err_rot = quat_mul(self.err_rot, quat_mul(old_rot, conj_raw));
+            self.max_correction_m = self.max_correction_m.max(jump_sq.sqrt());
+        } else {
+            self.err_pos = [0.0; 3];
+            self.err_rot = [0.0, 0.0, 0.0, 1.0];
+        }
+    }
+}
+
+fn vehicle_pose_between(
+    a: VehicleInterpSample,
+    b: VehicleInterpSample,
+    render_at: Instant,
+) -> ([f32; 3], [f32; 4], f32) {
+    let span_s = b.recv_at.saturating_duration_since(a.recv_at).as_secs_f32();
+    let t = if span_s > 1e-6 {
+        (render_at.saturating_duration_since(a.recv_at).as_secs_f32() / span_s).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let pos = [
+        a.pos[0] + (b.pos[0] - a.pos[0]) * t,
+        a.pos[1] + (b.pos[1] - a.pos[1]) * t,
+        a.pos[2] + (b.pos[2] - a.pos[2]) * t,
+    ];
+    let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
+    let steer = a.steer_angle + (b.steer_angle - a.steer_angle) * t;
+    (pos, rot, steer)
 }
 
 fn clean_vehicle_sample(
