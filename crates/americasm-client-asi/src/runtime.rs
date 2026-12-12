@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod state_send;
+
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
 use americasm_nui::NuiBackendMode;
 use americasm_proto::combat_sync::{EVENT_REMOTE_SHOT, EVENT_VITALS, RemoteShot, Vitals};
@@ -1660,7 +1662,7 @@ pub struct AsiRuntime {
     stability_hooks: Option<StabilityHooks>,
     native_invoker: Option<crate::native_invoker::NativeInvoker>,
     boot_machine: Option<SaveFreeBootMachine>,
-    last_state_send: Instant,
+    state_send: state_send::StateSendPacer,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
     last_veh_pop_sync: Instant,
@@ -1881,7 +1883,7 @@ impl AsiRuntime {
             stability_hooks: None,
             native_invoker: None,
             boot_machine: None,
-            last_state_send: now,
+            state_send: state_send::StateSendPacer::new(now),
             last_voice_mix: now,
             last_blip_sweep: now,
             last_veh_pop_sync: now,
@@ -6131,9 +6133,8 @@ fn run_script_tick_inner(paused: bool) {
     if let Some(ref mut state) = local_state
         && rt.world_ready
         && rt.transport.status() == ConnectionStatus::Connected
-        && now.saturating_duration_since(rt.last_state_send) >= Duration::from_millis(33)
+        && rt.state_send.due(now)
     {
-        rt.last_state_send = now;
         let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
         state.player_id = local_pid;
 
