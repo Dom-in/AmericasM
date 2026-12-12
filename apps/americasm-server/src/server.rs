@@ -1428,6 +1428,7 @@ impl CompactVehicleBuffers {
 
 #[derive(Default)]
 struct LastVehicleBroadcast {
+    controls: (i8, [i16; 3]),
     pose: ([f32; 3], [f32; 4], [f32; 3], u16),
     owner: PlayerId,
     seats: Vec<(i8, PlayerId)>,
@@ -1438,10 +1439,12 @@ impl LastVehicleBroadcast {
         vehicle_state_changed(&self.pose, veh)
             || self.owner != veh.owner
             || self.seats != veh.seat_occupants
+            || self.controls != americasm_proto::codec::quantized_vehicle_controls(veh)
     }
 
     fn record(&mut self, veh: &VehicleState) {
         self.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
+        self.controls = americasm_proto::codec::quantized_vehicle_controls(veh);
         self.owner = veh.owner;
         // Reuse storage as the car moves with the same passengers.
         self.seats.clone_from(&veh.seat_occupants);
@@ -16400,6 +16403,44 @@ mod tests {
         assert_eq!(relayed_weapon_hash(0, |_| false), 0);
         // Binoculars in hand show for everyone, owned or not.
         assert_eq!(relayed_weapon_hash(0xA120_AF7B, |_| false), 0xA120_AF7B);
+    }
+
+    #[test]
+    fn stationary_vehicle_control_steering_relays_a_turn_and_recentering() {
+        let mut v = americasm_proto::VehicleState::default();
+        let mut last = super::LastVehicleBroadcast::default();
+        last.record(&v);
+        v.steer_angle = 0.007; // still zero at 1/64 radian precision
+        assert!(!last.changed(&v));
+        v.steer_angle = 0.008;
+        assert!(last.changed(&v));
+        last.record(&v);
+        v.steer_angle = 0.021;
+        assert!(!last.changed(&v));
+        v.steer_angle = 0.;
+        assert!(last.changed(&v));
+        last.record(&v);
+        assert!(!last.changed(&v));
+    }
+
+    #[test]
+    fn stationary_vehicle_control_spin_stop_is_visible_on_every_axis() {
+        for axis in 0..3 {
+            let mut v = americasm_proto::VehicleState::default();
+            let mut last = super::LastVehicleBroadcast::default();
+            v.ang_vel[axis] = -0.5;
+            last.record(&v);
+            v.ang_vel[axis] = 0.;
+            assert!(
+                last.changed(&v),
+                "axis {axis} still dead-reckoning a stopped rotation"
+            );
+            last.record(&v);
+            v.ang_vel[axis] = -0.0019;
+            assert!(!last.changed(&v));
+            v.ang_vel[axis] = -0.002;
+            assert!(last.changed(&v));
+        }
     }
 
     #[test]
