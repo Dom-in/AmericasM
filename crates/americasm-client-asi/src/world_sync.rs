@@ -6132,6 +6132,9 @@ pub struct LandingGuard {
     pub fallback: Option<([f32; 3], f32)>,
     /// Moves to the fallback spot so far (at most [`LANDING_RISE_TRIES`]).
     pub rise_put_backs: u32,
+    /// Lowest sample and when we reached it while below both the destination
+    /// and its ground. A step onto a lower floor stops sinking quickly.
+    below_floor: Option<(f32, Instant)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6155,7 +6158,19 @@ impl LandingGuard {
             put_backs: 0,
             fallback: None,
             rise_put_backs: 0,
+            below_floor: None,
         }
+    }
+
+    /// Don't publish a fall through unloaded collision as the next safe
+    /// position. Only the area immediately under the landing is suspect.
+    /// Two network ticks without sinking let a real lower step through.
+    pub(crate) fn can_report_position(&self, pos: [f32; 3], now: Instant) -> bool {
+        self.stable_since.is_some()
+            && (dist_sq_2d(self.target, pos) > 1.0
+                || self.below_floor.is_none_or(|(_, since)| {
+                    now.saturating_duration_since(since) >= Duration::from_millis(70)
+                }))
     }
 
     /// One tick: the player's height and the ground the engine finds under the spot, if any.
@@ -6164,7 +6179,15 @@ impl LandingGuard {
             return LandingAction::GiveUp;
         }
         // Ground above the spot is a roof or a floor over it: the spot itself is the floor.
-        let floor = ground_z.map_or(self.target[2], |g| g.min(self.target[2])) - LANDING_FALL_M;
+        let floor = ground_z.map_or(self.target[2], |g| g.min(self.target[2]));
+        // Allow small changes in standing height and suspension. A put-back
+        // starts a fresh observation, even if the next floor is lower still.
+        if ped_z >= floor - 0.1 || self.stable_since.is_none() {
+            self.below_floor = None;
+        }
+        if ped_z < floor - 0.1 && self.below_floor.is_none_or(|(z, _)| ped_z < z - 0.05) {
+            self.below_floor = Some((ped_z, now));
+        }
         if ped_z.is_finite()
             && ped_z > self.target[2] + LANDING_RISE_M
             && self.rise_put_backs < LANDING_RISE_TRIES
@@ -6177,7 +6200,7 @@ impl LandingGuard {
             self.put_backs = self.put_backs.saturating_add(1);
             return LandingAction::PutBack;
         }
-        if !ped_z.is_finite() || ped_z < floor {
+        if !ped_z.is_finite() || ped_z < floor - LANDING_FALL_M {
             self.stable_since = None;
             self.put_backs = self.put_backs.saturating_add(1);
             return LandingAction::PutBack;
