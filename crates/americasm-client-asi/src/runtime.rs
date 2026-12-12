@@ -1605,8 +1605,8 @@ pub struct AsiRuntime {
     last_seat_log: Option<(usize, i8)>,
     /// The local player sits in a seat another player holds.
     seat_yield: Option<LocalSeatYield>,
-    /// Where the local ped last moved by more than a couple of centimetres, and when.
-    foot_anchor: Option<([f32; 3], Instant)>,
+    /// Recent on-foot motion, discarded when the player or world changes.
+    foot_anchor: Option<crate::world_sync::FootAnchor>,
     /// Whether the current blocked-walk stretch was logged.
     foot_blocked_logged: bool,
     /// The server health last written into the engine and what the engine read back after it.
@@ -1725,6 +1725,11 @@ pub struct AsiRuntime {
 unsafe impl Send for AsiRuntime {}
 
 impl AsiRuntime {
+    fn reset_foot_motion(&mut self) {
+        self.foot_anchor = None;
+        self.foot_blocked_logged = false;
+    }
+
     fn clear_session_intents(&mut self) {
         self.pending_console_commands.clear();
         self.server_join_spawn = None;
@@ -1738,6 +1743,7 @@ impl AsiRuntime {
     /// teardown itself (remote avatars, cars, blips, environment) runs on the next in-play
     /// script tick through `pending_despawn_all`. Callable from any thread: no engine calls.
     fn end_session_state(&mut self) {
+        self.reset_foot_motion();
         self.voice = None;
         // The next server sets its own channel; never carry a radio channel across sessions.
         self.voice_range = VoiceRange::Normal;
@@ -5447,6 +5453,7 @@ fn run_script_tick_inner(paused: bool) {
             }
         }
         if let Some(tp) = rt.pending_force_teleport.take() {
+            rt.reset_foot_motion();
             // A driver is corrected by moving the car: teleporting only the ped leaves the
             // car, and the driver in it, where it was, so the client could never comply.
             let driven = local_veh_ptr.filter(|&veh| {
@@ -5558,6 +5565,7 @@ fn run_script_tick_inner(paused: bool) {
             if need_tp && ok {
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
             }
+            rt.reset_foot_motion();
             rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
             crate::diag_log::log(
                 "server_respawn_exec",
@@ -5665,6 +5673,7 @@ fn run_script_tick_inner(paused: bool) {
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
+                rt.reset_foot_motion();
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
                 rt.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
@@ -6143,7 +6152,7 @@ fn run_script_tick_inner(paused: bool) {
         // A ped pushing into a wall or a door keeps its walk velocity while it stands still;
         // the other players' copy then ran off to find a way round. Send what it really does.
         if in_veh {
-            rt.foot_anchor = None;
+            rt.reset_foot_motion();
         } else {
             let (vel, anchor) =
                 crate::world_sync::blocked_foot_velocity(state.pos, state.vel, rt.foot_anchor, now);
@@ -8090,6 +8099,19 @@ mod tests {
         assert!(script_tick_stalled(true, None, now));
         // No tick source at all: always poll.
         assert!(script_tick_stalled(false, fresh, now));
+    }
+
+    #[test]
+    fn leaving_a_server_forgets_blocked_and_sliding_steps() {
+        let mut rt = AsiRuntime::new();
+        let (_, anchor) = crate::world_sync::blocked_foot_velocity(
+            [0.; 3], [0., 1.2, 0.], None, Instant::now(),
+        );
+        rt.foot_anchor = Some(anchor);
+        rt.foot_blocked_logged = true;
+        rt.end_session_state();
+        assert!(rt.foot_anchor.is_none());
+        assert!(!rt.foot_blocked_logged);
     }
 
     #[test]

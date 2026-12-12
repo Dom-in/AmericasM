@@ -8666,18 +8666,83 @@ pub const FOOT_STILL_AFTER: Duration = Duration::from_millis(150);
 /// Movement below this counts as standing still.
 pub const FOOT_STILL_RADIUS_M: f32 = 0.03;
 
-/// The on-foot velocity to send. A ped walking into a wall or a door keeps its walk velocity
-/// (1.2 m/s seen live) while its position does not change; sent as is, the other players' copy
-/// walked off to find a way round and was pulled back every frame. Once the ped has stayed
-/// within [`FOOT_STILL_RADIUS_M`] for [`FOOT_STILL_AFTER`], the horizontal velocity is zero.
-/// Returns the velocity and the new anchor (where the ped last moved, and when).
+/// Position history for the local player's on-foot packets. No engine
+/// pointers survive a script tick.
+#[derive(Clone, Copy, Debug)]
+pub struct FootAnchor {
+    stationary: ([f32; 3], Instant),
+    previous: [f32; 3],
+    sent_at: Instant,
+    slide: Option<FootSlide>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FootSlide {
+    since: Instant,
+    measured: [f32; 2],
+    reported: [f32; 2],
+}
+
+impl FootAnchor {
+    fn slide_step(self, pos: [f32; 3], vel: [f32; 3], now: Instant) -> Option<FootSlide> {
+        let dt = now.saturating_duration_since(self.sent_at).as_secs_f32();
+        let speed = vel[0].hypot(vel[1]);
+        if !(0.008..=0.1).contains(&dt)
+            || speed < 0.5
+            || vel[2].abs() > 0.6
+            || (pos[2] - self.previous[2]).abs() > 0.08
+        {
+            return None;
+        }
+        let measured = [
+            (pos[0] - self.previous[0]) / dt,
+            (pos[1] - self.previous[1]) / dt,
+        ];
+        let travel = measured[0].hypot(measured[1]);
+        let along = measured[0] * vel[0] + measured[1] * vel[1];
+        // At an oblique wall the component into the wall disappears.
+        // Require slower travel and a substantial sideways component.
+        if !(0.20 * speed..=0.80 * speed).contains(&travel)
+            || !(0.0..0.85 * speed * travel).contains(&along)
+        {
+            return None;
+        }
+        let reported = [vel[0], vel[1]];
+        let aligned = |a: [f32; 2], b: [f32; 2]| {
+            a[0] * b[0] + a[1] * b[1] >= 0.95 * a[0].hypot(a[1]) * b[0].hypot(b[1])
+        };
+        let Some(old) = self
+            .slide
+            .filter(|old| aligned(old.measured, measured) && aligned(old.reported, reported))
+        else {
+            return Some(FootSlide {
+                since: self.sent_at,
+                measured,
+                reported,
+            });
+        };
+        // Smooth a few samples to avoid sending frame-time and coordinate noise.
+        let alpha = dt / (0.06 + dt);
+        Some(FootSlide {
+            since: old.since,
+            measured: std::array::from_fn(|i| {
+                old.measured[i] + alpha * (measured[i] - old.measured[i])
+            }),
+            reported,
+        })
+    }
+}
+
+/// A motion task can keep driving a ped into a wall. Suppress its walk
+/// velocity after a full stop. During a sustained slide send the velocity
+/// along the wall instead. Keep the original vertical component.
 pub fn blocked_foot_velocity(
     pos: [f32; 3],
     engine_vel: [f32; 3],
-    anchor: Option<([f32; 3], Instant)>,
+    anchor: Option<FootAnchor>,
     now: Instant,
-) -> ([f32; 3], ([f32; 3], Instant)) {
-    let anchor = match anchor {
+) -> ([f32; 3], FootAnchor) {
+    let stationary = match anchor.map(|a| a.stationary) {
         Some((at_pos, since))
             if (pos[0] - at_pos[0]).hypot(pos[1] - at_pos[1]) <= FOOT_STILL_RADIUS_M =>
         {
@@ -8685,13 +8750,28 @@ pub fn blocked_foot_velocity(
         }
         _ => (pos, now),
     };
-    let still = now.saturating_duration_since(anchor.1) >= FOOT_STILL_AFTER;
+    let still = now.saturating_duration_since(stationary.1) >= FOOT_STILL_AFTER;
+    let slide = anchor
+        .filter(|_| !still)
+        .and_then(|a| a.slide_step(pos, engine_vel, now));
     let vel = if still {
         [0.0, 0.0, engine_vel[2]]
+    } else if let Some(step) = slide
+        && now.saturating_duration_since(step.since) >= Duration::from_millis(100)
+    {
+        [step.measured[0], step.measured[1], engine_vel[2]]
     } else {
         engine_vel
     };
-    (vel, anchor)
+    (
+        vel,
+        FootAnchor {
+            stationary,
+            previous: pos,
+            sent_at: now,
+            slide,
+        },
+    )
 }
 
 /// The raw seat entries of `veh_ptr` (for the log).
