@@ -1620,6 +1620,10 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
 struct PeerDelivery {
     priority: f32,
     last_sent: u32,
+    change_tick: u32,
+    confirmed: bool,
+    /// Successful sends of this pose only. Bit n is last_sent minus n ticks.
+    sent_mask: u64,
 }
 
 impl PeerDelivery {
@@ -1633,13 +1637,21 @@ impl PeerDelivery {
         phase: u32,
     ) -> Option<f32> {
         use crate::interest::InterestTier;
-        let acked_dirty = first_sync
-            || is_dirty
-            || actor_changed_tick > self.last_sent
-            || ack.is_some_and(|(tick, bits)| {
-                !(self.last_sent >= actor_changed_tick
-                    && snapshot_received(tick, bits, self.last_sent))
-            });
+        if first_sync || is_dirty || self.change_tick != actor_changed_tick {
+            self.change_tick = actor_changed_tick;
+            self.confirmed = false;
+            self.sent_mask = 0;
+        }
+        // A 3-tick RTT can never confirm the newest send if we replace the
+        // only outstanding tick every frame. Any delivered copy of this pose
+        // suffices. A lost heartbeat cannot invalidate that confirmation.
+        if !self.confirmed
+            && self.sent_mask != 0
+            && let Some((tick, bits)) = ack
+        {
+            self.confirmed = self.received_copy(tick, bits);
+        }
+        let acked_dirty = self.sent_mask == 0 || (ack.is_some() && !self.confirmed);
 
         // Deferred peers keep accumulating priority until a datagram is sent.
         let delta = if first_sync {
@@ -1659,11 +1671,31 @@ impl PeerDelivery {
         } else {
             IDLE_HEARTBEAT_DIVISOR
         };
-        (first_sync || self.priority >= 10.0 || phase % divisor == 0).then_some(self.priority)
+        (first_sync || self.priority >= 10.0 || phase.is_multiple_of(divisor)).then_some(self.priority)
+    }
+
+    fn received_copy(&self, acked: u32, bits: u64) -> bool {
+        if snapshot_received(acked, bits, self.last_sent) {
+            return true;
+        }
+        // Align the receipt window to the send window. A receipt for an
+        // unrelated actor or a deferred packet must not count for this one.
+        let delta = acked.wrapping_sub(self.last_sent) as i32;
+        let receipts = if delta >= 0 {
+            bits.checked_shr(delta as u32)
+        } else {
+            (bits | 1).checked_shl(delta.unsigned_abs())
+        };
+        receipts.is_some_and(|mask| mask & self.sent_mask != 0)
     }
 
     fn sent(&mut self, server_tick: u32) {
         self.priority = 0.0;
+        self.sent_mask = self
+            .sent_mask
+            .checked_shl(server_tick.wrapping_sub(self.last_sent))
+            .unwrap_or(0)
+            | 1;
         self.last_sent = server_tick;
     }
 }
@@ -15736,6 +15768,123 @@ mod tests {
                 .is_none()
         );
         assert_eq!(peer.priority, 0.5);
+    }
+
+    #[test]
+    fn peer_delivery_returns_to_idle_after_a_delayed_ack_for_any_copy() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        let mut sent = Vec::new();
+        for tick in 1..=150u32 {
+            // Other nearby actors keep a fresh receipt window available.
+            let ack = Some((tick.saturating_sub(3), u64::MAX));
+            if peer
+                .priority_for_tick(tick == 1, tick == 1, 1, ack, Near, tick)
+                .is_some()
+            {
+                peer.sent(tick);
+                sent.push(tick);
+            }
+        }
+        let expected: Vec<_> = (1..=3).chain((15..=150).step_by(15)).collect();
+        assert_eq!(
+            sent, expected,
+            "a 3-tick RTT must not keep an idle player at full rate"
+        );
+    }
+
+    #[test]
+    fn peer_delivery_accepts_a_retry_bit_only_for_a_sent_copy_of_this_change() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        assert!(
+            peer.priority_for_tick(true, true, 50, None, Near, 1)
+                .is_some()
+        );
+        peer.sent(50);
+        // 51 is deferred and its ACK covers other players only.
+        assert!(
+            peer.priority_for_tick(false, true, 51, Some((50, 1)), Near, 2)
+                .is_some()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((51, 3)), Near, 3)
+                .is_some()
+        );
+        peer.sent(52);
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((51, 3)), Near, 4)
+                .is_some()
+        );
+        peer.sent(53);
+        // Neither the last send nor the original tick made it. Only 52 did.
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((54, 0b101)), Near, 5)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((155, 1)), Near, 6)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, true, 156, Some((155, 1)), Near, 7)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn peer_delivery_does_not_unconfirm_a_stop_when_a_heartbeat_is_lost() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        assert!(
+            peer.priority_for_tick(true, true, 10, None, Near, 1)
+                .is_some()
+        );
+        peer.sent(10);
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((10, 1)), Near, 2)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((10, 1)), Near, 15)
+                .is_some()
+        );
+        peer.sent(24);
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((23, 1)), Near, 16)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((25, 1)), Near, 17)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn peer_delivery_never_reuses_a_receipt_before_a_tick_wrap_or_change() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        let old = u32::MAX - 1;
+        assert!(
+            peer.priority_for_tick(true, true, old, None, Near, 1)
+                .is_some()
+        );
+        peer.sent(old);
+        assert!(
+            peer.priority_for_tick(false, true, 1, Some((old, 1)), Near, 2)
+                .is_some()
+        );
+        // A dropped send after the wrap cannot be confirmed by an old ACK.
+        assert!(
+            peer.priority_for_tick(false, false, 1, Some((old, 1)), Near, 3)
+                .is_some()
+        );
+        peer.sent(2);
+        peer.sent(3);
+        assert!(
+            peer.priority_for_tick(false, false, 1, Some((2, 1)), Near, 4)
+                .is_none()
+        );
     }
 
     #[test]
