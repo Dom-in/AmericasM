@@ -322,12 +322,13 @@ pub fn is_idle_server_vehicle(st: &VehicleState) -> bool {
 }
 
 // Called inside the short grace window after a local driver leaves.
-fn hold_parked_pose(
-    live_pos: [f32; 3],
-    st: &VehicleState,
-    _local_player: Option<PlayerId>,
-) -> bool {
-    dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0
+fn hold_parked_pose(live_pos: [f32; 3], st: &VehicleState, local_player: Option<PlayerId>) -> bool {
+    // A confirmed handoff is new motion, even inside the parking radius.
+    // Nearby players can own a parked car without driving it.
+    !st.seat_occupants
+        .iter()
+        .any(|&(seat, pid)| seat == 0 && pid.is_valid() && Some(pid) != local_player)
+        && dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0
 }
 
 /// Whether a local street car stood still since the last sweep (`prev` = its spot then).
@@ -12355,6 +12356,35 @@ mod layout_tests {
         slot[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&(handle + 1).to_ne_bytes());
         assert_eq!(both(&world), (None, None));
         std::hint::black_box(slot);
+    }
+
+    #[test]
+    fn parking_keeps_late_echoes_out_but_does_not_freeze_a_new_driver() {
+        let local = PlayerId(1);
+        let remote = PlayerId(2);
+        let mut st = VehicleState {
+            net_id: NetEntityId(19),
+            owner: remote,
+            seat_occupants: vec![(0, local), (1, remote)],
+            pos: [1., 0., 0.],
+            ..Default::default()
+        };
+        let live = [0.; 3];
+        // Ownership can move to a nearby player even when no one took the wheel.
+        assert!(hold_parked_pose(live, &st, Some(local)));
+        st.seat_occupants.remove(0);
+        assert!(hold_parked_pose(live, &st, Some(local)));
+        st.pos[0] = 10.01;
+        assert!(!hold_parked_pose(live, &st, Some(local)));
+        // A passenger takes over and moves at 16 m/s inside the 250 ms parking grace period.
+        st.seat_occupants = vec![(0, remote), (1, local)];
+        let held = (1..=6)
+            .filter(|&frame| {
+                st.pos[0] = 16.0 * 0.04 * frame as f32;
+                hold_parked_pose(live, &st, Some(local))
+            })
+            .count();
+        assert_eq!(held, 0);
     }
 
     #[test]
