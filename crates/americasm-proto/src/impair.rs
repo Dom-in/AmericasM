@@ -258,6 +258,19 @@ impl ImpairedUdpSocket {
         self.ingest_rx(now);
     }
 
+    /// A closing client will never pump this socket again. Deliver packets
+    /// already due and discard future snapshots as on socket drop. For the
+    /// final notices only, apply loss and MTU without enqueuing a delay.
+    /// Use the external WAN proxy to model delay after the sender has gone.
+    pub(crate) fn begin_close(&mut self, now: Instant) {
+        self.flush_tx(now);
+        self.tx_queue.clear();
+        self.config.rtt_ms = 0;
+        self.config.jitter_ms = 0;
+        self.config.reorder_pct = 0.0;
+        self.config.duplicate_pct = 0.0;
+    }
+
     /// Sends a datagram through the TX impairment pipeline (MTU, loss, delay/jitter, reorder, dup).
     pub fn send_to(&mut self, buf: &[u8], target: SocketAddr, now: Instant) -> io::Result<usize> {
         self.flush_tx(now);

@@ -8401,6 +8401,12 @@ impl Server {
             }
 
             match pkt.payload {
+                // A verified terminal notice cannot wait for an earlier lost
+                // event: the sender has already torn down its resend queue.
+                PacketPayload::Reliable(msg @ ReliableMsg::Disconnect { .. }) => {
+                    self.handle_client_reliable(client_id, msg, now);
+                    return;
+                }
                 PacketPayload::Reliable(msg) => {
                     let lane = ReliableLane::from_flag_bits(pkt.header.flags);
                     client
@@ -15097,6 +15103,111 @@ mod tests {
         server.flush_script_outputs(Instant::now());
         assert!(!server.script_owns_respawn(id));
         assert_eq!(server.lag_comp.health(id), 51.0);
+    }
+
+    #[test]
+    fn driver_disconnect_releases_the_seat_even_behind_a_lost_event() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (passenger, _passenger) = review_connect(&mut server);
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(passenger, car, 1)
+            .unwrap();
+        let now = Instant::now();
+        // Inject at the post-authentication boundary. Number one was Hello,
+        // two and three are missing, four is the terminal notice.
+        let mut sender = ReliableChannel::new();
+        let mut notice = sender.queue_reliable(
+            ReliableMsg::Disconnect {
+                reason: "bye".into(),
+            },
+            now,
+        );
+        notice.header.seq = 4;
+        server.handle_client_packet(pid, notice, now);
+        assert!(server.clients.contains_key(&passenger));
+        assert!(
+            !server.clients.contains_key(&pid),
+            "a closed sender can never fill the hole"
+        );
+        assert_eq!(server.entity_authority.seat_occupant(car, 0), None);
+        assert_eq!(
+            server.entity_authority.seat_occupant(car, 1),
+            Some(passenger)
+        );
+        server
+            .entity_authority
+            .try_reserve_seat(passenger, car, 0)
+            .unwrap();
+        assert_eq!(
+            server.entity_authority.vehicle(car).unwrap().owner,
+            passenger
+        );
+    }
+
+    #[test]
+    fn driver_disconnect_delivers_the_close_when_the_transport_has_an_outgoing_delay() {
+        let mut server = review_server();
+        let mut client = americasm_proto::ClientTransport::new();
+        client.set_impairment(Some(americasm_proto::NetImpairmentConfig {
+            rtt_ms: 80,
+            ..Default::default()
+        }));
+        client
+            .connect(&server.local_addr().to_string(), "Driver", 1)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.local_player_id().is_none() && Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let pid = client.local_player_id().expect("secure connection");
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        client.disconnect("driver left");
+        assert!(client.local_player_id().is_none());
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while server.clients.contains_key(&pid) && Instant::now() < deadline {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !server.clients.contains_key(&pid),
+            "disconnect was discarded on socket teardown"
+        );
+        assert_eq!(server.entity_authority.player_seat(pid), None);
     }
 
     #[test]

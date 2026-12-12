@@ -853,13 +853,26 @@ impl ClientTransport {
     /// Sends a best-effort encrypted `Disconnect` notice and resets the session to `Disconnected`.
     pub fn disconnect(&mut self, reason: impl Into<String>) {
         if self.status != ConnectionStatus::Disconnected && self.is_encrypted() {
-            let pkt = self.reliable.queue_reliable(
-                ReliableMsg::Disconnect {
-                    reason: reason.into(),
-                },
-                Instant::now(),
-            );
-            let _ = self.send_packet(&pkt);
+            let mut reason = reason.into();
+            let mut end = reason.len().min(crate::MAX_STRING_LEN);
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            reason.truncate(end);
+            let now = Instant::now();
+            let pkt = self
+                .reliable
+                .queue_reliable(ReliableMsg::Disconnect { reason }, now);
+            if let Some(ClientSocket::Impaired(socket)) = &mut self.socket {
+                socket.begin_close(now);
+            }
+            // No later poll can retransmit a dropped final notice. As on
+            // server close, repeat one event sequence with fresh encryption.
+            for _ in 0..3 {
+                if let Err(error) = self.send_packet(&pkt) {
+                    tracing::debug!(%error, "could not send disconnect notice");
+                }
+            }
         }
         self.reset_disconnected(None);
     }
@@ -3141,6 +3154,95 @@ mod tests {
         );
         assert!(client.vehicles().contains_key(&NetEntityId(10)));
         assert!(!client.vehicles().contains_key(&NetEntityId(11)));
+    }
+
+    fn receive_close(config: Option<NetImpairmentConfig>, reason: &str) -> Vec<(u32, String)> {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.set_nonblocking(true).unwrap();
+        let mut client = connected_client_with_peers(&[]);
+        client.socket = Some(match config {
+            Some(cfg) => ClientSocket::Impaired(Box::new(ImpairedUdpSocket::new(tx, cfg))),
+            None => ClientSocket::Raw(tx),
+        });
+        client.server_addr = Some(rx.local_addr().unwrap());
+        client.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        let mut peer = SessionCipher::from_keys(10, [2; 32], [1; 32]);
+        client.disconnect(reason);
+        assert!(client.socket.is_none());
+        let mut buf = [0; 2048];
+        let mut clear = Vec::new();
+        let mut delivered = Vec::new();
+        loop {
+            let n = match rx.recv_from(&mut buf) {
+                Ok((size, _)) => size,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("failed to read terminal packet: {err}"),
+            };
+            peer.decrypt_into(&buf[..n], &mut clear)
+                .expect("each send uses its own nonce");
+            let pkt = crate::codec::decode_packet(&clear).unwrap();
+            let PacketPayload::Reliable(ReliableMsg::Disconnect { reason }) = pkt.payload else {
+                panic!("wrong final message")
+            };
+            delivered.push((pkt.header.seq, reason));
+        }
+        delivered
+    }
+
+    #[test]
+    fn closing_transport_repeats_one_ordered_notice_without_polling_again() {
+        let reason = "driver quit";
+        let packets = receive_close(None, reason);
+        assert_eq!(packets.len(), 3);
+        assert!(
+            packets
+                .iter()
+                .all(|(seq, text)| *seq == packets[0].0 && text == reason)
+        );
+        let delay = NetImpairmentConfig {
+            rtt_ms: 120,
+            jitter_ms: 25,
+            reorder_pct: 100.,
+            ..Default::default()
+        };
+        assert_eq!(receive_close(Some(delay), reason), packets);
+    }
+
+    #[test]
+    fn closing_transport_respects_simulated_loss_and_mtu_on_its_last_send() {
+        for cfg in [
+            NetImpairmentConfig {
+                loss_pct: 100.,
+                rtt_ms: 100,
+                ..Default::default()
+            },
+            NetImpairmentConfig {
+                mtu_bytes: 10,
+                rtt_ms: 100,
+                ..Default::default()
+            },
+        ] {
+            assert!(receive_close(Some(cfg), "quit").is_empty());
+        }
+    }
+
+    #[test]
+    fn closing_transport_keeps_a_long_reason_encodable() {
+        let prefix = "x".repeat(crate::MAX_STRING_LEN - 1);
+        let packets = receive_close(None, &format!("{prefix}☃"));
+        assert!(!packets.is_empty());
+        assert!(packets.iter().all(|(_, text)| *text == prefix));
     }
 
     #[test]
