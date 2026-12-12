@@ -1615,6 +1615,59 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
     .then_some(owner)
 }
 
+/// Per-recipient priority and record of successful snapshot sends for one peer.
+#[derive(Default)]
+struct PeerDelivery {
+    priority: f32,
+    last_sent: u32,
+}
+
+impl PeerDelivery {
+    fn priority_for_tick(
+        &mut self,
+        first_sync: bool,
+        is_dirty: bool,
+        actor_changed_tick: u32,
+        ack: Option<(u32, u64)>,
+        tier: crate::interest::InterestTier,
+        phase: u32,
+    ) -> Option<f32> {
+        use crate::interest::InterestTier;
+        let acked_dirty = first_sync
+            || is_dirty
+            || actor_changed_tick > self.last_sent
+            || ack.is_some_and(|(tick, bits)| {
+                !(self.last_sent >= actor_changed_tick
+                    && snapshot_received(tick, bits, self.last_sent))
+            });
+
+        // Deferred peers keep accumulating priority until a datagram is sent.
+        let delta = if first_sync {
+            1000.0
+        } else if acked_dirty {
+            match tier {
+                InterestTier::Near => 12.0,
+                InterestTier::Mid => 5.0,
+                InterestTier::Far => 2.0,
+            }
+        } else {
+            0.5
+        };
+        self.priority = (self.priority + delta).min(10_000.0);
+        let divisor = if acked_dirty {
+            tier.tick_divisor()
+        } else {
+            IDLE_HEARTBEAT_DIVISOR
+        };
+        (first_sync || self.priority >= 10.0 || phase % divisor == 0).then_some(self.priority)
+    }
+
+    fn sent(&mut self, server_tick: u32) {
+        self.priority = 0.0;
+        self.last_sent = server_tick;
+    }
+}
+
 /// True when the client's ack state (`acked` tick + 64-bit receipt mask) covers snapshot tick `t`.
 fn snapshot_received(acked: u32, bits: u64, t: u32) -> bool {
     t == acked || (acked.wrapping_sub(t) < 64 && bits & (1u64 << acked.wrapping_sub(t)) != 0)
@@ -1708,7 +1761,7 @@ struct ClientSlot {
     has_acked_snapshot: bool,
     egress_budget_bytes: f64,
     egress_bytes_sent: u64,
-    peer_priority: HashMap<u32, (f32, u32)>,
+    peer_priority: HashMap<u32, PeerDelivery>,
     nat_rebind_window_start: Instant,
     nat_rebinds_in_window: u32,
     last_nat_rebind: Option<Instant>,
@@ -13969,8 +14022,9 @@ fn send_compact_snapshots_for_client(
     let id = client.player_id;
     let recipient_raw = u32::from(id.raw());
     let recipient_pos = client.latest_state.pos;
-    let near_sq = crate::interest::NEAR_RADIUS_M * crate::interest::NEAR_RADIUS_M;
-    let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
+    let ack = client
+        .has_acked_snapshot
+        .then_some((client.acked_snapshot_tick, client.acked_bits));
     let recipient_bucket = client.routing_bucket;
 
     candidates.clear();
@@ -13987,54 +14041,14 @@ fn send_compact_snapshots_for_client(
         let dx = recipient_pos[0] - spos[0];
         let dy = recipient_pos[1] - spos[1];
         let dist_sq = dx * dx + dy * dy;
-        let is_near = dist_sq <= near_sq;
-
-        // Acked-baseline dirty check: if this client has NOT yet acknowledged a snapshot tick
-        // covering `actor_changed_tick` (e.g. due to WAN packet loss), keep treating the actor
-        // as dirty even after the actor stops moving!
-        let entry = client.peer_priority.entry(raw_sid).or_insert((0.0, 0));
-        let acked_dirty = first_sync
-            || is_dirty
-            || actor_changed_tick > entry.1
-            || (client.has_acked_snapshot
-                && !(entry.1 >= actor_changed_tick
-                    && snapshot_received(client.acked_snapshot_tick, client.acked_bits, entry.1)));
-
-        // Starvation-proof priority accumulator: deferred peers keep accumulating priority until sent.
-        let delta_prio: f32 = if first_sync {
-            1000.0
-        } else if acked_dirty {
-            if is_near {
-                12.0
-            } else if dist_sq <= mid_sq {
-                5.0
-            } else {
-                2.0
-            }
-        } else {
-            0.5
+        let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
+        let is_near = tier == crate::interest::InterestTier::Near;
+        let entry = client.peer_priority.entry(raw_sid).or_default();
+        let Some(prio) =
+            entry.priority_for_tick(first_sync, is_dirty, actor_changed_tick, ack, tier, phase)
+        else {
+            continue;
         };
-        entry.0 = (entry.0 + delta_prio).min(10_000.0);
-        let prio = entry.0;
-
-        // Rate-cadence filter (bypassed when accumulated priority reaches threshold so deferred
-        // or unacked peers are NEVER starved!).
-        if !first_sync && prio < 10.0 {
-            if !acked_dirty {
-                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
-                    continue;
-                }
-            } else if !is_near {
-                if dist_sq <= mid_sq {
-                    if (phase & 1) != 0 {
-                        continue;
-                    }
-                } else if (phase % 5) != 0 {
-                    continue;
-                }
-            }
-        }
-
         candidates.push((idx, raw_sid, prio, first_sync, is_near));
     }
 
@@ -14061,8 +14075,7 @@ fn send_compact_snapshots_for_client(
                 client.seen_peers.insert(raw_sid);
             }
             if let Some(p) = client.peer_priority.get_mut(&raw_sid) {
-                p.0 = 0.0;
-                p.1 = server_tick;
+                p.sent(server_tick);
             }
         }
     };
@@ -15681,6 +15694,51 @@ mod tests {
     }
 
     #[test]
+    fn peer_delivery_keeps_moving_peers_on_their_spatial_cadence() {
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        for tier in [Near, Mid, Far] {
+            let mut peer = super::PeerDelivery::default();
+            let mut sends = 0;
+            for tick in 1..=150u32 {
+                if peer
+                    .priority_for_tick(
+                        false,
+                        true,
+                        tick,
+                        Some((tick.saturating_sub(3), 1)),
+                        tier,
+                        tick,
+                    )
+                    .is_some()
+                {
+                    peer.sent(tick);
+                    sends += 1;
+                }
+            }
+            assert_eq!(sends, 150 / tier.tick_divisor(), "{tier:?}");
+        }
+    }
+
+    #[test]
+    fn peer_delivery_deferral_never_counts_as_a_successful_send() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        for tick in 1..=3 {
+            let priority = peer
+                .priority_for_tick(true, false, 1, Some((tick, 1)), Near, tick)
+                .unwrap();
+            assert_eq!(priority, tick as f32 * 1000.);
+            assert_eq!(peer.last_sent, 0);
+        }
+        peer.sent(3);
+        assert!(
+            peer.priority_for_tick(false, false, 1, Some((3, 1)), Near, 4)
+                .is_none()
+        );
+        assert_eq!(peer.priority, 0.5);
+    }
+
+    #[test]
     fn review_respawn_accepts_first_authorized_position() {
         use crate::anticheat::MovementMode::OnFoot;
         let mut server = review_server();
@@ -16766,7 +16824,7 @@ mod tests {
         assert!(
             c.peer_priority
                 .get(&600)
-                .is_some_and(|p| p.0 >= 1000.0 && p.1 == 0)
+                .is_some_and(|p| p.priority >= 1000.0 && p.last_sent == 0)
         );
         assert_eq!(c.egress_bytes_sent, 0);
     }
