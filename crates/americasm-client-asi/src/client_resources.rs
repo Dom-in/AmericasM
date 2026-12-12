@@ -1116,7 +1116,7 @@ impl ClientResourceManager {
             },
             &self.host,
         );
-        let mut flush = self.drain_flush();
+        let mut flush = self.drain_flush_except_proximity(proximity_chat.as_deref());
         flush.proximity_chat = proximity_chat;
         flush
     }
@@ -1459,6 +1459,13 @@ impl ClientResourceManager {
     }
 
     fn drain_flush(&mut self) -> ClientScriptFlush {
+        self.drain_flush_except_proximity(None)
+    }
+
+    // Older servers still deliver Lua that calls lib.notify for this line.
+    // It emits both a short HUD notice and a local event for the web view.
+    // Filter only that resource's matching outputs during this dispatch.
+    fn drain_flush_except_proximity(&mut self, line: Option<&str>) -> ClientScriptFlush {
         let mut flush = ClientScriptFlush {
             logs: self.host.drain_logs(),
             notifications: std::mem::take(&mut self.pending_notifications),
@@ -1467,6 +1474,12 @@ impl ClientResourceManager {
             ..Default::default()
         };
         for notice in self.host.drain_hud_notices() {
+            if !notice.is_help
+                && notice.resource == "americasm-chat"
+                && line.is_some_and(|text| notice.matches_text(text))
+            {
+                continue;
+            }
             let limit = if notice.is_help {
                 MAX_HELP_TEXT_CHARS
             } else {
@@ -1488,7 +1501,21 @@ impl ClientResourceManager {
                         flush.server_events.push((name, encoded));
                     }
                 }
-                OutboundEvent::Local { name, args, .. } => {
+                OutboundEvent::Local {
+                    resource,
+                    name,
+                    args,
+                } => {
+                    if let Some(line) = line
+                        && resource == "americasm-chat"
+                        && name == "americasm:lib:nui:send"
+                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
+                            args.as_slice()
+                        && action == "notify"
+                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
+                    {
+                        continue;
+                    }
                     let _ = self.runtime.dispatch_event(
                         &ScriptEvent {
                             name,
@@ -2539,6 +2566,98 @@ mod asset_port_tests {
 #[cfg(test)]
 mod proximity_chat_tests {
     use super::*;
+
+    #[test]
+    fn legacy_proximity_handler_keeps_history_without_extra_hud_or_nui_alerts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+        let mut manager = ClientResourceManager::new();
+        manager
+            .load_verified_bundle(
+                ResourceBundle::load_from_dir(&root.join("americasm-lib")).unwrap(),
+            )
+            .unwrap();
+        // Exercise the seven-argument receiver shipped in 1.5.1. Observe the
+        // NUI bridge independently of whether a WebView is attached.
+        let temp = std::env::temp_dir().join(format!(
+            "am_legacy_chat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(
+            temp.join("resource.toml"),
+            r#"
+[resource]
+api_version = 2
+name = "americasm-chat"
+version = "2.0.0"
+dependencies = ["americasm-lib"]
+[imports]
+shared = ["@americasm-lib/init.lua"]
+[scripts]
+client = ["main.lua"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("main.lua"),
+            r#"
+local n = 0
+RegisterNetEvent("cta:chat:proximity", function(sender, kind, text, x, y, z, radius)
+    n = n + 1
+    lib.notify({description=text, type="info"})
+    lib.notify({description="other", type="info"})
+    ShowNotification("history " .. n)
+end)
+AddEventHandler("americasm:lib:nui:send", function(action, data)
+    if action == "notify" then ShowNotification("web " .. data.description) end
+end)
+"#,
+        )
+        .unwrap();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&temp).unwrap())
+            .unwrap();
+        let _ = manager.drain_flush();
+        let mut results = Vec::new();
+        for (i, line) in [
+            "* waves".into(),
+            "* waves".into(),
+            format!("* {} end", "界".repeat(89)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = encode_script_args(&[
+                ScriptValue::Int(7),
+                ScriptValue::Str("me".into()),
+                ScriptValue::Str(line.clone()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ])
+            .unwrap();
+            let out =
+                manager.dispatch_server_net_event(PlayerId::SERVER, "cta:chat:proximity", &payload);
+            assert_eq!(out.proximity_chat, Some(line));
+            results.push((i, out.notifications));
+        }
+        std::fs::remove_dir_all(&temp).unwrap();
+        for (i, notices) in results {
+            assert_eq!(
+                notices,
+                [
+                    "other".to_string(),
+                    format!("history {}", i + 1),
+                    "web other".to_string()
+                ]
+            );
+        }
+    }
 
     #[test]
     fn native_proximity_keeps_the_whole_line_without_a_second_short_toast() {

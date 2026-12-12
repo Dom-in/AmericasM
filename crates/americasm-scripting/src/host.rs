@@ -273,6 +273,13 @@ pub struct ScriptHudNotice {
     pub is_help: bool,
 }
 
+impl ScriptHudNotice {
+    /// Compare a source line using the same UTF-8 limit as the script host.
+    pub fn matches_text(&self, source: &str) -> bool {
+        self.text == truncate_utf8(source.trim(), MAX_HUD_TEXT_BYTES)
+    }
+}
+
 /// Queued resource-based routing bucket mutation emitted by Lua server scripts.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RoutingBucketOp {
