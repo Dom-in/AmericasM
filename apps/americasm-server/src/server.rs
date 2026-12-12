@@ -17007,6 +17007,55 @@ mod tests {
     }
 
     #[test]
+    fn servernet_observers_receive_stationary_steering_and_repeated_occupied_stops() {
+        let (mut server, pid, rx, mut peer) = servernet_capture_client();
+        let pos = [1., 0., 30.];
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                pos,
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 1)
+            .unwrap();
+        let now = Instant::now();
+        let mut tick = u32::from(pid.raw()) + car.raw();
+        let mut deliver = |speed, steer| {
+            tick += 1;
+            server.server_tick = tick;
+            assert!(server.entity_authority.set_server_driven_motion(
+                car,
+                pos,
+                [0., 0., 0., 1.],
+                [speed, 0., 0.],
+                [0.; 3],
+                steer
+            ));
+            server.broadcast_snapshots_and_vehicles(
+                now + Duration::from_millis(u64::from(tick) * 40),
+            );
+            servernet_drain(&rx, &mut peer).1.contains(&car.raw())
+        };
+        assert!(deliver(0., 0.), "initial");
+        assert!(!deliver(0., 0.), "idle");
+        assert!(deliver(0., 0.35), "wheel alone moved");
+        assert!(deliver(18., 0.35), "moving");
+        assert!(deliver(0., 0.35), "stopped");
+        assert!(deliver(0., 0.35), "first recovery copy");
+        assert!(deliver(0., 0.35), "second recovery copy");
+        assert!(!deliver(0., 0.35), "return to parked cadence");
+        server.shutdown();
+    }
+
+    #[test]
     fn servernet_saturated_motion_budget_keeps_players_and_every_vehicle_moving() {
         // R10: 240 moving cars and 40 moving players all near one recipient at the default
         // 131,072 B/s cap. Before, cars stored first took the whole budget every tick: players
