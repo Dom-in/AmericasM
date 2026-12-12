@@ -519,3 +519,108 @@ fn interpolated_velocity_dropout_on_a_curve_preserves_momentum() {
     assert!(low > 3.0 && high < 10.0);
     assert!((shown[0] - 1.199).hypot(shown[1] + 2.7283) < 0.04);
 }
+
+// From a 30 Hz remote sprint, expressed relative to the centre of the turn.
+// The fifth position was late. The measured direction never reversed.
+#[test]
+fn one_late_sample_during_a_turn_does_not_make_a_forward_runner_step_back() {
+    let tape = [
+        (0, 3.3052, -3.0805, -3.9344, -5.1742),
+        (32153, 3.1622, -3.2315, -4.1977, -4.9445),
+        (65747, 2.9864, -3.3701, -4.7188, -4.4688),
+        (99145, 2.8262, -3.5225, -4.7188, -4.4688),
+        (132612, 2.9228, -3.4245, -0.8258, -0.7820),
+        (166175, 2.5713, -3.6845, -3.5754, -2.5418),
+        (199871, 2.2793, -3.8877, -5.3906, -3.6328),
+        (232542, 2.0904, -3.9912, -5.5859, -3.3223),
+    ];
+    let mut st = RemotePedLocoState::default();
+    let t0 = Instant::now();
+    let mut shown = [tape[0].1, tape[0].2, 0.0];
+    let mut last_time = 0;
+    let (mut low, mut high) = (6.5_f32, 6.5_f32);
+    for (us, x, y, vx, vy) in tape {
+        let dt = if us == 0 {
+            0.033
+        } else {
+            (us - last_time) as f32 * 1e-6
+        };
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            shown,
+            0.,
+            [x, y, 0.],
+            0.,
+            [vx, vy, 0.],
+            dt,
+            false,
+            t0 + Duration::from_micros(us),
+        );
+        let placed = match cmd {
+            LocomotionCommand::GoToPoint {
+                damped_pos: Some(pos),
+                ..
+            }
+            | LocomotionCommand::HoldNativeTask {
+                damped_pos: Some(pos),
+                ..
+            } => pos,
+            _ => panic!("a moving sample lost its tracking position"),
+        };
+        if us > 0 {
+            let speed =
+                ((placed[0] - shown[0]) * vx + (placed[1] - shown[1]) * vy) / (dt * vx.hypot(vy));
+            low = low.min(speed);
+            high = high.max(speed);
+        }
+        shown = placed;
+        last_time = us;
+    }
+    println!("late curve sample {low:.3}..{high:.3} m/s");
+    assert!(low >= -0.001 && high < 10.0);
+}
+
+#[test]
+fn a_real_direction_change_and_stop_are_not_delayed_by_a_stray_pose_guard() {
+    let mut st = RemotePedLocoState::default();
+    let t0 = Instant::now();
+    let mut shown = [0.; 3];
+    for (i, (x, vx)) in [
+        (0., 6.5),
+        (0.2145, 6.5),
+        (0.0, -6.5),
+        (-0.2145, -6.5),
+        (-0.2145, 0.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            shown,
+            0.,
+            [x, 0., 0.],
+            0.,
+            [vx, 0., 0.],
+            0.033,
+            false,
+            t0 + Duration::from_millis(i as u64 * 33),
+        );
+        if vx == 0. {
+            assert!(matches!(cmd, LocomotionCommand::StopAt { .. }));
+        } else {
+            shown = match cmd {
+                LocomotionCommand::GoToPoint {
+                    damped_pos: Some(pos),
+                    ..
+                }
+                | LocomotionCommand::HoldNativeTask {
+                    damped_pos: Some(pos),
+                    ..
+                } => pos,
+                _ => panic!("expected a moving sample"),
+            };
+            assert!((shown[0] - x).abs() < 0.001);
+        }
+    }
+}

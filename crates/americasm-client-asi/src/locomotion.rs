@@ -202,6 +202,29 @@ impl MovingSample {
         Some([speed * dx / distance, speed * dy / distance])
     }
 
+    /// A projected position can be corrected behind the previous step
+    /// before a matching packet has arrived. Cancel just the backwards
+    /// component, only for a short correction while both samples still
+    /// agree on the direction of travel. Keep lateral and turn corrections.
+    fn advance(self, target: [f32; 3], velocity: [f32; 2], dt: f32) -> [f32; 3] {
+        let mut next = Self::follow(self.shown, target, velocity, dt);
+        let [vx, vy] = velocity;
+        let progress = (next[0] - self.shown[0]) * vx + (next[1] - self.shown[1]) * vy;
+        if progress < 0.0 && self.velocity[0] * vx + self.velocity[1] * vy > 0.0 {
+            let dx = target[0] - self.target[0];
+            let dy = target[1] - self.target[1];
+            let horizon = americasm_proto::MAX_RELAY_EXTRAPOLATION_MS as f32 * 0.001;
+            if dx * vx + dy * vy < 0.0
+                && dx.hypot(dy) <= horizon * self.velocity[0].hypot(self.velocity[1])
+            {
+                let back = progress / (vx * vx + vy * vy);
+                next[0] -= vx * back;
+                next[1] -= vy * back;
+            }
+        }
+        next
+    }
+
     /// Predict one stride, then close only the residual. This preserves a clean
     /// path without another frame of latency and bounds a late packet's correction
     /// in metres per second, independent of the receiver's frame rate.
@@ -536,7 +559,7 @@ pub fn plan_remote_ped_locomotion(
         // Only use the live engine position to start tracking. Switching back to
         // it during a correction can keep an avatar behind a runner indefinitely.
         let shown = match previous {
-            Some(sample) => MovingSample::follow(sample.shown, target_pos, [vx, vy], dt),
+            Some(sample) => sample.advance(target_pos, [vx, vy], dt),
             None if horiz_drift_sq <= exact_limit * exact_limit => target_pos,
             None => MovingSample::follow([engine_pos[0], engine_pos[1]], target_pos, [vx, vy], dt),
         };
