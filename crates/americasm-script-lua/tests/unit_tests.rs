@@ -5150,3 +5150,169 @@ end)
     assert_eq!(global("owner_unknown"), Some(BagValue::Int(-1)));
     let _ = fs::remove_dir_all(dir);
 }
+
+fn ems_session() -> (LuaScriptRuntime, InMemoryHostApi) {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_convars([("world_preset".into(), "freeroam".into(), true)]);
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &[
+            "americasm-lib",
+            "americasm-permissions",
+            "americasm-death-respawn",
+            "americasm-spawnmanager",
+        ],
+    );
+    let positions = (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.]));
+    host.set_player_snapshot(positions.clone().collect());
+    rt.sync_host_cache(positions.collect(), []);
+    let ids = (1..=64).map(|p| (PlayerId(p), format!("cta:{p:064x}")));
+    host.set_player_identifiers(ids.clone().collect());
+    rt.sync_player_identifiers(ids.collect());
+    (rt, host)
+}
+
+fn ems_group(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, player: i64, group: &str) {
+    let status = rt
+        .call_export(
+            "americasm-permissions",
+            "SetGroup",
+            vec![ScriptValue::Int(player), ScriptValue::Str(group.into())],
+            host,
+        )
+        .unwrap();
+    assert_eq!(status, ScriptValue::Bool(true));
+}
+
+fn ems_death(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, patient: i64) {
+    let (_, errors) = rt
+        .dispatch_event_cancellable_detailed(
+            &ScriptEvent {
+                name: "playerDied".into(),
+                source: None,
+                args: vec![
+                    ScriptValue::Int(patient),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Float(10.),
+                    ScriptValue::Float(1.),
+                    ScriptValue::Float(2.),
+                ],
+            },
+            host,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn distress_targets(host: &InMemoryHostApi) -> Vec<u16> {
+    host.drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Client { target, name, .. } if name == "cta:death:emsDistress" => {
+                let EventTarget::Player(p) = target else {
+                    panic!("distress must never broadcast")
+                };
+                Some(p.0)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn death_ems_bounds_responder_work_and_delivers_each_alert_once() {
+    let (mut rt, host) = ems_session();
+    for player in 1..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    // Getting a countdown must not depend on scanning the entire responder ACL.
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(PlayerId(1)), "player:downed"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(distress_targets(&host), [1]);
+    let mut targets = Vec::new();
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+        let batch = distress_targets(&host);
+        assert!(batch.len() <= 8, "{batch:?}");
+        targets.extend(batch);
+    }
+    targets.sort_unstable();
+    assert_eq!(targets, (2..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_rechecks_roles_and_drops_stale_patients_and_sessions() {
+    let (mut rt, host) = ems_session();
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_group(&mut rt, &host, 63, "admin");
+    ems_group(&mut rt, &host, 62, "ems");
+    for id in 1..=3 {
+        ems_death(&mut rt, &host, id);
+    }
+    assert_eq!(distress_targets(&host), [1, 2, 3]);
+    ems_group(&mut rt, &host, 64, "user");
+    rt.call_export(
+        "americasm-death-respawn",
+        "RevivePlayer",
+        vec![ScriptValue::Int(0), ScriptValue::Int(2)],
+        &host,
+    )
+    .unwrap();
+    for id in [3, 62] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".into(),
+                source: None,
+                args: vec![ScriptValue::Int(id)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    // A new connection reusing a slot must not inherit the previous responder's alerts.
+    ems_group(&mut rt, &host, 62, "ems");
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host), [63]);
+}
+
+#[test]
+fn death_ems_resumes_burst_without_duplicate_or_stale_alerts() {
+    let (mut rt, host) = ems_session();
+    // One responder has more queued patients than a single tick may notify.
+    ems_group(&mut rt, &host, 64, "ems");
+    for id in 1..=20 {
+        ems_death(&mut rt, &host, id);
+    }
+    assert_eq!(distress_targets(&host), (1..=20).collect::<Vec<_>>());
+    let mut total = 0;
+    for _ in 0..12 {
+        rt.tick(40, &host).unwrap();
+        let batch = distress_targets(&host);
+        assert!(batch.len() <= 16);
+        assert!(batch.iter().all(|target| *target == 64));
+        total += batch.len();
+    }
+    assert_eq!(total, 20);
+    ems_death(&mut rt, &host, 21);
+    for enabled in [false, true] {
+        rt.call_export(
+            "americasm-death-respawn",
+            "SetRpDownedEnabled",
+            vec![ScriptValue::Bool(enabled)],
+            &host,
+        )
+        .unwrap();
+    }
+    for _ in 0..12 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host), [21]);
+}

@@ -52,7 +52,41 @@ local function hasMedicalPermission(src)
     return false
 end
 
+-- A permission lookup crosses resource VMs and can query persistence on first use.
+-- Share it across simultaneous patients, but never cache a grant across ticks.
+local pendingDistress = {} -- [responderId][patientId] = alert
+local function cancelDistress(pid)
+    for responder, patients in pairs(pendingDistress) do
+        patients[pid] = nil
+        if next(patients) == nil then
+            pendingDistress[responder] = nil
+        end
+    end
+end
+
+local function dispatchDistress()
+    local checked, sent = 0, 0
+    for responder, patients in pairs(pendingDistress) do
+        if checked == 8 or sent == 16 then
+            break
+        end
+        checked = checked + 1
+        if hasMedicalPermission(responder) then
+            for pid, distress in pairs(patients) do
+                if sent == 16 then
+                    return -- leave the rest queued and recheck this responder next tick
+                end
+                TriggerClientEvent("cta:death:emsDistress", responder, distress)
+                patients[pid] = nil
+                sent = sent + 1
+            end
+        end
+        pendingDistress[responder] = nil
+    end
+end
+
 local function clearDownedState(pid)
+    cancelDistress(pid)
     downedPlayers[pid] = nil
     SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
     SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
@@ -111,6 +145,9 @@ local function markPlayerDowned(playerId, x, y, z)
     if pid == nil then
         return false, "invalid player id"
     end
+    if downedPlayers[pid] then
+        cancelDistress(pid)
+    end
     local hospital = PickNearestHospital(x, y, z)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
         -- Respawn after the game has finished the death (a ped revived mid-fall dies again on
@@ -149,23 +186,14 @@ local function markPlayerDowned(playerId, x, y, z)
             z = z,
             hospitalLabel = hospital.label,
         }
-        local sentToPatient = false
-        if type(GetPlayers) == "function" then
-            local okP, list = pcall(GetPlayers)
-            if okP and type(list) == "table" then
-                for _, rawTarget in ipairs(list) do
-                    local targetPid = parsePlayerId(rawTarget)
-                    if targetPid ~= nil and (targetPid == pid or hasMedicalPermission(targetPid)) then
-                        TriggerClientEvent("cta:death:emsDistress", targetPid, distress)
-                        if targetPid == pid then
-                            sentToPatient = true
-                        end
-                    end
-                end
+        TriggerClientEvent("cta:death:emsDistress", pid, distress)
+        for _, rawTarget in ipairs(GetPlayers()) do
+            local target = parsePlayerId(rawTarget)
+            if target and target ~= pid then
+                local patients = pendingDistress[target] or {}
+                patients[pid] = distress
+                pendingDistress[target] = patients
             end
-        end
-        if not sentToPatient then
-            TriggerClientEvent("cta:death:emsDistress", pid, distress)
         end
     end
     TriggerClientEvent(
@@ -266,6 +294,7 @@ OnTick(function(_dtMs)
     for i = 1, #expired do
         respawnPlayerAtHospital(expired[i], true)
     end
+    dispatchDistress()
 end)
 
 -- A restart during the freeroam delay drops its timer: release the server-only claim, or the
@@ -278,11 +307,14 @@ AddEventHandler("onResourceStop", function(resName)
         SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
     end
     downedPlayers = {}
+    pendingDistress = {}
 end)
 
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
+        pendingDistress[pid] = nil
+        cancelDistress(pid)
         downedPlayers[pid] = nil
     end
 end)
@@ -332,6 +364,9 @@ end)
 
 exports("SetRpDownedEnabled", function(enabled)
     DeathRespawnConfig.rpDownedStateEnabled = (enabled == true)
+    if not DeathRespawnConfig.rpDownedStateEnabled then
+        pendingDistress = {}
+    end
     GlobalState.rp_downed_state_enabled = DeathRespawnConfig.rpDownedStateEnabled
     return DeathRespawnConfig.rpDownedStateEnabled
 end)
@@ -342,6 +377,9 @@ end)
 
 exports("SetEnabled", function(enabled)
     DeathRespawnConfig.enabled = (enabled == true)
+    if not DeathRespawnConfig.enabled then
+        pendingDistress = {}
+    end
     GlobalState.death_respawn_addon_enabled = DeathRespawnConfig.enabled
     return DeathRespawnConfig.enabled
 end)
