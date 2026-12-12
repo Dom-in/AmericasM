@@ -360,3 +360,40 @@ fn braking_does_not_cross_a_model_change_or_a_single_missing_velocity() {
         assert_eq!(at.vel[0], 6.5);
     }
 }
+
+#[test]
+fn a_buffered_curve_recovers_even_when_one_relay_tick_is_missing() {
+    // Received at 25 Hz with one missing packet. The sender resumed
+    // before the observer rendered the end of the held segment.
+    fn pose(end_ms: u64, vx: f32) -> RemotePlayer {
+        let mut peer = RemotePlayer::new(PlayerId(3), "Sprint", 0);
+        peer.set_snapshot_interval_ms(40);
+        for (ms, x, y, vx, vy) in [
+            (0, 1.6675, 4.2031, 6.25, -1.7969),
+            (80, 1.9922, 4.1099, 0., 0.),
+            (120, 1.9922, 4.1099, 0., 0.),
+            (160, 1.9922, 4.1099, 0., 0.),
+            (200, 1.9922, 4.1099, 0., 0.),
+            (end_ms, 2.9908, 3.3725, vx, -4.0312),
+        ] {
+            let state = PlayerState {
+                seq: ms as u32 + 1,
+                pos: [x, y, 1.],
+                vel: [vx, vy, 0.],
+                ..runner()
+            };
+            peer.push_snapshot_with_server_time(state, ms + 30, ms);
+        }
+        peer
+    }
+    let peer = pose(240, 5.1094);
+    let at = peer.sample_at_server_time(162).unwrap();
+    let speed = at.vel[0].hypot(at.vel[1]);
+    println!("between anchors at 162 ms: x={:.3} v={speed:.2}", at.pos[0]);
+    assert!(at.pos[0] > 2.5 && (6.2..6.8).contains(&speed));
+    for keep in [pose(240, -5.1094), pose(280, 5.1094)] {
+        let at = keep.sample_at_server_time(162).unwrap();
+        assert_eq!(at.pos[0], 1.9922);
+        assert_eq!(at.vel[0], 0.);
+    }
+}

@@ -285,7 +285,10 @@ impl RemotePlayer {
         let last = &self.snapshots[right];
         let start = first.server_time_ms;
         let interval = last.server_time_ms.saturating_sub(start);
-        if !(1..=200).contains(&interval) {
+        // At 25 Hz one lost relay tick can leave 240 ms between two
+        // confirmed strides. Bound the interpolation to two relay horizons.
+        let max_gap = 2 * crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS;
+        if !(1..=max_gap).contains(&interval) {
             return;
         }
         let a = &first.state;
