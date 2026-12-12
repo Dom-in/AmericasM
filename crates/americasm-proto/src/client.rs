@@ -1052,12 +1052,39 @@ impl ClientTransport {
 
     /// Seats currently held by players other than this client in the given car.
     pub fn remote_vehicle_seats(&self, id: NetEntityId) -> impl Iterator<Item = i8> + '_ {
-        self.remote_players
-            .iter()
-            .filter(|&(&pid, _)| Some(pid) != self.local_player_id)
-            .filter_map(|(_, rp)| rp.latest_state())
-            .filter(move |s| s.veh_net_id == id && s.seat_idx >= 0)
-            .map(|s| s.seat_idx)
+        // The two unreliable streams can arrive in either order. The server's
+        // seat table wins ties. Only a newer pose may replace a rider or show
+        // that they got out. Compare ticks, not the projected render clock.
+        let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.0);
+        let newer_pose = move |peer: &RemotePlayer| {
+            car_tick.is_none_or(|tick| {
+                peer.last_snapshot_tick
+                    .is_some_and(|t| (t.wrapping_sub(tick) as i32) > 0)
+            })
+        };
+        let seats = self
+            .vehicles
+            .get(&id)
+            .into_iter()
+            .flat_map(|car| &car.seat_occupants)
+            .filter_map(move |&(seat, pid)| {
+                (pid.is_valid()
+                    && Some(pid) != self.local_player_id
+                    && !self.remote_players.get(&pid).is_some_and(newer_pose))
+                .then_some(seat)
+            });
+        let arrivals = self
+            .remote_players
+            .values()
+            .filter(move |peer| Some(peer.player_id) != self.local_player_id && newer_pose(peer))
+            .filter_map(RemotePlayer::latest_state)
+            .filter(move |s| {
+                s.veh_net_id == id && s.flags & crate::types::player_flags::IN_VEHICLE != 0
+            })
+            .map(|s| s.seat_idx);
+        seats
+            .chain(arrivals)
+            .filter(|&seat| (0..crate::sync::MAX_VEHICLE_SEATS as i8).contains(&seat))
     }
 
     /// Returns the latest replicated world door states keyed by door hash.
@@ -1967,7 +1994,7 @@ impl ClientTransport {
                         self.pending_snapshot_seen.insert(id);
                     }
                     peer.set_snapshot_interval_ms(snapshot_interval);
-                    peer.push_snapshot_with_server_time(state, now_ms, wire_server_ms);
+                    peer.push_snapshot_at_tick(state, now_ms, wire_server_ms, Some(server_tick));
                 }
 
                 // Promote immediately once all currently known remote peers have been covered
@@ -3254,6 +3281,104 @@ mod tests {
         );
         assert_eq!(c.vehicles()[&v.net_id].owner, PlayerId(3));
         assert!(c.drain_world_events().is_empty());
+    }
+
+    #[test]
+    fn seat_claim_protects_a_driver_before_their_player_packet_arrives() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let id = NetEntityId(19);
+        let car = VehicleState {
+            net_id: id,
+            seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(1)), (2, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(
+            vehicle_update(50, vec![car]),
+            Instant::now(),
+            400,
+            &mut vec![],
+        );
+        assert_eq!(other_seats(&c, id), [0, 2]);
+        assert!(other_seats(&c, NetEntityId(55)).is_empty());
+    }
+
+    fn other_seats(c: &ClientTransport, id: NetEntityId) -> Vec<i8> {
+        let mut seats: Vec<_> = c.remote_vehicle_seats(id).collect();
+        seats.sort_unstable();
+        seats
+    }
+
+    fn seat_peer_packet(tick: u32, player: u16, seq: u32, seat: i8) -> Packet {
+        let mut st = make_state(player, seq, 1.);
+        if seat >= 0 {
+            st.veh_net_id = NetEntityId(19);
+            st.flags |= crate::types::player_flags::IN_VEHICLE;
+            st.seat_idx = seat;
+        }
+        let mut pkt = vehicle_update(tick, vec![]);
+        pkt.payload = PacketPayload::Unreliable(UnreliableMsg::StateSnapshot {
+            server_tick: tick,
+            server_time_ms: tick.wrapping_mul(40),
+            states: vec![st],
+        });
+        pkt
+    }
+
+    #[test]
+    fn seat_claim_tracks_the_latest_authority_per_rider_even_if_one_snapshot_is_lost() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        c.handle_packet(seat_peer_packet(49, 2, 1, 0), now, 30, &mut ev);
+        assert_eq!(other_seats(&c, id), [0]);
+        // Vehicle update beats the player's exit. We must not eject the new local driver.
+        let car = VehicleState {
+            net_id: id,
+            seat_occupants: vec![(0, PlayerId(1)), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(50, vec![car.clone()]), now, 60, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        // A passenger changes seats and the car packet is lost.
+        c.handle_packet(seat_peer_packet(52, 3, 1, 2), now, 150, &mut ev);
+        assert_eq!(other_seats(&c, id), [2]);
+        // An older car reaches us after the move. No duplicate occupancy.
+        c.handle_packet(vehicle_update(51, vec![car]), now, 175, &mut ev);
+        assert_eq!(other_seats(&c, id), [2]);
+        c.handle_packet(seat_peer_packet(53, 3, 2, -1), now, 185, &mut ev);
+        assert!(other_seats(&c, id).is_empty());
+    }
+
+    #[test]
+    fn seat_claim_uses_vehicle_on_ties_and_handles_tick_wrap_without_server_clock_samples() {
+        let mut c = connected_client_with_peers(&[2]);
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        let car = VehicleState {
+            net_id: id,
+            seat_occupants: vec![(1, PlayerId(2))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(u32::MAX, vec![car]), now, 0, &mut ev);
+        c.handle_packet(seat_peer_packet(u32::MAX, 2, 1, 0), now, 1, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        c.handle_packet(seat_peer_packet(0, 2, 2, 3), now, 2, &mut ev);
+        assert_eq!(other_seats(&c, id), [3]);
+        c.handle_packet(
+            vehicle_update(
+                1,
+                vec![VehicleState {
+                    net_id: id,
+                    ..Default::default()
+                }],
+            ),
+            now,
+            3,
+            &mut ev,
+        );
+        assert!(other_seats(&c, id).is_empty());
     }
 
     #[test]

@@ -97,6 +97,8 @@ pub struct RemotePlayer {
     pub last_seq: u32,
     pub last_recv_ms: u64,
     last_server_time_ms: u64,
+    /// Tick of the last accepted player pose, comparable to vehicle snapshots.
+    pub(crate) last_snapshot_tick: Option<u32>,
     interp_delay_ms: u64,
     snapshot_interval_ms: u64,
     snapshots: VecDeque<TimedSnapshot>,
@@ -111,6 +113,7 @@ impl RemotePlayer {
             last_seq: 0,
             last_recv_ms: 0,
             last_server_time_ms: 0,
+            last_snapshot_tick: None,
             interp_delay_ms: DEFAULT_INTERP_DELAY_MS,
             snapshot_interval_ms: DEFAULT_SNAPSHOT_INTERVAL_MS,
             snapshots: VecDeque::with_capacity(MAX_SNAPSHOT_HISTORY),
@@ -173,9 +176,19 @@ impl RemotePlayer {
     /// authoritative wire server timeline (`server_time_ms`), preserving spacing across bursts.
     pub fn push_snapshot_with_server_time(
         &mut self,
+        state: PlayerState,
+        recv_ms: u64,
+        server_time_ms: u64,
+    ) {
+        self.push_snapshot_at_tick(state, recv_ms, server_time_ms, None);
+    }
+
+    pub(crate) fn push_snapshot_at_tick(
+        &mut self,
         mut state: PlayerState,
         recv_ms: u64,
         server_time_ms: u64,
+        server_tick: Option<u32>,
     ) {
         if self.last_seq != 0
             && state.seq != 0
@@ -192,6 +205,7 @@ impl RemotePlayer {
             state.ped_model = self.ped_model;
         }
         self.last_recv_ms = recv_ms;
+        self.last_snapshot_tick = server_tick;
         self.last_server_time_ms = self.last_server_time_ms.max(server_time_ms);
 
         // Keep server timeline monotonic; if two packets arrive in the same local ms burst,
