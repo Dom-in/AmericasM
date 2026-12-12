@@ -1888,6 +1888,15 @@ impl AsiRuntime {
         }
     }
 
+    fn closest_driven_car(&self, state: &PlayerState, driver: PlayerId) -> Option<NetEntityId> {
+        americasm_proto::sync::nearest_owned_vehicle(
+            self.transport.vehicles().values(),
+            driver,
+            state.veh_model,
+            state.veh_pos,
+        )
+    }
+
     fn prepare_local_frame(
         &mut self,
         state: &mut PlayerState,
@@ -1902,7 +1911,16 @@ impl AsiRuntime {
             self.release_driver_if_passenger(state, local_veh_ptr);
             state.veh_net_id =
                 if state.flags & player_flags::IN_VEHICLE != 0 && local_veh_ptr.is_some() {
-                    synced_ptr_nid.unwrap_or(NetEntityId::NONE)
+                    synced_ptr_nid
+                        .or_else(|| {
+                            let me = self.transport.local_player_id()?;
+                            if state.seat_idx == 0 {
+                                self.closest_driven_car(state, me)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(NetEntityId::NONE)
                 } else {
                     NetEntityId::NONE
                 };
@@ -1928,23 +1946,8 @@ impl AsiRuntime {
             }
             LocalVehicleReport::Skip
         } else if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
-            // Check if player just entered an already-synced server parked vehicle first!
-            let existing_owned = synced_ptr_nid.or_else(|| {
-                // Only one right here: an owned car of this model left elsewhere is another car.
-                let r2 = crate::world_sync::OWN_VEH_BIND_RADIUS_M.powi(2);
-                self.transport
-                    .vehicles()
-                    .values()
-                    .find(|v| {
-                        v.owner == local_pid
-                            && v.model == state.veh_model
-                            && (0..3)
-                                .map(|i| (v.pos[i] - state.veh_pos[i]).powi(2))
-                                .sum::<f32>()
-                                <= r2
-                    })
-                    .map(|v| v.net_id)
-            });
+            let existing_owned =
+                synced_ptr_nid.or_else(|| self.closest_driven_car(state, local_pid));
             let cur_ptr = local_veh_ptr.unwrap_or(0);
             let veh_net_id: NetEntityId;
             let should_send = match &mut self.local_driven_veh {

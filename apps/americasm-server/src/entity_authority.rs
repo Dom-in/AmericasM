@@ -909,19 +909,17 @@ impl EntityAuthority {
             return Ok(existing_id);
         }
 
-        // Reuse an already-owned vehicle with matching model in the same bucket if free.
-        if let Some(existing_id) = self
-            .vehicles
-            .iter()
-            .find(|v| {
-                v.owner == owner
-                    && v.model == model
-                    && self.bucket_of(v.net_id) == bucket
-                    && self
-                        .seat_occupant(v.net_id, DRIVER_SEAT_IDX)
-                        .is_none_or(|d| d == owner)
-            })
-            .map(|v| v.net_id)
+        // A vehicle update can arrive before the first driver pose. Reuse
+        // that car, never a distant parked car with the same model.
+        let candidates = self.vehicles.iter().filter(|v| {
+            v.owner == owner
+                && self.bucket_of(v.net_id) == bucket
+                && self
+                    .seat_occupant(v.net_id, DRIVER_SEAT_IDX)
+                    .is_none_or(|d| d == owner)
+        });
+        if let Some(existing_id) =
+            americasm_proto::sync::nearest_owned_vehicle(candidates, owner, model, pos)
         {
             let _ = self.try_reserve_seat(owner, existing_id, DRIVER_SEAT_IDX);
             if let Ok(idx) = self.find_idx(existing_id) {
@@ -2075,6 +2073,50 @@ fn dist_3d_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_without_an_id_never_moves_a_distant_parked_twin() {
+        let mut auth = EntityAuthority::new();
+        let mut next = 1;
+        let driver = PlayerId(4);
+        let parked_at = [75.0, 3.0, 1.0];
+        let parked = auth
+            .ensure_driver_vehicle(driver, 0, 123, parked_at, 0.0, &mut next)
+            .unwrap();
+        assert_eq!(auth.release_player_seat(driver), Some((parked, 0)));
+        let driven = auth
+            .ensure_driver_vehicle(driver, 0, 123, [32.0, 3.0, 1.0], 0.0, &mut next)
+            .unwrap();
+        assert_ne!(driven, parked);
+        assert_eq!(auth.vehicle(parked).unwrap().pos, parked_at);
+        assert_eq!(auth.seat_occupant(parked, 0), None);
+        assert_eq!(auth.player_seat(driver), Some((driven, 0)));
+    }
+
+    #[test]
+    fn driver_without_an_id_uses_the_closest_owned_twin() {
+        let mut auth = EntityAuthority::new();
+        let mut next = 1;
+        let driver = PlayerId(4);
+        let mut register = |x| {
+            let car = VehicleState {
+                model: 123,
+                pos: [x, 3.0, 1.0],
+                ..VehicleState::default()
+            };
+            auth.register_or_update_in_bucket(driver, 0, car, &mut next)
+                .unwrap()
+                .0
+        };
+        let parked = register(24.0);
+        let local = register(32.0);
+        let driven = auth
+            .ensure_driver_vehicle(driver, 0, 123, [31.9, 3.0, 1.0], 0.0, &mut next)
+            .unwrap();
+        assert_eq!(driven, local);
+        assert_eq!(auth.vehicle(parked).unwrap().pos[0], 24.0);
+        assert_eq!(auth.player_seat(driver), Some((local, 0)));
+    }
 
     #[test]
     fn server_driven_bot_car_is_not_handed_to_nearby_players() {

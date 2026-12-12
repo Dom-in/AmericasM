@@ -335,9 +335,7 @@ fn hold_parked_pose(live_pos: [f32; 3], st: &VehicleState, local_player: Option<
 pub fn ambient_car_stood_still(prev: Option<[f32; 3]>, pos: [f32; 3]) -> bool {
     prev.is_some_and(|p| dist_sq_3d(p, pos) <= PROMOTE_STILL_M * PROMOTE_STILL_M)
 }
-/// A server car this player owns, of the model it drives and this close to it, is the car it
-/// drives (the server made it from this client's state; its id may not be known here yet).
-pub const OWN_VEH_BIND_RADIUS_M: f32 = 10.0;
+pub use americasm_proto::sync::OWN_VEH_BIND_RADIUS_M;
 
 fn dist_sq_2d(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
@@ -6158,11 +6156,13 @@ pub fn is_own_driven_vehicle(
     if st.model == 0 || car_model != Some(st.model) {
         return false;
     }
-    (vid.is_valid() && vid == local_veh_net_id)
-        || (local_player_id.is_some_and(|p| p.is_valid() && p == st.owner)
-            && car_pos.is_some_and(|p| {
-                dist_sq_3d(p, st.pos) <= OWN_VEH_BIND_RADIUS_M * OWN_VEH_BIND_RADIUS_M
-            }))
+    if local_veh_net_id.is_valid() {
+        return vid == local_veh_net_id;
+    }
+    local_player_id.is_some_and(|p| p.is_valid() && p == st.owner)
+        && car_pos.is_some_and(|p| {
+            dist_sq_3d(p, st.pos) <= OWN_VEH_BIND_RADIUS_M * OWN_VEH_BIND_RADIUS_M
+        })
 }
 
 /// Scans `VEH_POOL` (`fwPool<CVehicle>`) safely, returning `(veh_ptr, model_hash, pos, heading)`
@@ -12778,6 +12778,26 @@ mod layout_tests {
             (rendered - corrected).abs() < 0.001,
             "changed {rendered} to {corrected}"
         );
+    }
+
+    #[test]
+    fn driver_binding_prefers_known_identity_over_a_nearby_parked_twin() {
+        let me = PlayerId(4);
+        let parked = VehicleState {
+            net_id: NetEntityId(1),
+            owner: me,
+            model: 123,
+            pos: [24.0, 3.0, 1.0],
+            ..VehicleState::default()
+        };
+        assert!(!is_own_driven_vehicle(
+            parked.net_id,
+            &parked,
+            NetEntityId(2),
+            Some(me),
+            Some(123),
+            Some([31.9, 3.0, 1.0])
+        ));
     }
 
     #[test]
