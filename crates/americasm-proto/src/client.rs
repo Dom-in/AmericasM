@@ -1050,6 +1050,16 @@ impl ClientTransport {
         &self.vehicles
     }
 
+    /// Seats currently held by players other than this client in the given car.
+    pub fn remote_vehicle_seats(&self, id: NetEntityId) -> impl Iterator<Item = i8> + '_ {
+        self.remote_players
+            .iter()
+            .filter(|&(&pid, _)| Some(pid) != self.local_player_id)
+            .filter_map(|(_, rp)| rp.latest_state())
+            .filter(move |s| s.veh_net_id == id && s.seat_idx >= 0)
+            .map(|s| s.seat_idx)
+    }
+
     /// Returns the latest replicated world door states keyed by door hash.
     pub fn doors(&self) -> &BTreeMap<u32, DoorState> {
         &self.doors

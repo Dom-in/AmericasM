@@ -5090,16 +5090,7 @@ fn run_script_tick_inner(paused: bool) {
         .filter(|&(_, seat)| in_play && rt.world_ready && seat >= 0)
         .and_then(|(veh, seat)| {
             let nid = rt.world_sync.net_id_for_veh_ptr(veh)?;
-            let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
-            let held: Vec<i8> = rt
-                .transport
-                .remote_players()
-                .iter()
-                .filter(|&(&pid, _)| pid != local_pid)
-                .filter_map(|(_, rp)| rp.latest_state())
-                .filter(|s| s.veh_net_id == nid && s.seat_idx >= 0)
-                .map(|s| s.seat_idx)
-                .collect();
+            let held: Vec<_> = rt.transport.remote_vehicle_seats(nid).collect();
             held.contains(&seat).then_some((veh, seat, held))
         });
     if let Some((veh, seat, held)) = held_seat {
