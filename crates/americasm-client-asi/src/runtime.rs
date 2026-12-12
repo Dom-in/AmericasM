@@ -1833,6 +1833,36 @@ impl AsiRuntime {
         self.seat_yield = None;
     }
 
+    fn take_parked_vehicle(&mut self, local_pid: PlayerId) -> Option<VehicleState> {
+        self.local_veh_motion = None;
+        if let Some((model, nid, _, prev_ptr)) = self.local_driven_veh.take()
+            && nid.is_valid()
+            && prev_ptr != 0
+            && let Some(vst) = read_local_player_state(prev_ptr)
+        {
+            let half = vst.heading * 0.5;
+            Some(VehicleState {
+                net_id: nid,
+                owner: local_pid,
+                model,
+                pos: vst.pos,
+                rot_quat: read_entity_rotation_quat(prev_ptr).unwrap_or([
+                    0.0,
+                    0.0,
+                    half.sin(),
+                    half.cos(),
+                ]),
+                vel: [0.0; 3],
+                ang_vel: [0.0; 3],
+                steer_angle: 0.0,
+                flags: 0,
+                seat_occupants: Vec::new(),
+            })
+        } else {
+            None
+        }
+    }
+
     fn clear_session_intents(&mut self) {
         self.reset_local_seat();
         self.pending_console_commands.clear();
@@ -6521,30 +6551,7 @@ fn run_script_tick_inner(paused: bool) {
         } else {
             // Player just exited a synced vehicle: publish one final stationary parked snapshot
             // so the server persists its exact resting coordinates in SQLite.
-            rt.local_veh_motion = None;
-            if let Some((model, nid, _, prev_ptr)) = rt.local_driven_veh.take()
-                && nid.is_valid()
-                && prev_ptr != 0
-                && let Some(vst) = read_local_player_state(prev_ptr)
-            {
-                let half = vst.heading * 0.5;
-                let parked = VehicleState {
-                    net_id: nid,
-                    owner: local_pid,
-                    model,
-                    pos: vst.pos,
-                    rot_quat: read_entity_rotation_quat(prev_ptr).unwrap_or([
-                        0.0,
-                        0.0,
-                        half.sin(),
-                        half.cos(),
-                    ]),
-                    vel: [0.0; 3],
-                    ang_vel: [0.0; 3],
-                    steer_angle: 0.0,
-                    flags: 0,
-                    seat_occupants: Vec::new(),
-                };
+            if let Some(parked) = rt.take_parked_vehicle(local_pid) {
                 let _ = rt.transport.send_vehicle_state(&parked);
             }
         }
@@ -8380,6 +8387,16 @@ mod tests {
         });
         rt.last_seat_log = Some((ptr, 0));
         rt
+    }
+
+    #[test]
+    fn parking_without_a_network_id_forgets_the_old_motion_without_creating_a_car() {
+        let mut rt = runtime_with_a_driver();
+        rt.local_driven_veh.as_mut().unwrap().1 = NetEntityId::NONE;
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
     }
 
     #[test]
