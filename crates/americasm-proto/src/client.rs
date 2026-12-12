@@ -1082,11 +1082,14 @@ impl ClientTransport {
         self.send_packet(&pkt)
     }
 
-    /// Samples smoothly interpolated transforms for all remote players at the current instant,
-    /// on the smooth render clock (jitter-sized buffer, never steps backward).
-    pub fn sample_remote_players(&mut self) -> Vec<(PlayerId, InterpolatedState)> {
-        if let Some(render_ms) = self.render_server_time_ms() {
-            let mut out = Vec::with_capacity(self.remote_players.len());
+    /// Samples all buffered players at the same instant as the vehicles in this frame.
+    /// Before the first server timestamp, use the local arrival timeline.
+    pub fn sample_remote_players_at(
+        &mut self,
+        render_ms: Option<u64>,
+        mut visit: impl FnMut(PlayerId, InterpolatedState, &RemotePlayer),
+    ) {
+        if let Some(render_ms) = render_ms {
             for (&id, rp) in &self.remote_players {
                 let Some(st) = rp.sample_at_server_time(render_ms) else {
                     continue;
@@ -1101,15 +1104,25 @@ impl ClientTransport {
                     stats.extrapolated = stats.extrapolated.saturating_add(1);
                     stats.max_extrapolation_ms = stats.max_extrapolation_ms.max(ahead);
                 }
-                out.push((id, st));
+                visit(id, st, rp);
             }
-            return out;
+        } else {
+            let now_ms = self.elapsed_ms_u64(Instant::now());
+            for (&id, rp) in &self.remote_players {
+                if let Some(st) = rp.sample(now_ms) {
+                    visit(id, st, rp);
+                }
+            }
         }
-        let now_ms = self.elapsed_ms_u64(Instant::now());
-        self.remote_players
-            .iter()
-            .filter_map(|(&id, rp)| rp.sample(now_ms).map(|st| (id, st)))
-            .collect()
+    }
+
+    /// Samples smoothly interpolated transforms for all remote players at the current instant,
+    /// on the smooth render clock (jitter-sized buffer, never steps backward).
+    pub fn sample_remote_players(&mut self) -> Vec<(PlayerId, InterpolatedState)> {
+        let render_ms = self.render_server_time_ms();
+        let mut out = Vec::with_capacity(self.remote_players.len());
+        self.sample_remote_players_at(render_ms, |id, st, _| out.push((id, st)));
+        out
     }
 
     /// Builds a compact UI/HUD status snapshot.
@@ -2787,6 +2800,24 @@ mod tests {
             veh_heading: 0.0,
             seat_idx: -1,
         }
+    }
+
+    #[test]
+    fn ped_and_vehicle_sampling_share_a_frame_even_when_work_between_them_stalls() {
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let peer = client.remote_players.get_mut(&PlayerId(2)).unwrap();
+        peer.push_snapshot_with_server_time(make_state(2, 1, 0.), 100, 5_000);
+        peer.push_snapshot_with_server_time(make_state(2, 2, 2.), 140, 5_040);
+        // The script chose this frame before performing UI or resource work.
+        // Sampling at the current clock again would give a different position.
+        client.render_clock.observe(0, 5_500);
+        let mut seen = Vec::new();
+        client.sample_remote_players_at(Some(5_020), |id, st, peer| {
+            seen.push((id, st.pos[0], peer.latest_server_time_ms()));
+        });
+        assert_eq!(seen, vec![(PlayerId(2), 1., 5_040)]);
+        assert_eq!(client.take_interp_stats().samples, 1);
+        assert_eq!(client.take_interp_stats().samples, 0);
     }
 
     #[test]

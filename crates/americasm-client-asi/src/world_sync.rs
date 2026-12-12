@@ -4368,6 +4368,20 @@ impl StandaloneWorldSync {
                 av.last_update = now;
                 continue;
             }
+            let playout = ped_playout(
+                now.saturating_duration_since(av.last_update),
+                self.veh_timeline.render_ms,
+                st.tick_ms,
+            );
+            if playout == PedPlayout::Wait {
+                if av.loco.active_move_task {
+                    let _ =
+                        unsafe { crate::locomotion::clear_primary_move_task(base, ext, av.handle) };
+                    write_ped_velocity(base, ext, av.handle, [0.0; 3], false);
+                }
+                av.loco.reset_after_snap();
+                continue;
+            }
             if !av.ai_configured {
                 av.ai_configured = unsafe { configure_remote_ped_combat_ai(base, ext, av.handle) };
             }
@@ -4687,7 +4701,7 @@ impl StandaloneWorldSync {
             }
             let target_pos = [st.pos[0], st.pos[1], final_z];
             let drift_sq = dist_sq_3d(engine_pos, target_pos);
-            let force_snap = z_snapped || drift_sq > LOCO_HARD_SNAP_DIST_SQ;
+            let force_snap = z_snapped || playout.needs_placement(drift_sq);
             self.feel.ped_max_drift_m = self.feel.ped_max_drift_m.max(drift_sq.sqrt());
             // How far the engine walked the ped on its own since our last write, against how far
             // the network position moved: below 100 % the legs run slower than the body moves.
@@ -6530,6 +6544,39 @@ pub const fn normalize_engine_weather_hash(weather_hash: u32) -> u32 {
         WEATHER_CLEAR_FALLBACK_HASH
     } else {
         weather_hash
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum PedPlayout {
+    Track,
+    Wait,
+    Resume,
+}
+
+impl PedPlayout {
+    fn needs_placement(self, drift_sq: f32) -> bool {
+        drift_sq > LOCO_HARD_SNAP_DIST_SQ
+            || (self == Self::Resume && drift_sq > HIT_REACTION_YIELD_MAX_DRIFT_SQ)
+    }
+}
+
+/// A suspended client can drain several seconds of packets over multiple
+/// frames. Do not chase those poses. Keep the last update time unchanged
+/// until the first live frame, and preserve small corrections and reactions.
+fn ped_playout(gap: Duration, render_ms: Option<u64>, newest_ms: u32) -> PedPlayout {
+    let Some(render) = render_ms else {
+        return PedPlayout::Track;
+    };
+    if gap < Duration::from_secs(1) {
+        return PedPlayout::Track;
+    }
+    // Same wrapping millisecond clock as the compact server packet.
+    let lag = (render as u32).wrapping_sub(newest_ms) as i32;
+    if lag > americasm_proto::MAX_EXTRAPOLATION_MS as i32 {
+        PedPlayout::Wait
+    } else {
+        PedPlayout::Resume
     }
 }
 
@@ -11459,6 +11506,55 @@ pub unsafe fn apply_vehicle_window_state(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn a_suspended_receiver_ignores_the_backlog_then_places_only_the_fresh_pose() {
+        // Measured frame clock and most recent per-player tick after a
+        // script stall. Four successive positions were seconds too late.
+        let mut held = 0;
+        let mut placed = 0;
+        let mut chased = 0;
+        for (frame, stamp, drift) in [
+            (229350, 218520, 2.03_f32),
+            (229350, 225320, 9.11),
+            (229350, 225520, 8.37),
+            (229350, 225560, 8.27),
+            (229373, 229600, 7.51),
+        ] {
+            let mode = ped_playout(Duration::from_secs(11), Some(frame), stamp);
+            if mode == PedPlayout::Wait {
+                held += 1;
+            } else if mode.needs_placement(drift * drift) {
+                placed += 1;
+            } else {
+                chased += 1;
+            }
+        }
+        println!("backlog held {held}, placed {placed}, chased {chased}");
+        assert_eq!((held, placed, chased), (4, 1, 0));
+    }
+
+    #[test]
+    fn only_long_local_pauses_affect_playout_including_at_server_clock_wrap() {
+        assert_eq!(
+            ped_playout(Duration::from_millis(420), Some(20000), 1),
+            PedPlayout::Track
+        );
+        assert_eq!(
+            ped_playout(Duration::from_secs(3), None, 0),
+            PedPlayout::Track
+        );
+        let wrap = u64::from(u32::MAX) + 1;
+        let fresh = ped_playout(Duration::from_secs(3), Some(wrap - 10), 25);
+        assert!(!fresh.needs_placement(0.7 * 0.7));
+        assert!(fresh.needs_placement(6. * 6.));
+        assert_eq!(
+            ped_playout(Duration::from_secs(3), Some(wrap + 40), u32::MAX - 300),
+            PedPlayout::Wait
+        );
+        assert!(!PedPlayout::Track.needs_placement(6. * 6.));
+        assert!(PedPlayout::Track.needs_placement(16. * 16.));
+    }
 
     #[test]
     fn held_items_are_retried_until_in_hand_then_dropped() {

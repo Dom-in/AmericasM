@@ -6360,32 +6360,40 @@ fn run_script_tick_inner(paused: bool) {
             && let Some(ref lp) = local_state
         {
             let rt_ref = &mut *rt;
-            rt_ref.scratch_remote_peds.clear();
+            // Capture the clock once: UI and script work may stall before
+            // the vehicle pass. Both passengers and cars need the same frame.
+            let render_ms = rt_ref.transport.render_server_time_ms();
+            let remote_peds = &mut rt_ref.scratch_remote_peds;
+            remote_peds.clear();
             if !crate::overlay_d3d12::is_creator_open() {
-                for (pid, ist) in rt_ref.transport.sample_remote_players() {
-                    // Someone making their character stays private, frozen on the Creator stage.
-                    if americasm_proto::on_creator_stage(ist.pos) {
-                        continue;
-                    }
-                    rt_ref.scratch_remote_peds.push((
-                        pid,
-                        PlayerState {
-                            player_id: ist.player_id,
-                            pos: ist.pos,
-                            heading: ist.heading,
-                            vel: ist.vel,
-                            ped_model: ist.ped_model,
-                            weapon_hash: ist.weapon_hash,
-                            flags: ist.flags,
-                            veh_net_id: ist.veh_net_id,
-                            veh_model: ist.veh_model,
-                            veh_pos: ist.veh_pos,
-                            veh_heading: ist.veh_heading,
-                            seat_idx: ist.seat_idx,
-                            ..PlayerState::default()
-                        },
-                    ));
-                }
+                rt_ref
+                    .transport
+                    .sample_remote_players_at(render_ms, |pid, ist, peer| {
+                        // Someone making their character stays private, frozen on the Creator stage.
+                        if americasm_proto::on_creator_stage(ist.pos) {
+                            return;
+                        }
+                        remote_peds.push((
+                            pid,
+                            PlayerState {
+                                player_id: ist.player_id,
+                                // The compact packet carries the low 32 bits of server time.
+                                tick_ms: peer.latest_server_time_ms() as u32,
+                                pos: ist.pos,
+                                heading: ist.heading,
+                                vel: ist.vel,
+                                ped_model: ist.ped_model,
+                                weapon_hash: ist.weapon_hash,
+                                flags: ist.flags,
+                                veh_net_id: ist.veh_net_id,
+                                veh_model: ist.veh_model,
+                                veh_pos: ist.veh_pos,
+                                veh_heading: ist.veh_heading,
+                                seat_idx: ist.seat_idx,
+                                ..PlayerState::default()
+                            },
+                        ));
+                    });
             }
             rt_ref.scratch_remote_vehs.clear();
             for (&vid, vst) in rt_ref.transport.vehicles() {
@@ -6843,7 +6851,6 @@ fn run_script_tick_inner(paused: bool) {
             apply_client_script_flush(rt_ref, lua_flush);
             crate::perf_stats::record_lua(lua_started.elapsed());
             let local_pid = rt_ref.transport.local_player_id();
-            let render_ms = rt_ref.transport.render_server_time_ms();
             let interval_ms = rt_ref.transport.snapshot_interval_ms();
             let transport = &rt_ref.transport;
             rt_ref.world_sync.set_vehicle_timeline(
