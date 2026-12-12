@@ -1019,25 +1019,31 @@ impl EntityAuthority {
         {
             return Err(PlayerId::NONE);
         }
-        if let Some(&occupant) = self.seat_occupants.get(&(net_id, seat_idx))
-            && occupant != player_id
+        let seat = (net_id, seat_idx);
+        let occupant = self.seat_occupants.get(&seat).copied();
+        if let Some(other) = occupant
+            && other != player_id
         {
-            return Err(occupant);
+            return Err(other);
         }
 
-        if let Some((prev_veh, prev_seat)) = self.player_seat.get(&player_id).copied()
-            && (prev_veh != net_id || prev_seat != seat_idx)
-        {
-            if self.seat_occupants.get(&(prev_veh, prev_seat)) == Some(&player_id) {
-                self.seat_occupants.remove(&(prev_veh, prev_seat));
+        // Every player pose renews the claim. Rebuild only when the seat
+        // changes, while still refreshing activity and checking ownership.
+        let previous = self.player_seat.get(&player_id).copied();
+        if previous != Some(seat) || occupant.is_none() {
+            if let Some(old) = previous
+                && self.seat_occupants.get(&old) == Some(&player_id)
+            {
+                self.seat_occupants.remove(&old);
+                if old.0 != net_id {
+                    self.sync_vehicle_seat_list(old.0);
+                }
             }
-            self.sync_vehicle_seat_list(prev_veh);
+            self.seat_occupants.insert(seat, player_id);
+            self.player_seat.insert(player_id, seat);
+            self.sync_vehicle_seat_list(net_id);
         }
-
-        self.seat_occupants.insert((net_id, seat_idx), player_id);
-        self.player_seat.insert(player_id, (net_id, seat_idx));
         self.last_active_tick.insert(net_id, self.current_tick);
-        self.sync_vehicle_seat_list(net_id);
 
         if seat_idx == DRIVER_SEAT_IDX
             && let Ok(idx) = self.find_idx(net_id)
@@ -1288,7 +1294,7 @@ impl EntityAuthority {
             }
 
             state.owner = sender;
-            state.seat_occupants = self.vehicles[idx].seat_occupants.clone();
+            state.seat_occupants = std::mem::take(&mut self.vehicles[idx].seat_occupants);
             self.vehicles[idx] = state;
             if existing_owner != sender {
                 self.bump_lease(net_id, sender);
@@ -1367,7 +1373,7 @@ impl EntityAuthority {
                 }
                 state.owner = sender;
                 // Preserve server-authoritative seat reservations rather than trusting client vec.
-                state.seat_occupants = self.vehicles[idx].seat_occupants.clone();
+                state.seat_occupants = std::mem::take(&mut self.vehicles[idx].seat_occupants);
                 self.vehicles[idx] = state;
                 if existing_owner != sender {
                     self.bump_lease(net_id, sender);
@@ -2386,6 +2392,99 @@ mod tests {
             auth.try_reserve_seat_checked(PlayerId(2), 0, [103.0, 200.0, 10.0], net_id, 1),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn stable_seats_refresh_activity_without_rebuilding_the_occupant_list() {
+        let mut auth = EntityAuthority::new();
+        let mut next = 1;
+        let pos = [4., 0., 12.];
+        let driver = PlayerId(1);
+        let passenger = PlayerId(2);
+        let (id, _) = auth
+            .register_or_update_in_bucket(
+                driver,
+                3,
+                VehicleState {
+                    model: 43,
+                    pos,
+                    ..Default::default()
+                },
+                &mut next,
+            )
+            .unwrap();
+        auth.try_reserve_seat_checked(driver, 3, pos, id, 0)
+            .unwrap();
+        auth.try_reserve_seat_checked(passenger, 3, pos, id, 1)
+            .unwrap();
+        let seats = auth.vehicle(id).unwrap().seat_occupants.as_ptr();
+        auth.set_current_tick(8);
+        for (rider, seat) in [(driver, 0), (passenger, 1)] {
+            assert_eq!(
+                auth.try_reserve_seat_checked(rider, 3, pos, id, seat),
+                Ok(None)
+            );
+            assert_eq!(auth.vehicle(id).unwrap().seat_occupants.as_ptr(), seats);
+        }
+        assert_eq!(auth.last_active_tick.get(&id), Some(&8));
+        assert!(
+            auth.try_reserve_seat_checked(driver, 8, pos, id, 0)
+                .is_err()
+        );
+        assert_eq!(
+            auth.try_reserve_seat_checked(passenger, 3, pos, id, 0),
+            Err(driver)
+        );
+        auth.try_reserve_seat_checked(passenger, 3, pos, id, 2)
+            .unwrap();
+        assert_eq!(
+            auth.vehicle(id).unwrap().seat_occupants,
+            [(0, driver), (2, passenger)]
+        );
+        assert_eq!(auth.seat_occupant(id, 1), None);
+    }
+
+    #[test]
+    fn stable_seats_survive_driver_pose_updates_without_copying_or_accepting_client_seats() {
+        for checked in [true, false] {
+            let mut auth = EntityAuthority::new();
+            let mut next = 1;
+            let driver = PlayerId(1);
+            let passenger = PlayerId(2);
+            let mut state = VehicleState {
+                model: 43,
+                pos: [0., 0., 12.],
+                ..Default::default()
+            };
+            let (id, _) = auth
+                .register_or_update_in_bucket(driver, 0, state.clone(), &mut next)
+                .unwrap();
+            auth.try_reserve_seat(driver, id, 0).unwrap();
+            auth.try_reserve_seat(passenger, id, 1).unwrap();
+            let seats = auth.vehicle(id).unwrap().seat_occupants.as_ptr();
+            for claims in [vec![], vec![(0, PlayerId(3))]] {
+                state.net_id = id;
+                state.pos[0] += 0.5;
+                state.seat_occupants = claims;
+                let result = if checked {
+                    auth.register_or_update_checked(
+                        driver,
+                        0,
+                        Some(state.pos),
+                        state.clone(),
+                        0.04,
+                        &mut next,
+                    )
+                } else {
+                    auth.register_or_update_in_bucket(driver, 0, state.clone(), &mut next)
+                };
+                assert_eq!(result, Ok((id, false)));
+                let car = auth.vehicle(id).unwrap();
+                assert_eq!(car.pos, state.pos);
+                assert_eq!(car.seat_occupants, [(0, driver), (1, passenger)]);
+                assert_eq!(car.seat_occupants.as_ptr(), seats);
+            }
+        }
     }
 
     #[test]
