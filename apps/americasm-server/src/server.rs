@@ -44,6 +44,7 @@ use americasm_proto::{
 };
 // Combat sync: shots relayed to nearby players, clients' own health reports.
 use americasm_proto::WeaponFireEvent;
+use americasm_proto::sync::character_display_name as chat_character_name;
 use americasm_proto::combat_sync::{
     EVENT_REMOTE_SHOT, EVENT_VITALS, REMOTE_SHOT_RELAY_RANGE_M, RemoteShot, Vitals,
 };
@@ -14733,19 +14734,18 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
     }
 }
 
-
-/// The name chat shows for a player with a character: "First Last", trimmed, or `None` when the
-/// character has no name yet (the profile nickname is used then).
-fn chat_character_name(first: &str, last: &str) -> Option<String> {
-    let name = format!("{} {}", first.trim(), last.trim());
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
-
 #[cfg(test)]
 mod chat_name_tests {
     use super::chat_character_name;
+
+    #[test]
+    fn chat_keeps_the_character_name_on_one_line_like_proximity_chat() {
+        assert_eq!(
+            chat_character_name("Ana\nMaría", "\tDe  León").as_deref(),
+            Some("Ana María De León")
+        );
+        assert_eq!(chat_character_name("\r", "\u{7}"), None);
+    }
 
     #[test]
     fn chat_uses_the_character_name() {
