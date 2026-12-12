@@ -1833,34 +1833,24 @@ impl AsiRuntime {
         self.seat_yield = None;
     }
 
+    /// Only the last pose sampled while driving belongs to this car. Its
+    /// address may already refer to another entity after the exit.
     fn take_parked_vehicle(&mut self, local_pid: PlayerId) -> Option<VehicleState> {
-        self.local_veh_motion = None;
-        if let Some((model, nid, _, prev_ptr)) = self.local_driven_veh.take()
-            && nid.is_valid()
-            && prev_ptr != 0
-            && let Some(vst) = read_local_player_state(prev_ptr)
-        {
-            let half = vst.heading * 0.5;
-            Some(VehicleState {
-                net_id: nid,
-                owner: local_pid,
-                model,
-                pos: vst.pos,
-                rot_quat: read_entity_rotation_quat(prev_ptr).unwrap_or([
-                    0.0,
-                    0.0,
-                    half.sin(),
-                    half.cos(),
-                ]),
-                vel: [0.0; 3],
-                ang_vel: [0.0; 3],
-                steer_angle: 0.0,
-                flags: 0,
-                seat_occupants: Vec::new(),
-            })
-        } else {
-            None
-        }
+        let motion = self.local_veh_motion.take();
+        let (model, net_id, _, ptr) = self.local_driven_veh.take()?;
+        let pose = motion.filter(|m| m.ptr == ptr && ptr != 0 && net_id.is_valid())?;
+        Some(VehicleState {
+            net_id,
+            owner: local_pid,
+            model,
+            pos: pose.pos,
+            rot_quat: pose.rot_quat,
+            vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            steer_angle: 0.0,
+            flags: 0,
+            seat_occupants: Vec::new(),
+        })
     }
 
     fn clear_session_intents(&mut self) {
@@ -6549,8 +6539,7 @@ fn run_script_tick_inner(paused: bool) {
                 let _ = rt.transport.send_vehicle_state(&veh_state);
             }
         } else {
-            // Player just exited a synced vehicle: publish one final stationary parked snapshot
-            // so the server persists its exact resting coordinates in SQLite.
+            // Let the server persist the last driven pose as a stationary car.
             if let Some(parked) = rt.take_parked_vehicle(local_pid) {
                 let _ = rt.transport.send_vehicle_state(&parked);
             }
@@ -8397,6 +8386,43 @@ mod tests {
         assert!(rt.local_driven_veh.is_none());
         assert!(rt.local_veh_motion.is_none());
         assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+    }
+
+    #[test]
+    fn parking_uses_the_last_driven_pose_when_the_game_has_reused_the_slot() {
+        let mut rt = runtime_with_a_driver();
+        // Another entity now occupies the retired slot. Readable memory is
+        // not evidence that it is the car we just left.
+        let mut other = [0_u8; 0xa0];
+        other[0x70..0x74].copy_from_slice(&513.0_f32.to_le_bytes());
+        other[0x74..0x78].copy_from_slice(&90.0_f32.to_le_bytes());
+        other[0x78..0x7c].copy_from_slice(&12.0_f32.to_le_bytes());
+        let addr = other.as_ptr() as usize;
+        rt.local_driven_veh.as_mut().unwrap().3 = addr;
+        rt.local_veh_motion.as_mut().unwrap().ptr = addr;
+        let parked = rt
+            .take_parked_vehicle(PlayerId(7))
+            .expect("final parked pose");
+        assert_eq!(parked.pos, [3., 25., 81.]);
+        assert_eq!(parked.rot_quat, [0., 0., 0.6, 0.8]);
+        assert_eq!(parked.model, 0x2134);
+        assert_eq!(parked.owner, PlayerId(7));
+        assert_eq!(parked.net_id, NetEntityId(19));
+        assert_eq!(parked.vel, [0.; 3]);
+        assert_eq!(parked.ang_vel, [0.; 3]);
+        assert!(parked.seat_occupants.is_empty());
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+        assert!(rt.local_veh_motion.is_none());
+    }
+
+    #[test]
+    fn parking_requires_a_pose_sample_from_the_same_car() {
+        let mut rt = runtime_with_a_driver();
+        let other = [0_u8; 0xa0];
+        rt.local_driven_veh.as_mut().unwrap().3 = other.as_ptr() as usize;
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.local_driven_veh.is_none());
     }
 
     #[test]
