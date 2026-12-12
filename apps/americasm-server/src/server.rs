@@ -8866,9 +8866,7 @@ impl Server {
                             %existing_driver,
                             "rejected invalid/cross-bucket/distant/duplicate driver seat claim"
                         );
-                        state.seat_idx = -1;
-                        state.veh_net_id = NetEntityId::NONE;
-                        state.veh_model = 0;
+                        self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
                     }
                 }
             } else if state.veh_model != 0 {
@@ -8905,9 +8903,7 @@ impl Server {
                     %existing_occupant,
                     "rejected invalid/cross-bucket/distant/duplicate passenger seat claim"
                 );
-                state.seat_idx = -1;
-                state.veh_net_id = NetEntityId::NONE;
-                state.veh_model = 0;
+                self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
             }
         } else if state.seat_idx < 0 || (state.veh_model == 0 && !state.veh_net_id.is_valid()) {
             let prev_seat_veh =
@@ -9016,6 +9012,37 @@ impl Server {
                 !owner.is_empty() && owner.as_str() == c.identity_id.as_str()
             }
             _ => false,
+        }
+    }
+
+    // Reserving an occupied seat is atomic: the previous seat, if any, is
+    // still held. Publish that same result to observers instead of unseating
+    // the avatar while the vehicle continues to list it as a passenger.
+    fn restore_seat_after_rejection(
+        &mut self,
+        client_id: PlayerId,
+        bucket: u32,
+        state: &mut PlayerState,
+    ) {
+        let authority = &self.entity_authority;
+        if let Some((id, seat)) = authority.player_seat(client_id)
+            && authority.bucket_of(id) == bucket
+            && let Some(car) = authority.vehicle(id)
+        {
+            state.flags |= player_flags::IN_VEHICLE;
+            state.seat_idx = seat;
+            state.veh_net_id = id;
+            state.veh_model = if seat == 0 { car.model } else { 0 };
+            state.veh_pos = car.pos;
+            state.veh_heading = 2.0 * car.rot_quat[2].atan2(car.rot_quat[3]);
+        } else {
+            self.entity_authority.release_player_seat(client_id);
+            state.flags &= !player_flags::IN_VEHICLE;
+            state.seat_idx = -1;
+            state.veh_net_id = NetEntityId::NONE;
+            state.veh_model = 0;
+            state.veh_pos = [0.0; 3];
+            state.veh_heading = 0.0;
         }
     }
 

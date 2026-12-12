@@ -8469,3 +8469,141 @@ fn new_character_lands_at_airport_without_snap_back() {
     );
     let _ = std::fs::remove_file(&key);
 }
+
+fn conflicting_driver_report(
+    initial_passenger: bool,
+) -> (PlayerState, Option<(NetEntityId, i8)>, NetEntityId) {
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let addr = server.local_addr().to_string();
+    let mut driver = ClientTransport::new();
+    let mut rider = ClientTransport::new();
+    driver.connect(&addr, "Driver", 1).unwrap();
+    rider.connect(&addr, "Rider", 2).unwrap();
+    let mut clients = [&mut driver, &mut rider];
+    let mut logs = [Vec::new(), Vec::new()];
+    let wait = Duration::from_secs(2);
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |_, cs, _| cs.iter().all(|c| c.status() == ConnectionStatus::Connected)
+    ));
+    let a = clients[0].local_player_id().unwrap();
+    let b = clients[1].local_player_id().unwrap();
+    let pos = [100., 200., 30.];
+    for c in &mut clients {
+        c.send_local_state(&PlayerState {
+            pos,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    }
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |_, cs, _| cs[0]
+            .remote_players()
+            .get(&b)
+            .and_then(|r| r.latest_state())
+            .is_some()
+    ));
+    clients[0]
+        .send_vehicle_state(&VehicleState {
+            model: 55,
+            pos,
+            ..VehicleState::default()
+        })
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |s, _, _| s.entity_authority().len() == 1
+    ));
+    let vehicle = server.entity_authority().vehicles_slice()[0].net_id;
+    let mut claim = PlayerState {
+        pos,
+        veh_net_id: vehicle,
+        veh_model: 55,
+        veh_pos: pos,
+        seat_idx: 0,
+        flags: player_flags::IN_VEHICLE,
+        ..PlayerState::default()
+    };
+    clients[0].send_local_state(&claim).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |s, _, _| s.entity_authority().seat_occupant(vehicle, 0) == Some(a)
+    ));
+    if initial_passenger {
+        clients[1]
+            .send_local_state(&PlayerState {
+                seat_idx: 1,
+                veh_model: 0,
+                ..claim.clone()
+            })
+            .unwrap();
+        assert!(pump_until(
+            &mut server,
+            &mut clients,
+            &mut logs,
+            wait,
+            |s, cs, _| s.entity_authority().seat_occupant(vehicle, 1) == Some(b)
+                && cs[0].remote_players()[&b]
+                    .latest_state()
+                    .is_some_and(|p| p.seat_idx == 1)
+        ));
+    }
+    // A seat transition can briefly report the occupied driver seat.
+    // Wait for that exact update, not the last successful reservation.
+    claim.heading = 1.;
+    clients[1].send_local_state(&claim).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |_, cs, _| cs[0].remote_players()[&b]
+            .latest_state()
+            .is_some_and(|p| p.heading > 0.9)
+    ));
+    assert_eq!(server.entity_authority().seat_occupant(vehicle, 0), Some(a));
+    let sent = clients[0].remote_players()[&b]
+        .latest_state()
+        .unwrap()
+        .clone();
+    let reserved = server.entity_authority().player_seat(b);
+    server.shutdown();
+    (sent, reserved, vehicle)
+}
+
+#[test]
+fn rejected_driver_claim_keeps_the_riders_actual_seat_on_both_clients() {
+    let (sent, reserved, vehicle) = conflicting_driver_report(true);
+    assert_eq!(reserved, Some((vehicle, 1)));
+    assert_eq!((sent.veh_net_id, sent.seat_idx), (vehicle, 1));
+    assert_ne!(sent.flags & player_flags::IN_VEHICLE, 0);
+    assert_eq!(sent.veh_model, 0);
+}
+
+#[test]
+fn rejected_driver_claim_without_a_seat_is_fully_on_foot() {
+    let (sent, reserved, _) = conflicting_driver_report(false);
+    assert!(reserved.is_none());
+    assert_eq!(sent.seat_idx, -1);
+    assert!(!sent.veh_net_id.is_valid());
+    assert_eq!(sent.flags & player_flags::IN_VEHICLE, 0);
+    assert_eq!(sent.veh_model, 0);
+}
