@@ -178,6 +178,11 @@ pub fn resample_player_state(state: &PlayerState, age_ms: u64) -> PlayerState {
             out.veh_pos[i] = finite_or(state.veh_pos[i] + state.vel[i] * dt, state.veh_pos[i]);
         }
     }
+    // Once projection stops, advertising the previous stride lets observers
+    // extrapolate a second time past the last pose and then rubber-band back.
+    if age_ms >= MAX_RELAY_EXTRAPOLATION_MS {
+        out.vel = [0.0; 3];
+    }
     out
 }
 

@@ -282,6 +282,14 @@ impl RemotePlayer {
 }
 
 fn interpolate(a: &PlayerState, b: &PlayerState, t: f32) -> InterpolatedState {
+    // Entering, switching and leaving a seat change the frame of reference.
+    // Never combine tomorrow's seat with a point halfway through the door.
+    if a.veh_net_id != b.veh_net_id
+        || a.seat_idx != b.seat_idx
+        || (a.flags ^ b.flags) & player_flags::IN_VEHICLE != 0
+    {
+        return InterpolatedState::from(if t < 1.0 { a } else { b });
+    }
     let dx = b.pos[0] - a.pos[0];
     let dy = b.pos[1] - a.pos[1];
     let dz = b.pos[2] - a.pos[2];
@@ -338,6 +346,11 @@ fn extrapolate(s: &PlayerState, snap_ms: u64, target_ms: u64) -> InterpolatedSta
                 s.veh_pos[2] + s.vel[2] * dt,
             ];
         }
+    }
+    // The engine also consumes velocity to drive animation and physics.
+    // A held pose must not continue running away between script ticks.
+    if dt_ms == MAX_EXTRAPOLATION_MS {
+        out.vel = [0.0; 3];
     }
     out
 }
