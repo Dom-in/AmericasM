@@ -1753,6 +1753,35 @@ impl AsiRuntime {
         self.foot_blocked_logged = false;
     }
 
+    fn reset_downed_timers(&mut self) {
+        self.local_engine_dead = false;
+        self.engine_dead_since = None;
+        self.engine_alive_since = None;
+        self.downed_walk_since = None;
+        self.downed_watch_at = None;
+    }
+
+    /// The new ped can occupy the same address. No freeze, ragdoll, engine
+    /// death or health reading on the previous body applies to this one.
+    fn on_local_ped_recreated(&mut self) {
+        self.reset_foot_motion();
+        self.band_guard_ped = 0;
+        self.health_max_ped = 0;
+        self.dead_threshold_at = None;
+        self.health_ref = None;
+        self.downed_anchor = None;
+        self.downed_frozen_ped = 0;
+        self.downed_ragdoll_at = None;
+        if self.local_engine_dead {
+            crate::diag_log::log("local_engine_dead", "cleared: ped recreated");
+        }
+        self.reset_downed_timers();
+        // Keep the server's downed spell, including the per-spell revive cap.
+        if self.local_downed && self.pending_respawn.is_none() {
+            self.pending_local_health = Some((0.0, true));
+        }
+    }
+
     fn clear_session_intents(&mut self) {
         self.pending_console_commands.clear();
         self.server_join_spawn = None;
@@ -1793,6 +1822,10 @@ impl AsiRuntime {
         self.local_driven_veh = None;
         self.local_health = 100.0;
         self.local_downed = false;
+        self.env_death_at = None;
+        // The script tick still needs the old freeze marker to release a live ped.
+        self.reset_downed_timers();
+        self.engine_death_revives = 0;
         self.prev_fire_key_down = false;
         PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         self.world_sync.queue_env_release();
@@ -5108,11 +5141,8 @@ fn run_script_tick_inner(paused: bool) {
         // the engine's death ran crashed the game twice (03:35Z, 11:48Z: the ped's physics list
         // was reset while a worker purged it).
         if !rt.local_downed {
-            rt.local_engine_dead = false;
-            rt.engine_dead_since = None;
+            rt.reset_downed_timers();
             rt.engine_death_revives = 0;
-            rt.engine_alive_since = None;
-            rt.downed_walk_since = None;
         }
         if let Some((_, true)) = rt.pending_local_health
             && (rt.local_engine_dead
@@ -5852,23 +5882,10 @@ fn run_script_tick_inner(paused: bool) {
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
-                rt.reset_foot_motion();
+                rt.on_local_ped_recreated();
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
                 rt.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
-                // The new ped can sit at the old one's address: set its damage guard again.
-                rt.band_guard_ped = 0;
-                // The engine's death went with the old body: the new ped never ran it, and the
-                // engine's revive on such a ped crashed the game (write at +0x18). A downed
-                // player is held down on the new ped the usual way instead.
-                if rt.local_engine_dead {
-                    rt.local_engine_dead = false;
-                    rt.engine_dead_since = None;
-                    if rt.local_downed {
-                        rt.pending_local_health = Some((0.0, true));
-                    }
-                    crate::diag_log::log("local_engine_dead", "cleared: ped recreated");
-                }
                 if creator_open {
                     // The Creator keeps the outfit the new ped wears (a game character's look).
                     let (model, outfit) = rt.world_sync.local_outfit();
@@ -8295,6 +8312,81 @@ mod tests {
         rt.end_session_state();
         assert!(rt.foot_anchor.is_none());
         assert!(!rt.foot_blocked_logged);
+    }
+
+    #[test]
+    fn downed_ped_session_cancels_the_old_death_and_revive_clock() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.env_death_at = Some(now);
+        rt.engine_dead_since = Some(now);
+        rt.engine_death_revives = ENGINE_DEATH_MAX_REVIVES;
+        rt.engine_alive_since = Some(now);
+        rt.downed_walk_since = Some(now);
+        rt.downed_watch_at = Some(now);
+        rt.end_session_state();
+        assert!(rt.engine_alive_since.is_none());
+        assert!(rt.downed_walk_since.is_none());
+        assert!(rt.downed_watch_at.is_none());
+        assert!(!rt.local_downed);
+        assert!(rt.env_death_at.is_none());
+        assert!(!rt.local_engine_dead);
+        assert!(rt.engine_dead_since.is_none());
+        assert_eq!(rt.engine_death_revives, 0);
+    }
+
+    #[test]
+    fn downed_ped_recreated_cannot_reuse_the_old_body_hold_even_at_the_same_address() {
+        let mut rt = AsiRuntime::new();
+        rt.downed_frozen_ped = 0x30000;
+        rt.downed_anchor = Some(([25., 35., 54.], 0.));
+        rt.downed_ragdoll_at = Some(Instant::now());
+        rt.local_downed = true;
+        rt.engine_alive_since = Some(Instant::now());
+        rt.downed_walk_since = Some(Instant::now());
+        rt.on_local_ped_recreated();
+        assert!(rt.engine_alive_since.is_none());
+        assert!(rt.downed_walk_since.is_none());
+        assert!(rt.local_downed);
+        assert_eq!(rt.downed_frozen_ped, 0);
+        assert!(rt.downed_anchor.is_none());
+        assert!(rt.downed_ragdoll_at.is_none());
+        assert_eq!(rt.pending_local_health, Some((0.0, true)));
+    }
+
+    #[test]
+    fn downed_ped_recreated_during_respawn_must_not_hold_the_new_body() {
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.pending_respawn = Some(ServerRespawn {
+            player_id: PlayerId(2),
+            pos: [1., 2., 3.],
+            heading: 0.,
+            health: 100.,
+            ped_model: 1,
+        });
+        rt.on_local_ped_recreated();
+        assert_eq!(rt.pending_local_health, None);
+        assert!(rt.pending_respawn.is_some());
+        assert!(!rt.local_engine_dead);
+    }
+
+    #[test]
+    fn downed_ped_replacement_rechecks_the_health_component_at_a_reused_address() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        rt.health_max_ped = 0x30000;
+        rt.health_max_tries = 0;
+        rt.dead_threshold_at = Some(now);
+        rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
+        rt.on_local_ped_recreated();
+        assert_ne!(rt.health_max_ped, 0x30000);
+        assert!(rt.dead_threshold_at.is_none());
+        assert!(rt.health_ref.is_none());
+        assert_eq!(rt.pending_local_health, None);
     }
 
     #[test]
