@@ -201,6 +201,12 @@ pub fn resample_vehicle_state(state: &VehicleState, age_ms: u64) -> VehicleState
     if vel_is_moving_ang(state.ang_vel) {
         out.rot_quat = integrate_angular_velocity(state.rot_quat, state.ang_vel, dt);
     }
+    // A capped relay pose is a hold for the entire vehicle, including its
+    // seated players. Don't let a second round of prediction keep driving it.
+    if age_ms >= MAX_RELAY_EXTRAPOLATION_MS {
+        out.vel = [0.0; 3];
+        out.ang_vel = [0.0; 3];
+    }
     out
 }
 
