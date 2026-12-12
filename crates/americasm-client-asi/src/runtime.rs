@@ -1753,6 +1753,30 @@ impl AsiRuntime {
         self.foot_blocked_logged = false;
     }
 
+    /// Older servers send SetPlayerCoords and RevivePlayer together. The
+    /// respawn must unseat this player before moving them. Executing the
+    /// duplicate script teleport first would also teleport the driver's car.
+    fn prepare_downed_update(&mut self) -> bool {
+        if !self.local_downed {
+            return false;
+        }
+        let Some(spawn) = &self.pending_respawn else {
+            return true;
+        };
+        if self
+            .pending_force_teleport
+            .as_ref()
+            .is_some_and(|tp| tp.reason == "script" && tp.pos == spawn.pos)
+        {
+            self.pending_force_teleport = None;
+        }
+        if matches!(self.pending_local_health, Some((_, true))) {
+            self.pending_local_health = None;
+        }
+        // Keep local_downed set so the respawn path knows to unseat us.
+        false
+    }
+
     fn reset_downed_timers(&mut self) {
         self.local_engine_dead = false;
         self.engine_dead_since = None;
@@ -5118,7 +5142,7 @@ fn run_script_tick_inner(paused: bool) {
                 Some(BagValue::Bool(true))
             )
         });
-        if !rt.local_downed || server_downed {
+        if !rt.local_downed || server_downed || rt.pending_respawn.is_some() {
             // A server respawn/revive cleared it, or the death-respawn resource owns it now.
             rt.env_death_at = None;
         } else if now.saturating_duration_since(died_at) >= Duration::from_secs(8) {
@@ -5144,6 +5168,7 @@ fn run_script_tick_inner(paused: bool) {
             rt.reset_downed_timers();
             rt.engine_death_revives = 0;
         }
+        let hold_downed = rt.prepare_downed_update();
         if let Some((_, true)) = rt.pending_local_health
             && (rt.local_engine_dead
                 || unsafe {
@@ -5199,7 +5224,7 @@ fn run_script_tick_inner(paused: bool) {
         // stays at threshold + epsilon), so the ped stays alive and is held down by a ragdoll
         // that is renewed before it can settle and get up. Without the ragdoll signature it
         // falls back to freezing the ped where it went down.
-        if rt.local_downed
+        if hold_downed
             && !rt.local_engine_dead
             && unsafe { engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped) }
         {
@@ -5230,7 +5255,7 @@ fn run_script_tick_inner(paused: bool) {
         // player stays on the floor until the respawn (12:49Z: straight to the hospital with no
         // death to see). Not sooner: touching the body while the engine's death ran crashed the
         // game twice (03:35Z, 11:48Z).
-        if rt.local_downed
+        if hold_downed
             && rt.local_engine_dead
             && rt.engine_death_revives < ENGINE_DEATH_MAX_REVIVES
             && rt
@@ -5291,7 +5316,7 @@ fn run_script_tick_inner(paused: bool) {
         // The game brought the engine-dead downed body back by itself: in 1.2.0 the player then
         // walked and shot while the server still had them downed (13:38:37Z, after the third
         // revive). Once it has stayed alive for a moment, hold it down again like a server kill.
-        if rt.local_downed && rt.local_engine_dead {
+        if hold_downed && rt.local_engine_dead {
             let dead_now = unsafe {
                 engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
             };
@@ -5330,7 +5355,7 @@ fn run_script_tick_inner(paused: bool) {
                 }
             }
         }
-        if rt.local_downed
+        if hold_downed
             && rt
                 .downed_watch_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_WATCH_EVERY)
@@ -5365,7 +5390,7 @@ fn run_script_tick_inner(paused: bool) {
         }
         // Up and walking while held down: the ragdoll did not take on this body. Freeze it where
         // it is instead, so a downed player can never play on.
-        if rt.local_downed
+        if hold_downed
             && !rt.local_engine_dead
             && rt.downed_anchor.is_none()
             && let Some(ref lp) = local_state
@@ -5388,7 +5413,7 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
         }
-        if rt.local_downed
+        if hold_downed
             && !rt.local_engine_dead
             && let Some(ref lp) = local_state
         {
@@ -8312,6 +8337,66 @@ mod tests {
         rt.end_session_state();
         assert!(rt.foot_anchor.is_none());
         assert!(!rt.foot_blocked_logged);
+    }
+
+    fn pending_hospital_arrival() -> AsiRuntime {
+        let mut rt = AsiRuntime::new();
+        let pos = [-5351., 3492.5, 67.];
+        rt.local_downed = true;
+        rt.pending_local_health = Some((0., true));
+        rt.pending_force_teleport = Some(ForceTeleport {
+            pos,
+            heading: 1.0,
+            reason: "script".into(),
+        });
+        rt.pending_respawn = Some(ServerRespawn {
+            player_id: PlayerId(3),
+            pos,
+            heading: 1.,
+            health: 100.,
+            ped_model: 3,
+        });
+        rt
+    }
+
+    #[test]
+    fn hospital_arrival_consumes_only_the_duplicate_vehicle_move() {
+        let mut rt = pending_hospital_arrival();
+        let hold = rt.prepare_downed_update();
+        assert!(
+            rt.pending_force_teleport.is_none(),
+            "must not take the driver's car with them"
+        );
+        assert!(
+            rt.pending_respawn.is_some() && rt.local_downed,
+            "respawn still has to unseat the player"
+        );
+        assert!(!hold);
+        assert!(rt.pending_local_health.is_none());
+    }
+
+    #[test]
+    fn hospital_arrival_never_consumes_an_unrelated_teleport_or_hold() {
+        let mut rt = pending_hospital_arrival();
+        rt.pending_force_teleport.as_mut().unwrap().pos[1] += 5.;
+        rt.prepare_downed_update();
+        assert!(rt.pending_force_teleport.is_some());
+        let mut rt = pending_hospital_arrival();
+        rt.pending_force_teleport.as_mut().unwrap().reason = "correction".into();
+        rt.prepare_downed_update();
+        assert!(rt.pending_force_teleport.is_some());
+        let mut rt = pending_hospital_arrival();
+        rt.pending_respawn = None;
+        assert!(rt.prepare_downed_update());
+        assert!(rt.pending_force_teleport.is_some() && rt.pending_local_health.is_some());
+    }
+
+    #[test]
+    fn hospital_arrival_cancels_a_mid_frame_downed_hold_even_without_a_teleport() {
+        let mut rt = pending_hospital_arrival();
+        rt.pending_force_teleport = None;
+        assert!(!rt.prepare_downed_update());
+        assert!(rt.pending_local_health.is_none());
     }
 
     #[test]
