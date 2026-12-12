@@ -1278,8 +1278,15 @@ const ASSET_PORT_BAG_WAIT: Duration = Duration::from_millis(1500);
 /// How often the resource monitor's per-resource metrics are re-collected on the game thread.
 const RESMON_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
-/// How long a connected session waits for the first game script tick before giving up.
-const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(45);
+/// A working hook cannot fire until the host finishes preparing graphics
+/// pipelines. Keep a finite wait for an incompatible build and allow Cancel.
+fn first_tick_timeout(has_source: bool) -> Duration {
+    if has_source {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(45)
+    }
+}
 
 /// How long the game may go without a script tick before the network poll thread steps in.
 const SCRIPT_TICK_STALL: Duration = Duration::from_millis(80);
@@ -4147,21 +4154,23 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     // all driven from the script tick. If the build gave us no tick at all (no call-site hook and
     // no host callback), the network poll thread alone would report a playable session that
     // never syncs. Hold the loading screen and give up with a clear reason instead.
+    let has_tick_source = rt.tick_hook.is_some() || rt.host_tick_registered;
     if rt.transport.status() == ConnectionStatus::Connected
         && !rt.entered_world_notified
         && rt.last_script_tick.is_none()
         && rt
             .connected_at
-            .is_some_and(|t| t.elapsed() >= NO_GAME_TICK_GIVE_UP)
+            .is_some_and(|t| t.elapsed() >= first_tick_timeout(has_tick_source))
     {
-        let reason = "AmericasM could not hook this game build's script tick, so the world \
-                      cannot sync. Update AmericasM or the game."
-            .to_owned();
-        crate::diag_log::log("no_game_tick", "giving up on the join");
+        let reason = if has_tick_source {
+            "The game did not finish starting in three minutes. Let it finish loading, then reconnect."
+        } else {
+            "AmericasM could not hook this game build's script tick, so the world cannot sync. Update AmericasM or the game."
+        }
+        .to_owned();
+        crate::diag_log::log("no_game_tick", &reason);
         rt.transport.disconnect("client has no game tick");
-        rt.connected_at = None;
-        rt.join_ready = false;
-        rt.clear_session_intents();
+        rt.end_session_state();
         rt.last_error = Some(reason.clone());
         let ep = rt.last_connected_endpoint.clone();
         crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
@@ -8056,6 +8065,15 @@ mod tests {
             voice_channel_from_bags(None, Some(&BagValue::Float(1.5))),
             (None, None)
         );
+    }
+
+    #[test]
+    fn first_tick_timeout_allows_cold_start_but_bounds_a_broken_hook() {
+        // The world-loading budget alone is 60 s *after* downloads finish.
+        // Loading the graphics pipelines delayed the first tick past 45 s.
+        assert!(first_tick_timeout(true) > Duration::from_secs(65));
+        assert!(first_tick_timeout(true) <= Duration::from_secs(300));
+        assert_eq!(first_tick_timeout(false), Duration::from_secs(45));
     }
 
     #[test]

@@ -6706,7 +6706,7 @@ impl StandaloneOverlayUi {
                 )),
                 (secs >= 12).then(|| {
                     (
-                        "The first join to a server can take up to a minute here.".to_owned(),
+                        "The first start can take a few minutes while graphics load.".to_owned(),
                         COL_TEXT_MUTED,
                     )
                 }),
