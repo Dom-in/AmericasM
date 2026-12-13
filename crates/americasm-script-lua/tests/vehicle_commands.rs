@@ -588,3 +588,89 @@ fn seat_command_and_event_acknowledge_only_a_pending_request() {
     }
     assert!(host.drain_world_ops().is_empty());
 }
+
+#[test]
+fn externally_deleted_vehicle_is_pruned_from_registry_and_active_count() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let car = accept_spawn(&rt, &host);
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "active_vehicles"),
+        Some(BagValue::Int(1))
+    );
+    // Server deletes the vehicle externally (idle GC / admin delete) without /dv.
+    rt.sync_spawned_vehicles(|_| None);
+    rt.tick(40, &host).unwrap();
+    let count = rt
+        .call_export("americasm-vehicles", "getActiveVehicleCount", vec![], &host)
+        .unwrap();
+    assert_eq!(count, ScriptValue::Int(0));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "active_vehicles"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(DRIVER), "vehicle:active_id"),
+        Some(BagValue::Int(0))
+    );
+    let mine = rt
+        .call_export(
+            "americasm-vehicles",
+            "getPlayerVehicle",
+            vec![ScriptValue::Int(DRIVER.raw().into())],
+            &host,
+        )
+        .unwrap();
+    assert_eq!(mine, ScriptValue::Null);
+    host.drain_outbound_events();
+    let msgs = run(&mut rt, &host, "vlock");
+    assert!(msgs.iter().any(|e| matches!(
+        e,
+        OutboundEvent::Client { name, args, .. }
+            if name == "cta:ui:chatMessage"
+                && args.iter().any(|a| matches!(a, ScriptValue::Str(s) if s.contains("do not own")))
+    )));
+}
+
+#[test]
+fn voluntary_exit_emits_seat_changed_minus_one_and_clears_committed() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let mut car = accept_spawn(&rt, &host);
+    let other = PlayerId(8);
+    rt.sync_host_cache([(DRIVER, car.pos), (other, car.pos)].into(), []);
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+    car.seat_occupants = vec![(1, other)];
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.tick(40, &host).unwrap();
+    host.drain_outbound_events();
+
+    // Passenger exits voluntarily.
+    car.seat_occupants.clear();
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(other), "vehicle:seat"),
+        Some(BagValue::Int(-1))
+    );
+    let exit_events: Vec<_> = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter(|e| matches!(
+            e,
+            OutboundEvent::Client { name, args, .. }
+                if name == "cta:vehicles:seatChanged"
+                    && args.as_slice() == [
+                        ScriptValue::Int(car.net_id.raw().into()),
+                        ScriptValue::Int(other.raw().into()),
+                        ScriptValue::Int(-1),
+                    ]
+        ))
+        .collect();
+    assert!(
+        !exit_events.is_empty(),
+        "expected cta:vehicles:seatChanged with seat -1 on voluntary exit"
+    );
+}

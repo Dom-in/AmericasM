@@ -1218,14 +1218,20 @@ impl ClientTransport {
                 // A stale driver would cancel the exit grace and move a parked car
                 // back to an old echo. A new driver cannot make that old pose fresh.
                 view.seat_occupants.retain(|&(seat, pid)| {
-                    self.remote_players
-                        .get(&pid)
-                        .filter(|peer| Self::pose_newer_than_car(peer, car_tick))
-                        .and_then(RemotePlayer::latest_state)
-                        .is_none_or(|s| Self::pose_seat(s, id) == Some(seat))
+                    self.remote_players.get(&pid).is_none_or(|peer| {
+                        !self.awaiting_returning_pose(pid, peer)
+                            && (!Self::pose_newer_than_car(peer, car_tick)
+                                || peer
+                                    .latest_state()
+                                    .is_none_or(|s| Self::pose_seat(s, id) == Some(seat)))
+                    })
                 });
             }
         }
+    }
+
+    fn awaiting_returning_pose(&self, pid: PlayerId, peer: &RemotePlayer) -> bool {
+        peer.last_snapshot_tick.is_none() && self.retired_pose_ticks.contains_key(&pid)
     }
 
     fn pose_newer_than_car(peer: &RemotePlayer, car_tick: Option<u32>) -> bool {
@@ -1278,7 +1284,12 @@ impl ClientTransport {
             .filter_map(move |&(seat, pid)| {
                 (pid.is_valid()
                     && Some(pid) != self.local_player_id
-                    && !self.remote_players.get(&pid).is_some_and(newer_pose))
+                    && !self
+                        .remote_players
+                        .get(&pid)
+                        .is_some_and(|peer| {
+                            self.awaiting_returning_pose(pid, peer) || newer_pose(peer)
+                        }))
                 .then_some(seat)
             });
         let arrivals = self
@@ -4572,6 +4583,65 @@ mod tests {
         assert_eq!(other_seats(&c, NetEntityId(19)), [0]);
         c.copy_world_vehicles(&mut out);
         assert!(out[0].1.seat_occupants.is_empty());
+    }
+
+    #[test]
+    fn bucket_rejoin_ignores_unseen_pre_leave_car_seat_before_first_new_pose() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        // Peer 2 was seated in car 19 at tick 100 before hopping routing buckets.
+        c.handle_packet(seat_peer_packet(100, 2, 1, 0), now, 0, &mut ev);
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "routing_bucket".into(),
+            },
+            now,
+            10,
+            &mut ev,
+        );
+        c.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Returning".into(),
+                    ped_model: 123,
+                },
+            },
+            now,
+            20,
+            &mut ev,
+        );
+        // Unseen pre-leave car snapshot at tick 101 arrives after PlayerJoin but before
+        // Peer 2's first fresh pose. Peer 3's seat stays valid, Peer 2 must not claim seat 0.
+        let car = VehicleState {
+            net_id: id,
+            owner: PlayerId(2),
+            seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(101, vec![car.clone()]), now, 40, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        let mut out = Vec::new();
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out[0].1.seat_occupants, [(1, PlayerId(3))]);
+
+        // Once Peer 2's fresh on-foot pose (103) arrives, car 101 stays filtered.
+        c.handle_packet(seat_peer_packet(103, 2, 2, -1), now, 80, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out[0].1.seat_occupants, [(1, PlayerId(3))]);
+
+        // A genuinely fresh car snapshot at tick 104 confirming Peer 2 in seat 0 is accepted.
+        c.handle_packet(vehicle_update(104, vec![car]), now, 120, &mut ev);
+        assert_eq!(other_seats(&c, id), [0, 1]);
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(
+            out[0].1.seat_occupants,
+            [(0, PlayerId(2)), (1, PlayerId(3))]
+        );
     }
 
     #[test]

@@ -80,6 +80,7 @@ local function refresh(veh)
     veh.pos = live and live.pos
     veh.seats = {}
     if live then
+        veh.seenLive = true
         veh.bucket = live.bucket
         for seat, pid in pairs(live.seats) do
             if GetPlayerRoutingBucket(pid) == live.bucket then veh.seats[seat] = pid end
@@ -95,7 +96,7 @@ local function personalVehicle(playerId)
 end
 
 local function publishSeats()
-    if not next(vehiclesById) then return end
+    if not next(vehiclesById) and not next(committed) then return end
     local revision = GetVehicleSeatRevision()
     if lastRevision == revision then return end
     local current = {}
@@ -110,9 +111,15 @@ local function publishSeats()
             end
         end
     end
-    for pid in pairs(committed) do
+    for pid, old in pairs(committed) do
         if not current[pid] then
             SetStateBag("player:" .. tostring(pid), "vehicle:seat", -1, true)
+            local veh = vehiclesById[old.netId]
+            if veh then
+                tellVehicleWorld(veh, "cta:vehicles:seatChanged", old.netId, pid, -1)
+            else
+                TriggerClientEvent("cta:vehicles:seatChanged", pid, old.netId, pid, -1)
+            end
         end
     end
     committed = current
@@ -135,7 +142,22 @@ local function canRequest(pid, veh)
     return nil, live.seats
 end
 
+local despawnVehicle
+
+local function pruneRemovedVehicles()
+    local gone = {}
+    for id, veh in pairs(vehiclesById) do
+        if veh.seenLive and not refresh(veh) then
+            gone[#gone + 1] = id
+        end
+    end
+    for i = 1, #gone do
+        despawnVehicle(gone[i], "server_removed", true)
+    end
+end
+
 OnTick(function(dt)
+    pruneRemovedVehicles()
     publishSeats()
     for pid, pending in pairs(requests) do
         local veh = vehiclesById[pending.netId]
@@ -151,13 +173,15 @@ OnTick(function(dt)
     end
 end)
 
-local function despawnVehicle(netId, reason)
+despawnVehicle = function(netId, reason, alreadyGone)
     local veh = vehiclesById[netId]
     if not veh then
         return false
     end
 
-    refresh(veh)
+    if not alreadyGone then
+        refresh(veh)
+    end
     for pid, pending in pairs(requests) do
         if pending.netId == netId then cancelRequest(pid, "vehicle removed") end
     end
@@ -181,7 +205,7 @@ local function despawnVehicle(netId, reason)
     SetStateBag(entityBag, "vehicle:locked", nil, true)
     SetStateBag(entityBag, "vehicle:model", nil, true)
 
-    if veh.serverEntityNetId and veh.serverEntityNetId > 0 and type(DeleteServerVehicle) == "function" then
+    if not alreadyGone and veh.serverEntityNetId and veh.serverEntityNetId > 0 and type(DeleteServerVehicle) == "function" then
         pcall(DeleteServerVehicle, veh.serverEntityNetId)
     end
 
