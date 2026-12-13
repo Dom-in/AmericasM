@@ -1559,5 +1559,71 @@ fn o02_world_update_surfaces_offline_partial_and_unsupported_honestly() {
     );
 }
 
+#[test]
+fn o05_docker_compose_recipes_preserve_bundled_resources_and_document_custom_mount() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+
+    let deploy_compose = std::fs::read_to_string(repo_root.join("deploy/docker/docker-compose.yml"))
+        .expect("read deploy/docker/docker-compose.yml");
+    let deploy_dockerfile = std::fs::read_to_string(repo_root.join("deploy/docker/Dockerfile"))
+        .expect("read deploy/docker/Dockerfile");
+    let custom_compose_path = repo_root.join("deploy/docker/docker-compose.custom-resources.yml");
+    let legacy_compose = std::fs::read_to_string(repo_root.join("docker/docker-compose.yml"))
+        .expect("read docker/docker-compose.yml");
+
+    // 1. Default deploy/docker/docker-compose.yml must NEVER overlay /opt/americasm/resources with a host bind mount.
+    assert!(
+        !deploy_compose.contains(":/opt/americasm/resources"),
+        "default deploy/docker/docker-compose.yml must not mount over bundled /opt/americasm/resources"
+    );
+    assert!(
+        deploy_compose.contains("\"/opt/americasm/resources\""),
+        "default deploy/docker/docker-compose.yml must pass --resources-dir /opt/americasm/resources"
+    );
+    assert!(
+        deploy_compose.contains("americasm_data:/data"),
+        "default deploy/docker/docker-compose.yml must use named persistent volume for UID 10001 ownership"
+    );
+    assert!(
+        deploy_compose.contains("127.0.0.1:${WEBPANEL_PORT:-40120}:"),
+        "default deploy/docker/docker-compose.yml must keep web panel loopback-bound"
+    );
+
+    // 2. Explicit custom pack override must exist and mount to a distinct path without masking bundled resources.
+    assert!(
+        custom_compose_path.exists(),
+        "deploy/docker/docker-compose.custom-resources.yml must exist for explicit custom pack mounts"
+    );
+    let custom_compose =
+        std::fs::read_to_string(&custom_compose_path).expect("read custom-resources compose");
+    assert!(
+        custom_compose.contains("${CUSTOM_RESOURCES_DIR:?")
+            && custom_compose.contains(":/opt/americasm/custom-resources:ro")
+            && custom_compose.contains("/opt/americasm/custom-resources"),
+        "custom-resources compose must require CUSTOM_RESOURCES_DIR and mount to /opt/americasm/custom-resources:ro"
+    );
+
+    // 3. deploy/docker/Dockerfile must bundle resources and include preflight ownership/resources validation.
+    assert!(deploy_dockerfile.contains("COPY --chown=10001:10001 resources/ /opt/americasm/resources/"));
+    assert!(deploy_dockerfile.contains("HEALTHCHECK"));
+    assert!(
+        deploy_dockerfile.contains("americasm-entrypoint.sh"),
+        "deploy/docker/Dockerfile must run startup preflight entrypoint"
+    );
+
+    // 4. docker/docker-compose.yml must keep bundled /var/lib/americasm/resources unmasked,
+    //    persist server_data, bind webpanel on loopback, and document custom pack mounting.
+    assert!(!legacy_compose.contains(":/var/lib/americasm/resources"));
+    assert!(legacy_compose.contains("server_data:/var/lib/americasm/data"));
+    assert!(legacy_compose.contains("127.0.0.1:30140:30140/tcp"));
+    assert!(
+        legacy_compose.contains("CUSTOM_RESOURCES_DIR"),
+        "docker/docker-compose.yml must document custom resource pack mounting"
+    );
+}
+
 #[path = "panel/roles.rs"]
 mod roles;

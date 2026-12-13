@@ -1,7 +1,12 @@
 # AmericasM V3 Production Docker Compose Stack
 # Usage:
-#   Default (SQLite WAL): docker compose up -d
-#   With PostgreSQL 16:   docker compose --profile postgres up -d
+#   Default (SQLite WAL + bundled resource pack):
+#     docker compose up -d
+#   With PostgreSQL 16:
+#     docker compose --profile postgres up -d
+#   With a custom host resource pack (never masks bundled /opt/americasm/resources):
+#     CUSTOM_RESOURCES_DIR=/path/to/my-resources docker compose \
+#       -f docker-compose.yml -f docker-compose.custom-resources.yml up -d
 
 services:
   americasm-server:
@@ -36,13 +41,19 @@ services:
       LARP_ADMIN_API_TOKEN: "${LARP_ADMIN_API_TOKEN:-}"
       LARP_RCON_PASSWORD: "${LARP_RCON_PASSWORD:-}"
       AMERICASM_DATABASE_URL: "${AMERICASM_DATABASE_URL:-}"
+      # Optional explicit HTTPS reverse-proxy origin allowlist & trusted proxy peer IPs (comma-separated).
+      # Leave empty to enforce strict loopback-only browser origins.
+      AMERICASM_ADMIN_ALLOWED_ORIGINS: "${AMERICASM_ADMIN_ALLOWED_ORIGINS:-}"
+      AMERICASM_ADMIN_TRUSTED_PROXIES: "${AMERICASM_ADMIN_TRUSTED_PROXIES:-}"
     ports:
       - "${GAME_PORT:-30120}:30120/udp"
       - "${ASSET_PORT:-30122}:${ASSET_PORT:-30122}/tcp"
       - "127.0.0.1:${WEBPANEL_PORT:-40120}:${WEBPANEL_PORT:-40120}/tcp"
     volumes:
-      - ./resources:/opt/americasm/resources:ro
-      - ./data:/data
+      # Named volume preserves UID 10001:10001 ownership and SQLite/config across container recreations.
+      # Bundled resources remain unmasked at /opt/americasm/resources; use docker-compose.custom-resources.yml
+      # for a user-supplied pack.
+      - americasm_data:/data
     read_only: true
     tmpfs:
       - /tmp
@@ -71,4 +82,5 @@ services:
       retries: 5
 
 volumes:
+  americasm_data:
   postgres_data:

@@ -25,12 +25,41 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 americasm \
     && useradd --uid 10001 --gid 10001 --home-dir /data --create-home --shell /usr/sbin/nologin americasm \
-    && mkdir -p /data /opt/americasm/resources \
+    && mkdir -p /data /opt/americasm/resources /opt/americasm/custom-resources \
     && chown -R 10001:10001 /data /opt/americasm
 
 COPY --from=builder /src/target/release/americasm-server /usr/local/bin/americasm-server
 COPY --chown=10001:10001 resources/ /opt/americasm/resources/
 COPY --chown=10001:10001 server.example.toml /opt/americasm/server.example.toml
+
+# Startup preflight validates /data ownership/writability and detects accidentally empty resource mounts.
+RUN cat <<'EOF' >/usr/local/bin/americasm-entrypoint.sh
+#!/bin/sh
+set -eu
+if [ ! -d /data ] || [ ! -w /data ]; then
+    echo "ERROR: /data is not writable by uid $(id -u). Use a named Docker volume (americasm_data:/data) or chown host directory to 10001:10001." >&2
+    exit 1
+fi
+res_dir="/opt/americasm/resources"
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--resources-dir" ]; then
+        res_dir="$arg"
+        break
+    fi
+    prev="$arg"
+done
+if [ ! -d "$res_dir" ] || [ ! -r "$res_dir" ]; then
+    echo "ERROR: resources directory '$res_dir' does not exist or is unreadable." >&2
+    exit 1
+fi
+if [ "$res_dir" = "/opt/americasm/resources" ] && [ -z "$(ls -A "$res_dir" 2>/dev/null)" ]; then
+    echo "ERROR: bundled /opt/americasm/resources appears empty (check for an empty host bind mount masking the image pack)." >&2
+    exit 1
+fi
+exec /usr/local/bin/americasm-server "$@"
+EOF
+RUN chmod 0755 /usr/local/bin/americasm-entrypoint.sh
 
 WORKDIR /data
 VOLUME ["/data"]
@@ -45,7 +74,7 @@ EXPOSE 30120/udp 30122/tcp 40120/tcp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${WEBPANEL_PORT:-40120}/health" >/dev/null 2>&1' || exit 1
 
-ENTRYPOINT ["/usr/local/bin/americasm-server"]
+ENTRYPOINT ["/usr/local/bin/americasm-entrypoint.sh"]
 CMD [ \
     "--config", "/data/server.toml", \
     "--bind", "0.0.0.0:30120", \
