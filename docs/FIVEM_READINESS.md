@@ -23,6 +23,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | Admin panel (txAdmin-like) | Works | Built-in web panel: players, kick, ban / unban, whitelist, announcements, live console, logs, resource start / stop / restart, resource monitor, presets, loading screen editor. |
 | NUI | Works | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, `SetNuiFocusKeepInput`. FiveM-style pages (`fetch("https://<resource>/cb")`, `GetParentResourceName()`) work through one script include. Any visual style is allowed in your own pages. |
 | Key bindings | Works | `RegisterKeyMapping` (`+cmd` / `-cmd`), saved per player, rebindable in F8. |
+| Controls (`IsControlPressed`) | Partial | `IsControlPressed` / `JustPressed` / `JustReleased` / `Released` with FiveM control ids, the `IsDisabledControl*` reads, `GetControlNormal`, `DisableControlAction`, `EnableControlAction`, `DisableAllControlActions`, `IsUsingKeyboard`, `IsInputDisabled`, `GetFrameTime`, `GetFrameCount`, plus `GetDistanceBetweenCoords`, `Vdist`, `Vdist2`, `GetHeadingFromVector_2d`. Mouse look and stick axes read 0. See [Controls](#controls). |
 | Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor` and `DrawMarker`. See [Player looks](#player-looks) and [Markers](#markers) for what they map to. |
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
@@ -190,6 +191,19 @@ Players can check that custom content loading works on their machine with F8 `st
 Player data is stored in the built-in database. Framework add-ons that keep their own tables in MySQL run through `americasm-mysql` (see [MySQL](#mysql)).
 
 The bridge checks itself on start; run `exports["americasm-compat-framework"]:SelfTest()` from a server script to see the result.
+
+---
+
+## Controls
+
+Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or LB on a pad), `IsControlPressed(0, 21)` is Shift (or A). The ids and their keys follow FiveM's default bindings; the full list is in [FIVEM_CONTROLS.md](FIVEM_CONTROLS.md). The older `IsControlJustPressed("E")` still works.
+
+- Scripts run 20 times a second. Presses are collected every game frame, so a tap between two script ticks is still seen once by `IsControlJustPressed`, and `IsControlPressed` is true for that tick.
+- Input is ignored while chat, the F8 console, a focused NUI or photo mode has it, as in FiveM. A key still held when that closes counts again only after it is let go.
+- `DisableControlAction` lasts one script tick: call it every tick, as in FiveM. The control's keys, mouse buttons and pad buttons are hidden from the game too, so `DisableControlAction(0, 24, true)` stops shooting with the left mouse button. Hiding works per key: every game action on that key is blocked, not just the one control. `DisableAllControlActions` hides every key except Esc (disable 200 to hide Esc as well); `EnableControlAction` keeps a control's keys working. Mouse movement (camera look) cannot be hidden.
+- Mouse look and stick axes (`GetControlNormal(0, 1)`, `(0, 2)`, left stick) read 0. The keyboard movement axes (30, 31 and the like) read -1, 0 or 1 from their keys.
+- Controls read FiveM's default keys, not the keys set in the game's own menu.
+- `GetFrameTime()` is the time between script ticks (about 0.05 s), which is what scripts that scale their movement per loop need.
 
 ---
 

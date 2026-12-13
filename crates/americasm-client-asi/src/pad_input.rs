@@ -637,6 +637,9 @@ fn on_reading(state: &mut PadState) {
     let pause_up = PAUSE_UP.load(Ordering::Relaxed);
     let first = PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed);
     let settings = crate::settings_mouse::current();
+    // Never let script `DisableControlAction` / `DisableAllControlActions` block pad navigation
+    // inside the pause menu, map, or settings screens.
+    script_reading(state, now, !(pause_up || map_open || settings.is_some()));
     let Ok(mut taps) = TAPS.lock() else { return };
     if !pause_up && !map_open && settings.is_none() {
         taps.clear();
@@ -1310,6 +1313,80 @@ fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3], u32)> {
     out
 }
 
+// --- Script controls (`IsControlPressed`, `DisableControlAction`) ---------------------------
+
+/// The player's own pad buttons and triggers at the last reading, before anything is added.
+static SCRIPT_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_LT: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_RT: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_READ_AT: AtomicU64 = AtomicU64::new(0);
+/// Buttons and triggers client scripts disable, hidden from the game until `BLOCK_UNTIL`.
+static BLOCK_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static BLOCK_LT: AtomicBool = AtomicBool::new(false);
+static BLOCK_RT: AtomicBool = AtomicBool::new(false);
+static BLOCK_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// A pad reading older than this is not the player's pad any more (unplugged, hook off).
+const SCRIPT_READING_MAX_AGE_MS: u64 = 500;
+/// How long a block set holds without being published again.
+const BLOCK_HOLD_MS: u64 = 500;
+
+/// Records the reading for scripts, then hides the buttons scripts disabled when `apply_blocks`
+/// is true (suppressed while pause/map/settings own the pad so scripts cannot soft-lock menus).
+fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
+    SCRIPT_BUTTONS.store(state.buttons, Ordering::Relaxed);
+    SCRIPT_LT.store(state.axes[AXIS_LT].to_bits(), Ordering::Relaxed);
+    SCRIPT_RT.store(state.axes[AXIS_RT].to_bits(), Ordering::Relaxed);
+    SCRIPT_READ_AT.store(now.max(1), Ordering::Relaxed);
+    if apply_blocks && now < BLOCK_UNTIL.load(Ordering::Acquire) {
+        apply_script_block(
+            state,
+            BLOCK_BUTTONS.load(Ordering::Relaxed),
+            BLOCK_LT.load(Ordering::Relaxed),
+            BLOCK_RT.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Clears the blocked buttons and zeroes the blocked triggers of a reading.
+pub fn apply_script_block(state: &mut PadState, buttons: u32, lt: bool, rt: bool) {
+    state.buttons &= !buttons;
+    if lt {
+        state.axes[AXIS_LT] = 0.0;
+    }
+    if rt {
+        state.axes[AXIS_RT] = 0.0;
+    }
+}
+
+/// The player's pad for scripts: buttons and the two triggers (zero without a recent reading).
+pub fn script_pad() -> (u32, [f32; 2]) {
+    let at = SCRIPT_READ_AT.load(Ordering::Relaxed);
+    if at == 0 || now_ms().saturating_sub(at) > SCRIPT_READING_MAX_AGE_MS {
+        return (0, [0.0; 2]);
+    }
+    (
+        SCRIPT_BUTTONS.load(Ordering::Relaxed),
+        [
+            f32::from_bits(SCRIPT_LT.load(Ordering::Relaxed)),
+            f32::from_bits(SCRIPT_RT.load(Ordering::Relaxed)),
+        ],
+    )
+}
+
+/// Runtime tick: the pad buttons and triggers scripts disabled, hidden from the game for
+/// [`BLOCK_HOLD_MS`] unless published again.
+pub fn set_script_block(buttons: u32, lt: bool, rt: bool) {
+    BLOCK_BUTTONS.store(buttons, Ordering::Relaxed);
+    BLOCK_LT.store(lt, Ordering::Relaxed);
+    BLOCK_RT.store(rt, Ordering::Relaxed);
+    let until = if buttons == 0 && !lt && !rt {
+        0
+    } else {
+        now_ms() + BLOCK_HOLD_MS
+    };
+    BLOCK_UNTIL.store(until, Ordering::Release);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,6 +1552,43 @@ mod tests {
             resolve_verdict_wait(VERDICT_PRESS, 0),
             VerdictDecision::Press
         );
+    }
+
+    #[test]
+    fn script_blocks_clear_buttons_and_triggers() {
+        let mut s = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.1, 0.2, 0.0, 0.0],
+        };
+        apply_script_block(&mut s, 0x0800, false, true);
+        assert_eq!(s.buttons, BTN_A);
+        assert_eq!(s.axes[AXIS_LT], 0.8);
+        assert_eq!(s.axes[AXIS_RT], 0.0);
+        assert_eq!(s.axes[AXIS_LX], 0.1);
+    }
+
+    #[test]
+    fn script_reading_skips_blocks_when_menu_owns_pad() {
+        let now = now_ms();
+        set_script_block(BTN_A | 0x0800, true, true);
+        let mut menu_state = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.0, 0.0, 0.0, 0.0],
+        };
+        script_reading(&mut menu_state, now, false);
+        assert_eq!(menu_state.buttons, BTN_A | 0x0800);
+        assert_eq!(menu_state.axes[AXIS_LT], 0.8);
+        assert_eq!(menu_state.axes[AXIS_RT], 0.9);
+
+        let mut play_state = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.0, 0.0, 0.0, 0.0],
+        };
+        script_reading(&mut play_state, now, true);
+        assert_eq!(play_state.buttons, 0);
+        assert_eq!(play_state.axes[AXIS_LT], 0.0);
+        assert_eq!(play_state.axes[AXIS_RT], 0.0);
+        set_script_block(0, false, false);
     }
 
     #[test]

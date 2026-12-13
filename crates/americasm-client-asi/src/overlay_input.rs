@@ -1480,6 +1480,9 @@ unsafe extern "system" fn overlay_wndproc(
     if consumed {
         return 0;
     }
+    if msg == WM_MOUSEWHEEL {
+        crate::script_controls::on_wheel(unpack_wheel_delta(wparam));
+    }
     if orig != 0 {
         // SAFETY: forwarding unhandled message to the original window procedure.
         let proc_fn: unsafe extern "system" fn(*mut core::ffi::c_void, u32, usize, isize) -> isize =

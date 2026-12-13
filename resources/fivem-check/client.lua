@@ -29,3 +29,31 @@ RegisterCommand('fivemlook', function()
     SetPedComponentVariation(PlayerPedId(), 4, 2, 0, 0)
     print('[fivem-check] client look change sent (top 5, pants 2)')
 end, true)
+
+-- Controls, FiveM style: E (38) prints once per press; holding Q (44) blocks cover for the
+-- game while it is held (the script still sees Q through IsDisabledControlPressed).
+CreateThread(function()
+    local blocking = false
+    while true do
+        if IsControlJustPressed(0, 38) then
+            print('[fivem-check] E pressed')
+        end
+        if IsDisabledControlPressed(0, 44) then
+            DisableControlAction(0, 44, true)
+            if not blocking then
+                blocking = true
+                print('[fivem-check] Q held: cover blocked')
+            end
+        elseif blocking then
+            blocking = false
+            print('[fivem-check] Q released: cover back')
+        end
+        if IsControlJustPressed(0, 47) then
+            local c = GetEntityCoords(PlayerPedId())
+            print(('[fivem-check] G: %.1f m from the origin, heading to it %.0f, frame time %.3f s, timer %d'):format(
+                GetDistanceBetweenCoords(c.x, c.y, c.z, 0.0, 0.0, c.z, false),
+                GetHeadingFromVector_2d(-c.x, -c.y), GetFrameTime(), GetGameTimer()))
+        end
+        Wait(0)
+    end
+end)

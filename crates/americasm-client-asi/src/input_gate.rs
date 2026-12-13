@@ -7,7 +7,8 @@
 //! and typed chat text walks the ped or opens the pause menu. This module points the host
 //! executable's `GetAsyncKeyState` import at a filter that reports keyboard keys up while UI owns
 //! the keyboard, and for a short grace after, so the Esc or Enter that closes chat does not also
-//! reach the game. Mouse buttons always pass.
+//! reach the game. Mouse buttons always pass. Keys of controls client scripts disable with
+//! `DisableControlAction` are reported up too, mouse buttons included ([`set_script_blocked`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -75,6 +76,38 @@ pub const fn is_mouse_vk(vk: i32) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
 }
 
+/// Keys (mouse buttons included) client scripts disable with `DisableControlAction`, bit `vk`,
+/// hidden from the game until [`SCRIPT_BLOCK_UNTIL_MS`].
+static SCRIPT_BLOCKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SCRIPT_BLOCK_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// `GetAsyncKeyState` polls answered "up" for a script-disabled control (diagnostics).
+pub static ASYNC_KEYS_SCRIPT_BLOCKED: AtomicU64 = AtomicU64::new(0);
+/// How long a published set holds without being published again.
+const SCRIPT_BLOCK_HOLD_MS: u64 = 500;
+
+/// Runtime tick: the keys client scripts disabled this script tick (bit `vk`). Our own polls go
+/// through our own import, so scripts still read them (`IsDisabledControlPressed`).
+pub fn set_script_blocked(vks: [u64; 4]) {
+    for (slot, v) in SCRIPT_BLOCKED.iter().zip(vks) {
+        slot.store(v, Ordering::Relaxed);
+    }
+    let until = if vks.iter().all(|v| *v == 0) {
+        0
+    } else {
+        now_ms() + SCRIPT_BLOCK_HOLD_MS
+    };
+    SCRIPT_BLOCK_UNTIL_MS.store(until, Ordering::Release);
+}
+
+fn script_blocks(vk: i32) -> bool {
+    let Ok(vk) = usize::try_from(vk) else {
+        return false;
+    };
+    vk < 256
+        && now_ms() < SCRIPT_BLOCK_UNTIL_MS.load(Ordering::Acquire)
+        && SCRIPT_BLOCKED[vk / 64].load(Ordering::Relaxed) & (1 << (vk % 64)) != 0
+}
+
 unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
     let orig = ORIG_GET_ASYNC_KEY_STATE.load(Ordering::Acquire);
     if orig == 0 {
@@ -88,6 +121,10 @@ unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
         )
     {
         ASYNC_KEYS_GATED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    if script_blocks(vk) {
+        ASYNC_KEYS_SCRIPT_BLOCKED.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
     // SAFETY: `orig` is the import-table target this hook replaced, same signature.
@@ -216,6 +253,15 @@ mod tests {
         assert!(keys_hidden(false, 1_000, 1_000));
         assert!(keys_hidden(false, 1_000, 1_000 + RELEASE_GRACE_MS - 1));
         assert!(!keys_hidden(false, 1_000, 1_000 + RELEASE_GRACE_MS));
+    }
+
+    #[test]
+    fn script_blocked_keys_hold_until_published_empty() {
+        set_script_blocked([0, 1 << (0x51 - 64), 0, 0]);
+        assert!(script_blocks(0x51));
+        assert!(!script_blocks(0x45) && !script_blocks(-1) && !script_blocks(300));
+        set_script_blocked([0; 4]);
+        assert!(!script_blocks(0x51));
     }
 
     #[test]
