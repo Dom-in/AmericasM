@@ -8,6 +8,9 @@
 
 pub mod alerts;
 pub mod catalog;
+pub mod media;
+pub mod news;
+pub mod preflight;
 pub mod refresh;
 
 use std::cmp::Ordering;

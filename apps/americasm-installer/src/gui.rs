@@ -128,6 +128,8 @@ const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
 
 #[path = "cover.rs"]
 mod cover;
+#[path = "launcher/mod.rs"]
+mod launcher;
 
 const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
 const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
@@ -5922,7 +5924,11 @@ impl HubWindowState {
 
 /// Opens Quick Play: Internet and LAN servers with live ping, favorites, recent servers and direct connect.
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
-    let appdata_from_env = AppDataLayout::resolve();
+    launcher::run(target_override)
+}
+
+#[allow(dead_code)]
+fn run_quick_play_hub_gdi(target_override: Option<PathBuf>) -> Result<()> {    let appdata_from_env = AppDataLayout::resolve();
     let target_dir = target_override
         .or_else(|| {
             appdata_from_env
