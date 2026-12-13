@@ -454,6 +454,8 @@ impl LiveAudioEngine {
                         .iter()
                         .map(|&s| f32::from(s) * (1.0 / 32768.0)),
                 );
+                self.energy_vad
+                    .set_energy_threshold(crate::tuning::open_mic_level());
                 let should_tx =
                     self.ptt_active || self.energy_vad.is_voice_active(&self.tx_f32_scratch);
                 if !should_tx {

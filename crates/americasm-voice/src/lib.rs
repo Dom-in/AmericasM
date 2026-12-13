@@ -17,6 +17,7 @@ pub mod jitter;
 pub mod opus;
 pub mod ring;
 pub mod spatial;
+pub mod tuning;
 pub mod wasapi;
 
 use thiserror::Error;
@@ -46,7 +47,7 @@ pub use spatial::{
     ListenerPose, RADIO_GAIN, SpatialMix, accumulate_stereo_mix_f32, apply_stereo_mix,
     compute_spatial_mix, finalize_stereo_mix_i16, inverse_distance_gain,
 };
-pub use wasapi::{AudioBackendMode, AudioStreamState, WasapiBackend};
+pub use wasapi::{AudioBackendMode, AudioStreamState, WasapiBackend, device_names};
 
 /// Errors returned by voice encoding, decoding, or framing.
 #[derive(Debug, Error, Eq, PartialEq)]
