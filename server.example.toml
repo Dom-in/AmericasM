@@ -161,6 +161,10 @@ allow_http_resources = []
 # Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
 
+# Resources allowed to run C# (compiled .dll server scripts). .NET code is not sandboxed: it can
+# do anything the server process can, so list only resources you trust. Needs .NET 8.
+allow_csharp_resources = []
+
 # Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
 # (story characters, police, gangs, locals, workers) as well as the four player bodies.
 # false = the four player bodies only.

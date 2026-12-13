@@ -203,3 +203,14 @@ The server writes the file to `backup_dir` (default `backups` next to the databa
 
 If you use PostgreSQL (section 9), back it up separately with `pg_dump`. The server reads core data
 from PostgreSQL at startup and replaces the local copy.
+
+## 11. C# resources
+
+Resources can include C# server scripts (compiled `.dll` files) that run on .NET 8. .NET code is not sandboxed: it runs with the server's own permissions. The server runs C# only for the resources you list:
+
+```toml
+[capabilities]
+allow_csharp_resources = ["bank"]
+```
+
+The host needs the .NET 8 runtime, and `americasm-server` needs the `dotnet` folder from the release package next to it. A resource that has C# but is not on the list does not start. The panel upload refuses `.dll` files, so copy C# resources to the server yourself. For writing them, see [CSHARP.md](CSHARP.md).

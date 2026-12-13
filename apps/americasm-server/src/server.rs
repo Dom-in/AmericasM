@@ -3033,6 +3033,10 @@ impl Server {
                 ),
             });
         }
+        resource_mgr.set_csharp_resources(
+            &config.allow_csharp_resources,
+            americasm_script_cs::default_runtime_dir(),
+        );
         for (k, v) in &config.convars {
             let _ =
                 resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerOnly);

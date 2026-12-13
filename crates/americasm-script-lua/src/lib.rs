@@ -1043,9 +1043,78 @@ impl BridgeState {
         }
         Ok(())
     }
+
+    /// Removes every resource-owned registration, handle, ACE grant, and queued host mutation
+    /// emitted by `name` (leaving diagnostic logs intact) so a failed load leaves zero side effects.
+    fn purge_resource_pending_ops(&mut self, name: &str) {
+        self.resource_caps.remove(name);
+        self.blips.retain(|_, owner| owner.as_ref() != name);
+        self.world_markers.retain(|_, owner| owner.as_ref() != name);
+        self.world_texts.retain(|_, owner| owner.as_ref() != name);
+        self.kvp_find_handles.clear_resource(name);
+        self.commands.retain(|(res, _, _)| res.as_ref() != name);
+        self.key_mappings
+            .retain(|(res, _, _, _, _)| res.as_ref() != name);
+        self.settings_tabs.retain(|(res, _), _| res.as_ref() != name);
+        self.settings_tab_ops.retain(|(res, _)| res.as_ref() != name);
+        self.bag_writes
+            .retain(|(res, _, _, _, _)| res.as_ref() != name);
+        self.convar_writes
+            .retain(|(res, _, _, _)| res.as_ref() != name);
+        self.blip_ops.retain(|op| match op {
+            BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.marker_ops.retain(|op| match op {
+            MarkerOp::Add { resource, .. } | MarkerOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.world_text_ops.retain(|op| match op {
+            WorldTextOp::Add { resource, .. } | WorldTextOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.client_world_ops
+            .retain(|(res, _)| res.as_ref() != name);
+        self.hud_notices.retain(|(res, _, _)| res.as_ref() != name);
+        self.routing_bucket_ops
+            .retain(|(res, _)| res.as_ref() != name);
+        self.world_ops.retain(|(res, _)| res.as_ref() != name);
+        self.ace_ops.retain(|op| match op {
+            AceOp::AddAce { resource, .. }
+            | AceOp::RemoveAce { resource, .. }
+            | AceOp::AddPrincipal { resource, .. }
+            | AceOp::RemovePrincipal { resource, .. } => resource.as_ref() != name,
+        });
+        self.server_callback_regs
+            .retain(|(res, _)| res.as_ref() != name);
+        self.nui_callback_regs
+            .retain(|(res, _)| res.as_ref() != name);
+        self.nui_messages.retain(|(res, _)| res.as_ref() != name);
+        self.nui_focus_ops
+            .retain(|(res, _, _)| res.as_ref() != name);
+        self.nui_keep_input_ops
+            .retain(|(res, _)| res.as_ref() != name);
+        self.bag_watcher_ops.retain(|op| match op {
+            BagWatcherOp::Add { resource, .. } | BagWatcherOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.outbound_events.retain(|ev| match ev {
+            OutboundEvent::Server { resource, .. }
+            | OutboundEvent::Client { resource, .. }
+            | OutboundEvent::Local { resource, .. } => resource != name,
+        });
+        let _ = self.ace_engine.lock_recover().revoke_resource(name);
+    }
 }
 
 struct ResourceVm {
+    /// What the [`AssemblyLoader`] keeps for the resource's assemblies; first, so it goes before
+    /// the Lua state it uses.
+    assemblies: Option<Box<dyn std::any::Any + Send>>,
     name: String,
     lua: Lua,
     watchdog: Arc<WatchdogState>,
@@ -1158,8 +1227,25 @@ impl ResourceVm {
 type SharedVmMap = Arc<Mutex<BTreeMap<String, Arc<Mutex<ResourceVm>>>>>;
 
 /// Sandboxed Lua 5.4 multi-resource runtime implementing [`ScriptRuntime`].
+/// Runs the compiled .NET assemblies (`.dll`) a server resource lists among its scripts, over
+/// the resource's own Lua state: what they call is its Lua API. Set with
+/// [`LuaScriptRuntime::set_assembly_loader`]; without one, a resource listing assemblies does
+/// not start.
+pub trait AssemblyLoader: Send + Sync {
+    /// Loads `dlls` (in order) for `resource` confined to `root_dir`; what it returns is kept
+    /// until the resource stops.
+    fn load(
+        &self,
+        resource: &str,
+        root_dir: &std::path::Path,
+        lua: &Lua,
+        dlls: &[std::path::PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String>;
+}
+
 pub struct LuaScriptRuntime {
     side: ScriptSide,
+    assembly_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
     vms: SharedVmMap,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
@@ -1176,6 +1262,7 @@ impl LuaScriptRuntime {
     pub fn new(side: ScriptSide, config: LuaSandboxConfig) -> Self {
         Self {
             side,
+            assembly_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
             quarantined: Mutex::new(HashMap::new()),
@@ -1207,6 +1294,12 @@ impl LuaScriptRuntime {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Lets server resources list compiled assemblies (C#) as scripts, run by `loader`; `None`
+    /// (the default) refuses such resources.
+    pub fn set_assembly_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
+        self.assembly_loader = loader;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side `DbQuery` / `DbExecute`.
@@ -1254,6 +1347,7 @@ impl LuaScriptRuntime {
         let final_metrics = removed
             .map(|arc| {
                 let mut vm = arc.lock().expect("vm lock");
+                drop(vm.assemblies.take());
                 // Stop GC before dropping a quarantined VM so unguarded finalizers can never hang (`SEC-04`).
                 vm.lua.gc_stop();
                 vm.metrics_snapshot()
@@ -1326,7 +1420,10 @@ impl LuaScriptRuntime {
         self.typed_events.unregister_resource(name);
         let removed = self.vms.lock_recover().remove(name);
         if let Some(vm_arc) = removed {
-            vm_arc.lock().expect("vm lock").lua.gc_stop();
+            let mut vm = vm_arc.lock().expect("vm lock");
+            // The resource's assemblies stop before its Lua state goes.
+            drop(vm.assemblies.take());
+            vm.lua.gc_stop();
         } else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         }
@@ -7449,8 +7546,57 @@ impl ScriptRuntime for LuaScriptRuntime {
             }
         }
 
+        // Compiled assemblies (C#) run after the Lua scripts, over the same state.
+        let mut assemblies = None;
+        if self.side == ScriptSide::Server {
+            let dlls = res.server_assemblies()?;
+            if !dlls.is_empty() {
+                let loaded = match &self.assembly_loader {
+                    Some(loader) => {
+                        let _guard = watchdog.arm(Some(load_budget));
+                        loader.load(&name, &res.root_dir, &lua, &dlls)
+                    }
+                    None => Err(format!(
+                        "{} lists compiled assemblies (C#), which this server does not run",
+                        dlls.len()
+                    )),
+                };
+                match loaded {
+                    Ok(kept) => assemblies = Some(kept),
+                    Err(message) => {
+                        // Roll back every command, event, export, callback, ACE rule, and queued
+                        // side effect registered by `server/main.lua` before the `.dll` failed
+                        // (matching `5657575` transactional rollback; closes PR53-04).
+                        {
+                            let mut reg = local_reg.lock_recover();
+                            reg.net_events.clear();
+                            reg.event_handlers.clear();
+                            reg.total_event_handlers = 0;
+                            reg.command_handlers.clear();
+                            reg.exports.clear();
+                            reg.server_callbacks.clear();
+                            reg.nui_callbacks.clear();
+                            reg.tick_handlers.clear();
+                            reg.threads.clear();
+                        }
+                        {
+                            let mut br = self.bridge.lock_recover();
+                            br.purge_resource_pending_ops(&name);
+                            let _ = br.flush_to_host(host);
+                        }
+                        let _ = host.dispose_resource(&name);
+                        return Err(ScriptError::Runtime {
+                            resource: name,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+
         let memory_bytes = lua.used_memory();
         let vm = ResourceVm {
+            assemblies,
             name: name.clone(),
             lua,
             watchdog,
@@ -7481,8 +7627,13 @@ impl ScriptRuntime for LuaScriptRuntime {
         let Some(vm_arc) = removed else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         };
-        // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
-        vm_arc.lock().expect("vm lock").lua.gc_stop();
+        {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            // The resource's assemblies stop before its Lua state goes.
+            drop(vm.assemblies.take());
+            // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
+            vm.lua.gc_stop();
+        }
         let mut br = self.bridge.lock_recover();
         br.blips.retain(|_, owner| owner.as_ref() != name);
         br.world_markers.retain(|_, owner| owner.as_ref() != name);

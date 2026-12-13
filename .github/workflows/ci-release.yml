@@ -37,7 +37,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-win-x86_64
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build the C# runtime and its test fixture
+        run: |
+          dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
+          dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
       - name: Clippy & Test full workspace
+        env:
+          AMERICASM_CS_TESTS: "1"
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
@@ -74,6 +83,9 @@ jobs:
           Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
           Copy-Item "server.example.toml" "$dist\server.example.toml"
           Copy-Item -Recurse "resources" "$dist\resources"
+          # The C# runtime: americasm-server looks for it in dotnet\ beside itself.
+          New-Item -ItemType Directory -Force -Path "$dist\dotnet" | Out-Null
+          Copy-Item "target\dotnet\AmericasM.Runtime.*" "$dist\dotnet\"
           # Release signing with the repository secret AMERICASM_RELEASE_SIGNING_KEY_B64 (base64
           # of the americasm-sign key file). A tag build is a release: it must be signed, so it
           # fails without the secret. A manual run without it builds unsigned files only.
@@ -219,19 +231,29 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build the C# runtime and its test fixture
+        if: matrix.cross == false
+        run: |
+          dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
+          dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
       - name: Clippy & Test native targets
         if: matrix.cross == false
+        env:
+          AMERICASM_CS_TESTS: "1"
         run: |
           cargo clippy --locked --target ${{ matrix.target }} --all-targets \
             -p americasm-proto -p americasm-aob -p americasm-resources \
-            -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
+            -p americasm-scripting -p americasm-script-lua -p americasm-script-cs -p americasm-vfs \
             -p americasm-nui -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
             -- -D warnings
           cargo test --locked --target ${{ matrix.target }} \
             -p americasm-proto -p americasm-aob -p americasm-resources \
-            -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
+            -p americasm-scripting -p americasm-script-lua -p americasm-script-cs -p americasm-vfs \
             -p americasm-nui -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
@@ -257,6 +279,7 @@ jobs:
           cp "$T/americasm-server" "$T/americasm-webpanel" "$T/americasm-cli" "$T/americasm-diag" "$DIST/"
           cp server.example.toml "$DIST/"
           cp -r resources "$DIST/resources"
+          dotnet build dotnet/AmericasM.Runtime -c Release -o "$DIST/dotnet"
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

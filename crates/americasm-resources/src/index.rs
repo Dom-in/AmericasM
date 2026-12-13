@@ -59,6 +59,11 @@ pub struct IndexedFile {
     pub disk_path: PathBuf,
 }
 
+/// Whether a script path names a compiled .NET assembly (a C# resource's `.dll`).
+pub fn is_assembly(rel: &str) -> bool {
+    rel.len() > 4 && rel[rel.len() - 4..].eq_ignore_ascii_case(".dll")
+}
+
 /// Complete indexed resource bundle ready for Lua VM loading and BLAKE3 asset serving.
 #[derive(Clone, Debug)]
 pub struct ResourceBundle {
@@ -321,12 +326,27 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(self.manifest.scripts.server.iter())
+            .filter(|rel| !is_assembly(rel))
         {
             let bytes = self.read_verified_file(rel)?;
             let src = String::from_utf8(bytes).map_err(|_| {
                 ResourceError::InvalidManifest(format!("script '{rel}' is not valid UTF-8"))
             })?;
             out.push((rel.clone(), src));
+        }
+        Ok(out)
+    }
+
+    /// The compiled .NET assemblies (`.dll`) listed as server scripts, in order: checked against
+    /// their hashes, as their full paths for the host that runs them. Left out of
+    /// [`Self::load_server_script_sources`].
+    pub fn server_assemblies(&self) -> Result<Vec<PathBuf>, ResourceError> {
+        let mut out = Vec::new();
+        let server = &self.manifest.scripts.server;
+        for rel in server.iter().filter(|r| is_assembly(r)) {
+            self.read_verified_file(rel)?;
+            let (_, disk_path) = resolve_confined_path(&self.root_dir, rel)?;
+            out.push(disk_path);
         }
         Ok(out)
     }
