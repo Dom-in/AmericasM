@@ -280,7 +280,7 @@ const REMOTE_SHOT_CLIP_TOPUP: i32 = 9999;
 /// `0x0086_009A` sits in a driver's seat as `0x4_009A`.
 const VEH_SEAT_OCCUPANTS_OFF: usize = 0x84;
 /// The driver's seat index (`i8`) in the same seat component (`veh_get_driver_seat_index` reads it,
-/// rva 0x96C700; RE follow-up 11). The list index is not the seat: a Karin Sultan's driver is 2.
+/// rva 0x96C700; RE follow-up 11). Read from the same component base as the occupants.
 const VEH_SEAT_DRIVER_IDX_OFF: usize = 0x40;
 const VEH_SEAT_COUNT: usize = 16;
 /// Pool index bits of an entity handle; all ones means no entity.
@@ -9774,6 +9774,13 @@ pub fn seats_all_empty(seats: &[u32]) -> bool {
         .all(|&s| s & HANDLE_INDEX_MASK == HANDLE_INDEX_MASK)
 }
 
+// The seat getter returns components aligned to eight bytes. Clearing bit 3
+// shifts both fields back eight bytes on some cars. A Sultan then reported
+// its driver in slot 2 and its two rear passengers in slots 4 and 5.
+fn seat_component_address(component: *const u8) -> usize {
+    component.addr() & !0x7
+}
+
 /// The seat entries of `veh_ptr`, or `None` when its seat component cannot be read.
 ///
 /// # Safety
@@ -9790,7 +9797,7 @@ unsafe fn read_vehicle_seat_occupants(
     let veh_handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)?;
     type GetSeatsFn = unsafe extern "C" fn(u32) -> *const u8;
     let get_seats: GetSeatsFn = unsafe { std::mem::transmute(base + rva) };
-    let comp = untag_ptr(unsafe { get_seats(veh_handle) } as u64);
+    let comp = seat_component_address(unsafe { get_seats(veh_handle) });
     if !is_plausible_user_ptr(comp)
         || !is_readable_range(comp + VEH_SEAT_OCCUPANTS_OFF, VEH_SEAT_COUNT * 4)
     {
@@ -11897,7 +11904,7 @@ unsafe fn read_vehicle_driver_seat_index(
     let veh_handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)?;
     type GetSeatsFn = unsafe extern "C" fn(u32) -> *const u8;
     let get_seats: GetSeatsFn = unsafe { std::mem::transmute(base + rva) };
-    let comp = untag_ptr(unsafe { get_seats(veh_handle) } as u64);
+    let comp = seat_component_address(unsafe { get_seats(veh_handle) });
     if !is_plausible_user_ptr(comp) || !is_readable_range(comp + VEH_SEAT_DRIVER_IDX_OFF, 4) {
         return None;
     }
@@ -11957,8 +11964,8 @@ pub(crate) fn occupied_for_yield(
 }
 
 // An occupied vehicle has a stronger signal than a model guess. A driver
-// actually placed at the wheel has appeared at entry 0 or 2 on different
-// copies of the same model. Keep the mapping when the driver disconnects.
+// actually placed at the wheel establishes the reference for that car.
+// Keep the mapping when the driver disconnects.
 // The adjacent front passenger is 1. Leave other passengers in list order.
 fn observed_seat_number(idx: i8, driver: i8) -> i8 {
     if idx == driver {
@@ -11989,8 +11996,7 @@ fn seat_with_observed_driver(
 /// The local player's seat (`0` = driver) from a car's seat entries and the index of its driver's
 /// seat in them (`driver_idx`, read from the car).
 ///
-/// A list index is not a seat number: a Karin Sultan lists its driver at 2, so the player sat at
-/// the wheel as a "passenger" and the car could not be driven (14:05Z). The player drives when
+/// A list index alone cannot establish who sits at the wheel. The player drives when
 /// listed in the driver's seat, or when alone in the car (F takes the driver's seat whenever it
 /// is free; no passenger key is bound). Otherwise a passenger, never seat 0. Not listed yet
 /// (getting in or out): the driver's seat when nobody else is in, else a passenger seat, so a
@@ -15383,6 +15389,57 @@ mod layout_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn seat_component_preserves_eight_byte_alignment_for_driver_and_rear_passengers() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        static SEATS: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        unsafe extern "C" fn get_seats(_: u32) -> *const u8 {
+            SEATS.load(Ordering::Relaxed)
+        }
+        let base = get_seats as *const () as usize;
+        let cv = ResolvedCombatVehicleSync {
+            veh_comp_seats_get: Some(0),
+            ..Default::default()
+        };
+        let mut car = [0u8; 256];
+        let mut rider = [0u8; 256];
+        let driver_handle = 0x0106_0048;
+        let rider_handle = 0x0086_0000u32;
+        car[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4]
+            .copy_from_slice(&0x0044_002cu32.to_ne_bytes());
+        rider[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4]
+            .copy_from_slice(&rider_handle.to_ne_bytes());
+        let veh = car.as_ptr() as usize;
+        let ped = rider.as_ptr() as usize;
+        for offset in [0, 2] {
+            let mut store = AlignedSeatFixture(
+                [HANDLE_INDEX_MASK; VEH_SEAT_OCCUPANTS_OFF / 4 + VEH_SEAT_COUNT + 2],
+            );
+            let slots = &mut store.0[offset..];
+            SEATS.store(slots.as_mut_ptr().cast(), Ordering::Relaxed);
+            slots[VEH_SEAT_DRIVER_IDX_OFF / 4] = 0;
+            slots[VEH_SEAT_OCCUPANTS_OFF / 4] = seat_entry_of_handle(driver_handle);
+            for seat in [2i8, 1, 3, MAX_VEHICLE_SEAT_IDX] {
+                let index = VEH_SEAT_OCCUPANTS_OFF / 4 + usize::from(seat.unsigned_abs());
+                slots[index] = seat_entry_of_handle(rider_handle);
+                // SAFETY: the stub returns the live, eight-byte aligned fixture and
+                // the car and ped both contain their full entity handle fields.
+                let entries = unsafe { read_vehicle_seat_occupants(base, &cv, veh) }.unwrap();
+                let observed = seat_of_handle(&entries, driver_handle);
+                let actual = unsafe { detect_seat_with_driver(base, &cv, veh, ped, observed) };
+                assert_eq!(actual, seat, "seat table at +{} bytes", offset * 4);
+                assert_eq!(observed, Some(0));
+                assert_eq!(
+                    unsafe { read_vehicle_driver_seat_index(base, &cv, veh) },
+                    Some(0)
+                );
+                slots[index] = HANDLE_INDEX_MASK;
+            }
+        }
+        SEATS.store(std::ptr::null_mut(), Ordering::Relaxed);
+        assert!(unsafe { read_vehicle_seat_occupants(base, &cv, veh) }.is_none());
     }
 
     #[test]
