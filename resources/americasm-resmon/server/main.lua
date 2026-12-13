@@ -101,12 +101,21 @@ local function buildSnapshot()
     }
 end
 
-local function publishTelemetry()
+-- Adds a sample to the history (`GetSampleHistory`); cheap, runs every sample interval.
+local function recordHistory()
     local snap = buildSnapshot()
     history[#history + 1] = snap
     if #history > ResmonConfig.maxHistorySamples then
         table.remove(history, 1)
     end
+    return snap
+end
+
+-- Samples and also publishes `GlobalState.resmon_telemetry`. Only on request (`/resmon`,
+-- snapshots, start): a global state bag write is replicated to every player, too costly to do
+-- every few seconds when nobody is looking.
+local function publishTelemetry()
+    local snap = recordHistory()
     GlobalState.resmon_telemetry = string.format(
         '{"avgTickMs":%.3f,"peakTickMs":%.3f,"netTickMs":%.3f,"playerCount":%d,"resourceCount":%d,"uptimeSecs":%d}',
         snap.avgTickMs,
@@ -182,7 +191,7 @@ OnTick(function(dtMs)
     local now = os.time()
     if now - lastSampleAt >= ResmonConfig.sampleIntervalSecs then
         lastSampleAt = now
-        publishTelemetry()
+        recordHistory()
     end
 end)
 
