@@ -2075,6 +2075,7 @@ fn run_sync_job(
                         dirs: Vec::new(),
                     },
                     exports: decl.exports,
+                    events: decl.events,
                 }
             } else {
                 ResourceManifest {
@@ -2112,6 +2113,7 @@ fn run_sync_job(
                         dirs: Vec::new(),
                     },
                     exports: ExportsManifest::default(),
+                    events: Default::default(),
                 }
             };
             result.bundles.push(ResourceBundle {
