@@ -476,12 +476,12 @@ pub fn friendly_error(message: &str) -> FriendlyError {
     } else if has(&["game executable not found"]) {
         FriendlyError {
             title: "The game wasn't found",
-            hint: "game-dir.txt points to a folder without game_scarlett_master.exe. Fix its first line (larp: run configure.cmd), then try again.",
+            hint: "In game-dir.txt, set the first line to the folder containing game_scarlett_master.exe. Leave out the file name.",
         }
     } else if has(&["game-dir.txt"]) {
         FriendlyError {
             title: "The game location isn't set",
-            hint: "Create game-dir.txt with one line: the folder that holds game_scarlett_master.exe (larp: configure.cmd writes it), then try again.",
+            hint: "Save game-dir.txt next to AmericasM.exe. On line 1, enter the full path to the folder containing game_scarlett_master.exe.",
         }
     } else if has(&["no host runtime", "no host program"]) {
         FriendlyError {
@@ -904,8 +904,8 @@ fn build_game_launch_spec_for_console(
     let game_dir_file = target_dir.join("game-dir.txt");
     if !game_dir_file.is_file() {
         return Err(InstallerError::Manifest(format!(
-            "game-dir.txt not found in '{}': it must hold the folder that contains \
-             game_scarlett_master.exe (with larp, configure.cmd writes it)",
+            "game-dir.txt not found in '{}'. Create it there and enter the full path to the \
+             folder containing game_scarlett_master.exe on the first line.",
             target_dir.display()
         )));
     }
