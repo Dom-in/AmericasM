@@ -5958,7 +5958,7 @@ impl StandaloneWorldSync {
             // The engine's own heading: the last one we asked for is not always where the ped
             // ended up facing.
             let engine_heading = read_entity_heading(av.ped_ptr).unwrap_or(av.last_heading);
-            let cmd = crate::locomotion::plan_remote_ped_locomotion(
+            let cmd = crate::locomotion::plan_remote_ped_locomotion_with_actions(
                 &mut av.loco,
                 engine_pos,
                 engine_heading,
@@ -5967,6 +5967,7 @@ impl StandaloneWorldSync {
                 st.vel,
                 dt_s,
                 force_snap,
+                action_flags,
                 now,
             );
             let turn_step = av.loco.heading_step();

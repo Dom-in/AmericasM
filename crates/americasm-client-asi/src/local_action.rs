@@ -138,6 +138,8 @@ impl LocalActionTracker {
     pub fn settle(&mut self, now: Instant) {
         self.settle_until = Some(now + SETTLE);
         self.air = Air::Ground;
+        // The next sample belongs to the new location, even after a gap in readings.
+        self.last_pos = None;
     }
 
     /// Takes one tick. `reading` is `None` when the motion component is not there; `on_foot` is
@@ -158,10 +160,10 @@ impl LocalActionTracker {
             let d2: f32 = (0..3).map(|i| (pos[i] - p[i]).powi(2)).sum();
             d2 > TELEPORT_M * TELEPORT_M
         });
-        self.last_pos = Some(pos);
-        if teleported {
+        if on_foot && teleported {
             self.settle(now);
         }
+        self.last_pos = on_foot.then_some(pos);
         let r = reading.unwrap_or_default();
         let new_jump = r.jumping() && !self.jumping;
         self.jumping = r.jumping();
@@ -443,6 +445,21 @@ mod tests {
         assert_eq!(r.tick(19.0, -8.0, m(2, 1)), None);
         assert_eq!(r.tick(17.0, -9.0, m(2, 1)), None);
         assert_eq!(r.tick(15.0, 0.0, m(0, 0)), Some(LocalActionEvent::Land));
+    }
+
+    #[test]
+    fn respawn_without_intermediate_readings_settles_only_once() {
+        let mut r = Run::ready(4.9);
+        r.t.settle(r.now);
+        r.now += SETTLE;
+        assert_eq!(r.tick(60.0, 0.0, m(2, 0)), Some(LocalActionEvent::Jump));
+    }
+
+    #[test]
+    fn vehicle_travel_does_not_suppress_jump_on_exit() {
+        let mut r = Run::ready(4.9);
+        r.t.step(Some(m(0, 0)), [0.0, 0.0, 20.0], 0.0, false, r.now);
+        assert_eq!(r.tick(30.0, 0.0, m(2, 0)), Some(LocalActionEvent::Jump));
     }
 
     #[test]

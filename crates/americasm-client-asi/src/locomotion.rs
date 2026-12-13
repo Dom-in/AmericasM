@@ -649,6 +649,34 @@ pub fn plan_remote_ped_locomotion(
     force_snap: bool,
     now: Instant,
 ) -> LocomotionCommand {
+    plan_remote_ped_locomotion_with_actions(
+        state,
+        engine_pos,
+        current_heading,
+        target_pos,
+        target_heading,
+        vel,
+        dt_s,
+        force_snap,
+        0,
+        now,
+    )
+}
+
+/// Plan a network pose with the sender's movement action flags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_remote_ped_locomotion_with_actions(
+    state: &mut RemotePedLocoState,
+    engine_pos: [f32; 3],
+    current_heading: f32,
+    target_pos: [f32; 3],
+    target_heading: f32,
+    vel: [f32; 3],
+    dt_s: f32,
+    force_snap: bool,
+    flags: u32,
+    now: Instant,
+) -> LocomotionCommand {
     let dx = sanitize_f32(target_pos[0]) - sanitize_f32(engine_pos[0]);
     let dy = sanitize_f32(target_pos[1]) - sanitize_f32(engine_pos[1]);
     let dz = sanitize_f32(target_pos[2]) - sanitize_f32(engine_pos[2]);
@@ -672,9 +700,16 @@ pub fn plan_remote_ped_locomotion(
     }
 
     let dt = sanitize_f32(dt_s).clamp(0.004, 0.12);
-    let previous = state.moving.take().filter(|sample| {
-        now.saturating_duration_since(sample.time) <= Duration::from_millis(150)
-    });
+    // A wind-up or apex can have zero vertical speed. Keep tracking a moving
+    // action, but never coast into it or resume a ground stride after landing.
+    let action = flags & americasm_proto::player_flags::ACTIONS != 0;
+    if action {
+        state.reset_after_snap();
+    }
+    let previous = state
+        .moving
+        .take()
+        .filter(|sample| now.saturating_duration_since(sample.time) <= Duration::from_millis(150));
     let mut vel = vel.map(sanitize_f32);
     let target_pos = target_pos.map(sanitize_f32);
     let mut last_confirmed = now;
@@ -695,6 +730,14 @@ pub fn plan_remote_ped_locomotion(
     let smooth_hdg = angle_delta_rad(slerp_heading(state.smoothed_heading, target_hdg, dt_s), 0.0);
     let idle_turn = state.idle_turn.take();
     let braking = state.braking.take();
+    if action && !moving {
+        return LocomotionCommand::HoldNativeTask {
+            desired_heading: target_hdg,
+            update_heading: false,
+            damped_pos: None,
+            tracking_vel_xy: None,
+        };
+    }
     let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
         // Only use the live engine position to start tracking. Switching back to
         // it during a correction can keep an avatar behind a runner indefinitely.
@@ -720,6 +763,14 @@ pub fn plan_remote_ped_locomotion(
                 LOCO_NEAR_CATCHUP_MPS,
             ),
         };
+        if action {
+            return LocomotionCommand::HoldNativeTask {
+                desired_heading: target_hdg,
+                update_heading: false,
+                damped_pos: Some(shown),
+                tracking_vel_xy: Some([vx, vy]),
+            };
+        }
         state.moving = Some(MovingSample {
             shown: [shown[0], shown[1]],
             target: [target_pos[0], target_pos[1]],
@@ -1290,6 +1341,98 @@ impl PedActionTransitionState {
             smoothed_aim_target: self.smoothed_aim_target,
             weapon_hash: incoming.weapon_hash,
             hit_reaction,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use americasm_proto::player_flags;
+
+    #[test]
+    fn action_interrupts_stride_without_coasting_braking_or_restarting_on_landing() {
+        let mut state = RemotePedLocoState::default();
+        let now = Instant::now();
+        let mut plan = |x, speed, flags, ms| {
+            plan_remote_ped_locomotion_with_actions(
+                &mut state,
+                [0.0; 3],
+                0.0,
+                [x, 0.0, 0.0],
+                0.0,
+                [speed, 0.0, 0.0],
+                0.016,
+                false,
+                flags,
+                now + Duration::from_millis(ms),
+            )
+        };
+        assert!(matches!(
+            plan(0.0, 2.0, 0, 0),
+            LocomotionCommand::GoToPoint { .. }
+        ));
+        // This step would otherwise qualify for stride bridging even at zero speed.
+        for cmd in [
+            plan(0.032, 0.0, player_flags::JUMPING, 16),
+            plan(0.032, 0.0, player_flags::JUMPING, 32),
+            plan(0.032, 0.0, 0, 48),
+        ] {
+            assert!(
+                matches!(
+                    cmd,
+                    LocomotionCommand::HoldNativeTask {
+                        update_heading: false,
+                        tracking_vel_xy: None,
+                        damped_pos: None,
+                        ..
+                    }
+                ),
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(state.settling_xy(), None);
+    }
+
+    #[test]
+    fn explicit_actions_block_idle_turns_and_walk_tasks_but_keep_motion_and_snaps() {
+        for flags in [
+            player_flags::JUMPING,
+            player_flags::FALLING,
+            player_flags::VAULTING,
+            player_flags::CLIMBING,
+        ] {
+            let mut state = RemotePedLocoState::default();
+            for (speed, snap) in [(0.0, false), (2.0, false), (0.0, true)] {
+                let cmd = plan_remote_ped_locomotion_with_actions(
+                    &mut state,
+                    [0.0; 3],
+                    0.0,
+                    [0.1, 0.0, 0.0],
+                    2.0,
+                    [speed, 0.0, 0.0],
+                    0.016,
+                    snap,
+                    flags,
+                    Instant::now(),
+                );
+                if snap {
+                    assert!(matches!(cmd, LocomotionCommand::HardSnap { .. }));
+                } else {
+                    let LocomotionCommand::HoldNativeTask {
+                        update_heading,
+                        tracking_vel_xy,
+                        ..
+                    } = cmd
+                    else {
+                        panic!("action {flags} got {cmd:?}");
+                    };
+                    assert!(!update_heading);
+                    assert_eq!(tracking_vel_xy.is_some(), speed > 0.0);
+                    assert_eq!(state.heading_step(), None);
+                    assert!(!state.active_move_task);
+                }
+            }
         }
     }
 }
