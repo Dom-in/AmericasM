@@ -663,3 +663,112 @@ fn paged_resource_logs_keep_target_and_level_filters_and_redact_the_response() {
     assert!(body.contains(r#""seq":84"#));
     assert!(!body.contains("examplePrivate123"));
 }
+
+#[test]
+fn o07_single_capability_matrix_aligns_backend_session_ui_and_docs() {
+    use americasm_webpanel::{
+        APP_JS, INDEX_HTML, capabilities_for_role, required_capability_for_route,
+        required_role_for_route,
+    };
+
+    let mock = MockUpstream::start(|method, path, _, _| match (method, path) {
+        ("POST", "/v1/backup") => (200, r#"{"ok":true,"path":"backups/2026-12-13.db"}"#.to_owned()),
+        _ => (200, r#"{"ok":true}"#.to_owned()),
+    });
+    let cfg = WebPanelConfig::new(format!("http://{}", mock.addr), "o07-owner-secret-token")
+        .with_admin_account("o07_viewer", AdminRole::Viewer, "o07-viewer-secret-111")
+        .with_admin_account("o07_mod", AdminRole::Moderator, "o07-mod-secret-222222")
+        .with_admin_account("o07_admin", AdminRole::Admin, "o07-admin-secret-3333");
+    let panel = PanelHarness::start(cfg);
+
+    let cases: &[(&str, AdminRole, &[&str], &[&str])] = &[
+        (
+            "o07-viewer-secret-111",
+            AdminRole::Viewer,
+            &["status.read"],
+            &["moderation.act", "resources.manage", "backup.create", "console.execute", "admins.manage"],
+        ),
+        (
+            "o07-mod-secret-222222",
+            AdminRole::Moderator,
+            &["status.read", "moderation.act"],
+            &["resources.manage", "supervision.manage", "backup.create", "console.execute"],
+        ),
+        (
+            "o07-admin-secret-3333",
+            AdminRole::Admin,
+            &[
+                "status.read",
+                "moderation.act",
+                "resources.manage",
+                "world.manage",
+                "access.manage",
+                "logs.read",
+                "supervision.manage",
+                "backup.create",
+            ],
+            &["console.execute", "admins.manage"],
+        ),
+        (
+            "o07-owner-secret-token",
+            AdminRole::Superadmin,
+            &[
+                "status.read",
+                "moderation.act",
+                "resources.manage",
+                "world.manage",
+                "access.manage",
+                "logs.read",
+                "supervision.manage",
+                "backup.create",
+                "console.execute",
+                "admins.manage",
+            ],
+            &[],
+        ),
+    ];
+
+    for &(token, role, must_have, must_not_have) in cases {
+        let auth = [("Authorization", format!("Bearer {token}"))];
+        let hdrs = [(auth[0].0, auth[0].1.as_str())];
+        let (st, _, body) = raw_http_request(panel.addr, "GET", "/api/session", &hdrs, None).unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains(r#""capabilities":["#), "session must return capabilities: {body}");
+        let caps = capabilities_for_role(role);
+        for &cap in must_have {
+            assert!(caps.contains(&cap), "role {role:?} missing {cap}");
+            assert!(body.contains(&format!(r#""{cap}""#)), "session for {role:?} missing {cap}: {body}");
+        }
+        for &cap in must_not_have {
+            assert!(!caps.contains(&cap), "role {role:?} must not have {cap}");
+            assert!(!body.contains(&format!(r#""{cap}""#)), "session for {role:?} must not advertise {cap}: {body}");
+        }
+    }
+
+    // Route -> capability -> role consistency checks
+    assert_eq!(required_capability_for_route("POST", "/api/backup"), "backup.create");
+    assert_eq!(required_role_for_route("POST", "/api/backup"), AdminRole::Admin);
+    assert_eq!(required_capability_for_route("POST", "/api/resource/restart"), "resources.manage");
+    assert_eq!(required_role_for_route("POST", "/api/resource/restart"), AdminRole::Admin);
+    assert_eq!(required_capability_for_route("POST", "/api/console"), "console.execute");
+    assert_eq!(required_role_for_route("POST", "/api/console"), AdminRole::Superadmin);
+    assert_eq!(required_capability_for_route("POST", "/api/unknown-future-route"), "admins.manage");
+    assert_eq!(required_role_for_route("POST", "/api/unknown-future-route"), AdminRole::Superadmin);
+
+    // UI + README alignment checks
+    assert!(INDEX_HTML.contains(r#"id="backup-now-btn""#), "index.html must include backup trigger");
+    assert!(INDEX_HTML.contains(r#"id="backup-receipt""#), "index.html must include backup receipt");
+    assert!(APP_JS.contains("hasCapability("), "app.js must enforce capabilities from session");
+    assert!(APP_JS.contains("/api/backup"), "app.js must call /api/backup");
+
+    let readme = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"),
+    )
+    .expect("read README.md");
+    for cap in ["backup", "restore", "supervision", "status.read", "backup.create"] {
+        assert!(
+            readme.to_ascii_lowercase().contains(cap),
+            "README.md must document '{cap}'"
+        );
+    }
+}

@@ -978,10 +978,11 @@ impl WebPanelServer {
             &ip.to_string(),
             "session created",
         );
+        let caps_json = encode_capabilities_json(identity.role);
         build_json_response_with_headers(
             200,
             &format!(
-                r#"{{"ok":true,"authenticated":true,"username":"{}","role":"{}"}}"#,
+                r#"{{"ok":true,"authenticated":true,"username":"{}","role":"{}","capabilities":[{caps_json}]}}"#,
                 escape_json_str(&identity.username),
                 identity.role.as_str()
             ),
@@ -1012,8 +1013,9 @@ impl WebPanelServer {
             ("GET", "/api/session") => {
                 let ml = self.config.masterlist_url.as_deref().unwrap_or("");
                 let temp_elevated = identity.role > permanent_identity.role;
+                let caps_json = encode_capabilities_json(identity.role);
                 let json = format!(
-                    r#"{{"authenticated":true,"username":"{}","role":"{}","permanent_role":"{}","temporary_elevated":{},"api_url":"{}","masterlist_url":"{}","security":{{"transport":"LMP2 ChaCha20-Poly1305 AEAD","identity":"Ed25519","csp":"default-src 'self'"}}}}"#,
+                    r#"{{"authenticated":true,"username":"{}","role":"{}","permanent_role":"{}","temporary_elevated":{},"capabilities":[{caps_json}],"api_url":"{}","masterlist_url":"{}","security":{{"transport":"LMP2 ChaCha20-Poly1305 AEAD","identity":"Ed25519","csp":"default-src 'self'"}}}}"#,
                     escape_json_str(actor),
                     role,
                     permanent_identity.role.as_str(),
@@ -2348,20 +2350,87 @@ fn validate_framing_headers(headers: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Keep unclassified routes owner-only until explicitly reviewed.
-pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
-    if let Some(role) = authz_features_routes::required_role_for_authz_route(method, path) {
-        return role;
-    }
-    if let Some(role) = whitelist_routes::required_role_for_route(method, path) {
-        return role;
-    }
-    if let Some(role) = rules_routes::required_role_for_rules_route(method, path) {
-        return role;
-    }
-    if let Some(role) = ops_features_routes::required_role_for_ops_route(method, path) {
-        return role;
-    }
+/// Canonical capability definition shared between backend route enforcement, `/api/session`, UI, and docs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapabilitySpec {
+    pub id: &'static str,
+    pub min_role: AdminRole,
+    pub label: &'static str,
+}
+
+/// Single authoritative capability matrix for `americasm-webpanel`.
+pub const CAPABILITIES: &[CapabilitySpec] = &[
+    CapabilitySpec {
+        id: "status.read",
+        min_role: AdminRole::Viewer,
+        label: "Read status, players, recent history, resources, resmon, world, and supervision state",
+    },
+    CapabilitySpec {
+        id: "moderation.act",
+        min_role: AdminRole::Moderator,
+        label: "View bans and issue warnings, kicks, bans, unbans, and announcements",
+    },
+    CapabilitySpec {
+        id: "resources.manage",
+        min_role: AdminRole::Admin,
+        label: "Start, stop, and restart Lua resources",
+    },
+    CapabilitySpec {
+        id: "world.manage",
+        min_role: AdminRole::Admin,
+        label: "Update world policy, presets, switches, and loading screen",
+    },
+    CapabilitySpec {
+        id: "access.manage",
+        min_role: AdminRole::Admin,
+        label: "View and update whitelist access controls",
+    },
+    CapabilitySpec {
+        id: "logs.read",
+        min_role: AdminRole::Admin,
+        label: "View server logs and combined audit trail",
+    },
+    CapabilitySpec {
+        id: "supervision.manage",
+        min_role: AdminRole::Admin,
+        label: "Configure scheduled restarts and crash recovery supervision policy",
+    },
+    CapabilitySpec {
+        id: "backup.create",
+        min_role: AdminRole::Admin,
+        label: "Trigger hot SQLite backups and view backup receipts",
+    },
+    CapabilitySpec {
+        id: "console.execute",
+        min_role: AdminRole::Superadmin,
+        label: "Run arbitrary server console commands and console-backed player controls",
+    },
+    CapabilitySpec {
+        id: "admins.manage",
+        min_role: AdminRole::Superadmin,
+        label: "List, create, rotate, and delete staff panel accounts",
+    },
+];
+
+/// Returns all canonical capability identifiers granted to `role`.
+pub fn capabilities_for_role(role: AdminRole) -> Vec<&'static str> {
+    CAPABILITIES
+        .iter()
+        .filter(|spec| role.allows(spec.min_role))
+        .map(|spec| spec.id)
+        .collect()
+}
+
+fn encode_capabilities_json(role: AdminRole) -> String {
+    capabilities_for_role(role)
+        .into_iter()
+        .map(|cap| format!(r#""{cap}""#))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Maps every panel API route to its single canonical capability (fail-closed to `admins.manage`).
+pub fn required_capability_for_route(method: &str, path: &str) -> &'static str {
     match (method, path) {
         (
             "GET",
@@ -2377,28 +2446,46 @@ pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
             | "/api/schedule"
             | "/api/supervisor"
             | "/api/players/history",
-        ) => AdminRole::Viewer,
+        ) => "status.read",
         ("GET", "/api/bans")
         | ("POST", "/api/kick" | "/api/ban" | "/api/unban" | "/api/warn" | "/api/announce") => {
-            AdminRole::Moderator
+            "moderation.act"
         }
-        ("GET", "/api/whitelist" | "/api/logs" | "/api/audit")
-        | (
-            "POST",
-            "/api/resource/start"
-            | "/api/resource/stop"
-            | "/api/resource/restart"
-            | "/api/backup"
-            | "/api/schedule"
-            | "/api/supervisor"
-            | "/api/switches"
-            | "/api/loading-screen"
-            | "/api/whitelist"
-            | "/api/world"
-            | "/api/preset",
-        ) => AdminRole::Admin,
-        _ => AdminRole::Superadmin,
+        ("POST", "/api/resource/start" | "/api/resource/stop" | "/api/resource/restart") => {
+            "resources.manage"
+        }
+        ("POST", "/api/switches" | "/api/loading-screen" | "/api/world" | "/api/preset") => {
+            "world.manage"
+        }
+        ("GET" | "POST", "/api/whitelist") => "access.manage",
+        ("GET", "/api/logs" | "/api/audit") => "logs.read",
+        ("POST", "/api/schedule" | "/api/supervisor") => "supervision.manage",
+        ("POST", "/api/backup") => "backup.create",
+        ("POST", "/api/console") => "console.execute",
+        _ => "admins.manage",
     }
+}
+
+/// Keep unclassified routes owner-only until explicitly reviewed.
+pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
+    if let Some(role) = authz_features_routes::required_role_for_authz_route(method, path) {
+        return role;
+    }
+    if let Some(role) = whitelist_routes::required_role_for_route(method, path) {
+        return role;
+    }
+    if let Some(role) = rules_routes::required_role_for_rules_route(method, path) {
+        return role;
+    }
+    if let Some(role) = ops_features_routes::required_role_for_ops_route(method, path) {
+        return role;
+    }
+    let cap = required_capability_for_route(method, path);
+    CAPABILITIES
+        .iter()
+        .find(|spec| spec.id == cap)
+        .map(|spec| spec.min_role)
+        .unwrap_or(AdminRole::Superadmin)
 }
 
 fn parse_query_str_param(query: &str, key: &str) -> Option<String> {
