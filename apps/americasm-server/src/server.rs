@@ -5218,16 +5218,32 @@ impl Server {
             return;
         };
         self.persist_character(identity_id.as_str());
+        let mut prev_model = None;
+        let mut bucket = DEFAULT_ROUTING_BUCKET;
         if let Some(client) = self.clients.get_mut(&target_id) {
+            prev_model = Some(client.ped_model);
+            bucket = client.routing_bucket;
             client.ped_model = app.ped_model;
             client.latest_state.ped_model = app.ped_model;
         }
-        let reply_pkt = self.clients.get_mut(&target_id).map(|c| {
-            c.reliable
-                .queue_reliable(ReliableMsg::CharacterResult(res.clone()), now)
-        });
-        if let Some(pkt) = reply_pkt {
-            self.send_to_client_id(target_id, &pkt);
+        let _ = self.queue_client_reliable(
+            target_id,
+            ReliableLane::Events,
+            ReliableMsg::CharacterResult(res.clone()),
+            now,
+        );
+        if let Some(new_model) =
+            prev_model.and_then(|prev| script_appearance_model_change(prev, app.ped_model))
+        {
+            self.broadcast_reliable_in_bucket(
+                bucket,
+                ReliableMsg::SetModel {
+                    player_id: target_id,
+                    ped_model: new_model,
+                },
+                Some(target_id),
+                now,
+            );
         }
         let bag_delta = self.state_bags.apply_authoritative(
             BagTarget::Player(target_id),
@@ -10593,7 +10609,7 @@ impl Server {
                     }
                 }
             }
-            ReliableMsg::PlayerDied(mut died) => {
+            ReliableMsg::PlayerDied(died) => {
                 let policy = self.config.rate_limit;
                 let (action, last_self_report, client_bucket) =
                     match self.clients.get_mut(&client_id) {
@@ -10629,12 +10645,18 @@ impl Server {
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.last_self_death_report = Some(now);
                 }
-                died.player_id = client_id;
-                let death_pos = self
+                let authoritative_pos = self
                     .clients
                     .get(&client_id)
                     .filter(|c| c.has_state)
-                    .map_or(died.pos, |c| c.latest_state.pos);
+                    .map(|c| c.latest_state.pos);
+                let died = sanitize_client_player_died(
+                    died,
+                    client_id,
+                    authoritative_pos,
+                    server_confirmed_dead,
+                );
+                let death_pos = died.pos;
                 self.broadcast_reliable_in_bucket(
                     client_bucket,
                     ReliableMsg::PlayerDied(died),
@@ -10660,7 +10682,16 @@ impl Server {
                     );
                     self.flush_script_outputs(now);
                 }
-                let claimed = self.script_owns_respawn(client_id);
+                let pending_script_respawn = self.has_pending_respawn(client_id);
+                let claimed =
+                    self.script_revived_in_hook.remove(&client_id) || pending_script_respawn;
+                if !server_confirmed_dead && pending_script_respawn {
+                    // Keep `lag_comp.is_dead` aligned with script-owned environmental deaths
+                    // (e.g. `player:downed`) so `is_respawning_player` stays true even if a
+                    // script clears the flag right before `RevivePlayer`, without marking
+                    // unclaimed freeroam self-reports dead (`SEC-02`).
+                    self.lag_comp.set_player_health(client_id, 0.0);
+                }
                 if self.sp_switches.server_controls_respawn && !claimed {
                     self.trigger_server_respawn(client_id, now);
                 } else if server_confirmed_dead
@@ -14692,6 +14723,35 @@ fn send_compact_snapshots_for_client(
     }
 }
 
+/// Returns `Some(next_model)` when a script appearance change actually switched `ped_model`.
+fn script_appearance_model_change(prev_model: u64, next_model: u64) -> Option<u64> {
+    (next_model != prev_model).then_some(next_model)
+}
+
+/// Sanitizes a client-reported `PlayerDied` event before bucket broadcast and Lua dispatch:
+/// enforces the sender's `player_id`, substitutes the server's last known position (falling back
+/// to finite client coords or `[0, 0, 0]`), and strips client-supplied `killer_id` / `weapon_hash`
+/// on unconfirmed environmental self-reports.
+fn sanitize_client_player_died(
+    mut died: PlayerDied,
+    client_id: PlayerId,
+    authoritative_pos: Option<[f32; 3]>,
+    server_confirmed_dead: bool,
+) -> PlayerDied {
+    died.player_id = client_id;
+    let fallback_pos = if died.pos.iter().all(|v| v.is_finite()) {
+        died.pos
+    } else {
+        [0.0; 3]
+    };
+    died.pos = authoritative_pos.unwrap_or(fallback_pos);
+    if !server_confirmed_dead {
+        died.killer_id = None;
+        died.weapon_hash = 0;
+    }
+    died
+}
+
 /// Coalesces deferred `DoorState` updates into `pending` by `door_hash` in O(M + K),
 /// preserving all unrelated messages in order and bounding deferred doors to unique hashes.
 fn enqueue_deferred_doors(pending: &mut VecDeque<ReliableMsg>, doors: Vec<DoorState>) {
@@ -18558,6 +18618,251 @@ mod tests {
         // At delivery in bucket 7: both resolve to bucket 7's open overrides.
         assert_eq!(resolve_deferred_door(&ws, 7, 1), bucket_open_1);
         assert_eq!(resolve_deferred_door(&ws, 7, 2), bucket_only_2);
+    }
+
+    #[test]
+    fn script_appearance_model_change_detects_only_real_swaps() {
+        assert_eq!(script_appearance_model_change(0x1111, 0x2222), Some(0x2222));
+        assert_eq!(script_appearance_model_change(0x1111, 0x1111), None);
+    }
+
+    #[test]
+    fn client_player_died_sanitization_strips_spoofed_killer_weapon_and_pos() {
+        let sender = PlayerId(11);
+        let spoofed = PlayerDied {
+            player_id: PlayerId(99),
+            killer_id: Some(PlayerId(22)),
+            weapon_hash: 0xDEAD_BEEF,
+            pos: [9999.0, f32::NAN, -500.0],
+        };
+        let auth_pos = [12.5, -34.0, 66.8];
+        let env = sanitize_client_player_died(spoofed.clone(), sender, Some(auth_pos), false);
+        assert_eq!(env.player_id, sender);
+        assert_eq!(env.killer_id, None);
+        assert_eq!(env.weapon_hash, 0);
+        assert_eq!(env.pos, auth_pos);
+
+        // Without authoritative position, non-finite coordinates clamp to origin.
+        let no_state = sanitize_client_player_died(spoofed.clone(), sender, None, false);
+        assert_eq!(no_state.pos, [0.0; 3]);
+        assert_eq!(no_state.killer_id, None);
+        assert_eq!(no_state.weapon_hash, 0);
+
+        // Finite fallback position is kept when no server state exists yet.
+        let finite = PlayerDied {
+            pos: [1.0, 2.0, 3.0],
+            ..spoofed.clone()
+        };
+        let no_state_finite = sanitize_client_player_died(finite, sender, None, false);
+        assert_eq!(no_state_finite.pos, [1.0, 2.0, 3.0]);
+
+        // Server-confirmed death still enforces sender player_id and authoritative pos.
+        let confirmed = sanitize_client_player_died(spoofed, sender, Some(auth_pos), true);
+        assert_eq!(confirmed.player_id, sender);
+        assert_eq!(confirmed.pos, auth_pos);
+        assert_eq!(confirmed.killer_id, Some(PlayerId(22)));
+        assert_eq!(confirmed.weapon_hash, 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn servernet_script_appearance_broadcasts_set_model_only_in_bucket() {
+        use americasm_proto::{CharacterAppearance, CharacterCreateRequest, ClientEvent};
+        use americasm_scripting::AppearancePatch;
+
+        let mut server = review_server();
+        let (target, mut target_cli) = review_connect(&mut server);
+        let (_same, mut same_cli) = review_connect(&mut server);
+        let (other, mut other_cli) = review_connect(&mut server);
+        assert!(server.set_player_routing_bucket(other, 7));
+        servernet_pump(&mut server, &mut [&mut target_cli, &mut same_cli, &mut other_cli]);
+
+        let identity = server.client_identity(target).unwrap().clone();
+        let saved = server.character_store.create_character(
+            identity.as_str(),
+            &CharacterCreateRequest {
+                appearance: CharacterAppearance {
+                    first_name: "Casey".to_owned(),
+                    last_name: "Lane".to_owned(),
+                    ped_model: 0x1111_2222,
+                    hair_style: 1,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(saved.accepted, "{}", saved.reason);
+        if let Some(c) = server.clients.get_mut(&target) {
+            c.ped_model = 0x1111_2222;
+            c.latest_state.ped_model = 0x1111_2222;
+        }
+
+        // Hair-only patch keeps ped_model unchanged: no SetModel event emitted.
+        server.apply_script_appearance(
+            target,
+            &AppearancePatch {
+                hair_style: Some(4),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        let mut same_models = Vec::new();
+        let mut other_models = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            let _ = target_cli.poll();
+            for ev in same_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    same_models.push((player_id, ped_model));
+                }
+            }
+            for ev in other_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    other_models.push((player_id, ped_model));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(same_models.is_empty(), "unchanged ped_model emitted SetModel");
+        assert!(other_models.is_empty());
+
+        // Model swap emits SetModel immediately to same-bucket peer only.
+        let new_model = 0x3333_4444;
+        server.apply_script_appearance(
+            target,
+            &AppearancePatch {
+                ped_model: Some(new_model),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && same_models.is_empty() {
+            server.step(Instant::now());
+            let _ = target_cli.poll();
+            for ev in same_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    same_models.push((player_id, ped_model));
+                }
+            }
+            for ev in other_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    other_models.push((player_id, ped_model));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(same_models, vec![(target, new_model)]);
+        assert!(
+            other_models.is_empty(),
+            "cross-bucket observer must not receive SetModel"
+        );
+    }
+
+    #[test]
+    fn servernet_self_reported_player_died_sanitizes_and_guards_lag_comp() {
+        use americasm_proto::WorldSyncEvent;
+        use americasm_scripting::ScriptHostApi;
+
+        let mut server = review_server();
+        let (pid, mut victim) = review_connect(&mut server);
+        let (_peer, mut observer) = review_connect(&mut server);
+        let now = Instant::now();
+        let auth_pos = [42.0, -18.0, 67.5];
+        if let Some(c) = server.clients.get_mut(&pid) {
+            c.has_state = true;
+            c.latest_state.pos = auth_pos;
+        }
+        // Unclaimed environmental self-report with spoofed killer/weapon/pos.
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: PlayerId(999),
+                killer_id: Some(PlayerId(2)),
+                weapon_hash: 0xBAD0_C0DE,
+                pos: [9999.0, 9999.0, 9999.0],
+            }),
+            now,
+        );
+        // Must NOT mark unclaimed freeroam self-report dead in lag_comp (blocks SEC-02 bypass).
+        assert!(!server.lag_comp.is_dead(pid));
+        servernet_pump(&mut server, &mut [&mut victim, &mut observer]);
+        let died_events: Vec<PlayerDied> = observer
+            .drain_world_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                WorldSyncEvent::PlayerDied(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(died_events.len(), 1);
+        assert_eq!(died_events[0].player_id, pid);
+        assert_eq!(died_events[0].killer_id, None);
+        assert_eq!(died_events[0].weapon_hash, 0);
+        assert_eq!(died_events[0].pos, auth_pos);
+
+        // A rapid second self-report must still be ignored by the 10 s cooldown.
+        let before = server.clients.get(&pid).unwrap().reliable.in_flight_count();
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: auth_pos,
+            }),
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(
+            server.clients.get(&pid).unwrap().reliable.in_flight_count(),
+            before
+        );
+
+        // When a script sets `player:downed` (pending respawn), clearing the flag before
+        // `RevivePlayer` still keeps `is_respawning_player` true once lag_comp is synced.
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "hospital",
+                BagTarget::Player(pid),
+                "player:downed",
+                BagValue::Bool(true),
+                true,
+            )
+            .unwrap();
+        server.flush_script_outputs(now + Duration::from_secs(12));
+        assert!(server.has_pending_respawn(pid));
+        server.lag_comp.set_player_health(pid, 0.0);
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "hospital",
+                BagTarget::Player(pid),
+                "player:downed",
+                BagValue::Bool(false),
+                true,
+            )
+            .unwrap();
+        server.flush_script_outputs(now + Duration::from_secs(12));
+        assert!(!server.has_pending_respawn(pid));
+        assert!(server.is_respawning_player(pid));
     }
 
     #[test]
