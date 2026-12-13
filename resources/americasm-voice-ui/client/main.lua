@@ -255,7 +255,7 @@ end
 
 RegisterKeyMapping("+americasm_voice_range", "Cycle Voice Proximity Range", "keyboard", "F11")
 RegisterKeyMapping("+americasm_radio", "Open Handheld Radio", "keyboard", "P")
-RegisterKeyMapping("+americasm_car_radio", "Vehicle Radio Wheel", "keyboard", VoiceUiConfig.carRadioKey or "Q")
+RegisterKeyMapping("+americasm_car_radio", "Vehicle Radio Wheel", "keyboard", "Q")
 
 RegisterCommand("+americasm_voice_range", function(_src, _args)
     currentRangeIdx = (currentRangeIdx % #VoiceUiConfig.ranges) + 1
