@@ -2526,7 +2526,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
         // The mouse on the pause map and pause menu, through the pad the title reads.
         if let Some(p) = title.pause_ui.as_ref() {
-            crate::pause_ui::publish_ui_hud_mgr(p.g_ui_hud_mgr);
+            crate::pause_ui::publish_ui_globals(p.g_ui_hud_mgr, p.g_map_mgr);
         }
         let pad_detail = match title.extended_sync.pad_get_gamepad_state_site {
             Some(rva) => match crate::pad_input::install(title.base, rva) {
@@ -4550,7 +4550,7 @@ fn run_script_tick_inner(paused: bool) {
     }
 
     // Which pause screens are up, for the mouse on the pause map and menu.
-    crate::pad_input::sync_from_tick(title.base);
+    crate::pad_input::sync_from_tick(title.base, title.base + title.resolved.g_blip_pool);
 
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
