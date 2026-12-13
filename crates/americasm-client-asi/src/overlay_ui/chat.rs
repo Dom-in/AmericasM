@@ -79,10 +79,11 @@ impl TextMetrics {
         let mut space = self.width - advance('>') - advance(' ') - advance('_');
         let mut start = input.len();
         for (index, ch) in input.char_indices().rev() {
-            space -= advance(ch);
-            if space < 0 {
+            let width = advance(ch);
+            if width > space {
                 break;
             }
+            space -= width;
             start = index;
         }
         if start > 0 {
@@ -116,12 +117,17 @@ impl StandaloneOverlayUi {
         }
     }
 
+    fn chat_chrome_height(&self) -> i32 {
+        if self.chat_open { 44 } else { 14 }
+    }
+
     pub(super) fn render_chat(&mut self, canvas: &mut OverlayCanvas, y: i32) -> i32 {
         let width = 440.min(canvas.width as i32 - 40);
         let room = canvas.height as i32 - y - 64;
         if width < 50 || room < 44 {
             return y;
         }
+        let extra = self.chat_chrome_height();
         let metrics = TextMetrics::new(canvas, width - 20, 15, 400);
         let layout = &mut self.chat_layout;
         if layout.metrics != Some(metrics) || layout.pending > 0 {
@@ -153,7 +159,6 @@ impl StandaloneOverlayUi {
             layout.cached_count = self.chat_history.len();
             layout.pending = 0;
         }
-        let extra = if self.chat_open { 44 } else { 14 };
         // A wide message can hide its own sender even with the history open.
         // Keep the entire newest line when it fits, without resizing a scrolled view.
         let room_rows = ((room - extra) / 20).max(0) as usize;
@@ -174,8 +179,21 @@ impl StandaloneOverlayUi {
         let height = lines_h + extra;
         canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
         canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
-        for (row, (index, range)) in visible.iter().enumerate() {
-            let text = self.chat_history[*index][range.clone()].trim_end();
+        // A message taller than the viewport gets a sender row and an explicit
+        // gap. Keep two rows at the tail so one wheel step reaches the gap.
+        // Scrolling always uses the original, contiguous history.
+        let show_gap = latest > count && count >= 4;
+        for (row, entry) in visible.iter().enumerate() {
+            let (index, range) = if show_gap && row == 0 {
+                &layout.rows[end - latest]
+            } else {
+                entry
+            };
+            let text = if show_gap && row == 1 {
+                "…"
+            } else {
+                self.chat_history[*index][range.clone()].trim_end()
+            };
             canvas.draw_text_clipped(
                 30,
                 y + 6 + row as i32 * 20,
@@ -206,7 +224,7 @@ impl StandaloneOverlayUi {
         y + height
     }
 
-    pub(super) fn render_help(&mut self, canvas: &mut OverlayCanvas) -> i32 {
+    pub(super) fn render_help(&mut self, canvas: &mut OverlayCanvas, chat_below: bool) -> i32 {
         let Some((text, created)) = &self.help_text else {
             return 20;
         };
@@ -221,6 +239,19 @@ impl StandaloneOverlayUi {
         let x = (canvas.width as i32 - width) / 2;
         let mut rows = Vec::new();
         TextMetrics::new(canvas, width - 28, 14, 600).rows(text, |range| rows.push(range));
+        // The help box ends at 26 + 14 + 18 * rows. When the two
+        // panels share a column, keep the prompt and four history lines.
+        let reserved = if chat_below {
+            64 + self.chat_chrome_height() + 4 * 20
+        } else {
+            0
+        };
+        let limit = ((canvas.height as i32 - reserved - 40) / 18).max(0) as usize;
+        if limit == 0 {
+            return 20;
+        }
+        let omitted = rows.len().saturating_sub(limit);
+        let rows = &rows[omitted..];
         let height = 14 + rows.len() as i32 * 18;
         canvas.fill_rect(x, 20, width, height, COL_BG_SURFACE);
         canvas.stroke_rect(x, 20, width, height, 1, COL_ACCENT_BLUE);
@@ -229,7 +260,11 @@ impl StandaloneOverlayUi {
                 x + 14,
                 28 + i as i32 * 18,
                 width - 28,
-                text[range.clone()].trim_end(),
+                if i == 0 && omitted > 0 && limit > 1 {
+                    "…"
+                } else {
+                    text[range.clone()].trim_end()
+                },
                 OverlayFont::SegoeUi,
                 14,
                 600,
@@ -283,6 +318,19 @@ impl ChatLayout {
         self.revision = self.revision.wrapping_add(1);
         self.pending = self.pending.saturating_add(1);
     }
+}
+
+#[test]
+fn prompt_retains_the_longest_suffix_that_fits_with_the_ellipsis() {
+    let mut metrics = TextMetrics {
+        width: 0,
+        px: 15,
+        weight: 400,
+    };
+    let expected = "> …Åx_";
+    metrics.width = expected.chars().map(metrics.advances()).sum();
+    let input = format!("{}Åx", "W".repeat(90));
+    assert_eq!(metrics.prompt(&input), expected);
 }
 
 #[test]

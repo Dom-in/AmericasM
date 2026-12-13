@@ -6565,8 +6565,10 @@ impl StandaloneOverlayUi {
 
         // 3. Top-Left Chat (`T`) history + input box. The history waits while the pause menu is
         //    open (it covers the menu's title); an open chat box still shows.
-        let help_bottom = self.render_help(canvas);
-        let chat_bottom = if (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open {
+        let show_chat =
+            (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open;
+        let help_bottom = self.render_help(canvas, show_chat && w < 1400);
+        let chat_bottom = if show_chat {
             self.render_chat(canvas, if w < 1400 { help_bottom } else { 20 })
         } else {
             0

@@ -141,6 +141,66 @@ fn help_prompt_keeps_the_last_instruction() {
 }
 
 #[test]
+fn tall_help_leaves_chat_history_and_the_editable_prompt_on_screen() {
+    for size in [(360, 300), (1280, 720)] {
+        let draw = |message: &str, input: &str, instruction: &str| {
+            let mut ui = chat_ui();
+            ui.chat_open = true;
+            ui.push_chat_line(message);
+            ui.on_paste(input);
+            ui.set_help_text(format!("{}{instruction}", "Help\n".repeat(40)));
+            frame(&mut ui, size)
+        };
+        let original = draw("A", "B", "C");
+        assert!(original != draw("X", "B", "C"), "missing chat at {size:?}");
+        assert!(original != draw("A", "X", "C"), "missing input at {size:?}");
+        assert!(
+            original != draw("A", "B", "X"),
+            "missing help tail at {size:?}"
+        );
+    }
+}
+
+#[test]
+fn a_message_taller_than_the_window_keeps_its_sender_and_tail() {
+    for open in [true, false] {
+        let draw = |sender: &str, tail: &str| {
+            let mut ui = chat_ui();
+            ui.chat_open = open;
+            ui.push_chat_line(format!("{sender}: {}{tail}", "W".repeat(174)));
+            frame(&mut ui, (260, 208))
+        };
+        let original = draw("Linn", "Y");
+        assert!(original != draw("Erik", "Y"), "missing sender, open={open}");
+        assert!(original != draw("Linn", "X"), "missing tail, open={open}");
+    }
+}
+
+#[test]
+fn scrolling_reaches_every_row_of_a_message_with_a_gap() {
+    // At this height the open chat fits exactly four rows.
+    let pages = |changed: Option<usize>| {
+        let mut ui = chat_ui();
+        ui.chat_open = true;
+        let mut rows = ["Linn", "1", "2", "3", "4", "5", "6", "7", "8"];
+        if let Some(i) = changed {
+            rows[i] = "X";
+        }
+        ui.push_chat_line(rows.join("\n"));
+        let mut pages = Vec::new();
+        for _ in 0..4 {
+            pages.push(frame(&mut ui, (260, 208)));
+            ui.on_mouse_wheel(120);
+        }
+        pages
+    };
+    let original = pages(None);
+    for i in 0..9 {
+        assert!(original != pages(Some(i)), "scroll skipped row {i}");
+    }
+}
+
+#[test]
 fn expired_help_leaves_no_gap_in_chat() {
     let mut ui = chat_ui();
     ui.push_chat_line("Message");
