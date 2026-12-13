@@ -4,9 +4,12 @@
 use std::fs;
 use std::path::PathBuf;
 
+use americasm_installer::host::{
+    HostSource, check_host_runtimes, detect_host, scan_host_program,
+};
 use americasm_installer::wizard::build_game_launch_spec_with_appdata;
 
-// Executable, data/cache prefix, Run accepts --stream-budget, NO_MODS marker.
+// Executable, data/cache prefix, Run accepts --stream-budget, folder mod-loader marker.
 const HOSTS: &[(&str, &str, bool, bool)] = &[
     ("kovak.exe", "KOVAK", true, true),
     ("vcrr.exe", "VCRR", true, true),
@@ -31,6 +34,20 @@ const HOSTS: &[(&str, &str, bool, bool)] = &[
     ("longroad.exe", "LONGROAD", false, false),
     ("sixmoon.exe", "SIXMOON", false, false),
     ("victory.exe", "VICTORY", false, true),
+    // Newly source-verified PortWatch Lab repositories (19 repos -> 12 new larp/victory-line
+    // launcher configs + clean-room Ravana tested separately below).
+    ("VI-SP.exe", "VI", true, true),
+    ("nocx.exe", "NOCX", true, true),
+    ("foolery-larp.exe", "FOOLERY", true, true),
+    ("Thanos Larp.exe", "THANOS", true, true),
+    ("revive-runtime.exe", "VICTORYX", true, true),
+    ("victory-amd.exe", "VICTORY", false, false),
+    ("hyperport.exe", "HYPERPORT", true, true),
+    ("delphinium.exe", "DELPHINIUM", true, true),
+    ("Orla.exe", "ORLA", false, false),
+    ("ReVictory-RDNA3.exe", "LARP", true, true),
+    ("leila.exe", "LEILA", true, true),
+    ("sixmoon.exe", "SIXMOON", true, true),
 ];
 
 fn fixture(name: &str, prefix: &str, budget: bool, folder: bool, in_bin: bool) -> PathBuf {
@@ -136,4 +153,197 @@ fn source_layouts_route_saves_and_only_send_supported_run_options() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn delphinium_host_name_marker_selects_folder_mod_loader_without_no_mods() {
+    let dir = std::env::temp_dir().join(format!("am35-delphinium-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let game = dir.join("Game Files");
+    let install = dir.join("Runtime");
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    fs::write(install.join("game-dir.txt"), game.to_str().unwrap()).unwrap();
+    fs::write(install.join("options.ini"), "stream_budget = 6144\n").unwrap();
+
+    // Delphinium loads `.dll`/`.asi` from mods\ using DELPHINIUM_HOST_NAME without NO_MODS.
+    let mut markers = String::from(
+        "MZ run execute console series-s series-x stream-budget DELPHINIUM_DATA_DIR \
+         DELPHINIUM_CACHE_DIR DELPHINIUM_HOST_NAME ",
+    );
+    for n in 0..30 {
+        markers.push_str(&format!("DELPHINIUM_OPTION_{n} "));
+    }
+    fs::write(install.join("delphinium.exe"), markers).unwrap();
+
+    let host = detect_host(&install).unwrap();
+    assert_eq!(host.source, HostSource::Detected);
+    assert_eq!(host.env_prefix, "DELPHINIUM");
+    assert!(host.mod_loader_known);
+    assert_eq!(host.mod_files, ["americasm.asi"]);
+
+    let spec = build_game_launch_spec_with_appdata(&install, None, false, None).unwrap();
+    assert_eq!(
+        spec.env["DELPHINIUM_DATA_DIR"],
+        install.join("data-mp").to_string_lossy()
+    );
+    assert_eq!(
+        spec.env["DELPHINIUM_CACHE_DIR"],
+        install.join("cache").to_string_lossy()
+    );
+    assert!(spec.args.windows(2).any(|w| w == ["--stream-budget", "6144"]));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hyperport_builtin_sets_dual_prefix_vodka_mouse_fix_and_checks_d3d12() {
+    for in_bin in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "am35-hyperport-{}-{in_bin}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("Game Files");
+        let install = dir.join("Runtime");
+        let exe_dir = if in_bin {
+            install.join("bin")
+        } else {
+            install.clone()
+        };
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        fs::write(install.join("game-dir.txt"), game.to_str().unwrap()).unwrap();
+        fs::write(install.join("options.ini"), "stream_budget = 8192\n").unwrap();
+
+        // Simulate real Hyperport.exe: mostly LARP_* vars from larp-* crates + HYPERPORT_* + D3D12SDKPath.
+        let mut markers = String::from(
+            "MZ run execute console series-s series-x stream-budget D3D12SDKPath \
+             HYPERPORT_DATA_DIR HYPERPORT_CACHE_DIR HYPERPORT_MODS_DIR HYPERPORT_NO_MODS \
+             LARP_DATA_DIR LARP_CACHE_DIR ",
+        );
+        for n in 0..80 {
+            markers.push_str(&format!("LARP_OPTION_{n} "));
+        }
+        fs::write(exe_dir.join("Hyperport.exe"), markers).unwrap();
+
+        let host = detect_host(&install).unwrap();
+        assert_eq!(host.source, HostSource::BuiltIn);
+        assert_eq!(host.name, "hyperport");
+        assert_eq!(host.env_prefix, "HYPERPORT");
+        assert!(
+            host.exe
+                .file_name()
+                .unwrap()
+                .eq_ignore_ascii_case("Hyperport.exe")
+        );
+
+        // Missing D3D12\D3D12Core.dll must be caught by check_host_runtimes.
+        let err = check_host_runtimes(&host).unwrap_err().to_string();
+        assert!(err.contains("hyperport runtimes missing"), "{err}");
+        fs::create_dir_all(exe_dir.join("D3D12")).unwrap();
+        fs::write(exe_dir.join("D3D12").join("D3D12Core.dll"), b"MZ").unwrap();
+        assert!(check_host_runtimes(&host).is_ok());
+
+        let spec = build_game_launch_spec_with_appdata(&install, None, true, None).unwrap();
+        assert_eq!(spec.env_prefix, "HYPERPORT");
+        assert_eq!(
+            spec.env["HYPERPORT_DATA_DIR"],
+            install.join("data-mp").to_string_lossy()
+        );
+        assert_eq!(
+            spec.env["LARP_DATA_DIR"],
+            install.join("data-mp").to_string_lossy()
+        );
+        assert_eq!(
+            spec.env["HYPERPORT_CACHE_DIR"],
+            install.join("cache").to_string_lossy()
+        );
+        assert_eq!(
+            spec.env["HYPERPORT_MODS_DIR"],
+            install.join("mods").to_string_lossy()
+        );
+        assert_eq!(spec.env["LARP_MOUSE_RAW_THREAD"], "0");
+        assert!(!spec.env.contains_key("HYPERPORT_DS_TRIGGERS"));
+        assert!(!spec.env.contains_key("LARP_DS_TRIGGERS"));
+        assert!(spec.args.windows(2).any(|w| w == ["--console", "series-s"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--stream-budget", "8192"]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn ravana_builtin_uses_custom_cli_and_ravana_saves_isolation() {
+    for in_bin in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "am35-ravana-{}-{in_bin}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("Game Files");
+        let install = dir.join("Runtime");
+        let exe_dir = if in_bin {
+            install.join("bin")
+        } else {
+            install.clone()
+        };
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        fs::write(install.join("game-dir.txt"), game.to_str().unwrap()).unwrap();
+        // Clean-room Ravana carries RAVANA_SAVES/RAVANA_HOME rather than _DATA_DIR/_CACHE_DIR.
+        fs::write(
+            exe_dir.join("ravana.exe"),
+            b"MZ RAVANA_HOME RAVANA_SAVES RAVANA_GAME_DIR RAVANA_CONSOLE",
+        )
+        .unwrap();
+
+        let host = detect_host(&install).unwrap();
+        assert_eq!(host.source, HostSource::BuiltIn);
+        assert_eq!(host.name, "ravana");
+        assert_eq!(host.env_prefix, "RAVANA");
+        assert!(!host.mod_loader_known);
+        assert!(host.isolation_known);
+
+        let spec = build_game_launch_spec_with_appdata(&install, None, false, None).unwrap();
+        assert_eq!(spec.env_prefix, "RAVANA");
+        assert_eq!(
+            spec.args,
+            vec![
+                "run".to_owned(),
+                "--plain".to_owned(),
+                "--game-dir".to_owned(),
+                game.to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(
+            spec.env["RAVANA_SAVES"],
+            install.join("data-mp").to_string_lossy()
+        );
+        assert_eq!(
+            spec.env["AMERICASM_DATA_DIR"],
+            install.join("data-mp").to_string_lossy()
+        );
+        assert!(!spec.env.contains_key("LOCALAPPDATA"));
+        assert!(!spec.env.contains_key("APPDATA"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn vi_aio_two_letter_prefix_requires_mod_loader_marker() {
+    let mut valid = String::from("MZ VI_DATA_DIR VI_CACHE_DIR VI_NO_MODS ");
+    for n in 0..30 {
+        valid.push_str(&format!("VI_OPT_{n} "));
+    }
+    let traits = scan_host_program(valid.as_bytes()).unwrap();
+    assert_eq!(traits.env_prefix, "VI");
+    assert!(traits.folder_mod_loader);
+
+    let mut invalid = String::from("MZ ZZ_DATA_DIR ZZ_CACHE_DIR ");
+    for n in 0..30 {
+        invalid.push_str(&format!("ZZ_OPT_{n} "));
+    }
+    assert_eq!(scan_host_program(invalid.as_bytes()), None);
 }
