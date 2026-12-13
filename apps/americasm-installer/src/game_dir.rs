@@ -188,7 +188,7 @@ pub fn parse_vodka_field(json: &str, section: &str, field: &str) -> Option<Strin
 /// Decodes the JSON string `s` starts with (`"` first), with every escape JSON allows: the
 /// saved path may hold `\uXXXX` (and surrogate pairs) for characters outside ASCII. `None` for a
 /// broken string. The installer's shared parser only takes the escapes its manifests use.
-fn decode_json_string(s: &str) -> Option<String> {
+pub(crate) fn decode_json_string(s: &str) -> Option<String> {
     let mut chars = s.strip_prefix('"')?.chars();
     let mut out = String::new();
     let hex4 = |chars: &mut std::str::Chars<'_>| -> Option<u32> {
