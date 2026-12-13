@@ -580,6 +580,23 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
         return false, "garage database write failed"
     end
     local netId = spawnedNetIds[plate]
+    if netId ~= nil and type(GetSpawnedVehicleState) == "function" then
+        local live = GetSpawnedVehicleState(netId)
+        local spot = GarageConfig.garages[garageId]
+        if live and live.pos and spot then
+            local dx = (live.pos.x or 0) - spot.x
+            local dy = (live.pos.y or 0) - spot.y
+            local dz = (live.pos.z or 0) - spot.z
+            if (dx * dx + dy * dy + dz * dz) > (25.0 * 25.0) then
+                veh.stored = false
+                veh.locked = prevLocked
+                veh.garageId = prevGarageId
+                veh.state = "active"
+                persistVehicleState(veh)
+                return false, "vehicle must be within 25m of the garage to store"
+            end
+        end
+    end
     if netId ~= nil then
         if type(DeleteServerVehicle) ~= "function" then
             veh.stored = false
@@ -947,6 +964,9 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.garage_addon_enabled = GarageConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:garage:list", function(src)
+                if not lib.throttle("garage:list", src, 5, 1) then
+                    return {}
+                end
                 local _, ctaId = resolvePlayerIdentity(src)
                 if ctaId == nil then
                     return {}

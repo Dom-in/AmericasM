@@ -382,6 +382,21 @@ local function transferItem(fromPlayerId, toPlayerId, rawItemId, rawQty)
     if fromPid == toPid or fromCtaId == toCtaId or itemId == nil or qty == nil then
         return false, "invalid transfer parameters"
     end
+    if playerBucket(fromPid) ~= playerBucket(toPid) then
+        return false, "recipient is not in the same routing bucket"
+    end
+    if type(GetPlayerCoords) == "function" then
+        local fx, fy, fz = GetPlayerCoords(fromPid)
+        local tx, ty, tz = GetPlayerCoords(toPid)
+        if isFiniteNumber(fx) and isFiniteNumber(fy) and isFiniteNumber(fz)
+            and isFiniteNumber(tx) and isFiniteNumber(ty) and isFiniteNumber(tz)
+        then
+            local dx, dy, dz = fx - tx, fy - ty, fz - tz
+            if (dx * dx + dy * dy + dz * dz) > (10.0 * 10.0) then
+                return false, "recipient must be within 10m to transfer items"
+            end
+        end
+    end
     local fromCur = fromInv[itemId] or 0
     if fromCur < qty then
         return false, "sender lacks required item quantity"
@@ -616,7 +631,11 @@ local function finalizeWorldDrop(drop)
     if drop.propNetId and drop.propNetId > 0 and type(DeleteWorldProp) == "function" then
         pcall(DeleteWorldProp, drop.propNetId)
     end
-    TriggerClientEvent("cta:inventory:dropRemoved", -1, drop.id)
+    if drop.bucket ~= nil then
+        sendToBucket(drop.bucket, "cta:inventory:dropRemoved", drop.id)
+    else
+        TriggerClientEvent("cta:inventory:dropRemoved", -1, drop.id)
+    end
 end
 
 local function removeWorldDrop(dropId)
@@ -647,6 +666,12 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
     local qty = parseQuantity(rawQty)
     if pid == nil or itemId == nil or qty == nil then
         return false, "invalid player, item id, or quantity"
+    end
+    if type(GetPlayerHealth) == "function" then
+        local hp = GetPlayerHealth(pid)
+        if type(hp) == "number" and hp <= 0 then
+            return false, "cannot drop items while incapacitated"
+        end
     end
     local px, py, pz
     if type(GetPlayerCoords) == "function" then
@@ -702,6 +727,7 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
         x = px,
         y = py,
         z = pz,
+        bucket = bucket,
         propNetId = propNetId,
         createdAt = os.time(),
     }
@@ -717,6 +743,12 @@ local function pickupWorldDrop(playerId, rawDropId)
     local dropId = tonumber(rawDropId)
     if pid == nil or not isFiniteNumber(dropId) or math.floor(dropId) ~= dropId then
         return false, "invalid player or drop id"
+    end
+    if type(GetPlayerHealth) == "function" then
+        local hp = GetPlayerHealth(pid)
+        if type(hp) == "number" and hp <= 0 then
+            return false, "cannot pick up items while incapacitated"
+        end
     end
     local drop = worldDrops[math.floor(dropId)]
     if drop == nil then
@@ -921,6 +953,9 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.inventory_addon_enabled = InventoryConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:inventory:get", function(src)
+                if not lib.throttle("inventory:read", src, 5, 1) then
+                    return {}
+                end
                 return (getInventory(src))
             end)
         end

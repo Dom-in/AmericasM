@@ -27,8 +27,13 @@ function SanitizeChatText(text)
     if #cleaned > ChatConfig.maxLength then
         -- Lua counts bytes. Start of the first excluded codepoint can fall
         -- before maxLength when the limit would split a multibyte character.
-        local firstExcluded = utf8.offset(cleaned, 0, ChatConfig.maxLength + 1)
-        cleaned = string.sub(cleaned, 1, firstExcluded - 1)
+        -- Guard against invalid UTF-8 byte sequences with `pcall`.
+        local ok, firstExcluded = pcall(utf8.offset, cleaned, 0, ChatConfig.maxLength + 1)
+        if ok and type(firstExcluded) == "number" and firstExcluded > 1 then
+            cleaned = string.sub(cleaned, 1, firstExcluded - 1)
+        else
+            cleaned = string.sub(cleaned, 1, ChatConfig.maxLength)
+        end
     end
     return cleaned
 end

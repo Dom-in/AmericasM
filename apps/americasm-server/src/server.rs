@@ -9993,7 +9993,7 @@ impl Server {
                         now + crate::security::SNAP_BACK_WINDOW,
                     );
                     c.guard.reset_accepted_pos(snap_pos, now);
-                    self.anticheat_v2.grant_teleport_grace(
+                    self.anticheat_v2.record_snapback(
                         client_id,
                         snap_pos,
                         now,
@@ -10089,11 +10089,15 @@ impl Server {
                 tracked_seat.or(claimed_vehicle),
                 now,
             );
-            // The seat grace guards server-tracked seats against seat toggling; a claimed
-            // vehicle is unverified either way, so it gets the vehicle envelope at once (a
-            // taxi already moving when the game reports the seat).
-            if tracked_seat.is_none() && claimed_vehicle.is_some() {
-                mode = crate::anticheat::MovementMode::GroundVehicle;
+            // Only allow untracked client-claimed vehicles up to the Boat envelope (65 m/s) when
+            // seated as a passenger (`seat_idx > 0`, e.g. AI taxi/bus at ~38 m/s) and not climbing
+            // vertically — blocks on-foot 150 m/s speedhack / vertical fly-hack bypasses (`SEC-P0`).
+            if tracked_seat.is_none()
+                && claimed_vehicle.is_some()
+                && state.seat_idx > 0
+                && state.vel[2] <= 6.0
+            {
+                mode = crate::anticheat::MovementMode::Boat;
             }
             let is_ragdoll = self.lag_comp.is_dead(client_id);
             if let Err(finding) = self
@@ -10893,7 +10897,7 @@ impl Server {
                     );
                     c.guard.reset_accepted_pos(prev_pos, now);
                 }
-                self.anticheat_v2.grant_teleport_grace(
+                self.anticheat_v2.record_snapback(
                     client_id,
                     prev_pos,
                     now,
@@ -12348,6 +12352,20 @@ impl Server {
         }
 
         // Handle reserved internal `__am:*` system events exclusively in Rust before Lua dispatch!
+        if let Err(err) = crate::security::validate_net_event_envelope(
+            &name,
+            &payload,
+            target == EventTarget::Server,
+        ) {
+            tracing::warn!(
+                security_event = "invalid_net_event_envelope",
+                %sender_id,
+                event = %name,
+                ?err,
+                "rejected client NetEvent envelope"
+            );
+            return;
+        }
         let name_lc = name.to_ascii_lowercase();
         // LMP3 `ack`/`scope`/`telemetry` only travel server -> client; drop client copies before
         // relay or Lua (no strike: older clients must keep working).

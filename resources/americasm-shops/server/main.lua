@@ -365,6 +365,11 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
         end
         failure = string.format("Payment declined ($%d): %s", order.price, tostring(remainingOrErr))
         print("[americasm-shops] styling change applied but payment declined player=" .. tostring(pid) .. " item=" .. order.item.id .. ": " .. tostring(remainingOrErr))
+        -- P0 free-styling race guard: revert appearance back to pre-order baseline if debit failed
+        -- after the client committed the styling change (e.g. cash transferred away mid-window).
+        if order.baseline ~= nil then
+            SetStateBag("player:" .. tostring(pid), "character:appearance", order.baseline, true)
+        end
     end
     if notifyPlayer then
         TriggerClientEvent("cta:shops:purchaseResult", pid, {

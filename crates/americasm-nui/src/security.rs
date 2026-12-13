@@ -173,9 +173,12 @@ fn is_strict_virtual_host_url(after: &str) -> bool {
     }
 }
 
-/// Detects `eval(...)`, `new Function(...)`, and string-argument `setTimeout`/`setInterval`.
-fn contains_dynamic_code_eval(lower: &str) -> bool {
-    if contains_call_ident(lower, "eval") || contains_new_function(lower) {
+/// Detects `eval(...)`, `new Function(...)`, `Function(...)`, and string-argument `setTimeout`/`setInterval`.
+fn contains_dynamic_code_eval(content: &str, lower: &str) -> bool {
+    if contains_call_ident(lower, "eval")
+        || contains_new_function(lower)
+        || contains_call_ident(content, "Function")
+    {
         return true;
     }
     contains_string_timer_call(lower, "settimeout")
@@ -416,11 +419,17 @@ pub fn audit_nui_asset_csp_for(
     content: &str,
 ) -> Result<(), NuiError> {
     let lower = content.to_ascii_lowercase();
-    if contains_dynamic_code_eval(&lower) {
+    if contains_dynamic_code_eval(content, &lower) {
         return Err(NuiError::CspViolation {
             file: rel_path.to_owned(),
             reason: "dynamic code evaluation (eval / new Function / string timer) is forbidden"
                 .to_owned(),
+        });
+    }
+    if lower.contains("rtcpeerconnection") || lower.contains("webkitrtcpeerconnection") {
+        return Err(NuiError::CspViolation {
+            file: rel_path.to_owned(),
+            reason: "WebRTC RTCPeerConnection is forbidden by NUI privacy policy".to_owned(),
         });
     }
     // Reject external HTTP/HTTPS/WS/WSS origins (only exact https://americasm-nui.local is allowed).
