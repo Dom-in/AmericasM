@@ -13353,12 +13353,19 @@ impl Server {
         pending: &mut BTreeMap<(BagTarget, String), StateBagDelta>,
         client_id: PlayerId,
     ) {
-        bags.remove_player(client_id);
+        // PlayerLeave only reaches the same bucket and travels on a different
+        // lane. Send final public deletes behind any in-flight bag updates.
+        let retired = bags.remove_player_with_deltas(client_id);
         let orphan_client_bags = bags.remove_client_owned_keys(client_id);
-        for delta in orphan_client_bags {
+        for delta in retired.into_iter().chain(orphan_client_bags) {
             pending.insert((delta.target, delta.key.clone()), delta);
         }
-        pending.retain(|(target, _), _| *target != BagTarget::Player(client_id));
+        pending.retain(|(target, _), delta| {
+            *target != BagTarget::Player(client_id)
+                || (delta.replicated
+                    && matches!(delta.value, BagValue::Null)
+                    && owner_private_bag_owner(delta).is_none())
+        });
     }
 
     /// Ends a client's session. `client_quit` is set when the client itself said Disconnect.
@@ -15521,6 +15528,68 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         panic!("no disconnect notice");
+    }
+
+    #[test]
+    fn deferred_join_other_bucket_observer_retires_a_public_bag_on_its_own_lane() {
+        let gone = PlayerId(42);
+        let target = BagTarget::Player(gone);
+        let mut bags = StateBagStore::new();
+        let mut pending = BTreeMap::new();
+        let public = bags.apply_authoritative(target, "downed", BagValue::Bool(true), true);
+        bags.apply_authoritative(target, "server_only", BagValue::Bool(true), false);
+        bags.apply_authoritative(target, "bank", BagValue::Float(42.), true);
+        bags.apply_authoritative(target, "economy:test", BagValue::Bool(true), true);
+        let other = bags.apply_authoritative(
+            BagTarget::Player(PlayerId(43)),
+            "downed",
+            BagValue::Bool(true),
+            true,
+        );
+        pending.insert((other.target, other.key.clone()), other.clone());
+        let newer = bags.apply_authoritative(target, "downed", BagValue::Bool(false), true);
+        pending.insert((target, newer.key.clone()), newer);
+        Server::retire_player_bags(&mut bags, &mut pending, gone);
+        assert_eq!(bags.len(), 1);
+        assert_eq!(
+            pending.get(&(other.target, other.key.clone())),
+            Some(&other)
+        );
+        // Other buckets receive public player bags but never this PlayerLeave.
+        // On the same bag lane an earlier, delayed positive is received first.
+        let mut observer = StateBagStore::new();
+        assert!(observer.apply_remote(&public));
+        for delta in pending.values() {
+            assert!(observer.apply_remote(delta));
+        }
+        assert_eq!(observer.get(target, "downed"), None);
+        assert!(
+            !observer.apply_remote(&public),
+            "stale update revived the player"
+        );
+        assert_eq!(pending.len(), 2, "private bag names or old writes escaped");
+        let retired = &pending[&(target, public.key.clone())];
+        assert_eq!(retired.value, BagValue::Null);
+        assert!(retired.replicated && retired.revision > public.revision);
+        let fresh = bags.apply_authoritative(target, "downed", BagValue::Bool(false), true);
+        assert!(observer.apply_remote(&fresh));
+        assert_eq!(observer.get(target, "downed"), Some(&fresh.value));
+    }
+
+    #[test]
+    fn deferred_join_preserves_already_pending_public_deletes_on_disconnect() {
+        let id = PlayerId(42);
+        let target = BagTarget::Player(id);
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(target, "hat", BagValue::Bool(true), true);
+        let gone = bags.apply_authoritative(target, "hat", BagValue::Null, true);
+        let private = bags.apply_authoritative(target, "bank", BagValue::Null, true);
+        let mut pending = BTreeMap::from([
+            ((target, gone.key.clone()), gone.clone()),
+            ((target, private.key.clone()), private),
+        ]);
+        Server::retire_player_bags(&mut bags, &mut pending, id);
+        assert_eq!(pending.into_values().collect::<Vec<_>>(), [gone]);
     }
 
     #[test]

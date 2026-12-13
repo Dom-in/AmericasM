@@ -666,14 +666,39 @@ impl StateBagStore {
 
     /// Removes all keys belonging to a disconnected player in O(log N).
     pub fn remove_player(&mut self, player_id: PlayerId) {
+        self.take_player_entries(player_id);
+    }
+
+    /// Server teardown. Retire public keys with their own canonical revisions
+    /// so observers in other buckets can clear them on the state bag lane.
+    /// The caller applies the usual per-recipient key visibility rules.
+    pub fn remove_player_with_deltas(&mut self, player_id: PlayerId) -> Vec<StateBagDelta> {
+        self.take_player_entries(player_id)
+            .into_iter()
+            .filter(|(_, entry)| entry.replicated)
+            .map(|(key, _)| {
+                let revision = self.next_revision;
+                self.next_revision = self.next_revision.wrapping_add(1).max(1);
+                StateBagDelta {
+                    target: BagTarget::Player(player_id),
+                    key,
+                    value: BagValue::Null,
+                    revision,
+                    replicated: true,
+                }
+            })
+            .collect()
+    }
+
+    fn take_player_entries(&mut self, player_id: PlayerId) -> BTreeMap<String, StoredEntry> {
         let target = BagTarget::Player(player_id);
-        if let Some(removed) = self.entries.remove(&target) {
-            self.total_entries = self.total_entries.saturating_sub(removed.len());
-            for entry in removed.values() {
-                self.decrement_owner_counters(entry.client_owner);
-            }
+        let removed = self.entries.remove(&target).unwrap_or_default();
+        self.total_entries = self.total_entries.saturating_sub(removed.len());
+        for entry in removed.values() {
+            self.decrement_owner_counters(entry.client_owner);
         }
         self.tombstones.retain(|(t, _), _| *t != target);
+        removed
     }
 
     /// Removes all keys belonging to a despawned networked entity in O(log N).
