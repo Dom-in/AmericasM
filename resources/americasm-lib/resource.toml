@@ -18,6 +18,7 @@ client = ["client/main.lua"]
 page = "ui/index.html"
 layer = "modal"
 cursor_allowed = true
+privacy = "safe"
 files = [
     "ui/index.html",
     "ui/style.css",

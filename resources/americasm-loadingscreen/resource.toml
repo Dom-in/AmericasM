@@ -19,6 +19,7 @@ loadscreen = "ui/loading.html"
 loadscreen_manual_shutdown = false
 layer = "loading"
 cursor_allowed = false
+privacy = "safe"
 files = [
     "ui/loading.html",
     "ui/style.css",
