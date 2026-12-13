@@ -4948,16 +4948,16 @@ impl StandaloneWorldSync {
                     av.seated_veh = None;
                 }
                 if let Some(t) = &mut av.seat_try {
-                    for slot in &mut t.attachments {
-                        if *slot == Some(veh_ptr) {
+                    // A queued entry may still run after this on-foot reading.
+                    // It may be the current target or an earlier, superseded one.
+                    let settling =
+                        outcome == UnseatOutcome::OnFoot && self.seat_fence.holds(av.ped_ptr);
+                    for (i, slot) in t.attachments.iter_mut().enumerate() {
+                        if *slot == Some(veh_ptr) && !(settling && i == 1) {
                             *slot = None;
                         }
                     }
-                    if t.target.2 == veh_ptr
-                        && !(t.sent
-                            && self.seat_fence.holds(av.ped_ptr)
-                            && outcome == UnseatOutcome::OnFoot)
-                    {
+                    if t.target.2 == veh_ptr && !(t.sent && settling) {
                         t.sent = false;
                         if t.attachments == [None; 2] {
                             av.seat_try = None;
@@ -14906,6 +14906,73 @@ mod layout_tests {
             |_| UnseatOutcome::OnFoot
         ));
         assert_eq!(av.possible_vehicles(), [None; 2]);
+    }
+
+    #[test]
+    fn retiring_a_superseded_entry_keeps_the_request_until_its_job_settles() {
+        let now = Instant::now();
+        let mut world = StandaloneWorldSync::new();
+        let id = PlayerId(2);
+        let source = (NetEntityId(9), 1, 0x210000);
+        let issued = (NetEntityId(10), 0, 0x310000);
+        let blocked = (NetEntityId(11), 0, 0x410000);
+        let ped = &mut AlignedSeatFixture([0u8; 256]).0;
+        let mut av = attached_avatar(now, ped, source, true);
+        let mut job = av.begin_seat_request(issued, now);
+        assert!(!job.confirmed(PedSeatState::Unknown, true, None, &mut None));
+        av.seat_try = Some(job);
+        av.seat_try = Some(av.begin_seat_request(blocked, now));
+        world.seat_fence.record(av.ped_ptr, issued.2, 0, now);
+        const STRIDE: usize = PED_COMP_VEHICLE_SLOT + 1;
+        let map = &mut AlignedSeatFixture([0xffff_u16; STRIDE]).0;
+        let pools = &mut AlignedSeatFixture([0usize; STRIDE * 2]).0;
+        let comp = &mut AlignedSeatFixture([0u8; PED_VEHICLE_COMP_MIN_SIZE]).0;
+        map[PED_COMP_VEHICLE_SLOT] = 0;
+        comp[8..16].copy_from_slice(&av.ped_ptr.to_ne_bytes());
+        pools[PED_COMP_VEHICLE_SLOT * 2] = comp.as_ptr() as usize;
+        pools[PED_COMP_VEHICLE_SLOT * 2 + 1] = comp.len();
+        let globals = [STRIDE, map.as_ptr() as usize, pools.as_ptr() as usize];
+        let base = globals.as_ptr() as usize;
+        let ext = ResolvedExtendedSync {
+            ped_comp_stride: Some(0),
+            ped_comp_map: Some(size_of::<usize>()),
+            ped_comp_pools: Some(size_of::<usize>() * 2),
+            ..Default::default()
+        };
+        let cv = ResolvedCombatVehicleSync::default();
+        assert_eq!(
+            read_ped_seat_state(base, &ext, av.ped_ptr, av.handle),
+            PedSeatState::OnFoot
+        );
+        world.avatars.insert(id, av);
+        // SAFETY: the stub component is valid and clear. No engine callback can dispatch.
+        unsafe { world.unseat_avatars_from(base, &ext, &cv, issued.0, issued.2, now) };
+        let av = world.avatars.get_mut(&id).unwrap();
+        assert!(
+            av.entry_pending(),
+            "on-foot is transient until the issued entry settles"
+        );
+        assert_eq!(av.possible_vehicles(), [Some(source.2), Some(issued.2)]);
+        for (elapsed, released) in [(Duration::ZERO, false), (SEAT_CHANGE_FENCE, true)] {
+            if released {
+                world
+                    .seat_fence
+                    .expire(SEAT_CHANGE_FENCE_TICKS, now + elapsed);
+            }
+            let pending = av.entry_pending();
+            let held = world.seat_fence.holds(av.ped_ptr);
+            assert_eq!(
+                release_remote_occupant(&mut av.seated_veh, &mut av.seat_try, |_| {
+                    ExitRetry::observe_only(None, now + elapsed, held, pending, || {
+                        PedSeatState::OnFoot
+                    })
+                    .unwrap_or(UnseatOutcome::OnFoot)
+                }),
+                released
+            );
+        }
+        assert_eq!(av.possible_vehicles(), [None; 2]);
+        std::hint::black_box((ped, comp, map, pools, globals));
     }
 
     #[test]
