@@ -13,16 +13,18 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_CAP_STYLE_ROUND,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1Layer, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1Layer, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -293,6 +295,9 @@ pub struct Gfx {
     formats: HashMap<(u32, Weight, bool), IDWriteTextFormat>,
     layouts: HashMap<LayoutKey, CachedLayout>,
     images: Vec<Image>,
+    /// Tiled blue-ish noise that breaks up 8-bit banding in large dark gradients.
+    noise: Option<ImageId>,
+    noise_brush: Option<ID2D1BitmapBrush>,
     frame: u64,
     /// Global opacity multiplier applied to every fill, stroke, text run and image.
     pub alpha: f32,
@@ -337,6 +342,8 @@ impl Gfx {
                 formats: HashMap::new(),
                 layouts: HashMap::new(),
                 images: Vec::new(),
+                noise: None,
+                noise_brush: None,
                 frame: 0,
                 alpha: 1.0,
                 dpi: 96.0,
@@ -425,6 +432,7 @@ impl Gfx {
     fn attach(&mut self, rt: ID2D1RenderTarget) {
         self.dc = rt.cast().ok();
         self.brush = None;
+        self.noise_brush = None;
         for img in &mut self.images {
             img.gpu = None;
         }
@@ -437,6 +445,7 @@ impl Gfx {
         self.rt = None;
         self.dc = None;
         self.brush = None;
+        self.noise_brush = None;
         for img in &mut self.images {
             img.gpu = None;
         }
@@ -1031,6 +1040,73 @@ impl Gfx {
         self.images.get(id).map(|i| (i.w, i.h))
     }
 
+    /// Overlays a faint, pixel-sized noise tile on `r` so wide dark gradients
+    /// don't show visible 8-bit bands (ordered dithering by hand).
+    pub fn dither(&mut self, r: R, strength: f32) {
+        if self.noise.is_none() {
+            const N: u32 = 128;
+            let mut px = vec![0u8; (N * N * 4) as usize];
+            let mut s: u32 = 0x9E37_79B9;
+            for p in px.chunks_exact_mut(4) {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                // Triangular distribution in 0..=4 premultiplied white.
+                let a = ((s & 0xFF) % 3 + ((s >> 8) & 0xFF) % 3) as u8;
+                p.copy_from_slice(&[a, a, a, a]);
+            }
+            let bmp = unsafe {
+                self.wic
+                    .CreateBitmapFromMemory(N, N, &GUID_WICPixelFormat32bppPBGRA, N * 4, &px)
+            };
+            if let Ok(wic) = bmp {
+                self.images.push(Image {
+                    wic,
+                    w: N,
+                    h: N,
+                    gpu: None,
+                });
+                self.noise = Some(self.images.len() - 1);
+            }
+        }
+        let Some(id) = self.noise else { return };
+        if self.noise_brush.is_none() {
+            let Some(bmp) = self.gpu_bitmap(id) else {
+                return;
+            };
+            let Some(rt) = &self.rt else { return };
+            self.noise_brush = unsafe {
+                rt.CreateBitmapBrush(
+                    &bmp,
+                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+                        extendModeX: D2D1_EXTEND_MODE_WRAP,
+                        extendModeY: D2D1_EXTEND_MODE_WRAP,
+                        interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    }),
+                    None,
+                )
+                .ok()
+            };
+        }
+        let (Some(rt), Some(brush)) = (&self.rt, &self.noise_brush) else {
+            return;
+        };
+        unsafe {
+            // One noise texel per physical pixel at any DPI.
+            let k = 96.0 / self.dpi.max(1.0);
+            brush.SetTransform(&Matrix3x2 {
+                M11: k,
+                M12: 0.0,
+                M21: 0.0,
+                M22: k,
+                M31: 0.0,
+                M32: 0.0,
+            });
+            brush.SetOpacity(strength * self.alpha);
+            rt.FillRectangle(&r.d2d(), brush);
+        }
+    }
+
     fn gpu_bitmap(&mut self, id: ImageId) -> Option<ID2D1Bitmap> {
         let rt = self.rt.as_ref()?;
         let img = self.images.get_mut(id)?;
@@ -1056,17 +1132,6 @@ impl Gfx {
         let sx = (iw - sw) * ax.clamp(0.0, 1.0);
         let sy = (ih - sh) * ay.clamp(0.0, 1.0);
         self.draw_bitmap(&bmp, dst, R::new(sx, sy, sw, sh), opacity);
-    }
-
-    /// Draws image `id` stretched into `dst`.
-    pub fn image(&mut self, id: ImageId, dst: R, opacity: f32) {
-        let Some((iw, ih)) = self.image_size(id) else {
-            return;
-        };
-        let Some(bmp) = self.gpu_bitmap(id) else {
-            return;
-        };
-        self.draw_bitmap(&bmp, dst, R::new(0.0, 0.0, iw as f32, ih as f32), opacity);
     }
 
     fn draw_bitmap(&self, bmp: &ID2D1Bitmap, dst: R, src: R, opacity: f32) {

@@ -18,10 +18,12 @@ use super::ui::{
     self, BG_CANVAS, BG_INSET, BG_SIDEBAR, BG_SURFACE, BG_SURFACE_HI, BORDER, Btn, BtnKind, DANGER,
     GREEN, GREEN_LIGHT, Icon, Id, OK, STAR, TEXT, TEXT_2, TEXT_3, WARN, ease_out, icon, left, ts,
 };
-use super::{Cursor, FILTERS, Hit, Page, SIDEBAR_W, State, ToastKind};
+use super::{Cursor, FILTERS, HEADER_H, Hit, Page, State, ToastKind};
 
 const PAD: f32 = 40.0;
-const MAX_W: f32 = 1240.0;
+const MAX_W: f32 = 1440.0;
+/// Home spreads wider so big monitors don't get empty side gutters.
+const HOME_MAX_W: f32 = 1880.0;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn input_style(mono: bool) -> T {
@@ -227,12 +229,14 @@ fn server_icon(st: &mut State, g: &mut Gfx, e: &HubServerEntry, r: R, radius: f3
 
 pub fn paint(st: &mut State, g: &mut Gfx) {
     let (w, h) = st.size;
-    sidebar(st, g, h);
-
-    let mut top = 0.0;
-    let content = R::new(SIDEBAR_W, 0.0, w - SIDEBAR_W, h);
-    top += alert_banner(st, g, content);
-    st.view = R::new(SIDEBAR_W, top, w - SIDEBAR_W, h - top);
+    let is_home = st.page == Page::Home;
+    // Home runs its cinematic hero under the transparent header; other pages
+    // start below a solid header.
+    let mut top = if is_home { 0.0 } else { HEADER_H };
+    if !is_home {
+        top += alert_banner(st, g, R::new(0.0, HEADER_H, w, h - HEADER_H));
+    }
+    st.view = R::new(0.0, top, w, h - top);
 
     // Page transition: a calm fade and short rise.
     st.page_t = ui::approach(st.page_t, 1.0, st.anim.dt, 9.0);
@@ -269,6 +273,12 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
     g.pop_clip();
     st.clip = None;
 
+    let solid = if is_home {
+        (scroll / 160.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    header(st, g, w, solid);
     toasts(st, g);
 }
 
@@ -301,124 +311,138 @@ impl State {
 
 // ------------------------------------------------------------------ sidebar
 
-fn sidebar(st: &mut State, g: &mut Gfx, h: f32) {
-    g.fill(R::new(0.0, 0.0, SIDEBAR_W, h), BG_SIDEBAR);
-    g.fill(
-        R::new(SIDEBAR_W - 1.0, 0.0, 1.0, h),
-        C::rgb(255, 255, 255).a(0.05),
-    );
-
-    if let Some(logo) = st.logo {
-        g.image(logo, R::new(22.0, 24.0, 34.0, 34.0), 1.0);
+fn header(st: &mut State, g: &mut Gfx, w: f32, solid: f32) {
+    let hh = HEADER_H;
+    if solid > 0.0 {
+        g.fill(R::new(0.0, 0.0, w, hh), BG_SIDEBAR.a(0.94 * solid));
+        g.fill(
+            R::new(0.0, hh - 1.0, w, 1.0),
+            C::rgb(255, 255, 255).a(0.06 * solid),
+        );
     }
+    let side = (w * 0.025).clamp(24.0, 48.0);
+
+    // Brand.
+    ui::logo_mark(g, side, hh / 2.0 - 17.0, 34.0, 1.0);
+    let brand_t = T::new(20.0, Weight::Semi).track(-0.3);
+    let (bw, _) = g.measure("AmericasM", brand_t, 300.0);
     g.text(
         "AmericasM",
-        R::new(66.0, 22.0, 150.0, 22.0),
-        left(T::new(18.0, Weight::Semi).track(-0.2)),
+        R::new(side + 44.0, 0.0, bw + 4.0, hh),
+        left(brand_t),
         TEXT,
     );
+    let ver: String = VERSION.split('.').take(2).collect::<Vec<_>>().join(".");
     g.text(
-        "Multiplayer",
-        R::new(66.0, 42.0, 150.0, 18.0),
-        left(T::new(12.5, Weight::Medium)),
-        TEXT_3,
+        &ver,
+        R::new(side + 50.0 + bw, 0.0, 60.0, hh),
+        left(brand_t),
+        GREEN_LIGHT,
     );
+    let brand_end = side + 50.0 + bw + 50.0;
 
+    // Navigation pill, centered.
     let items = [
-        (Page::Home, "Home", Icon::Home),
-        (Page::Servers, "Servers", Icon::Globe),
-        (Page::Direct, "Direct Connect", Icon::Link),
-        (Page::Settings, "Settings", Icon::Gear),
+        (Page::Home, "Home"),
+        (Page::Servers, "Servers"),
+        (Page::Direct, "Direct Connect"),
+        (Page::Settings, "Settings"),
     ];
     let active_page = if st.page == Page::Detail {
         Page::Servers
     } else {
         st.page
     };
-    let item_h = 46.0;
-    let gap = 4.0;
-    let y0 = 96.0;
-    let active_idx = items.iter().position(|i| i.0 == active_page).unwrap_or(0);
-    let target_y = y0 + active_idx as f32 * (item_h + gap);
-    let ind_y = st.anim.to(&Id::Nav(Page::Home), 9, target_y, 14.0);
-    let pill = R::new(14.0, ind_y, SIDEBAR_W - 28.0, item_h);
-    g.round(pill, 11.0, BG_SURFACE);
-    g.round(
-        R::new(14.0, ind_y + 12.0, 3.0, item_h - 24.0),
-        1.5,
-        GREEN_LIGHT,
+    let nav_t = T::new(15.0, Weight::Semi);
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(_, l)| g.measure(l, nav_t, 300.0).0 + 40.0)
+        .collect();
+    let item_h = 42.0;
+    let pad = 5.0;
+    let nav_w: f32 = widths.iter().sum::<f32>() + pad * 2.0;
+    let nav_x = ((w - nav_w) / 2.0).max(brand_end + 16.0);
+    let nav = R::new(nav_x, (hh - item_h) / 2.0 - pad, nav_w, item_h + pad * 2.0);
+    g.round(nav, 15.0, BG_INSET.a(0.72));
+    g.round_stroke(nav, 15.0, C::rgb(255, 255, 255).a(0.06), 1.0);
+    let mut rects = Vec::new();
+    let mut x = nav.x + pad;
+    for wd in &widths {
+        rects.push(R::new(x, nav.y + pad, *wd, item_h));
+        x += wd;
+    }
+    let ai = items.iter().position(|i| i.0 == active_page).unwrap_or(0);
+    let ax = st.anim.to(&Id::Nav(Page::Home), 9, rects[ai].x, 16.0);
+    let aw = st.anim.to(&Id::Nav(Page::Home), 8, rects[ai].w, 16.0);
+    let ind = R::new(ax, nav.y + pad, aw, item_h);
+    g.round(ind, 11.0, GREEN);
+    g.gradient(
+        ind,
+        11.0,
+        (0.0, ind.y),
+        (0.0, ind.bottom()),
+        &[
+            (0.0, C::rgb(255, 255, 255).a(0.10)),
+            (1.0, C::rgb(255, 255, 255).a(0.0)),
+        ],
     );
-
-    for (i, (page, label, ic)) in items.iter().enumerate() {
-        let r = R::new(
-            14.0,
-            y0 + i as f32 * (item_h + gap),
-            SIDEBAR_W - 28.0,
-            item_h,
-        );
+    for (i, (page, label)) in items.iter().enumerate() {
+        let r = rects[i];
         let id = Id::Nav(*page);
         hit(st, id.clone(), r);
         let hv = hover(st, &id);
         let active = *page == active_page;
         if !active {
-            g.round(r, 11.0, BG_SURFACE.a(0.55 * hv));
+            g.round(r, 11.0, C::rgb(255, 255, 255).a(0.05 * hv));
         }
         if focused(st, &id) {
             g.round_stroke(r, 11.0, ui::BLUE, 2.0);
         }
         let c = if active { TEXT } else { TEXT_2.mix(TEXT, hv) };
-        let ic_c = if active {
-            GREEN_LIGHT
-        } else {
-            TEXT_3.mix(TEXT_2, hv)
-        };
-        icon(g, *ic, r.x + 18.0, r.cy() - 10.0, 20.0, ic_c);
-        g.text(
-            label,
-            R::new(r.x + 50.0, r.y, r.w - 56.0, r.h),
-            left(ts::BODY_M),
-            c,
-        );
+        g.text(label, r, nav_t.center(), c);
     }
 
-    // Readiness pill.
-    let (head, sub, tone) = st.preflight.sidebar_summary(VERSION);
-    let r = R::new(14.0, h - 78.0, SIDEBAR_W - 28.0, 60.0);
-    let id = Id::StatusPill;
-    hit(st, id.clone(), r);
-    let hv = hover(st, &id);
-    g.round(r, 12.0, BG_SURFACE.a(0.6 + 0.4 * hv));
-    g.round_stroke(r, 12.0, C::rgb(255, 255, 255).a(0.05), 1.0);
-    let dot = match tone {
-        PreflightTone::Ready => OK,
-        PreflightTone::Warn => WARN,
-        PreflightTone::Info => ui::BLUE,
-    };
-    if st.preflight.is_checking {
-        spinner(st, g, r.x + 22.0, r.y + 21.0, 6.0, dot);
-    } else {
-        g.circle(r.x + 22.0, r.y + 21.0, 8.0, dot.a(0.18));
-        g.circle(r.x + 22.0, r.y + 21.0, 4.0, dot);
-    }
+    // Readiness chip, right.
+    let (head, _sub, tone) = st.preflight.sidebar_summary(VERSION);
     let head = if st.installed() {
         head
     } else {
         "Not installed".to_owned()
     };
-    g.text(
-        &head,
-        R::new(r.x + 38.0, r.y + 10.0, r.w - 48.0, 22.0),
-        left(ts::SMALL_M),
-        TEXT,
-    );
-    g.text(
-        &sub,
-        R::new(r.x + 38.0, r.y + 30.0, r.w - 48.0, 20.0),
-        left(T::new(12.0, Weight::Regular)),
-        TEXT_3,
-    );
-    if focused(st, &id) {
-        g.round_stroke(r, 12.0, ui::BLUE, 2.0);
+    let chip_t = ts::SMALL_M;
+    let room = w - side - (nav.right() + 16.0);
+    let (tw, _) = g.measure(&head, chip_t, 260.0);
+    let show_text = room >= tw + 50.0;
+    let cw = if show_text { tw + 46.0 } else { 38.0 };
+    if room >= 38.0 {
+        let r = R::new(w - side - cw, (hh - 38.0) / 2.0, cw, 38.0);
+        let id = Id::StatusPill;
+        hit(st, id.clone(), r);
+        let hv = hover(st, &id);
+        let dot = match tone {
+            PreflightTone::Ready => OK,
+            PreflightTone::Warn => WARN,
+            PreflightTone::Info => ui::BLUE,
+        };
+        g.round(r, 19.0, BG_INSET.a(0.72).mix(BG_SURFACE, hv));
+        g.round_stroke(r, 19.0, dot.a(0.35), 1.0);
+        if st.preflight.is_checking {
+            spinner(st, g, r.x + 19.0, r.cy(), 6.0, dot);
+        } else {
+            g.circle(r.x + 19.0, r.cy(), 7.0, dot.a(0.2));
+            g.circle(r.x + 19.0, r.cy(), 3.5, dot);
+        }
+        if show_text {
+            g.text(
+                &head,
+                R::new(r.x + 34.0, r.y, r.w - 40.0, r.h),
+                left(chip_t),
+                TEXT.mix(dot, 0.25),
+            );
+        }
+        if focused(st, &id) {
+            g.round_stroke(r, 19.0, ui::BLUE, 2.0);
+        }
     }
 }
 
@@ -483,7 +507,12 @@ fn alert_banner(st: &mut State, g: &mut Gfx, content: R) -> f32 {
             return 0.0;
         };
     let h = 64.0;
-    let r = R::new(content.x + 24.0, 14.0, content.w - 48.0, h - 14.0);
+    let r = R::new(
+        content.x + 24.0,
+        content.y + 14.0,
+        content.w - 48.0,
+        h - 14.0,
+    );
     g.round(r, 12.0, BG_SURFACE_HI);
     g.round(R::new(r.x, r.y, 4.0, r.h), 2.0, accent);
     icon(g, Icon::Bell, r.x + 18.0, r.cy() - 10.0, 20.0, accent);
@@ -503,145 +532,221 @@ fn alert_banner(st: &mut State, g: &mut Gfx, content: R) -> f32 {
 // ------------------------------------------------------------------ home
 
 fn home(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
-    let (x, w) = content_column(st, MAX_W);
-    let mut y = y0 + 32.0;
-    let hero_h = (st.view.h * 0.5).clamp(330.0, 440.0);
-    hero(st, g, R::new(x, y, w, hero_h));
-    y += hero_h + 24.0;
-    y += news(st, g, R::new(x, y, w, 0.0));
+    let (w, h) = st.size;
+    let hero_h = (w * 0.40).clamp(440.0, 720.0).min((h * 0.72).max(440.0));
+    hero(st, g, R::new(0.0, y0, w, hero_h));
+    let (x, cw) = content_column(st, HOME_MAX_W);
+    let mut y = y0 + hero_h + 8.0;
+    y += alert_banner(st, g, R::new(x - 24.0, y - 14.0, cw + 48.0, 0.0));
+    y += if cw >= 980.0 {
+        news_split(st, g, R::new(x, y + 8.0, cw, 0.0))
+    } else {
+        news(st, g, R::new(x, y + 8.0, cw, 0.0), true)
+    } + 8.0;
     y + 40.0 - y0
 }
 
 fn hero(st: &mut State, g: &mut Gfx, r: R) {
-    g.shadow(r, 20.0, 0.8, 16.0);
-    let intro = st.anim.start_to(&Id::Play, 9, 0.0, 1.0, 1.6);
-    if g.push_round_clip(r, 20.0) {
-        g.fill(r, BG_SIDEBAR);
-        if let Some(img) = st.hero {
-            let zoom = 1.08 - 0.08 * ease_out(intro);
-            let img_w = (r.w * 0.72).max(r.h * 1.6);
-            let ir = R::new(r.right() - img_w, r.y, img_w, r.h);
-            g.image_cover(img, ir, 0.7, 0.55, zoom, 1.0);
-            g.gradient(
-                R::new(ir.x - 2.0, r.y, ir.w * 0.62, r.h),
-                0.0,
-                (ir.x, 0.0),
-                (ir.x + ir.w * 0.62, 0.0),
-                &[
-                    (0.0, BG_SIDEBAR),
-                    (0.45, BG_SIDEBAR.a(0.72)),
-                    (1.0, BG_SIDEBAR.a(0.0)),
-                ],
-            );
-        }
-        g.gradient(
-            r,
-            0.0,
-            (0.0, r.y + r.h * 0.55),
-            (0.0, r.bottom()),
-            &[(0.0, BG_SIDEBAR.a(0.0)), (1.0, BG_SIDEBAR.a(0.55))],
-        );
-        g.gradient(
-            R::new(r.x, r.y, r.w * 0.6, r.h),
-            0.0,
-            (r.x, 0.0),
-            (r.x + r.w * 0.6, 0.0),
-            &[(0.0, GREEN.a(0.10)), (1.0, GREEN.a(0.0))],
-        );
-        g.pop_layer();
+    let intro = st.anim.start_to(&Id::Play, 9, 0.0, 1.0, 1.4);
+    let e = ease_out(intro);
+    g.push_clip(r);
+    g.fill(r, BG_SIDEBAR);
+    if let Some(img) = st.hero {
+        let zoom = 1.06 - 0.06 * e;
+        g.image_cover(img, r, 0.55, 0.62, zoom, 1.0);
     }
-    g.round_stroke(r, 20.0, C::rgb(255, 255, 255).a(0.07), 1.0);
+    let eased = |n: usize, f: &dyn Fn(f32) -> C| -> Vec<(f32, C)> {
+        (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                (t, f(t))
+            })
+            .collect()
+    };
+    // Overall dim so the wordmark and buttons read on any part of the art.
+    g.fill(r, BG_SIDEBAR.a(0.34));
+    // Top: header legibility.
+    let top_h = 190.0f32.min(r.h * 0.4);
+    let stops = eased(12, &|t| BG_SIDEBAR.a(0.82 * (1.0 - t) * (1.0 - t)));
+    g.gradient(
+        R::new(r.x, r.y, r.w, top_h),
+        0.0,
+        (0.0, r.y),
+        (0.0, r.y + top_h),
+        &stops,
+    );
+    // Left: buttons side.
+    let left_w = r.w * 0.6;
+    let stops = eased(12, &|t| {
+        let k = 1.0 - t;
+        BG_SIDEBAR.a(0.62 * k * k * (3.0 - 2.0 * k))
+    });
+    g.gradient(
+        R::new(r.x, r.y, left_w, r.h),
+        0.0,
+        (r.x, 0.0),
+        (r.x + left_w, 0.0),
+        &stops,
+    );
+    // Bottom: melt into the page.
+    let bot_h = r.h * 0.5;
+    let stops = eased(16, &|t| BG_CANVAS.a(t * t * (3.0 - 2.0 * t)));
+    g.gradient(
+        R::new(r.x, r.bottom() - bot_h, r.w, bot_h + 1.0),
+        0.0,
+        (0.0, r.bottom() - bot_h),
+        (0.0, r.bottom()),
+        &stops,
+    );
+    // Soft band behind the wordmark so the tagline reads over busy art.
+    let band_c = r.y + HEADER_H + (r.h - HEADER_H) * 0.33;
+    let band_h = (r.h * 0.5).max(220.0);
+    let stops = eased(16, &|t| {
+        let d = 1.0 - (2.0 * t - 1.0).abs();
+        BG_SIDEBAR.a(0.38 * d * d * (3.0 - 2.0 * d))
+    });
+    g.gradient(
+        R::new(r.x, band_c - band_h / 2.0, r.w, band_h),
+        0.0,
+        (0.0, band_c - band_h / 2.0),
+        (0.0, band_c + band_h / 2.0),
+        &stops,
+    );
+    g.dither(r, 1.0);
+    g.pop_clip();
 
-    let tx = r.x + 48.0;
-    let tw = (r.w * 0.55).max(360.0).min(r.w - 96.0);
-    let lift = (1.0 - ease_out(intro)) * 10.0;
-    let installed = st.installed();
-    // Big AmericasM wordmark, like the original banner: logo mark + name.
-    let mark = (r.h * 0.17).clamp(52.0, 72.0);
-    let title_t = T::new(mark * 1.02, Weight::Semi).track(-0.5);
-    let block_h = mark + 18.0 + 56.0 + 26.0 + 50.0;
-    let mut y = r.y + (r.h - block_h) / 2.0 + lift;
-    if let Some(logo) = st.logo {
-        g.image(logo, R::new(tx, y, mark, mark), 1.0);
-    }
+    // Wordmark: logo mark + AmericasM, with GTA VI MULTIPLAYER under it.
+    let m = (r.h * 0.2).clamp(76.0, 150.0).min(r.w * 0.11);
+    let word_t = T::new(m * 1.0, Weight::Semi).track(-m * 0.012);
+    let (tw, _) = g.measure("AmericasM", word_t, 4000.0);
+    let gap = m * 0.16;
+    let total = m + gap + tw;
+    let wx = r.x + (r.w - total) / 2.0;
+    let wy = r.y + HEADER_H + (r.h - HEADER_H) * 0.30 - m / 2.0 + (1.0 - e) * 12.0;
+    let old = g.alpha;
+    g.alpha *= e;
+    ui::logo_mark(g, wx, wy, m, 0.96);
+    let text_r = R::new(wx + m + gap, wy - m * 0.08, tw + 8.0, m * 1.2);
     g.text(
         "AmericasM",
-        R::new(tx + mark + 16.0, y - mark * 0.06, tw, mark * 1.2),
-        left(title_t),
-        TEXT,
+        text_r.offset(0.0, m * 0.03),
+        left(word_t),
+        C::rgb(0, 0, 0).a(0.35),
     );
-    y += mark + 18.0;
-    let tagline = if installed {
-        "Play on a community server or host one of your own."
-    } else {
-        "Install the multiplayer client to start playing with friends."
-    };
-    let th = wrapped(
-        g,
-        tagline,
-        tx,
-        y,
-        tw.min(520.0),
-        T::new(19.0, Weight::Medium),
-        TEXT_2,
+    g.text("AmericasM", text_r, left(word_t), TEXT.a(0.96));
+    let sub_t = T::new((m * 0.2).max(14.0), Weight::Semi).track(m * 0.07);
+    let sub_r = R::new(wx + m + gap, wy + m * 1.02, tw, m * 0.32);
+    g.text(
+        "GTA VI MULTIPLAYER",
+        sub_r.offset(0.0, 2.0),
+        sub_t.center(),
+        C::rgb(0, 0, 0).a(0.45),
     );
-    y += th.max(26.0) + 8.0;
-    let (servers, players) = st.online_counts();
-    let sub = if !installed {
-        "Setup takes about a minute. Your singleplayer saves stay untouched.".to_owned()
-    } else if st.refreshing && !st.refreshed_once && servers == 0 {
-        "Looking for servers…".to_owned()
-    } else if servers == 0 {
-        "Start the game and pick a server, or join one by its address.".to_owned()
-    } else {
-        format!(
-            "{servers} {} online · {players} {} playing right now",
-            if servers == 1 { "server" } else { "servers" },
-            if players == 1 { "player" } else { "players" }
-        )
-    };
-    if installed && servers > 0 {
-        g.circle(tx + 4.0, y + 10.0, 4.0, OK);
-        g.text(&sub, R::new(tx + 16.0, y, tw, 20.0), left(ts::BODY), TEXT_2);
-    } else {
-        g.text(&sub, R::new(tx, y, tw, 20.0), left(ts::BODY), TEXT_3);
-    }
-    y += 40.0;
+    g.text("GTA VI MULTIPLAYER", sub_r, sub_t.center(), TEXT.a(0.9));
+    g.alpha = old;
 
-    let bh = 50.0;
+    // Bottom row: actions left, live stats right.
+    let side = (r.w * 0.025)
+        .clamp(24.0, 48.0)
+        .max(content_column(st, HOME_MAX_W).0);
+    let bh = 54.0;
+    let by = r.bottom() - bh - (r.h * 0.11).clamp(36.0, 72.0);
+    let installed = st.installed();
+    let (servers, players) = st.online_counts();
+    let chip_y = by - 44.0;
+    let tag = if installed { "AMERICASM 2.0" } else { "NEW" };
+    let cw1 = ui::chip(g, tag, side, chip_y, GREEN_LIGHT, GREEN.a(0.22));
+    let (ready_label, ready_c) = if !installed {
+        ("Not installed", WARN)
+    } else if st.preflight.is_checking {
+        ("Checking…", ui::BLUE)
+    } else if st.preflight.all_ready() {
+        ("Ready to play", OK)
+    } else {
+        ("Needs attention", WARN)
+    };
+    ui::chip(
+        g,
+        ready_label,
+        side + cw1 + 8.0,
+        chip_y,
+        ready_c,
+        ready_c.a(0.16),
+    );
+
     let play_label = if installed {
-        "Play"
+        "Play now"
     } else {
         "Install AmericasM"
     };
-    let pw = ui::button_width(g, play_label, true).max(150.0);
+    let pw = ui::button_width(g, play_label, true).max(170.0);
     button(
         st,
         g,
         Id::Play,
-        R::new(tx, y, pw, bh),
+        R::new(side, by, pw, bh),
         play_label,
         Some(Icon::Play),
         BtnKind::Primary,
     );
+    let mut right_edge = side + pw;
     if installed && let Some(last) = st.last_played().cloned() {
-        let label = format!("Rejoin {}", last.display_name());
-        let lw = (ui::button_width(g, &label, false))
-            .min(tw - pw - 12.0)
-            .max(120.0);
+        let label = format!("Resume: {}", last.display_name());
+        let lw = ui::button_width(g, &label, false).clamp(140.0, 360.0);
         button(
             st,
             g,
             Id::Resume,
-            R::new(tx + pw + 12.0, y, lw, bh),
+            R::new(side + pw + 12.0, by, lw, bh),
             &label,
             None,
             BtnKind::Secondary,
         );
+        right_edge += 12.0 + lw;
+    }
+
+    // Live stats panel.
+    let best = st
+        .entries
+        .iter()
+        .filter(|e| e.online != Some(false))
+        .filter_map(|e| e.ping_ms)
+        .min();
+    let stats: [(String, &str, C); 3] = [
+        (servers.to_string(), "Servers live", GREEN_LIGHT),
+        (players.to_string(), "Players online", GREEN_LIGHT),
+        (
+            best.map_or_else(|| "–".to_owned(), |b| format!("{b} ms")),
+            "Best ping",
+            ui::BLUE,
+        ),
+    ];
+    let col = 128.0;
+    let sw = col * 3.0 + 24.0;
+    let sx = r.right() - side - sw;
+    if sx > right_edge + 32.0 {
+        let sr = R::new(sx, by - 22.0, sw, bh + 22.0);
+        g.round(sr, 14.0, BG_SIDEBAR.a(0.72));
+        g.round_stroke(sr, 14.0, C::rgb(255, 255, 255).a(0.07), 1.0);
+        for (i, (v, label, c)) in stats.iter().enumerate() {
+            let cx = sr.x + 18.0 + i as f32 * col;
+            g.text(
+                v,
+                R::new(cx, sr.y + 12.0, col - 8.0, 32.0),
+                left(T::new(26.0, Weight::Semi)),
+                *c,
+            );
+            g.text(
+                label,
+                R::new(cx, sr.y + 44.0, col - 8.0, 20.0),
+                left(ts::SMALL),
+                TEXT_2,
+            );
+        }
     }
 }
 
-fn news(st: &mut State, g: &mut Gfx, r: R) -> f32 {
+fn news(st: &mut State, g: &mut Gfx, r: R, tabs: bool) -> f32 {
     let pad = 28.0;
     let items: Vec<_> = st.news.items.iter().take(4).cloned().collect();
     let x = r.x + pad;
@@ -669,7 +774,19 @@ fn news(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     card(g, R::new(r.x, r.y, r.w, card_h));
 
     let mut y = r.y + 22.0;
-    g.text("Patch notes", R::new(x, y, 200.0, 28.0), left(ts::H3), TEXT);
+    if !tabs {
+        if let Some(it) = &item {
+            let mut cx = x;
+            if !it.version.is_empty() {
+                cx += ui::chip(g, &it.version, cx, y + 3.0, GREEN_LIGHT, GREEN.a(0.22)) + 8.0;
+            }
+            if !it.tag.is_empty() && it.tag != it.version {
+                ui::chip(g, &title_case(&it.tag), cx, y + 3.0, STAR, STAR.a(0.16));
+            }
+        }
+    } else {
+        g.text("Patch notes", R::new(x, y, 200.0, 28.0), left(ts::H3), TEXT);
+    }
     // Version tabs.
     let mut tx = r.right() - pad;
     let tab_h = 32.0;
@@ -684,7 +801,7 @@ fn news(st: &mut State, g: &mut Gfx, r: R) -> f32 {
         })
         .collect();
     let mut rects = Vec::new();
-    for (i, label) in labels.iter().enumerate().rev() {
+    for (i, label) in labels.iter().enumerate().rev().filter(|_| tabs) {
         let (tw, _) = g.measure(label, ts::SMALL_M, 200.0);
         let bw = tw + 26.0;
         tx -= bw;
@@ -778,6 +895,88 @@ fn news(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     }
     g.alpha = old;
     card_h
+}
+
+/// Wide Home: a list of recent updates on the left, the selected one in full
+/// on the right.
+fn news_split(st: &mut State, g: &mut Gfx, r: R) -> f32 {
+    let items: Vec<_> = st.news.items.iter().take(4).cloned().collect();
+    g.text(
+        "PATCH NOTES & NEWS",
+        R::new(r.x, r.y, 300.0, 24.0),
+        left(ts::EYEBROW),
+        TEXT_2,
+    );
+    let top = r.y + 40.0;
+    if items.is_empty() {
+        return 40.0 + news(st, g, R::new(r.x, top, r.w, 0.0), false);
+    }
+    let list_w = (r.w * 0.3).clamp(340.0, 440.0);
+    let sel = st.news_tab.min(items.len() - 1);
+    let card_h = 128.0;
+    let mut y = top;
+    for (i, it) in items.iter().enumerate() {
+        let cr = R::new(r.x, y, list_w, card_h);
+        let id = Id::NewsTab(i);
+        hit(st, id.clone(), cr);
+        let hv = hover(st, &id);
+        let active = i == sel;
+        let a = st.anim.to(&id, 4, if active { 1.0 } else { 0.0 }, 12.0);
+        g.round(
+            cr,
+            14.0,
+            BG_SURFACE.mix(BG_SURFACE_HI, (a + hv * 0.5).min(1.0)),
+        );
+        g.round_stroke(
+            cr,
+            14.0,
+            C::rgb(255, 255, 255).a(0.05).mix(GREEN_LIGHT.a(0.45), a),
+            1.0,
+        );
+        if a > 0.01 {
+            g.round(
+                R::new(cr.x, cr.y + 16.0, 3.0, cr.h - 32.0),
+                1.5,
+                GREEN_LIGHT.a(a),
+            );
+        }
+        if focused(st, &id) {
+            g.round_stroke(cr, 14.0, ui::BLUE, 2.0);
+        }
+        let px = cr.x + 20.0;
+        let pw = cr.w - 40.0;
+        let label = if it.version.is_empty() {
+            title_case(&it.tag)
+        } else {
+            it.version.clone()
+        };
+        ui::chip(g, &label, px, cr.y + 16.0, GREEN_LIGHT, GREEN.a(0.2));
+        g.text(
+            &it.date,
+            R::new(px, cr.y + 16.0, pw, 22.0),
+            ts::SMALL.right(),
+            TEXT_3,
+        );
+        g.text(
+            &it.title,
+            R::new(px, cr.y + 46.0, pw, 24.0),
+            left(ts::LABEL),
+            TEXT,
+        );
+        let sr = R::new(px, cr.y + 74.0, pw, 40.0);
+        g.push_clip(sr);
+        wrapped(g, &it.summary, px, sr.y, pw, ts::SMALL, TEXT_2);
+        g.pop_clip();
+        y += card_h + 12.0;
+    }
+    let list_h = y - 12.0 - top;
+    let dh = news(
+        st,
+        g,
+        R::new(r.x + list_w + 20.0, top, r.w - list_w - 20.0, 0.0),
+        false,
+    );
+    40.0 + list_h.max(dh)
 }
 
 fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
@@ -1936,7 +2135,7 @@ fn toasts(st: &mut State, g: &mut Gfx) {
     }
     let now = Instant::now();
     let (w, h) = st.size;
-    let tw = 420.0f32.min(w - SIDEBAR_W - 48.0);
+    let tw = 420.0f32.min(w - 48.0);
     let mut y = h - 24.0;
     let list: Vec<_> = st
         .toasts

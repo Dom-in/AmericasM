@@ -84,10 +84,9 @@ const DEFAULT_W: f32 = 1280.0;
 const DEFAULT_H: f32 = 800.0;
 const MIN_W: f32 = 940.0;
 const MIN_H: f32 = 600.0;
-pub const SIDEBAR_W: f32 = 240.0;
+pub const HEADER_H: f32 = 76.0;
 
 const HERO_JPG: &[u8] = include_bytes!("../../assets/launcher/hero.jpg");
-const LOGO_PNG: &[u8] = include_bytes!("../../assets/launcher/logo.png");
 
 const NO_INSTALL: &str = "AmericasM isn't installed yet. Open Setup to install it.";
 
@@ -187,7 +186,6 @@ pub struct State {
     media_inflight: usize,
     media_cache: Option<PathBuf>,
     pub hero: Option<ImageId>,
-    pub logo: Option<ImageId>,
     pub alert_tracker: AvailabilityAlertTracker,
     pub pending_alert_join: Option<PendingJoinConfirmation>,
 
@@ -324,7 +322,6 @@ impl State {
             media_inflight: 0,
             media_cache: default_media_cache_dir(),
             hero: None,
-            logo: None,
             alert_tracker,
             pending_alert_join: None,
             page: Page::Home,
@@ -1333,7 +1330,6 @@ impl State {
         }
         if self.hero.is_none() {
             self.hero = g.load_image(HERO_JPG, 0);
-            self.logo = g.load_image(LOGO_PNG, 0);
         }
         self.size = (pw as f32 / self.scale(), ph as f32 / self.scale());
         self.paint_frame(&mut g);
@@ -1836,7 +1832,6 @@ pub fn render_offscreen_png(
         .offscreen_target((size.0 * s) as u32, (size.1 * s) as u32, dpi)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     st.hero = g.load_image(HERO_JPG, 0);
-    st.logo = g.load_image(LOGO_PNG, 0);
     st.size = size;
     for _ in 0..60 {
         st.last_frame = Some(Instant::now() - Duration::from_millis(40));
@@ -1927,6 +1922,7 @@ mod render_tests {
             (96.0, (1280.0, 800.0), "1x"),
             (144.0, (1280.0, 800.0), "15x"),
             (96.0, (960.0, 620.0), "small"),
+            (96.0, (1920.0, 1040.0), "big"),
         ] {
             for (page, name) in [
                 (Page::Home, "home"),

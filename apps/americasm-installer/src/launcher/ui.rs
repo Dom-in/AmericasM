@@ -126,10 +126,8 @@ pub enum BtnKind {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Icon {
-    Home,
     Globe,
     Link,
-    Gear,
     Play,
     Search,
     Refresh,
@@ -158,21 +156,6 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
     let p = |px: f32, py: f32| (x + px * s, y + py * s);
     let w = (1.9 * s).max(1.25);
     match ic {
-        Icon::Home => {
-            g.polyline(&[p(3.5, 10.5), p(12.0, 3.5), p(20.5, 10.5)], c, w, false);
-            g.polyline(
-                &[p(5.5, 9.0), p(5.5, 20.0), p(18.5, 20.0), p(18.5, 9.0)],
-                c,
-                w,
-                false,
-            );
-            g.polyline(
-                &[p(10.0, 20.0), p(10.0, 14.0), p(14.0, 14.0), p(14.0, 20.0)],
-                c,
-                w,
-                false,
-            );
-        }
         Icon::Globe => {
             g.circle_stroke(x + 12.0 * s, y + 12.0 * s, 8.5 * s, c, w);
             g.line(x + 3.5 * s, y + 12.0 * s, x + 20.5 * s, y + 12.0 * s, c, w);
@@ -201,22 +184,6 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
                 c,
                 w,
             );
-        }
-        Icon::Gear => {
-            let (cx, cy) = (x + 12.0 * s, y + 12.0 * s);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                g.line(
-                    cx + a.cos() * 7.0 * s,
-                    cy + a.sin() * 7.0 * s,
-                    cx + a.cos() * 9.6 * s,
-                    cy + a.sin() * 9.6 * s,
-                    c,
-                    w * 1.25,
-                );
-            }
-            g.circle_stroke(cx, cy, 6.3 * s, c, w);
-            g.circle_stroke(cx, cy, 2.5 * s, c, w);
         }
         Icon::Play => {
             g.polygon(&[p(7.0, 4.5), p(19.5, 12.0), p(7.0, 19.5)], c);
@@ -847,4 +814,49 @@ pub fn left(t: T) -> T {
     t.align = Align::Left;
     t.valign = VAlign::Center;
     t
+}
+
+/// The AmericasM folded-ribbon "A" mark (assets/americasm-logo.svg), drawn as
+/// vectors so it stays sharp at any size and DPI. `size` is the glyph width.
+pub fn logo_mark(g: &mut Gfx, x: f32, y: f32, size: f32, opacity: f32) {
+    const SHAPES: [(&[(f32, f32)], u32); 6] = [
+        (&[(148.0, 44.0), (126.0, 96.0), (138.0, 122.0)], 0x436C12),
+        (
+            &[(148.0, 44.0), (182.0, 122.0), (138.0, 122.0), (126.0, 96.0)],
+            0x5B8E1C,
+        ),
+        (
+            &[
+                (82.0, 212.0),
+                (104.0, 158.0),
+                (144.0, 136.0),
+                (156.0, 168.0),
+            ],
+            0xDCE2E8,
+        ),
+        (&[(82.0, 212.0), (104.0, 158.0), (112.0, 174.0)], 0xB5C0CC),
+        (
+            &[
+                (144.0, 136.0),
+                (196.0, 154.0),
+                (218.0, 212.0),
+                (174.0, 212.0),
+                (156.0, 168.0),
+            ],
+            0xFFFFFF,
+        ),
+        (
+            &[(38.0, 212.0), (108.0, 44.0), (148.0, 44.0), (82.0, 212.0)],
+            0xFFFFFF,
+        ),
+    ];
+    let s = size / 180.0;
+    let oy = y + (size - 168.0 * s) / 2.0;
+    for (pts, col) in SHAPES {
+        let p: Vec<(f32, f32)> = pts
+            .iter()
+            .map(|(px, py)| (x + (px - 38.0) * s, oy + (py - 44.0) * s))
+            .collect();
+        g.polygon(&p, hex(col).a(opacity));
+    }
 }
