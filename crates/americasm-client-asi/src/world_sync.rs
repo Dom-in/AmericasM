@@ -7199,42 +7199,62 @@ struct PedRise {
     packet_only: bool,
 }
 
-/// When the first fast climb straddles two draw frames, use the last
-/// completed network segment to corroborate it. A future pose, old climb,
-/// missing sample or vehicle transition is not evidence of takeoff.
+/// Look at completed segments only. An interpolated draw frame may
+/// straddle the fastest part of takeoff even with every packet present.
 fn recent_takeoff(
     peer: &americasm_proto::RemotePlayer,
     render_ms: u64,
     interval_ms: u64,
 ) -> Option<f32> {
+    let mut before = None;
     let mut previous = None;
     let mut latest = None;
     for (_, stamp, state) in peer.snapshots_iter() {
         if stamp > render_ms {
             break;
         }
+        before = previous;
         previous = latest;
         latest = Some((stamp, state));
     }
     let (a_ms, a) = previous?;
     let (b_ms, b) = latest?;
     let span = b_ms.checked_sub(a_ms)?;
+    let on_foot = |st: &PlayerState| {
+        st.player_id == peer.player_id
+            && st.ped_model == b.ped_model
+            && !st.veh_net_id.is_valid()
+            && st.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) == 0
+            && st.vel[2].abs() < PED_JUMP_LANDED_VZ_MPS
+    };
     if span != interval_ms
         || !(4..=150).contains(&span)
         || render_ms - b_ms >= span
-        || a.ped_model != b.ped_model
-        || [a, b].iter().any(|st| {
-            st.player_id != peer.player_id
-                || !st.vel[2].is_finite()
-                || st.veh_net_id.is_valid()
-                || st.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
-                || st.vel[2].abs() >= PED_JUMP_LANDED_VZ_MPS
-        })
+        || !on_foot(a)
+        || !on_foot(b)
     {
         return None;
     }
     let speed = (b.pos[2] - a.pos[2]) * 1000. / span as f32;
-    (3.0..=6.5).contains(&speed).then_some(speed)
+    if (3.0..=6.5).contains(&speed) {
+        return Some(speed);
+    }
+
+    // Each compact endpoint rounds by up to half a position increment.
+    // Accept a borderline rise only after another full, slower climb.
+    // A flat or steady ramp cannot supply this confirmation.
+    const HEIGHT_INCREMENT_M: f32 = 1.0 / 2048.0;
+    let (prev_ms, prev) = before?;
+    if a_ms.checked_sub(prev_ms)? != span || !on_foot(prev) {
+        return None;
+    }
+    let rise = a.pos[2] - prev.pos[2];
+    let initial_speed = rise * 1000. / span as f32;
+    (rise + HEIGHT_INCREMENT_M >= 3.0 * span as f32 / 1000.
+        && initial_speed < 3.0
+        && speed >= PED_JUMP_UP_SPEED_MPS
+        && initial_speed - speed > 0.1)
+        .then_some(initial_speed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -16551,6 +16571,110 @@ mod layout_tests {
                 }
             }
             assert_eq!(height.is_jumping(), !grounded, "missing measured ascent");
+        }
+    }
+
+    #[test]
+    fn rounded_takeoff_needs_a_second_slowing_packet_and_ground_clearance() {
+        // Recorded compact Z coordinates. The first rise was 245/2048 m in
+        // 40 ms. Neither it nor a draw frame reached 3 m/s on its own.
+        let mut peer = americasm_proto::RemotePlayer::new(PlayerId(7), "runner", 9);
+        for (i, z) in [
+            66.75, 66.75, 66.86963, 66.97705, 67.07373, 67.16406, 67.239746, 67.35547, 67.39746,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = 87320 + i as u64 * 40;
+            peer.push_snapshot_with_server_time(
+                PlayerState {
+                    player_id: PlayerId(7),
+                    ped_model: 9,
+                    pos: [0., 0., z],
+                    seat_idx: -1,
+                    ..PlayerState::default()
+                },
+                time,
+                time,
+            );
+        }
+        let start = Instant::now();
+        for grounded in [false, true] {
+            let mut height = PedHeightFollow::default();
+            for (us, ms, ground) in [
+                (0, 87362, 66.71603),
+                (34081, 87396, 66.71535),
+                (67294, 87429, 66.714645),
+                (101178, 87463, 66.71391),
+                (133715, 87496, 66.71319),
+                (167078, 87529, 66.71243),
+                (200185, 87562, 66.711685),
+            ] {
+                let sampled = peer.sample_at_server_time(ms).unwrap();
+                let engine = if grounded {
+                    sampled.pos[2] - 0.02
+                } else {
+                    ground
+                };
+                let now = start + Duration::from_micros(us);
+                height.step_with_takeoff(engine, sampled.pos[2], sampled.vel[2], now, 40, || {
+                    recent_takeoff(&peer, ms, 40)
+                });
+                assert_eq!(height.is_jumping(), !grounded && ms >= 87529, "at {ms}");
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_takeoff_rejects_ramps_gaps_and_an_unrelated_previous_pose() {
+        let triplet = |rise: u32, follow: u32, first_ms: u64, change: fn(&mut PlayerState)| {
+            let mut peer = americasm_proto::RemotePlayer::new(PlayerId(7), "runner", 9);
+            for (time, z) in [(first_ms, 0), (140, rise), (180, rise + follow)] {
+                let mut state = PlayerState {
+                    player_id: PlayerId(7),
+                    ped_model: 9,
+                    pos: [0., 0., z as f32 / 2048.],
+                    seat_idx: -1,
+                    ..PlayerState::default()
+                };
+                if time == first_ms {
+                    change(&mut state);
+                }
+                peer.push_snapshot_with_server_time(state, time, time);
+            }
+            peer
+        };
+        let ok = triplet(245, 220, 100, |_| {});
+        assert_eq!(recent_takeoff(&ok, 179, 40), None);
+        assert_eq!(recent_takeoff(&ok, 180, 40), Some(245. * 25. / 2048.));
+        assert_eq!(recent_takeoff(&ok, 220, 40), None);
+        for (first, second, ms) in [
+            (244, 220, 100),
+            (245, 245, 100),
+            (245, 240, 100),
+            (245, 163, 100),
+            (245, 0, 100),
+            (245, 220, 60),
+        ] {
+            let peer = triplet(first, second, ms, |_| {});
+            assert_eq!(
+                recent_takeoff(&peer, 180, 40),
+                None,
+                "{first}, {second}, {ms}"
+            );
+        }
+        let interruptions: [fn(&mut PlayerState); 7] = [
+            |st| st.player_id = PlayerId(4),
+            |st| st.ped_model = 10,
+            |st| st.flags = player_flags::DEAD,
+            |st| st.flags = player_flags::IN_VEHICLE,
+            |st| st.veh_net_id = NetEntityId(9),
+            |st| st.vel[2] = f32::NAN,
+            |st| st.vel[2] = -2.0,
+        ];
+        for change in interruptions {
+            let peer = triplet(245, 220, 100, change);
+            assert_eq!(recent_takeoff(&peer, 180, 40), None);
         }
     }
 
