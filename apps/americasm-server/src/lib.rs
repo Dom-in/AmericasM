@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+pub mod admin_approval;
 pub mod admin_http;
 pub mod anticheat;
 pub mod asset_http;
@@ -18,12 +19,17 @@ pub mod log_buffer;
 pub mod pg_mirror;
 pub mod pg_wire;
 pub mod rcon;
+pub mod resource_config_store;
 pub mod resource_mgr;
 pub mod security;
 pub mod server;
+pub mod server_rules;
 pub mod storage_pg;
+pub mod temp_permissions;
 pub mod voice_router;
 pub mod webhook;
+pub mod webhook_queue;
+pub mod whitelist_apps;
 pub mod world_state;
 
 pub use admin::{AdminAuditEntry, AdminAuditLog};
@@ -39,7 +45,8 @@ pub use anticheat::{
     PhysicsEnvelope, QueueGraceTable, SaltedBanMatcher, SaltedBanRecord,
 };
 pub use asset_http::{
-    AssetCdnUrlError, AssetHttpServer, ByteRange, DEFAULT_ASSET_HTTP_BIND, RangeParseError,
+    AssetCdnUrlError, AssetHttpServer, ByteRange, DEFAULT_ASSET_HTTP_BIND,
+    MAX_PUBLIC_WHITELIST_BODY_BYTES, PublicWhitelistBackend, RangeParseError,
     download_and_verify_asset, fetch_manifest, http_get, http_get_with_headers, parse_byte_range,
     validate_asset_cdn_url,
 };
@@ -94,6 +101,10 @@ pub use rcon::{
     DEFAULT_RCON_BIND, RconClient, RconServer, compute_rcon_frame_mac, compute_rcon_mac,
     derive_rcon_key, derive_rcon_session_key,
 };
+pub use resource_config_store::{
+    ConfigActor, ConfigApplyOutcome, ConfigChangeRecord, ConfigFieldDiff, ConfigStoreError,
+    MAX_HISTORY_PER_RESOURCE, ResourceConfigStore, parse_config_patch_json,
+};
 pub use resource_mgr::{
     EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED, ResourceManager, ScriptFlush,
 };
@@ -121,5 +132,29 @@ pub use webhook::{
     ParsedWebhookUrl, WEBHOOK_QUEUE_CAPACITY, WebhookDispatcher, WebhookHandle,
     is_forbidden_webhook_ip, is_host_allowlisted, parse_and_validate_webhook_url,
     resolve_and_validate_ssrf, resolve_and_validate_ssrf_with, validate_webhook_request_parts,
+};
+pub use webhook_queue::{
+    AttemptOutcome, DEFAULT_DELIVERY_TTL_SECS, DEFAULT_INITIAL_BACKOFF_SECS, DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_BACKOFF_SECS, DEFAULT_MAX_HISTORY_DELIVERIES, DEFAULT_MAX_PENDING_QUEUE,
+    DeliveryStatus, EnqueueWebhookRequest, LiveSsrfPinnedTransport, OutboundWebhookRequest,
+    PersistentWebhookQueue, ReliableWebhookHandle, ReliableWebhookService, TransportOutcome,
+    WebhookAttemptRecord, WebhookDeliveryView, WebhookQueueError, WebhookQueuePolicy,
+    WebhookQueueStats, WebhookTransport, derive_sibling_sqlite_path, is_in_memory_sqlite_path,
+    is_sensitive_key_name, redact_diagnostic_text, redact_headers, redact_webhook_url,
+};
+pub use whitelist_apps::{
+    ALLOWED_DISCORD_WEBHOOK_HOSTS, ApplicationListFilter, ApplicationListPage,
+    DEFAULT_COOLDOWN_SECS, DEFAULT_EXPIRY_SECS, DEFAULT_RETENTION_SECS,
+    DEFAULT_WITHDRAW_COOLDOWN_SECS, DecisionNotification, DeleteWhitelistAppTarget,
+    DiscordWebhookEvent, MAX_NOTIFICATIONS_PER_IDENTITY, MAX_REPLAY_NONCES,
+    MAX_STORED_APPLICATIONS, PurgeReport, ReviewDecision, ReviewDecisionRequest, ReviewOutcome,
+    ReviewerContext, ReviewerRole, SubmitOutcome, WhitelistAppConfig, WhitelistAppError,
+    WhitelistAppRecord, WhitelistAppStore, default_form_fields, dispatch_discord_webhook,
+    encode_admin_record_json, encode_config_json_redacted, encode_error_json,
+    encode_form_spec_response, encode_list_page_json, encode_purge_report_json,
+    encode_review_outcome_json, encode_status_response, encode_submit_response,
+    parse_config_patch_json as parse_whitelist_config_patch_json, parse_delete_request_json,
+    parse_list_filter_query, parse_review_decision_json, parse_reviewer_context_json,
+    redact_discord_webhook_url, validate_discord_webhook_url,
 };
 pub use world_state::{DEFAULT_RESPAWN_POINTS, MAX_DOOR_INTERACT_DIST_M, WorldStateManager};

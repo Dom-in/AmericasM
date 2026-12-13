@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle_tree;
+pub mod config_schema;
 pub mod conflict_detector;
 pub mod fxmanifest;
 pub mod graph;
@@ -14,6 +15,13 @@ pub mod locale;
 pub mod manifest;
 
 use thiserror::Error;
+
+pub use config_schema::{
+    CONFIG_SCHEMA_FILENAME, ConfigAdminRole, ConfigApplyMode, ConfigFieldDef, ConfigFieldKind,
+    ConfigSchemaError, ConfigValidationError, ConfigValue, DropdownOption, ListItemKind,
+    MAX_CONFIG_SCHEMA_BYTES, MAX_SCHEMA_FIELDS, REDACTED_VALUE, ResourceConfigSchema,
+    TextPatternRule, parse_config_schema_toml, validate_field_key,
+};
 
 pub use conflict_detector::{
     CONFLICT_REPORT_SCHEMA_VERSION, ConflictDetectorConfig, ConflictDiagnostic, ConflictExitCode,

@@ -17,18 +17,32 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use americasm_browser::whitelist_client::{
+    parse_signed_notification_ack_json, parse_signed_status_query_json, parse_signed_submit_json,
+    parse_signed_withdraw_json,
+};
 use americasm_resources::ResourceCatalog;
 
 use crate::security::TokenBucket;
+use crate::webhook::WebhookHandle;
+use crate::webhook_queue::is_in_memory_sqlite_path;
+use crate::whitelist_apps::{
+    WhitelistAppStore, dispatch_discord_webhook, encode_error_json, encode_form_spec_response,
+    encode_status_response, encode_submit_response,
+};
 
 /// Default bind address when HTTP asset delivery is enabled.
 pub const DEFAULT_ASSET_HTTP_BIND: &str = "127.0.0.1:30122";
 
 /// Maximum incoming HTTP request header size accepted (4 KiB).
 const MAX_HTTP_REQ_BYTES: usize = 4096;
+
+/// Maximum JSON request body accepted on public Ed25519-signed F02 whitelist routes (`32 KiB`).
+pub const MAX_PUBLIC_WHITELIST_BODY_BYTES: usize = 32 * 1024;
 
 /// Maximum new connections accepted per server step tick.
 const MAX_ACCEPT_PER_POLL: usize = 16;
@@ -347,12 +361,71 @@ pub fn parse_byte_range(header_val: &str, total_len: u64) -> Result<ByteRange, R
     })
 }
 
+/// Shared off-tick backend wiring public Ed25519-signed F02 whitelist application endpoints
+/// (`/v1/whitelist/{form,apply,withdraw,status,notifications/ack}`) onto [`AssetHttpServer`].
+#[derive(Clone)]
+pub struct PublicWhitelistBackend {
+    pub store: Arc<Mutex<WhitelistAppStore>>,
+    pub sqlite_path: Option<PathBuf>,
+    pub is_whitelisted_hook: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    pub webhook_handle: Option<WebhookHandle>,
+    pub clock_override: Option<u64>,
+}
+
+impl PublicWhitelistBackend {
+    pub fn new(store: Arc<Mutex<WhitelistAppStore>>) -> Self {
+        Self {
+            store,
+            sqlite_path: None,
+            is_whitelisted_hook: None,
+            webhook_handle: None,
+            clock_override: None,
+        }
+    }
+
+    fn now_unix(&self) -> u64 {
+        self.clock_override.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        })
+    }
+
+    fn persist_if_configured(&self, store: &WhitelistAppStore) -> Result<(), String> {
+        let Some(path) = self.sqlite_path.as_deref() else {
+            return Ok(());
+        };
+        if is_in_memory_sqlite_path(path) {
+            return Ok(());
+        }
+        let mut conn = rusqlite::Connection::open(path)
+            .map_err(|e| format!("open whitelist sqlite failed: {e}"))?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        WhitelistAppStore::init_sqlite_schema(&conn)
+            .map_err(|e| format!("init whitelist sqlite schema failed: {e}"))?;
+        store
+            .save_to_sqlite(&mut conn)
+            .map_err(|e| format!("save whitelist sqlite failed: {e}"))
+    }
+}
+
 struct AssetReadJob {
     job_id: u64,
     hash: String,
     rel_path: String,
     disk_path: PathBuf,
     range_header: Option<String>,
+}
+
+enum AssetWorkerJob {
+    ReadAsset(AssetReadJob),
+    PublicWhitelist {
+        job_id: u64,
+        method: String,
+        path: String,
+        body: String,
+        backend: PublicWhitelistBackend,
+    },
 }
 
 enum AssetWorkerResult {
@@ -398,6 +471,9 @@ struct PendingHttpConn {
     stream: TcpStream,
     ip: IpAddr,
     req_buf: Vec<u8>,
+    expected_total_len: Option<usize>,
+    max_req_bytes: usize,
+    early_error: Option<Vec<u8>>,
     resp_buf: Vec<u8>,
     resp_written: usize,
     phase: ConnPhase,
@@ -407,15 +483,17 @@ struct PendingHttpConn {
 }
 
 /// Strictly non-blocking pure-Rust HTTP/1.1 BLAKE3 asset delivery server with off-tick chunked I/O,
-/// RFC 9110 byte-range resumption (`206 Partial Content` / `416 Range Not Satisfiable`), and
-/// optional signed-manifest CDN redirect (`asset_cdn_url`).
+/// RFC 9110 byte-range resumption (`206 Partial Content` / `416 Range Not Satisfiable`),
+/// optional signed-manifest CDN redirect (`asset_cdn_url`), and optional public Ed25519-signed
+/// F02 whitelist application endpoints (`/v1/whitelist/*`).
 pub struct AssetHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     asset_cdn_url: Option<String>,
+    public_whitelist: Option<PublicWhitelistBackend>,
     ip_buckets: HashMap<IpAddr, TrackedHttpBucket>,
     pending: Vec<PendingHttpConn>,
-    io_tx: SyncSender<AssetReadJob>,
+    io_tx: SyncSender<AssetWorkerJob>,
     io_rx: Receiver<(u64, AssetWorkerResult)>,
     next_job_id: u64,
 }
@@ -438,14 +516,31 @@ impl AssetHttpServer {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
-        let (io_tx, job_rx) = mpsc::sync_channel::<AssetReadJob>(MAX_PENDING_HTTP_CONNS);
+        let (io_tx, job_rx) = mpsc::sync_channel::<AssetWorkerJob>(MAX_PENDING_HTTP_CONNS);
         let (res_tx, io_rx) = mpsc::channel::<(u64, AssetWorkerResult)>();
         let _ = thread::Builder::new()
             .name("larp-asset-io".to_owned())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    let resp = verify_asset_streaming_job(&job);
-                    if res_tx.send((job.job_id, resp)).is_err() {
+                    let (job_id, resp) = match job {
+                        AssetWorkerJob::ReadAsset(asset_job) => {
+                            let id = asset_job.job_id;
+                            (id, verify_asset_streaming_job(&asset_job))
+                        }
+                        AssetWorkerJob::PublicWhitelist {
+                            job_id,
+                            method,
+                            path,
+                            body,
+                            backend,
+                        } => (
+                            job_id,
+                            AssetWorkerResult::Immediate(handle_public_whitelist_job(
+                                &method, &path, &body, &backend,
+                            )),
+                        ),
+                    };
+                    if res_tx.send((job_id, resp)).is_err() {
                         break;
                     }
                 }
@@ -454,12 +549,19 @@ impl AssetHttpServer {
             listener,
             local_addr,
             asset_cdn_url: validated_cdn,
+            public_whitelist: None,
             ip_buckets: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_HTTP_CONNS),
             io_tx,
             io_rx,
             next_job_id: 1,
         })
+    }
+
+    /// Attaches the shared F02 [`PublicWhitelistBackend`] so remote players can fetch forms and
+    /// submit/withdraw/query Ed25519-signed whitelist applications before connecting over UDP.
+    pub fn configure_public_whitelist(&mut self, backend: PublicWhitelistBackend) {
+        self.public_whitelist = Some(backend);
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -549,6 +651,9 @@ impl AssetHttpServer {
                         stream,
                         ip: peer.ip(),
                         req_buf: Vec::with_capacity(512),
+                        expected_total_len: None,
+                        max_req_bytes: MAX_HTTP_REQ_BYTES,
+                        early_error: None,
                         resp_buf: Vec::new(),
                         resp_written: 0,
                         phase: ConnPhase::ReadingHeaders,
@@ -582,10 +687,11 @@ impl AssetHttpServer {
             let mut ready_to_build = false;
 
             if matches!(self.pending[idx].phase, ConnPhase::ReadingHeaders) {
-                let mut tmp = [0u8; 1024];
+                let mut tmp = [0u8; 2048];
                 loop {
-                    let remaining =
-                        MAX_HTTP_REQ_BYTES.saturating_sub(self.pending[idx].req_buf.len());
+                    let remaining = self.pending[idx]
+                        .max_req_bytes
+                        .saturating_sub(self.pending[idx].req_buf.len());
                     if remaining == 0 {
                         ready_to_build = true;
                         break;
@@ -597,11 +703,40 @@ impl AssetHttpServer {
                             break;
                         }
                         Ok(n) => {
-                            self.pending[idx].req_buf.extend_from_slice(&tmp[..n]);
-                            if self.pending[idx]
-                                .req_buf
-                                .windows(4)
-                                .any(|w| w == b"\r\n\r\n")
+                            let conn = &mut self.pending[idx];
+                            conn.req_buf.extend_from_slice(&tmp[..n]);
+                            if conn.expected_total_len.is_none()
+                                && let Some(hdr_end) =
+                                    conn.req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                match inspect_public_body_framing(&conn.req_buf[..hdr_end]) {
+                                    Ok(Some(content_len)) => {
+                                        let total = hdr_end
+                                            .saturating_add(4)
+                                            .saturating_add(content_len);
+                                        conn.max_req_bytes = total;
+                                        conn.expected_total_len = Some(total);
+                                        conn.req_buf
+                                            .reserve(total.saturating_sub(conn.req_buf.len()));
+                                    }
+                                    Ok(None) => {
+                                        ready_to_build = true;
+                                        break;
+                                    }
+                                    Err((status_line, json_err)) => {
+                                        conn.early_error = Some(build_http_response(
+                                            status_line,
+                                            "application/json",
+                                            &[],
+                                            json_err.as_bytes(),
+                                        ));
+                                        ready_to_build = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(target_len) = conn.expected_total_len
+                                && conn.req_buf.len() >= target_len
                             {
                                 ready_to_build = true;
                                 break;
@@ -632,16 +767,50 @@ impl AssetHttpServer {
                     );
                     self.pending[idx].resp_written = 0;
                     self.pending[idx].phase = ConnPhase::WritingResponse;
+                } else if let Some(err_resp) = self.pending[idx].early_error.take() {
+                    self.pending[idx].resp_buf = err_resp;
+                    self.pending[idx].resp_written = 0;
+                    self.pending[idx].phase = ConnPhase::WritingResponse;
                 } else {
                     match route_request(
                         &self.pending[idx].req_buf,
                         catalog,
                         self.asset_cdn_url.as_deref(),
+                        self.public_whitelist.as_ref(),
                     ) {
                         RouteDecision::Immediate(resp) => {
                             self.pending[idx].resp_buf = resp;
                             self.pending[idx].resp_written = 0;
                             self.pending[idx].phase = ConnPhase::WritingResponse;
+                        }
+                        RouteDecision::PublicWhitelist {
+                            method,
+                            path,
+                            body,
+                            backend,
+                        } => {
+                            let job_id = self.next_job_id;
+                            self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+                            let job = AssetWorkerJob::PublicWhitelist {
+                                job_id,
+                                method,
+                                path,
+                                body,
+                                backend,
+                            };
+                            if self.io_tx.try_send(job).is_ok() {
+                                self.pending[idx].phase = ConnPhase::LoadingAsset { job_id };
+                                self.pending[idx].deadline = now + ASSET_IO_DEADLINE;
+                            } else {
+                                self.pending[idx].resp_buf = build_http_response(
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    &[],
+                                    br#"{"error":"public whitelist worker busy"}"#,
+                                );
+                                self.pending[idx].resp_written = 0;
+                                self.pending[idx].phase = ConnPhase::WritingResponse;
+                            }
                         }
                         RouteDecision::ReadAsset {
                             hash,
@@ -651,13 +820,13 @@ impl AssetHttpServer {
                         } => {
                             let job_id = self.next_job_id;
                             self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
-                            let job = AssetReadJob {
+                            let job = AssetWorkerJob::ReadAsset(AssetReadJob {
                                 job_id,
                                 hash,
                                 rel_path,
                                 disk_path,
                                 range_header,
-                            };
+                            });
                             if self.io_tx.try_send(job).is_ok() {
                                 self.pending[idx].phase = ConnPhase::LoadingAsset { job_id };
                                 self.pending[idx].deadline = now + ASSET_IO_DEADLINE;
@@ -852,12 +1021,202 @@ impl AssetHttpServer {
 
 enum RouteDecision {
     Immediate(Vec<u8>),
+    PublicWhitelist {
+        method: String,
+        path: String,
+        body: String,
+        backend: PublicWhitelistBackend,
+    },
     ReadAsset {
         hash: String,
         rel_path: String,
         disk_path: PathBuf,
         range_header: Option<String>,
     },
+}
+
+fn is_public_whitelist_post_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/whitelist/apply"
+            | "/v1/whitelist/withdraw"
+            | "/v1/whitelist/status"
+            | "/v1/whitelist/notifications/ack"
+    )
+}
+
+fn inspect_public_body_framing(
+    header_bytes: &[u8],
+) -> Result<Option<usize>, (&'static str, &'static str)> {
+    let Ok(hdrs) = std::str::from_utf8(header_bytes) else {
+        return Err(("400 Bad Request", r#"{"error":"invalid UTF-8 headers"}"#));
+    };
+    let mut first = hdrs.lines().next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("");
+    let path = first.next().unwrap_or("").split('?').next().unwrap_or("");
+    if method != "POST" || !is_public_whitelist_post_path(path) {
+        return Ok(None);
+    }
+    let mut seen_cl: Option<usize> = None;
+    for line in hdrs.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((
+                "400 Bad Request",
+                r#"{"error":"Transfer-Encoding is forbidden"}"#,
+            ));
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if seen_cl.is_some() {
+                return Err((
+                    "400 Bad Request",
+                    r#"{"error":"duplicate Content-Length header"}"#,
+                ));
+            }
+            let parsed = val.parse::<usize>().map_err(|_| {
+                (
+                    "400 Bad Request",
+                    r#"{"error":"invalid Content-Length header"}"#,
+                )
+            })?;
+            if parsed > MAX_PUBLIC_WHITELIST_BODY_BYTES {
+                return Err((
+                    "413 Payload Too Large",
+                    r#"{"error":"whitelist request body exceeds 32 KiB limit"}"#,
+                ));
+            }
+            seen_cl = Some(parsed);
+        }
+    }
+    Ok(Some(seen_cl.unwrap_or(0)))
+}
+
+fn http_status_line(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        201 => "201 Created",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        413 => "413 Payload Too Large",
+        429 => "429 Too Many Requests",
+        503 => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    }
+}
+
+fn handle_public_whitelist_job(
+    method: &str,
+    path: &str,
+    body_str: &str,
+    backend: &PublicWhitelistBackend,
+) -> Vec<u8> {
+    let now_unix = backend.now_unix();
+    let (status, json) = match (method, path) {
+        ("GET", "/v1/whitelist/form") => {
+            let store = backend.store.lock().unwrap_or_else(|e| e.into_inner());
+            (200, encode_form_spec_response(&store))
+        }
+        ("POST", "/v1/whitelist/apply") => match parse_signed_submit_json(body_str) {
+            Err(e) => (400, encode_error_json(&e)),
+            Ok(req) => {
+                let mut store = backend.store.lock().unwrap_or_else(|e| e.into_inner());
+                let candidate_id = req.verify(store.server_id(), now_unix).ok();
+                let already_wl = candidate_id.as_ref().is_some_and(|cid| {
+                    let cid = cid.as_str();
+                    backend
+                        .is_whitelisted_hook
+                        .as_ref()
+                        .is_some_and(|f| f(cid))
+                        || store.is_identity_admitted(cid)
+                });
+                match store.submit_signed(&req, already_wl, now_unix) {
+                    Ok(outcome) => {
+                        if let Err(err) = backend.persist_if_configured(&store) {
+                            (500, encode_error_json(&err))
+                        } else {
+                            if let (Some(wh), Some(url), Some(ev)) = (
+                                backend.webhook_handle.as_ref(),
+                                store.config().discord_webhook_url.as_deref(),
+                                outcome.discord_event.as_ref(),
+                            ) {
+                                let _ = dispatch_discord_webhook(wh, url, ev);
+                            }
+                            (201, encode_submit_response(&outcome.record))
+                        }
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+        },
+        ("POST", "/v1/whitelist/withdraw") => match parse_signed_withdraw_json(body_str) {
+            Err(e) => (400, encode_error_json(&e)),
+            Ok(req) => {
+                let mut store = backend.store.lock().unwrap_or_else(|e| e.into_inner());
+                match store.withdraw_signed(&req, now_unix) {
+                    Ok(rec) => {
+                        if let Err(err) = backend.persist_if_configured(&store) {
+                            (500, encode_error_json(&err))
+                        } else {
+                            (200, encode_submit_response(&rec))
+                        }
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+        },
+        ("POST", "/v1/whitelist/status") => match parse_signed_status_query_json(body_str) {
+            Err(e) => (400, encode_error_json(&e)),
+            Ok(req) => {
+                let mut store = backend.store.lock().unwrap_or_else(|e| e.into_inner());
+                let candidate_id = req.verify(store.server_id(), now_unix).ok();
+                let is_wl = candidate_id.as_ref().is_some_and(|cid| {
+                    let cid = cid.as_str();
+                    backend
+                        .is_whitelisted_hook
+                        .as_ref()
+                        .is_some_and(|f| f(cid))
+                        || store.is_identity_admitted(cid)
+                });
+                match store.query_status_signed(&req, is_wl, now_unix) {
+                    Ok(st) => (200, encode_status_response(&st)),
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+        },
+        ("POST", "/v1/whitelist/notifications/ack") => {
+            match parse_signed_notification_ack_json(body_str) {
+                Err(e) => (400, encode_error_json(&e)),
+                Ok(req) => {
+                    let mut store = backend.store.lock().unwrap_or_else(|e| e.into_inner());
+                    match store.ack_notifications_signed(&req, now_unix) {
+                        Ok(acked) => {
+                            if let Err(err) = backend.persist_if_configured(&store) {
+                                (500, encode_error_json(&err))
+                            } else {
+                                (200, format!(r#"{{"ok":true,"acknowledged":{acked}}}"#))
+                            }
+                        }
+                        Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                    }
+                }
+            }
+        }
+        _ => (404, r#"{"error":"not found"}"#.to_owned()),
+    };
+    build_http_response(
+        http_status_line(status),
+        "application/json",
+        &[("Cache-Control", "no-store")],
+        json.as_bytes(),
+    )
 }
 
 fn extract_header_value<'a>(req_str: &'a str, target_name: &str) -> Option<&'a str> {
@@ -922,6 +1281,7 @@ fn route_request(
     req_buf: &[u8],
     catalog: &ResourceCatalog,
     asset_cdn_url: Option<&str>,
+    public_whitelist: Option<&PublicWhitelistBackend>,
 ) -> RouteDecision {
     if req_buf.is_empty() {
         return RouteDecision::Immediate(build_http_response(
@@ -952,6 +1312,30 @@ fn route_request(
     let raw_path = parts.next().unwrap_or("");
     let path = raw_path.split('?').next().unwrap_or("");
     let range_header = extract_header_value(req_str, "Range").map(str::to_owned);
+
+    // Public Ed25519-signed F02 whitelist application endpoints (off-tick worker execution).
+    if (method == "GET" && path == "/v1/whitelist/form")
+        || (method == "POST" && is_public_whitelist_post_path(path))
+    {
+        let Some(backend) = public_whitelist else {
+            return RouteDecision::Immediate(build_http_response(
+                "404 Not Found",
+                "application/json",
+                &[],
+                br#"{"error":"whitelist applications not configured"}"#,
+            ));
+        };
+        let body = req_str
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_owned())
+            .unwrap_or_default();
+        return RouteDecision::PublicWhitelist {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body,
+            backend: backend.clone(),
+        };
+    }
 
     if method != "GET" {
         return RouteDecision::Immediate(build_http_response(
@@ -1379,6 +1763,9 @@ mod tests {
             stream,
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             req_buf: Vec::new(),
+            max_req_bytes: MAX_HTTP_REQ_BYTES,
+            expected_total_len: None,
+            early_error: None,
             resp_buf: Vec::new(),
             resp_written: 0,
             phase: ConnPhase::StreamingAsset {

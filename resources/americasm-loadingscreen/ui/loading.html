@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AmericasM Loading Screen</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="rules_gate.css">
 </head>
 <body>
   <main id="ls-root" class="ls-root">
@@ -50,6 +51,60 @@
       </footer>
     </section>
   </main>
+
+  <section id="rg-root" class="rg-root hidden" role="dialog" aria-modal="true" aria-labelledby="rg-title">
+    <div class="rg-card">
+      <div class="rg-accent-bar"></div>
+      <header class="rg-head">
+        <div class="rg-head-main">
+          <div class="rg-eyebrow">SERVER RULES AGREEMENT</div>
+          <h1 id="rg-title" class="rg-title">Server Rules</h1>
+          <p id="rg-subtitle" class="rg-subtitle">Review and accept the current server rules before entering the world.</p>
+        </div>
+        <div class="rg-meta">
+          <span id="rg-version-badge" class="rg-badge rg-badge-blue">v1</span>
+          <span id="rg-hash-badge" class="rg-badge rg-badge-muted"></span>
+        </div>
+      </header>
+
+      <div id="rg-stale-banner" class="rg-banner rg-banner-warn hidden" role="alert"></div>
+      <div id="rg-error-banner" class="rg-banner rg-banner-danger hidden" role="alert"></div>
+
+      <div id="rg-scroll-region" class="rg-scroll-region" tabindex="0" aria-label="Server rules content">
+        <section id="rg-diff-section" class="rg-diff-section hidden" aria-label="Changes since your last accepted version">
+          <div class="rg-section-head">
+            <h2 id="rg-diff-heading" class="rg-section-title">What changed since your last acceptance</h2>
+            <span id="rg-diff-badge" class="rg-badge rg-badge-warn">Updated</span>
+          </div>
+          <div id="rg-diff-list" class="rg-diff-list"></div>
+        </section>
+
+        <section class="rg-rules-section" aria-label="Current server rules">
+          <div class="rg-section-head">
+            <h2 class="rg-section-title">Current rules</h2>
+            <span id="rg-count-badge" class="rg-badge rg-badge-muted">0 rules</span>
+          </div>
+          <ol id="rg-rules-list" class="rg-rules-list"></ol>
+        </section>
+      </div>
+
+      <footer class="rg-foot">
+        <div class="rg-ack-row">
+          <label class="rg-check-label" for="rg-ack-checkbox">
+            <input id="rg-ack-checkbox" type="checkbox" class="rg-checkbox">
+            <span id="rg-ack-text">I have read and agree to follow these server rules.</span>
+          </label>
+          <span id="rg-scroll-hint" class="rg-scroll-hint hidden">Scroll to the bottom of the rules to enable acceptance.</span>
+        </div>
+        <div class="rg-actions">
+          <button id="rg-decline-btn" type="button" class="rg-btn rg-btn-danger">Decline and disconnect</button>
+          <button id="rg-accept-btn" type="button" class="rg-btn rg-btn-primary" disabled>Accept and enter server</button>
+        </div>
+      </footer>
+    </div>
+  </section>
+
   <script src="app.js"></script>
+  <script src="rules_gate.js"></script>
 </body>
 </html>
