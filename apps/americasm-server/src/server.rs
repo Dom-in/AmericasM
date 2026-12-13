@@ -3337,6 +3337,7 @@ impl Server {
                 );
                 api.configure_approvals(Arc::clone(&approvals));
                 api.configure_temp_permissions(Arc::clone(&temp_permissions));
+                api.configure_ace(resource_mgr.ace());
             }
         }
 
