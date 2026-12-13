@@ -134,6 +134,43 @@ impl PreflightReport {
             }
         }
     }
+
+    /// Single source of truth for the sidebar bottom-left status card so it can never
+    /// contradict the Home Preflight Readiness strip.
+    ///
+    /// Returns `(headline, subtitle, tone)`.
+    pub fn sidebar_summary(&self, fallback_version: &str) -> (String, String, PreflightTone) {
+        let ver = self.installed_version.as_deref().unwrap_or(fallback_version);
+        let subtitle = format!("v{ver} · Isolated MP");
+        if self.is_checking {
+            return ("Checking host...".to_owned(), subtitle, PreflightTone::Info);
+        }
+        let host_check = self
+            .checks
+            .iter()
+            .find(|c| c.kind == PreflightKind::HostRuntime);
+        let install_check = self
+            .checks
+            .iter()
+            .find(|c| c.kind == PreflightKind::InstallFiles);
+
+        let headline = match (&self.host_name, host_check) {
+            (Some(name), Some(c)) if c.tone == PreflightTone::Ready => format!("Host: {name}"),
+            (Some(name), _) => format!("Host: {name} (!)"),
+            (None, Some(c)) => format!("Host: {}", c.value),
+            (None, None) => "Setup needed".to_owned(),
+        };
+        let tone = if host_check.is_some_and(|c| c.tone == PreflightTone::Warn)
+            || install_check.is_some_and(|c| c.tone == PreflightTone::Warn)
+        {
+            PreflightTone::Warn
+        } else if self.all_ready() {
+            PreflightTone::Ready
+        } else {
+            PreflightTone::Info
+        };
+        (headline, subtitle, tone)
+    }
 }
 
 /// Evaluates all four preflight checks synchronously for `target_dir` and optional `appdata`.

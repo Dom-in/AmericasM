@@ -44,6 +44,16 @@ fn state(dpi: u32) -> HubWindowState {
         preflight: preflight::evaluate_preflight(None, None),
         preflight_updates: None,
         direct_recents_scroll: 0,
+        detail_endpoint: None,
+        media_cache_dir: None,
+        decoded_media: HashMap::new(),
+        media_in_flight: HashMap::new(),
+        media_updates: None,
+        media_tx: None,
+        anim: theme::HubAnimator::new(false),
+        anim_timer_running: false,
+        last_anim_tick: None,
+        watched_endpoints: Vec::new(),
     };
     for (name, mode, n, ping) in [
         ("Harbor City", "Roleplay", 27, 38),
@@ -55,6 +65,11 @@ fn state(dpi: u32) -> HubWindowState {
         state.all_entries.push(HubServerEntry {
             name: name.into(),
             gamemode: mode.into(),
+            tags: if n == 27 {
+                vec!["Whitelist".into(), "Proximity Voice".into()]
+            } else {
+                vec![mode.into()]
+            },
             endpoint: format!("play{n}.example:30120"),
             listed: n != 2,
             lan: n == 2,
@@ -63,6 +78,11 @@ fn state(dpi: u32) -> HubWindowState {
             online: Some(true),
             players: Some((n, 64)),
             ping_ms: Some(ping),
+            description: (n == 27).then(|| {
+                "Flagship coastal roleplay community with custom jobs and built-in voice.".into()
+            }),
+            website: (n == 27).then(|| "https://harborcity.example".into()),
+            discord: (n == 27).then(|| "https://discord.gg/harborcity".into()),
             ..Default::default()
         });
     }
@@ -176,9 +196,10 @@ fn capture_offscreen_fixture() {
         } else {
             1
         };
-        for size in [5, 5000] {
+        let vis = st.visible_server_rows_for_list(st.layout(w, h).list);
+        for size in [vis, 5000] {
             st.filtered_entries = sample.iter().cycle().take(size).cloned().collect();
-            st.scroll = size - HUB_VISIBLE_ROWS;
+            st.scroll = size.saturating_sub(vis);
             let mut times = Vec::new();
             for frame in 0..count + 4 {
                 let start = std::time::Instant::now();
@@ -202,7 +223,7 @@ fn capture_offscreen_fixture() {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(rows, (size - HUB_VISIBLE_ROWS..size).collect::<Vec<_>>());
+            assert_eq!(rows, (size.saturating_sub(vis)..size).collect::<Vec<_>>());
         }
     });
 }
@@ -729,17 +750,74 @@ fn launcher_destinations_paint_cleanly_without_overflow_across_dpis() {
 }
 
 #[test]
+fn outfit_fonts_register_in_memory_and_clean_up() {
+    let fonts = FontSet::create(96);
+    assert_eq!(
+        fonts.ui_face(),
+        "Outfit",
+        "embedded Outfit TTF weights must register cleanly via AddFontMemResourceEx"
+    );
+    assert!(!fonts.hero.is_null());
+    assert!(!fonts.title.is_null());
+    assert!(!fonts.body.is_null());
+    assert!(!fonts.body_bold.is_null());
+    drop(fonts);
+}
+
+#[test]
+fn responsive_resize_and_maximize_paint_cleanly_without_redundant_home_footer_buttons() {
+    for (w, h) in [(980, 640), (1180, 740), (1280, 800), (1920, 1080)] {
+        let mut st = state(96);
+        for nav in [
+            HubNav::Home,
+            HubNav::Servers,
+            HubNav::DirectConnect,
+            HubNav::Settings,
+        ] {
+            st.nav = nav;
+            offscreen(&format!("responsive-{nav:?}-{w}x{h}"), w, h, |dc| unsafe {
+                st.paint(dc, w, h);
+            });
+            for hit in &st.hits {
+                let r = hit.rect;
+                assert!(
+                    r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h,
+                    "control {:?} escaped {w}x{h} on {nav:?}: {:?}",
+                    hit.id,
+                    (r.left, r.top, r.right, r.bottom)
+                );
+            }
+            if nav == HubNav::Home {
+                let shell = st.shell_layout(w, h);
+                let footer_top = shell.content_footer.top;
+                // Home footer must stay slim with ZERO redundant bottom-right Play/Servers buttons.
+                let redundant_in_footer = st.hits.iter().any(|hit| {
+                    hit.rect.top >= footer_top
+                        && matches!(hit.id, HubControlId::BtnHomePlay | HubControlId::NavServers)
+                });
+                assert!(
+                    !redundant_in_footer,
+                    "Home footer must not duplicate Play/Servers buttons at {w}x{h}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tiny_client_rect_paints_without_panic_across_all_views() {
     for dpi in [96, 192] {
         let mut st = state(dpi);
         for (w, h) in [(1, 1), (16, 16), (64, 48)] {
-            for nav in [
-                HubNav::Home,
-                HubNav::Servers,
-                HubNav::DirectConnect,
-                HubNav::Settings,
+            for (nav, detail) in [
+                (HubNav::Home, None),
+                (HubNav::Servers, None),
+                (HubNav::Servers, Some("play27.example:30120")),
+                (HubNav::DirectConnect, None),
+                (HubNav::Settings, None),
             ] {
                 st.nav = nav;
+                st.detail_endpoint = detail.map(str::to_owned);
                 unsafe {
                     let dc = CreateCompatibleDC(null_mut());
                     assert!(!dc.is_null());
@@ -748,5 +826,71 @@ fn tiny_client_rect_paints_without_panic_across_all_views() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn mashup_c_v2_layout_and_hit_test_matrix_across_all_resolutions_and_views() {
+    let resolutions = [
+        (1280, 720),
+        (1366, 768),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+        (3440, 1440),
+    ];
+    for &(w, h) in &resolutions {
+        let mut st = state(96);
+        for (nav, detail) in [
+            (HubNav::Home, None),
+            (HubNav::Servers, None),
+            (HubNav::Servers, Some("play27.example:30120")),
+            (HubNav::DirectConnect, None),
+            (HubNav::Settings, None),
+        ] {
+            st.nav = nav;
+            st.detail_endpoint = detail.map(str::to_owned);
+            unsafe {
+                let dc = CreateCompatibleDC(null_mut());
+                assert!(!dc.is_null());
+                st.paint(dc, w, h);
+                DeleteDC(dc);
+            }
+            assert!(
+                !st.hits.is_empty(),
+                "expected interactive hit regions at {w}x{h} on {nav:?} detail={detail:?}"
+            );
+            for hit in &st.hits {
+                let r = hit.rect;
+                assert!(
+                    r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h,
+                    "control {:?} escaped {w}x{h} on {nav:?} detail={detail:?}: {:?}",
+                    hit.id,
+                    (r.left, r.top, r.right, r.bottom)
+                );
+                let cx = (r.left + r.right) / 2;
+                let cy = (r.top + r.bottom) / 2;
+                let resolved = st.hit_test(cx, cy);
+                assert!(
+                    resolved.is_some(),
+                    "dead control {:?} at {w}x{h} on {nav:?}",
+                    hit.id
+                );
+            }
+        }
+
+        // Verify live click routing across all 5 views: Servers -> Server Detail -> Back -> Settings
+        st.nav = HubNav::Servers;
+        st.detail_endpoint = None;
+        st.handle_click(HubControlId::RowSelect(0));
+        assert_eq!(st.detail_endpoint.as_deref(), Some("play27.example:30120"));
+        st.handle_click(HubControlId::DetailWatch);
+        assert_eq!(st.watched_endpoints.len(), 1);
+        st.handle_click(HubControlId::DetailWatch);
+        assert!(st.watched_endpoints.is_empty());
+        st.handle_click(HubControlId::DetailBack);
+        assert!(st.detail_endpoint.is_none());
+        st.handle_click(HubControlId::SidebarStatusPill);
+        assert_eq!(st.nav, HubNav::Settings);
     }
 }

@@ -9,6 +9,7 @@
 pub mod alerts;
 pub mod catalog;
 pub mod refresh;
+pub mod media;
 pub mod news;
 pub mod preflight;
 pub mod theme;
@@ -69,6 +70,11 @@ pub struct HubServerEntry {
     pub ping_ms: Option<u32>,
     pub online: Option<bool>,
     pub players: Option<(u16, u16)>,
+    pub icon_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub description: Option<String>,
+    pub website: Option<String>,
+    pub discord: Option<String>,
 }
 
 impl HubServerEntry {
