@@ -1237,6 +1237,7 @@ pub unsafe fn engine_create_coord_blip(
     pos: [f32; 3],
     sprite: u32,
     _color: u32,
+    label: &str,
 ) -> Option<u32> {
     if !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) {
         return None;
@@ -1301,9 +1302,82 @@ pub unsafe fn engine_create_coord_blip(
         let next_flags = (cur_flags & !(0x0020 | 0x0080)) | 0x0001 | 0x0200;
         std::ptr::write_unaligned((blip_ptr + 0x114) as *mut u16, next_flags);
         *((blip_ptr + 0x11b) as *mut u8) = 0x80;
+        if !label.is_empty() {
+            let named = engine_set_blip_name(base, w3d, blip_ptr, label);
+            // The blip keeps its name in an object of its own at +0x130 (b99f876b).
+            let name_obj = read_u64_safe(blip_ptr + 0x130).unwrap_or(0);
+            crate::diag_log::log(
+                "blip_named",
+                &format!("label={label:?} called={named} name_obj=0x{name_obj:x}"),
+            );
+        }
         let handle = std::ptr::read_unaligned((blip_ptr + 0x140) as *const u32);
         (handle != 0).then_some(handle)
     }
+}
+
+/// Longest blip name handed to the game, in bytes.
+pub const BLIP_NAME_MAX: usize = 64;
+
+/// A blip name as the game can take it: control characters dropped, cut to [`BLIP_NAME_MAX`]
+/// bytes on a character boundary; `None` when nothing is left.
+pub fn blip_name_text(name: &str) -> Option<std::ffi::CString> {
+    let mut clean = String::with_capacity(name.len().min(BLIP_NAME_MAX));
+    for c in name.chars().filter(|c| !c.is_control()) {
+        if clean.len() + c.len_utf8() > BLIP_NAME_MAX {
+            break;
+        }
+        clean.push(c);
+    }
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    std::ffi::CString::new(clean).ok()
+}
+
+/// Gives a native blip its name the way the game's own blip-name natives do: build a name value
+/// from the text, hand it to the blip, free the value. The game copies the text, so nothing here
+/// has to outlive the call. Returns `false` when the name functions did not resolve or the name
+/// is empty.
+///
+/// # Safety
+/// Must run on the game's main script tick thread while `base` is valid; `blip_ptr` is a live
+/// blip returned by the blip manager.
+pub unsafe fn engine_set_blip_name(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    blip_ptr: usize,
+    name: &str,
+) -> bool {
+    let (Some(make_rva), Some(set_rva), Some(drop_rva)) = (
+        w3d.blip_name_value_make,
+        w3d.blip_set_name,
+        w3d.blip_name_drop,
+    ) else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(blip_ptr) {
+        return false;
+    }
+    let Some(text) = blip_name_text(name) else {
+        return false;
+    };
+    type MakeFn =
+        unsafe extern "C" fn(*mut [u64; 2], *const std::ffi::c_char, bool) -> *mut [u64; 2];
+    type SetFn = unsafe extern "C" fn(usize, *const [u64; 2]);
+    type DropFn = unsafe extern "C" fn(*mut [u64; 2]);
+    // The value as the game lays it out: the text's copy at +0, its hash at +8.
+    let mut value = [0u64; 2];
+    unsafe {
+        let make: MakeFn = std::mem::transmute(base + make_rva);
+        let set: SetFn = std::mem::transmute(base + set_rva);
+        let drop: DropFn = std::mem::transmute(base + drop_rva);
+        make(&mut value, text.as_ptr(), true);
+        set(blip_ptr, &value);
+        drop(&mut value);
+    }
+    true
 }
 
 /// Removes a native blip previously created via [`engine_create_coord_blip`] by handle.
@@ -1692,6 +1766,51 @@ pub const PED_COMP_DEATH_SLOT: usize = 51;
 /// Byte offset inside ECS Component 51 (`0x33`) for the lethal death state flag (`u8 != 0`).
 pub const PED_COMP_DEATH_FLAG_OFF: usize = 0xbf4;
 
+/// ECS Component 26 (`0x1a`) slot index holding the ped's last-damage record.
+pub const PED_COMP_DAMAGE_SLOT: usize = 26;
+
+/// Byte offset inside ECS Component 26 for the handle of what last hurt the ped (`u32`).
+///
+/// Found on b99f876b in game tests: `0x1ffff` (no slot) when nothing hurt the ped, the ped's own
+/// handle after a lethal fall, the attacker's handle otherwise.
+pub const PED_COMP_DAMAGE_SOURCE_OFF: usize = 0x470;
+
+/// Byte offset inside ECS Component 26 for the cause of the last damage (`u32` weapon spec hash).
+///
+/// Found on b99f876b in game tests: empty after a scripted `health = 0` death, `0x4c9ef866`
+/// (the spec hash of `weapon_fall` in the game's weapon data) after a lethal fall.
+pub const PED_COMP_DAMAGE_CAUSE_OFF: usize = 0x4e8;
+
+/// Weapon spec hash of a lethal fall, as kept at [`PED_COMP_DAMAGE_CAUSE_OFF`].
+pub const WEAPON_FALL_SPEC_HASH: u32 = 0x4c9e_f866;
+
+/// What the game keeps about the last damage a ped took (ECS Component 26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PedDamageRecord {
+    /// Entity handle of what dealt it; `None` for nothing (`0`, `u32::MAX` or no slot).
+    pub source_handle: Option<u32>,
+    /// Weapon spec hash of the cause; `None` when empty.
+    pub cause_hash: Option<u32>,
+}
+
+impl PedDamageRecord {
+    /// Builds a record from the two raw words, dropping the "nothing" values.
+    pub fn from_raw(source: u32, cause: u32) -> Self {
+        let source_handle = (source != 0 && source != u32::MAX && (source & 0x1_ffff) != 0x1_ffff)
+            .then_some(source);
+        let cause_hash = (cause != 0 && cause != u32::MAX).then_some(cause);
+        Self {
+            source_handle,
+            cause_hash,
+        }
+    }
+
+    /// The killer handle, unless the ped hurt itself (`own_handle`, e.g. a fall).
+    pub fn other_source(&self, own_handle: u32) -> Option<u32> {
+        self.source_handle.filter(|&h| h != own_handle)
+    }
+}
+
 /// Number of initial ticks after remote ped spawn during which position overwrites are skipped
 /// so RAGE9 finishes initial visibility/draw registration cleanly.
 pub const REMOTE_PED_SPAWN_GRACE_TICKS: u8 = 2;
@@ -1839,6 +1958,51 @@ pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
     ext: &ResolvedExtendedSync,
     ped_handle: u32,
 ) -> Option<bool> {
+    let comp_ptr = ped_ecs_component_ptr(
+        mem,
+        base,
+        ext,
+        ped_handle,
+        PED_COMP_DEATH_SLOT,
+        PED_COMP_DEATH_FLAG_OFF + 1,
+    )?;
+    let flag = mem.read_u8(comp_ptr.checked_add(PED_COMP_DEATH_FLAG_OFF)?)?;
+    Some(flag != 0)
+}
+
+/// Reads a ped's last-damage record from ECS Component 26 (`0x1a`): the source handle at
+/// `+0x470` and the cause hash at `+0x4e8`. Same crash-proof rules as
+/// [`read_ped_ecs_death_flag`].
+pub fn read_ped_ecs_damage_record<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<PedDamageRecord> {
+    let comp_ptr = ped_ecs_component_ptr(
+        mem,
+        base,
+        ext,
+        ped_handle,
+        PED_COMP_DAMAGE_SLOT,
+        PED_COMP_DAMAGE_CAUSE_OFF + 4,
+    )?;
+    let source = mem.read_u32(comp_ptr.checked_add(PED_COMP_DAMAGE_SOURCE_OFF)?)?;
+    let cause = mem.read_u32(comp_ptr.checked_add(PED_COMP_DAMAGE_CAUSE_OFF)?)?;
+    Some(PedDamageRecord::from_raw(source, cause))
+}
+
+/// Address of ECS component `slot` of the ped `ped_handle`, if its elements are at least
+/// `min_size` bytes. The ped's handle index picks its row of the slot map (`u16` per ped and
+/// component, `0xffff` = none); the component's pool is `{base, element size}` at `slot * 16`.
+fn ped_ecs_component_ptr<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+    slot: usize,
+    min_size: usize,
+) -> Option<usize> {
     let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
         (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
     else {
@@ -1849,7 +2013,7 @@ pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
     }
     let ped_idx = (ped_handle & 0x1_ffff) as usize;
     let stride = mem.read_u32(base.checked_add(stride_rva)?)? as usize;
-    if stride <= PED_COMP_DEATH_SLOT {
+    if stride <= slot {
         return None;
     }
     let map_ptr = untag_ptr(mem.read_u64(base.checked_add(map_rva)?)?);
@@ -1859,21 +2023,19 @@ pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
     }
     let map_off = ped_idx
         .checked_mul(stride)?
-        .checked_add(PED_COMP_DEATH_SLOT)?
+        .checked_add(slot)?
         .checked_mul(2)?;
     let comp_idx = mem.read_u16(map_ptr.checked_add(map_off)?)?;
     if comp_idx == 0xffff {
         return None;
     }
-    let pool_entry = pools_ptr.checked_add(PED_COMP_DEATH_SLOT * 16)?;
+    let pool_entry = pools_ptr.checked_add(slot.checked_mul(16)?)?;
     let pool_base = untag_ptr(mem.read_u64(pool_entry)?);
     let elem_size = mem.read_u64(pool_entry.checked_add(8)?)? as usize;
-    if !is_plausible_user_ptr(pool_base) || elem_size <= PED_COMP_DEATH_FLAG_OFF {
+    if !is_plausible_user_ptr(pool_base) || elem_size < min_size || elem_size > 0x4_0000 {
         return None;
     }
-    let comp_ptr = pool_base.checked_add(usize::from(comp_idx).checked_mul(elem_size)?)?;
-    let flag = mem.read_u8(comp_ptr.checked_add(PED_COMP_DEATH_FLAG_OFF)?)?;
-    Some(flag != 0)
+    pool_base.checked_add(usize::from(comp_idx).checked_mul(elem_size)?)
 }
 
 /// One timestamped 6-DOF vehicle snapshot stored in [`VehicleInterpBuffer`].
@@ -2567,6 +2729,18 @@ impl StandaloneWorldSync {
 
     pub fn active_ped_count(&self) -> usize {
         self.avatars.len()
+    }
+
+    /// The remote player whose avatar ped has the engine handle `handle` (full handle, so a
+    /// reused slot with a new generation does not match).
+    pub fn player_for_ped_handle(&self, handle: u32) -> Option<PlayerId> {
+        if handle == 0 {
+            return None;
+        }
+        self.avatars
+            .iter()
+            .find(|(_, av)| av.handle == handle)
+            .map(|(&pid, _)| pid)
     }
 
     pub fn active_vehicle_count(&self) -> usize {

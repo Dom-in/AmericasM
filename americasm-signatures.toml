@@ -1305,6 +1305,24 @@ resolve = "direct"
 offset = 0
 
 [[signatures]]
+name = "blip_name_value_make"
+pattern = "41 56 56 57 53 48 83 EC 28 48 89 D6 48 89 CF 31 C9 BA FF FF FF FF 44 89 C3 45 31 F6 E8"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "blip_set_name"
+pattern = "56 57 53 48 83 EC 20 8A 81 4B 01 00 00 48 89 D7 48 89 CE 3C 01 74 ?? B9 20 00 00 00 E8"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "blip_name_drop"
+pattern = "56 48 83 EC 20 31 D2 48 89 CE E8 11 00 00 00 48 8B 0E 48 83 C4 20 5E E9 ?? ?? ?? ?? CC"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
 name = "anim_manager"
 pattern = "48 8B 05 ?? ?? ?? ?? C5 FA 10 B4 24 50 01 00 00 44 8A A4 24 58 01 00 00 44 8A AC 24 48 01 00 00"
 resolve = "rip_rel32"
