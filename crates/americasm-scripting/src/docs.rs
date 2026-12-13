@@ -491,7 +491,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "Notify",
         category: "HUD",
         side: "client",
-        summary: "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the FiveM feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
+        summary: "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
         params: &[ApiParamDoc {
             name: "notice",
             lua_type: "string|table",
