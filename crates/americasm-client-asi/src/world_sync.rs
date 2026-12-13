@@ -6623,7 +6623,16 @@ pub struct PedHeightFollow {
     up_blocked_until: Option<Instant>,
     jump: Option<RemoteJump>,
     last_height: Option<(f32, Instant)>,
-    rise_origin: Option<(f32, f32)>,
+    rise_origin: Option<PedRise>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PedRise {
+    origin_z: f32,
+    started: Instant,
+    first_rise: Instant,
+    launch_speed: f32,
+    last_speed: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -6680,15 +6689,40 @@ impl PedHeightFollow {
                 return None;
             }
             let speed = (net_z - z) / dt;
-            // After a long frame the second sample is already near the apex.
-            // Still require a fast first rise and a second independent increase.
+            // A missing takeoff packet can compress two ticks of ascent into
+            // one. Keep that steep segment as evidence, never as a launch.
             let min = if self.rise_origin.is_some() { 1.7 } else { 3.0 };
-            (min..=6.5).contains(&speed).then_some((z, speed))
+            (min..=10.0).contains(&speed).then_some((z, time, speed))
         });
         let inferred = match rising {
-            Some((z, speed)) => {
-                let (origin, initial) = *self.rise_origin.get_or_insert((z, speed));
-                (net_z - origin >= 0.22 && z > origin).then_some(initial)
+            Some((z, time, speed)) => {
+                let rise = self.rise_origin.get_or_insert(PedRise {
+                    origin_z: z,
+                    started: time,
+                    first_rise: now,
+                    launch_speed: speed.min(4.0),
+                    last_speed: speed,
+                });
+                // A single interpolated step can span several render frames.
+                // Require a full tick between the first and last rising segments,
+                // and a sustained jump pace rather than a curb followed by a ramp.
+                let tick = Duration::from_millis(americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS);
+                let height = net_z - rise.origin_z;
+                // Near the apex the current segment can be slower than
+                // takeoff. Require deceleration after the compressed segment
+                // has passed, so a constant uphill pace cannot confirm it.
+                let slowing = now.saturating_duration_since(rise.first_rise) >= tick * 2
+                    && rise.last_speed - speed > 0.1
+                    && height >= 3.0 * now.saturating_duration_since(rise.started).as_secs_f32();
+                rise.last_speed = speed;
+                let sustained = time.saturating_duration_since(rise.first_rise) >= tick
+                    && (speed > PED_JUMP_UP_SPEED_MPS || slowing);
+                // A long first frame can already cover the entire takeoff. The
+                // next rise must carry the ped beyond the ground tolerance.
+                let long_frame = rise.first_rise.duration_since(rise.started) >= tick * 2
+                    && height > PED_HEIGHT_OFF_M;
+                (z > rise.origin_z && speed <= 6.5 && height >= 0.22 && (sustained || long_frame))
+                    .then_some(rise.launch_speed)
             }
             None => {
                 self.rise_origin = None;
@@ -14272,6 +14306,109 @@ mod layout_tests {
                 }
             }
             assert_eq!(launches, expected, "vertical step {step}");
+        }
+    }
+
+    #[test]
+    fn remote_jump_after_a_lost_takeoff_is_not_a_midair_ledge() {
+        use americasm_proto::interp::RemotePlayer;
+        let start = Instant::now();
+        // 25 Hz, 100 ms playout buffer. First packet after a long stop
+        // (400 ms) is lost. No vertical speed was reported by the sender.
+        type Motion = fn(f32) -> (f32, f32);
+        let replay = |hz: u64, phase: u64, motion: Motion| {
+            let mut peer = RemotePlayer::new(PlayerId(7), "runner", 9);
+            peer.set_snapshot_interval_ms(40);
+            let mut h = PedHeightFollow::default();
+            let mut packets = std::iter::once(0u64)
+                .chain((440..=1560).step_by(40))
+                .peekable();
+            let mut launches = 0;
+            let mut places = 0;
+            let mut last_jump_z = 10.0_f32;
+            let mut peak = 10.0_f32;
+            for frame in 0..(hz * 3 / 2) {
+                let ms = (frame * 1000 + phase) / hz;
+                while let Some(t) = packets.next_if(|&t| t <= ms + 100) {
+                    let s = (t as f32 - 350.0) / 1000.0;
+                    let (dz, vz) = if t == 0 { (0., 0.) } else { motion(s) };
+                    peer.push_snapshot_with_server_time(
+                        PlayerState {
+                            seq: u32::try_from(t / 40 + 1).unwrap(),
+                            ped_model: 9,
+                            pos: [10., 20., 10. + dz],
+                            vel: [0., 0., vz],
+                            seat_idx: -1,
+                            ..PlayerState::default()
+                        },
+                        t,
+                        t,
+                    );
+                }
+                let st = peer.sample_at_server_time(ms).unwrap();
+                let now = start + Duration::from_millis(ms);
+                let (_, action) = h.step(10., st.pos[2], st.vel[2], now);
+                last_jump_z = h.visual_jump_z(10., now).unwrap_or(10.);
+                peak = peak.max(last_jump_z);
+                launches += usize::from(h.jump.is_some_and(|j| j.started == now));
+                places += usize::from(action == PedHeightAction::Place);
+                assert_ne!(action, PedHeightAction::Snap);
+            }
+            assert_eq!(last_jump_z, 10., "arc did not land");
+            if launches > 0 {
+                assert!((10.3..=10.65).contains(&peak), "arc peak {peak}");
+            }
+            (launches, places)
+        };
+        let scenarios: [(&str, Motion, (usize, usize)); 11] = [
+            ("incline", |s| ((s * 2.0).min(0.44), 0.), (0, 0)),
+            ("short", |s| ((3.6 * s - 5. * s * s).max(0.), 0.), (1, 0)),
+            ("ramp", |s| ((s * 1.8).min(0.42), 0.), (0, 0)),
+            ("fall", |s| (-(s * 4.).min(1.4), 0.), (0, 1)),
+            ("high step", |_| (0.44, 0.), (0, 0)),
+            ("jump", |s| ((4. * s - 5. * s * s).max(0.), 0.), (1, 0)),
+            (
+                "with_vz",
+                |s| {
+                    (
+                        (4. * s - 5. * s * s).max(0.),
+                        if s < 0.8 { 4. - 10. * s } else { 0. },
+                    )
+                },
+                (1, 0),
+            ),
+            ("curb", |_| (0.18, 0.), (0, 0)),
+            ("step", |_| (0.32, 0.), (0, 0)),
+            ("stairs", |s| (((s - 0.05) * 1.125).min(0.405), 0.), (0, 0)),
+            ("ledge", |_| (1.4, 0.), (0, 1)),
+        ];
+        let mut errors = Vec::new();
+        for (name, motion, expected) in scenarios {
+            for hz in [25, 30, 50, 60, 120] {
+                let misses = (0..1000)
+                    .step_by(20)
+                    .filter(|&phase| replay(hz, phase, motion) != expected)
+                    .count();
+                if misses > 0 {
+                    errors.push((name, hz, misses));
+                }
+            }
+        }
+        assert!(
+            errors.is_empty(),
+            "wrong launches or placements in 50 phases per case {errors:?}"
+        );
+    }
+
+    #[test]
+    fn remote_jump_does_not_infer_a_step_during_a_frame_stall() {
+        let start = Instant::now();
+        // One 32 cm step interpolated over 40 ms. The first read after a
+        // stall falls partway up that ramp, and the next just beyond it.
+        let mut h = PedHeightFollow::default();
+        for (ms, z) in [(0, 10.), (80, 10.24), (100, 10.32), (120, 10.32)] {
+            h.step(10., z, 0., start + Duration::from_millis(ms));
+            assert!(!h.is_jumping());
         }
     }
 
