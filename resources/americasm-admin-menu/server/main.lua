@@ -123,6 +123,9 @@ local function executeAdminAction(src, action, args)
         if x == nil or y == nil or z == nil then
             return false, "usage: /tpwp <x> <y> <z> (finite coordinates within +/-16000)"
         end
+        if type(SetPlayerCoords) == "function" then
+            pcall(SetPlayerCoords, actorPid, x, y, z, 0.0)
+        end
         TriggerClientEvent("cta:adminmenu:teleport", actorPid, { x = x, y = y, z = z })
         appendAudit(actorPid, "tpwp", string.format("%.1f,%.1f,%.1f", x, y, z))
         return true, string.format("Teleported to %.1f, %.1f, %.1f.", x, y, z)
@@ -210,6 +213,9 @@ RegisterNetEvent("cta:adminmenu:action", function(action, args)
     if pid == nil or type(action) ~= "string" then
         return
     end
+    if not lib.throttle("adminmenu:act", pid, 8, 4) then
+        return
+    end
     local ok, msg = executeAdminAction(pid, action, args)
     notifyStaff(pid, ok and msg or ("[DENIED] " .. tostring(msg)))
 end)
@@ -252,6 +258,9 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.admin_menu_addon_enabled = AdminMenuConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:adminmenu:status", function(src)
+                if src and src > 0 and not lib.throttle("adminmenu:status", src, 6, 2) then
+                    return { ok = false, error = "rate limited" }
+                end
                 local allowed = requireAdminPermission(src, "admin.noclip")
                     or requireAdminPermission(src, "admin.heal")
                 if not allowed then

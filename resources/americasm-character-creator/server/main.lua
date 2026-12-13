@@ -386,6 +386,9 @@ AddEventHandler("onResourceStart", function(resName)
                 }
             end)
             lib.callback.register("americasm:creator:submit", function(src, firstName, lastName, pedModel)
+                if src and src > 0 and not lib.throttle("creator", src, 3, 0.5) then
+                    return { ok = false, message = "Slow down." }
+                end
                 local ok, msg = completeCreator(src, firstName, lastName, pedModel)
                 return { ok = ok, message = msg }
             end)

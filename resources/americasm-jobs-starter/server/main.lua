@@ -466,14 +466,14 @@ end, false)
 
 RegisterNetEvent("cta:jobs:checkpointReached", function()
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("jobs:checkpoint", pid, 4, 1) then
         advanceCheckpoint(pid)
     end
 end)
 
 RegisterNetEvent("cta:jobs:requestVehicle", function()
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("jobs:vehicle", pid, 3, 0.5) then
         requestJobVehicle(pid)
     end
 end)
@@ -588,6 +588,9 @@ AddEventHandler("onResourceStart", function(resName)
         initJobsDb()
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:jobs:select", function(src, jobId)
+                if src and src > 0 and not lib.throttle("jobs:select", src, 4, 1) then
+                    return { ok = false, job = nil, error = "Slow down." }
+                end
                 if not canSelfSelectJob(src, jobId) then
                     return { ok = false, job = nil, error = "restricted job requires admin.jobs or job permission" }
                 end

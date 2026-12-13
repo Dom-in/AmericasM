@@ -430,7 +430,7 @@ end
 
 RegisterNetEvent("cta:shops:open", function()
     local src = source
-    if not src or src <= 0 then
+    if not src or src <= 0 or not lib.throttle("shops:open", src, 5, 2) then
         return
     end
     local zone, err = findNearbyShopForPlayer(src, nil)
@@ -542,6 +542,9 @@ AddEventHandler("onResourceStart", function(resName)
                 return getAllZones()
             end)
             lib.callback.register("americasm:shops:buy", function(src, itemId, qty)
+                if src and src > 0 and not lib.throttle("shops:buy", src, 5, 2) then
+                    return { ok = false, message = "Slow down." }
+                end
                 local ok, msg = processPurchase(src, itemId, qty)
                 return { ok = ok, message = msg }
             end)
