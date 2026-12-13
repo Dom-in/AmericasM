@@ -694,6 +694,29 @@ impl NotificationCenter {
         PushOutcome::Inserted { id, show_toast }
     }
 
+    /// Records a `HudNotice` that was already displayed by the game's native feed ticker into the
+    /// F03 Notification Center inbox history without showing a duplicate live overlay toast.
+    pub fn push_hud_notice_inbox_only(
+        &mut self,
+        notice: &americasm_scripting::HudNotice,
+        in_creator: bool,
+        now_ms: u64,
+        utc_secs: u64,
+    ) -> PushOutcome {
+        let outcome = self.push_hud_notice(notice, in_creator, now_ms, utc_secs);
+        let id = match outcome {
+            PushOutcome::Inserted { id, .. } | PushOutcome::Grouped { id, .. } => Some(id),
+            _ => None,
+        };
+        if let Some(id) = id
+            && let Some(entry) = self.entries.iter_mut().find(|e| e.id == id)
+        {
+            entry.toast_suppressed = true;
+            self.bump_revision();
+        }
+        outcome
+    }
+
     /// Bridge for structured `Notify` / `NotifyPlayer` notices (`HudNotice`), feeding them into
     /// the F03 Notification Center inbox with full title, severity/category, and duration fidelity
     /// while preserving PM exclusion, deduplication, and Streamer Mode redaction.

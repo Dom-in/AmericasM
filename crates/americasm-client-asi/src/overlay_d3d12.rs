@@ -424,6 +424,7 @@ fn nui_privacy_map() -> std::sync::MutexGuard<
 struct PendingMessages {
     chat: std::collections::VecDeque<String>,
     toasts: std::collections::VecDeque<americasm_scripting::HudNotice>,
+    inbox_notices: std::collections::VecDeque<americasm_scripting::HudNotice>,
     notification_commands:
         std::collections::VecDeque<crate::notification_center::ScriptNotificationCommand>,
     streamer_commands: std::collections::VecDeque<crate::streamer_mode::StreamerScriptCommand>,
@@ -434,6 +435,7 @@ struct PendingMessages {
 static PENDING_MESSAGES: Mutex<PendingMessages> = Mutex::new(PendingMessages {
     chat: std::collections::VecDeque::new(),
     toasts: std::collections::VecDeque::new(),
+    inbox_notices: std::collections::VecDeque::new(),
     notification_commands: std::collections::VecDeque::new(),
     streamer_commands: std::collections::VecDeque::new(),
     nui_privacy_updates: std::collections::VecDeque::new(),
@@ -483,6 +485,14 @@ impl SharedOverlayState {
                 );
             }
             self.ui.push_notice(notice);
+        }
+        for notice in pending.inbox_notices.drain(..) {
+            let now_ms = self.ui.monotonic_ms();
+            let utc_secs = crate::notification_center::current_utc_secs();
+            let busy = self.ui.creator_open || is_game_paused();
+            self.ui
+                .notification_center
+                .push_hud_notice_inbox_only(&notice, busy, now_ms, utc_secs);
         }
         let mut flags_dirty = false;
         for (resource, class) in pending.nui_privacy_updates.drain(..) {
@@ -807,6 +817,24 @@ pub fn set_creator_character_rules(
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
     push_notice(americasm_scripting::HudNotice::text(&text));
+}
+
+/// Records a notice already displayed on the game's native feed ticker into the F03 Session
+/// Notification Inbox without showing a duplicate overlay toast.
+pub fn record_native_notice_in_inbox(notice: americasm_scripting::HudNotice) {
+    if notice.is_empty() {
+        return;
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.inbox_notices.len() >= crate::overlay_ui::MAX_TOASTS * 4 {
+            queue.inbox_notices.pop_front();
+        }
+        queue.inbox_notices.push_back(notice);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
 }
 
 /// Pushes a script notice (`Notify`, `NotifyPlayer`, `ShowNotification`) to the in-world HUD

@@ -312,12 +312,21 @@ pub fn ticker_text(notice: &HudNotice) -> Option<String> {
 /// show it ([`ticker_text`]), else as the overlay's notice.
 pub fn show_notice(notice: HudNotice) {
     log_route_once();
-    let queued = is_ready()
+    // F07 Streamer Mode & F03 private-message privacy guard: never send notices to the unredacted
+    // native game feed ticker when Streamer Mode is active or when the notice looks like a PM.
+    let allow_native = !crate::overlay_d3d12::is_streamer_mode_enabled()
+        && !crate::streamer_mode::is_private_chat_line(&notice.title)
+        && !crate::streamer_mode::is_private_chat_line(&notice.body);
+    let queued = allow_native
+        && is_ready()
         && match ticker_text(&notice).and_then(|t| sanitize_text(&t, MAX_TEXT_BYTES)) {
             Some(clean) => enqueue(PostKind::Ticker, clean, Some(notice.clone())),
             None => false,
         };
-    if !queued {
+    if queued {
+        // Still record into the F03 Session Notification Inbox (without popping a duplicate toast).
+        crate::overlay_d3d12::record_native_notice_in_inbox(notice);
+    } else {
         crate::overlay_d3d12::push_notice(notice);
     }
 }
@@ -341,7 +350,7 @@ pub fn post_ticker(text: &str) -> bool {
 /// or the queue is full.
 pub fn show_hint(text: &str, ms: u32) -> bool {
     log_route_once();
-    if !is_ready() {
+    if !is_ready() || crate::overlay_d3d12::is_streamer_mode_enabled() {
         return false;
     }
     let Some(clean) = sanitize_text(text, MAX_TEXT_BYTES) else {
