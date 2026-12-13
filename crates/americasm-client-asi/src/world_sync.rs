@@ -288,8 +288,8 @@ const HANDLE_INDEX_MASK: u32 = 0x1_FFFF;
 const HANDLE_GENERATION_SHIFT: u32 = 22;
 const MODEL_INFO_TYPE_OFF: usize = 0x99;
 const MODEL_TYPE_MASK: u8 = 0x07;
-const MODEL_TYPE_VEHICLE: u8 = 5;
-const MODEL_TYPE_PED: u8 = 6;
+pub(crate) const MODEL_TYPE_VEHICLE: u8 = 5;
+pub(crate) const MODEL_TYPE_PED: u8 = 6;
 const MODEL_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 const SPAWN_FAIL_COOLDOWN: Duration = Duration::from_secs(1);
 /// A remote vehicle the engine deletes within this long of creating it...
@@ -1237,6 +1237,7 @@ pub unsafe fn engine_create_coord_blip(
     pos: [f32; 3],
     sprite: u32,
     _color: u32,
+    label: &str,
 ) -> Option<u32> {
     if !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) {
         return None;
@@ -1301,9 +1302,82 @@ pub unsafe fn engine_create_coord_blip(
         let next_flags = (cur_flags & !(0x0020 | 0x0080)) | 0x0001 | 0x0200;
         std::ptr::write_unaligned((blip_ptr + 0x114) as *mut u16, next_flags);
         *((blip_ptr + 0x11b) as *mut u8) = 0x80;
+        if !label.is_empty() {
+            let named = engine_set_blip_name(base, w3d, blip_ptr, label);
+            // The blip keeps its name in an object of its own at +0x130 (b99f876b).
+            let name_obj = read_u64_safe(blip_ptr + 0x130).unwrap_or(0);
+            crate::diag_log::log(
+                "blip_named",
+                &format!("label={label:?} called={named} name_obj=0x{name_obj:x}"),
+            );
+        }
         let handle = std::ptr::read_unaligned((blip_ptr + 0x140) as *const u32);
         (handle != 0).then_some(handle)
     }
+}
+
+/// Longest blip name handed to the game, in bytes.
+pub const BLIP_NAME_MAX: usize = 64;
+
+/// A blip name as the game can take it: control characters dropped, cut to [`BLIP_NAME_MAX`]
+/// bytes on a character boundary; `None` when nothing is left.
+pub fn blip_name_text(name: &str) -> Option<std::ffi::CString> {
+    let mut clean = String::with_capacity(name.len().min(BLIP_NAME_MAX));
+    for c in name.chars().filter(|c| !c.is_control()) {
+        if clean.len() + c.len_utf8() > BLIP_NAME_MAX {
+            break;
+        }
+        clean.push(c);
+    }
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    std::ffi::CString::new(clean).ok()
+}
+
+/// Gives a native blip its name the way the game's own blip-name natives do: build a name value
+/// from the text, hand it to the blip, free the value. The game copies the text, so nothing here
+/// has to outlive the call. Returns `false` when the name functions did not resolve or the name
+/// is empty.
+///
+/// # Safety
+/// Must run on the game's main script tick thread while `base` is valid; `blip_ptr` is a live
+/// blip returned by the blip manager.
+pub unsafe fn engine_set_blip_name(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    blip_ptr: usize,
+    name: &str,
+) -> bool {
+    let (Some(make_rva), Some(set_rva), Some(drop_rva)) = (
+        w3d.blip_name_value_make,
+        w3d.blip_set_name,
+        w3d.blip_name_drop,
+    ) else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(blip_ptr) {
+        return false;
+    }
+    let Some(text) = blip_name_text(name) else {
+        return false;
+    };
+    type MakeFn =
+        unsafe extern "C" fn(*mut [u64; 2], *const std::ffi::c_char, bool) -> *mut [u64; 2];
+    type SetFn = unsafe extern "C" fn(usize, *const [u64; 2]);
+    type DropFn = unsafe extern "C" fn(*mut [u64; 2]);
+    // The value as the game lays it out: the text's copy at +0, its hash at +8.
+    let mut value = [0u64; 2];
+    unsafe {
+        let make: MakeFn = std::mem::transmute(base + make_rva);
+        let set: SetFn = std::mem::transmute(base + set_rva);
+        let drop: DropFn = std::mem::transmute(base + drop_rva);
+        make(&mut value, text.as_ptr(), true);
+        set(blip_ptr, &value);
+        drop(&mut value);
+    }
+    true
 }
 
 /// Removes a native blip previously created via [`engine_create_coord_blip`] by handle.
@@ -1527,6 +1601,10 @@ struct RemoteAvatar {
     loco: crate::locomotion::RemotePedLocoState,
     /// Jumps, car roofs and ledges (v10.17).
     height: PedHeightFollow,
+    /// The sender's movement flags last tick (`player_flags::ACTIONS`), for the log.
+    last_action_flags: u32,
+    /// Jumps to play (`remote_actions`).
+    actions: crate::remote_actions::RemoteActions,
     /// Guard components the ped lacks (bits of [`PED_GUARD_SLOTS`]; v10.18). While any is
     /// missing no engine call is made on it.
     missing_comps: u8,
@@ -1692,6 +1770,51 @@ pub const PED_COMP_DEATH_SLOT: usize = 51;
 /// Byte offset inside ECS Component 51 (`0x33`) for the lethal death state flag (`u8 != 0`).
 pub const PED_COMP_DEATH_FLAG_OFF: usize = 0xbf4;
 
+/// ECS Component 26 (`0x1a`) slot index holding the ped's last-damage record.
+pub const PED_COMP_DAMAGE_SLOT: usize = 26;
+
+/// Byte offset inside ECS Component 26 for the handle of what last hurt the ped (`u32`).
+///
+/// Found on b99f876b in game tests: `0x1ffff` (no slot) when nothing hurt the ped, the ped's own
+/// handle after a lethal fall, the attacker's handle otherwise.
+pub const PED_COMP_DAMAGE_SOURCE_OFF: usize = 0x470;
+
+/// Byte offset inside ECS Component 26 for the cause of the last damage (`u32` weapon spec hash).
+///
+/// Found on b99f876b in game tests: empty after a scripted `health = 0` death, `0x4c9ef866`
+/// (the spec hash of `weapon_fall` in the game's weapon data) after a lethal fall.
+pub const PED_COMP_DAMAGE_CAUSE_OFF: usize = 0x4e8;
+
+/// Weapon spec hash of a lethal fall, as kept at [`PED_COMP_DAMAGE_CAUSE_OFF`].
+pub const WEAPON_FALL_SPEC_HASH: u32 = 0x4c9e_f866;
+
+/// What the game keeps about the last damage a ped took (ECS Component 26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PedDamageRecord {
+    /// Entity handle of what dealt it; `None` for nothing (`0`, `u32::MAX` or no slot).
+    pub source_handle: Option<u32>,
+    /// Weapon spec hash of the cause; `None` when empty.
+    pub cause_hash: Option<u32>,
+}
+
+impl PedDamageRecord {
+    /// Builds a record from the two raw words, dropping the "nothing" values.
+    pub fn from_raw(source: u32, cause: u32) -> Self {
+        let source_handle = (source != 0 && source != u32::MAX && (source & 0x1_ffff) != 0x1_ffff)
+            .then_some(source);
+        let cause_hash = (cause != 0 && cause != u32::MAX).then_some(cause);
+        Self {
+            source_handle,
+            cause_hash,
+        }
+    }
+
+    /// The killer handle, unless the ped hurt itself (`own_handle`, e.g. a fall).
+    pub fn other_source(&self, own_handle: u32) -> Option<u32> {
+        self.source_handle.filter(|&h| h != own_handle)
+    }
+}
+
 /// Number of initial ticks after remote ped spawn during which position overwrites are skipped
 /// so RAGE9 finishes initial visibility/draw registration cleanly.
 pub const REMOTE_PED_SPAWN_GRACE_TICKS: u8 = 2;
@@ -1839,6 +1962,51 @@ pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
     ext: &ResolvedExtendedSync,
     ped_handle: u32,
 ) -> Option<bool> {
+    let comp_ptr = ped_ecs_component_ptr(
+        mem,
+        base,
+        ext,
+        ped_handle,
+        PED_COMP_DEATH_SLOT,
+        PED_COMP_DEATH_FLAG_OFF + 1,
+    )?;
+    let flag = mem.read_u8(comp_ptr.checked_add(PED_COMP_DEATH_FLAG_OFF)?)?;
+    Some(flag != 0)
+}
+
+/// Reads a ped's last-damage record from ECS Component 26 (`0x1a`): the source handle at
+/// `+0x470` and the cause hash at `+0x4e8`. Same crash-proof rules as
+/// [`read_ped_ecs_death_flag`].
+pub fn read_ped_ecs_damage_record<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<PedDamageRecord> {
+    let comp_ptr = ped_ecs_component_ptr(
+        mem,
+        base,
+        ext,
+        ped_handle,
+        PED_COMP_DAMAGE_SLOT,
+        PED_COMP_DAMAGE_CAUSE_OFF + 4,
+    )?;
+    let source = mem.read_u32(comp_ptr.checked_add(PED_COMP_DAMAGE_SOURCE_OFF)?)?;
+    let cause = mem.read_u32(comp_ptr.checked_add(PED_COMP_DAMAGE_CAUSE_OFF)?)?;
+    Some(PedDamageRecord::from_raw(source, cause))
+}
+
+/// Address of ECS component `slot` of the ped `ped_handle`, if its elements are at least
+/// `min_size` bytes. The ped's handle index picks its row of the slot map (`u16` per ped and
+/// component, `0xffff` = none); the component's pool is `{base, element size}` at `slot * 16`.
+fn ped_ecs_component_ptr<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+    slot: usize,
+    min_size: usize,
+) -> Option<usize> {
     let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
         (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
     else {
@@ -1849,7 +2017,7 @@ pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
     }
     let ped_idx = (ped_handle & 0x1_ffff) as usize;
     let stride = mem.read_u32(base.checked_add(stride_rva)?)? as usize;
-    if stride <= PED_COMP_DEATH_SLOT {
+    if stride <= slot {
         return None;
     }
     let map_ptr = untag_ptr(mem.read_u64(base.checked_add(map_rva)?)?);
@@ -1859,21 +2027,19 @@ pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
     }
     let map_off = ped_idx
         .checked_mul(stride)?
-        .checked_add(PED_COMP_DEATH_SLOT)?
+        .checked_add(slot)?
         .checked_mul(2)?;
     let comp_idx = mem.read_u16(map_ptr.checked_add(map_off)?)?;
     if comp_idx == 0xffff {
         return None;
     }
-    let pool_entry = pools_ptr.checked_add(PED_COMP_DEATH_SLOT * 16)?;
+    let pool_entry = pools_ptr.checked_add(slot.checked_mul(16)?)?;
     let pool_base = untag_ptr(mem.read_u64(pool_entry)?);
     let elem_size = mem.read_u64(pool_entry.checked_add(8)?)? as usize;
-    if !is_plausible_user_ptr(pool_base) || elem_size <= PED_COMP_DEATH_FLAG_OFF {
+    if !is_plausible_user_ptr(pool_base) || elem_size < min_size || elem_size > 0x4_0000 {
         return None;
     }
-    let comp_ptr = pool_base.checked_add(usize::from(comp_idx).checked_mul(elem_size)?)?;
-    let flag = mem.read_u8(comp_ptr.checked_add(PED_COMP_DEATH_FLAG_OFF)?)?;
-    Some(flag != 0)
+    pool_base.checked_add(usize::from(comp_idx).checked_mul(elem_size)?)
 }
 
 /// One timestamped 6-DOF vehicle snapshot stored in [`VehicleInterpBuffer`].
@@ -2429,6 +2595,8 @@ pub struct StandaloneWorldSync {
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
+    /// Engine objects standing for `replicated_props` near the local player.
+    engine_props: crate::world_props::EnginePropMirror,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
     onesync_pop_mode: String,
     last_friendly_attack_local_ped: usize,
@@ -2567,6 +2735,18 @@ impl StandaloneWorldSync {
 
     pub fn active_ped_count(&self) -> usize {
         self.avatars.len()
+    }
+
+    /// The remote player whose avatar ped has the engine handle `handle` (full handle, so a
+    /// reused slot with a new generation does not match).
+    pub fn player_for_ped_handle(&self, handle: u32) -> Option<PlayerId> {
+        if handle == 0 {
+            return None;
+        }
+        self.avatars
+            .iter()
+            .find(|(_, av)| av.handle == handle)
+            .map(|(&pid, _)| pid)
     }
 
     pub fn active_vehicle_count(&self) -> usize {
@@ -3498,7 +3678,24 @@ impl StandaloneWorldSync {
 
         // 7. Reconcile replicated `WorldProp` and `ServerPed` entries from State Bags.
         self.sync_replicated_props(state_bags);
+        if local_ped >= MIN_USER_ADDR {
+            unsafe {
+                self.engine_props.tick(
+                    title.base,
+                    &ws,
+                    &w3d,
+                    &self.replicated_props,
+                    local_pos,
+                    now,
+                )
+            };
+        }
         self.sync_replicated_peds(state_bags);
+    }
+
+    /// How many world props stand in the world as engine objects.
+    pub fn engine_prop_count(&self) -> usize {
+        self.engine_props.len()
     }
 
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
@@ -3717,6 +3914,10 @@ impl StandaloneWorldSync {
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
+        unsafe {
+            self.engine_props
+                .remove_all(title.base, &title.world_3d_sync)
+        };
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -4113,6 +4314,7 @@ impl StandaloneWorldSync {
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
+        self.engine_props.forget_all();
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -4291,6 +4493,8 @@ impl StandaloneWorldSync {
                                 st.heading,
                             ),
                             height: PedHeightFollow::default(),
+                            last_action_flags: 0,
+                            actions: crate::remote_actions::RemoteActions::default(),
                             missing_comps: 0,
                             anim_graph_loco: AnimGraphLocoState::new(),
                             spawned_at: now,
@@ -4638,6 +4842,25 @@ impl StandaloneWorldSync {
             // Height: the engine's ground height keeps the feet planted, except on a car roof or
             // a ledge (the network height stays off), and a snap beyond 2.5 m.
             let engine_pos = read_entity_pos(av.ped_ptr).unwrap_or(av.last_pos);
+            let action_flags = st.flags & player_flags::ACTIONS;
+            if action_flags != av.last_action_flags {
+                let n = AVATAR_ACTION_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 60 || n.is_multiple_of(50) {
+                    crate::diag_log::log(
+                        "remote_ped_action",
+                        &format!(
+                            "pid={} n={n} {} -> {} net_z={:.2} engine_z={:.2}",
+                            pid.raw(),
+                            action_flags_name(av.last_action_flags),
+                            action_flags_name(action_flags),
+                            st.pos[2],
+                            engine_pos[2]
+                        ),
+                    );
+                }
+                av.last_action_flags = action_flags;
+            }
+            av.height.set_sender_flags(st.flags, now);
             let was_jumping = av.height.is_jumping();
             let was_blocked = av.height.up_blocked(now);
             let (final_z, height_action) = av.height.step(engine_pos[2], st.pos[2], st.vel[2], now);
@@ -4647,6 +4870,14 @@ impl StandaloneWorldSync {
                 .ped_max_height_off_m
                 .max((st.pos[2] - final_z).abs());
             let jumped = !was_jumping && av.height.is_jumping();
+            let action = av.actions.step(
+                crate::remote_actions::RemoteMotion {
+                    flags: st.flags,
+                    vel: st.vel,
+                    busy: z_snapped,
+                },
+                now,
+            );
             let no_surface = !was_blocked && av.height.up_blocked(now);
             if jumped {
                 self.feel.ped_jumps = self.feel.ped_jumps.saturating_add(1);
@@ -4699,6 +4930,24 @@ impl StandaloneWorldSync {
                 av.last_pos = engine_pos;
                 av.loco.track_vel_xy = [0.0; 2];
                 continue;
+            }
+
+            if let Some(action) = action {
+                // Played with the game's own jump request; see `remote_actions`.
+                let heading = read_entity_heading(av.ped_ptr).unwrap_or(st.heading);
+                let played = ext.ped_comp_motion_data.is_some_and(|rva| {
+                    unsafe { crate::locomotion::engine_get_ped_comp(base, rva, av.handle) }
+                        .is_some_and(|m| unsafe {
+                            crate::remote_actions::play_jump(m as usize, engine_pos, heading)
+                        })
+                });
+                crate::remote_actions::log_start(
+                    pid.raw(),
+                    action,
+                    av.actions.jumps(),
+                    engine_pos,
+                    played,
+                );
             }
 
             // Compute FiveM `NetBlenderPedNetworkVelocity` preserving live engine `curVel.z`
@@ -5810,7 +6059,16 @@ pub struct LandingGuard {
     pub fallback: Option<([f32; 3], f32)>,
     /// Moves to the fallback spot so far (at most [`LANDING_RISE_TRIES`]).
     pub rise_put_backs: u32,
+    /// Keep watching until this long after the start even once the player stood (the boot
+    /// spawn: the ground can give way well after the first seconds). `None`: done after
+    /// [`LANDING_SETTLE`] standing.
+    pub hold_for: Option<Duration>,
 }
+
+/// How long the boot spawn is watched. With a cold stream the collision at the default spawn
+/// was not in after the boot's 5 s wait, and the player fell through the airport within ~15 s
+/// of the world being ready (2026-12-13, three runs out of three on an RTX laptop).
+pub use americasm_proto::SPAWN_LANDING_HOLD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandingAction {
@@ -5833,12 +6091,38 @@ impl LandingGuard {
             put_backs: 0,
             fallback: None,
             rise_put_backs: 0,
+            hold_for: None,
         }
+    }
+
+    /// A guard that watches the spot for the whole of `hold_for`, landed or not.
+    pub fn holding(target: [f32; 3], heading: f32, now: Instant, hold_for: Duration) -> Self {
+        Self {
+            hold_for: Some(hold_for),
+            ..Self::new(target, heading, now)
+        }
+    }
+
+    /// Evaluate a landing from the live player position.
+    pub fn step_at(&mut self, pos: [f32; 3], ground_z: Option<f32>, now: Instant) -> LandingAction {
+        if self.hold_for.is_some() && !americasm_proto::near_boot_spawn(pos) {
+            return LandingAction::Done;
+        }
+        self.step(pos[2], ground_z, now)
     }
 
     /// One tick: the player's height and the ground the engine finds under the spot, if any.
     pub fn step(&mut self, ped_z: f32, ground_z: Option<f32>, now: Instant) -> LandingAction {
-        if now.saturating_duration_since(self.started) >= LANDING_GUARD_MAX {
+        let elapsed = now.saturating_duration_since(self.started);
+        if let Some(hold) = self.hold_for {
+            if elapsed >= hold {
+                return if self.stable_since.is_some() {
+                    LandingAction::Done
+                } else {
+                    LandingAction::GiveUp
+                };
+            }
+        } else if elapsed >= LANDING_GUARD_MAX {
             return LandingAction::GiveUp;
         }
         // Ground above the spot is a roof or a floor over it: the spot itself is the floor.
@@ -5861,7 +6145,7 @@ impl LandingGuard {
             return LandingAction::PutBack;
         }
         let since = *self.stable_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= LANDING_SETTLE {
+        if self.hold_for.is_none() && now.saturating_duration_since(since) >= LANDING_SETTLE {
             LandingAction::Done
         } else {
             LandingAction::Wait
@@ -6094,11 +6378,40 @@ pub struct PedHeightFollow {
     up_blocked_until: Option<Instant>,
     /// A jump in progress: when it started, and whether it fell yet.
     jump: Option<(Instant, bool)>,
+    /// The sender sends its own jump state (`player_flags::JUMPING` / `VAULTING`): from its
+    /// first one on, jumps come only from those flags, not from the upward speed.
+    sender_flags: bool,
 }
+
+/// The sender's flags that keep a remote walker on this client's ground: its jump (wind-up to
+/// landing) and its vault (a short hop over something low).
+pub const PED_SENDER_JUMP_FLAGS: u32 = player_flags::JUMPING | player_flags::VAULTING;
+/// The longest a jump from the sender's flags lasts, in case its end is missed.
+const PED_SENDER_JUMP_MAX: Duration = Duration::from_secs(10);
 
 impl PedHeightFollow {
     pub fn is_jumping(&self) -> bool {
         self.jump.is_some()
+    }
+
+    /// Whether the sender sends its own jump state.
+    pub fn has_sender_flags(&self) -> bool {
+        self.sender_flags
+    }
+
+    /// Takes the sender's `player_flags` before [`Self::step`]: its jump starts and ends where
+    /// the sender's game says. Senders that never set the flags keep the upward-speed rule.
+    pub fn set_sender_flags(&mut self, flags: u32, now: Instant) {
+        let acting = flags & PED_SENDER_JUMP_FLAGS != 0;
+        self.sender_flags |= acting;
+        if !self.sender_flags {
+            return;
+        }
+        match (acting, self.jump) {
+            (true, None) => self.jump = Some((now, false)),
+            (false, Some(_)) => self.jump = None,
+            _ => {}
+        }
     }
 
     /// Whether moves up are held off because this client has no surface there.
@@ -6117,12 +6430,23 @@ impl PedHeightFollow {
     ) -> (f32, PedHeightAction) {
         let (ground_z, snapped) = resolve_on_foot_ground_z(engine_z, net_z);
         if snapped {
-            *self = Self::default();
+            *self = Self {
+                sender_flags: self.sender_flags,
+                ..Self::default()
+            };
             return (ground_z, PedHeightAction::Snap);
         }
         let vz = if net_vz.is_finite() { net_vz } else { 0.0 };
 
-        if vz > PED_JUMP_UP_SPEED_MPS && !matches!(self.jump, Some((_, false))) {
+        if self.sender_flags {
+            if let Some((started, _)) = self.jump {
+                if now.saturating_duration_since(started) >= PED_SENDER_JUMP_MAX {
+                    self.jump = None;
+                }
+                self.off_since = None;
+                return (engine_z, PedHeightAction::Ground);
+            }
+        } else if vz > PED_JUMP_UP_SPEED_MPS && !matches!(self.jump, Some((_, false))) {
             self.jump = Some((now, false));
         }
         if let Some((started, fell)) = self.jump.as_mut() {
@@ -6592,14 +6916,14 @@ pub fn clock_needs_sync(cur: (i32, i32, i32), target: (i32, i32, i32)) -> bool {
 // Memory-guarded entity inspection & direct AOB-resolved C++ calls
 // ---------------------------------------------------------------------------
 
-fn read_u8_safe(addr: usize) -> Option<u8> {
+pub(crate) fn read_u8_safe(addr: usize) -> Option<u8> {
     if addr < MIN_USER_ADDR || !is_readable_range(addr, 1) {
         return None;
     }
     Some(unsafe { (addr as *const u8).read_unaligned() })
 }
 
-fn read_u32_safe(addr: usize) -> Option<u32> {
+pub(crate) fn read_u32_safe(addr: usize) -> Option<u32> {
     if addr < MIN_USER_ADDR || !is_readable_range(addr, 4) {
         return None;
     }
@@ -6614,7 +6938,7 @@ fn read_f32_safe(addr: usize) -> Option<f32> {
     read_u32_safe(addr).map(f32::from_bits)
 }
 
-fn read_u64_safe(addr: usize) -> Option<u64> {
+pub(crate) fn read_u64_safe(addr: usize) -> Option<u64> {
     if addr < MIN_USER_ADDR || !is_readable_range(addr, 8) {
         return None;
     }
@@ -6704,7 +7028,7 @@ pub fn is_valid_vehicle_entity(
         && read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
 }
 
-fn read_entity_pos(entity: usize) -> Option<[f32; 3]> {
+pub(crate) fn read_entity_pos(entity: usize) -> Option<[f32; 3]> {
     if entity < MIN_USER_ADDR || !is_readable_range(entity + 0x70, 0x10) {
         return None;
     }
@@ -6720,7 +7044,7 @@ fn read_entity_pos(entity: usize) -> Option<[f32; 3]> {
 }
 
 /// An entity's heading from its matrix, with the formula the sender uses for its own ped.
-fn read_entity_heading(entity: usize) -> Option<f32> {
+pub(crate) fn read_entity_heading(entity: usize) -> Option<f32> {
     if entity < MIN_USER_ADDR {
         return None;
     }
@@ -6734,6 +7058,27 @@ fn read_entity_heading(entity: usize) -> Option<f32> {
 static AVATAR_TURN_SNAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Remote walker height events logged so far (jumps, pins, places).
 static AVATAR_HEIGHT_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Remote walker movement-flag changes logged so far (jumps, falls, vaults, climbs).
+static AVATAR_ACTION_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The movement bits of `player_flags` as words, for the log (`none` when clear).
+pub fn action_flags_name(flags: u32) -> String {
+    let names: Vec<&str> = [
+        (player_flags::JUMPING, "jump"),
+        (player_flags::FALLING, "fall"),
+        (player_flags::VAULTING, "vault"),
+        (player_flags::CLIMBING, "climb"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| flags & bit != 0)
+    .map(|(_, name)| name)
+    .collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join("+")
+    }
+}
 
 fn read_entity_mat_w_lanes(entity: usize) -> [f32; 3] {
     [
@@ -6743,7 +7088,7 @@ fn read_entity_mat_w_lanes(entity: usize) -> [f32; 3] {
     ]
 }
 
-unsafe fn engine_get_model_info_from_hash(
+pub(crate) unsafe fn engine_get_model_info_from_hash(
     base: usize,
     ws: &ResolvedWorldSync,
     model_hash: u64,
@@ -7433,7 +7778,7 @@ fn is_valid_ped_handle(ped_handle: u32) -> bool {
 }
 
 #[inline]
-fn is_plausible_user_ptr(addr: usize) -> bool {
+pub(crate) fn is_plausible_user_ptr(addr: usize) -> bool {
     (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&addr)
 }
 
@@ -7556,7 +7901,7 @@ unsafe fn has_active_hit_reaction_or_ragdoll(
     is_plausible_user_ptr(prio0) || is_plausible_user_ptr(prio1)
 }
 
-unsafe fn engine_set_ped_pos(
+pub(crate) unsafe fn engine_set_ped_pos(
     base: usize,
     ws: &ResolvedWorldSync,
     ped: usize,
@@ -7588,13 +7933,21 @@ unsafe fn engine_set_ped_heading(
     unsafe { f(ped as *mut u8, sanitize_f32(heading_rad)) };
 }
 
-unsafe fn engine_have_assets_loaded(base: usize, ws: &ResolvedWorldSync, fw_model_id: u32) -> bool {
+pub(crate) unsafe fn engine_have_assets_loaded(
+    base: usize,
+    ws: &ResolvedWorldSync,
+    fw_model_id: u32,
+) -> bool {
     type FnType = unsafe extern "C" fn(u32) -> u8;
     let f: FnType = unsafe { std::mem::transmute(base + ws.have_assets_loaded) };
     unsafe { f(fw_model_id) != 0 }
 }
 
-unsafe fn engine_request_vehicle_model(base: usize, ws: &ResolvedWorldSync, fw_model_id: u32) {
+pub(crate) unsafe fn engine_request_vehicle_model(
+    base: usize,
+    ws: &ResolvedWorldSync,
+    fw_model_id: u32,
+) {
     type FnType = unsafe extern "C" fn(u32, u32, u32) -> u8;
     let f: FnType = unsafe { std::mem::transmute(base + ws.request_vehicle_model) };
     unsafe {
@@ -12577,6 +12930,51 @@ mod layout_tests {
         assert!(h.is_jumping());
         h.step(10.0, 10.0, 1.0, at(3600));
         assert!(!h.is_jumping());
+    }
+
+    #[test]
+    fn a_senders_jump_flag_starts_and_ends_the_jump() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut h = PedHeightFollow::default();
+        // No flag sent yet: the upward speed rule.
+        h.set_sender_flags(0, at(0));
+        h.step(10.0, 10.1, 3.0, at(0));
+        assert!(h.is_jumping() && !h.has_sender_flags());
+        let mut h = PedHeightFollow::default();
+        // The flag: a jump from the wind-up on, with no upward speed at all.
+        h.set_sender_flags(player_flags::JUMPING, at(0));
+        assert_eq!(h.step(10.0, 10.0, 0.0, at(0)).1, PedHeightAction::Ground);
+        assert!(h.is_jumping());
+        // Held through the flight, higher than the ledge rule and longer than 1.5 s.
+        for ms in [200, 600, 1200, 1800] {
+            h.set_sender_flags(player_flags::JUMPING, at(ms));
+            assert_eq!(h.step(10.0, 10.8, 0.0, at(ms)).1, PedHeightAction::Ground);
+            assert!(h.is_jumping());
+        }
+        // The flag off: landed, whatever the speed.
+        h.set_sender_flags(0, at(1900));
+        assert!(!h.is_jumping());
+        // From now on, upward speed alone is no jump (stairs, a slope, a lift).
+        h.set_sender_flags(0, at(2000));
+        h.step(10.0, 10.1, 3.0, at(2000));
+        assert!(!h.is_jumping());
+        // A snap keeps knowing the sender sends flags; a vault counts as a jump.
+        h.step(10.0, 14.0, 0.0, at(2100));
+        assert!(h.has_sender_flags());
+        h.set_sender_flags(player_flags::VAULTING, at(2200));
+        assert!(h.is_jumping());
+    }
+
+    #[test]
+    fn action_flags_have_names() {
+        assert_eq!(action_flags_name(0), "none");
+        assert_eq!(action_flags_name(player_flags::JUMPING), "jump");
+        assert_eq!(
+            action_flags_name(player_flags::FALLING | player_flags::CLIMBING),
+            "fall+climb"
+        );
+        assert_eq!(action_flags_name(player_flags::DEAD), "none");
     }
 
     #[test]

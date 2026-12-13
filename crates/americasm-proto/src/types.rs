@@ -112,6 +112,16 @@ pub mod player_flags {
     pub const SPRINTING: u32 = 1 << 2;
     pub const CROUCHING: u32 = 1 << 3;
     pub const AIMING: u32 = 1 << 4;
+    /// The game's own jump state is on: from the frame after the jump press to the landing.
+    pub const JUMPING: u32 = 1 << 5;
+    /// Dropping fast with no jump first (off a roof or a ledge), until it lands.
+    pub const FALLING: u32 = 1 << 6;
+    /// Vaulting over something low (a fence, a wall under 1.3 m).
+    pub const VAULTING: u32 = 1 << 7;
+    /// Climbing onto something higher (a ledge, a wall).
+    pub const CLIMBING: u32 = 1 << 8;
+    /// The movement flags above: in the air or getting over something.
+    pub const ACTIONS: u32 = JUMPING | FALLING | VAULTING | CLIMBING;
 }
 
 /// Unique per-session player identifier (`0` is reserved for server / none).

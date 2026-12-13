@@ -216,6 +216,7 @@ pub const CATCHUP_WINDOW: Duration = Duration::from_millis(500);
 /// Per-player Anti-Cheat v2 tracking state.
 #[derive(Clone, Debug)]
 struct PlayerTrack {
+    boot_landing: crate::security::BootLanding,
     last_pos: Option<[f32; 3]>,
     last_vel_mps: f32,
     last_sample_at: Option<Instant>,
@@ -257,6 +258,7 @@ struct PlayerTrack {
 impl Default for PlayerTrack {
     fn default() -> Self {
         Self {
+            boot_landing: crate::security::BootLanding::default(),
             last_pos: None,
             last_vel_mps: 0.0,
             last_sample_at: None,
@@ -423,6 +425,10 @@ impl AntiCheatEngine {
             track.ragdoll_grace_until = Some(now + DEFAULT_RAGDOLL_GRACE);
         }
 
+        let boot_lift =
+            track
+                .boot_landing
+                .is_recovery(track.last_pos, pos, mode == MovementMode::OnFoot, now);
         let (Some(prev_pos), Some(prev_at)) = (track.last_pos, track.last_sample_at) else {
             track.last_pos = Some(pos);
             track.last_vel_mps = 0.0;
@@ -502,10 +508,10 @@ impl AntiCheatEngine {
             });
         }
 
-        // Inside server-teleport or ragdoll grace window: accept seamlessly and update anchor.
+        // A boot lift updates this sample's anchor without opening a grace window.
         let in_tp_grace = track.teleport_grace_until.is_some_and(|until| now < until);
         let in_ragdoll_grace = track.ragdoll_grace_until.is_some_and(|until| now < until);
-        if in_tp_grace || in_ragdoll_grace {
+        if in_tp_grace || in_ragdoll_grace || boot_lift {
             track.last_pos = Some(pos);
             track.last_vel_mps = 0.0;
             track.last_sample_at = Some(now);
@@ -983,6 +989,27 @@ mod tests {
             .expect("honest sprint step");
         }
         x
+    }
+
+    #[test]
+    fn boot_lift_is_checked_even_when_only_v2_is_enabled() {
+        let mut ac = AntiCheatEngine::default();
+        let spawn = americasm_proto::BOOT_SPAWN_POS;
+        let below = [spawn[0], spawn[1], spawn[2] - 60.0];
+        let start = Instant::now();
+        let mut sample = |pos, ms| {
+            ac.validate_movement(
+                PlayerId(1),
+                pos,
+                MovementMode::OnFoot,
+                40,
+                false,
+                start + Duration::from_millis(ms),
+            )
+        };
+        sample(below, 0).unwrap();
+        sample(spawn, 100).expect("initial recovery");
+        assert!(sample([spawn[0] + 200.0, spawn[1], spawn[2]], 200).is_err());
     }
 
     #[test]

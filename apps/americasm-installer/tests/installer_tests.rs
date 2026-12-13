@@ -1569,16 +1569,24 @@ fn controller_options_use_the_prefix_of_the_host() {
     ] {
         let spec = build_game_launch_spec(&make(name, exe, hosts_file)).unwrap();
         assert_eq!(spec.env_prefix, prefix, "{name}");
+        // VODKA turns the trigger effects on by itself when a PlayStation pad is connected;
+        // `1` would force them on Xbox pads too, so it gets no `DS_TRIGGERS` at all.
+        let triggers = (name != "vodka").then_some("1");
         assert_eq!(
             value(&spec, &format!("{prefix}_DS_TRIGGERS")).as_deref(),
-            Some("1")
+            triggers,
+            "{name}"
         );
         assert_eq!(
             value(&spec, &format!("{prefix}_PROMPTS")).as_deref(),
             Some("auto")
         );
         // The `LARP_` names stay for every host, as they always were.
-        assert_eq!(value(&spec, "LARP_DS_TRIGGERS").as_deref(), Some("1"));
+        assert_eq!(
+            value(&spec, "LARP_DS_TRIGGERS").as_deref(),
+            triggers,
+            "{name}"
+        );
         assert_eq!(value(&spec, "LARP_PROMPTS").as_deref(), Some("auto"));
         assert_eq!(
             value(&spec, "LARP_LMB_MELEE").as_deref(),

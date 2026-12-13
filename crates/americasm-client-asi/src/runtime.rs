@@ -1288,7 +1288,12 @@ const ASSET_PORT_BAG_WAIT: Duration = Duration::from_millis(1500);
 const RESMON_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
 /// How long a connected session waits for the first game script tick before giving up.
-const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(45);
+///
+/// On a host without a tick callback (plain larp) the script tick only starts once the title
+/// runs its scripts, after the account picker and the boot screens. An auto-join connects at
+/// attach, so this has to cover a whole cold boot: on an RTX laptop at ~14 fps while loading the
+/// first tick came 105 s after the connect (2026-12-13), so 45 s threw the player out mid-load.
+const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(240);
 
 /// How long the game may go without a script tick before the network poll thread steps in.
 const SCRIPT_TICK_STALL: Duration = Duration::from_millis(80);
@@ -1535,6 +1540,8 @@ pub struct AsiRuntime {
     voice_ptt: bool,
     voice_range: VoiceRange,
     voice_radio_freq: u32,
+    /// Open mic (voice activity sends the voice, besides push-to-talk), from the settings Voice tab.
+    voice_open_mic: bool,
     transport: ClientTransport,
     world_sync: StandaloneWorldSync,
     resources: ClientResourceManager,
@@ -1816,6 +1823,7 @@ impl AsiRuntime {
             voice_ptt: false,
             voice_range: VoiceRange::Normal,
             voice_radio_freq: 0,
+            voice_open_mic: false,
             transport: ClientTransport::new(),
             world_sync: StandaloneWorldSync::new(),
             resources: ClientResourceManager::new(),
@@ -1976,6 +1984,7 @@ impl AsiRuntime {
             eng.set_push_to_talk(self.voice_ptt);
             eng.set_range(self.voice_range);
             eng.set_radio_freq(self.voice_radio_freq);
+            eng.set_vad_enabled(self.voice_open_mic);
             self.voice = Some(eng);
         }
     }
@@ -2363,6 +2372,29 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             None
         };
 
+        // Our tabs (Voice, Key Binds, resources' tabs) on the game's own Settings screen: MP only,
+        // and only with every pattern resolved. `AMERICASM_SETTINGS_TABS=0` keeps them out.
+        if rt.enabled {
+            let off = std::env::var("AMERICASM_SETTINGS_TABS").as_deref() == Ok("0");
+            match title.settings_tabs {
+                _ if off => {
+                    crate::diag_log::log("settings_tabs", "off (AMERICASM_SETTINGS_TABS=0)")
+                }
+                None => crate::diag_log::log("settings_tabs", "off (patterns not resolved)"),
+                Some(ref r) => {
+                    // SAFETY: `title.base` / `title.size` are the running title the patterns were
+                    // uniquely resolved in; no pause menu has been built yet.
+                    let res = unsafe {
+                        crate::settings_tabs::install(title.base, title.size, r, &rt.data_mp_dir())
+                    };
+                    match res {
+                        Ok(()) => crate::diag_log::log("settings_tabs", "installed"),
+                        Err(e) => crate::diag_log::log("settings_tabs", &format!("failed: {e}")),
+                    }
+                }
+            }
+        }
+
         // Install AOB-resolved SP Story Purge & SP currency wallet hide hooks.
         let story_purge_hooks = unsafe {
             StoryPurgeHooks::install(
@@ -2491,6 +2523,19 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             "mouse_sens",
             &format!("installed={sens_installed} env_override={sens_env:?}"),
         );
+
+        // The mouse on the pause map and pause menu, through the pad the title reads.
+        if let Some(p) = title.pause_ui.as_ref() {
+            crate::pause_ui::publish_ui_globals(p.g_ui_hud_mgr, p.g_map_mgr);
+        }
+        let pad_detail = match title.extended_sync.pad_get_gamepad_state_site {
+            Some(rva) => match crate::pad_input::install(title.base, rva) {
+                Ok(()) => format!("installed=true site={rva:#x}"),
+                Err(e) => format!("installed=false site={rva:#x} reason={e}"),
+            },
+            None => "installed=false reason=pad_get_gamepad_state_site unresolved".to_owned(),
+        };
+        crate::diag_log::log("pad_mouse_hook", &pad_detail);
 
         // Character Creator front studio camera. Prefer the publish site: it feeds the global
         // rendered frame, so hair and cloth see the Creator camera too. The commit site only
@@ -2868,6 +2913,92 @@ pub fn set_voice_channel(range: VoiceRange, radio_freq: u32) -> bool {
     true
 }
 
+/// The voice settings the settings screen's Voice tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceSettingsView {
+    pub enabled: bool,
+    pub open_mic: bool,
+    pub range: VoiceRange,
+}
+
+/// The voice settings now (`None` while the runtime is busy).
+pub fn voice_settings() -> Option<VoiceSettingsView> {
+    let rt = runtime_lock().try_lock().ok()?;
+    Some(VoiceSettingsView {
+        enabled: rt.enable_voice,
+        open_mic: rt.voice_open_mic,
+        range: rt.voice_range,
+    })
+}
+
+/// Turns open mic on or off: voice activity sends the voice, besides push-to-talk.
+pub fn set_voice_open_mic(open: bool) -> bool {
+    let Ok(mut rt) = runtime_lock().lock() else {
+        return false;
+    };
+    rt.voice_open_mic = open;
+    if let Some(ref mut voice) = rt.voice {
+        voice.set_vad_enabled(open);
+    }
+    true
+}
+
+/// Sets the proximity voice range, keeping the radio frequency.
+pub fn set_voice_range(range: VoiceRange) -> bool {
+    let freq = match runtime_lock().lock() {
+        Ok(rt) => rt.voice_radio_freq,
+        Err(_) => return false,
+    };
+    set_voice_channel(range, freq)
+}
+
+/// Plays the voice test tone (as `F8 voice_test`); `false` when voice is off.
+pub fn play_voice_test_tone() -> bool {
+    let Ok(mut rt) = runtime_lock().lock() else {
+        return false;
+    };
+    rt.ensure_voice_initialized();
+    match rt.voice.as_mut() {
+        Some(voice) => {
+            voice.trigger_voice_test_tone();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The registered key binds (built-in actions and resources' `RegisterKeyMapping`), sorted by
+/// action (`None` while the runtime is busy).
+pub fn keybind_list() -> Option<Vec<crate::keybinds::KeyMapping>> {
+    runtime_lock().try_lock().ok().map(|rt| rt.keybinds.list())
+}
+
+/// Binds `action` to `key` (a key name), saves `keybinds.json` and applies it, as `F8 bind`.
+pub fn rebind_key(action: &str, key: &str) -> Result<crate::keybinds::KeyMapping, String> {
+    let mut rt = runtime_lock()
+        .lock()
+        .map_err(|_| "runtime unavailable".to_owned())?;
+    rebind_key_locked(&mut rt, action, key)
+}
+
+fn rebind_key_locked(
+    rt: &mut AsiRuntime,
+    action: &str,
+    key: &str,
+) -> Result<crate::keybinds::KeyMapping, String> {
+    if rt.keybinds.storage_path().is_none() {
+        let dir = rt.data_mp_dir();
+        rt.keybinds.configure_storage_dir(&dir);
+    }
+    let updated = rt.keybinds.rebind(action, key)?;
+    crate::overlay_input::sync_bound_vks(&rt.keybinds);
+    crate::diag_log::log(
+        "keybind_updated",
+        &format!("action={} key={}", updated.action, updated.bound_key),
+    );
+    Ok(updated)
+}
+
 /// Tells the server at once that the player left when the game window closes, so other players
 /// do not see a frozen copy until the server's timeout (15 s). Runs on the window thread and never
 /// waits long for the runtime; sends once.
@@ -2960,6 +3091,7 @@ pub fn mark_detaching() {
     crate::boot_spawn::deactivate_just_no_script();
     crate::stability_hooks::deactivate();
     crate::native_invoker::deactivate_lockfree();
+    crate::pad_input::deactivate();
 }
 
 /// Cleanly disconnects and unhooks all `americasm_hook` trampolines. Called from the overlay
@@ -3400,17 +3532,8 @@ fn drain_overlay_commands() {
             }
             OverlayCommand::BindKey { action, key } => {
                 if let Ok(mut rt) = runtime_lock().try_lock() {
-                    if rt.keybinds.storage_path().is_none() {
-                        let dir = rt.data_mp_dir();
-                        rt.keybinds.configure_storage_dir(&dir);
-                    }
-                    match rt.keybinds.rebind(&action, &key) {
+                    match rebind_key_locked(&mut rt, &action, &key) {
                         Ok(updated) => {
-                            crate::overlay_input::sync_bound_vks(&rt.keybinds);
-                            crate::diag_log::log(
-                                "keybind_updated",
-                                &format!("action={} key={}", updated.action, updated.bound_key),
-                            );
                             crate::overlay_d3d12::push_console_log(format!(
                                 "BOUND '{}' -> {} (saved to keybinds.json)",
                                 updated.action, updated.bound_key
@@ -3460,6 +3583,7 @@ fn drain_overlay_commands() {
                     if let Some(ref mut voice) = rt.voice {
                         let next = mode.unwrap_or(!voice.vad_enabled());
                         voice.set_vad_enabled(next);
+                        rt.voice_open_mic = next;
                         let st = if next { "ON" } else { "OFF" };
                         crate::overlay_d3d12::push_console_log(format!(
                             "VOICE ENERGY+ZCR VAD: {st}"
@@ -4425,6 +4549,9 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    // Which pause screens are up, for the mouse on the pause map and menu.
+    crate::pad_input::sync_from_tick(title.base, title.base + title.resolved.g_blip_pool);
+
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
         crate::overlay_d3d12::set_game_paused(true);
@@ -4484,6 +4611,28 @@ fn run_script_tick_inner(paused: bool) {
                     title.extended_sync.ui_frontend_active.is_some()
                 ),
             );
+            // The boot gives up waiting for collision after a few seconds; watch the spawn spot
+            // so a fall through ground that was not streamed in yet puts the player back.
+            if savefree_ready
+                && rt.landing_guard.is_none()
+                && let Some(spawn) = rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
+                && let Some(ped) = crate::world_sync::read_entity_pos(local_ped)
+                && let Some(pos) = spawn_guard_spot(ped, spawn)
+            {
+                let heading = crate::world_sync::read_entity_heading(local_ped).unwrap_or(0.0);
+                // SAFETY: main script tick thread with a valid `title`.
+                let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
+                rt.landing_guard = Some(crate::world_sync::LandingGuard::holding(
+                    pos,
+                    heading,
+                    now,
+                    crate::world_sync::SPAWN_LANDING_HOLD,
+                ));
+                crate::diag_log::log(
+                    "spawn_landing_guard",
+                    &format!("spot=[{:.1},{:.1},{:.1}]", pos[0], pos[1], pos[2]),
+                );
+            }
             BLOCK_STORY_SCRIPTS.store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
             crate::pause_ui::sync_switches(true, &rt.config.switches);
             crate::story_purge::sync_switches(true, &rt.config.switches);
@@ -5018,10 +5167,39 @@ fn run_script_tick_inner(paused: bool) {
         && (lp.flags & player_flags::DEAD) != 0
         && let Some(local_pid) = rt.transport.local_player_id()
     {
+        // The game's own last-damage record says what killed us when the death went through its
+        // damage path: a remote player's avatar maps to their id, and the cause is the weapon's
+        // spec hash. A fatal fall while the health is held here leaves it empty (tested
+        // 2026-12-13: source 0x1ffff, cause 0), and then the report stays as before.
+        let mem = crate::process_mem::SelfProcessMemory::new();
+        let own_handle = crate::process_mem::ProcessMemory::read_u32(
+            &mem,
+            local_ped + crate::world_sync::ENTITY_HANDLE_OFF,
+        )
+        .unwrap_or(0);
+        let read = crate::world_sync::read_ped_ecs_damage_record(
+            &mem,
+            title.base,
+            &title.extended_sync,
+            own_handle,
+        );
+        let damage = read.unwrap_or_default();
+        let killer_id = damage
+            .other_source(own_handle)
+            .and_then(|h| rt.world_sync.player_for_ped_handle(h));
+        let weapon_hash = damage.cause_hash.unwrap_or(0);
+        crate::diag_log::log(
+            "local_death_cause",
+            &format!(
+                "readable={} own=0x{own_handle:08x} source={:?} cause=0x{weapon_hash:08x} killer={killer_id:?}",
+                read.is_some(),
+                damage.source_handle
+            ),
+        );
         let _ = rt.transport.send_player_died(&PlayerDied {
             player_id: local_pid,
-            killer_id: None,
-            weapon_hash: 0,
+            killer_id,
+            weapon_hash,
             pos: lp.pos,
         });
         // Engine health at the moment of death tells a real death (at or below the threshold)
@@ -5717,6 +5895,7 @@ fn run_script_tick_inner(paused: bool) {
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
             }
             rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
+            crate::local_action::settle(now);
             crate::diag_log::log(
                 "server_respawn_exec",
                 &format!(
@@ -5739,7 +5918,7 @@ fn run_script_tick_inner(paused: bool) {
             let ground = unsafe {
                 StandaloneWorldSync::engine_ground_z(title, guard.target[0], guard.target[1])
             };
-            match guard.step(lp.pos[2], ground, now) {
+            match guard.step_at(lp.pos, ground, now) {
                 crate::world_sync::LandingAction::PutBack => {
                     if lp.pos[2] > guard.target[2] + crate::world_sync::LANDING_RISE_M {
                         crate::diag_log::log(
@@ -5784,6 +5963,19 @@ fn run_script_tick_inner(paused: bool) {
                     ),
                 ),
             }
+        }
+
+        // The game's death look (red filter): stopped while dead or downed and just after the
+        // respawn, unless a resource wants it (`SetGameDeathScreenEnabled`).
+        if let Some(addrs) =
+            crate::screen_effects::ScreenEffectAddrs::new(title.base, &title.world_3d_sync)
+        {
+            let dead = rt.local_downed
+                || local_state
+                    .as_ref()
+                    .is_some_and(|lp| (lp.flags & player_flags::DEAD) != 0);
+            // SAFETY: main script tick thread, addresses resolved from this title.
+            unsafe { crate::screen_effects::tick(addrs, dead, now) };
         }
 
         // First-login RP Character Creator + automatic swap off SP protagonist (Jason/Lucia).
@@ -6576,6 +6768,7 @@ fn run_script_tick_inner(paused: bool) {
                             sb.pos,
                             sb.sprite,
                             sb.color,
+                            &sb.label,
                         )
                     } {
                         mp_blip_allowlist_insert(native_h);
@@ -6983,6 +7176,11 @@ fn run_script_tick_inner(paused: bool) {
                         (gz.is_finite() && gz > -200.0 && gz < 2000.0).then_some(gz)
                     });
             }
+            if let Some(addrs) =
+                crate::screen_effects::ScreenEffectAddrs::new(title.base, &title.world_3d_sync)
+            {
+                rt_ref.resources.ensure_screen_effects(addrs);
+            }
             let lua_started = Instant::now();
             let lua_flush = rt_ref.resources.poll_and_tick(
                 now,
@@ -6992,6 +7190,14 @@ fn run_script_tick_inner(paused: bool) {
                 Some(&native_snap),
             );
             apply_client_script_flush(rt_ref, lua_flush);
+            let picks = rt_ref.transport.server_addr().map(|server| {
+                crate::settings_tabs::server_tabs::saved_file(
+                    &rt_ref.data_mp_dir(),
+                    &server.to_string(),
+                )
+            });
+            let tabs_flush = rt_ref.resources.tick_settings_tabs(picks);
+            apply_client_script_flush(rt_ref, tabs_flush);
             crate::perf_stats::record_lua(lua_started.elapsed());
             let local_pid = rt_ref.transport.local_player_id();
             let render_ms = rt_ref.transport.render_server_time_ms();
@@ -7070,7 +7276,7 @@ fn run_script_tick_inner(paused: bool) {
             if rt_ref.enable_voice {
                 let local_id = rt_ref.transport.local_player_id();
                 let incoming_voice = rt_ref.transport.drain_voice_frames();
-                if rt_ref.voice_ptt || !incoming_voice.is_empty() {
+                if rt_ref.voice_ptt || rt_ref.voice_open_mic || !incoming_voice.is_empty() {
                     rt_ref.ensure_voice_initialized();
                 }
                 for vf in &incoming_voice {
@@ -7461,6 +7667,18 @@ fn is_frontend_or_paused(base: usize, ext: &ResolvedExtendedSync) -> bool {
 /// Reads `weapon_hash` from the console `giveweapon` payload `{"weapon_hash":N}`.
 /// Where the server put the `/veh` car of `cta:vehicles:spawned` (`{owner, x, y, z, ...}`),
 /// when the car is `me`'s.
+/// Where the spawn landing guard should hold the player: the boot spawn spot when the ped is
+/// within 5 m of it across the ground. The height is not compared, because by world_ready a ped
+/// whose ground was not streamed in may already be tens of metres under it; a ped below the
+/// spawn height is held at the spawn height so the guard puts it back up.
+fn spawn_guard_spot(ped: [f32; 3], spawn: [f32; 3]) -> Option<[f32; 3]> {
+    let (dx, dy) = (ped[0] - spawn[0], ped[1] - spawn[1]);
+    if !dx.is_finite() || !dy.is_finite() || dx * dx + dy * dy > 25.0 || !ped[2].is_finite() {
+        return None;
+    }
+    Some([ped[0], ped[1], ped[2].max(spawn[2])])
+}
+
 fn own_vehicle_spawn_pos(args: &[ScriptValue], me: PlayerId) -> Option<[f32; 3]> {
     let Some(ScriptValue::Map(m)) = args.first() else {
         return None;
@@ -7747,6 +7965,8 @@ fn start_landing_guard(
     // SAFETY: main script tick thread with a valid `title`.
     let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
     rt.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+    // The drop onto the ground after it is no jump or fall.
+    crate::local_action::settle(now);
 }
 
 fn read_local_player_state_with_vehicle(
@@ -7855,6 +8075,19 @@ fn read_local_player_state_with_vehicle(
         is_aiming,
         is_crouching,
         local_downed || engine_dead,
+    );
+    // Jumps, falls, vaults and climbs from the game's own movement state.
+    let motion = match (ext.ped_comp_motion_data, ped_handle) {
+        // SAFETY: main script tick thread; the local ped's live handle.
+        (Some(rva), Some(handle)) => unsafe { crate::local_action::read_motion(base, rva, handle) },
+        _ => None,
+    };
+    state.flags |= crate::local_action::observe(
+        motion,
+        state.pos,
+        state.vel[2],
+        !in_vehicle && !(local_downed || engine_dead),
+        Instant::now(),
     );
     (Some(state), veh_ptr_out)
 }
@@ -8348,6 +8581,17 @@ mod tests {
             Some([-5286.4, 3491.3, 66.0])
         );
         assert_eq!(own_vehicle_spawn_pos(&spawned(19), PlayerId(18)), None);
+        let spawn = [-5352.7, 3491.5, 66.8];
+        assert_eq!(
+            spawn_guard_spot([-5352.7, 3491.5, 20.2], spawn),
+            Some([-5352.7, 3491.5, 66.8])
+        );
+        assert_eq!(
+            spawn_guard_spot([-5351.0, 3492.0, 67.1], spawn),
+            Some([-5351.0, 3492.0, 67.1])
+        );
+        assert_eq!(spawn_guard_spot([-5340.0, 3491.5, 66.8], spawn), None);
+        assert_eq!(spawn_guard_spot([-5352.7, 3491.5, f32::NAN], spawn), None);
         assert_eq!(own_vehicle_spawn_pos(&[], PlayerId(18)), None);
         assert_eq!(parse_admin_weapon_hash(br#"{"weapon_hash": 7}"#), Some(7));
         assert_eq!(parse_admin_weapon_hash(br#"{"weapon_hash":0}"#), None);
@@ -8625,6 +8869,7 @@ mod tests {
             save_free_boot: crate::discovery::ResolvedSaveFreeBoot::default(),
             stability_hooks: crate::discovery::ResolvedStabilityHooks::default(),
             stream_content: crate::discovery::ResolvedStreamContent::default(),
+            settings_tabs: None,
         };
 
         assert!(

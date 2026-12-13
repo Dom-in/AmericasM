@@ -14,6 +14,7 @@
 
 pub mod convert;
 pub mod sandbox;
+mod settings_tab_lua;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +38,7 @@ use americasm_proto::{
 };
 use americasm_resources::ResourceBundle;
 use americasm_scripting::mysql_compat::{self, MYSQL_SHARED_RESOURCE, MySqlParams, MySqlVerb};
+use americasm_scripting::settings_tabs;
 use americasm_scripting::{
     AceEngine, AppearancePatch, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest,
     CapabilityPolicy, ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge,
@@ -262,6 +264,26 @@ impl Drop for ExportDepthGuard {
 /// thread that runs the VM.
 pub type GroundProbe = Arc<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>;
 
+/// One running screen effect, as client `GetScreenEffects` lists it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenEffectInfo {
+    pub hash: u32,
+    pub group: u32,
+    pub strength: f32,
+    pub stopping: bool,
+}
+
+/// Host access to the game's full-screen effects (client `GetScreenEffects`,
+/// `StopScreenEffect`, `SetGameDeathScreenEnabled`), called on the thread that runs the VM.
+pub trait ScreenEffectHost: Send + Sync {
+    /// The effects running now; `None` when the game's list cannot be read.
+    fn running(&self) -> Option<Vec<ScreenEffectInfo>>;
+    /// Stops the running effects with `hash` (in `group` only, when given); how many it stopped.
+    fn stop(&self, hash: u32, group: Option<u32>) -> usize;
+    /// Whether the game's own death look (red filter) may play.
+    fn set_death_look_wanted(&self, wanted: bool);
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -293,6 +315,7 @@ struct BridgeState {
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
+    screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
@@ -308,6 +331,9 @@ struct BridgeState {
     convar_writes: Vec<(Arc<str>, String, String, ConVarScope)>,
     commands: Vec<(Arc<str>, String, bool)>,
     key_mappings: Vec<(Arc<str>, String, String, String, String)>,
+    /// Client resources' settings tabs, by (resource, tab id), with the values they hold now.
+    settings_tabs: BTreeMap<(Arc<str>, String), settings_tabs::Tab>,
+    settings_tab_ops: Vec<(Arc<str>, settings_tabs::TabOp)>,
     blip_ops: Vec<BlipOp>,
     marker_ops: Vec<MarkerOp>,
     world_text_ops: Vec<WorldTextOp>,
@@ -357,6 +383,7 @@ impl Default for BridgeState {
             economy_bridge: None,
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
+            screen_effects: None,
             kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),
@@ -370,6 +397,8 @@ impl Default for BridgeState {
             convar_writes: Vec::new(),
             commands: Vec::new(),
             key_mappings: Vec::new(),
+            settings_tabs: BTreeMap::new(),
+            settings_tab_ops: Vec::new(),
             blip_ops: Vec::new(),
             marker_ops: Vec::new(),
             world_text_ops: Vec::new(),
@@ -655,6 +684,7 @@ impl BridgeState {
         if self.logs.is_empty()
             && self.commands.is_empty()
             && self.key_mappings.is_empty()
+            && self.settings_tab_ops.is_empty()
             && self.bag_writes.is_empty()
             && self.convar_writes.is_empty()
             && self.blip_ops.is_empty()
@@ -684,6 +714,9 @@ impl BridgeState {
         }
         for (res, cmd, desc, mapper, key) in self.key_mappings.drain(..) {
             host.register_key_mapping(&res, &cmd, &desc, &mapper, &key)?;
+        }
+        for (res, op) in self.settings_tab_ops.drain(..) {
+            host.settings_tab_op(&res, op)?;
         }
         for (res, target, key, val, rep) in self.bag_writes.drain(..) {
             host.set_state_bag(&res, target, &key, val, rep)?;
@@ -1083,6 +1116,8 @@ pub struct LuaScriptRuntime {
     bridge: Arc<Mutex<BridgeState>>,
     export_call_depth: Arc<AtomicUsize>,
     scratch_vms: Vec<Arc<Mutex<ResourceVm>>>,
+    /// While set, an event dispatch reaches only this resource (see `settings_changed`).
+    event_target: Option<String>,
 }
 
 impl LuaScriptRuntime {
@@ -1095,6 +1130,7 @@ impl LuaScriptRuntime {
             bridge: Arc::new(Mutex::new(BridgeState::default())),
             export_call_depth: Arc::new(AtomicUsize::new(0)),
             scratch_vms: Vec::new(),
+            event_target: None,
         }
     }
 
@@ -1112,6 +1148,12 @@ impl LuaScriptRuntime {
     /// Attaches (or clears) the host's ground probe behind client `GetGroundZAt`.
     pub fn set_ground_probe(&self, probe: Option<GroundProbe>) {
         self.bridge.lock_recover().ground_probe = probe;
+    }
+
+    /// Attaches (or clears) the host's screen effects behind client `GetScreenEffects`,
+    /// `StopScreenEffect` and `SetGameDeathScreenEnabled`.
+    pub fn set_screen_effect_host(&self, host: Option<Arc<dyn ScreenEffectHost>>) {
+        self.bridge.lock_recover().screen_effects = host;
     }
 
     /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
@@ -1153,6 +1195,8 @@ impl LuaScriptRuntime {
             br.commands.retain(|(res, _, _)| res.as_ref() != name);
             br.key_mappings
                 .retain(|(res, _, _, _, _)| res.as_ref() != name);
+            br.settings_tabs.retain(|(res, _), _| res.as_ref() != name);
+            br.settings_tab_ops.retain(|(res, _)| res.as_ref() != name);
             br.blip_ops.retain(|op| match op {
                 BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
                     resource.as_ref() != name
@@ -1212,6 +1256,8 @@ impl LuaScriptRuntime {
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
             br.resource_caps.remove(name);
+            br.settings_tabs.retain(|(res, _), _| res.as_ref() != name);
+            br.settings_tab_ops.retain(|(res, _)| res.as_ref() != name);
             let _ = br.ace_engine.lock_recover().revoke_resource(name);
         }
         Ok(host.dispose_resource(name))
@@ -1510,6 +1556,161 @@ impl LuaScriptRuntime {
         Ok(handled)
     }
 
+    /// `AddSettingsTab(id, label, sections)`, `RemoveSettingsTab(id)`,
+    /// `GetSettingsValue(tab, row)` and `SetSettingsValue(tab, row, value)` for `res`.
+    fn install_settings_tabs(
+        &self,
+        globals: &Table,
+        lua: &Lua,
+        res: &Arc<str>,
+    ) -> Result<(), mlua::Error> {
+        {
+            let res = Arc::clone(res);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "AddSettingsTab",
+                lua.create_function(move |_, (id, label, sections): (String, String, Table)| {
+                    let tab = settings_tab_lua::tab_from_lua(&id, &label, &sections)?;
+                    let mut br = bridge.lock_recover();
+                    let key = (Arc::clone(&res), id);
+                    let owned = br.settings_tabs.keys().filter(|(r, _)| *r == res).count();
+                    if !br.settings_tabs.contains_key(&key) && owned >= settings_tabs::TABS_MAX {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "a resource has at most {} settings tabs",
+                            settings_tabs::TABS_MAX
+                        )));
+                    }
+                    br.settings_tabs.insert(key, tab.clone());
+                    br.settings_tab_ops
+                        .push((Arc::clone(&res), settings_tabs::TabOp::Set(tab)));
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(res);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "RemoveSettingsTab",
+                lua.create_function(move |_, id: String| {
+                    let mut br = bridge.lock_recover();
+                    if br
+                        .settings_tabs
+                        .remove(&(Arc::clone(&res), id.clone()))
+                        .is_some()
+                    {
+                        br.settings_tab_ops
+                            .push((Arc::clone(&res), settings_tabs::TabOp::Remove { tab: id }));
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(res);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetSettingsValue",
+                lua.create_function(move |_, (tab, row): (String, String)| {
+                    let br = bridge.lock_recover();
+                    Ok(br
+                        .settings_tabs
+                        .get(&(Arc::clone(&res), tab))
+                        .and_then(|t| t.row(&row))
+                        .map_or(Value::Nil, |r| {
+                            settings_tab_lua::value_to_lua(&r.kind, r.value)
+                        }))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(res);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetSettingsValue",
+                lua.create_function(move |_, (tab, row, v): (String, String, Value)| {
+                    let mut br = bridge.lock_recover();
+                    let t = br
+                        .settings_tabs
+                        .get_mut(&(Arc::clone(&res), tab.clone()))
+                        .ok_or_else(|| {
+                            mlua::Error::RuntimeError(format!("no settings tab {tab:?}"))
+                        })?;
+                    let kind = t
+                        .row(&row)
+                        .ok_or_else(|| {
+                            mlua::Error::RuntimeError(format!("no row {row:?} in {tab:?}"))
+                        })?
+                        .kind
+                        .clone();
+                    let value = settings_tab_lua::value_from_lua(&kind, &v)?;
+                    if t.set(&row, value) {
+                        br.settings_tab_ops.push((
+                            Arc::clone(&res),
+                            settings_tabs::TabOp::Value { tab, row, value },
+                        ));
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The player changed a row of `resource`'s settings tab (`value`; `None`: picked a
+    /// button): the tab keeps the value and only `resource` hears
+    /// `americasm:settingChanged(tab, row, value)`. Returns the value as scripts see it, or
+    /// `None` when nothing changed (an unknown row, a value the row cannot hold, the value it
+    /// already has).
+    pub fn settings_changed(
+        &mut self,
+        resource: &str,
+        tab: &str,
+        row: &str,
+        value: Option<u32>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<Option<ScriptValue>, ScriptError> {
+        let arg = {
+            let mut br = self.bridge.lock_recover();
+            let Some(t) = br
+                .settings_tabs
+                .get_mut(&(Arc::from(resource), tab.to_owned()))
+            else {
+                return Ok(None);
+            };
+            let Some(kind) = t.row(row).map(|r| r.kind.clone()) else {
+                return Ok(None);
+            };
+            match (value, &kind) {
+                (None, settings_tabs::RowKind::Button) => {}
+                (Some(v), k) if !matches!(k, settings_tabs::RowKind::Button) => {
+                    if !t.set(row, v) {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+            settings_tabs::value_to_script(&kind, value)
+        };
+        let ev = ScriptEvent {
+            name: settings_tabs::CHANGED_EVENT.to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Str(tab.to_owned()),
+                ScriptValue::Str(row.to_owned()),
+                arg.clone(),
+            ],
+        };
+        self.event_target = Some(resource.to_owned());
+        let res = self.dispatch_event_cancellable_detailed(&ev, host);
+        self.event_target = None;
+        let (_, errors) = res?;
+        match errors.into_iter().next() {
+            Some(err) => Err(err),
+            None => Ok(Some(arg)),
+        }
+    }
+
     fn install_bindings(
         &self,
         resource_name: &str,
@@ -1751,6 +1952,12 @@ impl LuaScriptRuntime {
                     },
                 )?,
             )?;
+        }
+
+        // 8b. Settings tabs on the game's settings screen (client only): `AddSettingsTab`,
+        //     `RemoveSettingsTab`, `GetSettingsValue`, `SetSettingsValue`.
+        if self.side == ScriptSide::Client {
+            self.install_settings_tabs(&globals, lua, &res_arc)?;
         }
 
         // 9. `OnTick(handler)` (hard-capped at `MAX_TICK_HANDLERS_PER_VM` per resource)
@@ -2327,6 +2534,66 @@ impl LuaScriptRuntime {
                         return Ok(None);
                     }
                     Ok(probe.and_then(|f| f(x, y)).map(f64::from))
+                })?,
+            )?;
+        }
+        // `GetScreenEffects()` -> `{ {hash, group, strength, stopping}, ... }` for the game's
+        // running full-screen effects, or nil where they cannot be read (or server side).
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetScreenEffects",
+                lua.create_function(move |lua, ()| {
+                    let host = bridge.lock_recover().screen_effects.clone();
+                    let Some(list) = host.and_then(|h| h.running()) else {
+                        return Ok(None);
+                    };
+                    let tbl = lua.create_table_with_capacity(list.len(), 0)?;
+                    for (idx, e) in list.iter().enumerate() {
+                        let row = lua.create_table_with_capacity(0, 4)?;
+                        row.set("hash", i64::from(e.hash))?;
+                        row.set("group", i64::from(e.group))?;
+                        row.set("strength", f64::from(e.strength))?;
+                        row.set("stopping", e.stopping)?;
+                        tbl.set(idx + 1, row)?;
+                    }
+                    Ok(Some(tbl))
+                })?,
+            )?;
+        }
+        // `StopScreenEffect(hash, group?)` -> how many running effects were stopped.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "StopScreenEffect",
+                lua.create_function(move |_, (raw, group): (Value, Option<i64>)| {
+                    let Some(hash) = parse_lua_hash_u32(raw) else {
+                        return Ok(0i64);
+                    };
+                    let group = match group {
+                        Some(g) => match u32::try_from(g) {
+                            Ok(g) => Some(g),
+                            Err(_) => return Ok(0),
+                        },
+                        None => None,
+                    };
+                    let host = bridge.lock_recover().screen_effects.clone();
+                    Ok(host.map_or(0, |h| h.stop(hash, group) as i64))
+                })?,
+            )?;
+        }
+        // `SetGameDeathScreenEnabled(enabled)`: let the game's own death look (red filter)
+        // play; by default the client stops it while the player is dead or downed.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetGameDeathScreenEnabled",
+                lua.create_function(move |_, enabled: bool| {
+                    let host = bridge.lock_recover().screen_effects.clone();
+                    if let Some(h) = host {
+                        h.set_death_look_wanted(enabled);
+                    }
+                    Ok(())
                 })?,
             )?;
         }
@@ -5414,9 +5681,13 @@ impl LuaScriptRuntime {
 
         let mut errors: Vec<ScriptError> = Vec::new();
         let mut to_quarantine: Vec<String> = Vec::new();
+        let only = self.event_target.clone();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
             let mut vm = vm_arc.lock().expect("vm lock");
+            if only.as_deref().is_some_and(|r| vm.name != r) {
+                continue;
+            }
 
             // Fast-path 0 or 1 registered event handler without heap-allocating a `Vec<Function>`!
             enum EventFuncs {

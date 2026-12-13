@@ -14734,6 +14734,47 @@ mod tests {
     }
 
     #[test]
+    fn boot_lift_accepts_only_the_return_to_spawn() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now() + Duration::from_secs(90);
+        let spawn = americasm_proto::BOOT_SPAWN_POS;
+        let mut state = PlayerState {
+            player_id: pid,
+            pos: [spawn[0], spawn[1], spawn[2] - 90.0],
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, state.clone(), now);
+        state.pos = spawn;
+        server.handle_local_state(pid, state.clone(), now + Duration::from_millis(100));
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, spawn);
+        state.pos[0] += 200.0;
+        server.handle_local_state(pid, state, now + Duration::from_millis(200));
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, spawn);
+    }
+
+    #[test]
+    fn boot_lift_expires_after_the_initial_landing() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let spawn = americasm_proto::BOOT_SPAWN_POS;
+        // 90 m exceeds the normal 100 ms allowance (35 m jitter + 25 m travel).
+        let below = [spawn[0], spawn[1], spawn[2] - 90.0];
+        let mut state = PlayerState {
+            player_id: pid,
+            pos: below,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, state.clone(), now);
+        let later = now + Duration::from_secs(60);
+        server.handle_local_state(pid, state.clone(), later);
+        state.pos = spawn;
+        server.handle_local_state(pid, state, later + Duration::from_millis(100));
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, below);
+    }
+
+    #[test]
     fn review_large_resource_catalog_allows_join() {
         let mut server = review_server();
         server.resources = (0..MAX_RESOURCES_IN_WELCOME)

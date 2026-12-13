@@ -201,6 +201,15 @@ impl Drop for ComGuard {
 }
 
 fn pick_folder_modern(owner: HWND, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    pick_folder_titled(
+        owner,
+        initial_dir,
+        "Select your AmericasM host runtime folder",
+    )
+}
+
+/// The folder dialog with its own title.
+fn pick_folder_titled(owner: HWND, initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
     let _com = ComGuard::init();
     unsafe {
         let dialog: IFileOpenDialog =
@@ -209,7 +218,7 @@ fn pick_folder_modern(owner: HWND, initial_dir: Option<&Path>) -> Option<PathBuf
         dialog
             .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
             .ok()?;
-        let title = HSTRING::from("Select your AmericasM host runtime folder");
+        let title = HSTRING::from(title);
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
 
         if let Some(dir) = initial_dir
@@ -229,6 +238,31 @@ fn pick_folder_modern(owner: HWND, initial_dir: Option<&Path>) -> Option<PathBuf
         let text = pwstr.to_string().ok();
         CoTaskMemFree(Some(pwstr.as_ptr().cast()));
         text.map(PathBuf::from).filter(|p| p.is_dir())
+    }
+}
+
+/// Asks where the game is installed, when nothing on this PC says so. The folder must hold the
+/// game executable: a wrong pick is explained and the question asked again. `None` when the
+/// player cancels. The boxes belong to `owner` (the window that started the game), which stays
+/// disabled meanwhile, so nothing stacks up behind them.
+fn ask_for_game_folder(owner: HWND) -> Option<PathBuf> {
+    let mut text = "Setup could not find your game. Choose the folder that holds \
+                    game_scarlett_master.exe."
+        .to_owned();
+    loop {
+        show_info_box_owned(owner, "AmericasM needs your game folder", &text);
+        let chosen = pick_folder_titled(
+            owner,
+            None,
+            "Select your game folder (it holds game_scarlett_master.exe)",
+        )?;
+        if americasm_installer::game_dir::is_game_dir(&chosen) {
+            return Some(chosen);
+        }
+        text = format!(
+            "game_scarlett_master.exe is not in\n{}\n\nChoose the folder that holds it.",
+            chosen.display()
+        );
     }
 }
 
@@ -465,24 +499,32 @@ pub struct LaunchedGame {
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` forwarded from a validated
 /// `americasm://connect/` deep link (never touches SP `data\`).
 pub fn spawn_game_silent_with_server(
+    owner: HWND,
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
 ) -> Result<LaunchedGame> {
     let series_s = read_launcher_config(target_dir)
         .map(|c| c.series_s_mode)
         .unwrap_or(false);
-    spawn_game_silent_with_options(target_dir, connect_target, series_s)
+    spawn_game_silent_with_options(owner, target_dir, connect_target, series_s)
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` and optional Series S Mode
 /// (`--console series-s`, else `--console series-x`), strictly isolated in `data-mp\`.
 pub fn spawn_game_silent_with_options(
+    owner: HWND,
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
     series_s_mode: bool,
 ) -> Result<LaunchedGame> {
     let appdata = resolve_active_appdata_for_target(target_dir, connect_target.is_some());
-    spawn_game_silent_with_appdata(target_dir, connect_target, series_s_mode, appdata.as_ref())
+    spawn_game_silent_with_appdata(
+        owner,
+        target_dir,
+        connect_target,
+        series_s_mode,
+        appdata.as_ref(),
+    )
 }
 
 /// Release key given with `--pubkey` for this run, used by the check before every launch.
@@ -516,12 +558,21 @@ fn check_installed_files_before_launch(target_dir: &Path) -> Result<()> {
 /// and deep-link launches so `LARP_DATA_DIR`, `AMERICASM_DATA_DIR`, and `americasm-play.log`
 /// strictly follow AppData mode when active).
 pub fn spawn_game_silent_with_appdata(
+    owner: HWND,
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
     series_s_mode: bool,
     appdata_layout: Option<&AppDataLayout>,
 ) -> Result<LaunchedGame> {
     check_installed_files_before_launch(target_dir)?;
+    // VODKA's zip has no D3D12 runtime: say so now, not after the game window closes.
+    if let Some(host) = americasm_installer::host::detect_host(target_dir) {
+        americasm_installer::host::check_host_runtimes(&host)?;
+    }
+    // A host that ships no `configure.cmd` (VODKA) leaves `game-dir.txt` to us: find the game
+    // folder, or ask for it once. A file that exists is never rewritten.
+    americasm_installer::game_dir::heal_game_dir_file(target_dir, || ask_for_game_folder(owner))
+        .context("record the game folder")?;
     let spec = build_game_launch_spec_with_appdata(
         target_dir,
         connect_target,
@@ -1194,12 +1245,17 @@ fn desktop_shortcut_exists(target_dir: &Path) -> bool {
 
 /// A plain Windows message box with an information icon and OK.
 fn show_info_box(title: &str, text: &str) {
+    show_info_box_owned(null_mut(), title, text);
+}
+
+/// [`show_info_box`] owned by `owner`, which is disabled while it is shown.
+fn show_info_box_owned(owner: HWND, title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
     let title = to_wide(title);
     let text = to_wide(text);
     unsafe {
         MessageBoxW(
-            null_mut(),
+            owner,
             text.as_ptr(),
             title.as_ptr(),
             MB_OK | MB_ICONINFORMATION,
@@ -3655,7 +3711,11 @@ impl SplashState {
                 90,
                 "Starting the game...".to_owned(),
             ));
-            match spawn_game_silent_with_server(&target_dir, connect_target.as_ref()) {
+            match spawn_game_silent_with_server(
+                hwnd_raw as HWND,
+                &target_dir,
+                connect_target.as_ref(),
+            ) {
                 Ok(game) => watch_game_start(game, &send),
                 Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => {
                     send(SplashWorkerEvent::Progress(
@@ -4719,6 +4779,7 @@ impl HubWindowState {
 
         let appdata = resolve_active_appdata_for_target(&target_dir, true);
         match spawn_game_silent_with_appdata(
+            self.hwnd,
             &target_dir,
             Some(&target),
             self.series_s_mode,
@@ -4746,6 +4807,7 @@ impl HubWindowState {
         };
         let appdata = resolve_active_appdata_for_target(&target_dir, true);
         match spawn_game_silent_with_appdata(
+            self.hwnd,
             &target_dir,
             None,
             self.series_s_mode,

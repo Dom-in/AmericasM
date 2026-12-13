@@ -281,6 +281,48 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local gz = GetGroundZAt(x, y)",
     },
     ApiDocEntry {
+        name: "GetScreenEffects",
+        category: "Screen Effects",
+        side: "client",
+        summary: "Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.",
+        params: &[],
+        returns: "table[]?",
+        example: "for _, e in ipairs(GetScreenEffects() or {}) do print(('0x%08x'):format(e.hash), e.group) end",
+    },
+    ApiDocEntry {
+        name: "StopScreenEffect",
+        category: "Screen Effects",
+        side: "client",
+        summary: "Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts.",
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Effect hash, a \"0x...\" string, or the effect's name (e.g. \"Player_HealthLow\").",
+            },
+            ApiParamDoc {
+                name: "group",
+                lua_type: "integer?",
+                description: "Only the effect played by this group (from `GetScreenEffects`).",
+            },
+        ],
+        returns: "integer",
+        example: "StopScreenEffect('Player_HealthLow')",
+    },
+    ApiDocEntry {
+        name: "SetGameDeathScreenEnabled",
+        category: "Screen Effects",
+        side: "client",
+        summary: "Lets the game's own death look (the red low-health filter) play while the player is dead or downed. Off by default: the client stops it, during the death and for 3 s after the respawn.",
+        params: &[ApiParamDoc {
+            name: "enabled",
+            lua_type: "boolean",
+            description: "true to keep the game's death look.",
+        }],
+        returns: "nil",
+        example: "SetGameDeathScreenEnabled(true)",
+    },
+    ApiDocEntry {
         name: "GetResourceState",
         category: "Resources",
         side: "shared",
@@ -1988,5 +2030,88 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         }],
         returns: "boolean",
         example: "DeleteServerPed(pedId)",
+    },
+    ApiDocEntry {
+        name: "AddSettingsTab",
+        category: "Settings",
+        side: "client",
+        summary: "Adds a tab of this resource to the game's own Settings screen (pause menu > Settings), or replaces the tab with the same id. Each section has a `title` and `rows`; a row has an `id` (1-32 of `A-Z a-z 0-9 _ -`), a `label`, an optional `description`, a `type` (`switch` with optional `off`/`on` words, `list` with 1-16 `options`, `slider` with `min` (default 0) and `max` up to 1000, or `button`) and a starting `value`. At most 4 tabs a resource, 8 sections a tab, 32 rows a section. When the player changes a row, only this resource hears the client event `americasm:settingChanged(tab, row, value)` (a switch's boolean, a list's option number from 1, a slider's number, `true` for a picked button). The player's picks are saved per server and come back as the same event the next time the tab is added. A tab added while the Settings screen is open shows the next time it opens.",
+        params: &[
+            ApiParamDoc {
+                name: "id",
+                lua_type: "string",
+                description: "The tab's id, unique among this resource's tabs.",
+            },
+            ApiParamDoc {
+                name: "label",
+                lua_type: "string",
+                description: "The tab's name on the Settings screen (up to 40 characters).",
+            },
+            ApiParamDoc {
+                name: "sections",
+                lua_type: "table[]",
+                description: "`{ { title = string, rows = { { id, label, description?, type, value?, options?, min?, max?, off?, on? }, ... } }, ... }`.",
+            },
+        ],
+        returns: "nil",
+        example: "AddSettingsTab('hud', 'HUD', { { title = 'Display', rows = { { id = 'speed', type = 'switch', label = 'Speedometer', value = true }, { id = 'units', type = 'list', label = 'Units', options = { 'km/h', 'mph' }, value = 1 }, { id = 'size', type = 'slider', label = 'Size', min = 1, max = 10, value = 5 }, { id = 'reset', type = 'button', label = 'Reset HUD' } } } })\nAddEventHandler('americasm:settingChanged', function(tab, row, value) print(tab, row, value) end)",
+    },
+    ApiDocEntry {
+        name: "RemoveSettingsTab",
+        category: "Settings",
+        side: "client",
+        summary: "Takes this resource's settings tab away (a stopped resource's tabs go by themselves).",
+        params: &[ApiParamDoc {
+            name: "id",
+            lua_type: "string",
+            description: "The tab's id.",
+        }],
+        returns: "nil",
+        example: "RemoveSettingsTab('hud')",
+    },
+    ApiDocEntry {
+        name: "GetSettingsValue",
+        category: "Settings",
+        side: "client",
+        summary: "A row's value on one of this resource's settings tabs: a switch's boolean, a list's option number (from 1), a slider's number; nil for a button or an unknown row.",
+        params: &[
+            ApiParamDoc {
+                name: "tab",
+                lua_type: "string",
+                description: "The tab's id.",
+            },
+            ApiParamDoc {
+                name: "row",
+                lua_type: "string",
+                description: "The row's id.",
+            },
+        ],
+        returns: "boolean|integer|nil",
+        example: "local big = GetSettingsValue('hud', 'size') > 5",
+    },
+    ApiDocEntry {
+        name: "SetSettingsValue",
+        category: "Settings",
+        side: "client",
+        summary: "Sets a row's value on one of this resource's settings tabs (shown at once, even with the screen open; not sent back as `americasm:settingChanged`). A list takes an option's number (from 1) or its text.",
+        params: &[
+            ApiParamDoc {
+                name: "tab",
+                lua_type: "string",
+                description: "The tab's id.",
+            },
+            ApiParamDoc {
+                name: "row",
+                lua_type: "string",
+                description: "The row's id.",
+            },
+            ApiParamDoc {
+                name: "value",
+                lua_type: "boolean|integer|string",
+                description: "A switch's boolean, a list's option, a slider's number.",
+            },
+        ],
+        returns: "nil",
+        example: "SetSettingsValue('hud', 'units', 'mph')",
     },
 ];

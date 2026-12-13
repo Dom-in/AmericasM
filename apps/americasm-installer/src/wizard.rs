@@ -430,7 +430,12 @@ pub struct FriendlyError {
 pub fn friendly_error(message: &str) -> FriendlyError {
     let m = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
-    if has(&[
+    if has(&["vodka runtimes missing"]) {
+        FriendlyError {
+            title: "VODKA needs its runtimes",
+            hint: "Open vodka-launcher.exe once and install the runtimes (or run scripts\\get-runtimes.ps1), then try again.",
+        }
+    } else if has(&[
         "missing required americasm.asi",
         "missing detached signature",
         "contains unsigned",
@@ -510,6 +515,11 @@ pub fn friendly_error(message: &str) -> FriendlyError {
         FriendlyError {
             title: "That folder can't be used",
             hint: "Pick a normal folder on your PC (not a shortcut or a link), then try again.",
+        }
+    } else if has(&["unusable game folder"]) {
+        FriendlyError {
+            title: "That game folder can't be used",
+            hint: "Its path is not a normal Windows path (for example D:\\Games\\GTA). Choose the game folder again.",
         }
     } else {
         FriendlyError {

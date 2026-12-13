@@ -1305,6 +1305,75 @@ resolve = "direct"
 offset = 0
 
 [[signatures]]
+name = "blip_name_value_make"
+pattern = "41 56 56 57 53 48 83 EC 28 48 89 D6 48 89 CF 31 C9 BA FF FF FF FF 44 89 C3 45 31 F6 E8"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "blip_set_name"
+pattern = "56 57 53 48 83 EC 20 8A 81 4B 01 00 00 48 89 D7 48 89 CE 3C 01 74 ?? B9 20 00 00 00 E8"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "blip_name_drop"
+pattern = "56 48 83 EC 20 31 D2 48 89 CE E8 11 00 00 00 48 8B 0E 48 83 C4 20 5E E9 ?? ?? ?? ?? CC"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_desc_init"
+pattern = "56 57 53 48 83 EC 20 C5 FA 10 05 ?? ?? ?? ?? 48 89 CB 44 89 C6 89 D7 C5 F8 29 01 C5 FB 10 05"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_create_from_desc"
+pattern = "56 57 53 48 83 EC 20 48 89 CE 48 83 C1 40 E8 ?? ?? ?? ?? 48 89 F1 31 D2 31 FF E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_delete"
+pattern = "56 57 53 48 83 EC 30 48 89 4C 24 28 48 85 C9 0F 84 ?? ?? ?? ?? 89 D3 48 89 CE 84 D2 75 ?? 8B 8E B4 00 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_pool"
+pattern = "56 57 53 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 53 44 8B 05 ?? ?? ?? ?? 8B 50 0C 48 8D 5C 24 28 48 8D 74 24 2C 48 8D 0D ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? C7 06 04 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 10
+instr_end_offset = 14
+
+# Running screen effects (red death look, story filters): a linked list, next at +0x108. The
+# game's own walk of it (rva 0x5DDD20) loads the first entry and the end address.
+# Expected on b99f876b: list head rva 0xAB76268, end sentinel rva 0xAB76270.
+[[signatures]]
+name = "screen_effect_list_head"
+pattern = "56 48 83 EC 20 48 85 C9 74 ?? 48 89 CE E8 ?? ?? ?? ?? 85 C0 7E ?? 48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 39 C1 74 ?? 48 39 F1 74 ?? 48 8B 89 08 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 25
+instr_end_offset = 29
+
+[[signatures]]
+name = "screen_effect_list_end"
+pattern = "56 48 83 EC 20 48 85 C9 74 ?? 48 89 CE E8 ?? ?? ?? ?? 85 C0 7E ?? 48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 39 C1 74 ?? 48 39 F1 74 ?? 48 8B 89 08 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 32
+instr_end_offset = 36
+
+# Stop a screen effect: fn(hash: u32, group: u32), queued for the next effect update. Its body
+# has two exact copies, so it is found through a call that stops effect 0xBA6F5E18 in group 0x14
+# (rva 0x3C24909). Expected on b99f876b: rva 0xB2C820.
+[[signatures]]
+name = "screen_effect_stop"
+pattern = "B9 18 5E 6F BA BA 14 00 00 00 E8 ?? ?? ?? ?? B9 03 00 00 00 48 83 C4 28 E9"
+resolve = "call_rel32"
+call_offset = 10
+
+[[signatures]]
 name = "anim_manager"
 pattern = "48 8B 05 ?? ?? ?? ?? C5 FA 10 B4 24 50 01 00 00 44 8A A4 24 58 01 00 00 44 8A AC 24 48 01 00 00"
 resolve = "rip_rel32"
@@ -2591,3 +2660,243 @@ name = "shape_probe_release"
 pattern = "56 48 83 EC 20 48 8B 01 0F B6 40 1E"
 resolve = "direct"
 offset = 0
+
+# Settings screen tabs (pause menu > Settings): our Voice / Key Binds / resource tabs.
+# Expected RVAs (larp image b99f876b74d4a77f) above each entry.
+# 0x23a56da
+[[signatures]]
+name = "settings_account_tab_branch"
+pattern = "75 27 48 8D 54 24 34 48 89 F1 41 B8 B3 24 18 36"
+resolve = "direct"
+offset = 0
+
+# 0x23a5703
+[[signatures]]
+name = "settings_tabs_added_site"
+pattern = "90 48 83 C4 58 5F 5E C3 CC CC CC CC CC C6 05 ?? ?? ?? ?? 01"
+resolve = "direct"
+offset = 0
+
+# 0x23a5790
+[[signatures]]
+name = "settings_add_tab"
+pattern = "41 57 41 56 41 54 56 57 55 53 48 83 EC 40 48 8B 81 D8 0E 00 00"
+resolve = "direct"
+offset = 0
+
+# 0x239dc44
+[[signatures]]
+name = "settings_page_filled_site"
+pattern = "83 FF 02 48 89 F1 83 D7 FF 89 FA E8 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+# 0x23a3420
+[[signatures]]
+name = "settings_value_changed"
+pattern = "56 57 48 83 EC 48 48 8D 7C 24 30 48 89 CE 48 8D 54 24 2C"
+resolve = "direct"
+offset = 0
+
+# 0x78aef40 (ref at 0x1f6aac0)
+[[signatures]]
+name = "settings_screen"
+pattern = "48 8B 05 ?? ?? ?? ?? 48 85 C0 75 12 48 8B 05 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x239e120
+[[signatures]]
+name = "settings_page_section"
+pattern = "56 57 53 48 83 EC 20 48 85 D2 74 0B 48 89 D0 8B 12"
+resolve = "direct"
+offset = 0
+
+# 0x239e0a0
+[[signatures]]
+name = "settings_page_count"
+pattern = "41 56 56 57 53 48 83 EC 28 48 89 CF 48 8B 89 20 02 00 00"
+resolve = "direct"
+offset = 0
+
+# 0x22be480
+[[signatures]]
+name = "settings_array_grow"
+pattern = "CC CC CC CC CC 41 56 56 57 53 48 83 EC 28 4C 8D 74 24 20 89 D3 89 D6 48 89 CF 31 D2 4C 89 F1 48 C1 E3 03 E8 ?? ?? ?? ?? B9 08 00 00 00 48 89 DA E8 ?? ?? ?? ?? 49 8B 0E 48 89 C3 E8 ?? ?? ?? ?? 44 8B 47 04 4D 85 C0 74 10 48 8B 57 08 49 C1 E0 03 48 89 D9 E8 ?? ?? ?? ?? 4C 8B 77 08"
+resolve = "direct"
+offset = 5
+
+# 0x61cad60 (ref at 0x23a1711)
+[[signatures]]
+name = "vtable_settings_row"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 89 07 48 8D 05 ?? ?? ?? ?? 48 89 47 08 48 8D 05 ?? ?? ?? ?? 48 89 47 10 48 8D 05 ?? ?? ?? ?? 48 89 47 60 C5 F8 11 47 68 48 89 5F 78"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x61c5df0 (ref at 0x239e39b)
+[[signatures]]
+name = "vtable_settings_row_08"
+pattern = "48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 49 89 06"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x61c5e20 (ref at 0x239e3a2)
+[[signatures]]
+name = "vtable_settings_row_10"
+pattern = "48 8D 0D ?? ?? ?? ?? 49 89 06 49 89 56 08 49 89 4E 10"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x61cadb0 (ref at 0x23a1731)
+[[signatures]]
+name = "vtable_settings_row_value"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 89 47 60 C5 F8 11 47 68 48 89 5F 78"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x23a4410
+[[signatures]]
+name = "settings_row_init"
+pattern = "C3 CC CC CC CC CC CC CC CC CC 41 57 41 56 56 57 55 53 48 83 EC 58 48 8B 41 40 48 89 CE 48 85 C0 74 0E 48 8B 40 08 48 8B 08 48 85 C9 75 16"
+resolve = "direct"
+offset = 10
+
+# 0x23a4590
+[[signatures]]
+name = "settings_row_paint"
+pattern = "C3 41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 58 48 89 D6 48 89 CF E8 ?? ?? ?? ?? 45 31 ED"
+resolve = "direct"
+offset = 1
+
+# 0x659e6c0 (ref at 0xdeee93)
+[[signatures]]
+name = "vtable_settings_def_ref"
+pattern = "48 8D 0D ?? ?? ?? ?? 48 89 70 08 48 89 08 48 83 C4 20"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x98d4ac0 (ref at 0x1408da0)
+[[signatures]]
+name = "settings_attr_min"
+pattern = "C1 C3 CC CC CC CC CC CC CC CC CC CC CC 39 15 ?? ?? ?? ?? 75 08 48 8D 05 ?? ?? ?? ?? C3 39 15 ?? ?? ?? ?? 75 08 48 8D 05 ?? ?? ?? ?? C3 39 15 ?? ?? ?? ?? 75 08 48 8D 05 ?? ?? ?? ?? C3 39 15 ?? ?? ?? ?? 75 08 48 8D 05 ?? ?? ?? ?? C3 39 15 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 15
+instr_end_offset = 19
+
+# 0x98d4ac4 (ref at 0x1408db0)
+[[signatures]]
+name = "settings_attr_max"
+pattern = "D9 C5 4C 08 C3 39 15 ?? ?? ?? ?? 75 08 48 8D 05 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 7
+instr_end_offset = 11
+
+# 0x98d4ad0 (ref at 0x2391e29)
+[[signatures]]
+name = "settings_attr_step"
+pattern = "8B 15 ?? ?? ?? ?? 48 8B 01 FF 50 08 48 85 C0 74 02 8B 28 4C 8D 64 24 34"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 6
+
+# 0x74584d0 (ref at 0x59f1c72)
+[[signatures]]
+name = "settings_option_lists"
+pattern = "48 89 35 ?? ?? ?? ?? 89 35 ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01 89 35 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x61ae530 (ref at 0x13c2f07)
+[[signatures]]
+name = "vtable_settings_options"
+pattern = "48 8D 15 ?? ?? ?? ?? 48 C7 41 08 00 00 00 00 C6 41 10 00 C7 41 24 00 00 00 00 C5 F8 11 41 14 48 89 10 C3 CC CC CC CC CC CC E9 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x1b19d80
+[[signatures]]
+name = "settings_item_key"
+pattern = "56 57 48 83 EC 38 41 89 D0 48 89 CE 83 FA 33 73 0F"
+resolve = "direct"
+offset = 0
+
+# 0x239ac10
+[[signatures]]
+name = "settings_screen_focus"
+pattern = "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 89 F1 48 83 C4 20 5E E9 ?? ?? ?? ?? CC CC CC CC CC CC 56 48 83 EC 20 48 89 CE 48 81 C1 08 10 00 00"
+resolve = "direct"
+offset = 0
+
+# 0x658ff50 (ref at 0x52f9c6)
+[[signatures]]
+name = "vtable_ui_part_node"
+pattern = "48 8D 05 ?? ?? ?? ?? 4C 89 F2 4D 89 F8 41 B9 02 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x6310470 (ref at 0x122342d)
+[[signatures]]
+name = "vtable_ui_panel"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? C5 F8 57 C0 48 89 06 48 89 4E 08 48 8D 0D ?? ?? ?? ?? 48 89 56 10 48 8D 15 ?? ?? ?? ?? 48 89 4E 18 48 8D 0D ?? ?? ?? ?? 48 89 56 20 48 89 4E 28 48 8D 8E 80 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x63100a0 (ref at 0x16bf23d)
+[[signatures]]
+name = "vtable_ui_holder_part"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? C5 F8 57 C0 48 89 06 48 89 4E 08 48 8D 0D ?? ?? ?? ?? 48 89 56 10 48 8D 15 ?? ?? ?? ?? 48 89 F0 48 89 4E 18 48 8D 0D ?? ?? ?? ?? 48 89 56 20 48 89 4E 28 C5 FC 11 86 C0 01 00 00 C7 86 E0 01 00 00 00 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x631ad00 (ref at 0x1fbd574)
+[[signatures]]
+name = "vtable_ui_counter_part"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 89 06 48 89 4E 08 48 8D 0D ?? ?? ?? ?? 48 89 56 10 48 8D 15 ?? ?? ?? ?? 48 89 4E 18 48 8D 0D ?? ?? ?? ?? 48 89 56 20 48 89 4E 28 48 89 F0 48 83 C4 20 5E C3 CC CC 56 57 48 83 EC 28 48 89 C8"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x631b060 (ref at 0x2a3a3db)
+[[signatures]]
+name = "vtable_ui_row_part"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 89 06 48 89 4E 08 48 8D 0D ?? ?? ?? ?? 48 89 56 10 48 8D 15 ?? ?? ?? ?? 48 89 4E 18 48 8D 0D ?? ?? ?? ?? 48 89 56 20 48 89 4E 28 EB AC CC CC 41 56"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# 0x71b8c70 (ref at 0x2217510)
+[[signatures]]
+name = "game_language_current"
+pattern = "8B 05 ?? ?? ?? ?? 89 01 C3 CC CC CC CC CC CC CC 56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9 E8 ?? ?? ?? ?? 8B 07"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 6
+
+# 0x71b8c74 (ref at 0x2217538)
+[[signatures]]
+name = "game_language_system"
+pattern = "3B 05 ?? ?? ?? ?? 74 06 89 05 ?? ?? ?? ?? 89 06"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 6
+
+
+# Mouse on the pause map and pause menu (pad_input.rs). Expected rva 0x7A4251: the pad update's
+# `mov rax, [r12]; call [rax+0xb0]`, a GameInput reading's GetGamepadState (rcx the reading,
+# rdx the 28-byte state). Both instructions (10 bytes) are replaced by a jump to a thunk.
+[[signatures]]
+name = "pad_get_gamepad_state_site"
+pattern = "4C 89 E1 48 8D 54 24 30 49 8B 04 24 FF 90 B0 00 00 00 84 C0 74"
+resolve = "direct"
+offset = 8

@@ -239,8 +239,37 @@ pub enum AnticheatViolation {
     PendingSnapBack,
 }
 
+/// Each movement validator follows its own accepted positions. Only the initial on-foot
+/// landing can recover. Leaving the spawn permanently closes the window for this session.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BootLanding {
+    until: Option<Instant>,
+}
+
+impl BootLanding {
+    pub(crate) fn is_recovery(
+        &mut self,
+        from: Option<[f32; 3]>,
+        to: [f32; 3],
+        on_foot: bool,
+        now: Instant,
+    ) -> bool {
+        if !on_foot || !americasm_proto::near_boot_spawn(to) {
+            self.until = None;
+            return false;
+        }
+        let Some(from) = from else {
+            self.until = Some(now + americasm_proto::SPAWN_LANDING_HOLD);
+            return false;
+        };
+        self.until.is_some_and(|until| now < until)
+            && americasm_proto::boot_spawn_recovery(from, to)
+    }
+}
+
 /// Per-client rate limiter + server-authoritative anticheat tracker.
 pub struct ClientGuard {
+    boot_landing: BootLanding,
     event_bucket: TokenBucket,
     chat_bucket: TokenBucket,
     strikes: u32,
@@ -288,6 +317,7 @@ pub const SNAPS_IGNORED_KICK: u32 = 3;
 impl ClientGuard {
     pub fn new(policy: &RateLimitPolicy, now: Instant) -> Self {
         Self {
+            boot_landing: BootLanding::default(),
             event_bucket: TokenBucket::new(policy.event_burst, policy.events_per_sec, now),
             chat_bucket: TokenBucket::new(policy.chat_burst, policy.chat_per_sec, now),
             strikes: 0,
@@ -606,6 +636,18 @@ impl ClientGuard {
             if std::mem::take(&mut self.snap_noncompliant) {
                 self.snaps_ignored = self.snaps_ignored.saturating_add(1);
             }
+        }
+
+        // A boot lift changes the anchor for this sample only, after validating identity,
+        // bounds, velocity and pending corrections. It grants no teleport grace.
+        if self.boot_landing.is_recovery(
+            self.last_pos,
+            state.pos,
+            !in_veh && state.veh_model == 0,
+            now,
+        ) {
+            self.reset_accepted_pos(state.pos, now);
+            return Ok(());
         }
 
         let Some((prev_pos, prev_at)) = self.last_pos.zip(self.last_state_at) else {

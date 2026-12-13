@@ -1,0 +1,92 @@
+# Game natives (build b99f876b)
+
+This page covers what is known about the game's own script natives on build 1.0.2.1 (`b99f876b`): how the script VM calls them, how to recognize a handler and which ones have names so far. AmericasM's scripting functions for resources are a different thing. Those are in the [Lua API reference](../AMERICASM_LUA_API.md).
+
+## How the VM calls a native
+
+| Fact | How it was found |
+| --- | --- |
+| The script interpreter is `scr_thread_run` (RVA `0x3de2550`, about 0x7600 bytes long). Every native call goes through one place: `script_vm_native_dispatch_site`, which is `lea rcx, [rsp+0xa8]; vzeroupper; call r15`. `native_invoker.rs` hooks it. | Pattern, disassembly, and a hook on a handler that named its caller |
+| The `NATIVE` opcode has three operands: a `u32` handler offset, a `u8` argument count and a `u8` return count. The VM adds the image base (kept in a global) to the offset and calls the result. So a loaded script holds handler RVAs, which are resolved from hashes when the script loads. | Disassembly of the opcode |
+| The handler gets one argument in `rcx`, a call context that the VM builds on its stack (see the next table). | Disassembly of the opcode |
+| Each handler carries its own 64-bit hash in its code. Called with a negative argument count, a handler writes that hash to `[args]` and returns (`mov rcx, imm64; mov [rax], rcx`). `native_invoker.rs` reads the hash from the prologue to check a handler before calling it. | Disassembly. The hashes AmericasM uses all match. |
+| No table maps hashes to handlers in the image. No code or data holds a handler's address, as a pointer or as a 32-bit RVA; only `.pdata` covers them. The game probably builds the map at start-up by asking each handler for its hash, from a list that hasn't been found yet. | Static search of the whole image |
+
+### The call context
+
+The VM fills the context this way just before the call:
+
+| Offset | Size | Value |
+| --- | --- | --- |
+| `+0x00` | 8 | Pointer to the arguments: 8-byte slots on the script stack, `stack_top - argc * 8` |
+| `+0x08` | 8 | Pointer to the return slot (the stack top), or null when the return count is 0 |
+| `+0x10` | 4 | Argument count |
+| `+0x14` | 4 | Return count. The VM reads it back after the call. |
+
+Found in the disassembly of the `NATIVE` opcode, just before `script_vm_native_dispatch_site`: `[rsp+0xa8]` gets the argument pointer, `[rsp+0xb0]` the return pointer, `[rsp+0xb8]` the argument count and `[rsp+0xbc]` the return count. Native calls built with this layout worked in a game test: `REQUEST_MODEL` was called with a model name, and the model loaded.
+
+> [!NOTE]
+> `NativeCallContext` in `crates/americasm-client-asi/src/native_invoker.rs` follows this layout: arguments at `+0x00`, return pointer at `+0x08`, argument count at `+0x10` and return count at `+0x14`. Earlier versions had the return pointer at `+0x00` and the arguments at `+0x10`, so handlers read their arguments from the wrong place.
+
+## Handlers
+
+There are 6851 handlers. They sit in twelve blocks of code; a gap of more than 0x4000 bytes starts a new block. Each block is probably one or more namespace source files. Each handler calls a wrapper that sits just after its block, so a block plus the wrapper block that follows it looks like one namespace file.
+
+| Block starts at | Handlers | Probable namespace, and what is known |
+| --- | ---: | --- |
+| `0x2b78a20` | 28 | |
+| `0x3c04080` | 925 | |
+| `0x3ccd530` | 558 | |
+| `0x3e82440` | 682 | MISC (weather). MetaPed equip and remove and the inventory tree are here too. |
+| `0x445c500` | 614 | ENTITY and OBJECT (health, object create, `REQUEST_MODEL`, world streaming) |
+| `0x44bbcb0` | 674 | HUD and map: blips, popups, map reveal |
+| `0x44fba00` | 696 | |
+| `0x4a7e1c0` | 1042 | Weapons (`SET_CURRENT_PED_WEAPON`, item in hands) |
+| `0x4bc60c0` | 824 | Holds a health setter |
+| `0x4bf0670` | 406 | PED and TASK (`CREATE_PED`, leave vehicle) |
+| `0x4c12450` | 254 | NETWORK or PLAYER (respawn) |
+| `0x4d01ee0` | 31 | |
+
+The namespaces are guesses, made from the handlers named below.
+
+## Named handlers
+
+The hashes differ from GTA V's, so names can't be taken from GTA V lists. A handler gets a name by tracing which engine function it reaches: from a function the client already uses (health, blips, ped create), find the handlers that call it within 2 to 4 calls. A name in the table is an exact match only where the "How" column says so.
+
+| Hash | Handler RVA | Probable native | How |
+| --- | --- | --- | --- |
+| `0x9db903cf05d701c5` | `0x4461060` | `REQUEST_MODEL` (takes the model's name) | Called in a game test. The model loaded. |
+| `0x098b4fcd5ac5bbc7` | `0x4462b80` | Enable world streaming | Used by `boot_spawn.rs` |
+| `0xab6883f352096d4d` | `0x4a8eca0` | `SET_CURRENT_PED_WEAPON` | Used by AmericasM |
+| `0x650f4a03c4c6f56c` | `0x4a82850` | Is item in hands | Used by AmericasM |
+| `0x33e80177b03da5b6` | `0x3e82a30` | MetaPed equip item | [RAGE9 spec](../kerosene_rage9_spec.md) |
+| `0xd91aa37e72b91618` | `0x3e8f1d0` | MetaPed remove item | [RAGE9 spec](../kerosene_rage9_spec.md) |
+| `0x5c09919cec2dcb5d` | `0x3e8a2d0` | Inventory: get inventory id | AmericasM |
+| `0xe7a37576779202c1` | `0x3e8a200` | Inventory: GUID from item | AmericasM |
+| `0x3b546f7668ff1710` | `0x3e8a4b0` | Inventory: get item | AmericasM |
+| `0xd4c7c4bb3265b7a0` | `0x3e8a3f0` | Inventory: get child | AmericasM |
+| `0x7ad89f2f8cbcee1d` | `0x3e89dc0` | Inventory: equip | AmericasM |
+| `0xf35bc47a65ee8036` | `0x4463580` | `GET_ENTITY_HEALTH` | Reaches `entity_get_health` |
+| `0x773266317275327c` | `0x4bd5680` | `SET_ENTITY_HEALTH` (or the ped variant) | Reaches `ped_set_health` |
+| `0x15c345efbc2ed6f4` | `0x44bc1c0` | `ADD_BLIP_FOR_COORD`-like | Reaches `blip_mgr_alloc_and_create` |
+| `0x62918ced7cbc0752` | `0x44bc5b0` | `REMOVE_BLIP` | Reaches `blip_mgr_remove_by_handle` |
+| `0xa880e58b7a250b3f`, `0x439336ff59a81362` | `0x44c2580`, `0x44c2c00` | Map or other blip clearers | Reach the blip remove |
+| `0x01f6a4a5a6e8b0e5` | `0x3e920d0` | `SET_WEATHER_TYPE_*` | Reaches the weather setter |
+| `0x44c88ed01f49e127` | `0x4bfaa50` | `TASK_LEAVE_VEHICLE` | Reaches `ped_set_out_of_vehicle` |
+| `0x38a1a230beab4827` | `0x4c152f0` | `NETWORK_RESURRECT_LOCAL_PLAYER`-like | Reaches the respawn |
+| `0xc66e5c39d8f38065` | `0x4bf31a0` | `CREATE_PED` | Reaches the ped create |
+| `0x22eeef23623d1351`, `0x30732038b243cd3b` | `0x4461520`, `0x4461590` | `CREATE_OBJECT`, `CREATE_OBJECT_NO_OFFSET` | Reach `object_create_from_desc` |
+
+Other handlers with a known area: in the HUD block, `0x44cc680` shows phone messages, `0x44c1d30` the ticker, `0x44c1970` hints, `0x44c2720` reveals the map and `0x44c36e0` turns a map layer on. `0x3e83890` (MISC) takes a bool and returns ids that keep going up.
+
+`SET_MODEL_AS_NO_LONGER_NEEDED` is `0x4460770`. It passes a model info's key (`+0x60`) back into the same lookup that `REQUEST_MODEL` uses.
+
+No native within four calls reaches the vehicle create (`vehicle_factory_create`) or the seat warp (`ped_warp_into_vehicle_seat`). Scripts probably reach them through queued or virtual calls.
+
+The game's task natives take a 16-byte entity reference, not a plain handle. They give the task through `0x1a5f680`, with a script task id in `r8d`. Which of them is the jump or the climb is not known yet.
+
+## Finding more
+
+- Log the natives the game's own scripts call during play: hook `script_vm_native_dispatch_site` and record each handler, its arguments and how often it is called.
+- Natives that take a ped or vehicle handle resolve it through the handle-to-pool code (see [engine facts](engine-facts.md#entities-and-handles)). The callers of that code are the entity natives.
+- When a handler is named, add it here with its hash and the way it was found.

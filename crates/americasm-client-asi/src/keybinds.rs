@@ -397,6 +397,28 @@ pub fn parse_bindable_key(raw: &str) -> Result<(String, u32), String> {
     Ok((mapped.0.to_owned(), mapped.1))
 }
 
+/// The canonical names of the named (non letter, non digit) bindable keys.
+const NAMED_KEYS: [&str; 40] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "TAB", "SPACE",
+    "CAPSLOCK", "TILDE", "INSERT", "DELETE", "HOME", "END", "PGUP", "PGDN", "LALT", "RALT",
+    "LCTRL", "RCTRL", "LSHIFT", "RSHIFT", "NUM0", "NUM1", "NUM2", "NUM3", "NUM4", "NUM5", "NUM6",
+    "NUM7", "NUM8", "NUM9", "MOUSE4", "MOUSE5",
+];
+
+/// The canonical name [`parse_bindable_key`] gives the Win32 virtual key `vk`, if a binding can
+/// name it.
+pub fn key_name_for_vk(vk: u32) -> Option<String> {
+    if let Ok(b) = u8::try_from(vk)
+        && (b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Some(char::from(b).to_string());
+    }
+    NAMED_KEYS.iter().find_map(|n| match parse_bindable_key(n) {
+        Ok((name, v)) if v == vk => Some(name),
+        _ => None,
+    })
+}
+
 fn sanitize_label(raw: &str, max_len: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control())
@@ -471,6 +493,22 @@ fn extract_json_field(obj_text: &str, field: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_bindable_key_has_a_name_that_parses_back() {
+        let mut named = 0;
+        for vk in 0..=0xFFu32 {
+            if let Some(name) = key_name_for_vk(vk) {
+                assert_eq!(parse_bindable_key(&name), Ok((name.clone(), vk)), "{vk:#x}");
+                named += 1;
+            }
+        }
+        // 26 letters, 10 digits and the named keys.
+        assert_eq!(named, 26 + 10 + NAMED_KEYS.len());
+        assert_eq!(key_name_for_vk(0x0D), None, "Enter is reserved");
+        assert_eq!(key_name_for_vk(0x1B), None, "Esc is reserved");
+        assert_eq!(key_name_for_vk(0x77).as_deref(), Some("F8"));
+    }
 
     #[test]
     fn a_debug_key_steps_aside_for_any_resource_on_it() {

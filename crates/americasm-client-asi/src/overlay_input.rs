@@ -1135,6 +1135,16 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_MOUSEMOVE && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
         force_unclip_and_show_arrow_cursor();
     }
+    match msg {
+        // The pause map zooms with the wheel (read at the next pad reading).
+        WM_MOUSEWHEEL => crate::pad_input::on_wheel(unpack_wheel_delta(wparam)),
+        // Presses kept for the next pad reading, so a click shorter than its interval counts.
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => crate::pad_input::on_button_down(0),
+        // 0x0206 WM_RBUTTONDBLCLK; 0x0207 / 0x0209 WM_MBUTTONDOWN / WM_MBUTTONDBLCLK.
+        WM_RBUTTONDOWN | 0x0206 => crate::pad_input::on_button_down(1),
+        0x0207 | 0x0209 => crate::pad_input::on_button_down(2),
+        _ => {}
+    }
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
     // Hold-to-run taps go straight to the game: they must not type into chat or count as real.

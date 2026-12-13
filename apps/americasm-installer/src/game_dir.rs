@@ -1,0 +1,712 @@
+//! Finding the folder that holds the game, and recording it in `game-dir.txt`.
+//!
+//! Starting the game needs `<install folder>\game-dir.txt`: its first line is the folder that
+//! contains `game_scarlett_master.exe`. larp's `configure.cmd` writes it; VODKA ships no such
+//! script, so Setup and Play create the file when it is missing. A folder counts only if it
+//! holds [`GAME_EXE_FILENAME`] (from the environment or a config file it must also be an
+//! absolute path). [`discover_game_dir`] tries, first match wins:
+//!
+//! 1. a `game-dir.txt` that already names a game folder;
+//! 2. VODKA's launcher config (`paths.gameDir` in `launcher-config.json`): in the install
+//!    folder, beside the host program (portable), then `%APPDATA%\app.skuza.vodka\`. It is the
+//!    player's current choice, so it comes before the variables;
+//! 3. `LARP_GAME_DIR`, then `<host prefix>_GAME_DIR` when the prefix differs (VODKA only uses
+//!    them to seed a first run).
+//!
+//! The file is only ever **created**: one that exists is left alone, valid or not. A file that
+//! points nowhere may be a game on a disk that is unplugged, and rewriting it could silently
+//! switch the player to another copy.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::InstallerError;
+
+/// File in the install folder that holds the game folder on its first line.
+pub const GAME_DIR_FILENAME: &str = "game-dir.txt";
+/// The game executable that marks a game folder.
+pub const GAME_EXE_FILENAME: &str = "game_scarlett_master.exe";
+/// File VODKA's launcher keeps its settings in.
+pub const VODKA_CONFIG_FILENAME: &str = "launcher-config.json";
+/// Folder of VODKA's launcher under `%APPDATA%` (its Tauri app identifier).
+pub const VODKA_APP_IDENTIFIER: &str = "app.skuza.vodka";
+/// Largest `game-dir.txt` or launcher config read.
+const MAX_TEXT_BYTES: u64 = 256 * 1024;
+/// Deepest JSON nesting [`parse_vodka_game_dir`] steps through.
+const MAX_JSON_DEPTH: usize = 32;
+
+/// Everything [`discover_game_dir`] reads from the machine.
+pub struct GameDirSources<'a> {
+    /// The AmericasM install folder (holds, or will hold, `game-dir.txt`).
+    pub install_dir: &'a Path,
+    /// Folder of the host program, when it is not the install folder (`bin\` for larp).
+    pub host_dir: Option<&'a Path>,
+    /// Prefix of the host's environment variables (`LARP`, `VICTORY`, ...).
+    pub env_prefix: Option<&'a str>,
+    /// Reads an environment variable (empty values count as unset).
+    pub env: &'a dyn Fn(&str) -> Option<OsString>,
+    /// `%APPDATA%`.
+    pub app_data: Option<&'a Path>,
+}
+
+/// State of `<install folder>\game-dir.txt`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GameDirFile {
+    /// There is nothing at that path.
+    Missing,
+    /// Its first line names a folder that holds the game.
+    Valid(PathBuf),
+    /// Something is there but does not name a game folder.
+    Invalid,
+}
+
+/// What [`heal_game_dir_file`] did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GameDirHeal {
+    /// `game-dir.txt` already names a game folder.
+    AlreadySet,
+    /// The file was missing and has been created for this game folder.
+    Written(PathBuf),
+    /// The file is missing and no game folder was found or given.
+    NotFound,
+    /// A `game-dir.txt` exists but names no game folder; it is left for the player to fix.
+    Unusable,
+}
+
+/// `true` when `dir` holds the game executable.
+pub fn is_game_dir(dir: &Path) -> bool {
+    dir.join(GAME_EXE_FILENAME).is_file()
+}
+
+/// Reads a small regular file as UTF-8 (`None` when missing, too large or not text).
+fn read_text(path: &Path) -> Option<String> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= MAX_TEXT_BYTES)
+        .then(|| String::from_utf8(buf).ok())
+        .flatten()
+}
+
+/// Looks at `<install_dir>\game-dir.txt`, read the way the launch reads it (first line).
+pub fn inspect_game_dir_file(install_dir: &Path) -> GameDirFile {
+    let path = install_dir.join(GAME_DIR_FILENAME);
+    if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return GameDirFile::Missing;
+    }
+    read_text(&path)
+        .and_then(|text| {
+            let line = text.trim_start_matches('\u{FEFF}').lines().next()?.trim();
+            (!line.is_empty()).then(|| PathBuf::from(line))
+        })
+        .filter(|dir| is_game_dir(dir))
+        .map_or(GameDirFile::Invalid, GameDirFile::Valid)
+}
+
+/// Reads `paths.gameDir` from the text of VODKA's `launcher-config.json`.
+///
+/// Walks the text once down to the `gameDir` key of the top-level `paths` object. Strings are
+/// stepped over without decoding (an escape this code does not know, in a value it does not
+/// need, must not stop the walk); only the `gameDir` value is decoded, including Unicode
+/// escapes. Anything that is not that shape, or nests deeper than
+/// [`MAX_JSON_DEPTH`], gives `None`.
+pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
+    let b = json.as_bytes();
+    let (mut i, mut depth, mut paths_depth, mut after_paths_key) = (0, 0usize, None, false);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                after_paths_key = false;
+                let mut end = i + 1;
+                while *b.get(end)? != b'"' {
+                    end += if b[end] == b'\\' { 2 } else { 1 };
+                }
+                let key = &json[i + 1..end];
+                i = end + 1;
+                let mut k = i;
+                while b.get(k).is_some_and(u8::is_ascii_whitespace) {
+                    k += 1;
+                }
+                if b.get(k) == Some(&b':') {
+                    if depth == 1 && key == "paths" {
+                        after_paths_key = true;
+                    } else if paths_depth == Some(depth) && key == "gameDir" {
+                        let value = decode_json_string(json[k + 1..].trim_start())?;
+                        return (!value.is_empty()).then(|| PathBuf::from(value));
+                    }
+                }
+                continue;
+            }
+            open @ (b'{' | b'[') => {
+                depth += 1;
+                if depth > MAX_JSON_DEPTH {
+                    return None;
+                }
+                if after_paths_key && open == b'{' {
+                    paths_depth = Some(depth);
+                }
+                after_paths_key = false;
+            }
+            b'}' | b']' => {
+                if paths_depth == Some(depth) {
+                    return None;
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            c if !(c.is_ascii_whitespace() || c == b':' || c == b',') => after_paths_key = false,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Decodes the JSON string `s` starts with (`"` first), with every escape JSON allows: the
+/// saved path may hold `\uXXXX` (and surrogate pairs) for characters outside ASCII. `None` for a
+/// broken string. The installer's shared parser only takes the escapes its manifests use.
+fn decode_json_string(s: &str) -> Option<String> {
+    let mut chars = s.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    let hex4 = |chars: &mut std::str::Chars<'_>| -> Option<u32> {
+        let digits: String = chars.by_ref().take(4).collect();
+        (digits.len() == 4).then(|| u32::from_str_radix(&digits, 16).ok())?
+    };
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                c @ ('"' | '\\' | '/') => out.push(c),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hi = hex4(&mut chars)?;
+                    let code = if (0xD800..0xDC00).contains(&hi) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let lo = hex4(&mut chars)?;
+                        if !(0xDC00..0xE000).contains(&lo) {
+                            return None;
+                        }
+                        0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                    } else {
+                        hi
+                    };
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+}
+
+/// Finds the game folder from `src`, in the order given in the module docs.
+pub fn discover_game_dir(src: &GameDirSources<'_>) -> Option<PathBuf> {
+    if let GameDirFile::Valid(dir) = inspect_game_dir_file(src.install_dir) {
+        return Some(dir);
+    }
+    let accept = |dir: PathBuf| (dir.is_absolute() && is_game_dir(&dir)).then_some(dir);
+    // VODKA's saved config is the player's current choice: it comes before the variable, which
+    // only seeds a first run.
+    let app_data = src.app_data.map(|a| a.join(VODKA_APP_IDENTIFIER));
+    for dir in [Some(src.install_dir), src.host_dir, app_data.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let config = read_text(&dir.join(VODKA_CONFIG_FILENAME));
+        if let Some(found) = config
+            .and_then(|t| parse_vodka_game_dir(&t))
+            .and_then(accept)
+        {
+            return Some(found);
+        }
+    }
+    let own = src
+        .env_prefix
+        .map(|p| format!("{p}_GAME_DIR"))
+        .filter(|name| !name.eq_ignore_ascii_case("LARP_GAME_DIR"));
+    ["LARP_GAME_DIR".to_owned()]
+        .into_iter()
+        .chain(own)
+        .filter_map(|name| (src.env)(&name).filter(|v| !v.is_empty()))
+        .find_map(|v| accept(PathBuf::from(v)))
+}
+
+/// [`discover_game_dir`] for `install_dir` on this machine: the host found in the folder, the
+/// real environment and `%APPDATA%`. `None` when the folder holds no host (nothing to record
+/// the game folder for).
+pub fn discover_game_dir_in_system(install_dir: &Path) -> Option<PathBuf> {
+    let host = crate::host::detect_host(install_dir)?;
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    discover_game_dir(&GameDirSources {
+        install_dir,
+        host_dir: host.exe.parent(),
+        env_prefix: Some(&host.env_prefix),
+        env: &|name| std::env::var_os(name),
+        app_data: app_data.as_deref(),
+    })
+}
+
+/// A Windows path as `game-dir.txt` holds it: `/` turned into `\`; a `\\?\` verbatim path is
+/// refused (the game's own tools do not take it).
+fn windows_path_text(text: &str) -> Option<String> {
+    let text = text.replace('/', "\\");
+    (!text.starts_with(r"\\?\")).then_some(text)
+}
+
+/// The text of the file for `game_dir`: one line, or why the folder cannot be recorded.
+fn file_text(game_dir: &Path) -> Result<String, InstallerError> {
+    let bad = |why: &str| InstallerError::Manifest(format!("unusable game folder path: {why}"));
+    let text = game_dir
+        .to_str()
+        .ok_or_else(|| bad("it is not valid Unicode"))?;
+    let text = if cfg!(windows) {
+        windows_path_text(text).ok_or_else(|| bad(r"\\?\ paths are not accepted"))?
+    } else {
+        text.to_owned()
+    };
+    Ok(format!("{text}\r\n"))
+}
+
+/// Creates `<install_dir>\game-dir.txt` for `game_dir`; `Ok(false)` when `game_dir` does not
+/// hold the game or **anything exists at that path**, even one that appeared a moment ago (a
+/// `configure.cmd` running now): the file is only ever created, never replaced. The line is
+/// staged and hard-linked into place, which fails if the name is taken; on a disk without hard
+/// links it is created with `create_new` instead. No staging file is left behind.
+pub fn create_game_dir_file(install_dir: &Path, game_dir: &Path) -> Result<bool, InstallerError> {
+    if !is_game_dir(game_dir) {
+        return Ok(false);
+    }
+    let text = file_text(game_dir)?;
+    let dest = install_dir.join(GAME_DIR_FILENAME);
+    let stage = install_dir.join(format!("{GAME_DIR_FILENAME}.stage.{}", std::process::id()));
+    let write = |path: &Path| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    let _ = fs::remove_file(&stage);
+    let created = write(&stage).and_then(|()| match fs::hard_link(&stage, &dest) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => write(&dest).inspect_err(|e| {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&dest);
+            }
+        }),
+        other => other,
+    });
+    let _ = fs::remove_file(&stage);
+    match created {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(InstallerError::Io(e)),
+    }
+}
+
+/// The game folder to record during an install: `Some` only when the folder holds a host,
+/// `game-dir.txt` is missing and a game folder is found on this machine.
+pub(crate) fn game_dir_to_record(install_dir: &Path) -> Option<PathBuf> {
+    (inspect_game_dir_file(install_dir) == GameDirFile::Missing)
+        .then(|| discover_game_dir_in_system(install_dir))
+        .flatten()
+}
+
+/// Makes sure `game-dir.txt` exists before the game starts: looks the game folder up and, when
+/// none is found, calls `ask` once (the GUI shows its folder picker there); the answer is used
+/// only if it holds the game. Only created, never replaced. A folder without a host is left
+/// alone and nobody is asked.
+pub fn heal_game_dir_file(
+    install_dir: &Path,
+    ask: impl FnOnce() -> Option<PathBuf>,
+) -> Result<GameDirHeal, InstallerError> {
+    if crate::host::detect_host(install_dir).is_none() {
+        return Ok(GameDirHeal::NotFound);
+    }
+    heal_with(
+        install_dir,
+        || discover_game_dir_in_system(install_dir),
+        ask,
+    )
+}
+
+/// [`heal_game_dir_file`] with the search passed in.
+pub(crate) fn heal_with(
+    install_dir: &Path,
+    discover: impl FnOnce() -> Option<PathBuf>,
+    ask: impl FnOnce() -> Option<PathBuf>,
+) -> Result<GameDirHeal, InstallerError> {
+    match inspect_game_dir_file(install_dir) {
+        GameDirFile::Valid(_) => return Ok(GameDirHeal::AlreadySet),
+        GameDirFile::Invalid => return Ok(GameDirHeal::Unusable),
+        GameDirFile::Missing => {}
+    }
+    let Some(game_dir) = discover().or_else(|| ask().filter(|d| is_game_dir(d))) else {
+        return Ok(GameDirHeal::NotFound);
+    };
+    crate::validate_target_dir(install_dir)?;
+    Ok(if create_game_dir_file(install_dir, &game_dir)? {
+        GameDirHeal::Written(game_dir)
+    } else {
+        GameDirHeal::AlreadySet
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("americasm_gd_{label}_{}_{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A folder that holds the game executable.
+    fn game(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(GAME_EXE_FILENAME), b"MZ").unwrap();
+        dir
+    }
+
+    /// A folder without it.
+    fn plain(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `launcher-config.json` as VODKA writes it.
+    fn config(game_dir: &Path) -> String {
+        let escaped = game_dir.to_string_lossy().replace('\\', "\\\\");
+        format!(
+            "{{\n \"paths\": {{\"gameDir\": \"{escaped}\", \"larpExe\": \"x\"}},\n \"language\": \"en\"\n}}"
+        )
+    }
+
+    fn put_config(dir: &Path, game_dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(VODKA_CONFIG_FILENAME), config(game_dir)).unwrap();
+    }
+
+    fn env_of(pairs: &[(&str, &Path)]) -> Box<dyn Fn(&str) -> Option<OsString>> {
+        let pairs: Vec<(String, OsString)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.as_os_str().to_owned()))
+            .collect();
+        Box::new(move |k| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    fn found(
+        install: &Path,
+        host_dir: Option<&Path>,
+        prefix: Option<&str>,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        app_data: Option<&Path>,
+    ) -> Option<PathBuf> {
+        discover_game_dir(&GameDirSources {
+            install_dir: install,
+            host_dir,
+            env_prefix: prefix,
+            env,
+            app_data,
+        })
+    }
+
+    #[test]
+    fn a_folder_counts_only_when_it_holds_the_game_exe() {
+        let root = temp_dir("exe");
+        let install = plain(&root, "vodka");
+        assert_eq!(found(&install, None, None, &env_of(&[]), None), None);
+        // The env var and a relative path are refused when there is no game behind them.
+        let bad = plain(&root, "bad");
+        assert_eq!(
+            found(
+                &install,
+                None,
+                None,
+                &env_of(&[("LARP_GAME_DIR", &bad)]),
+                None
+            ),
+            None
+        );
+        let relative = |k: &str| (k == "LARP_GAME_DIR").then(|| OsString::from("game"));
+        assert_eq!(found(&install, None, None, &relative, None), None);
+    }
+
+    #[test]
+    fn a_valid_game_dir_txt_wins_and_a_bad_one_is_skipped() {
+        let root = temp_dir("existing");
+        let install = plain(&root, "larp");
+        let (configured, other) = (game(&root, "configured"), game(&root, "other"));
+        let env = env_of(&[("LARP_GAME_DIR", &other)]);
+        fs::write(
+            install.join(GAME_DIR_FILENAME),
+            format!("\u{FEFF}{}\r\n", configured.display()),
+        )
+        .unwrap();
+        assert_eq!(found(&install, None, None, &env, None), Some(configured));
+        fs::write(install.join(GAME_DIR_FILENAME), "Z:\\gone\r\n").unwrap();
+        assert_eq!(found(&install, None, None, &env, None), Some(other));
+    }
+
+    #[test]
+    fn the_environment_is_the_last_source_and_the_host_prefix_counts() {
+        let root = temp_dir("env");
+        let install = plain(&root, "ocean");
+        let (larp_game, own_game) = (game(&root, "larp"), game(&root, "own"));
+        let own = env_of(&[("VICTORY_GAME_DIR", &own_game)]);
+        assert_eq!(
+            found(&install, None, Some("VICTORY"), &own, None),
+            Some(own_game.clone())
+        );
+        assert_eq!(found(&install, None, Some("LARP"), &own, None), None);
+        let both = env_of(&[
+            ("LARP_GAME_DIR", &larp_game),
+            ("VICTORY_GAME_DIR", &own_game),
+        ]);
+        assert_eq!(
+            found(&install, None, Some("VICTORY"), &both, None),
+            Some(larp_game)
+        );
+    }
+
+    #[test]
+    fn the_vodka_config_is_read_from_the_install_folder_the_host_folder_and_appdata() {
+        let root = temp_dir("config");
+        let (portable, in_bin, in_appdata, env_game) = (
+            game(&root, "p"),
+            game(&root, "b"),
+            game(&root, "a"),
+            game(&root, "e"),
+        );
+        let install = plain(&root, "vodka");
+        let bin = plain(&install, "bin");
+        let appdata = root.join("Roaming");
+        put_config(&appdata.join(VODKA_APP_IDENTIFIER), &in_appdata);
+        let none = env_of(&[]);
+        assert_eq!(
+            found(&install, Some(&bin), None, &none, Some(&appdata)),
+            Some(in_appdata)
+        );
+        put_config(&bin, &in_bin);
+        assert_eq!(
+            found(&install, Some(&bin), None, &none, Some(&appdata)),
+            Some(in_bin)
+        );
+        put_config(&install, &portable);
+        assert_eq!(
+            found(&install, Some(&bin), None, &none, Some(&appdata)),
+            Some(portable.clone())
+        );
+        // The saved config is the player's current choice: the variable does not override it.
+        let env = env_of(&[("LARP_GAME_DIR", &env_game)]);
+        assert_eq!(
+            found(&install, Some(&bin), None, &env, Some(&appdata)),
+            Some(portable)
+        );
+        // Without any config the variable is used.
+        let bare = plain(&root, "bare");
+        assert_eq!(found(&bare, None, None, &env, None), Some(env_game));
+    }
+
+    #[test]
+    fn escaped_vodka_folder_beats_a_stale_environment_path() {
+        let root = temp_dir("escaped");
+        let install = plain(&root, "vodka");
+        let chosen = game(&root, "Café 🎮");
+        let other = game(&root, "old");
+        let json = config(&chosen).replace("é 🎮", r"\u00e9 \uD83C\uDFAE");
+        fs::write(install.join(VODKA_CONFIG_FILENAME), json).unwrap();
+        let env = env_of(&[("LARP_GAME_DIR", &other)]);
+        assert_eq!(found(&install, None, None, &env, None), Some(chosen));
+        for invalid in [r"\uD83C", r"\uDFAE", r"\uD83C\u0041", r"\u00xz"] {
+            let bad = config(&other).replace("old", invalid);
+            assert_eq!(parse_vodka_game_dir(&bad), None);
+        }
+    }
+
+    #[test]
+    fn a_missing_garbage_or_huge_config_is_ignored() {
+        let root = temp_dir("garbage");
+        let install = plain(&root, "vodka");
+        let none = env_of(&[]);
+        assert_eq!(
+            found(&install, Some(&install), None, &none, Some(&root)),
+            None
+        );
+        let cfg = install.join(VODKA_CONFIG_FILENAME);
+        for text in ["", "{", "[1]", "not json", "{\"paths\": {\"gameDir\": 7}}"] {
+            fs::write(&cfg, text).unwrap();
+            assert_eq!(found(&install, None, None, &none, None), None, "{text}");
+        }
+        let mut big = config(&game(&root, "gta"));
+        big.push_str(&" ".repeat(MAX_TEXT_BYTES as usize));
+        fs::write(&cfg, big).unwrap();
+        assert_eq!(found(&install, None, None, &none, None), None);
+    }
+
+    #[test]
+    fn the_parser_reads_only_paths_game_dir() {
+        let p = |s: &str| parse_vodka_game_dir(s);
+        assert_eq!(
+            p(r#"{"paths":{"gameDir":"C:\\Games\\GTA VI"}}"#),
+            Some(PathBuf::from(r"C:\Games\GTA VI"))
+        );
+        let busy = r##"{"gameDir":"wrong","theme":{"list":[1,2.5e3,true,null,"a\"b",{"gameDir":"no"}]},
+            "paths":{"larpExe":"x","nested":{"gameDir":"no"},"gameDir" : "D:\\Game"},"language":"en"}"##;
+        assert_eq!(p(busy), Some(PathBuf::from(r"D:\Game")));
+        // An escape this code does not decode, in a value it does not need.
+        let accent = r#"{"theme":{"x":"caf\u00e9\b"},"paths":{"gameDir":"D:\\G"}}"#;
+        assert_eq!(p(accent), Some(PathBuf::from(r"D:\G")));
+        // The saved path itself may carry any JSON escape: `\uXXXX` (with surrogate pairs), `\/`,
+        // `\b`, `\f`. It must still be read, not treated as missing.
+        assert_eq!(
+            p(r#"{"paths":{"gameDir":"D:\\Jogos\\Caf\u00e9 \ud83c\udfae\/GTA"}}"#),
+            Some(PathBuf::from("D:\\Jogos\\Caf\u{e9} \u{1f3ae}/GTA"))
+        );
+        assert_eq!(
+            p(r#"{"paths":{"gameDir":"D:\\a\u0042"}}"#),
+            Some(PathBuf::from(r"D:\aB"))
+        );
+        // Broken escapes in the saved path give nothing rather than a wrong folder.
+        assert_eq!(p(r#"{"paths":{"gameDir":"D:\\x\ud83c"}}"#), None);
+        assert_eq!(p(r#"{"paths":{"gameDir":"D:\\x\u00zz"}}"#), None);
+        assert_eq!(p(r#"{"paths":{"gameDir":"D:\\x\q"}}"#), None);
+        assert_eq!(p(r#"{"launch":{"gameDir":"E:\\No"}}"#), None);
+        assert_eq!(p(r#"{"paths":{"x":"gameDir"}}"#), None);
+        assert_eq!(p(r#"{"paths":{"gameDir":""}}"#), None);
+        let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
+        assert_eq!(p(&deep), None);
+    }
+
+    #[test]
+    fn healing_creates_the_file_and_never_changes_one_that_exists() {
+        let root = temp_dir("heal");
+        let install = plain(&root, "vodka");
+        let (g, other) = (game(&root, "gta"), game(&root, "other"));
+        let file = install.join(GAME_DIR_FILENAME);
+
+        let out = heal_with(&install, || Some(g.clone()), || panic!("must not ask")).unwrap();
+        assert_eq!(out, GameDirHeal::Written(g.clone()));
+        assert_eq!(inspect_game_dir_file(&install), GameDirFile::Valid(g));
+        let names: Vec<_> = fs::read_dir(&install)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            [OsString::from(GAME_DIR_FILENAME)],
+            "no staging file is left"
+        );
+
+        let original = fs::read_to_string(&file).unwrap();
+        let out = heal_with(&install, || Some(other.clone()), || panic!("must not ask")).unwrap();
+        assert_eq!(out, GameDirHeal::AlreadySet);
+        fs::write(&file, "Z:\\unplugged\\GTA\r\n").unwrap();
+        let out = heal_with(&install, || Some(other.clone()), || panic!("must not ask")).unwrap();
+        assert_eq!(out, GameDirHeal::Unusable);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Z:\\unplugged\\GTA\r\n");
+        assert_ne!(original, "Z:\\unplugged\\GTA\r\n");
+    }
+
+    #[test]
+    fn healing_asks_when_nothing_is_found_and_checks_the_answer() {
+        let root = temp_dir("ask");
+        let install = plain(&root, "vodka");
+        let (g, bad) = (game(&root, "gta"), plain(&root, "bad"));
+        assert_eq!(
+            heal_with(&install, || None, || None).unwrap(),
+            GameDirHeal::NotFound
+        );
+        assert_eq!(
+            heal_with(&install, || None, || Some(bad.clone())).unwrap(),
+            GameDirHeal::NotFound
+        );
+        assert_eq!(inspect_game_dir_file(&install), GameDirFile::Missing);
+        assert_eq!(
+            heal_with(&install, || None, || Some(g.clone())).unwrap(),
+            GameDirHeal::Written(g)
+        );
+    }
+
+    #[test]
+    fn healing_refuses_an_install_folder_inside_the_game() {
+        let root = temp_dir("inside");
+        let g = game(&root, "gta");
+        let inside = plain(&g, "vodka");
+        assert!(heal_with(&inside, || Some(g.clone()), || None).is_err());
+        assert!(!inside.join(GAME_DIR_FILENAME).exists());
+    }
+
+    #[test]
+    fn the_file_is_only_ever_created() {
+        let root = temp_dir("create");
+        let install = plain(&root, "vodka");
+        let (g, other, bad) = (
+            game(&root, "gta"),
+            game(&root, "other"),
+            plain(&root, "bad"),
+        );
+        // A folder without the game is not recorded.
+        assert!(!create_game_dir_file(&install, &bad).unwrap());
+        assert!(create_game_dir_file(&install, &g).unwrap());
+        // A file that is there now (say a configure.cmd that just ran) is never replaced.
+        let file = install.join(GAME_DIR_FILENAME);
+        let before = fs::read_to_string(&file).unwrap();
+        assert!(!create_game_dir_file(&install, &other).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        let names: Vec<_> = fs::read_dir(&install)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            [OsString::from(GAME_DIR_FILENAME)],
+            "no staging file is left"
+        );
+    }
+
+    #[test]
+    fn recorded_paths_are_windows_paths() {
+        assert_eq!(
+            windows_path_text("D:/Games/GTA").as_deref(),
+            Some(r"D:\Games\GTA")
+        );
+        assert_eq!(
+            windows_path_text(r"D:\Games\GTA").as_deref(),
+            Some(r"D:\Games\GTA")
+        );
+        assert_eq!(windows_path_text(r"\\?\D:\Games"), None);
+    }
+
+    #[test]
+    fn a_folder_without_a_host_is_left_alone_and_nobody_is_asked() {
+        let root = temp_dir("nohost");
+        let install = plain(&root, "empty");
+        let out = heal_game_dir_file(&install, || panic!("must not ask")).unwrap();
+        assert_eq!(out, GameDirHeal::NotFound);
+        assert!(!install.join(GAME_DIR_FILENAME).exists());
+    }
+}
