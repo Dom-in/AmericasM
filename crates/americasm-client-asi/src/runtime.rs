@@ -5918,7 +5918,7 @@ fn run_script_tick_inner(paused: bool) {
             let ground = unsafe {
                 StandaloneWorldSync::engine_ground_z(title, guard.target[0], guard.target[1])
             };
-            match guard.step(lp.pos[2], ground, now) {
+            match guard.step_at(lp.pos, ground, now) {
                 crate::world_sync::LandingAction::PutBack => {
                     if lp.pos[2] > guard.target[2] + crate::world_sync::LANDING_RISE_M {
                         crate::diag_log::log(

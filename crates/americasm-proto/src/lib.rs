@@ -205,16 +205,21 @@ pub const BOOT_SPAWN_POS: [f32; 3] = [-5351.0, 3492.5, 66.8];
 /// How far across the ground from [`BOOT_SPAWN_POS`] still counts as the spawn spot.
 pub const BOOT_SPAWN_RADIUS_M: f32 = 6.0;
 
+/// Watch for delayed map collision from the first movement sample, not the handshake.
+pub const SPAWN_LANDING_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Horizontal footprint of the initial spawn, including players below ground.
+pub fn near_boot_spawn(pos: [f32; 3]) -> bool {
+    let (dx, dy) = (pos[0] - BOOT_SPAWN_POS[0], pos[1] - BOOT_SPAWN_POS[1]);
+    dx * dx + dy * dy <= BOOT_SPAWN_RADIUS_M * BOOT_SPAWN_RADIUS_M
+}
+
 /// Whether a move from `from` to `to` puts a player who fell under the boot spawn spot back
 /// onto it. The ground there can stream in after the ped is placed, so the ped can drop
 /// through it; the client then lifts it straight back up, which is not a teleport.
 pub fn boot_spawn_recovery(from: [f32; 3], to: [f32; 3]) -> bool {
-    let near = |p: [f32; 3]| {
-        let (dx, dy) = (p[0] - BOOT_SPAWN_POS[0], p[1] - BOOT_SPAWN_POS[1]);
-        dx * dx + dy * dy <= BOOT_SPAWN_RADIUS_M * BOOT_SPAWN_RADIUS_M
-    };
-    near(from)
-        && near(to)
+    near_boot_spawn(from)
+        && near_boot_spawn(to)
         && from[2] < BOOT_SPAWN_POS[2] - 3.0
         && (to[2] - BOOT_SPAWN_POS[2]).abs() <= 3.0
 }

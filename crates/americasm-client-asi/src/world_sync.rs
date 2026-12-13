@@ -6068,7 +6068,7 @@ pub struct LandingGuard {
 /// How long the boot spawn is watched. With a cold stream the collision at the default spawn
 /// was not in after the boot's 5 s wait, and the player fell through the airport within ~15 s
 /// of the world being ready (2026-12-13, three runs out of three on an RTX laptop).
-pub const SPAWN_LANDING_HOLD: Duration = Duration::from_secs(30);
+pub use americasm_proto::SPAWN_LANDING_HOLD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandingAction {
@@ -6101,6 +6101,14 @@ impl LandingGuard {
             hold_for: Some(hold_for),
             ..Self::new(target, heading, now)
         }
+    }
+
+    /// Evaluate a landing from the live player position.
+    pub fn step_at(&mut self, pos: [f32; 3], ground_z: Option<f32>, now: Instant) -> LandingAction {
+        if self.hold_for.is_some() && !americasm_proto::near_boot_spawn(pos) {
+            return LandingAction::Done;
+        }
+        self.step(pos[2], ground_z, now)
     }
 
     /// One tick: the player's height and the ground the engine finds under the spot, if any.

@@ -54,6 +54,19 @@ fn the_spawn_guard_keeps_watching_after_the_player_stood() {
 }
 
 #[test]
+fn boot_watch_ends_when_the_player_leaves_the_spawn_area() {
+    let start = Instant::now();
+    let mut guard = LandingGuard::holding(SPOT, 0.0, start, SPAWN_LANDING_HOLD);
+    assert_eq!(guard.step_at(SPOT, Some(65.8), start), LandingAction::Wait);
+    let elsewhere = [SPOT[0] + 30.0, SPOT[1], SPOT[2] - 15.0];
+    assert_eq!(
+        guard.step_at(elsewhere, None, start + Duration::from_secs(10)),
+        LandingAction::Done
+    );
+    assert_eq!(guard.put_backs, 0);
+}
+
+#[test]
 fn the_spawn_guard_gives_up_when_still_falling_at_the_end() {
     let t0 = Instant::now();
     let mut g = LandingGuard::holding(SPOT, 0.0, t0, SPAWN_LANDING_HOLD);
