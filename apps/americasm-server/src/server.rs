@@ -9484,17 +9484,12 @@ impl Server {
 
     fn exit_player_vehicle(&mut self, client_id: PlayerId, now: Instant) {
         let prev_seat = self.entity_authority.player_seat(client_id);
-        let prev_seat_veh = prev_seat.and_then(|(net_id, seat_idx)| {
-            let infinity = self.config.onesync_population_mode == OneSyncPopulationMode::Infinity;
-            let has_passenger = seat_idx == 0
-                && self.entity_authority.vehicle(net_id).is_some_and(|v| {
-                    v.owner == client_id
-                        && v.seat_occupants
-                            .iter()
-                            .any(|&(_, pid)| pid != client_id && pid.is_valid())
-                });
-            (infinity || has_passenger).then_some(net_id)
-        });
+        let prev_seat_veh =
+            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
+                prev_seat.map(|(net_id, _)| net_id)
+            } else {
+                None
+            };
         if let Some(prev_veh_id) = prev_seat_veh {
             let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
                 .clients
