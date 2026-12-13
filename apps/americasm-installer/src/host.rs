@@ -759,7 +759,9 @@ fn is_helper_program(file_name: &str) -> bool {
 fn guess_host(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(u64, PathBuf)> = None;
     for path in programs_in(target_dir) {
-        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES) else {
+        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES)
+            .filter(|bytes| !is_americasm_program(bytes))
+        else {
             continue;
         };
         let renders = imported_libraries(&bytes)
@@ -1122,13 +1124,60 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let fake_launcher = b"MZ\0LARP_DATA_DIR\0LARP_MODS_DIR\0LARP_FRAME_RATE\0\
-            LARP_RT\0LARP_SUBRENDER_WORKERS\0AMERICASM_DATA_DIR\0";
-        std::fs::write(dir.join("AmericasM.exe"), fake_launcher).unwrap();
+        // Use a non-helper filename (`custom-app.exe`) and >= MIN_HOST_VARIABLES `LARP_*` vars
+        // with `LARP_DATA_DIR` + `LARP_CACHE_DIR` so ONLY `is_americasm_program` blocks it (P2-8).
+        let base_host = program("LARP", 40, true);
+        let mut own = base_host.clone();
+        own.extend_from_slice(b"AMERICASM_DATA_DIR");
+        let exe_path = dir.join("custom-app.exe");
+        std::fs::write(&exe_path, &own).unwrap();
         assert!(
             detect_by_content(&dir).is_none(),
-            "AmericasM.exe embedding LARP_* env names must never be detected as a host"
+            "renamed AmericasM binary embedding AMERICASM_DATA_DIR must never be detected as a host"
         );
+        // Without AMERICASM_DATA_DIR, the exact same binary & filename IS detected as a host.
+        std::fs::write(&exe_path, &base_host).unwrap();
+        assert_eq!(
+            detect_by_content(&dir).map(|h| h.exe),
+            Some(exe_path.clone()),
+            "proves the guard—not filename or variable count—rejected the AmericasM binary"
+        );
+
+        // Also verify `guess_host` rejects a D3D12-importing binary carrying `AMERICASM_DATA_DIR`.
+        let mut pe = vec![0u8; 0x300];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader = 0xF0
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+ magic
+        // DataDirectory[1] (Import Table) at opt + 0x70 + 8 = opt + 0x78: RVA = 0x200, Size = 0x28
+        pe[opt + 0x78..opt + 0x7c].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 0x7c..opt + 0x80].copy_from_slice(&0x28u32.to_le_bytes());
+        // Section header at 0x98 + 0xF0 = 0x188: VSize=0x100, VAddr=0x200, RawSize=0x100, RawPtr=0x200
+        let sec = opt + 0xF0;
+        pe[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Import descriptor at 0x200: Name RVA = 0x230 ("d3d12.dll\0")
+        pe[0x20c..0x210].copy_from_slice(&0x230u32.to_le_bytes());
+        pe[0x230..0x23a].copy_from_slice(b"d3d12.dll\0");
+
+        let guess_dir = dir.join("guess");
+        std::fs::create_dir_all(&guess_dir).unwrap();
+        let guess_exe = guess_dir.join("custom-app.exe");
+        let mut own_pe = pe.clone();
+        own_pe.extend_from_slice(b"AMERICASM_DATA_DIR");
+        std::fs::write(&guess_exe, &own_pe).unwrap();
+        assert!(
+            guess_host(&guess_dir).is_none(),
+            "guess_host must reject AmericasM binaries importing d3d12.dll"
+        );
+        std::fs::write(&guess_exe, &pe).unwrap();
+        assert_eq!(guess_host(&guess_dir).map(|h| h.exe), Some(guess_exe));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

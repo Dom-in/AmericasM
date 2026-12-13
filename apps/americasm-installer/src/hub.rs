@@ -66,6 +66,11 @@ pub struct HubServerEntry {
     pub ping_ms: Option<u32>,
     pub online: Option<bool>,
     pub players: Option<(u16, u16)>,
+    pub icon_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub description: Option<String>,
+    pub website: Option<String>,
+    pub discord: Option<String>,
 }
 
 impl HubServerEntry {
@@ -487,6 +492,9 @@ pub fn filter_hub_servers(
                 || e.profile.to_ascii_lowercase().contains(&q)
                 || e.gamemode.to_lowercase().contains(&q)
                 || e.tags.iter().any(|tag| tag.to_lowercase().contains(&q))
+                || e.description
+                    .as_deref()
+                    .is_some_and(|desc| desc.to_lowercase().contains(&q))
         })
         .cloned()
         .collect();

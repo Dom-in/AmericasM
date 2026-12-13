@@ -435,6 +435,11 @@ pub fn friendly_error(message: &str) -> FriendlyError {
             title: "VODKA needs its runtimes",
             hint: "Open vodka-launcher.exe once and install the runtimes (or run scripts\\get-runtimes.ps1), then try again.",
         }
+    } else if has(&["hyperport runtimes missing"]) {
+        FriendlyError {
+            title: "Hyperport needs its runtimes",
+            hint: "Install the D3D12 runtime beside hyperport.exe (D3D12\\D3D12Core.dll) via the host launcher, then try again.",
+        }
     } else if has(&[
         "missing required americasm.asi",
         "missing detached signature",
