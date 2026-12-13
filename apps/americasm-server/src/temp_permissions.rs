@@ -804,6 +804,29 @@ impl TempPermissionManager {
         self.effective_role_at(subject, base_permanent_role, now_unix_secs) >= required_role
     }
 
+    /// Returns `true` if `ace` contains an explicit `deny` rule for `subject` (or any linked
+    /// canonical alias) matching `object`. Explicit ACE `deny` ALWAYS overrides both temporary
+    /// permission grants AND temporary role elevation.
+    pub fn is_explicitly_denied(&self, subject: &str, ace: &AceEngine, object: &str) -> bool {
+        let Ok(norm_obj) = normalize_ace_token(object) else {
+            return false;
+        };
+        let Ok(canon) = self.resolve_canonical_id(subject) else {
+            return false;
+        };
+        let mut linked_ids: BTreeSet<String> = BTreeSet::new();
+        linked_ids.insert(subject.trim().to_ascii_lowercase());
+        linked_ids.insert(canon.clone());
+        for alias_key in self.identity_aliases.keys() {
+            if self.resolve_normalized(alias_key) == canon {
+                linked_ids.insert(alias_key.clone());
+            }
+        }
+        linked_ids
+            .iter()
+            .any(|id| is_explicitly_denied_in_ace(ace, id, &norm_obj))
+    }
+
     /// Execution-time recheck for a specific ACE/admin permission object at `now_unix_secs`.
     ///
     /// Precedence (fail-closed):

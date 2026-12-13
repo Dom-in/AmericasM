@@ -96,6 +96,52 @@ pub fn is_permanent_only_governance_route(method: &str, path: &str) -> bool {
     )
 }
 
+/// Ban duration threshold (`30 days`) at or above which timed bans are gated as `ban_permanent`.
+pub const LONG_BAN_APPROVAL_THRESHOLD_MINUTES: u64 = 43_200;
+
+/// Returns `true` if `action` is a Superadmin-only F18 action requiring permanent `Superadmin` rank.
+pub fn is_superadmin_approval_action(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "console_command"
+            | "console"
+            | "modify_approval_policy"
+            | "approval_policy"
+            | "modify_admin_account"
+            | "admin_account"
+            | "modify_permissions"
+            | "permissions"
+    )
+}
+
+/// Returns `true` if a proposal parameter key represents a secret/credential whose value MUST
+/// unconditionally serialize as `"[REDACTED]"` (except safe hash/ref metadata suffixes).
+pub fn is_sensitive_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    const SAFE_SUFFIXES: &[&str] = &[
+        "_blake3", "_hash", "_sha256", "_ref", "_fp", "_id", "_digest",
+    ];
+    if SAFE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return false;
+    }
+    const SENSITIVE_PARTS: &[&str] = &[
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "webhook",
+        "credential",
+        "authorization",
+        "cookie",
+        "session",
+        "private_key",
+        "bearer",
+    ];
+    SENSITIVE_PARTS.iter().any(|p| lower.contains(p))
+}
+
 /// Maps a privileged WebPanel mutation route to its canonical F18 dual-approval action name.
 pub fn required_approval_action_for_route(
     method: &str,
@@ -107,9 +153,10 @@ pub fn required_approval_action_for_route(
     }
     match path {
         "/api/ban" => {
-            // Permanent bans (no positive finite `minutes`) map to `ban_permanent`.
-            let has_finite_duration = parse_json_u64(body, "minutes").is_some_and(|m| m > 0);
-            if has_finite_duration {
+            // Permanent bans (no finite `minutes` OR duration >= 30 days) map to `ban_permanent`.
+            let short_timed = parse_json_u64(body, "minutes")
+                .is_some_and(|m| m > 0 && m < LONG_BAN_APPROVAL_THRESHOLD_MINUTES);
+            if short_timed {
                 None
             } else {
                 Some("ban_permanent")
@@ -122,6 +169,15 @@ pub fn required_approval_action_for_route(
         | "/api/whitelist/applications/config"
         | "/api/whitelist/applications/delete"
         | "/api/whitelist/applications/purge" => Some("modify_whitelist"),
+        "/api/whitelist/applications/review" => {
+            let admits = parse_json_str(body, "decision").is_some_and(|d| {
+                matches!(
+                    d.trim().to_ascii_lowercase().as_str(),
+                    "accept" | "accepted" | "approve" | "approved"
+                )
+            });
+            admits.then_some("modify_whitelist")
+        }
         "/api/switches"
         | "/api/world"
         | "/api/preset"
@@ -366,10 +422,15 @@ impl PanelProposal {
             .params
             .iter()
             .map(|(k, v)| {
+                let safe_val = if is_sensitive_param_key(k) {
+                    "[REDACTED]".to_owned()
+                } else {
+                    redact_secrets(v)
+                };
                 format!(
                     r#""{}":"{}""#,
                     escape_json_str(k),
-                    escape_json_str(&redact_secrets(v))
+                    escape_json_str(&safe_val)
                 )
             })
             .collect();
@@ -2522,9 +2583,10 @@ fn normalize_action(raw: &str) -> Result<String, &'static str> {
 
 fn required_approver_role_for_action(action: &str) -> AdminRole {
     match action {
-        "modify_approval_policy" | "modify_admin_account" | "modify_permissions" => {
-            AdminRole::Superadmin
-        }
+        "modify_approval_policy"
+        | "modify_admin_account"
+        | "modify_permissions"
+        | "console_command" => AdminRole::Superadmin,
         "ban_permanent" | "unban" | "mass_kick" => AdminRole::Moderator,
         _ => AdminRole::Admin,
     }

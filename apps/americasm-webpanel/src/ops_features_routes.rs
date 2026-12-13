@@ -11,7 +11,7 @@ use crate::audit::AuditBuffer;
 use crate::auth::{AdminIdentity, AdminRole};
 use crate::http::{
     build_json_response, escape_json_str, is_valid_resource_name, parse_json_str, parse_json_u64,
-    upstream_http_request,
+    upstream_http_request_with_headers,
 };
 use crate::{DEFAULT_API_PORT, WebPanelConfig};
 
@@ -48,35 +48,72 @@ pub fn handle_ops_api(
     query: Option<&str>,
     body: &str,
 ) -> Option<Vec<u8>> {
+    handle_ops_api_with_headers(config, audit, identity, method, path, query, body, &[])
+}
+
+/// Same as [`handle_ops_api`] while forwarding delegated `X-AmericasM-*` headers upstream.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_ops_api_with_headers(
+    config: &WebPanelConfig,
+    audit: &mut AuditBuffer,
+    identity: &AdminIdentity,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+) -> Option<Vec<u8>> {
     match (method, path) {
         ("GET", "/api/ops/resource-config") => {
-            Some(handle_get_resource_config(config, query))
+            Some(handle_get_resource_config(config, query, extra_headers))
         }
         ("GET", "/api/ops/resource-config/history") => {
-            Some(handle_get_resource_config_history(config, query))
+            Some(handle_get_resource_config_history(config, query, extra_headers))
         }
-        ("POST", "/api/ops/resource-config/apply") => {
-            Some(handle_post_resource_config_apply(config, audit, identity, body))
+        ("POST", "/api/ops/resource-config/apply") => Some(handle_post_resource_config_apply(
+            config,
+            audit,
+            identity,
+            body,
+            extra_headers,
+        )),
+        ("POST", "/api/ops/resource-config/reset") => Some(handle_post_resource_config_reset(
+            config,
+            audit,
+            identity,
+            body,
+            extra_headers,
+        )),
+        ("POST", "/api/ops/resource-config/rollback") => Some(
+            handle_post_resource_config_rollback(config, audit, identity, body, extra_headers),
+        ),
+        ("GET", "/api/ops/webhooks") => Some(handle_get_webhooks(config, query, extra_headers)),
+        ("GET", "/api/ops/webhooks/detail") => {
+            Some(handle_get_webhook_detail(config, query, extra_headers))
         }
-        ("POST", "/api/ops/resource-config/reset") => {
-            Some(handle_post_resource_config_reset(config, audit, identity, body))
-        }
-        ("POST", "/api/ops/resource-config/rollback") => {
-            Some(handle_post_resource_config_rollback(config, audit, identity, body))
-        }
-        ("GET", "/api/ops/webhooks") => Some(handle_get_webhooks(config, query)),
-        ("GET", "/api/ops/webhooks/detail") => Some(handle_get_webhook_detail(config, query)),
-        ("POST", "/api/ops/webhooks/retry") => {
-            Some(handle_post_webhook_retry(config, audit, identity, body))
-        }
-        ("POST", "/api/ops/webhooks/cancel") => {
-            Some(handle_post_webhook_cancel(config, audit, identity, body))
-        }
+        ("POST", "/api/ops/webhooks/retry") => Some(handle_post_webhook_retry(
+            config,
+            audit,
+            identity,
+            body,
+            extra_headers,
+        )),
+        ("POST", "/api/ops/webhooks/cancel") => Some(handle_post_webhook_cancel(
+            config,
+            audit,
+            identity,
+            body,
+            extra_headers,
+        )),
         _ => None,
     }
 }
 
-fn handle_get_resource_config(config: &WebPanelConfig, query: Option<&str>) -> Vec<u8> {
+fn handle_get_resource_config(
+    config: &WebPanelConfig,
+    query: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let upstream_path = match query.and_then(|q| parse_query_param(q, "resource")) {
         Some(res) => {
             if !is_valid_resource_name(&res) {
@@ -86,10 +123,14 @@ fn handle_get_resource_config(config: &WebPanelConfig, query: Option<&str>) -> V
         }
         None => "/v1/ops/resource-config".to_owned(),
     };
-    proxy_ops(config, "GET", &upstream_path, None)
+    proxy_ops(config, "GET", &upstream_path, None, extra_headers)
 }
 
-fn handle_get_resource_config_history(config: &WebPanelConfig, query: Option<&str>) -> Vec<u8> {
+fn handle_get_resource_config_history(
+    config: &WebPanelConfig,
+    query: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let Some(res) = query
         .and_then(|q| parse_query_param(q, "resource"))
         .filter(|s| is_valid_resource_name(s))
@@ -101,7 +142,7 @@ fn handle_get_resource_config_history(config: &WebPanelConfig, query: Option<&st
         .unwrap_or(50)
         .clamp(1, 200);
     let upstream_path = format!("/v1/ops/resource-config/history?resource={res}&limit={limit}");
-    proxy_ops(config, "GET", &upstream_path, None)
+    proxy_ops(config, "GET", &upstream_path, None, extra_headers)
 }
 
 fn handle_post_resource_config_apply(
@@ -109,6 +150,7 @@ fn handle_post_resource_config_apply(
     audit: &mut AuditBuffer,
     identity: &AdminIdentity,
     body: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
     let Some(res) = parse_json_str(body, "resource").filter(|s| is_valid_resource_name(s)) else {
         return build_json_response(400, r#"{"error":"missing or invalid resource name"}"#);
@@ -129,7 +171,13 @@ fn handle_post_resource_config_apply(
         escape_json_str(&reason),
         values_obj,
     );
-    let resp = proxy_ops(config, "POST", "/v1/ops/resource-config/apply", Some(&payload));
+    let resp = proxy_ops(
+        config,
+        "POST",
+        "/v1/ops/resource-config/apply",
+        Some(&payload),
+        extra_headers,
+    );
     // Audit summary intentionally omits raw values so sensitive fields never appear in audit logs.
     audit.record_as(
         &identity.username,
@@ -146,6 +194,7 @@ fn handle_post_resource_config_reset(
     audit: &mut AuditBuffer,
     identity: &AdminIdentity,
     body: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
     let Some(res) = parse_json_str(body, "resource").filter(|s| is_valid_resource_name(s)) else {
         return build_json_response(400, r#"{"error":"missing or invalid resource name"}"#);
@@ -162,7 +211,13 @@ fn handle_post_resource_config_reset(
         identity.role.as_str(),
         escape_json_str(&reason),
     );
-    let resp = proxy_ops(config, "POST", "/v1/ops/resource-config/reset", Some(&payload));
+    let resp = proxy_ops(
+        config,
+        "POST",
+        "/v1/ops/resource-config/reset",
+        Some(&payload),
+        extra_headers,
+    );
     audit.record_as(
         &identity.username,
         identity.role.as_str(),
@@ -178,6 +233,7 @@ fn handle_post_resource_config_rollback(
     audit: &mut AuditBuffer,
     identity: &AdminIdentity,
     body: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
     let Some(res) = parse_json_str(body, "resource").filter(|s| is_valid_resource_name(s)) else {
         return build_json_response(400, r#"{"error":"missing or invalid resource name"}"#);
@@ -203,6 +259,7 @@ fn handle_post_resource_config_rollback(
         "POST",
         "/v1/ops/resource-config/rollback",
         Some(&payload),
+        extra_headers,
     );
     audit.record_as(
         &identity.username,
@@ -214,7 +271,11 @@ fn handle_post_resource_config_rollback(
     resp
 }
 
-fn handle_get_webhooks(config: &WebPanelConfig, query: Option<&str>) -> Vec<u8> {
+fn handle_get_webhooks(
+    config: &WebPanelConfig,
+    query: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let limit = query
         .and_then(|q| parse_query_u64(q, "limit"))
         .unwrap_or(50)
@@ -231,10 +292,14 @@ fn handle_get_webhooks(config: &WebPanelConfig, query: Option<&str>) -> Vec<u8> 
             return build_json_response(400, r#"{"error":"invalid webhook status filter"}"#);
         }
     }
-    proxy_ops(config, "GET", &upstream_path, None)
+    proxy_ops(config, "GET", &upstream_path, None, extra_headers)
 }
 
-fn handle_get_webhook_detail(config: &WebPanelConfig, query: Option<&str>) -> Vec<u8> {
+fn handle_get_webhook_detail(
+    config: &WebPanelConfig,
+    query: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let Some(id) = query
         .and_then(|q| parse_query_param(q, "id"))
         .filter(|s| is_valid_delivery_id(s))
@@ -242,7 +307,7 @@ fn handle_get_webhook_detail(config: &WebPanelConfig, query: Option<&str>) -> Ve
         return build_json_response(400, r#"{"error":"missing or invalid delivery id"}"#);
     };
     let upstream_path = format!("/v1/ops/webhooks/detail?id={id}");
-    proxy_ops(config, "GET", &upstream_path, None)
+    proxy_ops(config, "GET", &upstream_path, None, extra_headers)
 }
 
 fn handle_post_webhook_retry(
@@ -250,6 +315,7 @@ fn handle_post_webhook_retry(
     audit: &mut AuditBuffer,
     identity: &AdminIdentity,
     body: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
     let Some(id) = parse_json_str(body, "delivery_id").filter(|s| is_valid_delivery_id(s)) else {
         return build_json_response(400, r#"{"error":"missing or invalid delivery_id"}"#);
@@ -264,7 +330,13 @@ fn handle_post_webhook_retry(
         identity.role.as_str(),
         ttl_part,
     );
-    let resp = proxy_ops(config, "POST", "/v1/ops/webhooks/retry", Some(&payload));
+    let resp = proxy_ops(
+        config,
+        "POST",
+        "/v1/ops/webhooks/retry",
+        Some(&payload),
+        extra_headers,
+    );
     audit.record_as(
         &identity.username,
         identity.role.as_str(),
@@ -280,6 +352,7 @@ fn handle_post_webhook_cancel(
     audit: &mut AuditBuffer,
     identity: &AdminIdentity,
     body: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
     let Some(id) = parse_json_str(body, "delivery_id").filter(|s| is_valid_delivery_id(s)) else {
         return build_json_response(400, r#"{"error":"missing or invalid delivery_id"}"#);
@@ -290,7 +363,13 @@ fn handle_post_webhook_cancel(
         escape_json_str(&identity.username),
         identity.role.as_str(),
     );
-    let resp = proxy_ops(config, "POST", "/v1/ops/webhooks/cancel", Some(&payload));
+    let resp = proxy_ops(
+        config,
+        "POST",
+        "/v1/ops/webhooks/cancel",
+        Some(&payload),
+        extra_headers,
+    );
     audit.record_as(
         &identity.username,
         identity.role.as_str(),
@@ -314,13 +393,15 @@ fn proxy_ops(
     method: &str,
     upstream_path: &str,
     body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
-    match upstream_http_request(
+    match upstream_http_request_with_headers(
         &config.api_url,
         DEFAULT_API_PORT,
         method,
         upstream_path,
         Some(&config.api_token),
+        extra_headers,
         body,
     ) {
         Ok((status, resp_body)) => {

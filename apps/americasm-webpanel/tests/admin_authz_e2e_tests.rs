@@ -665,3 +665,298 @@ fn webpanel_proxies_f18_and_f20_to_authoritative_upstream_with_actor_headers() {
     // Raw cookie token must NEVER be leaked in X-AmericasM-Session!
     assert!(!kick_call.2.contains("cta_session="));
 }
+
+#[test]
+fn sec_high_05_06_07_08_and_low_03_webpanel_hardening_e2e() {
+    let seen_headers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_policy = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let seen_bg = Arc::clone(&seen_headers);
+    let fail_pol_bg = Arc::clone(&fail_policy);
+
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (hdrs, _) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                    let mut parts = hdrs.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    seen_bg
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), hdrs.to_owned()));
+
+                    let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                        ("GET", "/v1/approvals/policy") => {
+                            if fail_pol_bg.load(Ordering::Relaxed) {
+                                (503, r#"{"error":"upstream overloaded"}"#.to_owned())
+                            } else {
+                                (404, r#"{"error":"not found"}"#.to_owned())
+                            }
+                        }
+                        ("POST", "/v1/approvals/propose")
+                        | ("POST", "/v1/approvals/approve")
+                        | ("POST", "/v1/approvals/execute")
+                        | ("GET", "/v1/approvals")
+                        | ("POST", "/v1/approvals/policy")
+                        | ("POST", "/v1/temp-permissions/check") => {
+                            (404, r#"{"error":"not found"}"#.to_owned())
+                        }
+                        _ => (200, r#"{"ok":true}"#.to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut cfg = WebPanelConfig::new(format!("http://{addr}"), "upstream-secret-token");
+    cfg.bind = "127.0.0.1:0".to_owned();
+    cfg.admin_accounts = vec![
+        ("owner2".to_owned(), AdminRole::Superadmin, "owner2-secret-token-123456".to_owned()),
+        ("alice".to_owned(), AdminRole::Admin, "alice-secret-token-123456".to_owned()),
+        ("bob".to_owned(), AdminRole::Admin, "bob-secret-token-123456".to_owned()),
+        ("mod1".to_owned(), AdminRole::Moderator, "mod1-secret-token-123456".to_owned()),
+    ];
+    let mut panel = WebPanelServer::bind(cfg).unwrap();
+    panel.set_clock_override(Some(1_700_000_000));
+
+    // SEC-LOW-03: Login with X-Forwarded-Proto: https MUST set `; Secure` on Set-Cookie!
+    let host = panel.local_addr().to_string();
+    let https_login_body = r#"{"username":"owner","token":"upstream-secret-token"}"#;
+    let raw_https_login = format!(
+        "POST /api/login HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{https_login_body}",
+        https_login_body.len()
+    );
+    let resp_https = String::from_utf8(panel.dispatch_in_process(
+        raw_https_login.as_bytes(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Instant::now(),
+    ))
+    .unwrap();
+    assert!(
+        resp_https.contains("; Secure"),
+        "SEC-LOW-03: HTTPS proxied login must set Secure cookie attribute: {resp_https}"
+    );
+    let owner_cookie = format!("Cookie: {}", extract_set_cookie_session(&resp_https));
+
+    // Login alice, owner2, mod1 over plain loopback HTTP (must NOT set `; Secure`).
+    let (_, hdr_a, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"alice","token":"alice-secret-token-123456"}"#,
+    );
+    assert!(!hdr_a.contains("; Secure"), "plain HTTP loopback must not force Secure cookie");
+    let alice_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_a));
+
+    let (_, hdr_o2, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"owner2","token":"owner2-secret-token-123456"}"#,
+    );
+    let owner2_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_o2));
+
+    let (_, hdr_m, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"mod1","token":"mod1-secret-token-123456"}"#,
+    );
+    let mod_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_m));
+
+    // SEC-HIGH-07: Feature routes & /api/announce & /api/world MUST forward X-AmericasM-* headers (incl. Cred-Fp on cookie sessions)!
+    let _ = req_panel(
+        &mut panel,
+        "POST",
+        "/api/announce",
+        Some(&alice_cookie),
+        r#"{"message":"hello"}"#,
+    );
+    let _ = req_panel(
+        &mut panel,
+        "POST",
+        "/api/whitelist/applications/config",
+        Some(&alice_cookie),
+        r#"{"enabled":true}"#,
+    );
+    let _ = req_panel(
+        &mut panel,
+        "POST",
+        "/api/rules/config",
+        Some(&alice_cookie),
+        r#"{"enabled":true}"#,
+    );
+    let _ = req_panel(
+        &mut panel,
+        "POST",
+        "/api/ops/resource-config/apply",
+        Some(&alice_cookie),
+        r#"{"resource":"americasm-economy","values":{"starting_cash":500}}"#,
+    );
+
+    // Enable F18 dual control locally.
+    let (st, _, b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/policy",
+        Some(&owner_cookie),
+        r#"{"enabled":true,"reason":"hardening"}"#,
+    );
+    assert_eq!(st, 200, "enable policy failed: {b}");
+
+    // SEC-HIGH-05: Tier-3 Admin MUST NOT be able to propose `console_command`!
+    let (st, _, b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/propose",
+        Some(&alice_cookie),
+        r#"{"action":"console_command","target":"server","reason":"escalate","params":{"command":"add_ace x y allow"}}"#,
+    );
+    assert_eq!(st, 403, "SEC-HIGH-05: Admin must NOT propose console_command: {b}");
+
+    // SEC-HIGH-06: Long ban (minutes=525600) and whitelist review accept MUST be gated with 409!
+    let (st, _, b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/ban",
+        Some(&alice_cookie),
+        r#"{"player_id":9,"reason":"1y","minutes":525600}"#,
+    );
+    assert_eq!(st, 409, "SEC-HIGH-06: 1-year ban must be gated on WebPanel: {b}");
+
+    let (st, _, b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/whitelist/applications/review",
+        Some(&alice_cookie),
+        r#"{"application_id":"app_1","decision":"accept","note":"ok"}"#,
+    );
+    assert_eq!(st, 409, "SEC-HIGH-06: whitelist review accept must be gated on WebPanel: {b}");
+
+    // SEC-HIGH-08: Propose ModifyAdminAccount with plaintext token -> Moderator MUST NOT see plaintext token in GET /api/approvals,
+    // AND second Superadmin approval + execute MUST actually create the account!
+    let secret_new_tok = "brand-new-admin-secret-token-xyz-987654";
+    let (st, _, prop_b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/propose",
+        Some(&owner_cookie),
+        &format!(
+            r#"{{"action":"modify_admin_account","target":"charlie","reason":"new staff","params":{{"op":"upsert","username":"charlie","role":"admin","token":"{secret_new_tok}"}}}}"#
+        ),
+    );
+    assert_eq!(st, 202, "SEC-HIGH-08: propose modify_admin_account failed: {prop_b}");
+    assert!(!prop_b.contains(secret_new_tok), "SEC-HIGH-08: propose response leaked plaintext token: {prop_b}");
+
+    let (st, _, list_b) = req_panel(&mut panel, "GET", "/api/approvals", Some(&mod_cookie), "");
+    assert_eq!(st, 200);
+    assert!(
+        !list_b.contains(secret_new_tok),
+        "SEC-HIGH-08: Moderator saw plaintext admin token in GET /api/approvals: {list_b}"
+    );
+
+    let extract_str = |json: &str, key: &str| -> String {
+        let pat = format!(r#""{key}":""#);
+        let idx = json.find(&pat).unwrap() + pat.len();
+        json[idx..].split('"').next().unwrap().to_owned()
+    };
+    let prop_id = extract_str(&prop_b, "proposal_id");
+    let prop_hash = extract_str(&prop_b, "proposal_hash");
+    let (st, _, app_b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/approve",
+        Some(&owner2_cookie),
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{prop_hash}","note":"approved"}}"#),
+    );
+    assert_eq!(st, 200, "owner2 approve failed: {app_b}");
+
+    let (st, _, exec_b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/execute",
+        Some(&owner_cookie),
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{prop_hash}"}}"#),
+    );
+    assert_eq!(st, 200, "SEC-HIGH-08: approved modify_admin_account execute failed: {exec_b}");
+    assert!(!exec_b.contains(secret_new_tok), "SEC-HIGH-08: execute response leaked plaintext token: {exec_b}");
+
+    // Verify charlie can now actually log in with `secret_new_tok`!
+    let (st, _, login_c) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        &format!(r#"{{"username":"charlie","token":"{secret_new_tok}"}}"#),
+    );
+    assert_eq!(st, 200, "SEC-HIGH-08: newly created admin charlie must log in cleanly: {login_c}");
+
+    // SEC-HIGH-06: Upstream 503 / failure on `/v1/approvals/policy` MUST FAIL CLOSED on local `POST /api/admins`!
+    fail_policy.store(true, Ordering::Relaxed);
+    let (st, _, fail_b) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/admins",
+        Some(&owner_cookie),
+        r#"{"username":"sneaky","role":"superadmin","token":"sneaky-token-1234567890"}"#,
+    );
+    assert!(
+        st == 409 || st == 503,
+        "SEC-HIGH-06: upstream policy outage must FAIL CLOSED on /api/admins (got {st}): {fail_b}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = bg.join();
+
+    // Verify SEC-HIGH-07 forwarded headers on ALL checked routes!
+    let calls = seen_headers.lock().unwrap();
+    for expected_path in [
+        "/v1/announce",
+        "/v1/whitelist/applications/config",
+        "/v1/rules/config",
+        "/v1/ops/resource-config/apply",
+    ] {
+        let hit = calls
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == expected_path)
+            .unwrap_or_else(|| panic!("missing upstream POST {expected_path}"));
+        assert!(
+            hit.2.contains("X-AmericasM-Actor: alice"),
+            "SEC-HIGH-07: missing X-AmericasM-Actor on {expected_path}: {}",
+            hit.2
+        );
+        assert!(
+            hit.2.contains("X-AmericasM-Interface: webpanel"),
+            "SEC-HIGH-07: missing X-AmericasM-Interface on {expected_path}: {}",
+            hit.2
+        );
+        assert!(
+            hit.2.contains("X-AmericasM-Cred-Fp: "),
+            "SEC-HIGH-07: missing X-AmericasM-Cred-Fp on cookie session for {expected_path}: {}",
+            hit.2
+        );
+    }
+}
