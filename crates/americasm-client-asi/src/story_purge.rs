@@ -36,6 +36,8 @@ const UI_FEED_MSG_COUNT_OFF: usize = 0x143c;
 const UI_FEED_ENABLED_MASK_OFF: usize = 0x1454;
 /// The pending message list (`[mgr+0x1440]`, `count` entries), as `ProcessQueue` reads it.
 const UI_FEED_PENDING_LIST_OFF: usize = 0x1440;
+/// The feed's type mask as the game last had it (non-zero), before the purge zeroed it.
+static SAVED_FEED_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const FWUI_OBJ_VISIBLE_OFF: usize = 0x154;
 const FWUI_OBJ_PARENT_OFF: usize = 0x70;
 const MAX_CAPTURED_CURRENCY_OBJS: usize = 32;
@@ -478,35 +480,72 @@ extern "C" fn on_ui_feed_before(regs: *mut HookRegs, _user: usize) {
         if wallet_hide_armed_now() && CAPTURED_CURRENCY_DIRTY.swap(false, Ordering::AcqRel) {
             unsafe { hide_captured_currency_widgets() };
         }
-        if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_STORY_HUD.load(Ordering::Relaxed) {
+        let feed_mgr = unsafe { (*regs).rcx } as usize;
+        if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&feed_mgr) {
             return;
         }
-        let feed_mgr = unsafe { (*regs).rcx } as usize;
-        if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&feed_mgr) {
-            let count_addr = feed_mgr + UI_FEED_MSG_COUNT_OFF;
-            // Our own notifications (native_notify.rs) stay: the pending list keeps only them,
-            // and the type mask is left as the game set it so they are processed.
-            if crate::native_notify::has_own_ids() {
-                // SAFETY: the feed manager's pending count and list, on the feed's thread.
-                let kept = unsafe {
-                    crate::native_notify::keep_own_pending(
-                        count_addr,
-                        feed_mgr + UI_FEED_PENDING_LIST_OFF,
-                    )
-                };
-                if kept > 0 {
-                    return;
-                }
-            }
-            if is_writable_range(count_addr, 4) {
-                unsafe { std::ptr::write_unaligned(count_addr as *mut u32, 0) };
-            }
-            let mask_addr = feed_mgr + UI_FEED_ENABLED_MASK_OFF;
-            if is_writable_range(mask_addr, 4) {
-                unsafe { std::ptr::write_unaligned(mask_addr as *mut u32, 0) };
-            }
+        let count_addr = feed_mgr + UI_FEED_MSG_COUNT_OFF;
+        let list_addr = feed_mgr + UI_FEED_PENDING_LIST_OFF;
+        let mask_addr = feed_mgr + UI_FEED_ENABLED_MASK_OFF;
+        let purging =
+            PURGE_ACTIVE.load(Ordering::Relaxed) && DISABLE_STORY_HUD.load(Ordering::Relaxed);
+        if crate::native_notify::trace_wanted() {
+            // SAFETY: the feed manager's fields, on the feed's thread.
+            unsafe {
+                crate::native_notify::trace_feed_frame(
+                    "before", count_addr, list_addr, mask_addr, !purging,
+                )
+            };
+        }
+        if !purging {
+            return;
+        }
+        // The game's type mask, remembered before it is first zeroed below.
+        if let Some(mask) = read_u32(mask_addr)
+            && mask != 0
+        {
+            SAVED_FEED_MASK.store(mask, Ordering::Relaxed);
+        }
+        // Our own notifications (native_notify.rs) stay: the pending list keeps only them, and
+        // the type mask is the game's with their types on (`ProcessQueue` skips a message whose
+        // type bit is clear, and the mask is 0 from the frames before).
+        let mut kept = 0;
+        if crate::native_notify::has_own_ids() {
+            // SAFETY: the feed manager's pending count and list, on the feed's thread.
+            kept = unsafe { crate::native_notify::keep_own_pending(count_addr, list_addr) };
+        }
+        let (count, mask) = if kept > 0 {
+            let saved = SAVED_FEED_MASK.load(Ordering::Relaxed);
+            (None, crate::native_notify::own_feed_mask(saved))
+        } else {
+            (Some(0), 0)
+        };
+        if let Some(count) = count
+            && is_writable_range(count_addr, 4)
+        {
+            unsafe { std::ptr::write_unaligned(count_addr as *mut u32, count) };
+        }
+        if is_writable_range(mask_addr, 4) {
+            unsafe { std::ptr::write_unaligned(mask_addr as *mut u32, mask) };
+        }
+        if crate::native_notify::trace_wanted() {
+            // SAFETY: as above.
+            unsafe {
+                crate::native_notify::trace_feed_frame(
+                    "after_purge",
+                    count_addr,
+                    list_addr,
+                    mask_addr,
+                    true,
+                )
+            };
         }
     });
+}
+
+fn read_u32(addr: usize) -> Option<u32> {
+    // SAFETY: read only after the range check.
+    is_readable_range(addr, 4).then(|| unsafe { std::ptr::read_unaligned(addr as *const u32) })
 }
 
 unsafe fn hide_captured_currency_widgets() {

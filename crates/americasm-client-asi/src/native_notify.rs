@@ -52,6 +52,8 @@ pub const MAX_POSTS_PER_TICK: usize = 2;
 pub const OWN_ID_RING: usize = 32;
 /// How long a hint shows when the caller gives no time.
 pub const DEFAULT_HINT_MS: u32 = 3000;
+/// How long a ticker line shows unless `AMERICASM_NATIVE_TICKER_SECS` says otherwise.
+pub const DEFAULT_TICKER_SECS: f32 = 5.0;
 /// Hint times are clamped to this range.
 pub const MIN_HINT_MS: u32 = 500;
 pub const MAX_HINT_MS: u32 = 30_000;
@@ -114,8 +116,14 @@ static POSTED_LOGGED: AtomicBool = AtomicBool::new(false);
 static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: Mutex<VecDeque<Pending>> = Mutex::new(VecDeque::new());
 static LAST_HINT: Mutex<Option<(String, Instant, u32)>> = Mutex::new(None);
-/// Seconds written to a ticker (`AMERICASM_NATIVE_TICKER_SECS`), as `f32` bits; 0 = game default.
+/// Seconds written to a ticker ([`ticker_secs`]), as `f32` bits; 0 = game default.
 static TICKER_SECS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `AMERICASM_NATIVE_NOTIFY_TRACE=1`: each post, then the feed's state on its next frames.
+static TRACE_ON: AtomicBool = AtomicBool::new(false);
+/// Traced posts: id, kind, feed frames still to log.
+static TRACED: Mutex<Vec<(u32, PostKind, u8)>> = Mutex::new(Vec::new());
+/// Feed frames logged per traced post.
+const TRACE_FRAMES: u8 = 3;
 
 static OWN_IDS: [AtomicU32; OWN_ID_RING] = [const { AtomicU32::new(0) }; OWN_ID_RING];
 static OWN_CURSOR: AtomicUsize = AtomicUsize::new(0);
@@ -415,22 +423,20 @@ pub unsafe fn install(base: usize, r: &ResolvedNativeNotify) -> Result<(), Strin
         string_set: abs(r.string_set),
     };
     let _ = FNS.set(fns);
-    if let Some(secs) = parse_seconds(
+    let secs = ticker_secs(
         std::env::var("AMERICASM_NATIVE_TICKER_SECS")
             .ok()
             .as_deref(),
-    ) {
-        TICKER_SECS_BITS.store(secs.to_bits(), Ordering::Relaxed);
-    }
+    );
+    TICKER_SECS_BITS.store(secs.to_bits(), Ordering::Relaxed);
+    let trace = std::env::var("AMERICASM_NATIVE_NOTIFY_TRACE").as_deref() == Ok("1");
+    TRACE_ON.store(trace, Ordering::Release);
     READY.store(true, Ordering::Release);
     crate::diag_log::log(
         "native_notify",
         &format!(
-            "ready ticker=0x{:x} hint=0x{:x} post=0x{:x} ticker_secs={}",
-            r.ticker_native,
-            r.hint_native,
-            r.feed_post,
-            f32::from_bits(TICKER_SECS_BITS.load(Ordering::Relaxed))
+            "ready ticker=0x{:x} hint=0x{:x} post=0x{:x} ticker_secs={secs} trace={trace}",
+            r.ticker_native, r.hint_native, r.feed_post,
         ),
     );
     Ok(())
@@ -490,6 +496,18 @@ pub unsafe fn drain_on_script_thread() {
         match id {
             Some(id) => {
                 record_own_id(id);
+                if TRACE_ON.load(Ordering::Acquire) {
+                    crate::diag_log::log(
+                        "native_notify",
+                        &format!("trace post id={id} kind={:?}", item.kind),
+                    );
+                    if let Ok(mut t) = TRACED.lock() {
+                        if t.len() >= OWN_ID_RING {
+                            t.remove(0);
+                        }
+                        t.push((id, item.kind, TRACE_FRAMES));
+                    }
+                }
                 if !POSTED_LOGGED.swap(true, Ordering::AcqRel) {
                     crate::diag_log::log(
                         "native_notify",
@@ -623,6 +641,97 @@ pub unsafe fn keep_own_pending(count_addr: usize, list_addr: usize) -> usize {
     kept
 }
 
+/// The ticker's time from `AMERICASM_NATIVE_TICKER_SECS`: unset or not a number,
+/// [`DEFAULT_TICKER_SECS`]; `0`, the game's own default (nothing written); else 0..=60 s.
+pub fn ticker_secs(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        Some("0") => 0.0,
+        v => parse_seconds(v).unwrap_or(DEFAULT_TICKER_SECS),
+    }
+}
+
+/// The feed's type mask while our messages are pending: the mask the game had (`saved`, from
+/// before the story purge zeroed it) with the ticker's and the hint's types on.
+/// `ProcessQueue` skips a pending message whose type bit is clear.
+pub fn own_feed_mask(saved: u32) -> u32 {
+    saved | (1 << TICKER_MSG_TYPE) | (1 << HINT_MSG_TYPE)
+}
+
+/// Whether trace logging is on and a traced post still wants feed frames.
+pub fn trace_wanted() -> bool {
+    TRACE_ON.load(Ordering::Acquire) && TRACED.try_lock().is_ok_and(|t| !t.is_empty())
+}
+
+/// With `AMERICASM_NATIVE_NOTIFY_TRACE=1`, logs for each traced post whether its message is in
+/// the feed's pending list (and its shown flag `+0x50`), with the list's count and the type mask.
+/// `last` ends the frame (each post is logged on [`TRACE_FRAMES`] frames).
+///
+/// # Safety
+/// The addresses must be the feed manager's count, list and mask fields, on the feed's thread.
+pub unsafe fn trace_feed_frame(
+    stage: &str,
+    count_addr: usize,
+    list_addr: usize,
+    mask_addr: usize,
+    last: bool,
+) {
+    use crate::discovery::is_readable_range;
+    if !TRACE_ON.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut traced) = TRACED.try_lock() else {
+        return;
+    };
+    if traced.is_empty() {
+        return;
+    }
+    let read_u32 = |addr: usize| {
+        // SAFETY: read only after the range check.
+        is_readable_range(addr, 4).then(|| unsafe { std::ptr::read_unaligned(addr as *const u32) })
+    };
+    let count = read_u32(count_addr);
+    let mask = read_u32(mask_addr);
+    let mut pending: Vec<(u32, u8)> = Vec::new();
+    if let Some(n) = count.map(|c| c as usize).filter(|&c| c <= 256)
+        && is_readable_range(list_addr, 8)
+    {
+        // SAFETY: checked above.
+        let list = unsafe { std::ptr::read_unaligned(list_addr as *const usize) };
+        if n > 0 && is_readable_range(list, n * 8) {
+            for i in 0..n {
+                // SAFETY: `n` readable pointers at `list`.
+                let msg = unsafe { std::ptr::read_unaligned((list + i * 8) as *const usize) };
+                if is_readable_range(msg, 0x58) {
+                    // SAFETY: checked above.
+                    let (id, shown) = unsafe {
+                        (
+                            std::ptr::read_unaligned((msg + MSG_ID_OFF) as *const u32),
+                            std::ptr::read_unaligned((msg + 0x50) as *const u8),
+                        )
+                    };
+                    pending.push((id, shown));
+                }
+            }
+        }
+    }
+    for (id, kind, left) in traced.iter_mut() {
+        let entry = pending.iter().find(|(p, _)| p == id);
+        crate::diag_log::log(
+            "native_notify",
+            &format!(
+                "trace feed {stage} id={id} kind={kind:?} pending={} shown={} count={count:?} mask={}",
+                entry.is_some(),
+                entry.map_or(-1, |(_, s)| i32::from(*s)),
+                mask.map_or("?".to_owned(), |m| format!("0x{m:x}")),
+            ),
+        );
+        if last {
+            *left = left.saturating_sub(1);
+        }
+    }
+    traced.retain(|(_, _, left)| *left > 0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +827,20 @@ mod tests {
         bare[4..14].copy_from_slice(&tail[3..13]);
         assert_eq!(handler_hash(&bare), None);
         assert_eq!(hex_bytes(&[0x48, 0x0b]), "48 0b");
+    }
+
+    #[test]
+    fn ticker_time_defaults_and_zero_keeps_the_game_default() {
+        assert_eq!(ticker_secs(None), DEFAULT_TICKER_SECS);
+        assert_eq!(ticker_secs(Some("x")), DEFAULT_TICKER_SECS);
+        assert_eq!(ticker_secs(Some(" 0 ")), 0.0);
+        assert_eq!(ticker_secs(Some("8")), 8.0);
+    }
+
+    #[test]
+    fn own_mask_turns_our_types_on() {
+        assert_eq!(own_feed_mask(0), (1 << 12) | (1 << 4));
+        assert_eq!(own_feed_mask(0b1), (1 << 12) | (1 << 4) | 1);
     }
 
     #[test]
