@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod controls;
+mod controls_lua;
 pub mod convert;
 pub mod sandbox;
 mod settings_tab_lua;
@@ -1225,6 +1227,8 @@ pub struct LuaScriptRuntime {
     event_target: Option<String>,
     /// Optional typed network event registry for F12 schema validation and typed dispatch.
     typed_events: TypedEventRegistry,
+    /// FiveM-style control state behind client `IsControlPressed` and friends.
+    controls: controls_lua::SharedControls,
 }
 
 impl LuaScriptRuntime {
@@ -1240,6 +1244,7 @@ impl LuaScriptRuntime {
             scratch_vms: Vec::new(),
             event_target: None,
             typed_events: TypedEventRegistry::new(),
+            controls: Default::default(),
         }
     }
 
@@ -1781,6 +1786,16 @@ impl LuaScriptRuntime {
             .filter(|k| !k.is_empty())
             .collect();
         br.control_input_suppressed = suppressed;
+    }
+
+    /// One game frame of input for client `IsControlPressed(group, control)` and friends.
+    pub fn feed_control_frame(&self, frame: &controls::ControlFrame) {
+        self.controls.lock_recover().feed(frame);
+    }
+
+    /// Keys and pad inputs of the controls the scripts disabled in their last tick.
+    pub fn control_block_masks(&self, now: std::time::Instant) -> controls::BlockMasks {
+        self.controls.lock_recover().block_masks(now)
     }
 
     /// Returns names of all currently loaded Lua resources.
@@ -7555,13 +7570,16 @@ impl ScriptRuntime for LuaScriptRuntime {
             ..LocalReg::default()
         }));
         let manifest_events = Arc::new(res.manifest.events.clone());
-        if let Err(e) = self.install_bindings(
-            &name,
-            &lua,
-            local_reg.clone(),
-            &watchdog,
-            manifest_events,
-        ) {
+        if let Err(e) = self
+            .install_bindings(
+                &name,
+                &lua,
+                local_reg.clone(),
+                &watchdog,
+                manifest_events,
+            )
+            .and_then(|()| controls_lua::install(&lua, self.side, &self.controls))
+        {
             self.typed_events.unregister_resource(&name);
             return Err(ScriptError::Runtime {
                 resource: name.clone(),
@@ -7753,6 +7771,9 @@ impl ScriptRuntime for LuaScriptRuntime {
     }
 
     fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
+        self.controls
+            .lock_recover()
+            .begin_tick(std::time::Instant::now());
         self.bridge.lock_recover().sync_from_host(host);
         let mut first_err: Option<ScriptError> = None;
         if let Err(err) = self.dispatch_state_bag_changes(host) {

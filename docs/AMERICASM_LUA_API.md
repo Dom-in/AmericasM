@@ -179,6 +179,207 @@ Sets the server `mapname` ServerInfo ConVar reflected in server info and masterl
 SetMapName('Vice City')
 ```
 
+## Controls
+
+FiveM-style input: controls are the GTA/FiveM `INPUT_*` indices (0..360), each mapped to its default keyboard/mouse key and pad button; the full table is [FIVEM_CONTROLS.md](FIVEM_CONTROLS.md). Presses are collected every game frame and shown to scripts per script tick (20 Hz), so a tap between two ticks is still reported once by `IsControlJustPressed`. Input is ignored while chat, the F8 console or a focused NUI owns it. `DisableControlAction` lasts one script tick (call it every tick) and also hides the control's keys and pad buttons from the game; mouse look is not hidden. Groups (the first argument) are accepted and ignored.
+
+### `IsControlJustPressed(groupOrKeyName: integer|string, control: integer?) -> boolean` (`client`)
+
+FiveM form `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `groupOrKeyName` | `integer|string` | Input group (0, 1 or 2; ignored), or a key name for the older one-argument form. |
+| `control` | `integer?` | Control index 0..360 (`38` = E, `51` = E context, `22` = Space). |
+
+```lua
+if IsControlJustPressed(0, 38) then TriggerServerEvent('garage:open') end
+```
+
+### `IsControlPressed(group: integer, control: integer) -> boolean` (`client`)
+
+FiveM-style: true while the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (0, 1 or 2; ignored). |
+| `control` | `integer` | Control index 0..360 (`38` = E, `22` = Space, `24` = left mouse). Unknown ids read false and are logged once. |
+
+```lua
+if IsControlPressed(0, 21) then print('sprinting') end
+```
+
+### `IsControlJustReleased(group: integer, control: integer) -> boolean` (`client`)
+
+True on the script tick after the control was let go (once per release). False while disabled.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+if IsControlJustReleased(0, 38) then print('E let go') end
+```
+
+### `IsControlReleased(group: integer, control: integer) -> boolean` (`client`)
+
+The opposite of `IsControlPressed` (also true while the control is disabled).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+if IsControlReleased(0, 25) then print('not aiming') end
+```
+
+### `IsDisabledControlPressed(group: integer, control: integer) -> boolean` (`client`)
+
+Same as `IsControlPressed`, but also reads controls disabled with `DisableControlAction`. `IsDisabledControlJustPressed`, `IsDisabledControlJustReleased` and `IsDisabledControlReleased` work the same way.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+DisableControlAction(0, 24, true) if IsDisabledControlJustPressed(0, 24) then print('click (game did not shoot)') end
+```
+
+### `IsDisabledControlJustPressed(group: integer, control: integer) -> boolean` (`client`)
+
+Same as `IsControlJustPressed(group, control)`, also for disabled controls.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+if IsDisabledControlJustPressed(0, 200) then CloseMenu() end
+```
+
+### `IsDisabledControlJustReleased(group: integer, control: integer) -> boolean` (`client`)
+
+Same as `IsControlJustReleased`, also for disabled controls.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+if IsDisabledControlJustReleased(0, 44) then print('Q let go') end
+```
+
+### `GetControlNormal(group: integer, control: integer) -> number` (`client`)
+
+Control value: 0 or 1 for buttons; -1..1 on keys for the movement axes (30/31 MOVE_LR/UD, 59, 146, 149, 195, 196, 218, 219, 8, 9). Mouse look and stick axes read 0. 0 while disabled; `GetDisabledControlNormal` reads disabled controls too.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+local strafe = GetControlNormal(0, 30) -- A = -1, D = 1
+```
+
+### `GetDisabledControlNormal(group: integer, control: integer) -> number` (`client`)
+
+Same as `GetControlNormal`, also for disabled controls.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+
+```lua
+local fwd = -GetDisabledControlNormal(0, 31)
+```
+
+### `DisableControlAction(group: integer, control: integer, disableRelated: boolean) -> nil` (`client`)
+
+Disables a control for the current script tick (call it every tick, as in FiveM). Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+| `disableRelated` | `boolean` | Accepted and ignored. |
+
+```lua
+CreateThread(function() while true do DisableControlAction(0, 24, true) Wait(0) end end)
+```
+
+### `EnableControlAction(group: integer, control: integer, enable: boolean) -> nil` (`client`)
+
+Enables a control for the current script tick, also after `DisableAllControlActions` (its keys stay visible to the game). `enable == false` disables it instead.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+| `control` | `integer` | Control index 0..360. |
+| `enable` | `boolean` | Default true. |
+
+```lua
+DisableAllControlActions(0) EnableControlAction(0, 249, true) -- keep push-to-talk
+```
+
+### `DisableAllControlActions(group: integer) -> nil` (`client`)
+
+Disables every control for the current script tick (keys hidden from the game, except Esc: disable 200 explicitly to hide it).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `group` | `integer` | Input group (ignored). |
+
+```lua
+if menuOpen then DisableAllControlActions(0) end
+```
+
+### `IsUsingKeyboard(padIndex: integer) -> boolean` (`client`)
+
+True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (FiveM's idiom for keyboard and mouse).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `padIndex` | `integer` | Pad index (ignored). |
+
+```lua
+local hint = IsUsingKeyboard(2) and '~INPUT_PICKUP~ E' or 'LB'
+```
+
+### `IsInputDisabled(padIndex: integer) -> boolean` (`client`)
+
+Same as `IsUsingKeyboard`: true while keyboard and mouse are in use.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `padIndex` | `integer` | Pad index (ignored). |
+
+```lua
+if IsInputDisabled(2) then print('keyboard') end
+```
+
+### `GetFrameTime() -> number` (`client`)
+
+Seconds between the last two script ticks (scripts run at 20 Hz, so about 0.05): scale per-iteration movement by it.
+
+```lua
+heading = heading + 90.0 * GetFrameTime()
+```
+
+### `GetFrameCount() -> integer` (`client`)
+
+Game frames since the client started reading input.
+
+```lua
+print(GetFrameCount())
+```
+
 ## Database
 
 ### `DbQuery(sql: string, params?: any[]) -> table[]` (`server`)
@@ -431,20 +632,6 @@ Shows the text in the game's own hint box for about 3 seconds. Calling it again 
 ShowHelpText('[E] Open Downtown Clothing Boutique')
 ```
 
-## Input
-
-### `IsControlJustPressed(controlName: string) -> boolean` (`client`)
-
-Returns true on the tick an edge-triggered gameplay control (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) is pressed; suppressed whenever chat, F8 console, or focused NUI is active.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `controlName` | `string` | Control key name (`'E'`, `'G'`, `'L'`, `'Tab'`, `'I'`, `'M'`, `'Alt'`). |
-
-```lua
-if IsControlJustPressed('E') then TriggerServerEvent('garage:open') end
-```
-
 ## KVP
 
 ### `GetResourceKvpString(key: string) -> string|nil` (`shared`)
@@ -568,6 +755,69 @@ Closes a per-resource KVP find handle and releases its slot.
 
 ```lua
 EndFindKvp(h)
+```
+
+## Math
+
+### `GetDistanceBetweenCoords(x1, y1, z1: number, x2, y2, z2: number, useZ: boolean) -> number` (`shared`)
+
+Distance between two points; with `useZ == false` (or nil) height is ignored.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x1, y1, z1` | `number` | First point. |
+| `x2, y2, z2` | `number` | Second point. |
+| `useZ` | `boolean` | Count height. |
+
+```lua
+local d = GetDistanceBetweenCoords(c.x, c.y, c.z, 215.0, -810.0, 30.0, true)
+```
+
+### `Vdist(x1, y1, z1: number, x2, y2, z2: number) -> number` (`shared`)
+
+3D distance between two points.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x1, y1, z1` | `number` | First point. |
+| `x2, y2, z2` | `number` | Second point. |
+
+```lua
+if Vdist(x, y, z, 0.0, 0.0, 70.0) < 5.0 then print('near') end
+```
+
+### `Vdist2(x1, y1, z1: number, x2, y2, z2: number) -> number` (`shared`)
+
+Squared 3D distance (no square root: compare with a squared range).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x1, y1, z1` | `number` | First point. |
+| `x2, y2, z2` | `number` | Second point. |
+
+```lua
+if Vdist2(x, y, z, tx, ty, tz) < 25.0 then print('within 5 m') end
+```
+
+### `GetHeadingFromVector_2d(dx: number, dy: number) -> number` (`shared`)
+
+Heading in degrees (0..360, 0 = north/+Y, counter-clockwise like entity headings) of the direction `(dx, dy)`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dx` | `number` | X delta. |
+| `dy` | `number` | Y delta. |
+
+```lua
+SetEntityHeading(ped, GetHeadingFromVector_2d(tx - c.x, ty - c.y))
+```
+
+### `GetGameTimer() -> integer` (`shared`)
+
+Monotonic milliseconds (integer) since the scripting layer started; use differences for timeouts.
+
+```lua
+local started = GetGameTimer() -- later: if GetGameTimer() - started > 5000 then ... end
 ```
 
 ## NUI
