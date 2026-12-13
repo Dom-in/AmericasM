@@ -1450,7 +1450,9 @@ mod d3d12_backend {
                 )
             };
             sync_cursor_visibility(
-                want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),
+                want_cursor
+                    || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::pad_input::wants_cursor(),
             );
             let do_gpu_upload = upload_rect.is_some();
             if !do_gpu_upload && !comp.tex_in_srv_state {

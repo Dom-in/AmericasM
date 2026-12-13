@@ -252,6 +252,9 @@ pub struct ResolvedExtendedSync {
     // and random outfit fallback `0x0075f0e0` for generic citizens without a fixed default outfit).
     pub world_create_player_sync_req_site: Option<usize>,
     pub ped_gen_random_variation: Option<usize>,
+    /// The pad update's `call [rax+0xb0]` (a reading's `GetGamepadState`), for the mouse on the
+    /// pause map and menu ([`crate::pad_input`]).
+    pub pad_get_gamepad_state_site: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -324,6 +327,7 @@ impl ResolvedExtendedSync {
             script_vm_native_dispatch_site: get(&["script_vm_native_dispatch_site"]),
             world_create_player_sync_req_site: get(&["world_create_player_sync_req_site"]),
             ped_gen_random_variation: get(&["ped_gen_random_variation"]),
+            pad_get_gamepad_state_site: get(&["pad_get_gamepad_state_site"]),
         }
     }
 

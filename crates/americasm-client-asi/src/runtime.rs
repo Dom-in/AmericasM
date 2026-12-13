@@ -2524,6 +2524,19 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             &format!("installed={sens_installed} env_override={sens_env:?}"),
         );
 
+        // The mouse on the pause map and pause menu, through the pad the title reads.
+        if let Some(p) = title.pause_ui.as_ref() {
+            crate::pause_ui::publish_ui_globals(p.g_ui_hud_mgr, p.g_map_mgr);
+        }
+        let pad_detail = match title.extended_sync.pad_get_gamepad_state_site {
+            Some(rva) => match crate::pad_input::install(title.base, rva) {
+                Ok(()) => format!("installed=true site={rva:#x}"),
+                Err(e) => format!("installed=false site={rva:#x} reason={e}"),
+            },
+            None => "installed=false reason=pad_get_gamepad_state_site unresolved".to_owned(),
+        };
+        crate::diag_log::log("pad_mouse_hook", &pad_detail);
+
         // Character Creator front studio camera. Prefer the publish site: it feeds the global
         // rendered frame, so hair and cloth see the Creator camera too. The commit site only
         // changes the viewport copy (hair drew beside the head there).
@@ -3078,6 +3091,7 @@ pub fn mark_detaching() {
     crate::boot_spawn::deactivate_just_no_script();
     crate::stability_hooks::deactivate();
     crate::native_invoker::deactivate_lockfree();
+    crate::pad_input::deactivate();
 }
 
 /// Cleanly disconnects and unhooks all `americasm_hook` trampolines. Called from the overlay
@@ -4534,6 +4548,9 @@ fn run_script_tick_inner(paused: bool) {
             let _ = crate::boot_spawn::BootEngineOps::enable_world_streaming(&mut ops);
         }
     }
+
+    // Which pause screens are up, for the mouse on the pause map and menu.
+    crate::pad_input::sync_from_tick(title.base, title.base + title.resolved.g_blip_pool);
 
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
