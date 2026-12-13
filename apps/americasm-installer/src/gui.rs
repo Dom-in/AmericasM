@@ -536,15 +536,16 @@ pub fn set_launch_pubkey_override(pubkey: Option<&str>) {
     }
 }
 
-/// Before a launch: the files the game will load must match the installed release signatures
-/// (`verify_installed_release`). A mismatch refuses the launch and points to Repair, unless the
-/// developer switch `AMERICASM_ALLOW_UNVERIFIED_LAUNCH=1` is set.
+/// Before a launch: any interrupted update must cleanly recover first, then the files the game
+/// will load must match the installed release signatures (`verify_installed_release`). Unresolved
+/// update recovery or a signature mismatch refuses the launch without destroying recovery state,
+/// unless the developer switch `AMERICASM_ALLOW_UNVERIFIED_LAUNCH=1` is set (which skips only
+/// signature verification, never an unresolved update transaction).
 fn check_installed_files_before_launch(target_dir: &Path) -> Result<()> {
+    americasm_installer::ensure_update_recovered_for(target_dir, "launch")?;
     if americasm_installer::unverified_launch_allowed() {
         return Ok(());
     }
-    // An update cut short is finished or undone first; if that fails, the check below refuses.
-    let _ = americasm_installer::recover_interrupted_update(target_dir);
     let pubkey = resolve_release_pubkey(LAUNCH_PUBKEY_OVERRIDE.get().map(String::as_str))
         .context("invalid Ed25519 release public key")?;
     americasm_installer::verify_installed_release(target_dir, &pubkey).map_err(|e| {
@@ -3635,6 +3636,11 @@ impl SplashState {
                 return;
             }
 
+            if let Err(err) = americasm_installer::ensure_update_recovered_for(&target_dir, "launch")
+            {
+                send(SplashWorkerEvent::Failed(err.to_string()));
+                return;
+            }
             let _ = cleanup_stale_old_files(&target_dir);
             let cfg = read_launcher_config(&target_dir).unwrap_or_default();
             let pubkey_res = resolve_release_pubkey(pubkey_override.as_deref());
@@ -3685,6 +3691,13 @@ impl SplashState {
                     });
                 updated = matches!(res, Ok(true));
                 if let Err((applying, err)) = res {
+                    if target_dir
+                        .join(americasm_installer::UPDATE_JOURNAL_FILENAME)
+                        .exists()
+                    {
+                        send(SplashWorkerEvent::Failed(err));
+                        return;
+                    }
                     if installed_for_offline && !applying {
                         // Offline or the download server is down: nothing was changed, and the
                         // installed version is checked again before it starts.
@@ -6104,6 +6117,49 @@ mod gui_setup_tests {
         assert!(
             matches!(damaged, WizardOutcome::Failed { ref message } if message.contains(ASI_FILENAME)),
             "damaged ASI must fail with artifact name; got {damaged:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f03_launch_check_surfaces_recovery_error_and_preserves_journal() {
+        let target = temp_dir("f03_launch_corrupt_journal");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let asi = b"MZ-VALID-LAUNCH-ASI";
+        let toml = b"[signatures]\nversion = \"1.5.2\"\n";
+        let payload = StagedUpdatePayload {
+            version: "1.5.2".to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: sign_asi_bytes(asi, ASI_FILENAME, "1.5.2", &signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: Some((
+                toml.to_vec(),
+                sign_asi_bytes(toml, SIGNATURES_TOML_FILENAME, "1.5.2", &signer)
+                    .unwrap()
+                    .to_json(),
+            )),
+            setup_exe: None,
+            load_proxy: None,
+        };
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        let journal_path = target.join(americasm_installer::UPDATE_JOURNAL_FILENAME);
+        std::fs::write(&journal_path, b"NOT-A-VALID-JOURNAL\n").unwrap();
+
+        let err = check_installed_files_before_launch(&target)
+            .expect_err("launch check must fail when journal is damaged");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("damaged") && msg.contains("preserved"),
+            "launch check must surface the specific recovery failure and preservation notice, not swallow recovery error; got: {msg}"
+        );
+        assert!(
+            journal_path.is_file(),
+            "launch check must preserve journal on recovery failure"
         );
 
         let _ = std::fs::remove_dir_all(&target);

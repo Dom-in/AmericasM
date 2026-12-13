@@ -524,8 +524,8 @@ pub fn perform_signed_github_update_with_progress(
     validate_target_dir(target_dir)?;
     on_progress(10, "Preparing...");
     // An update cut short earlier is finished or undone first; if that fails, nothing else is
-    // touched and the error is reported.
-    recover_interrupted_update(target_dir)?;
+    // touched and the journal + recovery copies stay preserved.
+    ensure_update_recovered_for(target_dir, "update")?;
     let _ = cleanup_stale_old_files(target_dir);
     // Inspect the actual installed binaries against the release key (not just unsigned version
     // metadata or sidecars) so damaged or missing artifacts always trigger repair.
@@ -891,6 +891,7 @@ pub fn apply_verified_staged_update(
     expected_pubkey_hex: &str,
 ) -> Result<UpdateApplyReport, InstallerError> {
     validate_target_dir(target_dir)?;
+    ensure_update_recovered_for(target_dir, "apply update")?;
     let expected_pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
         .ok_or(InstallerError::InvalidPublicKeyHex)?;
 
@@ -1097,6 +1098,7 @@ pub(crate) fn commit_verified_release_with(
     local_appdata: Option<&Path>,
     game_dir: Option<&Path>,
 ) -> Result<(), InstallerError> {
+    ensure_update_recovered_for(target_dir, "install release")?;
     let asi_sig = &rel.asi_sig;
     let mods_dir = target_dir.join(MODS_SUBDIR);
     let installed_asi_path = mods_dir.join(ASI_FILENAME);
@@ -1281,6 +1283,60 @@ pub enum UpdateRecovery {
     RolledBack,
     /// An update cut short after all files were in place: its backups were removed.
     RolledForward,
+}
+
+/// Distinct recovery outcome returned by [`try_recover_interrupted_update`], separating resolved
+/// transactions from an unresolved journal or failed rollback whose artifacts stay preserved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryOutcome {
+    /// No interrupted update journal was present.
+    Nothing,
+    /// An interrupted update was cleanly undone and its journal removed.
+    RolledBack,
+    /// A committed update finished tidying backups and its journal was removed.
+    RolledForward,
+    /// Recovery could not resolve the interrupted transaction (corrupt/unreadable journal,
+    /// locked target, missing backup, or active update lock). The journal and every recovery
+    /// backup copy remain preserved on disk.
+    Unresolved {
+        journal_path: PathBuf,
+        reason: String,
+    },
+}
+
+/// Attempts to resolve any interrupted update in `target_dir`, returning [`RecoveryOutcome`]
+/// without destroying the journal or recovery backups on failure.
+pub fn try_recover_interrupted_update(target_dir: &Path) -> RecoveryOutcome {
+    match recover_interrupted_update(target_dir) {
+        Ok(UpdateRecovery::Nothing) => RecoveryOutcome::Nothing,
+        Ok(UpdateRecovery::RolledBack) => RecoveryOutcome::RolledBack,
+        Ok(UpdateRecovery::RolledForward) => RecoveryOutcome::RolledForward,
+        Err(err) => RecoveryOutcome::Unresolved {
+            journal_path: target_dir.join(UPDATE_JOURNAL_FILENAME),
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Ensures any interrupted update in `target_dir` is cleanly resolved before running `operation`
+/// (e.g. `"launch"`, `"update"`, `"uninstall"`). If recovery cannot complete, returns an error
+/// naming the blocked operation and confirming that the journal and recovery copies were preserved.
+pub fn ensure_update_recovered_for(
+    target_dir: &Path,
+    operation: &str,
+) -> Result<UpdateRecovery, InstallerError> {
+    match try_recover_interrupted_update(target_dir) {
+        RecoveryOutcome::Nothing => Ok(UpdateRecovery::Nothing),
+        RecoveryOutcome::RolledBack => Ok(UpdateRecovery::RolledBack),
+        RecoveryOutcome::RolledForward => Ok(UpdateRecovery::RolledForward),
+        RecoveryOutcome::Unresolved {
+            journal_path,
+            reason,
+        } => Err(InstallerError::UpdateApply(format!(
+            "cannot {operation} while an interrupted update remains unresolved ({reason}); preserved {} and recovery backup copies so the last working install is not destroyed",
+            journal_path.display()
+        ))),
+    }
 }
 
 fn hash_hex(bytes: &[u8]) -> String {
@@ -2344,6 +2400,118 @@ mod tests {
             matches!(plan, UpdatePlanAction::Install { .. }),
             "fresh folder must return Install, not AlreadyCurrent, got {plan:?}"
         );
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f03_uninstall_blocks_on_corrupt_journal_and_preserves_install_and_backups() {
+        let target = temp_dir("f03_uninstall_corrupt_journal");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let asi = b"MZ-LAST-WORKING-INSTALL-V1";
+        let payload = make_signed_payload(&signer, "1.5.2", asi);
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        let journal_path = target.join(UPDATE_JOURNAL_FILENAME);
+        let backup_path = target
+            .join(MODS_SUBDIR)
+            .join(format!("{ASI_FILENAME}.old"));
+        fs::write(&journal_path, b"CORRUPTED-JOURNAL-HEADER\n").unwrap();
+        fs::write(&backup_path, asi).unwrap();
+
+        let res = crate::uninstall(&target, false);
+        assert!(
+            res.is_err(),
+            "uninstall MUST refuse when update recovery fails on corrupt journal, got {res:?}"
+        );
+        assert!(
+            journal_path.is_file(),
+            "corrupt journal must be preserved after blocked uninstall"
+        );
+        assert_eq!(
+            fs::read(&backup_path).unwrap(),
+            asi,
+            "recovery backup copy must be preserved after blocked uninstall"
+        );
+        assert_eq!(
+            fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(),
+            asi,
+            "working install must NOT be destroyed by uninstall when recovery fails"
+        );
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f03_uninstall_and_update_block_on_locked_rollback_preserving_journal_and_backup() {
+        let target = temp_dir("f03_locked_rollback");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let working_asi = b"MZ-LAST-WORKING-V1";
+        let payload_v1 = make_signed_payload(&signer, "1.5.1", working_asi);
+        apply_verified_staged_update(&target, &payload_v1, &pubkey_hex).unwrap();
+
+        // Simulate an interrupted update where americasm.asi was swapped to new bytes
+        // and the previous working copy is in its `.old` backup, with a swapping journal.
+        let asi_path = target.join(MODS_SUBDIR).join(ASI_FILENAME);
+        let partial_v2 = b"MZ-PARTIAL-V2";
+        let interrupted = apply_journaled_swaps_interrupted_for_test(
+            &target,
+            &[(asi_path.clone(), partial_v2.to_vec(), true)],
+            2,
+        );
+        assert!(interrupted.is_err(), "interrupted swap must return error");
+        let journal_path = target.join(UPDATE_JOURNAL_FILENAME);
+        let backup_path = target.join(MODS_SUBDIR).join(format!("{ASI_FILENAME}.old"));
+        assert!(journal_path.is_file(), "interrupted swap must leave journal");
+        assert_eq!(fs::read(&backup_path).unwrap(), working_asi);
+
+        // Lock the target file exclusively on Windows so rollback cannot remove/replace it.
+        #[cfg(windows)]
+        let _lock_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&asi_path)
+                .unwrap()
+        };
+
+        // Uninstall must fail and preserve BOTH journal and backup copy.
+        let uninstall_res = crate::uninstall(&target, false);
+        assert!(
+            uninstall_res.is_err(),
+            "uninstall must block when rollback fails on locked target, got {uninstall_res:?}"
+        );
+        assert!(journal_path.is_file(), "journal must remain preserved");
+        assert_eq!(
+            fs::read(&backup_path).unwrap(),
+            working_asi,
+            "last working backup must remain intact"
+        );
+
+        // A new staged update must also block without overwriting the journal or backup.
+        let payload_v2 = make_signed_payload(&signer, "1.5.2", b"MZ-NEW-V2");
+        let update_res = apply_verified_staged_update(&target, &payload_v2, &pubkey_hex);
+        assert!(
+            update_res.is_err(),
+            "staged update must block when unresolved journal cannot roll back"
+        );
+        assert!(journal_path.is_file(), "journal must stay preserved");
+        assert_eq!(
+            fs::read(&backup_path).unwrap(),
+            working_asi,
+            "backup must not be clobbered by subsequent update attempt"
+        );
+
+        // Release lock: recovery now succeeds cleanly and restores working_asi.
+        #[cfg(windows)]
+        drop(_lock_handle);
+        let rec = recover_interrupted_update(&target).unwrap();
+        assert_eq!(rec, UpdateRecovery::RolledBack);
+        assert_eq!(fs::read(&asi_path).unwrap(), working_asi);
+        assert!(!journal_path.exists());
+
         let _ = fs::remove_dir_all(&target);
     }
 }

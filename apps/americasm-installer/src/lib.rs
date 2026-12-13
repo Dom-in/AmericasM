@@ -77,17 +77,18 @@ pub use program::{
 pub use updater::{
     DEFAULT_GITHUB_RELEASES_URL, GitHubRelease, GitHubReleaseAsset, GitHubUpdateCheck,
     MAX_GITHUB_RELEASE_JSON_BYTES, MAX_SIG_FILE_BYTES, MAX_SIGNATURES_TOML_BYTES,
-    RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, SETUP_EXE_FILENAME,
-    SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME, SIGNATURES_TOML_SIG_FILENAME,
-    StagedUpdatePayload, UPDATE_JOURNAL_FILENAME, UPDATE_LOCK_FILENAME, UpdateApplyReport,
-    UpdateRecovery, UpdatePlanAction, VERSION_FILENAME, apply_verified_staged_update,
-    check_github_latest_release, cleanup_stale_old_files, cleanup_stale_old_files_with,
-    delta_patch_asset_name, install_is_old_line, is_installer_backup, newest_complete_release,
-    parse_github_release_json, parse_github_release_list_json, perform_signed_github_update,
+    RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, RecoveryOutcome,
+    SETUP_EXE_FILENAME, SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME,
+    SIGNATURES_TOML_SIG_FILENAME, StagedUpdatePayload, UPDATE_JOURNAL_FILENAME,
+    UPDATE_LOCK_FILENAME, UpdateApplyReport, UpdatePlanAction, UpdateRecovery, VERSION_FILENAME,
+    apply_verified_staged_update, check_github_latest_release, cleanup_stale_old_files,
+    cleanup_stale_old_files_with, delta_patch_asset_name, ensure_update_recovered_for,
+    install_is_old_line, is_installer_backup, newest_complete_release, parse_github_release_json,
+    parse_github_release_list_json, perform_signed_github_update,
     perform_signed_github_update_with_progress, plan_signed_update_for_release,
     read_installed_version, recover_interrupted_update, release_is_complete,
     release_list_url_for, release_replaces_running_setup, try_delta_update_asi,
-    verified_release_floor,
+    try_recover_interrupted_update, verified_release_floor,
 };
 pub use winhttp::{
     GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, ParsedHttpsUrl, UPDATER_USER_AGENT,
@@ -819,8 +820,10 @@ pub fn uninstall(
         ensure_outside_sp_data(target_dir, p)?;
     }
 
-    // An update cut short is undone first, so its backups are neither lost nor left behind.
-    let _ = updater::recover_interrupted_update(target_dir);
+    // An update cut short must be cleanly resolved first; if recovery fails (corrupt journal,
+    // locked rollback target, missing backup), block uninstall so the journal, recovery copies,
+    // and last working install are never destroyed.
+    updater::ensure_update_recovered_for(target_dir, "uninstall")?;
 
     let asi_sig = AsiReleaseSignature::load_json(&sig_path).ok();
     let profile_sig = AsiReleaseSignature::load_json(&toml_sig_path).ok();
