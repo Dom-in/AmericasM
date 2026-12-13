@@ -5,6 +5,7 @@ local playerPrincipals = {} -- [playerId] = { [principalName] = true }
 local dynamicGrants = {}    -- [principalName] = { [perm] = true }
 local dynamicDenies = {}    -- [principalName] = { [perm] = true }
 local defaultGroupCid = {}  -- [playerId] = cta id whose DB lookup found no group row (perm-02 cache)
+local activeNativePrincipal = {} -- [playerId] = { cid = ctaId, grp = groupName } currently bound via AddPrincipal
 local dbReady = false
 
 local function isFiniteInRange(n, lo, hi)
@@ -114,10 +115,16 @@ local function syncNativePlayerGroup(pid, prevGrp, nextGrp)
         return
     end
     local identPrincipal = "identifier." .. cid
-    if prevGrp ~= nil and prevGrp ~= nextGrp and type(RemovePrincipal) == "function" then
-        pcall(RemovePrincipal, identPrincipal, "group." .. prevGrp)
+    local bound = activeNativePrincipal[pid]
+    if type(RemovePrincipal) == "function" then
+        if bound ~= nil and (bound.cid ~= cid or bound.grp ~= nextGrp) then
+            pcall(RemovePrincipal, "identifier." .. bound.cid, "group." .. bound.grp)
+        elseif prevGrp ~= nil and prevGrp ~= nextGrp then
+            pcall(RemovePrincipal, identPrincipal, "group." .. prevGrp)
+        end
     end
     pcall(AddPrincipal, identPrincipal, "group." .. nextGrp)
+    activeNativePrincipal[pid] = { cid = cid, grp = nextGrp }
 end
 
 local function getPrimaryGroup(pid)
@@ -342,13 +349,19 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = math.floor(tonumber(playerId) or tonumber(source) or 0)
     if pid > 0 then
-        local prevGrp = playerGroups[pid]
-        if prevGrp ~= nil and type(RemovePrincipal) == "function" then
-            local cid = resolveIdentifier(pid)
-            if cid ~= nil then
-                pcall(RemovePrincipal, "identifier." .. cid, "group." .. prevGrp)
+        local bound = activeNativePrincipal[pid]
+        if bound ~= nil and type(RemovePrincipal) == "function" then
+            pcall(RemovePrincipal, "identifier." .. bound.cid, "group." .. bound.grp)
+        else
+            local prevGrp = playerGroups[pid]
+            if prevGrp ~= nil and type(RemovePrincipal) == "function" then
+                local cid = resolveIdentifier(pid)
+                if cid ~= nil then
+                    pcall(RemovePrincipal, "identifier." .. cid, "group." .. prevGrp)
+                end
             end
         end
+        activeNativePrincipal[pid] = nil
         playerGroups[pid] = nil
         playerPrincipals[pid] = nil
         defaultGroupCid[pid] = nil

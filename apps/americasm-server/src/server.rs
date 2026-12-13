@@ -945,19 +945,19 @@ impl ServerEconomyBridge {
     }
 
     fn unregister_player(&self, player_id: PlayerId) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .player_to_cta
-            .remove(&player_id);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cta) = st.player_to_cta.remove(&player_id)
+            && !st.player_to_cta.values().any(|active| active == &cta)
+        {
+            st.store.remove_in_memory(&cta);
+        }
     }
 
     fn mirror_account(&self, account: PlayerAccount) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store
-            .upsert_account_in_memory(account);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.player_to_cta.values().any(|active| active == &account.cta_id) {
+            st.store.upsert_account_in_memory(account);
+        }
     }
 
     fn drain_dirty(&self) -> Vec<(PlayerId, PlayerAccount)> {
@@ -2847,7 +2847,7 @@ impl Server {
         };
         let webhook = WebhookDispatcher::new(config.webhook_allowed_hosts.clone());
         let economy_bridge = Arc::new(ServerEconomyBridge::new(
-            economy.accounts().cloned().collect(),
+            Vec::new(),
             db.as_ref().map(ServerDb::handle),
         ));
         let mut resource_mgr =
@@ -8732,12 +8732,8 @@ impl Server {
             self.broadcast_reliable(ReliableMsg::StateBagDelta(bag_delta), None, now);
         }
         let cta_str = identity_id.as_str().to_owned();
-        let created_account = self.economy.get(&cta_str).is_none();
         let acc_snapshot = self.economy.ensure_account(&cta_str).clone();
         self.economy_bridge.register_player(player_id, acc_snapshot);
-        if created_account {
-            self.persist_economy(&cta_str);
-        }
         self.sync_player_economy_bag(player_id, &cta_str, now);
 
         // FiveM-style `playerJoining`: refresh the script snapshot first so GetPlayers,
@@ -13470,6 +13466,17 @@ impl Server {
         self.lag_comp.remove_player(client_id);
         self.voice_router.remove_player(client_id);
         self.economy_bridge.unregister_player(client_id);
+        if !self
+            .clients
+            .values()
+            .any(|c| c.identity_id == client.identity_id)
+            && self
+                .economy
+                .get(client.identity_id.as_str())
+                .is_some_and(PlayerAccount::is_default)
+        {
+            self.economy.remove_in_memory(client.identity_id.as_str());
+        }
         Self::retire_player_bags(
             &mut self.state_bags,
             &mut self.pending_state_bag_deltas,
@@ -20149,5 +20156,40 @@ mod tests {
         Server::apply_owner_vehicle_handoff(&mut map2, shared_car, driver, bystander);
         assert_eq!(map2.get(&driver), None);
         assert_eq!(map2.get(&bystander), Some(&shared_car));
+    }
+
+    #[test]
+    fn economy_bridge_prunes_offline_accounts_across_1200_unique_cycles() {
+        let bridge = ServerEconomyBridge::new(Vec::new(), None);
+        let mut store = EconomyStore::new();
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:soak-{cycle:04}");
+            let snap = store.ensure_account(&cta).clone();
+            bridge.register_player(pid, snap);
+            bridge.unregister_player(pid);
+            if store.get(&cta).is_some_and(PlayerAccount::is_default) {
+                store.remove_in_memory(&cta);
+            }
+        }
+        // Mutated account must NOT be evicted from EconomyStore, while ServerEconomyBridge
+        // only holds currently connected players.
+        let mutated_cta = "cta:soak-mutated";
+        let _ = store.give_cash(mutated_cta, 250).unwrap();
+        bridge.register_player(PlayerId(1201), store.get(mutated_cta).unwrap().clone());
+        bridge.unregister_player(PlayerId(1201));
+        assert!(!store.get(mutated_cta).unwrap().is_default());
+        bridge.mirror_account(store.get(mutated_cta).unwrap().clone());
+
+        let bridge_remaining = bridge.inner.lock().unwrap().store.len();
+        assert_eq!(
+            bridge_remaining, 0,
+            "ServerEconomyBridge leaked {bridge_remaining} offline accounts across 1,200 unique cycles"
+        );
+        assert_eq!(
+            store.len(),
+            1,
+            "EconomyStore must evict untouched default offline accounts and retain only mutated accounts"
+        );
     }
 }

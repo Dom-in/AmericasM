@@ -1446,4 +1446,140 @@ mod tests {
             "departed player entries leaked in Lua bag_cache: {targets} targets after 1,200 cycles"
         );
     }
+
+    #[test]
+    fn soak_23res_permissions_and_compat_framework_stay_bounded_across_400_unique_joins() {
+        let res_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        assert!(res_root.is_dir(), "workspace resources/ missing");
+
+        let mut mgr = ResourceManager::new(
+            &res_root,
+            LuaSandboxConfig {
+                hard_budget_us: 200_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        let _ = mgr.refresh();
+        mgr.start("americasm-permissions")
+            .expect("americasm-permissions must start");
+        mgr.start("americasm-compat-framework")
+            .expect("americasm-compat-framework must start");
+        let _ = mgr.drain_flush();
+
+        let baseline_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        let mut mem_at_50 = 0usize;
+
+        for cycle in 1..=400u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:soak-{cycle:04}");
+            let mut idents = BTreeMap::new();
+            idents.insert(pid, cta);
+            mgr.sync_player_identities(idents);
+            mgr.dispatch_player_joining(pid, "SoakBot");
+            let _ = mgr.drain_flush();
+
+            // Mirrors end_client_session: client is removed from active roster before playerDropped.
+            mgr.sync_player_identities(BTreeMap::new());
+            mgr.dispatch_player_dropped(pid, "quit");
+            let _ = mgr.drain_flush();
+            if cycle % 10 == 0 {
+                let _ = mgr.tick_fixed(25);
+                let _ = mgr.drain_flush();
+            }
+            if cycle == 50 {
+                mem_at_50 = mgr
+                    .metrics("americasm-compat-framework")
+                    .expect("compat-framework metrics")
+                    .memory_bytes;
+            }
+        }
+
+        // Flush incremental Lua GC so dead tables are collected before measuring heap delta.
+        for _ in 0..40 {
+            let _ = mgr.tick_fixed(25);
+            let _ = mgr.drain_flush();
+        }
+        let mem_at_400 = mgr
+            .metrics("americasm-compat-framework")
+            .expect("compat-framework metrics")
+            .memory_bytes;
+
+        let after_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        assert_eq!(
+            after_ace, baseline_ace,
+            "americasm-permissions leaked ephemeral ACE principals: baseline={baseline_ace} after_400={after_ace}"
+        );
+
+        // Player #401 joining after 400 unique cycles must still receive its native ACE principal
+        // (would fail at MAX_EPHEMERAL_ACE_PER_RESOURCE=256 without cleanup), and drop cleanly.
+        let pid_401 = PlayerId(401);
+        mgr.sync_player_identities(BTreeMap::from([(pid_401, "cta:soak-0401".to_owned())]));
+        mgr.dispatch_player_joining(pid_401, "Soak401");
+        let _ = mgr.drain_flush();
+        let active_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        assert_eq!(
+            active_ace,
+            baseline_ace + 1,
+            "player #401 must receive its native ACE principal past 256 unique joins"
+        );
+        // Modified compat-framework player state must still survive disconnect + reconnect.
+        let set_job_ok = mgr
+            .call_export(
+                "americasm-compat-framework",
+                "SetJob",
+                vec![
+                    ScriptValue::Int(401),
+                    ScriptValue::Str("police".to_owned()),
+                    ScriptValue::Int(2),
+                ],
+            )
+            .unwrap();
+        assert_eq!(set_job_ok, ScriptValue::Bool(true));
+        mgr.sync_player_identities(BTreeMap::new());
+        mgr.dispatch_player_dropped(pid_401, "quit");
+        let _ = mgr.drain_flush();
+        assert_eq!(
+            mgr.ace()
+                .lock()
+                .unwrap()
+                .ephemeral_count_for("americasm-permissions"),
+            baseline_ace
+        );
+        let pid_402 = PlayerId(402);
+        mgr.sync_player_identities(BTreeMap::from([(pid_402, "cta:soak-0401".to_owned())]));
+        mgr.dispatch_player_joining(pid_402, "Soak401Rejoined");
+        let _ = mgr.drain_flush();
+        let job_rejoined = mgr
+            .call_export(
+                "americasm-compat-framework",
+                "GetPlayerData",
+                vec![ScriptValue::Int(402)],
+            )
+            .unwrap();
+        assert!(
+            format!("{job_rejoined:?}").contains("police"),
+            "modified job must survive disconnect/reconnect: got {job_rejoined:?}"
+        );
+
+        let growth = mem_at_400.saturating_sub(mem_at_50);
+        assert!(
+            growth <= 64 * 1024,
+            "americasm-compat-framework Lua heap leaked across 350 unique join/drop cycles: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
+        );
+    }
 }
