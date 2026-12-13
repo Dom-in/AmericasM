@@ -185,6 +185,35 @@ fn errors_become_a_title_and_a_next_step() {
     }
 }
 
+/// A host other than larp has no `configure.cmd`: the error for a missing `game-dir.txt` says what
+/// the file must hold, and still reaches the "game location" explanation.
+#[test]
+fn a_missing_game_dir_file_is_explained_without_requiring_configure_cmd() {
+    let root = temp_dir("no-game-dir");
+    fs::write(root.join("vodka.exe"), b"MZ").unwrap();
+    let err = americasm_installer::build_game_launch_spec(&root)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("game-dir.txt not found"), "{err}");
+    assert!(err.contains("game_scarlett_master.exe"), "{err}");
+    let fe = friendly_error(&err);
+    assert_eq!(fe.title, "The game location isn't set");
+    assert!(fe.hint.contains("game_scarlett_master.exe"), "{}", fe.hint);
+    // The error screen shows two lines.
+    assert!(fe.hint.len() <= 140, "{}", fe.hint);
+
+    // game-dir.txt that points at a folder without the game.
+    fs::write(root.join("game-dir.txt"), root.to_string_lossy().as_bytes()).unwrap();
+    let err = americasm_installer::build_game_launch_spec(&root)
+        .unwrap_err()
+        .to_string();
+    let fe = friendly_error(&err);
+    assert_eq!(fe.title, "The game wasn't found");
+    assert!(fe.hint.contains("game_scarlett_master.exe"), "{}", fe.hint);
+    assert!(fe.hint.len() <= 140, "{}", fe.hint);
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn release(version: &str, files: &[&str]) -> GitHubRelease {
     GitHubRelease {
         old_line: false,

@@ -2311,7 +2311,7 @@ impl WizardWindowState {
                 top,
                 cw,
                 "Choose your game folder",
-                "Pick the folder your game runs from. It usually has a bin folder with larp.exe in it.",
+                "Pick the folder your game runs from. It holds larp.exe (in bin) or vodka.exe.",
             );
 
             let f = self.edit_frame_rect(w);
