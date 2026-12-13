@@ -6387,8 +6387,9 @@ impl HubWindowState {
                         (view_h - self.s(12)).max(1),
                     );
                     fill_solid(hdc, &track, COL_BORDER_SUBTLE);
-                    let track_h = track.bottom - track.top;
-                    let thumb_h = ((track_h * view_h) / total_h.max(1)).clamp(self.s(22), track_h);
+                    let track_h = (track.bottom - track.top).max(1);
+                    let thumb_h = ((track_h * view_h) / total_h.max(1))
+                        .clamp(self.s(22).min(track_h), track_h);
                     let thumb_y = track.top
                         + ((track_h - thumb_h) * self.news_scroll_px)
                             / self.news_max_scroll_px.max(1);
@@ -7833,8 +7834,12 @@ unsafe extern "system" fn hub_wndproc(
                 let hdc = BeginPaint(hwnd, &raw mut ps);
                 let mut rc = mk_rect(0, 0, 0, 0);
                 GetClientRect(hwnd, &raw mut rc);
-                let cw = (rc.right - rc.left).max(1);
-                let ch = (rc.bottom - rc.top).max(1);
+                if rc.right <= rc.left || rc.bottom <= rc.top {
+                    EndPaint(hwnd, &raw const ps);
+                    return 0;
+                }
+                let cw = rc.right - rc.left;
+                let ch = rc.bottom - rc.top;
                 let mem_dc = CreateCompatibleDC(hdc);
                 let bmp = CreateCompatibleBitmap(hdc, cw, ch);
                 let old_bmp = SelectObject(mem_dc, bmp);

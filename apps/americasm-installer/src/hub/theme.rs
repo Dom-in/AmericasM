@@ -284,7 +284,9 @@ pub fn compute_home_layout(body: LayoutRect, dpi: u32) -> HomeLayout {
 
     let feed_top = news_header.bottom + s(6);
     let feed_h = (body.bottom - feed_top).max(s(80));
-    let list_w = ((w * 35) / 100).clamp(s(190), s(250)).min((w - gap) / 2);
+    let list_w = ((w * 35) / 100)
+        .clamp(s(190), s(250))
+        .min(((w - gap) / 2).max(1));
     let news_list = LayoutRect::new(body.left, feed_top, list_w, feed_h);
     let reader_x = news_list.right + gap;
     let news_reader = LayoutRect::new(reader_x, feed_top, (body.right - reader_x).max(1), feed_h);

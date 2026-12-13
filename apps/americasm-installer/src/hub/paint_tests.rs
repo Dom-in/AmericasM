@@ -466,3 +466,26 @@ fn launcher_destinations_paint_cleanly_without_overflow_across_dpis() {
         assert_eq!(st.nav, HubNav::Servers);
     }
 }
+
+#[test]
+fn tiny_client_rect_paints_without_panic_across_all_views() {
+    for dpi in [96, 192] {
+        let mut st = state(dpi);
+        for (w, h) in [(1, 1), (16, 16), (64, 48)] {
+            for nav in [
+                HubNav::Home,
+                HubNav::Servers,
+                HubNav::DirectConnect,
+                HubNav::Settings,
+            ] {
+                st.nav = nav;
+                unsafe {
+                    let dc = CreateCompatibleDC(null_mut());
+                    assert!(!dc.is_null());
+                    st.paint(dc, w, h);
+                    DeleteDC(dc);
+                }
+            }
+        }
+    }
+}
