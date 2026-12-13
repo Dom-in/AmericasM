@@ -1601,6 +1601,8 @@ struct RemoteAvatar {
     loco: crate::locomotion::RemotePedLocoState,
     /// Jumps, car roofs and ledges (v10.17).
     height: PedHeightFollow,
+    /// The sender's movement flags last tick (`player_flags::ACTIONS`), for the log.
+    last_action_flags: u32,
     /// Guard components the ped lacks (bits of [`PED_GUARD_SLOTS`]; v10.18). While any is
     /// missing no engine call is made on it.
     missing_comps: u8,
@@ -4489,6 +4491,7 @@ impl StandaloneWorldSync {
                                 st.heading,
                             ),
                             height: PedHeightFollow::default(),
+                            last_action_flags: 0,
                             missing_comps: 0,
                             anim_graph_loco: AnimGraphLocoState::new(),
                             spawned_at: now,
@@ -4836,6 +4839,25 @@ impl StandaloneWorldSync {
             // Height: the engine's ground height keeps the feet planted, except on a car roof or
             // a ledge (the network height stays off), and a snap beyond 2.5 m.
             let engine_pos = read_entity_pos(av.ped_ptr).unwrap_or(av.last_pos);
+            let action_flags = st.flags & player_flags::ACTIONS;
+            if action_flags != av.last_action_flags {
+                let n = AVATAR_ACTION_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 60 || n.is_multiple_of(50) {
+                    crate::diag_log::log(
+                        "remote_ped_action",
+                        &format!(
+                            "pid={} n={n} {} -> {} net_z={:.2} engine_z={:.2}",
+                            pid.raw(),
+                            action_flags_name(av.last_action_flags),
+                            action_flags_name(action_flags),
+                            st.pos[2],
+                            engine_pos[2]
+                        ),
+                    );
+                }
+                av.last_action_flags = action_flags;
+            }
+            av.height.set_sender_flags(st.flags, now);
             let was_jumping = av.height.is_jumping();
             let was_blocked = av.height.up_blocked(now);
             let (final_z, height_action) = av.height.step(engine_pos[2], st.pos[2], st.vel[2], now);
@@ -6319,11 +6341,40 @@ pub struct PedHeightFollow {
     up_blocked_until: Option<Instant>,
     /// A jump in progress: when it started, and whether it fell yet.
     jump: Option<(Instant, bool)>,
+    /// The sender sends its own jump state (`player_flags::JUMPING` / `VAULTING`): from its
+    /// first one on, jumps come only from those flags, not from the upward speed.
+    sender_flags: bool,
 }
+
+/// The sender's flags that keep a remote walker on this client's ground: its jump (wind-up to
+/// landing) and its vault (a short hop over something low).
+pub const PED_SENDER_JUMP_FLAGS: u32 = player_flags::JUMPING | player_flags::VAULTING;
+/// The longest a jump from the sender's flags lasts, in case its end is missed.
+const PED_SENDER_JUMP_MAX: Duration = Duration::from_secs(10);
 
 impl PedHeightFollow {
     pub fn is_jumping(&self) -> bool {
         self.jump.is_some()
+    }
+
+    /// Whether the sender sends its own jump state.
+    pub fn has_sender_flags(&self) -> bool {
+        self.sender_flags
+    }
+
+    /// Takes the sender's `player_flags` before [`Self::step`]: its jump starts and ends where
+    /// the sender's game says. Senders that never set the flags keep the upward-speed rule.
+    pub fn set_sender_flags(&mut self, flags: u32, now: Instant) {
+        let acting = flags & PED_SENDER_JUMP_FLAGS != 0;
+        self.sender_flags |= acting;
+        if !self.sender_flags {
+            return;
+        }
+        match (acting, self.jump) {
+            (true, None) => self.jump = Some((now, false)),
+            (false, Some(_)) => self.jump = None,
+            _ => {}
+        }
     }
 
     /// Whether moves up are held off because this client has no surface there.
@@ -6342,12 +6393,23 @@ impl PedHeightFollow {
     ) -> (f32, PedHeightAction) {
         let (ground_z, snapped) = resolve_on_foot_ground_z(engine_z, net_z);
         if snapped {
-            *self = Self::default();
+            *self = Self {
+                sender_flags: self.sender_flags,
+                ..Self::default()
+            };
             return (ground_z, PedHeightAction::Snap);
         }
         let vz = if net_vz.is_finite() { net_vz } else { 0.0 };
 
-        if vz > PED_JUMP_UP_SPEED_MPS && !matches!(self.jump, Some((_, false))) {
+        if self.sender_flags {
+            if let Some((started, _)) = self.jump {
+                if now.saturating_duration_since(started) >= PED_SENDER_JUMP_MAX {
+                    self.jump = None;
+                }
+                self.off_since = None;
+                return (engine_z, PedHeightAction::Ground);
+            }
+        } else if vz > PED_JUMP_UP_SPEED_MPS && !matches!(self.jump, Some((_, false))) {
             self.jump = Some((now, false));
         }
         if let Some((started, fell)) = self.jump.as_mut() {
@@ -6959,6 +7021,27 @@ pub(crate) fn read_entity_heading(entity: usize) -> Option<f32> {
 static AVATAR_TURN_SNAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Remote walker height events logged so far (jumps, pins, places).
 static AVATAR_HEIGHT_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Remote walker movement-flag changes logged so far (jumps, falls, vaults, climbs).
+static AVATAR_ACTION_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The movement bits of `player_flags` as words, for the log (`none` when clear).
+pub fn action_flags_name(flags: u32) -> String {
+    let names: Vec<&str> = [
+        (player_flags::JUMPING, "jump"),
+        (player_flags::FALLING, "fall"),
+        (player_flags::VAULTING, "vault"),
+        (player_flags::CLIMBING, "climb"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| flags & bit != 0)
+    .map(|(_, name)| name)
+    .collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join("+")
+    }
+}
 
 fn read_entity_mat_w_lanes(entity: usize) -> [f32; 3] {
     [
@@ -12810,6 +12893,51 @@ mod layout_tests {
         assert!(h.is_jumping());
         h.step(10.0, 10.0, 1.0, at(3600));
         assert!(!h.is_jumping());
+    }
+
+    #[test]
+    fn a_senders_jump_flag_starts_and_ends_the_jump() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut h = PedHeightFollow::default();
+        // No flag sent yet: the upward speed rule.
+        h.set_sender_flags(0, at(0));
+        h.step(10.0, 10.1, 3.0, at(0));
+        assert!(h.is_jumping() && !h.has_sender_flags());
+        let mut h = PedHeightFollow::default();
+        // The flag: a jump from the wind-up on, with no upward speed at all.
+        h.set_sender_flags(player_flags::JUMPING, at(0));
+        assert_eq!(h.step(10.0, 10.0, 0.0, at(0)).1, PedHeightAction::Ground);
+        assert!(h.is_jumping());
+        // Held through the flight, higher than the ledge rule and longer than 1.5 s.
+        for ms in [200, 600, 1200, 1800] {
+            h.set_sender_flags(player_flags::JUMPING, at(ms));
+            assert_eq!(h.step(10.0, 10.8, 0.0, at(ms)).1, PedHeightAction::Ground);
+            assert!(h.is_jumping());
+        }
+        // The flag off: landed, whatever the speed.
+        h.set_sender_flags(0, at(1900));
+        assert!(!h.is_jumping());
+        // From now on, upward speed alone is no jump (stairs, a slope, a lift).
+        h.set_sender_flags(0, at(2000));
+        h.step(10.0, 10.1, 3.0, at(2000));
+        assert!(!h.is_jumping());
+        // A snap keeps knowing the sender sends flags; a vault counts as a jump.
+        h.step(10.0, 14.0, 0.0, at(2100));
+        assert!(h.has_sender_flags());
+        h.set_sender_flags(player_flags::VAULTING, at(2200));
+        assert!(h.is_jumping());
+    }
+
+    #[test]
+    fn action_flags_have_names() {
+        assert_eq!(action_flags_name(0), "none");
+        assert_eq!(action_flags_name(player_flags::JUMPING), "jump");
+        assert_eq!(
+            action_flags_name(player_flags::FALLING | player_flags::CLIMBING),
+            "fall+climb"
+        );
+        assert_eq!(action_flags_name(player_flags::DEAD), "none");
     }
 
     #[test]

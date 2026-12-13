@@ -608,6 +608,24 @@ declare function GetLocalPlayerServerId(): number | null;
 declare function GetGroundZAt(x: number, y: number): number | null;
 
 /**
+ * [client] Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.
+ */
+declare function GetScreenEffects(): Record<string, any>[] | null;
+
+/**
+ * [client] Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts.
+ * @param hash Effect hash, a "0x..." string, or the effect's name (e.g. "Player_HealthLow").
+ * @param group Only the effect played by this group (from `GetScreenEffects`).
+ */
+declare function StopScreenEffect(hash: number | string, group?: number): number;
+
+/**
+ * [client] Lets the game's own death look (the red low-health filter) play while the player is dead or downed. Off by default: the client stops it, during the death and for 3 s after the respawn.
+ * @param enabled true to keep the game's death look.
+ */
+declare function SetGameDeathScreenEnabled(enabled: boolean): void;
+
+/**
  * [shared] Returns "started" when the named resource is loaded on this side, otherwise "missing".
  * @param resourceName Resource folder name.
  */

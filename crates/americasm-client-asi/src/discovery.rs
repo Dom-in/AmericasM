@@ -756,6 +756,11 @@ pub struct ResolvedWorld3dSync {
     pub object_create_from_desc: Option<usize>,
     pub object_delete: Option<usize>,
     pub object_pool: Option<usize>,
+    /// Running screen effects: the global holding the first entry, the end address, and the
+    /// stop function `fn(hash: u32, group: u32)`.
+    pub screen_effect_list_head: Option<usize>,
+    pub screen_effect_list_end: Option<usize>,
+    pub screen_effect_stop: Option<usize>,
     // Group 4.3: Emotes / Anim & Task Dispatch Primitives.
     pub anim_manager: Option<usize>,
     pub anim_dict_lookup: Option<usize>,
@@ -994,6 +999,9 @@ impl ResolvedWorld3dSync {
             object_create_from_desc: get(&["object_create_from_desc"]),
             object_delete: get(&["object_delete"]),
             object_pool: get(&["object_pool"]),
+            screen_effect_list_head: get(&["screen_effect_list_head"]),
+            screen_effect_list_end: get(&["screen_effect_list_end"]),
+            screen_effect_stop: get(&["screen_effect_stop"]),
             anim_manager: get(&["anim_manager"]),
             anim_dict_lookup: get(&["anim_dict_lookup"]),
             ped_script_task_give: get(&["ped_script_task_give"]),
