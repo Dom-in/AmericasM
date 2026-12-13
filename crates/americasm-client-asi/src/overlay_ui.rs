@@ -92,6 +92,7 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
+pub mod palette;
 
 /// Maximum characters stored in Chat input.
 pub const MAX_CHAT_INPUT_LEN: usize = 180;
@@ -1948,6 +1949,13 @@ pub struct StandaloneOverlayUi {
     pub creator_game_characters: bool,
     pub creator_locked_groups: Vec<PedGroup>,
     pub toasts: Vec<(String, Instant)>,
+    pub command_catalog: crate::command_palette::CommandCatalog,
+    pub command_permissions: crate::command_palette::PermissionSnapshot,
+    pub completion_context: crate::command_palette::CompletionContext,
+    pub palette_state: crate::command_palette::CommandPaletteState,
+    pub palette_view: palette::PaletteOverlayView,
+    pub palette_hotkey: crate::command_palette::PaletteHotkeyConfig,
+    pub pending_palette_requests: Vec<crate::command_palette::ExecutionRequest>,
     pub help_text: Option<(String, Instant)>,
     pub hitmarker: Option<(bool, Instant)>,
     pub status_banner: Option<String>,
@@ -2042,6 +2050,13 @@ impl StandaloneOverlayUi {
             creator_game_characters: true,
             creator_locked_groups: Vec::new(),
             toasts: Vec::new(),
+            command_catalog: crate::command_palette::CommandCatalog::with_builtins(),
+            command_permissions: crate::command_palette::PermissionSnapshot::default(),
+            completion_context: crate::command_palette::CompletionContext::default(),
+            palette_state: crate::command_palette::CommandPaletteState::new(),
+            palette_view: palette::PaletteOverlayView::new(),
+            palette_hotkey: crate::command_palette::PaletteHotkeyConfig::default(),
+            pending_palette_requests: Vec::new(),
             help_text: None,
             hitmarker: None,
             status_banner: None,
@@ -2115,10 +2130,80 @@ impl StandaloneOverlayUi {
         ) || self.chat_open
             || self.console_open
             || self.creator_open
+            || self.palette_state.is_open()
+    }
+
+    /// Toggles the F01 Universal Command Palette in-world and pins initial highlighted entry.
+    pub fn toggle_command_palette(&mut self) -> bool {
+        if self.palette_state.is_open() {
+            self.palette_state.close();
+            return false;
+        }
+        if self.screen != OverlayScreen::InWorld
+            || self.creator_open
+            || self.console_open
+            || self.chat_open
+            || crate::overlay_d3d12::is_game_paused()
+        {
+            return false;
+        }
+        self.palette_state.open();
+        self.palette_state
+            .pin_selected_match(&self.command_catalog, &self.command_permissions);
+        true
+    }
+
+    /// Processes keyboard/mouse/controller input for the open F01 Command Palette and dispatches
+    /// any executed action through live command re-validation.
+    pub fn handle_palette_input(
+        &mut self,
+        input: palette::PaletteOverlayInput,
+    ) -> (bool, Option<OverlayCommand>) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let outcome = self.palette_view.handle_input(
+            &mut self.palette_state,
+            &self.command_catalog,
+            &self.command_permissions,
+            &self.completion_context,
+            input,
+            now_unix,
+        );
+        let cmd = outcome
+            .action
+            .and_then(|action| self.dispatch_palette_action(action));
+        (outcome.consumed, cmd)
+    }
+
+    /// Re-validates a [`crate::command_palette::PaletteAction`] against live resource generation
+    /// and authoritative permissions before emitting a real [`OverlayCommand`].
+    pub fn dispatch_palette_action(
+        &mut self,
+        action: crate::command_palette::PaletteAction,
+    ) -> Option<OverlayCommand> {
+        use crate::command_palette::{PaletteAction, ServerCommandAuthorizer};
+        match action {
+            PaletteAction::Overlay(cmd) => Some(cmd),
+            PaletteAction::ClientScript(req) | PaletteAction::ServerCommand(req) => {
+                if let Err(err) = ServerCommandAuthorizer::new(&self.command_catalog)
+                    .authorize_and_validate(&req, &self.command_permissions)
+                {
+                    self.palette_state.set_last_error(err.to_string());
+                    return None;
+                }
+                if self.pending_palette_requests.len() >= 64 {
+                    self.pending_palette_requests.remove(0);
+                }
+                self.pending_palette_requests.push(req.clone());
+                Some(OverlayCommand::SendChat(req.raw_line))
+            }
+        }
     }
 
     pub fn open_character_creator(&mut self, default_name: &str) {
         self.creator_open = true;
+        self.palette_state.close();
         self.creator_error = None;
         if self.creator_name.trim().is_empty() {
             let trimmed = default_name.trim();
@@ -2616,6 +2701,9 @@ impl StandaloneOverlayUi {
         self.chat_open = false;
         self.scoreboard_open = false;
         self.creator_open = false;
+        self.palette_state.on_disconnect();
+        self.command_catalog.clear_session_commands();
+        self.pending_palette_requests.clear();
     }
 
     pub fn push_chat_line(&mut self, line: impl Into<String>) {
@@ -4239,6 +4327,16 @@ impl StandaloneOverlayUi {
                         h.u32(e.handles);
                         h.u32(e.warnings);
                     }
+                }
+                h.bool(self.palette_state.is_open());
+                if self.palette_state.is_open() {
+                    h.u64(self.palette_view.compute_fingerprint(
+                        width,
+                        height,
+                        &self.palette_state,
+                        &self.command_catalog,
+                        &self.command_permissions,
+                    ));
                 }
                 // Ephemeral HUD overlays (toasts, help text, hitmarker).
                 let now = Instant::now();
@@ -6669,6 +6767,17 @@ impl StandaloneOverlayUi {
         // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
         let now = Instant::now();
         self.render_toasts(canvas, paused, chat_bottom);
+
+        // 5b. F01 Universal Command Palette modal (suppressed while paused or in Creator).
+        if self.palette_state.is_open() && !paused && !self.creator_open {
+            self.palette_view.render(
+                canvas,
+                &self.palette_state,
+                &self.command_catalog,
+                &self.command_permissions,
+                &self.completion_context,
+            );
+        }
 
         // 6b. Flat Industrial combat hitmarker flash (`180 ms`, crisp 2px crosshair ticks).
         if let Some((lethal, created)) = self.hitmarker {

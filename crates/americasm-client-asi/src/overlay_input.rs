@@ -8,9 +8,11 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 
+use crate::command_palette::{ACTION_COMMAND_PALETTE, DEFAULT_PALETTE_VK};
 use crate::keybinds::{
     ACTION_CHAT, ACTION_CONSOLE, ACTION_SCOREBOARD, ACTION_VOICE_PTT, KeybindRegistry,
 };
+use crate::overlay_ui::palette::PaletteOverlayInput;
 use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
 
 /// Maximum characters accepted from a single `Ctrl+V` clipboard paste.
@@ -55,6 +57,7 @@ pub const VK_N: u32 = 0x4E;
 pub const VK_T: u32 = 0x54;
 pub const VK_V: u32 = 0x56;
 pub const VK_Z: u32 = 0x5A;
+pub const VK_F3: u32 = 0x72;
 pub const VK_F4: u32 = 0x73;
 pub const VK_F8: u32 = 0x77;
 pub const VK_LSHIFT: u32 = 0xA0;
@@ -65,6 +68,7 @@ static BOUND_VK_CONSOLE: AtomicU32 = AtomicU32::new(VK_F8);
 static BOUND_VK_CHAT: AtomicU32 = AtomicU32::new(VK_T);
 static BOUND_VK_SCOREBOARD: AtomicU32 = AtomicU32::new(VK_Z);
 static BOUND_VK_VOICE_PTT: AtomicU32 = AtomicU32::new(VK_N);
+static BOUND_VK_PALETTE: AtomicU32 = AtomicU32::new(DEFAULT_PALETTE_VK);
 
 /// Synchronizes lock-free WndProc hotkeys from the persistent [`KeybindRegistry`].
 pub fn sync_bound_vks(registry: &KeybindRegistry) {
@@ -82,6 +86,12 @@ pub fn sync_bound_vks(registry: &KeybindRegistry) {
     );
     BOUND_VK_VOICE_PTT.store(
         registry.vk_for_action(ACTION_VOICE_PTT).unwrap_or(VK_N),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_PALETTE.store(
+        registry
+            .vk_for_action(ACTION_COMMAND_PALETTE)
+            .unwrap_or(DEFAULT_PALETTE_VK),
         Ordering::Relaxed,
     );
 }
@@ -357,6 +367,13 @@ where
         }
         WM_MOUSEMOVE => {
             let (x, y) = map_mouse(lparam);
+            if ui.palette_state.is_open() && !ui.console_open {
+                let _ = ui.handle_palette_input(PaletteOverlayInput::MouseMove { x, y });
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             ui.on_mouse_move(x, y);
             InputDispatchResult {
                 consumed: capturing || nui_mouse_blocks_game,
@@ -371,6 +388,15 @@ where
                 };
             }
             let (x, y) = map_mouse(lparam);
+            if ui.palette_state.is_open() && !ui.console_open {
+                let ev = if msg == WM_LBUTTONDBLCLK {
+                    PaletteOverlayInput::MouseDoubleClick { x, y }
+                } else {
+                    PaletteOverlayInput::MouseClick { x, y }
+                };
+                let (consumed, command) = ui.handle_palette_input(ev);
+                return InputDispatchResult { consumed, command };
+            }
             let command = ui.on_left_click(x, y, now);
             InputDispatchResult {
                 consumed: true,
@@ -388,7 +414,13 @@ where
                     command: None,
                 };
             }
-            ui.on_mouse_wheel(unpack_wheel_delta(wparam));
+            let delta = unpack_wheel_delta(wparam);
+            if ui.palette_state.is_open() && !ui.console_open {
+                let (consumed, command) =
+                    ui.handle_palette_input(PaletteOverlayInput::MouseWheel { delta });
+                return InputDispatchResult { consumed, command };
+            }
+            ui.on_mouse_wheel(delta);
             InputDispatchResult {
                 consumed: true,
                 command: None,
@@ -433,6 +465,47 @@ where
                 return InputDispatchResult {
                     consumed: capturing || nui_key_blocks_game,
                     command: None,
+                };
+            }
+            let palette_vk = BOUND_VK_PALETTE.load(Ordering::Relaxed);
+            if ui.palette_state.is_open() && !ui.console_open {
+                if ui.palette_hotkey.matches_toggle_key(
+                    vk,
+                    tracker.ctrl_held,
+                    tracker.shift_held,
+                    palette_vk,
+                ) {
+                    ui.palette_state.close();
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if tracker.ctrl_held && vk == VK_V {
+                    if let Some(raw) = clipboard_reader() {
+                        let clean = sanitize_clipboard_text(&raw, MAX_CLIPBOARD_PASTE_LEN);
+                        let _ = ui.handle_palette_input(PaletteOverlayInput::Paste(clean));
+                    }
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                let (_, command) = ui.handle_palette_input(PaletteOverlayInput::KeyDown {
+                    vk,
+                    ctrl: tracker.ctrl_held,
+                    shift: tracker.shift_held,
+                });
+                if !ui.palette_state.is_open() {
+                    if vk == VK_ESCAPE {
+                        tracker.reset_modifiers();
+                    }
+                    tracker.swallow_keyup_vk = Some(vk);
+                }
+                return InputDispatchResult {
+                    consumed: true,
+                    command,
                 };
             }
             if capturing {
@@ -510,6 +583,19 @@ where
 
             // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed), respecting `<data-mp>\keybinds.json`.
             if ui.screen == OverlayScreen::InWorld && !nui.game_paused {
+                if ui.palette_hotkey.matches_toggle_key(
+                    vk,
+                    tracker.ctrl_held,
+                    tracker.shift_held,
+                    palette_vk,
+                ) && ui.toggle_command_palette()
+                {
+                    tracker.skip_next_char = true;
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
                 let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
                 let scoreboard_vk = BOUND_VK_SCOREBOARD.load(Ordering::Relaxed);
                 let ptt_vk = BOUND_VK_VOICE_PTT.load(Ordering::Relaxed);
@@ -578,14 +664,18 @@ where
             if tracker.skip_next_char {
                 tracker.skip_next_char = false;
                 let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
-                if let Some(ch) = char::from_u32(wparam as u32)
-                    && (0x30..=0x5A).contains(&chat_vk)
-                    && ch.to_ascii_uppercase() as u32 == chat_vk
-                {
-                    return InputDispatchResult {
-                        consumed: true,
-                        command: None,
-                    };
+                let palette_vk = BOUND_VK_PALETTE.load(Ordering::Relaxed);
+                if let Some(ch) = char::from_u32(wparam as u32) {
+                    let upper = ch.to_ascii_uppercase() as u32;
+                    let matches_chat = (0x30..=0x5A).contains(&chat_vk) && upper == chat_vk;
+                    let matches_palette =
+                        (0x30..=0x5A).contains(&palette_vk) && upper == palette_vk;
+                    if matches_chat || matches_palette || ch == '\u{000B}' {
+                        return InputDispatchResult {
+                            consumed: true,
+                            command: None,
+                        };
+                    }
                 }
             }
             if !capturing {
@@ -598,7 +688,11 @@ where
                 && let Some(ch) = tracker.decode_char(wparam)
                 && !ch.is_control()
             {
-                ui.on_text_char(ch);
+                if ui.palette_state.is_open() && !ui.console_open {
+                    let _ = ui.handle_palette_input(PaletteOverlayInput::TextChar(ch));
+                } else {
+                    ui.on_text_char(ch);
+                }
             }
             InputDispatchResult {
                 consumed: true,

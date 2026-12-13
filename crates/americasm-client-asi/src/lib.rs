@@ -8,6 +8,7 @@ pub mod boot_engage;
 pub mod boot_guard;
 pub mod boot_spawn;
 pub mod client_resources;
+pub mod command_palette;
 pub mod crash;
 pub mod diag_log;
 pub mod discovery;

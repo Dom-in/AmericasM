@@ -220,6 +220,19 @@ impl StandaloneOverlayUi {
                 400,
                 COL_TEXT_PRIMARY,
             );
+            if self.chat_input.starts_with('/') {
+                let _ = crate::overlay_ui::palette::render_chat_autocomplete_popup(
+                    canvas,
+                    28,
+                    iy + 32,
+                    width - 16,
+                    &self.chat_input,
+                    &self.command_catalog,
+                    &self.command_permissions,
+                    &self.palette_state.prefs,
+                    &self.completion_context,
+                );
+            }
         }
         y + height
     }
