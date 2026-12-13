@@ -519,6 +519,7 @@ pub struct ClientTransport {
     /// and recently departed players can retain an entry in this session.
     retired_pose_ticks: BTreeMap<PlayerId, u32>,
     state_bags: StateBagStore,
+    bag_notifications: bool,
     pending_bag_deltas: Vec<StateBagDelta>,
     vehicles: BTreeMap<NetEntityId, VehicleState>,
     /// Last accepted broadcast tick and local receipt time for each car.
@@ -627,6 +628,7 @@ impl ClientTransport {
             recently_left: BTreeMap::new(),
             retired_pose_ticks: BTreeMap::new(),
             state_bags: StateBagStore::new(),
+            bag_notifications: true,
             pending_bag_deltas: Vec::new(),
             vehicles: BTreeMap::new(),
             vehicle_last_seen: BTreeMap::new(),
@@ -1153,7 +1155,21 @@ impl ClientTransport {
         self.state_bags.get(target, key)
     }
 
-    /// Drains all State Bag deltas applied since the last call.
+    /// Snapshot readers can opt out of the incremental notification queue.
+    pub fn set_bag_notifications(&mut self, enabled: bool) {
+        self.bag_notifications = enabled;
+        if !enabled {
+            self.pending_bag_deltas.clear();
+        }
+    }
+
+    fn receive_bag_delta(&mut self, delta: StateBagDelta) {
+        if self.state_bags.apply_remote(&delta) && self.bag_notifications {
+            push_bounded_vec(&mut self.pending_bag_deltas, delta, MAX_PENDING_BAG_DELTAS);
+        }
+    }
+
+    /// Drains applied state bag deltas. Notifications default to enabled.
     pub fn drain_state_bag_deltas(&mut self) -> Vec<StateBagDelta> {
         std::mem::take(&mut self.pending_bag_deltas)
     }
@@ -2567,20 +2583,10 @@ impl ClientTransport {
                     payload,
                 });
             }
-            ReliableMsg::StateBagDelta(delta) => {
-                if self.state_bags.apply_remote(&delta) {
-                    push_bounded_vec(&mut self.pending_bag_deltas, delta, MAX_PENDING_BAG_DELTAS);
-                }
-            }
+            ReliableMsg::StateBagDelta(delta) => self.receive_bag_delta(delta),
             ReliableMsg::StateBagBatch(deltas) => {
                 for delta in deltas {
-                    if self.state_bags.apply_remote(&delta) {
-                        push_bounded_vec(
-                            &mut self.pending_bag_deltas,
-                            delta,
-                            MAX_PENDING_BAG_DELTAS,
-                        );
-                    }
+                    self.receive_bag_delta(delta);
                 }
             }
             ReliableMsg::OwnershipTransfer(transfer) => {
@@ -4151,6 +4157,45 @@ mod tests {
             revision,
             replicated: true,
         }
+    }
+
+    #[test]
+    fn snapshot_only_consumers_apply_every_bag_without_retaining_a_second_copy() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let mut events = Vec::new();
+        let first = departure_bag_delta(2, 1);
+        c.handle_reliable(
+            ReliableMsg::StateBagDelta(first.clone()),
+            now,
+            0,
+            &mut events,
+        );
+        assert_eq!(c.pending_bag_deltas, [first]);
+        c.set_bag_notifications(false);
+        for i in 1..=512 {
+            let a = departure_bag_delta(2, i * 3);
+            let b = departure_bag_delta(3, i * 3 + 1);
+            let next = departure_bag_delta(2, i * 3 + 2);
+            c.handle_reliable(ReliableMsg::StateBagBatch(vec![a, b]), now, i, &mut events);
+            c.handle_reliable(ReliableMsg::StateBagDelta(next), now, i, &mut events);
+        }
+        let target = BagTarget::Player(PlayerId(2));
+        assert_eq!(
+            c.state_bags().get_with_revision(target, "world:pop_owner"),
+            Some((&BagValue::Bool(true), 1538))
+        );
+        assert_eq!(c.state_bags().len(), 2);
+        assert_eq!(c.drain_state_bag_deltas().len(), 0);
+        c.set_bag_notifications(true);
+        let fresh = departure_bag_delta(2, 1539);
+        c.handle_reliable(
+            ReliableMsg::StateBagDelta(fresh.clone()),
+            now,
+            513,
+            &mut events,
+        );
+        assert_eq!(c.drain_state_bag_deltas(), [fresh]);
     }
 
     fn departure_bag_case(batch: bool, late: bool, reason: &str) {

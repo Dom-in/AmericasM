@@ -2356,6 +2356,8 @@ impl AsiRuntime {
             americasm_nui::nui_profile_dir_for_server(&root, &self.last_connected_endpoint)
         });
         self.transport = connected;
+        // The ASI reads the current store directly, including on reconnect.
+        self.transport.set_bag_notifications(false);
         self.transport.set_voice_reception(self.enable_voice);
     }
 
@@ -2366,6 +2368,7 @@ impl AsiRuntime {
             .or_else(|| std::env::var("CTA_MP_VOICE").ok());
         let enable_voice = voice_enabled_from_env(voice_env.as_deref());
         let mut transport = ClientTransport::new();
+        transport.set_bag_notifications(false);
         transport.set_voice_reception(enable_voice);
         Self {
             dll_dir: None,
