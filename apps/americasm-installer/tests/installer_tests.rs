@@ -21,6 +21,39 @@ use americasm_proto::{
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn setup_metadata_and_release_tag_match_the_workspace() {
+    let version = env!("CARGO_PKG_VERSION");
+    let windows = format!("{version}.0");
+    let numeric = windows.replace('.', ",");
+    let manifest = include_str!("../assets/americasm-setup.manifest");
+    let resource = include_str!("../assets/americasm-setup.rc");
+    let expected_manifest = format!("version=\"{windows}\"");
+    assert!(manifest.lines().any(|line| line.trim() == expected_manifest));
+    for field in ["FILEVERSION", "PRODUCTVERSION"] {
+        let expected = format!("{field} {numeric}");
+        assert!(
+            resource.lines().any(|line| line.trim() == expected),
+            "{expected}"
+        );
+    }
+    for field in ["FileVersion", "ProductVersion"] {
+        let expected = format!(r#"VALUE "{field}", "{windows}\0""#);
+        assert!(
+            resource.lines().any(|line| line.trim() == expected),
+            "{expected}"
+        );
+    }
+    // The Windows release job runs this suite before signing the assets.
+    if std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("tag") {
+        assert_eq!(
+            std::env::var("GITHUB_REF_NAME").expect("release tag name"),
+            format!("v{version}"),
+            "release tag must match the signed version"
+        );
+    }
+}
+
 fn fresh_temp_dir(label: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
