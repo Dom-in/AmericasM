@@ -4100,21 +4100,9 @@ impl StandaloneOverlayUi {
                 h.opt_str(self.status_banner.as_deref());
             }
             OverlayScreen::InWorld => {
-                h.str(&hud.connection_status);
-                h.str(&hud.server_name);
-                h.u16(hud.local_player_id);
-                h.bool(hud.encrypted);
-                h.usize(hud.player_count);
-                h.u16(hud.max_players);
-                h.u32(hud.rtt_ms);
-                h.u32(hud.packet_loss_pct.to_bits());
-                h.u16(hud.server_tick_hz);
-                h.u32(hud.active_remote_peds);
-                h.u32(hud.active_remote_vehicles);
-                h.u32(hud.active_remote_props);
-                h.str(&hud.local_nickname);
                 h.bool(hud.map_self_hover);
                 if hud.map_self_hover {
+                    h.str(&hud.local_nickname);
                     h.u32(self.cursor_x as u32);
                     h.u32(self.cursor_y as u32);
                 }
@@ -4131,12 +4119,36 @@ impl StandaloneOverlayUi {
                     hud.local_armor
                         .map_or(u32::MAX, |v| v.max(0.0).round() as u32),
                 );
-                h.u64(hud.lmp3_caps);
-                h.bool(hud.netdump_active);
                 h.bool(self.resmon_hud_open);
                 h.bool(self.netgraph_open);
                 h.bool(self.devhud_open);
                 h.bool(self.scoreboard_open);
+                if self.netgraph_open {
+                    let loss = if hud.packet_loss_pct.is_finite() {
+                        hud.packet_loss_pct.clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    h.u32(hud.rtt_ms);
+                    h.u16((loss * 10.0).round() as u16);
+                    h.u16(hud.server_tick_hz);
+                    h.bool(hud.netdump_active);
+                    h.u64(hud.lmp3_caps);
+                }
+                if self.netgraph_open || self.devhud_open {
+                    h.u32(hud.active_remote_peds);
+                    h.u32(hud.active_remote_vehicles);
+                    h.u32(hud.active_remote_props);
+                }
+                if self.devhud_open {
+                    h.u64(hud.lmp3_caps);
+                }
+                if self.scoreboard_open {
+                    h.str(&hud.server_name);
+                    h.usize(hud.player_count);
+                    h.u16(hud.max_players);
+                    h.u32(hud.rtt_ms);
+                }
                 h.bool(self.chat_open);
                 if self.chat_open {
                     h.str(&self.chat_input);
@@ -8216,6 +8228,62 @@ const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 const HELP_TEXT_LIFETIME: Duration = Duration::from_millis(2600);
 const HITMARKER_LIFETIME: Duration = Duration::from_millis(180);
 
+fn point_moved_past_deadband(
+    point: [f32; 3],
+    cam: &CameraProjectionSnapshot,
+    painted: &CameraProjectionSnapshot,
+    w: f32,
+    h: f32,
+) -> bool {
+    if cam.view_proj == painted.view_proj {
+        return false;
+    }
+    let project = |c: &CameraProjectionSnapshot| {
+        crate::overlay_d3d12::world_to_screen(point, &c.view_proj, w, h)
+    };
+    match (project(cam), project(painted)) {
+        (Some((x, y, _)), Some((u, v, _))) => (x - u) * (x - u) + (y - v) * (y - v) > 1.5 * 1.5,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// Shared visibility predicate used by `world_3d_overlay_in_range`, `hash_visible_world_3d`,
+/// and `render_world_3d_overlay` so fast refresh, dirty hashing, and drawing always agree.
+fn marker_is_visible_in_range(m: &WorldMarkerRender, cam: &CameraProjectionSnapshot) -> bool {
+    let visible = m.visible.clamp(0.0, 1.0);
+    if visible <= 0.02 {
+        return false;
+    }
+    let dist_pos = dist_3d(cam.cam_pos, m.pos);
+    if !dist_pos.is_finite() || dist_pos > m.draw_dist.clamp(1.0, 500.0) {
+        return false;
+    }
+    if m.kind != 1 {
+        let plane_z = m.ground.map_or(m.pos[2], |g| g.z);
+        let center = [m.pos[0], m.pos[1], plane_z];
+        let max_d = m.draw_dist.clamp(1.0, RING_MAX_DIST_M);
+        let dist = dist_3d(cam.cam_pos, center);
+        if !dist.is_finite() || dist >= max_d {
+            return false;
+        }
+    }
+    true
+}
+
+fn world_text_is_visible_in_range(wt: &WorldTextRender, cam: &CameraProjectionSnapshot) -> bool {
+    if wt.text.is_empty() {
+        return false;
+    }
+    let dist = dist_3d(cam.cam_pos, wt.pos);
+    dist.is_finite() && dist <= wt.max_dist.clamp(1.0, 250.0)
+}
+
+fn nametag_is_visible_in_range(tag: &NametagRender, cam: &CameraProjectionSnapshot) -> bool {
+    let dist = dist_3d(cam.cam_pos, tag.world_pos);
+    dist.is_finite() && dist <= NAMETAG_MAX_DIST
+}
+
 // Geometry is part of the dirty key. Reprojecting it with the last painted camera
 // recovers the previous screen positions without allocating a per-marker cache.
 // Compare against the paint, not the last poll, so slow pans accumulate.
@@ -8229,16 +8297,7 @@ fn marker_moved(
     if cam.view_proj == painted.view_proj {
         return false;
     }
-    let moved = |point| {
-        let project = |c: &CameraProjectionSnapshot| {
-            crate::overlay_d3d12::world_to_screen(point, &c.view_proj, w, h)
-        };
-        match (project(cam), project(painted)) {
-            (Some((x, y, _)), Some((u, v, _))) => (x - u) * (x - u) + (y - v) * (y - v) > 1.5 * 1.5,
-            (None, None) => false,
-            _ => true,
-        }
-    };
+    let moved = |point| point_moved_past_deadband(point, cam, painted, w, h);
     let [x, y, z] = m.pos;
     let [rx, ry, rz] = m.scale.map(|r| r.clamp(0.15, 25.0));
     if m.kind == 1 {
@@ -8280,10 +8339,10 @@ fn hash_visible_world_3d(
 
     let mut has_marker = false;
     for m in &hud.world_markers {
-        let dist = dist_3d(cam.cam_pos, m.pos);
-        if !dist.is_finite() || dist > m.draw_dist.clamp(1.0, 500.0) {
+        if !marker_is_visible_in_range(m, &cam) {
             continue;
         }
+        let dist = dist_3d(cam.cam_pos, m.pos);
         // Rings reach up to 25 m from their centre, so only skip markers whose centre is both
         // farther than that and well outside the view.
         let centre_near_view =
@@ -8320,11 +8379,7 @@ fn hash_visible_world_3d(
     }
 
     for wt in &hud.world_texts {
-        if wt.text.is_empty() {
-            continue;
-        }
-        let dist = dist_3d(cam.cam_pos, wt.pos);
-        if !dist.is_finite() || dist > wt.max_dist.clamp(1.0, 250.0) {
+        if !world_text_is_visible_in_range(wt, &cam) {
             continue;
         }
         if let Some((sx, sy, _)) =
@@ -8332,15 +8387,20 @@ fn hash_visible_world_3d(
             && !(sx < -200.0 || sx > vp_w + 200.0 || sy < -64.0 || sy > vp_h + 64.0)
         {
             h.u32(wt.handle);
-            h.u32(sx.round() as i32 as u32);
-            h.u32(sy.round() as i32 as u32);
+            h.bool(
+                painted.is_some_and(|prev| {
+                    point_moved_past_deadband(wt.pos, &cam, prev, vp_w, vp_h)
+                }),
+            );
+            for v in wt.pos {
+                h.u32(v.to_bits());
+            }
             h.str(&wt.text);
         }
     }
 
     for tag in &hud.nametags {
-        let dist = dist_3d(cam.cam_pos, tag.world_pos);
-        if !dist.is_finite() || dist > NAMETAG_MAX_DIST {
+        if !nametag_is_visible_in_range(tag, &cam) {
             continue;
         }
         if let Some((sx, sy, _)) =
@@ -8348,8 +8408,12 @@ fn hash_visible_world_3d(
             && !(sx < -180.0 || sx > vp_w + 180.0 || sy < -80.0 || sy > vp_h + 80.0)
         {
             h.u16(tag.player_id);
-            h.u32(sx.round() as i32 as u32);
-            h.u32(sy.round() as i32 as u32);
+            h.bool(painted.is_some_and(|prev| {
+                point_moved_past_deadband(tag.world_pos, &cam, prev, vp_w, vp_h)
+            }));
+            for v in tag.world_pos {
+                h.u32(v.to_bits());
+            }
             h.str(&tag.name);
             h.bool(tag.downed);
             h.bool(tag.speaking);
@@ -8366,14 +8430,17 @@ pub fn world_3d_overlay_in_range(hud: &InWorldHudSnapshot) -> bool {
     let Some(cam) = hud.camera else {
         return false;
     };
-    !hud.nametags.is_empty()
+    hud.nametags
+        .iter()
+        .any(|t| nametag_is_visible_in_range(t, &cam))
         || hud
             .world_markers
             .iter()
-            .any(|m| dist_3d(cam.cam_pos, m.pos) <= m.draw_dist.clamp(1.0, 500.0))
-        || hud.world_texts.iter().any(|t| {
-            !t.text.is_empty() && dist_3d(cam.cam_pos, t.pos) <= t.max_dist.clamp(1.0, 250.0)
-        })
+            .any(|m| marker_is_visible_in_range(m, &cam))
+        || hud
+            .world_texts
+            .iter()
+            .any(|t| world_text_is_visible_in_range(t, &cam))
 }
 
 /// Ground rings are not drawn beyond this distance (no ring shows through a block of houses).
@@ -9052,16 +9119,10 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
             .collect();
         // 1. 3D Ground Markers (rings on the ground, chevrons).
         for m in &hud.world_markers {
-            let max_d = m.draw_dist.clamp(1.0, 500.0);
-            let dist = dist_3d(cam.cam_pos, m.pos);
-            if !dist.is_finite() || dist > max_d {
+            if !marker_is_visible_in_range(m, &cam) {
                 continue;
             }
-            // Behind a wall: faded by the game thread's line probe.
             let visible = m.visible.clamp(0.0, 1.0);
-            if visible <= 0.02 {
-                continue;
-            }
             let rx = m.scale[0].clamp(0.15, 25.0);
             let rz = m.scale[2].clamp(0.15, 25.0);
             let alpha = (visible * 255.0).round() as u8;
@@ -9113,14 +9174,10 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
         // 2. Floating 3D World Prompts & `DrawText3D` (`#171A21` + `1px #2E3A4B`).
         let mut projected_texts: Vec<(f32, i32, i32, &str)> = Vec::new();
         for wt in &hud.world_texts {
-            if wt.text.is_empty() {
+            if !world_text_is_visible_in_range(wt, &cam) {
                 continue;
             }
-            let max_d = wt.max_dist.clamp(1.0, 250.0);
             let dist = dist_3d(cam.cam_pos, wt.pos);
-            if !dist.is_finite() || dist > max_d {
-                continue;
-            }
             if let Some((sx, sy, _)) =
                 crate::overlay_d3d12::world_to_screen(wt.pos, &cam.view_proj, vp_w, vp_h)
             {
@@ -9162,10 +9219,10 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
         // 3. Overhead Player Nametags (within 25 m: `Name (#ID)`, downed, voice; no health).
         let mut projected_tags: Vec<(f32, i32, i32, &NametagRender)> = Vec::new();
         for tag in &hud.nametags {
-            let dist = dist_3d(cam.cam_pos, tag.world_pos);
-            if !dist.is_finite() || dist > NAMETAG_MAX_DIST {
+            if !nametag_is_visible_in_range(tag, &cam) {
                 continue;
             }
+            let dist = dist_3d(cam.cam_pos, tag.world_pos);
             if let Some((sx, sy, _)) =
                 crate::overlay_d3d12::world_to_screen(tag.world_pos, &cam.view_proj, vp_w, vp_h)
             {
@@ -10647,5 +10704,173 @@ mod u18_creator_tests {
         ui.on_paste(&two_part);
         assert_eq!(ui.creator_name, two_part);
         assert!(ui.submit_character_creator().is_some());
+    }
+}
+
+#[cfg(test)]
+mod u08_overlay_invalidation_tests {
+    use super::*;
+
+    fn test_camera() -> CameraProjectionSnapshot {
+        CameraProjectionSnapshot {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            cam_pos: [0.0, 0.0, 0.0],
+            cam_fwd: [0.0, 1.0, 0.0],
+        }
+    }
+
+    fn shift_cam_x_px(base: CameraProjectionSnapshot, px: f32, width: f32) -> CameraProjectionSnapshot {
+        let mut cam = base;
+        for col in &mut cam.view_proj {
+            col[0] += 2.0 * px / width * col[3];
+        }
+        cam
+    }
+
+    #[test]
+    fn behind_wall_ring_far_ring_and_far_nametag_do_not_trigger_in_range_or_camera_redraws() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(960, 540);
+        let base = test_camera();
+        let mut hud = InWorldHudSnapshot {
+            camera: Some(base),
+            world_markers: vec![
+                // Behind a wall (visible == 0.0)
+                WorldMarkerRender {
+                    handle: 1,
+                    kind: 0,
+                    pos: [0.0, 5.0, 0.0],
+                    scale: [1.5, 1.5, 1.0],
+                    color: [76, 163, 232, 255],
+                    draw_dist: 40.0,
+                    ground: None,
+                    visible: 0.0,
+                },
+                // Ground ring beyond RING_MAX_DIST_M (45m) even though draw_dist is 200m
+                WorldMarkerRender {
+                    handle: 2,
+                    kind: 0,
+                    pos: [0.0, 60.0, 0.0],
+                    scale: [1.5, 1.5, 1.0],
+                    color: [76, 163, 232, 255],
+                    draw_dist: 200.0,
+                    ground: None,
+                    visible: 1.0,
+                },
+            ],
+            nametags: vec![NametagRender {
+                player_id: 9,
+                name: "Distant".to_owned(),
+                world_pos: [0.0, 40.0, 1.0], // > NAMETAG_MAX_DIST (25m)
+                downed: false,
+                speaking: false,
+            }],
+            ..InWorldHudSnapshot::default()
+        };
+
+        assert!(
+            !world_3d_overlay_in_range(&hud),
+            "behind-wall ring, ring beyond 45m cap, and nametag beyond 25m must not be in range"
+        );
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.camera = Some(shift_cam_x_px(base, 5.0, 960.0));
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "camera movement with only invisible/out-of-cap 3D items must cause 0 redraws"
+        );
+    }
+
+    #[test]
+    fn hidden_volatile_hud_counters_do_not_invalidate_in_world_fingerprint() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let mut hud = InWorldHudSnapshot {
+            rtt_ms: 28,
+            packet_loss_pct: 0.01,
+            server_tick_hz: 60,
+            active_remote_peds: 2,
+            active_remote_vehicles: 1,
+            active_remote_props: 5,
+            ..InWorldHudSnapshot::default()
+        };
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Netgraph, devhud and scoreboard are all closed -> jittering telemetry must not redraw.
+        hud.rtt_ms = 49;
+        hud.packet_loss_pct = 0.04;
+        hud.server_tick_hz = 59;
+        hud.active_remote_peds = 8;
+        hud.active_remote_vehicles = 4;
+        hud.active_remote_props = 20;
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "volatile telemetry counters must not redraw when netgraph/devhud/scoreboard are closed"
+        );
+
+        // When netgraph is open, sub-0.1% packet loss noise still stays quantized, while 0.2% change redraws.
+        ui.netgraph_open = true;
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.packet_loss_pct = 0.044;
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "sub-tenth packet_loss_pct noise must not redraw netgraph"
+        );
+        hud.packet_loss_pct = 0.2;
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "displayed 0.1% packet_loss_pct change must redraw netgraph"
+        );
+    }
+
+    #[test]
+    fn nametag_and_world_text_respect_painted_camera_deadband_for_1px_vs_2px_move() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(960, 540);
+        let base = test_camera();
+        let mut hud = InWorldHudSnapshot {
+            camera: Some(base),
+            nametags: vec![NametagRender {
+                player_id: 3,
+                name: "Nearby".to_owned(),
+                world_pos: [0.0, 0.0, 0.5],
+                downed: false,
+                speaking: false,
+            }],
+            world_texts: vec![WorldTextRender {
+                handle: 4,
+                pos: [0.1, 0.0, 0.5],
+                text: "Press E".to_owned(),
+                max_dist: 15.0,
+            }],
+            ..InWorldHudSnapshot::default()
+        };
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // 1px sway is within 1.5px deadband -> zero redraw.
+        hud.camera = Some(shift_cam_x_px(base, 1.0, 960.0));
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "1px camera sway must stay within 1.5px deadband for nametag/world_text"
+        );
+
+        // 2px move exceeds 1.5px deadband -> redraws once.
+        hud.camera = Some(shift_cam_x_px(base, 2.0, 960.0));
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "2px camera move must redraw nametag/world_text"
+        );
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Label change redraws even with stationary camera.
+        hud.world_texts[0].text = "Press F".to_owned();
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
     }
 }
