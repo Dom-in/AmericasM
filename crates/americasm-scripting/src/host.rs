@@ -681,6 +681,7 @@ struct HostState {
     pressed_controls: BTreeSet<String>,
     control_input_suppressed: bool,
     hud_notices: Vec<ScriptHudNotice>,
+    settings_tab_ops: Vec<(String, crate::settings_tabs::TabOp)>,
     shop_zones: Vec<ShopZone>,
     shop_zones_version: u64,
     db_bridge: Option<Arc<dyn DbBridge>>,
@@ -747,6 +748,7 @@ impl InMemoryHostApi {
                 pressed_controls: BTreeSet::new(),
                 control_input_suppressed: false,
                 hud_notices: Vec::new(),
+                settings_tab_ops: Vec::new(),
                 shop_zones: Vec::new(),
                 shop_zones_version: 1,
                 db_bridge: None,
@@ -1119,6 +1121,11 @@ impl InMemoryHostApi {
 
     pub fn drain_hud_notices(&self) -> Vec<ScriptHudNotice> {
         std::mem::take(&mut self.inner.lock().expect("host lock").hud_notices)
+    }
+
+    /// The settings tab changes client resources queued, as (resource, change), in order.
+    pub fn drain_settings_tab_ops(&self) -> Vec<(String, crate::settings_tabs::TabOp)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").settings_tab_ops)
     }
 
     pub fn set_shop_zones(&self, zones: Vec<ShopZone>) {
@@ -1755,6 +1762,18 @@ impl ScriptHostApi for InMemoryHostApi {
                 text: clean.to_owned(),
                 is_help: true,
             });
+        }
+        Ok(())
+    }
+
+    fn settings_tab_op(
+        &self,
+        resource: &str,
+        op: crate::settings_tabs::TabOp,
+    ) -> Result<(), ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.settings_tab_ops.len() < 256 {
+            st.settings_tab_ops.push((resource.to_owned(), op));
         }
         Ok(())
     }
@@ -2744,6 +2763,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let report = st.ownership.dispose_resource(resource);
         st.commands.retain(|_, c| c.resource != resource);
         st.key_mappings.retain(|k| k.resource != resource);
+        st.settings_tab_ops.retain(|(r, _)| r != resource);
         st.blips.retain(|_, b| b.resource != resource);
         st.world_markers.retain(|_, m| m.resource != resource);
         st.world_texts.retain(|_, t| t.resource != resource);

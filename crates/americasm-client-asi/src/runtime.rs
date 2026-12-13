@@ -1540,6 +1540,8 @@ pub struct AsiRuntime {
     voice_ptt: bool,
     voice_range: VoiceRange,
     voice_radio_freq: u32,
+    /// Open mic (voice activity sends the voice, besides push-to-talk), from the settings Voice tab.
+    voice_open_mic: bool,
     transport: ClientTransport,
     world_sync: StandaloneWorldSync,
     resources: ClientResourceManager,
@@ -1821,6 +1823,7 @@ impl AsiRuntime {
             voice_ptt: false,
             voice_range: VoiceRange::Normal,
             voice_radio_freq: 0,
+            voice_open_mic: false,
             transport: ClientTransport::new(),
             world_sync: StandaloneWorldSync::new(),
             resources: ClientResourceManager::new(),
@@ -1981,6 +1984,7 @@ impl AsiRuntime {
             eng.set_push_to_talk(self.voice_ptt);
             eng.set_range(self.voice_range);
             eng.set_radio_freq(self.voice_radio_freq);
+            eng.set_vad_enabled(self.voice_open_mic);
             self.voice = Some(eng);
         }
     }
@@ -2367,6 +2371,29 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         } else {
             None
         };
+
+        // Our tabs (Voice, Key Binds, resources' tabs) on the game's own Settings screen: MP only,
+        // and only with every pattern resolved. `AMERICASM_SETTINGS_TABS=0` keeps them out.
+        if rt.enabled {
+            let off = std::env::var("AMERICASM_SETTINGS_TABS").as_deref() == Ok("0");
+            match title.settings_tabs {
+                _ if off => {
+                    crate::diag_log::log("settings_tabs", "off (AMERICASM_SETTINGS_TABS=0)")
+                }
+                None => crate::diag_log::log("settings_tabs", "off (patterns not resolved)"),
+                Some(ref r) => {
+                    // SAFETY: `title.base` / `title.size` are the running title the patterns were
+                    // uniquely resolved in; no pause menu has been built yet.
+                    let res = unsafe {
+                        crate::settings_tabs::install(title.base, title.size, r, &rt.data_mp_dir())
+                    };
+                    match res {
+                        Ok(()) => crate::diag_log::log("settings_tabs", "installed"),
+                        Err(e) => crate::diag_log::log("settings_tabs", &format!("failed: {e}")),
+                    }
+                }
+            }
+        }
 
         // Install AOB-resolved SP Story Purge & SP currency wallet hide hooks.
         let story_purge_hooks = unsafe {
@@ -2871,6 +2898,92 @@ pub fn set_voice_channel(range: VoiceRange, radio_freq: u32) -> bool {
         voice.set_radio_freq(radio_freq);
     }
     true
+}
+
+/// The voice settings the settings screen's Voice tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceSettingsView {
+    pub enabled: bool,
+    pub open_mic: bool,
+    pub range: VoiceRange,
+}
+
+/// The voice settings now (`None` while the runtime is busy).
+pub fn voice_settings() -> Option<VoiceSettingsView> {
+    let rt = runtime_lock().try_lock().ok()?;
+    Some(VoiceSettingsView {
+        enabled: rt.enable_voice,
+        open_mic: rt.voice_open_mic,
+        range: rt.voice_range,
+    })
+}
+
+/// Turns open mic on or off: voice activity sends the voice, besides push-to-talk.
+pub fn set_voice_open_mic(open: bool) -> bool {
+    let Ok(mut rt) = runtime_lock().lock() else {
+        return false;
+    };
+    rt.voice_open_mic = open;
+    if let Some(ref mut voice) = rt.voice {
+        voice.set_vad_enabled(open);
+    }
+    true
+}
+
+/// Sets the proximity voice range, keeping the radio frequency.
+pub fn set_voice_range(range: VoiceRange) -> bool {
+    let freq = match runtime_lock().lock() {
+        Ok(rt) => rt.voice_radio_freq,
+        Err(_) => return false,
+    };
+    set_voice_channel(range, freq)
+}
+
+/// Plays the voice test tone (as `F8 voice_test`); `false` when voice is off.
+pub fn play_voice_test_tone() -> bool {
+    let Ok(mut rt) = runtime_lock().lock() else {
+        return false;
+    };
+    rt.ensure_voice_initialized();
+    match rt.voice.as_mut() {
+        Some(voice) => {
+            voice.trigger_voice_test_tone();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The registered key binds (built-in actions and resources' `RegisterKeyMapping`), sorted by
+/// action (`None` while the runtime is busy).
+pub fn keybind_list() -> Option<Vec<crate::keybinds::KeyMapping>> {
+    runtime_lock().try_lock().ok().map(|rt| rt.keybinds.list())
+}
+
+/// Binds `action` to `key` (a key name), saves `keybinds.json` and applies it, as `F8 bind`.
+pub fn rebind_key(action: &str, key: &str) -> Result<crate::keybinds::KeyMapping, String> {
+    let mut rt = runtime_lock()
+        .lock()
+        .map_err(|_| "runtime unavailable".to_owned())?;
+    rebind_key_locked(&mut rt, action, key)
+}
+
+fn rebind_key_locked(
+    rt: &mut AsiRuntime,
+    action: &str,
+    key: &str,
+) -> Result<crate::keybinds::KeyMapping, String> {
+    if rt.keybinds.storage_path().is_none() {
+        let dir = rt.data_mp_dir();
+        rt.keybinds.configure_storage_dir(&dir);
+    }
+    let updated = rt.keybinds.rebind(action, key)?;
+    crate::overlay_input::sync_bound_vks(&rt.keybinds);
+    crate::diag_log::log(
+        "keybind_updated",
+        &format!("action={} key={}", updated.action, updated.bound_key),
+    );
+    Ok(updated)
 }
 
 /// Tells the server at once that the player left when the game window closes, so other players
@@ -3405,17 +3518,8 @@ fn drain_overlay_commands() {
             }
             OverlayCommand::BindKey { action, key } => {
                 if let Ok(mut rt) = runtime_lock().try_lock() {
-                    if rt.keybinds.storage_path().is_none() {
-                        let dir = rt.data_mp_dir();
-                        rt.keybinds.configure_storage_dir(&dir);
-                    }
-                    match rt.keybinds.rebind(&action, &key) {
+                    match rebind_key_locked(&mut rt, &action, &key) {
                         Ok(updated) => {
-                            crate::overlay_input::sync_bound_vks(&rt.keybinds);
-                            crate::diag_log::log(
-                                "keybind_updated",
-                                &format!("action={} key={}", updated.action, updated.bound_key),
-                            );
                             crate::overlay_d3d12::push_console_log(format!(
                                 "BOUND '{}' -> {} (saved to keybinds.json)",
                                 updated.action, updated.bound_key
@@ -3465,6 +3569,7 @@ fn drain_overlay_commands() {
                     if let Some(ref mut voice) = rt.voice {
                         let next = mode.unwrap_or(!voice.vad_enabled());
                         voice.set_vad_enabled(next);
+                        rt.voice_open_mic = next;
                         let st = if next { "ON" } else { "OFF" };
                         crate::overlay_d3d12::push_console_log(format!(
                             "VOICE ENERGY+ZCR VAD: {st}"
@@ -7068,6 +7173,14 @@ fn run_script_tick_inner(paused: bool) {
                 Some(&native_snap),
             );
             apply_client_script_flush(rt_ref, lua_flush);
+            let picks = rt_ref.transport.server_addr().map(|server| {
+                crate::settings_tabs::server_tabs::saved_file(
+                    &rt_ref.data_mp_dir(),
+                    &server.to_string(),
+                )
+            });
+            let tabs_flush = rt_ref.resources.tick_settings_tabs(picks);
+            apply_client_script_flush(rt_ref, tabs_flush);
             crate::perf_stats::record_lua(lua_started.elapsed());
             let local_pid = rt_ref.transport.local_player_id();
             let render_ms = rt_ref.transport.render_server_time_ms();
@@ -7146,7 +7259,7 @@ fn run_script_tick_inner(paused: bool) {
             if rt_ref.enable_voice {
                 let local_id = rt_ref.transport.local_player_id();
                 let incoming_voice = rt_ref.transport.drain_voice_frames();
-                if rt_ref.voice_ptt || !incoming_voice.is_empty() {
+                if rt_ref.voice_ptt || rt_ref.voice_open_mic || !incoming_voice.is_empty() {
                     rt_ref.ensure_voice_initialized();
                 }
                 for vf in &incoming_voice {
@@ -8739,6 +8852,7 @@ mod tests {
             save_free_boot: crate::discovery::ResolvedSaveFreeBoot::default(),
             stability_hooks: crate::discovery::ResolvedStabilityHooks::default(),
             stream_content: crate::discovery::ResolvedStreamContent::default(),
+            settings_tabs: None,
         };
 
         assert!(

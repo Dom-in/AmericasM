@@ -42,10 +42,23 @@ pub fn set_gated(gated: bool) {
     }
 }
 
+/// Set while the settings screen's Key Binds page waits for a key (and until the keys pressed
+/// are let go): the key goes to the bind, not to the game.
+static CAPTURE_GATED: AtomicBool = AtomicBool::new(false);
+
+/// Settings Key Binds page: whether a key capture owns the keyboard.
+pub fn set_capture_gated(gated: bool) {
+    if gated {
+        CAPTURE_GATED.store(true, Ordering::Release);
+    } else if CAPTURE_GATED.swap(false, Ordering::AcqRel) {
+        RELEASED_AT_MS.store(now_ms(), Ordering::Release);
+    }
+}
+
 /// Whether our UI owns the keyboard now (or gave it back under [`RELEASE_GRACE_MS`] ago).
 pub fn ui_owns_keyboard() -> bool {
     keys_hidden(
-        GATED.load(Ordering::Acquire),
+        GATED.load(Ordering::Acquire) || CAPTURE_GATED.load(Ordering::Acquire),
         RELEASED_AT_MS.load(Ordering::Acquire),
         now_ms(),
     )
@@ -69,7 +82,7 @@ unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
     }
     if !is_mouse_vk(vk)
         && keys_hidden(
-            GATED.load(Ordering::Acquire),
+            GATED.load(Ordering::Acquire) || CAPTURE_GATED.load(Ordering::Acquire),
             RELEASED_AT_MS.load(Ordering::Acquire),
             now_ms(),
         )
