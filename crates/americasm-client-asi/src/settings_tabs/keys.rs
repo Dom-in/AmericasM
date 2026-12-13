@@ -234,6 +234,7 @@ pub fn capture_take() -> Option<Captured> {
 }
 
 /// One step of the capture; whether the game must not get the keyboard now.
+#[cfg(test)]
 fn capture_step(down: &dyn Fn(u32) -> bool) -> bool {
     let mut g = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     if !live_poll_context().is_active() {
