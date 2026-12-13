@@ -3731,7 +3731,7 @@ impl StandaloneWorldSync {
         let cv = title.combat_veh_sync;
         let w3d = title.world_3d_sync;
         self.tick_counter = self.tick_counter.wrapping_add(1);
-        unsafe { self.flush_seat_fence(title.base, &ws, local_veh_ptr, now) };
+        unsafe { self.flush_seat_fence(title.base, &ws, &ext, &cv, local_veh_ptr, now) };
 
         // 0. Enable `CanAttackFriendly` (flag 121) once per local ped so melee lock-on works
         //    against remote MP players when `ped_comp_config_flags` is AOB-resolved.
@@ -4271,7 +4271,7 @@ impl StandaloneWorldSync {
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
-        unsafe { self.flush_seat_fence(title.base, &ws, local_veh_ptr, now) };
+        unsafe { self.flush_seat_fence(title.base, &ws, &ext, &cv, local_veh_ptr, now) };
         self.seat_fence.is_idle()
     }
 
@@ -4541,6 +4541,8 @@ impl StandaloneWorldSync {
         &mut self,
         base: usize,
         ws: &ResolvedWorldSync,
+        ext: &ResolvedExtendedSync,
+        cv: &ResolvedCombatVehicleSync,
         local_veh_ptr: Option<usize>,
         now: Instant,
     ) {
@@ -4553,7 +4555,21 @@ impl StandaloneWorldSync {
                 DeferredKind::Ped => is_valid_ped_entity(d.ptr, d.handle, d.vtable),
                 DeferredKind::Vehicle => is_valid_vehicle_entity(d.ptr, d.handle, d.vtable),
             };
-            if d.may_delete(alive, local_veh_ptr) {
+            // The fence protects a queued job's lifetime. Its expiry does not
+            // prove that the job succeeded, or that nobody got in meanwhile.
+            // If we lose confirmation, leave the entity to the engine instead
+            // of freeing an occupied seat or blocking the next session.
+            let released = d.may_delete(alive, local_veh_ptr)
+                && match d.kind {
+                    DeferredKind::Ped => {
+                        read_ped_seat_state(base, ext, d.ptr, d.handle) == PedSeatState::OnFoot
+                    }
+                    DeferredKind::Vehicle => {
+                        unsafe { read_vehicle_seat_occupants(base, cv, d.ptr) }
+                            .is_some_and(|seats| seats_all_empty(&seats))
+                    }
+                };
+            if released {
                 match d.kind {
                     DeferredKind::Ped => unsafe { engine_destroy_ped(base, ws, d.ptr) },
                     DeferredKind::Vehicle => unsafe { engine_destroy_vehicle(base, ws, d.ptr) },
@@ -4562,7 +4578,7 @@ impl StandaloneWorldSync {
             crate::diag_log::log(
                 "deferred_destroy",
                 &format!(
-                    "kind={} handle=0x{:08x} alive={}",
+                    "kind={} handle=0x{:08x} alive={} released={released}",
                     match d.kind {
                         DeferredKind::Ped => "ped",
                         DeferredKind::Vehicle => "vehicle",
@@ -14485,6 +14501,140 @@ mod layout_tests {
         assert!(fence.take_released().is_empty());
         fence.expire(1 + SEAT_CHANGE_FENCE_TICKS, now + SEAT_CHANGE_FENCE);
         assert_eq!(fence.take_released(), [retired]);
+    }
+
+    // The title uses the low four address bits as tags on components.
+    #[repr(align(16))]
+    struct AlignedSeatFixture<T>(T);
+
+    #[test]
+    fn deferred_vehicle_still_holding_a_rider_is_not_destroyed() {
+        use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+        static SEATS: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static DELETED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn get_seats(_handle: u32) -> *const u8 {
+            SEATS.load(Ordering::Relaxed)
+        }
+        unsafe extern "C" fn delete(_ptr: *mut u8, _flag: u8) {
+            DELETED.fetch_add(1, Ordering::Relaxed);
+        }
+        let base = (get_seats as *const () as usize).min(delete as *const () as usize);
+        // SAFETY: all fields are usize RVAs. Only veh_destroy is invoked.
+        let mut ws: ResolvedWorldSync = unsafe { std::mem::zeroed() };
+        ws.veh_destroy = delete as *const () as usize - base;
+        let cv = ResolvedCombatVehicleSync {
+            veh_comp_seats_get: Some(get_seats as *const () as usize - base),
+            ..Default::default()
+        };
+        let slots = &mut AlignedSeatFixture(
+            [HANDLE_INDEX_MASK; VEH_SEAT_OCCUPANTS_OFF / 4 + VEH_SEAT_COUNT],
+        )
+        .0;
+        let now = Instant::now();
+        for occupied in [true, false] {
+            let mut world = StandaloneWorldSync::new();
+            let id = NetEntityId(17);
+            let mut body = [0u8; 256];
+            bind_test_vehicle(&mut world, id, &mut body, 0x0044_002c);
+            let car = world.vehicles.remove(&id).unwrap();
+            world.seat_fence.record(0x200000, car.veh_ptr, 0, now);
+            // SAFETY: the stub and the fake car and seat list live for the test.
+            unsafe { world.destroy_vehicle_fenced(base, &ws, &car) };
+            assert_eq!(DELETED.load(Ordering::Relaxed), 0);
+            slots[VEH_SEAT_OCCUPANTS_OFF / 4 + 2] = if occupied {
+                0x004_0012
+            } else {
+                HANDLE_INDEX_MASK
+            };
+            SEATS.store(slots.as_mut_ptr().cast(), Ordering::Relaxed);
+            world.tick_counter = SEAT_CHANGE_FENCE_TICKS;
+            // SAFETY: callback addresses resolve to these two stubs only.
+            unsafe {
+                world.flush_seat_fence(
+                    base,
+                    &ws,
+                    &ResolvedExtendedSync::default(),
+                    &cv,
+                    None,
+                    now + SEAT_CHANGE_FENCE,
+                )
+            };
+            assert_eq!(DELETED.load(Ordering::Relaxed), usize::from(!occupied));
+            assert!(world.seat_fence.is_idle());
+            SEATS.store(std::ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn deferred_rider_needs_a_confirmed_exit_before_destroy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DELETED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn delete(_ptr: *mut u8) {
+            DELETED.fetch_add(1, Ordering::Relaxed);
+        }
+        const STRIDE: usize = PED_COMP_VEHICLE_SLOT + 1;
+        let map = &mut AlignedSeatFixture([0xffff_u16; STRIDE]).0;
+        let pools = &mut AlignedSeatFixture([0usize; STRIDE * 2]).0;
+        let component = &mut AlignedSeatFixture([0u8; PED_VEHICLE_COMP_MIN_SIZE]).0;
+        pools[PED_COMP_VEHICLE_SLOT * 2] = component.as_ptr() as usize;
+        pools[PED_COMP_VEHICLE_SLOT * 2 + 1] = component.len();
+        let globals = [STRIDE, map.as_ptr() as usize, pools.as_ptr() as usize];
+        let ptr = globals.as_ptr() as usize;
+        let base = ptr.min(delete as *const () as usize);
+        let ext = ResolvedExtendedSync {
+            ped_comp_stride: Some(ptr - base),
+            ped_comp_map: Some(ptr - base + size_of::<usize>()),
+            ped_comp_pools: Some(ptr - base + size_of::<usize>() * 2),
+            ..Default::default()
+        };
+        // SAFETY: all fields are usize RVAs. The only used RVA names the stub.
+        let mut ws: ResolvedWorldSync = unsafe { std::mem::zeroed() };
+        ws.ped_destroy_wrapper = delete as *const () as usize - base;
+        let ped = &mut AlignedSeatFixture([0u8; 256]).0;
+        let d = DeferredDestroy {
+            kind: DeferredKind::Ped,
+            ptr: ped.as_ptr() as usize,
+            handle: 0x0086_0000,
+            vtable: 0x1234_9870,
+        };
+        ped[..size_of::<usize>()].copy_from_slice(&d.vtable.to_ne_bytes());
+        ped[ENTITY_TYPE_OFF] = ENTITY_TYPE_PED;
+        ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&d.handle.to_ne_bytes());
+        assert!(is_valid_ped_entity(d.ptr, d.handle, d.vtable));
+        component[8..16].copy_from_slice(&d.ptr.to_ne_bytes());
+        let car = 0x200000usize;
+        component[PED_VEHICLE_PTR_OFF..PED_VEHICLE_PTR_OFF + 8].copy_from_slice(&car.to_ne_bytes());
+        let now = Instant::now();
+        for (index, flags, expected) in [(0xffff, 0, 0), (0, PED_IN_VEHICLE_BIT, 0), (0, 0, 1)] {
+            map[PED_COMP_VEHICLE_SLOT] = index;
+            component[PED_VEHICLE_FLAGS_OFF] = flags;
+            let state = read_ped_seat_state(base, &ext, d.ptr, d.handle);
+            match (index, flags) {
+                (0xffff, _) => assert_eq!(state, PedSeatState::Unknown),
+                (_, 0) => assert_eq!(state, PedSeatState::OnFoot),
+                _ => assert!(matches!(state, PedSeatState::InVehicle { veh, .. } if veh == car)),
+            }
+            let mut world = StandaloneWorldSync::new();
+            world.seat_fence.record(d.ptr, car, 0, now);
+            assert!(world.seat_fence.park_if_held(d));
+            world.tick_counter = SEAT_CHANGE_FENCE_TICKS;
+            // SAFETY: live test pools and a counting stub, no game.
+            unsafe {
+                world.flush_seat_fence(
+                    base,
+                    &ws,
+                    &ext,
+                    &ResolvedCombatVehicleSync::default(),
+                    None,
+                    now + SEAT_CHANGE_FENCE,
+                )
+            };
+            assert_eq!(DELETED.load(Ordering::Relaxed), expected);
+            assert!(
+                world.seat_fence.is_idle(),
+                "must not block the next session"
+            );
+        }
     }
 
     #[test]
