@@ -519,6 +519,13 @@ pub fn set_title_span(base: usize, size: usize) {
     TITLE_SIZE_FOR_CRASH.store(size, Ordering::Release);
 }
 
+/// The title image span set by [`set_title_span`] as `(base, size)`, if any.
+pub fn title_span() -> Option<(usize, usize)> {
+    let base = TITLE_BASE_FOR_CRASH.load(Ordering::Acquire);
+    let size = TITLE_SIZE_FOR_CRASH.load(Ordering::Acquire);
+    (base != 0 && size != 0).then_some((base, size))
+}
+
 #[cfg(windows)]
 fn store_utf16_path_slot(
     slot: &[AtomicU16; MAX_CRASH_PATH_U16],

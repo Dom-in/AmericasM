@@ -3862,6 +3862,96 @@ fn v2_vehicle_interp_buffer_slerp_deadreckon_deadzone_and_netblender_vel() {
 }
 
 #[test]
+fn stale_ped_ptr_array_compaction_drops_dead_and_null_entries_only() {
+    use americasm::stability_hooks::{
+        PED_PTR_ARRAY_COUNT_OFF, PED_PTR_ARRAY_DATA_OFF, compact_ped_ptr_array,
+    };
+
+    #[repr(C, align(16))]
+    struct Block([u8; 0x40]);
+    #[repr(C, align(16))]
+    struct Storage([Block; 4]);
+    const STRIDE: usize = 0x40;
+
+    // A fake "title image": live objects point their vtable inside it.
+    let mut image = [0u8; 0x100];
+    let image_base = image.as_mut_ptr() as usize;
+    let vt = image_base + 0x40;
+    let set_vt = |b: &mut Block, v: usize| b.0[0..8].copy_from_slice(&v.to_le_bytes());
+
+    let mut storage = Storage([
+        Block([0; 0x40]),
+        Block([0; 0x40]),
+        Block([0; 0x40]),
+        Block([0; 0x40]),
+    ]);
+    for b in storage.0.iter_mut() {
+        set_vt(b, vt);
+    }
+    let base = storage.0.as_mut_ptr() as usize;
+    let mut flags: [u32; 4] = [0x01, 0x00, 0x01, 0x01]; // slots 0, 2, 3 allocated; 1 freed
+    // The pool pointer is read untagged (low 4 bits cleared), so the fake pool is 16-aligned.
+    #[repr(C, align(16))]
+    struct Pool([u8; 0x40]);
+    let mut fake_pool = Pool([0u8; 0x40]);
+    fake_pool.0[0x00..0x08].copy_from_slice(&base.to_le_bytes());
+    fake_pool.0[0x08..0x0c].copy_from_slice(&(STRIDE as u32).to_le_bytes());
+    fake_pool.0[0x0c..0x10].copy_from_slice(&4u32.to_le_bytes());
+    fake_pool.0[0x28..0x30].copy_from_slice(&(flags.as_mut_ptr() as usize).to_le_bytes());
+    fake_pool.0[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+    let pool_ptr: usize = fake_pool.0.as_mut_ptr() as usize;
+    let pool_global_addr: usize = (&pool_ptr as *const usize) as usize;
+
+    // Objects outside the pool: one live, one destroyed (vtable zeroed), one overwritten.
+    let mut live_heap = Block([0; 0x40]);
+    set_vt(&mut live_heap, vt);
+    let mut zeroed_heap = Block([0; 0x40]);
+    let mut garbage_heap = Block([0; 0x40]);
+    set_vt(&mut garbage_heap, 0x000d_0000_4e49_5350);
+    // Slot 3 is allocated but its object was overwritten: the vtable check still drops it.
+    set_vt(&mut storage.0[3], 0);
+    let live_ptr = live_heap.0.as_mut_ptr() as usize;
+
+    let mut objs: [usize; 8] = [
+        base,                                  // slot 0: live
+        base + STRIDE,                         // slot 1: freed slot
+        0,                                     // null
+        live_ptr,                              // heap object, live vtable
+        zeroed_heap.0.as_mut_ptr() as usize,   // heap object, vtable zeroed
+        garbage_heap.0.as_mut_ptr() as usize,  // heap object, garbage vtable
+        base + 2 * STRIDE,                     // slot 2: live
+        base + 3 * STRIDE,                     // slot 3: allocated, vtable zeroed
+    ];
+    let mut container = [0u8; 0x90];
+    container[PED_PTR_ARRAY_DATA_OFF..PED_PTR_ARRAY_DATA_OFF + 8]
+        .copy_from_slice(&(objs.as_mut_ptr() as usize).to_le_bytes());
+    container[PED_PTR_ARRAY_COUNT_OFF..PED_PTR_ARRAY_COUNT_OFF + 2]
+        .copy_from_slice(&8u16.to_le_bytes());
+    let span = Some((image_base, image.len()));
+
+    let removed = compact_ped_ptr_array(container.as_mut_ptr() as usize, pool_global_addr, span);
+    assert_eq!(removed, 5);
+    let count = u16::from_le_bytes([
+        container[PED_PTR_ARRAY_COUNT_OFF],
+        container[PED_PTR_ARRAY_COUNT_OFF + 1],
+    ]);
+    assert_eq!(count, 3);
+    assert_eq!(&objs[..3], &[base, live_ptr, base + 2 * STRIDE]);
+
+    // A second pass over a clean array removes nothing.
+    assert_eq!(
+        compact_ped_ptr_array(container.as_mut_ptr() as usize, pool_global_addr, span),
+        0
+    );
+    // Without a pool or an image span only null/unreadable entries could go; none are left.
+    assert_eq!(
+        compact_ped_ptr_array(container.as_mut_ptr() as usize, 0, None),
+        0
+    );
+    assert_eq!(compact_ped_ptr_array(0, pool_global_addr, span), 0);
+}
+
+#[test]
 fn v2_stability_hooks_slot_compaction_timescale_page_cache_and_zero_freeroam_seed() {
     use americasm::discovery::{
         PAGE_CACHE_CAPACITY, PAGE_CACHE_LARGE_TTL, PAGE_CACHE_SMALL_TTL, ResolvedSaveFreeBoot,

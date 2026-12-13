@@ -1757,6 +1757,18 @@ resolve = "direct"
 offset = 16
 
 [[signatures]]
+# Call into the engine loop that walks a `CPed*` array (`data @ +0x78`, `u16 count @ +0x80`) of the
+# container passed in RDX and runs a virtual type check on every entry. A ped destroyed while it
+# is still listed there leaves a dangling pointer that crashes that check right after the world
+# loads (ACCESS_VIOLATION reading a null or garbage vtable). Hooked before the call to drop entries
+# that are no longer live (null, unreadable, vtable outside the image, or a freed `PED_POOL` slot).
+# 1/1 PE-verified on Series X 1.0.2.1.
+name = "ped_ptr_array_scan_site"
+pattern = "49 81 C1 D0 00 00 00 44 89 54 24 30 41 89 C3 89 44 24 20 41 83 F3 01 44 89 5C 24 28 E8 ?? ?? ?? ?? 90 48 83 C4 38 C3"
+resolve = "direct"
+offset = 28
+
+[[signatures]]
 name = "fwtimer_update_lock_site"
 pattern = "7C 24 40 C5 F8 29 74 24 30 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 35 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 C7 05 ?? ?? ?? ?? 00 00 00 00 48 85 C0 74 6E"
 resolve = "direct"

@@ -4,6 +4,11 @@
 //!    `prune_ent2_slots_site`):** compacts dead/freed `u16` slot indices out of RAGE9's
 //!    `atArray<u16>` (`data @ +0x00`, `count @ +0x08`) right before the engine's prune loop
 //!    dereferences them, eliminating entity-despawn / teleport / death null-slot crashes.
+//! 1b. **Stale `CPed*` array compaction (`ped_ptr_array_scan_site`):** before the engine walks a
+//!    container's `CPed*` array (`data @ +0x78`, `u16 count @ +0x80`) and type-checks every entry,
+//!    drops entries that are no longer live objects (null, unreadable, a vtable outside the title
+//!    image, or a `PED_POOL` slot that is no longer allocated): a ped destroyed while still listed,
+//!    which otherwise crashes the engine's virtual type check ~1 s after the world loads.
 //! 2. **`fwTimer` 1.0 timescale lock (`fwtimer_update_lock_site`):** locks all 7
 //!    `fwTimer::sm_fTimeScale[0..7]` slots (`g_fwtimer_scales`) and `g_effective_timescale`
 //!    to `1.0f` in MP mode so weapon wheel, death, and abilities never trigger slow-motion.
@@ -37,6 +42,14 @@ static ENT2_POOL_GLOBAL_ADDR: AtomicUsize = AtomicUsize::new(0);
 static FWTIMER_SCALES_ADDR: AtomicUsize = AtomicUsize::new(0);
 static EFFECTIVE_TIMESCALE_ADDR: AtomicUsize = AtomicUsize::new(0);
 static STALE_SLOTS_COMPACTED: AtomicU64 = AtomicU64::new(0);
+static STALE_PED_PTRS_COMPACTED: AtomicU64 = AtomicU64::new(0);
+
+/// `CPed*` array pointer inside the container scanned at `ped_ptr_array_scan_site`.
+pub const PED_PTR_ARRAY_DATA_OFF: usize = 0x78;
+/// `u16` entry count of that array.
+pub const PED_PTR_ARRAY_COUNT_OFF: usize = 0x80;
+/// Largest array the compaction will touch (sanity bound; real lists hold a handful of peds).
+const MAX_PED_PTR_ARRAY: usize = 1024;
 
 #[inline]
 fn is_plausible_user_ptr(addr: usize) -> bool {
@@ -144,6 +157,105 @@ pub fn compact_entity_slot_list(list_ptr: usize, pool_global_addr: usize) -> usi
     }
 }
 
+/// Compacts entries that are no longer live objects out of the `CPed*` array at
+/// `container + 0x78` (`u16` count at `+0x80`). An entry is kept only when it is non-null,
+/// readable, its vtable lies inside the title image `image = (base, size)` (when known), and, if
+/// it lies inside the `PED_POOL` storage (`pool_global_addr`), its pool slot is still allocated.
+/// A destroyed object's vtable is zeroed or overwritten by the allocator, which is exactly what
+/// crashes the engine's virtual type check on the next scan. Returns the number removed.
+pub fn compact_ped_ptr_array(
+    container: usize,
+    pool_global_addr: usize,
+    image: Option<(usize, usize)>,
+) -> usize {
+    let untag = |p: usize| p & !0xF;
+    if !is_plausible_user_ptr(container)
+        || !is_readable_range(container + PED_PTR_ARRAY_DATA_OFF, 0x0a)
+    {
+        return 0;
+    }
+    // Optional `PED_POOL` view: `(storage, end, stride, flags_ptr, alloc_mask)`.
+    let pool_view = || -> Option<(usize, usize, usize, usize, u32)> {
+        if !is_plausible_user_ptr(pool_global_addr) || !is_readable_range(pool_global_addr, 8) {
+            return None;
+        }
+        // SAFETY: each read is preceded by a readable range check.
+        unsafe {
+            let pool = untag((pool_global_addr as *const usize).read_unaligned());
+            if !is_plausible_user_ptr(pool) || !is_readable_range(pool, 0x34) {
+                return None;
+            }
+            let storage = untag((pool as *const usize).read_unaligned());
+            let stride = ((pool + 0x08) as *const u32).read_unaligned() as usize;
+            let capacity = ((pool + 0x0c) as *const u32).read_unaligned() as usize;
+            let flags_ptr = ((pool + 0x28) as *const usize).read_unaligned();
+            let alloc_mask = ((pool + 0x30) as *const u32).read_unaligned();
+            if !is_plausible_user_ptr(storage)
+                || stride == 0
+                || capacity == 0
+                || !is_plausible_user_ptr(flags_ptr)
+                || !is_readable_range(flags_ptr, capacity.saturating_mul(4))
+            {
+                return None;
+            }
+            let end = storage.saturating_add(capacity.saturating_mul(stride));
+            Some((storage, end, stride, flags_ptr, alloc_mask))
+        }
+    };
+    let image = image.filter(|&(base, size)| base != 0 && size != 0);
+    // SAFETY: every read and write below is preceded by a readable/writable range check.
+    unsafe {
+        let count =
+            usize::from(((container + PED_PTR_ARRAY_COUNT_OFF) as *const u16).read_unaligned());
+        if count == 0 || count > MAX_PED_PTR_ARRAY {
+            return 0;
+        }
+        let data = ((container + PED_PTR_ARRAY_DATA_OFF) as *const usize).read_unaligned();
+        let array_bytes = count * 8;
+        if !is_plausible_user_ptr(data)
+            || !is_readable_range(data, array_bytes)
+            || !is_writable_range(data, array_bytes)
+            || !is_writable_range(container + PED_PTR_ARRAY_COUNT_OFF, 2)
+        {
+            return 0;
+        }
+        let pool = pool_view();
+
+        let mut write_idx = 0usize;
+        for read_idx in 0..count {
+            let raw = ((data + read_idx * 8) as *const usize).read_unaligned();
+            let obj = untag(raw);
+            let mut keep = is_plausible_user_ptr(obj) && is_readable_range(obj, 8);
+            if keep && let Some((base, size)) = image {
+                let vtable = (obj as *const usize).read_unaligned();
+                keep = vtable >= base && vtable < base.saturating_add(size);
+            }
+            if keep
+                && let Some((storage, end, stride, flags_ptr, alloc_mask)) = pool
+                && obj >= storage
+                && obj < end
+                && (obj - storage) % stride == 0
+            {
+                let slot = (obj - storage) / stride;
+                let flags = ((flags_ptr + slot * 4) as *const u32).read_unaligned();
+                // Slot is ALIVE iff `(!flags) & alloc_mask == 0` (same predicate as above).
+                keep = ((!flags) & alloc_mask) == 0;
+            }
+            if keep {
+                if write_idx != read_idx {
+                    ((data + write_idx * 8) as *mut usize).write_unaligned(raw);
+                }
+                write_idx += 1;
+            }
+        }
+        let removed = count - write_idx;
+        if removed > 0 {
+            ((container + PED_PTR_ARRAY_COUNT_OFF) as *mut u16).write_unaligned(write_idx as u16);
+        }
+        removed
+    }
+}
+
 /// Locks all 7 `fwTimer::sm_fTimeScale[0..7]` slots and `g_effective_timescale` to `1.0f` when
 /// `active == true` (100% no-op when inactive / Singleplayer). Returns `true` when written.
 #[inline]
@@ -170,6 +282,7 @@ pub fn enforce_mp_timescale_one(scales_addr: usize, eff_addr: usize, active: boo
 pub struct StabilityHooks {
     _prune_ped_hook: Option<CallSiteHook>,
     _prune_ent2_hook: Option<CallSiteHook>,
+    _ped_ptr_array_hook: Option<CallSiteHook>,
     _fwtimer_lock_hook: Option<CallSiteHook>,
     _pause_menu_live_hook: Option<CallSiteHook>,
     _sys_pause_bit1_hook: Option<CallSiteHook>,
@@ -197,6 +310,7 @@ impl StabilityHooks {
             return Self {
                 _prune_ped_hook: None,
                 _prune_ent2_hook: None,
+                _ped_ptr_array_hook: None,
                 _fwtimer_lock_hook: None,
                 _pause_menu_live_hook: None,
                 _sys_pause_bit1_hook: None,
@@ -251,6 +365,23 @@ impl StabilityHooks {
                     crate::diag_log::log(
                         "stability_hooks",
                         &format!("prune_ent2_slots_site hook skipped: {err}"),
+                    );
+                    None
+                }
+            }
+        });
+
+        let ped_ptr_array_hook = stab.ped_ptr_array_scan_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            match unsafe { CallSiteHook::install_before(site, on_before_ped_ptr_array_scan, 0) } {
+                Ok(h) => {
+                    installed += 1;
+                    Some(h)
+                }
+                Err(err) => {
+                    crate::diag_log::log(
+                        "stability_hooks",
+                        &format!("ped_ptr_array_scan_site hook skipped: {err}"),
                     );
                     None
                 }
@@ -340,9 +471,10 @@ impl StabilityHooks {
         crate::diag_log::log(
             "stability_hooks",
             &format!(
-                "installed={installed} ped_prune={} ent2_prune={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={} ctrl_popup_kill={}",
+                "installed={installed} ped_prune={} ent2_prune={} ped_ptr_array={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={} ctrl_popup_kill={}",
                 prune_ped_hook.is_some(),
                 prune_ent2_hook.is_some(),
+                ped_ptr_array_hook.is_some(),
                 fwtimer_lock_hook.is_some(),
                 pause_menu_live_hook.is_some(),
                 sys_pause_bit1_hook.is_some(),
@@ -355,6 +487,7 @@ impl StabilityHooks {
         Self {
             _prune_ped_hook: prune_ped_hook,
             _prune_ent2_hook: prune_ent2_hook,
+            _ped_ptr_array_hook: ped_ptr_array_hook,
             _fwtimer_lock_hook: fwtimer_lock_hook,
             _pause_menu_live_hook: pause_menu_live_hook,
             _sys_pause_bit1_hook: sys_pause_bit1_hook,
@@ -411,6 +544,27 @@ extern "C" fn on_before_prune_ent2_slots(regs: *mut HookRegs, _user: usize) {
         let removed = compact_entity_slot_list(list_ptr, pool_global);
         if removed > 0 {
             STALE_SLOTS_COMPACTED.fetch_add(removed as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+extern "C" fn on_before_ped_ptr_array_scan(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_before_ped_ptr_array_scan", (), || {
+        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
+            return;
+        }
+        let pool_global = PED_POOL_GLOBAL_ADDR.load(Ordering::Acquire);
+        let container = unsafe { (*regs).rdx as usize };
+        let removed = compact_ped_ptr_array(container, pool_global, crate::crash::title_span());
+        if removed > 0 {
+            let total = STALE_PED_PTRS_COMPACTED.fetch_add(removed as u64, Ordering::Relaxed)
+                + removed as u64;
+            if total <= 32 {
+                crate::diag_log::log(
+                    "stale_ped_ptr_compacted",
+                    &format!("container=0x{container:x} removed={removed} total={total}"),
+                );
+            }
         }
     });
 }
