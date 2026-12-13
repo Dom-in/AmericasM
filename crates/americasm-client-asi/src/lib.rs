@@ -43,6 +43,7 @@ pub mod police_quiet;
 pub mod process_audio;
 pub mod process_mem;
 pub mod runtime;
+pub mod screen_effects;
 pub mod script_keybinds;
 pub mod settings_mirror;
 pub mod sp_isolation;
