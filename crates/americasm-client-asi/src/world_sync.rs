@@ -4284,11 +4284,11 @@ impl StandaloneWorldSync {
     ///
     /// # Safety
     /// Must run on the main script tick thread.
-    pub unsafe fn apply_voice_faces(
+    pub unsafe fn apply_voice_faces<T>(
         &mut self,
         base: usize,
         cv: &ResolvedCombatVehicleSync,
-        speaking: &HashMap<PlayerId, Instant>,
+        speaking: &HashMap<PlayerId, T>,
         local: Option<(u32, bool)>,
         now: Instant,
     ) {

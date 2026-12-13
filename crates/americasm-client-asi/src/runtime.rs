@@ -1725,7 +1725,7 @@ pub struct AsiRuntime {
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
     scratch_remote_vehs: Vec<(NetEntityId, VehicleState)>,
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
-    active_speakers: HashMap<PlayerId, Instant>,
+    active_speakers: HashMap<PlayerId, SpeakerActivity>,
     script_to_native_blips: HashMap<u32, u32>,
     /// Native blips of an ended session, removed by the next script tick.
     native_blips_to_release: Vec<u32>,
@@ -3404,8 +3404,25 @@ fn fill_speaker_positions(
     }
 }
 
+/// A radio frame can arrive while a nearby voice is still visible. On a
+/// retune, only that earlier proximity timestamp may survive.
+#[derive(Clone, Copy, Debug)]
+struct SpeakerActivity {
+    last: Instant,
+    proximity: Option<Instant>,
+}
+
+impl SpeakerActivity {
+    fn nearby(now: Instant) -> Self {
+        Self {
+            last: now,
+            proximity: Some(now),
+        }
+    }
+}
+
 fn note_speaker_activity(
-    active: &mut HashMap<PlayerId, Instant>,
+    active: &mut HashMap<PlayerId, SpeakerActivity>,
     incoming: &[americasm_proto::VoiceFrame],
     listener_radio: u32,
     now: Instant,
@@ -3413,10 +3430,19 @@ fn note_speaker_activity(
     for frame in incoming {
         // Match audio admission. A packet from a previous channel can arrive after
         // a retune or cross a routing bucket after the speaking face was cleared.
-        if frame.speaker_id.is_valid()
-            && (frame.radio_freq == 0 || frame.radio_freq == listener_radio)
-        {
-            active.insert(frame.speaker_id, now);
+        if !frame.speaker_id.is_valid() {
+            continue;
+        }
+        if frame.radio_freq == 0 {
+            active.insert(frame.speaker_id, SpeakerActivity::nearby(now));
+        } else if frame.radio_freq == listener_radio {
+            active
+                .entry(frame.speaker_id)
+                .or_insert(SpeakerActivity {
+                    last: now,
+                    proximity: None,
+                })
+                .last = now;
         }
     }
 }
@@ -3449,6 +3475,15 @@ fn sync_voice_channel_from_bags(rt: &mut AsiRuntime) {
 }
 
 fn apply_voice_channel(rt: &mut AsiRuntime, range: VoiceRange, radio_freq: u32) {
+    if rt.voice_radio_freq != radio_freq {
+        rt.active_speakers.retain(|_, activity| {
+            let Some(nearby) = activity.proximity else {
+                return false;
+            };
+            activity.last = nearby;
+            true
+        });
+    }
     rt.voice_range = range;
     rt.voice_radio_freq = radio_freq;
     if let Some(ref mut voice) = rt.voice {
@@ -7022,9 +7057,9 @@ fn run_script_tick_inner(paused: bool) {
             }
 
             // Expire inactive remote voice speakers (> 450 ms since last voice frame).
-            rt_ref
-                .active_speakers
-                .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_millis(450));
+            rt_ref.active_speakers.retain(|_, activity| {
+                now.saturating_duration_since(activity.last) <= Duration::from_millis(450)
+            });
             // Talking mouths: the engine's talking face on everyone heard in voice chat, and on
             // our own ped while push-to-talk sends.
             let local_talking = rt_ref.voice_ptt
@@ -8708,6 +8743,58 @@ mod tests {
     }
 
     #[test]
+    fn radio_retune_discards_the_old_speaking_face_without_reviving_stale_proximity() {
+        let start = Instant::now();
+        let radio_at = start + Duration::from_millis(440);
+        let frame = |id, radio_freq, seq| americasm_proto::VoiceFrame {
+            speaker_id: PlayerId(id),
+            seq,
+            codec_id: americasm_voice::CODEC_PCM16,
+            sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        };
+        for channel in [0, 7] {
+            let mut rt = AsiRuntime::new();
+            rt.voice = Some(LiveAudioEngine::headless());
+            apply_voice_channel(&mut rt, VoiceRange::Normal, 42);
+            note_speaker_activity(&mut rt.active_speakers, &[frame(3, 0, 1)], 42, start);
+            let frames = [frame(2, 42, 1), frame(3, 42, 2), frame(4, 0, 1)];
+            note_speaker_activity(&mut rt.active_speakers, &frames, 42, radio_at);
+            // Retune while the first radio packet is still buffered.
+            rt.voice
+                .as_mut()
+                .unwrap()
+                .ingest_rx_frames([frames[0].clone()], radio_at);
+            apply_voice_channel(&mut rt, VoiceRange::Shout, 42);
+            assert_eq!(rt.active_speakers.len(), 3, "range-only changes keep radio");
+            apply_voice_channel(&mut rt, VoiceRange::Shout, channel);
+            assert_eq!(rt.voice.as_ref().unwrap().status().active_speakers, 0);
+            assert!(
+                !rt.active_speakers.contains_key(&PlayerId(2)),
+                "stale radio"
+            );
+            assert_eq!(
+                rt.active_speakers[&PlayerId(3)].last,
+                start,
+                "older proximity"
+            );
+            assert_eq!(
+                rt.active_speakers[&PlayerId(4)].last,
+                radio_at,
+                "fresh proximity"
+            );
+            apply_voice_channel(&mut rt, VoiceRange::Normal, 42);
+            assert!(
+                !rt.active_speakers.contains_key(&PlayerId(2)),
+                "retuned back"
+            );
+        }
+    }
+
+    #[test]
     fn late_radio_does_not_reactivate_a_speaking_face_or_extend_proximity_activity() {
         let previous = Instant::now();
         let now = previous + Duration::from_millis(440);
@@ -8722,13 +8809,13 @@ mod tests {
             data: vec![1; 640],
         };
         for listener in [0, 7] {
-            let mut active = HashMap::from([(PlayerId(2), previous)]);
+            let mut active = HashMap::from([(PlayerId(2), SpeakerActivity::nearby(previous))]);
             // A departed peer has already been removed. Radio traffic can cross worlds.
             let frames = [frame(2, 42), frame(3, 42), frame(4, 0), frame(5, 7)];
             note_speaker_activity(&mut active, &frames, listener, now);
             assert!(!active.contains_key(&PlayerId(3)));
-            assert_eq!(active[&PlayerId(2)], previous);
-            assert_eq!(active[&PlayerId(4)], now);
+            assert_eq!(active[&PlayerId(2)].last, previous);
+            assert_eq!(active[&PlayerId(4)].last, now);
             assert_eq!(active.contains_key(&PlayerId(5)), listener == 7);
         }
     }
@@ -9798,8 +9885,9 @@ mod tests {
             let mut rt = AsiRuntime::new();
             let pid = PlayerId(2);
             let other = PlayerId(3);
-            rt.active_speakers.insert(pid, now);
-            rt.active_speakers.insert(other, now);
+            rt.active_speakers.insert(pid, SpeakerActivity::nearby(now));
+            rt.active_speakers
+                .insert(other, SpeakerActivity::nearby(now));
             let mut engine = LiveAudioEngine::headless();
             engine.ingest_rx_frames(
                 (1..=3).map(|seq| americasm_proto::VoiceFrame {
