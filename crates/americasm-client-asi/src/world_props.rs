@@ -45,7 +45,7 @@ pub const DRIFT_M: f32 = 0.25;
 /// How often a model that is not loaded is asked for again, and at most how often.
 pub const ASK_EVERY: Duration = Duration::from_secs(2);
 pub const MAX_ASKS: u32 = 30;
-/// Tries to make one prop before giving up on it for the session.
+/// Consecutive creation failures allowed for the same prop and model.
 pub const MAX_TRIES: u32 = 3;
 /// How often made objects are checked against the server's positions.
 const CHECK_EVERY: Duration = Duration::from_millis(500);
@@ -135,7 +135,8 @@ struct Shown {
 #[derive(Debug, Default)]
 pub struct EnginePropMirror {
     shown: BTreeMap<NetEntityId, Shown>,
-    tries: HashMap<NetEntityId, u32>,
+    // Model hash and consecutive creation failures for each prop.
+    failures: HashMap<NetEntityId, (u64, u32)>,
     asks: Asks,
     last_check: Option<Instant>,
 }
@@ -148,6 +149,50 @@ impl EnginePropMirror {
 
     pub fn is_empty(&self) -> bool {
         self.shown.is_empty()
+    }
+
+    fn begin_check(
+        &mut self,
+        props: &BTreeMap<NetEntityId, ReplicatedWorldProp>,
+        now: Instant,
+    ) -> bool {
+        if props.is_empty() {
+            self.failures.clear();
+            if self.shown.is_empty() {
+                return false;
+            }
+        }
+        if self
+            .last_check
+            .is_some_and(|t| now.saturating_duration_since(t) < CHECK_EVERY)
+        {
+            return false;
+        }
+        self.last_check = Some(now);
+
+        self.failures
+            .retain(|id, (model, _)| props.get(id).is_some_and(|prop| prop.model_hash == *model));
+        true
+    }
+
+    fn spawn_budget(
+        failures: &mut HashMap<NetEntityId, (u64, u32)>,
+        id: NetEntityId,
+        model_hash: u64,
+    ) -> Option<&mut u32> {
+        let entry = failures.entry(id).or_insert((model_hash, 0));
+        if entry.0 != model_hash {
+            *entry = (model_hash, 0);
+        }
+        (entry.1 < MAX_TRIES).then_some(&mut entry.1)
+    }
+
+    fn record_creation(failures: &mut u32, handle: Option<u32>) {
+        if handle.is_some() {
+            *failures = 0;
+        } else {
+            *failures += 1;
+        }
     }
 
     /// Makes, keeps in place and deletes engine objects to match `props`.
@@ -171,16 +216,9 @@ impl EnginePropMirror {
         ) else {
             return;
         };
-        if props.is_empty() && self.shown.is_empty() {
+        if !self.begin_check(props, now) {
             return;
         }
-        if self
-            .last_check
-            .is_some_and(|t| now.saturating_duration_since(t) < CHECK_EVERY)
-        {
-            return;
-        }
-        self.last_check = Some(now);
 
         // Gone from the server, or far away: delete ours.
         let drop: Vec<NetEntityId> = self
@@ -199,7 +237,6 @@ impl EnginePropMirror {
                 crate::diag_log::log("world_prop_removed", &format!("net_id={id:?} {how}"));
             }
         }
-        self.tries.retain(|id, _| props.contains_key(id));
 
         for (&id, prop) in props {
             if let Some(o) = self.shown.get_mut(&id) {
@@ -227,14 +264,13 @@ impl EnginePropMirror {
             if dist(prop.pos, local_pos) > SHOW_WITHIN_M {
                 continue;
             }
-            let tries = self.tries.entry(id).or_insert(0);
-            if *tries >= MAX_TRIES {
+            let Some(failures) = Self::spawn_budget(&mut self.failures, id, prop.model_hash) else {
                 continue;
-            }
+            };
             let Some((info, model_index, _)) =
                 (unsafe { engine_get_model_info_from_hash(base, ws, prop.model_hash) })
             else {
-                *tries = MAX_TRIES;
+                *failures = MAX_TRIES;
                 crate::diag_log::log(
                     "world_prop_no_model",
                     &format!(
@@ -247,7 +283,7 @@ impl EnginePropMirror {
             let model_type =
                 read_u8_safe(info + MODEL_INFO_TYPE_OFF).unwrap_or(0) & MODEL_TYPE_MASK;
             if model_type == MODEL_TYPE_PED || model_type == MODEL_TYPE_VEHICLE {
-                *tries = MAX_TRIES;
+                *failures = MAX_TRIES;
                 crate::diag_log::log(
                     "world_prop_no_model",
                     &format!(
@@ -274,11 +310,11 @@ impl EnginePropMirror {
                 continue;
             }
             self.asks.loaded(model_index);
-            *tries += 1;
             let object =
                 unsafe { create_object(base, w3d, ws, model_index, prop.pos, prop.heading) };
-            let Some(handle) = read_u32_safe(object + ENTITY_HANDLE_OFF).filter(|_| object != 0)
-            else {
+            let handle = read_u32_safe(object + ENTITY_HANDLE_OFF).filter(|_| object != 0);
+            Self::record_creation(failures, handle);
+            let Some(handle) = handle else {
                 crate::diag_log::log(
                     "world_prop_create_failed",
                     &format!("net_id={id:?} model=0x{:016x}", prop.model_hash),
@@ -312,7 +348,7 @@ impl EnginePropMirror {
         for (_, o) in std::mem::take(&mut self.shown) {
             let _ = unsafe { delete_object(base, w3d, &o) };
         }
-        self.tries.clear();
+        self.failures.clear();
         self.asks = Asks::default();
         self.last_check = None;
     }
@@ -434,5 +470,41 @@ unsafe fn delete_object(base: usize, w3d: &ResolvedWorld3dSync, o: &Shown) -> &'
         "delete queued"
     } else {
         "deleted"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_visits_never_exhaust_the_spawn_budget() {
+        let mut mirror = EnginePropMirror::default();
+        for visit in 1..=5 {
+            let budget = EnginePropMirror::spawn_budget(&mut mirror.failures, NetEntityId(1), 7);
+            assert!(budget.is_some(), "visit {visit}");
+            EnginePropMirror::record_creation(budget.unwrap(), Some(visit));
+        }
+    }
+
+    #[test]
+    fn only_consecutive_failures_of_the_same_model_block_spawns() {
+        let mut mirror = EnginePropMirror::default();
+        let id = NetEntityId(1);
+        for handle in [None, None, Some(1), None, None, None] {
+            let budget = EnginePropMirror::spawn_budget(&mut mirror.failures, id, 7).unwrap();
+            EnginePropMirror::record_creation(budget, handle);
+        }
+        assert!(EnginePropMirror::spawn_budget(&mut mirror.failures, id, 7).is_none());
+        assert!(EnginePropMirror::spawn_budget(&mut mirror.failures, id, 8).is_some());
+    }
+
+    #[test]
+    fn removing_last_unshown_prop_clears_its_failures() {
+        let mut mirror = EnginePropMirror::default();
+        let id = NetEntityId(1);
+        *EnginePropMirror::spawn_budget(&mut mirror.failures, id, 7).unwrap() = MAX_TRIES;
+        assert!(!mirror.begin_check(&BTreeMap::new(), Instant::now()));
+        assert!(EnginePropMirror::spawn_budget(&mut mirror.failures, id, 7).is_some());
     }
 }
