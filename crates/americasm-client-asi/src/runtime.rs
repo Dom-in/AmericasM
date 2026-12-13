@@ -1143,7 +1143,11 @@ fn tick_photo_mode(
 }
 
 /// Runs client resource commands bound with `RegisterKeyMapping` (`+cmd` / `-cmd` on hold).
-fn run_script_key_mappings(rt: &mut AsiRuntime, suppressed: bool) {
+fn run_script_key_mappings(
+    rt: &mut AsiRuntime,
+    suppress_new_presses: bool,
+    force_release_holds: bool,
+) {
     let mappings = rt.resources.script_key_mappings();
     if rt.script_keys.sync(&mappings, &mut rt.keybinds) {
         crate::diag_log::log(
@@ -1155,7 +1159,7 @@ fn run_script_key_mappings(rt: &mut AsiRuntime, suppressed: bool) {
     let foreground = game_window_is_foreground();
     #[cfg(not(windows))]
     let foreground = false;
-    let commands = rt.script_keys.poll(
+    let commands = rt.script_keys.poll_with_hold_policy(
         |vk| {
             #[cfg(windows)]
             {
@@ -1172,7 +1176,8 @@ fn run_script_key_mappings(rt: &mut AsiRuntime, suppressed: bool) {
                 false
             }
         },
-        suppressed,
+        suppress_new_presses,
+        force_release_holds,
     );
     if commands.is_empty() {
         return;
@@ -4675,6 +4680,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     {
                         rt.pending_local_weapon = Some(*hash as u32);
                         rt.granted_weapons.insert(*hash as u32);
+                        rt.owned_weapons_read_at = None;
                         rt.local_weapon_ammo = match args.get(1) {
                             Some(ScriptValue::Int(ammo)) if *ammo > 0 => i32::try_from(*ammo)
                                 .unwrap_or(i32::MAX)
@@ -4687,6 +4693,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     if let Some(hash) = parse_admin_weapon_hash(&payload) {
                         rt.pending_local_weapon = Some(hash);
                         rt.granted_weapons.insert(hash);
+                        rt.owned_weapons_read_at = None;
                     }
                 } else if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
                     if let Some(res_name) = parse_resource_event_name(&payload) {
@@ -6232,6 +6239,8 @@ fn run_script_tick_inner(paused: bool) {
             if weapon_hash != 0 && !handheld {
                 rt.local_weapon_check = Some((weapon_hash, now, false));
             }
+            // Refresh the weapon wheel's cached list on the next tick instead of waiting 400 ms.
+            rt.owned_weapons_read_at = None;
         }
         // The give is async: draw the gadget once it is owned, and check that it is held.
         if let Some(t) = rt.local_item_try
@@ -7575,16 +7584,16 @@ fn run_script_tick_inner(paused: bool) {
             // Poll edge-triggered gameplay controls (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) for
             // client Lua `IsControlJustPressed`, suppressed whenever chat / F8 / focused NUI is open.
             // Photo mode too: E or F reaching a resource opened a shop prompt behind the camera.
-            let input_suppressed =
-                crate::overlay_d3d12::is_gameplay_input_suppressed() || rt_ref.photo.is_some();
+            let (paused_sup, nui_sup, overlay_sup) =
+                crate::overlay_d3d12::gameplay_input_suppression_reasons();
+            let force_release_holds = paused_sup || overlay_sup || rt_ref.photo.is_some();
+            let input_suppressed = force_release_holds || nui_sup;
             if input_suppressed != rt_ref.last_input_suppressed {
                 rt_ref.last_input_suppressed = input_suppressed;
-                let (paused, nui, overlay) =
-                    crate::overlay_d3d12::gameplay_input_suppression_reasons();
                 crate::diag_log::log(
                     "input_suppressed",
                     &format!(
-                        "{input_suppressed} paused={paused} nui_focus={nui} overlay={overlay} photo={} pause_mouse_dropped={}",
+                        "{input_suppressed} paused={paused_sup} nui_focus={nui_sup} overlay={overlay_sup} photo={} pause_mouse_dropped={}",
                         rt_ref.photo.is_some(),
                         crate::mouse_sens::PAUSED_DROPPED.load(Ordering::Relaxed)
                     ),
@@ -7595,7 +7604,7 @@ fn run_script_tick_inner(paused: bool) {
             rt_ref
                 .resources
                 .set_control_input_state(pressed_edges, input_suppressed);
-            run_script_key_mappings(rt_ref, input_suppressed);
+            run_script_key_mappings(rt_ref, input_suppressed, force_release_holds);
 
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
             // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
@@ -9897,6 +9906,50 @@ mod tests {
         assert_eq!(rt.pending_local_weapon, Some(other));
         assert!(rt.local_weapon_check.is_none());
         assert!(rt.granted_weapons.contains(&other));
+    }
+
+    #[test]
+    fn ww05_weapon_grant_invalidates_owned_weapons_cache_immediately() {
+        let mut rt = runtime_with_cached_inventory();
+        assert!(rt.owned_weapons_read_at.is_some());
+
+        let pistol_hash: u32 = 0x1B06_D571;
+        let payload = americasm_scripting::encode_script_args(&[
+            ScriptValue::Int(i64::from(pistol_hash)),
+            ScriptValue::Int(60),
+        ])
+        .unwrap();
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "combat:give_weapon".to_owned(),
+                payload,
+            }],
+        );
+        assert!(rt.granted_weapons.contains(&pistol_hash));
+        assert_eq!(rt.pending_local_weapon, Some(pistol_hash));
+        assert!(
+            rt.owned_weapons_read_at.is_none(),
+            "WW-05: combat:give_weapon must invalidate owned_weapons_read_at immediately"
+        );
+
+        rt.owned_weapons_read_at = Some(Instant::now());
+        let smg_hash: u32 = 0x2BE6_766B;
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "admin:giveweapon".to_owned(),
+                payload: format!(r#"{{"weapon_hash":{smg_hash}}}"#).into_bytes(),
+            }],
+        );
+        assert!(rt.granted_weapons.contains(&smg_hash));
+        assert_eq!(rt.pending_local_weapon, Some(smg_hash));
+        assert!(
+            rt.owned_weapons_read_at.is_none(),
+            "WW-05: admin:giveweapon must invalidate owned_weapons_read_at immediately"
+        );
     }
 
     #[test]

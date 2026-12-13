@@ -294,11 +294,18 @@ if type(RegisterNUICallback) == "function" then
             renderedSeq = seq
             pendingOpen = nil
             recordTrace("first_paint", seq)
+            if type(SetNuiFocus) == "function" then
+                local okFocus, focused = pcall(SetNuiFocus, true, true)
+                if not okFocus or focused == false then
+                    closeWheel("focus_refused")
+                    if type(cb) == "function" then
+                        cb({ ok = false, reason = "focus_refused" })
+                    end
+                    return
+                end
+            end
             focusOwned = true
             recordTrace("focus_set", seq)
-            if type(SetNuiFocus) == "function" then
-                pcall(SetNuiFocus, true, true)
-            end
             if type(cb) == "function" then
                 cb({ ok = true })
             end

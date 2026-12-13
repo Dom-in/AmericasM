@@ -50,6 +50,7 @@ function makeNode(tag, id, classes) {
       if (!listeners.has(ev)) listeners.set(ev, []);
       listeners.get(ev).push(fn);
     },
+    _listeners: listeners,
   };
   return node;
 }
@@ -106,7 +107,15 @@ function bootWheelUi() {
       fn();
     }
   }
-  return { map, posted, sendHost, flushRaf };
+  function fireNodeEvent(id, ev, payload) {
+    const node = map.get(id);
+    if (!node || !node._listeners) return;
+    for (const fn of node._listeners.get(ev) || []) fn(payload);
+  }
+  function fireDocEvent(ev, payload) {
+    for (const fn of docListeners.get(ev) || []) fn(payload);
+  }
+  return { map, posted, sendHost, flushRaf, fireNodeEvent, fireDocEvent };
 }
 
 test("U19: wheel UI posts ready on mount and rendered ack on first paint with matching seq", () => {
@@ -146,4 +155,62 @@ test("U19: client/main.lua buffers open until ready, releases focus on timeout/r
   assert.match(mainLua, /release_before_ready/);
   assert.match(mainLua, /timeout_close/);
   assert.match(mainLua, /blocked_other_nui/);
+});
+
+test("WW-02: host release message commits pointed slice without DOM Tab keyup, and tap-then-Tab picks active slice with seq", () => {
+  const { posted, sendHost, flushRaf, fireNodeEvent, fireDocEvent } = bootWheelUi();
+  posted.length = 0;
+
+  // 1. Hold-point-release via host -weaponwheel release message (no DOM Tab keyup ever arrives).
+  sendHost({
+    action: "open",
+    seq: 11,
+    emptyHands: false,
+    entries: [{ id: "1", hash: 100, label: "Pistol", group: "Pistol", icon: "pistol", held: false }],
+  });
+  flushRaf();
+  posted.length = 0;
+
+  // Point at top slice (centre is 260, 260; top slice is at x=260, y=60).
+  fireNodeEvent("ww-backdrop", "mousemove", { clientX: 260, clientY: 60 });
+  sendHost({ action: "release", seq: 11 });
+
+  const picks = posted.filter((p) => p.envelope.callback === "pick");
+  assert.equal(picks.length, 1, "host release must commit active slice without DOM Tab keyup");
+  assert.equal(picks[0].envelope.payload.id, "1");
+  assert.equal(picks[0].envelope.payload.seq, 11);
+
+  // Duplicate DOM keyup after host release must be a no-op (idempotent single pick).
+  fireDocEvent("keyup", { key: "Tab", preventDefault() {} });
+  assert.equal(posted.filter((p) => p.envelope.callback === "pick").length, 1);
+
+  // 2. Tap-mode: quick release with no active slice leaves wheel open; pointing + second Tab commits pick with seq.
+  posted.length = 0;
+  const realNow = Date.now;
+  let fakeNow = 10_000;
+  Date.now = () => fakeNow;
+  try {
+    sendHost({
+      action: "open",
+      seq: 12,
+      emptyHands: false,
+      entries: [{ id: "1", hash: 100, label: "Pistol", group: "Pistol", icon: "pistol", held: false }],
+    });
+    flushRaf();
+    posted.length = 0;
+
+    fakeNow += 50; // <= TAP_MS
+    sendHost({ action: "release", seq: 12 });
+    assert.equal(posted.length, 0, "quick tap with no slice active keeps wheel open");
+
+    fireNodeEvent("ww-backdrop", "mousemove", { clientX: 260, clientY: 60 });
+    fakeNow += 400; // > TAP_MS
+    fireDocEvent("keydown", { key: "Tab", repeat: false, preventDefault() {} });
+    const tapPicks = posted.filter((p) => p.envelope.callback === "pick");
+    assert.equal(tapPicks.length, 1, "second Tab in tap-mode must pick pointed slice");
+    assert.equal(tapPicks[0].envelope.payload.id, "1");
+    assert.equal(tapPicks[0].envelope.payload.seq, 12);
+  } finally {
+    Date.now = realNow;
+  }
 });
