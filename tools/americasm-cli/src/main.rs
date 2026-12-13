@@ -84,6 +84,14 @@ enum Commands {
         /// Print the generated resource.toml files instead of writing them.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Also report, per resource, the share of called natives this runtime offers and the
+        /// missing ones (client and server Lua VMs probed with the compat layer loaded).
+        #[arg(long, default_value_t = false)]
+        report: bool,
+        /// The compat layer resource folder for --report (found next to <path> or in
+        /// ./resources when omitted).
+        #[arg(long)]
+        compat: Option<PathBuf>,
     },
     /// Sign a resource folder for servers with `require_signed_resources = true`
     /// (writes resource.toml.sig.json covering every file in the folder).
@@ -373,8 +381,13 @@ fn main() -> ExitCode {
             path,
             force,
             dry_run,
+            report: want_report,
+            compat,
         } => match import_fivem(&path, force, dry_run) {
             Ok(report) => {
+                if want_report {
+                    print_compat_report(&report, &path, compat.as_deref());
+                }
                 for res in &report.resources {
                     match &res.outcome {
                         ImportOutcome::Converted { notes } => {
@@ -789,4 +802,52 @@ fn sign_resource(
         out.display(),
         americasm_proto::encode_ed25519_pubkey_hex(&signer.verifying_key_bytes())
     ))
+}
+
+/// Prints `--report` for every resource the import looked at.
+fn print_compat_report(
+    report: &americasm_cli::ImportFivemReport,
+    path: &std::path::Path,
+    compat: Option<&std::path::Path>,
+) {
+    let compat_dir = americasm_cli::find_compat_dir(compat, path);
+    let known = match americasm_cli::probe_known_globals(compat_dir.as_deref()) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("report: could not probe the Lua runtime: {err}");
+            return;
+        }
+    };
+    match &compat_dir {
+        Some(d) => println!(
+            "REPORT natives checked against the Lua runtime + {}",
+            d.display()
+        ),
+        None => println!(
+            "REPORT natives checked against the Lua runtime only (compat layer folder not found; pass --compat <dir>)"
+        ),
+    }
+    for res in &report.resources {
+        let r = americasm_cli::analyse_resource(&res.dir, &known);
+        if let Some(err) = &r.error {
+            println!("  {}: not analysed ({err})", r.name);
+            continue;
+        }
+        println!(
+            "  {}: {}% ({} of {} called natives available)",
+            r.name,
+            r.score(),
+            r.known,
+            r.called
+        );
+        for m in r.missing.iter().take(25) {
+            println!("    missing {} [{}] x{}", m.name, m.side, m.calls);
+        }
+        if r.missing.len() > 25 {
+            println!("    ... and {} more", r.missing.len() - 25);
+        }
+        for f in &r.unreadable {
+            println!("    unreadable script {f}");
+        }
+    }
 }

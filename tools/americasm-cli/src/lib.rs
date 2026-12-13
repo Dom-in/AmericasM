@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod asset_check;
+pub mod compat_report;
 pub mod conflicts;
 pub mod dev;
 pub mod doctor;
@@ -17,6 +18,10 @@ pub mod workbench;
 
 pub use americasm_api_docgen::{DocgenReport, generate_docs};
 pub use asset_check::{AssetCheckFileOutcome, AssetCheckReport, check_assets};
+pub use compat_report::{
+    KnownGlobals, MissingCall, ResourceCompat, analyse_resource, find_compat_dir,
+    probe_known_globals,
+};
 pub use conflicts::{
     CONFLICT_REPORT_SCHEMA_VERSION, ConflictDetectorConfig, ConflictDiagnostic, ConflictExitCode,
     ConflictKind, ConflictOwner, ConflictReport, ConflictSeverity, ConflictSide,
