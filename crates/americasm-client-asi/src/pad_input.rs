@@ -412,6 +412,41 @@ static TAPS: Mutex<TapQueue> = Mutex::new(TapQueue {
 });
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Explicit owner of synthetic pad-input injection on the pause menu vs pause map.
+///
+/// Any other owner (gameplay, settings sub-screens, Creator, chat/console text entry, focused
+/// NUI, keybind capture, or an unfocused window) resolves to [`Self::None`], which immediately
+/// clears queued synthetic buttons and latched mouse clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PadInputOwner {
+    #[default]
+    None,
+    PauseMenu,
+    PauseMap,
+}
+
+fn resolve_owner(
+    map_open: bool,
+    pause_first: bool,
+    has_mouse: bool,
+    has_map_test: bool,
+) -> PadInputOwner {
+    if map_open && (has_mouse || has_map_test) {
+        PadInputOwner::PauseMap
+    } else if pause_first && has_mouse {
+        PadInputOwner::PauseMenu
+    } else {
+        PadInputOwner::None
+    }
+}
+
+fn clear_latched_mouse_inputs() {
+    for p in &PRESSED {
+        p.store(false, Ordering::Relaxed);
+    }
+    WHEEL.store(0, Ordering::Relaxed);
+}
+
 struct MouseState {
     map: MapMouse,
     pause: PauseMouse,
@@ -430,6 +465,7 @@ struct MouseState {
     deferred_a_until: Option<u64>,
     /// The current click's A is not pressed (see [`Event::Waypoint`] handling).
     suppress_a: bool,
+    last_owner: PadInputOwner,
 }
 
 static MOUSE: Mutex<Option<MouseState>> = Mutex::new(None);
@@ -551,10 +587,7 @@ pub fn deactivate() {
     PAUSE_UP.store(false, Ordering::Relaxed);
     PAUSE_FIRST.store(false, Ordering::Relaxed);
     MOUSE_OURS.store(false, Ordering::Relaxed);
-    WHEEL.store(0, Ordering::Relaxed);
-    for p in &PRESSED {
-        p.store(false, Ordering::Relaxed);
-    }
+    clear_latched_mouse_inputs();
     CLICKED.store(false, Ordering::Release);
     CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
     CLICK_GEN.store(0, Ordering::Release);
@@ -569,6 +602,12 @@ pub fn deactivate() {
     }
     if let Ok(mut t) = TAPS.lock() {
         t.clear();
+    }
+    if let Ok(mut g) = MOUSE.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.last_owner = PadInputOwner::None;
+        m.pause = PauseMouse::default();
     }
     crate::settings_mouse::reset();
 }
@@ -594,7 +633,6 @@ unsafe extern "system" fn pad_get_state(reading: usize, state: *mut PadState, re
 
 fn on_reading(state: &mut PadState) {
     let now = now_ms();
-    let player_buttons = state.buttons;
     let map_open = MAP_OPEN.load(Ordering::Relaxed) && MAP_ENABLED.load(Ordering::Relaxed);
     let pause_up = PAUSE_UP.load(Ordering::Relaxed);
     let first = PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed);
@@ -611,28 +649,99 @@ fn on_reading(state: &mut PadState) {
         taps.clear();
     }
     m.settings_was_up = settings.is_some();
-    state.buttons |= taps.step(now);
     let wall = Instant::now();
-    let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
-    m.last = Some(wall);
     let mouse = if map_open || first || settings.is_some() {
         read_mouse()
     } else {
-        for p in &PRESSED {
-            p.store(false, Ordering::Relaxed);
-        }
-        WHEEL.store(0, Ordering::Relaxed);
+        clear_latched_mouse_inputs();
         None
     };
     if mouse.is_none() && !map_open && settings.is_none() {
         WHEEL.store(0, Ordering::Relaxed);
     }
     MOUSE_OURS.store(mouse.is_some(), Ordering::Relaxed);
-
-    map_step(m, state, map_open, mouse, dt, wall);
-
-    let pointer = mouse.map(|s| s.pointer);
     let rows = rows();
+    if settings.is_some() {
+        let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
+        m.last = Some(wall);
+        state.buttons |= taps.step(now);
+        map_step(m, state, false, None, dt, wall);
+        let pointer = mouse.map(|s| s.pointer);
+        let wheel = mouse.map_or(0, |s| s.sample.wheel);
+        if let Some((what, taps_for)) =
+            m.settings
+                .step(settings.as_ref(), pointer, wheel, taps.is_idle())
+        {
+            note(format!("settings: {what} (taps {taps_for:x?})"));
+            for b in taps_for {
+                taps.push(b);
+            }
+        }
+    } else {
+        let _ = step_reading_with_mouse(
+            m,
+            &mut taps,
+            state,
+            map_open,
+            pause_up,
+            first,
+            rows,
+            now,
+            wall,
+            mouse,
+        );
+    }
+    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_reading_with_mouse(
+    m: &mut MouseState,
+    taps: &mut TapQueue,
+    state: &mut PadState,
+    map_open: bool,
+    pause_up: bool,
+    first: bool,
+    rows: usize,
+    now: u64,
+    wall: Instant,
+    mouse: Option<RealMouse>,
+) -> PadInputOwner {
+    let player_buttons = state.buttons;
+    let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
+    m.last = Some(wall);
+
+    let owner = resolve_owner(map_open, first, mouse.is_some(), m.test.is_some());
+    if owner != m.last_owner {
+        // Clear queued synthetic buttons and latched mouse inputs on every owner change
+        // so taps/clicks never leak into gameplay, settings, map, overlay, or NUI.
+        taps.clear();
+        if owner == PadInputOwner::None {
+            clear_latched_mouse_inputs();
+        }
+        m.last_owner = owner;
+    }
+    if owner != PadInputOwner::PauseMenu {
+        taps.clear();
+    }
+    state.buttons |= taps.step(now);
+
+    map_step(
+        m,
+        state,
+        owner == PadInputOwner::PauseMap,
+        if owner == PadInputOwner::PauseMap {
+            mouse
+        } else {
+            None
+        },
+        dt,
+        wall,
+    );
+
+    let pointer = (owner == PadInputOwner::PauseMenu)
+        .then(|| mouse.map(|s| s.pointer))
+        .flatten();
     if let Some(act) = m.pause.step(
         pause_up,
         first,
@@ -658,17 +767,7 @@ fn on_reading(state: &mut PadState) {
             taps.push(b);
         }
     }
-    let wheel = mouse.map_or(0, |s| s.sample.wheel);
-    if let Some((what, taps_for)) =
-        m.settings
-            .step(settings.as_ref(), pointer, wheel, taps.is_idle())
-    {
-        note(format!("settings: {what} (taps {taps_for:x?})"));
-        for b in taps_for {
-            taps.push(b);
-        }
-    }
-    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
+    owner
 }
 
 fn map_step(
@@ -839,6 +938,7 @@ fn mouse_init() -> MouseState {
         pending_waypoint: None,
         deferred_a_until: None,
         suppress_a: false,
+        last_owner: PadInputOwner::None,
     }
 }
 
@@ -868,6 +968,7 @@ fn read_mouse() -> Option<RealMouse> {
         || crate::input_gate::ui_owns_keyboard()
         || crate::overlay_d3d12::is_overlay_capturing_input()
     {
+        clear_latched_mouse_inputs();
         return None;
     }
     let hwnd = hwnd as *mut core::ffi::c_void;
@@ -885,6 +986,7 @@ fn read_mouse() -> Option<RealMouse> {
             || ScreenToClient(hwnd, &mut p) == 0
             || GetClientRect(hwnd, &mut r) == 0
         {
+            clear_latched_mouse_inputs();
             return None;
         }
     }
@@ -932,13 +1034,15 @@ fn read_mouse() -> Option<RealMouse> {
 }
 
 /// A mouse button went down on the game window (0 left, 1 right, 2 middle): kept for the next
-/// pad reading while the map or the pause menu's first screen is up.
+/// pad reading while the map or the pause menu's first screen is up and no overlay/NUI owns input.
 pub fn on_button_down(button: usize) {
     if button < PRESSED.len()
         && INSTALLED.load(Ordering::Relaxed)
         && (MAP_OPEN.load(Ordering::Relaxed)
             || PAUSE_FIRST.load(Ordering::Relaxed)
             || crate::settings_mouse::is_up())
+        && !crate::input_gate::ui_owns_keyboard()
+        && !crate::overlay_d3d12::is_overlay_capturing_input()
     {
         PRESSED[button].store(true, Ordering::Release);
     }
@@ -948,6 +1052,8 @@ pub fn on_button_down(button: usize) {
 pub fn on_wheel(delta: i32) {
     if (MAP_OPEN.load(Ordering::Relaxed) || crate::settings_mouse::is_up())
         && INSTALLED.load(Ordering::Relaxed)
+        && !crate::input_gate::ui_owns_keyboard()
+        && !crate::overlay_d3d12::is_overlay_capturing_input()
     {
         WHEEL.fetch_add(delta, Ordering::Relaxed);
     }
@@ -1403,6 +1509,139 @@ mod tests {
         q.push(0x08);
         q.clear();
         assert!(q.is_idle());
+    }
+
+    #[test]
+    fn u13_owner_change_and_deactivate_clear_queued_taps_and_latched_clicks() {
+        // Queue pause-menu taps, then leave the first screen into another pause sub-screen
+        // (e.g. Settings: `PAUSE_UP = true`, `PAUSE_FIRST = false`, `MAP_OPEN = false`).
+        PAUSE_UP.store(true, Ordering::Relaxed);
+        PAUSE_FIRST.store(false, Ordering::Relaxed);
+        MAP_OPEN.store(false, Ordering::Relaxed);
+        {
+            let mut taps = TAPS.lock().unwrap();
+            taps.clear();
+            taps.push(crate::pause_mouse::BTN_DOWN);
+            taps.push(BTN_A);
+        }
+        let mut state = PadState::default();
+        on_reading(&mut state);
+        assert_eq!(
+            state.buttons, 0,
+            "queued pause-menu taps must be cleared when leaving the pause first screen"
+        );
+        assert!(
+            TAPS.lock().unwrap().is_idle(),
+            "tap queue must be empty after owner change"
+        );
+
+        // Deactivate must also clear any queued taps and latched mouse clicks.
+        {
+            let mut taps = TAPS.lock().unwrap();
+            taps.push(BTN_A);
+        }
+        PRESSED[0].store(true, Ordering::Relaxed);
+        WHEEL.store(240, Ordering::Relaxed);
+        deactivate();
+        assert!(TAPS.lock().unwrap().is_idle());
+        assert!(!PRESSED[0].load(Ordering::Relaxed));
+        assert_eq!(WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn u13_owner_transitions_clear_taps_between_pause_menu_map_overlay_and_gameplay() {
+        let mut m = mouse_init();
+        let mut taps = TapQueue::default();
+        let wall = Instant::now();
+        let make_mouse = |lx: f32, ly: f32, left: bool| {
+            Some(RealMouse {
+                sample: Sample {
+                    x: lx / 2160.0,
+                    y: ly / 2160.0,
+                    left,
+                    right: false,
+                    middle: false,
+                    wheel: 0,
+                },
+                aspect: 16.0 / 9.0,
+                pointer: Pointer {
+                    x: lx / 2.0,
+                    y: ly / 2.0,
+                    w: 1920.0,
+                    h: 1080.0,
+                    left,
+                    right: false,
+                },
+            })
+        };
+
+        // 1. Pause menu opens with pointer off-row, then hovers row 3 -> queues 3 DOWN taps.
+        let mut state = PadState::default();
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut state,
+            false,
+            true,
+            true,
+            6,
+            0,
+            wall,
+            make_mouse(200.0, 300.0, false),
+        );
+        assert_eq!(o, PadInputOwner::PauseMenu);
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut state,
+            false,
+            true,
+            true,
+            6,
+            16,
+            wall,
+            make_mouse(200.0, 448.0 + 48.0 + 144.0 * 3.0, false),
+        );
+        assert_eq!(o, PadInputOwner::PauseMenu);
+        assert!(!taps.is_idle(), "hover should have queued DOWN taps");
+
+        // 2. Owner changes to PauseMap while taps are pending -> taps cleared immediately, 0 injected.
+        let mut map_state = PadState::default();
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut map_state,
+            true,
+            true,
+            false,
+            6,
+            32,
+            wall,
+            make_mouse(500.0, 500.0, false),
+        );
+        assert_eq!(o, PadInputOwner::PauseMap);
+        assert!(taps.is_idle());
+        assert_eq!(map_state.buttons, 0);
+
+        // 3. Re-enter PauseMenu, queue taps, then overlay/Alt-Tab takes mouse (`mouse = None`) -> cleared.
+        taps.push(BTN_A);
+        m.last_owner = PadInputOwner::PauseMenu;
+        let mut overlay_state = PadState::default();
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut overlay_state,
+            false,
+            true,
+            true,
+            6,
+            48,
+            wall,
+            None,
+        );
+        assert_eq!(o, PadInputOwner::None);
+        assert!(taps.is_idle());
+        assert_eq!(overlay_state.buttons, 0);
     }
 
     #[test]
