@@ -1477,7 +1477,7 @@ fn hub_write_guards_fail_closed_on_dangling_junction() {
 }
 
 /// The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`) follow the folder of the host
-/// program (`bin\` for larp, the folder root for VODKA) and are only passed when they exist.
+/// program (`bin\` for larp, the folder root for VODKA).
 #[test]
 fn upscaler_paths_follow_the_host_program_folder() {
     use americasm_installer::wizard::build_game_launch_spec;
@@ -1586,6 +1586,106 @@ fn controller_options_use_the_prefix_of_the_host() {
             "{name}"
         );
     }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A profile's `extra_env` is applied once, last, on every launch path, and only adds: it never
+/// leaves a second spelling of a variable the launcher sets, and the names the launcher manages
+/// are refused when the profile is read. VODKA's built-in `LARP_MOUSE_RAW_THREAD=0` reaches both
+/// the portable and the AppData launch.
+#[test]
+fn extra_env_never_collides_with_what_the_launcher_sets() {
+    use americasm_installer::AppDataLayout;
+    use americasm_installer::wizard::{
+        build_game_launch_spec, build_game_launch_spec_with_appdata,
+    };
+
+    let base = fresh_temp_dir("extra-env");
+    let game = base.join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe: &str, hosts_file: Option<&str>| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join(exe).parent().unwrap()).unwrap();
+        fs::write(root.join(exe), b"MZ").unwrap();
+        fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        if let Some(text) = hosts_file {
+            fs::write(root.join("americasm-hosts.toml"), text).unwrap();
+        }
+        root
+    };
+    let count = |spec: &americasm_installer::GameLaunchSpec, name: &str| {
+        spec.env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(name))
+            .count()
+    };
+    let layout = AppDataLayout::from_root(base.join("LocalAppData").join("AmericasM"));
+
+    let nova = make(
+        "nova",
+        "nova.exe",
+        Some(
+            "[[host]]\nexe = \"nova.exe\"\nenv_prefix = \"NOVA\"\n\
+             extra_env = [\"larp_data_dir=C:\\\\sp\", \"LARP_SERIES_S=1\", \"localappdata=C:\\\\x\", \
+             \"NOVA_OPTION=1\"]\n",
+        ),
+    );
+    for series_s in [false, true] {
+        let portable = if series_s {
+            build_game_launch_spec_with_appdata(&nova, None, true, None).unwrap()
+        } else {
+            build_game_launch_spec(&nova).unwrap()
+        };
+        let appdata =
+            build_game_launch_spec_with_appdata(&nova, None, series_s, Some(&layout)).unwrap();
+        for (mode, spec, data) in [
+            ("portable", &portable, nova.join("data-mp")),
+            ("appdata", &appdata, layout.data_mp_dir.clone()),
+        ] {
+            let what = format!("{mode}, series_s={series_s}");
+            assert_eq!(count(spec, "LARP_DATA_DIR"), 1, "{what}");
+            assert_eq!(
+                spec.env.get("LARP_DATA_DIR").map(String::as_str),
+                Some(data.to_string_lossy().as_ref()),
+                "{what}"
+            );
+            assert_eq!(count(spec, "LOCALAPPDATA"), 0, "{what}");
+            assert_eq!(
+                spec.env.get("NOVA_OPTION").map(String::as_str),
+                Some("1"),
+                "{what}"
+            );
+            // `LARP_SERIES_S` comes from the Series S switch alone.
+            assert_eq!(
+                count(spec, "LARP_SERIES_S"),
+                usize::from(series_s),
+                "{what}"
+            );
+        }
+    }
+
+    // VODKA's built-in entry reaches the portable and the AppData launch.
+    let vodka = make("vodka", "vodka.exe", None);
+    let portable = build_game_launch_spec(&vodka).unwrap();
+    let appdata = build_game_launch_spec_with_appdata(&vodka, None, false, Some(&layout)).unwrap();
+    for (mode, spec) in [("portable", &portable), ("appdata", &appdata)] {
+        assert_eq!(
+            spec.env.get("LARP_MOUSE_RAW_THREAD").map(String::as_str),
+            Some("0"),
+            "{mode}"
+        );
+    }
+    // larp has no extra variable.
+    let larp = make("larp", "bin/larp.exe", None);
+    assert_eq!(
+        count(
+            &build_game_launch_spec(&larp).unwrap(),
+            "LARP_MOUSE_RAW_THREAD"
+        ),
+        0
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

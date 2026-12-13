@@ -879,15 +879,16 @@ pub fn is_inherited_env_to_strip(name: &str, env_prefix: &str) -> bool {
 /// - Never writes into `<target>\data\`.
 /// - A host that takes it gets `--console series-x` (the Series S switch is off here).
 pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, InstallerError> {
-    build_game_launch_spec_for_console(target_dir, false)
+    build_game_launch_spec_with_appdata(target_dir, None, false, None)
 }
 
-/// [`build_game_launch_spec`] with the console the title should see: `--console series-s` when
-/// `series_s_mode`, else `--console series-x`, for hosts that take the flag.
+/// The launch spec with the console the title should see (`--console series-s` when
+/// `series_s_mode`, else `--console series-x`, for hosts that take the flag), and the host it
+/// was built for: the caller adds the host's `extra_env` once the environment is final.
 fn build_game_launch_spec_for_console(
     target_dir: &Path,
     series_s_mode: bool,
-) -> Result<GameLaunchSpec, InstallerError> {
+) -> Result<(GameLaunchSpec, crate::host::HostProfile), InstallerError> {
     validate_target_dir(target_dir)?;
 
     let bin_dir = target_dir.join("bin");
@@ -974,9 +975,9 @@ fn build_game_launch_spec_for_console(
         cache_dir.to_string_lossy().into_owned(),
     );
     env.insert("LARP_FRAME_RATE".to_owned(), frame_rate);
-    // The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`), the controller options
-    // (`<PREFIX>_DS_TRIGGERS`, `<PREFIX>_PROMPTS`) and the host's extra variables come from
-    // `apply_launch_env`, under the host's prefix and the `LARP_` names. The upscaler folders sit next to the host
+    // The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`) and the controller
+    // options (`<PREFIX>_DS_TRIGGERS`, `<PREFIX>_PROMPTS`) come from `apply_launch_env`, under
+    // the host's prefix and the `LARP_` names. The upscaler folders sit next to the host
     // program: `bin\` for larp, the folder root for VODKA, whose zip puts `vodka.exe` there.
     // Unarmed on foot, left click punches (the emulator default leaves melee unbound).
     env.insert("LARP_LMB_MELEE".to_owned(), "1".to_owned());
@@ -1010,15 +1011,19 @@ fn build_game_launch_spec_for_console(
         args = custom;
     }
 
-    Ok(GameLaunchSpec {
-        larp_exe,
-        game_exe,
-        working_dir: target_dir.to_path_buf(),
-        args,
-        env,
-        log_file,
-        env_prefix: host.env_prefix.clone(),
-    })
+    let env_prefix = host.env_prefix.clone();
+    Ok((
+        GameLaunchSpec {
+            larp_exe,
+            game_exe,
+            working_dir: target_dir.to_path_buf(),
+            args,
+            env,
+            log_file,
+            env_prefix,
+        },
+        host,
+    ))
 }
 
 /// Builds a [`GameLaunchSpec`] and optionally attaches a validated `americasm://connect/`
@@ -1040,7 +1045,7 @@ pub fn build_game_launch_spec_with_appdata(
     series_s_mode: bool,
     appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<GameLaunchSpec, InstallerError> {
-    let mut spec = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
+    let (mut spec, host) = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
     if let Some(layout) = appdata_layout {
         let data_mp_probe = layout.data_mp_dir.join(".probe");
         let play_log = layout.play_log_path();
@@ -1072,6 +1077,8 @@ pub fn build_game_launch_spec_with_appdata(
         spec.env
             .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
     }
+    // Last, so the host's extra variables can only add to the final environment.
+    host.apply_extra_env(&mut spec.env);
     Ok(spec)
 }
 
