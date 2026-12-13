@@ -592,13 +592,28 @@ pub fn spawn_game_silent_with_appdata(
         americasm_installer::host::detect_host(target_dir),
         spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
     ) {
-        (Some(host), Some(mp_data)) => Some(americasm_installer::host_settings::apply(
-            target_dir,
-            &host,
-            &mp_data,
-            std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
-            &mut spec.env,
-        )),
+        (Some(host), Some(mp_data)) => {
+            let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+            let mut line = americasm_installer::host_settings::apply(
+                target_dir,
+                &host,
+                &mp_data,
+                app_data.as_deref(),
+                &mut spec.env,
+            );
+            // VODKA's other Play page options (ray tracing, subrender workers, ...), as its own
+            // launcher passes them; what the line above set is kept.
+            if host.name == "vodka" {
+                line.push_str("\n[americasm-launcher] ");
+                line.push_str(&americasm_installer::vodka_launch::apply(
+                    target_dir,
+                    host.exe.parent(),
+                    app_data.as_deref(),
+                    &mut spec.env,
+                ));
+            }
+            Some(line)
+        }
         _ => None,
     };
 

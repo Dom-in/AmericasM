@@ -21,6 +21,7 @@ pub mod locator;
 pub mod player_id;
 pub mod program;
 pub mod updater;
+pub mod vodka_launch;
 pub mod winhttp;
 pub mod wizard;
 
