@@ -1599,6 +1599,7 @@ struct MockResourceDb {
     failing_inventory_owners: Mutex<Vec<String>>,
     /// When set, garage row UPDATEs fail.
     fail_garage_updates: Mutex<bool>,
+    garage_insert_result: Mutex<Option<Result<u64, String>>>,
 }
 
 impl DbBridge for MockResourceDb {
@@ -1747,6 +1748,9 @@ impl DbBridge for MockResourceDb {
         }
         if resource == "americasm-garage" && sql.contains("res_americasm_garage_vehicles") {
             if up.starts_with("INSERT") {
+                if let Some(result) = self.garage_insert_result.lock().unwrap().clone() {
+                    return result;
+                }
                 let [
                     DbValue::Text(plate),
                     DbValue::Text(owner_cta_id),
@@ -3856,6 +3860,31 @@ fn review_r60_unpaid_job_stop_does_not_advance() {
 }
 
 #[test]
+fn garage_failed_registration_refunds_bank_and_never_grants_ownership() {
+    for failed_insert in [Err("garage write failed".to_owned()), Ok(0)] {
+        let econ = Arc::new(MockEconomyBridge::default());
+        econ.seed(1, "bank", 5000);
+        let db = Arc::new(MockResourceDb::default());
+        let (mut rt, host) = boot_persistence_runtime(Arc::clone(&econ), Arc::clone(&db));
+        let pid = PlayerId(1);
+        host.set_player_identifier(pid, "cta:ffff0000000000000000000000000071".to_owned());
+        let pts = BTreeMap::from([(pid, [-5365.0_f32, 3468.0, 66.8])]);
+        host.set_player_snapshot(pts.clone());
+        rt.sync_host_cache(pts.into_iter().collect(), std::iter::empty());
+        *db.garage_insert_result.lock().unwrap() = Some(failed_insert);
+        host.drain_outbound_events();
+
+        assert!(rt.dispatch_command_checked(pid, true, "garage", &["buy".into(), "sultan".into()], "/garage buy sultan", &host).unwrap());
+        let events = host.drain_outbound_events();
+        assert_eq!(econ.get_money(pid, "bank").unwrap(), 5000, "{events:?}");
+        assert!(db.garage_vehicles.lock().unwrap().is_empty());
+        assert!(!events.iter().any(|e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:garage:listUpdated")));
+        assert!(events.iter().any(|e| matches!(e, OutboundEvent::Client { name, args, .. }
+            if name == "cta:ui:chatMessage" && matches!(args.last(), Some(ScriptValue::Str(msg)) if msg.contains("payment refunded")))), "{events:?}");
+    }
+}
+
+#[test]
 fn review_r61_garage_spawn_is_rolled_back_when_not_persisted() {
     use americasm_scripting::ServerWorldOp;
     let econ = Arc::new(MockEconomyBridge::default());
@@ -3892,6 +3921,9 @@ fn review_r61_garage_spawn_is_rolled_back_when_not_persisted() {
 
     // Still stored, so the player keeps access and a later spawn works.
     *db.fail_garage_updates.lock().unwrap() = false;
+    let original = db.garage_vehicles.lock().unwrap().remove("ROLL-01").unwrap();
+    assert!(ok_is(&spawn(&mut rt), false), "zero affected rows must roll back a spawn");
+    db.garage_vehicles.lock().unwrap().insert("ROLL-01".to_owned(), original);
     assert!(ok_is(&spawn(&mut rt), true));
 }
 

@@ -72,12 +72,13 @@ local function initGarageDb()
 end
 
 local function persistNewVehicle(record)
-    if not dbReady or type(record.ownerCtaId) ~= "string" or record.ownerCtaId == "" then
-        return
+    -- Free, in-memory registrations are supported without a DB. Purchases require one.
+    if not dbReady then
+        return true
     end
-    pcall(
+    local ok, affected = pcall(
         DbExecute,
-        "INSERT OR REPLACE INTO res_americasm_garage_vehicles (plate, owner_cta_id, model, garage_id, stored, locked) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO res_americasm_garage_vehicles (plate, owner_cta_id, model, garage_id, stored, locked) VALUES (?, ?, ?, ?, ?, ?)",
         {
             record.plate,
             record.ownerCtaId,
@@ -87,6 +88,7 @@ local function persistNewVehicle(record)
             record.locked and 1 or 0,
         }
     )
+    return ok and affected == 1
 end
 
 local function persistVehicleState(record)
@@ -104,7 +106,7 @@ local function persistVehicleState(record)
             record.ownerCtaId,
         }
     )
-    return ok == true and res ~= false
+    return ok and res == 1
 end
 
 local function lookupPlateOwner(plate)
@@ -239,9 +241,11 @@ local function registerVehicle(playerId, rawModel, rawPlate, rawGarageId)
         locked = true,
         ownerCtaId = ctaId,
     }
+    if not persistNewVehicle(record) then
+        return false, "garage database write failed"
+    end
     garage[plate] = record
     plateOwners[plate] = ctaId
-    persistNewVehicle(record)
     syncGarageSummary(pid, ctaId)
     return true, record
 end
@@ -271,9 +275,10 @@ local function chargeBank(pid, price)
 end
 
 local function refundBank(pid, price)
-    pcall(function()
+    local ok, res = pcall(function()
         return exports["americasm-economy"]:AddMoney(pid, "bank", price)
     end)
+    return ok and type(res) == "table" and res.ok == true
 end
 
 -- /garage buy <model> [garage]: pays from the bank and registers the car, stored, in that garage.
@@ -303,6 +308,9 @@ local function buyVehicle(playerId, rawModel, rawGarageId)
     if countOwnedVehicles(garage) >= GarageConfig.maxVehiclesPerPlayer then
         return false, "personal garage capacity reached"
     end
+    if not dbReady then
+        return false, "garage database unavailable"
+    end
     local plate = freshPlate()
     if plate == nil then
         return false, "no free plate, try again"
@@ -313,7 +321,9 @@ local function buyVehicle(playerId, rawModel, rawGarageId)
     end
     local ok, res = registerVehicle(pid, model, plate, garageId)
     if not ok then
-        refundBank(pid, price)
+        if not refundBank(pid, price) then
+            return false, tostring(res) .. "; refund unconfirmed, contact support"
+        end
         return false, tostring(res) .. "; payment refunded"
     end
     return true, { plate = plate, model = model, garageId = garageId, price = price }
