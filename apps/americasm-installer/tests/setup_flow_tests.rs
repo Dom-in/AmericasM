@@ -216,10 +216,12 @@ fn a_missing_game_dir_file_is_explained_without_requiring_configure_cmd() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("game-dir.txt not found"), "{err}");
+    assert!(!err.contains("configure.cmd"), "{err}");
     assert!(err.contains("game_scarlett_master.exe"), "{err}");
     let fe = friendly_error(&err);
     assert_eq!(fe.title, "The game location isn't set");
     assert!(fe.hint.contains("game_scarlett_master.exe"), "{}", fe.hint);
+    assert!(!fe.hint.contains("configure.cmd"), "{}", fe.hint);
     // The error screen shows two lines.
     assert!(fe.hint.len() <= 140, "{}", fe.hint);
 
@@ -231,8 +233,44 @@ fn a_missing_game_dir_file_is_explained_without_requiring_configure_cmd() {
     let fe = friendly_error(&err);
     assert_eq!(fe.title, "The game wasn't found");
     assert!(fe.hint.contains("game_scarlett_master.exe"), "{}", fe.hint);
+    assert!(!fe.hint.contains("configure.cmd"), "{}", fe.hint);
     assert!(fe.hint.len() <= 140, "{}", fe.hint);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn vodka_game_dir_uses_the_folder_even_when_its_name_contains_spaces() {
+    let root = temp_dir("vodka-path");
+    let title_dir = root.join("My Games");
+    fs::create_dir(&title_dir).unwrap();
+    let title = title_dir.join("game_scarlett_master.exe");
+    fs::write(&title, b"MZ").unwrap();
+    fs::write(root.join("vodka.exe"), b"MZ").unwrap();
+    let path = root.join("game-dir.txt");
+    fs::write(&path, "\r\n").unwrap();
+    let err = americasm_installer::build_game_launch_spec(&root)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("game-dir.txt"), "{err}");
+    assert!(!friendly_error(&err).hint.contains("configure.cmd"));
+    fs::write(&path, format!("{}\r\n", title_dir.display())).unwrap();
+    let spec = americasm_installer::build_game_launch_spec(&root).unwrap();
+    assert_eq!(spec.game_exe, title);
+    assert_eq!(spec.larp_exe, root.join("vodka.exe"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn generated_launcher_explains_the_game_folder_without_configure_cmd() {
+    let root = temp_dir("vodka-script");
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::write(root.join("bin/vodka.exe"), b"MZ").unwrap();
+    americasm_installer::write_launcher_script(&root).unwrap();
+    let script = fs::read_to_string(root.join("bin/launch-americasm.ps1")).unwrap();
+    assert!(!script.contains("configure.cmd"));
+    assert!(script.contains("game-dir.txt"));
+    assert!(script.contains("game_scarlett_master.exe"));
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn release(version: &str, files: &[&str]) -> GitHubRelease {
