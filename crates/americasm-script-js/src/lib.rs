@@ -21,10 +21,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::Instant;
 
-use americasm_resources::ResourceBundle;
+use americasm_resources::{ResourceBundle, TypedEventsManifest};
 use americasm_scripting::{
     ResourceMetrics, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
-    ScriptValue,
+    ScriptValue, TypedEventRegistry, ValidatedTypedEvent,
 };
 
 pub use eval::{
@@ -40,6 +40,7 @@ pub struct JsScriptRuntime {
     config: JsSandboxConfig,
     vms: BTreeMap<String, JsResourceVm>,
     metrics: BTreeMap<String, ResourceMetrics>,
+    typed_events: TypedEventRegistry,
 }
 
 impl JsScriptRuntime {
@@ -49,18 +50,39 @@ impl JsScriptRuntime {
             config,
             vms: BTreeMap::new(),
             metrics: BTreeMap::new(),
+            typed_events: TypedEventRegistry::new(),
         }
+    }
+
+    pub fn typed_events(&self) -> &TypedEventRegistry {
+        &self.typed_events
+    }
+
+    /// Registers typed event schemas owned by a non-JS resource (e.g. Lua or WASM) so JS
+    /// listeners receiving cross-runtime typed network events decode and validate identically.
+    pub fn register_external_typed_events(
+        &mut self,
+        resource: &str,
+        manifest: &TypedEventsManifest,
+    ) -> Result<(), ScriptError> {
+        self.typed_events.register_resource(resource, manifest)
+    }
+
+    /// Removes typed event schemas previously registered via [`Self::register_external_typed_events`].
+    pub fn unregister_external_typed_events(&mut self, resource: &str) {
+        self.typed_events.unregister_resource(resource);
     }
 
     pub fn has_resource(&self, name: &str) -> bool {
         self.vms.contains_key(name)
     }
 
-    /// Returns `true` if any loaded JS resource has a local or net handler for `name`.
+    /// Returns `true` if any loaded JS resource has a local, net, or typed net handler for `name`.
     pub fn has_event_handler(&self, name: &str) -> bool {
         self.vms.values().any(|vm| {
             vm.local_events.get(name).is_some_and(|h| !h.is_empty())
                 || vm.net_events.get(name).is_some_and(|h| !h.is_empty())
+                || vm.typed_net_events.get(name).is_some_and(|h| !h.is_empty())
         })
     }
 
@@ -72,7 +94,10 @@ impl JsScriptRuntime {
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
         let name = res.name().to_owned();
+        self.typed_events
+            .register_resource(&name, &res.manifest.events)?;
         let mut vm = JsResourceVm::new_for_side(name.clone(), self.side, self.config.clone());
+        vm.typed_events = res.manifest.events.clone();
         let scripts: Vec<&str> = match self.side {
             ScriptSide::Server => res
                 .manifest
@@ -94,17 +119,36 @@ impl JsScriptRuntime {
 
         let start = Instant::now();
         for rel in scripts {
-            let src = String::from_utf8(res.read_verified_file(rel)?).map_err(|_| {
-                ScriptError::Runtime {
-                    resource: name.clone(),
-                    message: format!("failed to read script '{rel}': not valid UTF-8"),
+            let src = match res.read_verified_file(rel) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.typed_events.unregister_resource(&name);
+                        return Err(ScriptError::Runtime {
+                            resource: name,
+                            message: format!("failed to read script '{rel}': not valid UTF-8"),
+                        });
+                    }
+                },
+                Err(err) => {
+                    self.typed_events.unregister_resource(&name);
+                    return Err(err.into());
                 }
-            })?;
-            let ast = parse_program(&src).map_err(|e| ScriptError::Runtime {
-                resource: name.clone(),
-                message: format!("syntax error in '{rel}': {e}"),
-            })?;
-            vm.exec_program(&ast, host, &mut bridge)?;
+            };
+            let ast = match parse_program(&src) {
+                Ok(ast) => ast,
+                Err(e) => {
+                    self.typed_events.unregister_resource(&name);
+                    return Err(ScriptError::Runtime {
+                        resource: name,
+                        message: format!("syntax error in '{rel}': {e}"),
+                    });
+                }
+            };
+            if let Err(err) = vm.exec_program(&ast, host, &mut bridge) {
+                self.typed_events.unregister_resource(&name);
+                return Err(err);
+            }
         }
 
         let elapsed_us = start.elapsed().as_micros() as u64;
@@ -131,6 +175,29 @@ impl JsScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
+        // Automatically validate network events against any declared typed schema BEFORE
+        // invoking any JS handler. Untyped events pass through unchanged.
+        let validated: Option<ValidatedTypedEvent> = if ev.source.is_some() {
+            let check = match self.side {
+                ScriptSide::Server => self
+                    .typed_events
+                    .validate_inbound_c2s(&ev.name, &ev.args, |perm| {
+                        ev.source
+                            .is_some_and(|src| host.is_player_ace_allowed(src, perm))
+                    }),
+                ScriptSide::Client => self.typed_events.validate_inbound_s2c(&ev.name, &ev.args),
+            };
+            match check {
+                Ok(v) => v,
+                Err(err) => {
+                    host.log(&err.resource, &err.to_string());
+                    return Err(err.to_script_error());
+                }
+            }
+        } else {
+            None
+        };
+
         // Only local server-originated (`ev.source.is_none()`) `playerConnecting` events receive
         // deferral callbacks so untrusted remote clients can NEVER spoof `playerConnecting` (`SEC-25`).
         let js_args: Vec<JsValue> = if self.side == ScriptSide::Server
@@ -145,8 +212,21 @@ impl JsScriptRuntime {
             && let Ok(token) = u64::try_from(*token_i64)
         {
             build_connecting_deferral_js_args(player_name, cta_id, token)
+        } else if let Some(ref v) = validated {
+            v.positional_args.iter().map(script_to_js_value).collect()
         } else {
             ev.args.iter().map(script_to_js_value).collect()
+        };
+        let typed_js_args: Vec<JsValue> = if let Some(ref v) = validated {
+            let mut args = vec![script_to_js_value(&ScriptValue::Map(
+                v.named_fields.clone(),
+            ))];
+            if let Some(src) = ev.source {
+                args.push(JsValue::Int(i64::from(src.0)));
+            }
+            args
+        } else {
+            js_args.clone()
         };
         let res_names: Vec<String> = self.vms.keys().cloned().collect();
         // A failing VM must not stop delivery to the remaining VMs; report the first error.
@@ -165,10 +245,24 @@ impl JsScriptRuntime {
                 }
                 h
             };
+            let typed_handlers = if ev.source.is_some() {
+                vm.typed_net_events
+                    .get(&ev.name)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             let start = Instant::now();
             for func in handlers {
                 if let Err(e) = vm.call_func(&func, js_args.clone(), host, &mut bridge) {
+                    first_err.get_or_insert(e);
+                    break;
+                }
+            }
+            for func in typed_handlers {
+                if let Err(e) = vm.call_func(&func, typed_js_args.clone(), host, &mut bridge) {
                     first_err.get_or_insert(e);
                     break;
                 }
@@ -225,6 +319,7 @@ impl ScriptRuntime for JsScriptRuntime {
     fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError> {
         self.vms.remove(name);
         self.metrics.remove(name);
+        self.typed_events.unregister_resource(name);
         Ok(())
     }
 
@@ -1044,5 +1139,143 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn js_typed_events_enforce_ace_local_isolation_and_strict_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_js_typed_sec_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_dir = root.join("typed_sec");
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(
+            res_dir.join("resource.toml"),
+            r#"
+[resource]
+api_version = 2
+name = "typed_sec"
+version = "1.0.0"
+runtime = "js"
+
+[scripts]
+server = ["main.js"]
+
+[events]
+strict = true
+c2s = [
+  { name = "sec:action", version = 1, require_permission = "sec.exec", args = [ { name = "code", type = "int", min = 1 } ] }
+]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            res_dir.join("main.js"),
+            r#"
+let typedHits = 0;
+let localHits = 0;
+
+RegisterTypedNetEvent("sec:action", function(payload, src) {
+    typedHits = typedHits + payload.code + src;
+});
+AddEventHandler("sec:action", function(v) {
+    localHits = localHits + v;
+});
+exports("emitUndeclaredClient", function() {
+    TriggerTypedClientEvent("sec:undeclared_s2c", -1, { x: 1 });
+});
+exports("emitUndeclaredServer", function() {
+    TriggerTypedServerEvent("sec:undeclared_c2s", { x: 1 });
+});
+exports("hits", function() {
+    return { typed: typedHits, local: localHits };
+});
+"#,
+        )
+        .unwrap();
+
+        let mut catalog = ResourceCatalog::new(&root);
+        let (count, errs) = catalog.refresh();
+        assert_eq!(count, 1, "errs: {errs:?}");
+        let bundle = catalog.start_with_deps("typed_sec").unwrap().pop().unwrap();
+
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle, &host).expect("load typed_sec");
+
+        // Finding 1: Denied player is rejected with PermissionDenied on direct JsScriptRuntime dispatch.
+        let mut fields = BTreeMap::new();
+        fields.insert("code".to_owned(), ScriptValue::Int(10));
+        let env = americasm_scripting::encode_typed_event_envelope(1, fields);
+        let denied = rt
+            .dispatch_event(
+                &ScriptEvent {
+                    name: "sec:action".to_owned(),
+                    source: Some(PlayerId(5)),
+                    args: vec![env.clone()],
+                },
+                &host,
+            )
+            .expect_err("denied player must be blocked by ACE");
+        assert!(matches!(denied, ScriptError::PermissionDenied(_)));
+
+        // Finding 2: Local TriggerEvent (source == None) does NOT invoke RegisterTypedNetEvent.
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "sec:action".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Int(7)],
+            },
+            &host,
+        )
+        .expect("local event runs local AddEventHandler only");
+        let hits0 = rt.call_export("typed_sec", "hits", vec![], &host).unwrap();
+        if let ScriptValue::Map(m) = hits0 {
+            assert_eq!(m.get("typed"), Some(&ScriptValue::Int(0)));
+            assert_eq!(m.get("local"), Some(&ScriptValue::Int(7)));
+        } else {
+            panic!("expected map");
+        }
+
+        // Grant verified ACE identity for player 5 -> now direct typed C2S succeeds!
+        let mut id_map = BTreeMap::new();
+        id_map.insert(PlayerId(5), "cta:0000000000000005".to_owned());
+        host.set_player_identifiers(id_map);
+        host.ace()
+            .lock()
+            .unwrap()
+            .add_ace("identifier.cta:0000000000000005", "sec.exec", true, None)
+            .unwrap();
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "sec:action".to_owned(),
+                source: Some(PlayerId(5)),
+                args: vec![env],
+            },
+            &host,
+        )
+        .expect("authorized player succeeds");
+        let hits1 = rt.call_export("typed_sec", "hits", vec![], &host).unwrap();
+        if let ScriptValue::Map(m) = hits1 {
+            assert_eq!(m.get("typed"), Some(&ScriptValue::Int(15)));
+        } else {
+            panic!("expected map");
+        }
+
+        // Finding 3: Strict mode rejects undeclared TriggerTypedClientEvent & TriggerTypedServerEvent.
+        let err_c = rt
+            .call_export("typed_sec", "emitUndeclaredClient", vec![], &host)
+            .expect_err("strict mode must reject undeclared client event");
+        assert!(matches!(err_c, ScriptError::InvalidPayload(_)));
+        let err_s = rt
+            .call_export("typed_sec", "emitUndeclaredServer", vec![], &host)
+            .expect_err("strict mode must reject undeclared server event");
+        assert!(matches!(err_s, ScriptError::InvalidPayload(_)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

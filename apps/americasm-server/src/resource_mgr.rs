@@ -21,9 +21,9 @@ use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
 use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
-    InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
-    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, decode_script_args,
-    resource_db_table_prefix,
+    InMemoryHostApi, OutboundEvent, PersistentTaskBridge, ResourceMetrics, RoutingBucketOp,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    TypedEventRegistry, decode_script_args, resource_db_table_prefix,
 };
 
 pub use americasm_resources::bundle_tree::compute_bundle_tree_manifest_bytes;
@@ -144,6 +144,8 @@ pub struct ResourceManager {
     signed_version_floor: BTreeMap<String, Semver>,
     /// Where the floor is persisted; `None` keeps it in memory only.
     signed_version_floor_path: Option<PathBuf>,
+    /// Registry of optional typed network event schemas declared in `resource.toml` (`[events]`).
+    typed_events: TypedEventRegistry,
 }
 
 impl ResourceManager {
@@ -162,7 +164,13 @@ impl ResourceManager {
             trusted_signing_pubkeys: Vec::new(),
             signed_version_floor: BTreeMap::new(),
             signed_version_floor_path: None,
+            typed_events: TypedEventRegistry::new(),
         }
+    }
+
+    /// Returns the runtime registry of declared typed network event schemas and validation metrics.
+    pub fn typed_events(&self) -> &TypedEventRegistry {
+        &self.typed_events
     }
 
     /// Returns the runtime language backing a currently loaded resource, if any.
@@ -171,12 +179,29 @@ impl ResourceManager {
     }
 
     fn dispatch_event_all(&mut self, ev: &ScriptEvent) -> Result<(), ScriptError> {
-        self.dispatch_event_for_group(ev, None)
+        self.dispatch_event_for_group_split(ev, ev, None)
+    }
+
+    fn dispatch_event_all_split(
+        &mut self,
+        lua_wasm_ev: &ScriptEvent,
+        js_ev: &ScriptEvent,
+    ) -> Result<(), ScriptError> {
+        self.dispatch_event_for_group_split(lua_wasm_ev, js_ev, None)
     }
 
     fn dispatch_event_for_group(
         &mut self,
         ev: &ScriptEvent,
+        starting: Option<&[String]>,
+    ) -> Result<(), ScriptError> {
+        self.dispatch_event_for_group_split(ev, ev, starting)
+    }
+
+    fn dispatch_event_for_group_split(
+        &mut self,
+        lua_wasm_ev: &ScriptEvent,
+        js_ev: &ScriptEvent,
         starting: Option<&[String]>,
     ) -> Result<(), ScriptError> {
         // Existing observers still receive lifecycle events, but their errors must neither
@@ -190,7 +215,7 @@ impl ResourceManager {
         };
         let mut first_err = match self
             .runtime
-            .dispatch_event_cancellable_detailed(ev, &self.host)
+            .dispatch_event_cancellable_detailed(lua_wasm_ev, &self.host)
         {
             Ok((_, errors)) => errors.into_iter().find(relevant),
             Err(err) => Some(err),
@@ -226,7 +251,7 @@ impl ResourceManager {
                 };
             if let Err(e) = self
                 .js_runtime
-                .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
+                .dispatch_event_with_bridge(js_ev, host, Some(&mut bridge))
                 && first_err.is_none()
                 && relevant(&e)
             {
@@ -262,10 +287,11 @@ impl ResourceManager {
                         }),
                     }
                 };
-            if let Err(e) =
-                self.wasm_runtime
-                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
-                && first_err.is_none()
+            if let Err(e) = self.wasm_runtime.dispatch_event_with_bridge(
+                lua_wasm_ev,
+                host,
+                Some(&mut bridge),
+            ) && first_err.is_none()
                 && relevant(&e)
             {
                 first_err = Some(e);
@@ -282,9 +308,26 @@ impl ResourceManager {
         &mut self,
         bundle: &ResourceBundle,
     ) -> Result<ResourceRuntimeKind, ScriptError> {
-        let kind = detect_resource_runtime(bundle)?;
-        match kind {
-            ResourceRuntimeKind::Lua => self.runtime.load_resource(bundle, &self.host)?,
+        let rname = bundle.name().to_owned();
+        self.typed_events
+            .register_resource(&rname, &bundle.manifest.events)?;
+        let kind = match detect_resource_runtime(bundle) {
+            Ok(k) => k,
+            Err(err) => {
+                self.typed_events.unregister_resource(&rname);
+                return Err(err);
+            }
+        };
+        let load_res = match kind {
+            ResourceRuntimeKind::Lua => {
+                let res = self.runtime.load_resource(bundle, &self.host);
+                if res.is_ok() && !bundle.manifest.events.is_empty() {
+                    let _ = self
+                        .js_runtime
+                        .register_external_typed_events(&rname, &bundle.manifest.events);
+                }
+                res
+            }
             ResourceRuntimeKind::Js => {
                 let lua_rt = &mut self.runtime;
                 let wasm_rt = &mut self.wasm_runtime;
@@ -314,19 +357,32 @@ impl ResourceManager {
                         }
                     };
                 self.js_runtime
-                    .load_resource_with_bridge(bundle, host, Some(&mut bridge))?;
+                    .load_resource_with_bridge(bundle, host, Some(&mut bridge))
             }
             ResourceRuntimeKind::Wasm => {
-                self.wasm_runtime
-                    .load_resource_with_bridge(bundle, &self.host, None)?;
+                let res = self
+                    .wasm_runtime
+                    .load_resource_with_bridge(bundle, &self.host, None);
+                if res.is_ok() && !bundle.manifest.events.is_empty() {
+                    let _ = self
+                        .js_runtime
+                        .register_external_typed_events(&rname, &bundle.manifest.events);
+                }
+                res
             }
+        };
+        if let Err(err) = load_res {
+            self.typed_events.unregister_resource(&rname);
+            self.js_runtime.unregister_external_typed_events(&rname);
+            return Err(err);
         }
-        self.resource_runtimes
-            .insert(bundle.name().to_owned(), kind);
+        self.resource_runtimes.insert(rname, kind);
         Ok(kind)
     }
 
     fn unload_from_runtime(&mut self, name: &str) {
+        self.typed_events.unregister_resource(name);
+        self.js_runtime.unregister_external_typed_events(name);
         let kind = self
             .resource_runtimes
             .remove(name)
@@ -590,6 +646,12 @@ impl ResourceManager {
         self.runtime.set_kvp_bridge(bridge);
     }
 
+    /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
+    pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
+        self.host.set_persistent_task_bridge(bridge.clone());
+        self.runtime.set_persistent_task_bridge(bridge);
+    }
+
     /// Seeds or updates a ConVar in the shared host [`americasm_scripting::ConVarStore`].
     pub fn set_convar(&self, name: &str, value: &str, replicated: bool) -> Result<(), ScriptError> {
         self.host.set_convar("server", name, value, replicated)
@@ -679,6 +741,7 @@ impl ResourceManager {
                 tracing::warn!(resource = %name, %err, "resource rollback stop hook failed");
             }
             self.unload_from_runtime(name);
+            let _ = self.host.purge_persistent_tasks_for_resource(name);
         }
     }
 
@@ -706,6 +769,7 @@ impl ResourceManager {
             );
             if let Err(err) = self.load_into_runtime(bundle) {
                 self.unload_from_runtime(&rname);
+                let _ = self.host.purge_persistent_tasks_for_resource(&rname);
                 self.rollback_started_group(&started_names);
                 return Err(err);
             }
@@ -907,7 +971,12 @@ impl ResourceManager {
             .dispatch_command_checked(source, is_admin, command, args, raw, &self.host)
     }
 
-    /// Dispatches a client->server NetEvent to all loaded Lua VMs listening via `RegisterNetEvent`.
+    /// Dispatches a client->server NetEvent to all loaded VMs listening via `RegisterNetEvent`.
+    ///
+    /// If `name` is declared as a typed event in any running resource's `resource.toml`, the
+    /// payload is automatically validated (direction, version, payload size, field types/bounds,
+    /// collection limits, and optional ACE permission) **before** any Lua, JS, or WASM handler
+    /// executes. Untyped events pass through unchanged.
     pub fn dispatch_client_net_event(
         &mut self,
         sender_id: PlayerId,
@@ -926,11 +995,36 @@ impl ResourceManager {
                 }
             }
         };
-        self.dispatch_event_all(&ScriptEvent {
-            name: name.to_owned(),
-            source: Some(sender_id),
-            args,
-        })
+        let host = &self.host;
+        let validated = self
+            .typed_events
+            .validate_inbound_c2s(name, &args, |perm| {
+                host.is_player_ace_allowed(sender_id, perm)
+            });
+        match validated {
+            Err(err) => {
+                self.host.log(&err.resource, &err.to_string());
+                Err(err.to_script_error())
+            }
+            Ok(Some(v)) => {
+                let lua_ev = ScriptEvent {
+                    name: name.to_owned(),
+                    source: Some(sender_id),
+                    args: v.positional_args.clone(),
+                };
+                let js_ev = ScriptEvent {
+                    name: name.to_owned(),
+                    source: Some(sender_id),
+                    args: vec![v.to_wire_envelope()],
+                };
+                self.dispatch_event_all_split(&lua_ev, &js_ev)
+            }
+            Ok(None) => self.dispatch_event_all(&ScriptEvent {
+                name: name.to_owned(),
+                source: Some(sender_id),
+                args,
+            }),
+        }
     }
 
     /// Dispatches a server-side hook event (such as `OnSuspiciousAction`, `OnEntityCreating`,
@@ -1144,8 +1238,45 @@ impl ResourceManager {
             .collect();
         let mut all_logs = logs;
         all_logs.extend(self.host.drain_logs());
+        // Validate outbound server->client typed events before transmission; drop malformed
+        // typed S2C events with exact field-path diagnostics while keeping untyped events intact.
+        let mut validated_outbound = Vec::with_capacity(remaining_outbound.len());
+        for ev in remaining_outbound {
+            match ev {
+                OutboundEvent::Client {
+                    resource,
+                    name,
+                    target,
+                    args,
+                } => match self
+                    .typed_events
+                    .validate_outbound_s2c(&resource, &name, &args)
+                {
+                    Ok(Some(v)) => {
+                        validated_outbound.push(OutboundEvent::Client {
+                            resource,
+                            name,
+                            target,
+                            args: vec![v.to_wire_envelope()],
+                        });
+                    }
+                    Ok(None) => {
+                        validated_outbound.push(OutboundEvent::Client {
+                            resource,
+                            name,
+                            target,
+                            args,
+                        });
+                    }
+                    Err(err) => {
+                        all_logs.push((err.resource.clone(), err.to_string()));
+                    }
+                },
+                other => validated_outbound.push(other),
+            }
+        }
         ScriptFlush {
-            outbound_events: remaining_outbound,
+            outbound_events: validated_outbound,
             dirty_state_bags,
             routing_bucket_ops,
             world_ops,

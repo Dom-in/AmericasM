@@ -36,7 +36,7 @@ use americasm_proto::{
     BagTarget, BagValue, EventTarget, MAX_ACTION_COORD_ABS, NetEntityId, PlayerId,
     ShopAppearanceRequest, ShopKind, ShopZone,
 };
-use americasm_resources::ResourceBundle;
+use americasm_resources::{EventDirection, ResourceBundle, TypedEventsManifest};
 use americasm_scripting::mysql_compat::{self, MYSQL_SHARED_RESOURCE, MySqlParams, MySqlVerb};
 use americasm_scripting::settings_tabs;
 use americasm_scripting::{
@@ -46,11 +46,13 @@ use americasm_scripting::{
     EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge,
     KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES,
     MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE,
-    OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics,
-    RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
-    ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
-    normalize_control_name, resource_db_table_prefix, validate_convar_key,
-    validate_economy_account_name, validate_resource_sql,
+    OutboundEvent, PersistentTaskBridge, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability,
+    ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
+    ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
+    SpawnWorldPropOpts, TYPED_EVENT_ENVELOPE_FIELDS_KEY, TYPED_EVENT_ENVELOPE_VERSION_KEY,
+    TypedEventRegistry, encode_typed_event_envelope, normalize_control_name,
+    parse_schedule_job_request, resource_db_table_prefix, validate_convar_key,
+    validate_economy_account_name, validate_resource_sql, validate_typed_event_args,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -324,6 +326,7 @@ struct BridgeState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
+    persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
@@ -394,6 +397,7 @@ impl Default for BridgeState {
             db_bridge: None,
             http_bridge: None,
             economy_bridge: None,
+            persistent_task_bridge: None,
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             screen_effects: None,
@@ -512,6 +516,9 @@ impl BridgeState {
         }
         if let Some(econ) = host.economy_bridge() {
             self.economy_bridge = Some(econ);
+        }
+        if let Some(tasks) = host.persistent_task_bridge() {
+            self.persistent_task_bridge = Some(tasks);
         }
         self.next_blip_id = self.next_blip_id.max(host.next_blip_id_hint().max(1));
         self.next_marker_id = self
@@ -1131,6 +1138,8 @@ pub struct LuaScriptRuntime {
     scratch_vms: Vec<Arc<Mutex<ResourceVm>>>,
     /// While set, an event dispatch reaches only this resource (see `settings_changed`).
     event_target: Option<String>,
+    /// Optional typed network event registry for F12 schema validation and typed dispatch.
+    typed_events: TypedEventRegistry,
 }
 
 impl LuaScriptRuntime {
@@ -1144,6 +1153,29 @@ impl LuaScriptRuntime {
             export_call_depth: Arc::new(AtomicUsize::new(0)),
             scratch_vms: Vec::new(),
             event_target: None,
+            typed_events: TypedEventRegistry::new(),
+        }
+    }
+
+    /// Returns the runtime typed network event schema registry (F12).
+    pub fn typed_events(&self) -> &TypedEventRegistry {
+        &self.typed_events
+    }
+
+    /// Dispatches a local event strictly to a single named resource (used by F13 persistent tasks).
+    pub fn dispatch_event_to_resource(
+        &mut self,
+        resource: &str,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(), ScriptError> {
+        self.event_target = Some(resource.to_owned());
+        let res = self.dispatch_event_cancellable_detailed(ev, host);
+        self.event_target = None;
+        let (_, errors) = res?;
+        match errors.into_iter().next() {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -1177,6 +1209,11 @@ impl LuaScriptRuntime {
     /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
     pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
         self.bridge.lock_recover().economy_bridge = bridge;
+    }
+
+    /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
+    pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
+        self.bridge.lock_recover().persistent_task_bridge = bridge;
     }
 
     /// Stops and quarantines a runaway resource after a watchdog abort so it can no longer
@@ -1256,6 +1293,7 @@ impl LuaScriptRuntime {
         name: &str,
         host: &dyn ScriptHostApi,
     ) -> Result<DisposalReport, ScriptError> {
+        self.typed_events.unregister_resource(name);
         let removed = self.vms.lock_recover().remove(name);
         if let Some(vm_arc) = removed {
             vm_arc.lock().expect("vm lock").lua.gc_stop();
@@ -1793,6 +1831,388 @@ impl LuaScriptRuntime {
         Ok(())
     }
 
+    /// Installs F12 typed network event helpers (`RegisterTypedNetEvent`,
+    /// `TriggerTypedServerEvent`, `TriggerTypedClientEvent`) and server-only F13 restart-safe
+    /// persistent scheduled task bindings (`SchedulePersistentTask`, `AckPersistentTask`,
+    /// `CancelPersistentTask`, `GetPersistentTask`, `ListPersistentTasks`).
+    fn install_typed_events_and_scheduler(
+        &self,
+        globals: &Table,
+        lua: &Lua,
+        res_arc: &Arc<str>,
+        local_handlers: &Arc<Mutex<LocalReg>>,
+        watchdog: &Arc<WatchdogState>,
+        manifest_events: Arc<TypedEventsManifest>,
+    ) -> Result<(), mlua::Error> {
+        let normalize_lua_table_to_map = |val: Value, ctx: &str| -> mlua::Result<BTreeMap<String, ScriptValue>> {
+            if matches!(val, Value::Nil) {
+                return Ok(BTreeMap::new());
+            }
+            match lua_to_script_value(val, 0)? {
+                ScriptValue::Map(map) => Ok(map),
+                ScriptValue::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
+                _ => Err(mlua::Error::RuntimeError(format!(
+                    "{ctx} must be a key-value table"
+                ))),
+            }
+        };
+
+        // F12: `RegisterTypedNetEvent(name, handler)` (network-only; never triggered by local TriggerEvent)
+        {
+            let regs = local_handlers.clone();
+            globals.set(
+                "RegisterTypedNetEvent",
+                lua.create_function(move |lua, (name, handler): (String, Function)| {
+                    if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot register reserved system event '{name}'"
+                        )));
+                    }
+                    let mut r = regs.lock_recover();
+                    if r.total_event_handlers >= MAX_EVENT_HANDLERS_PER_VM {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "maximum event handlers per resource ({MAX_EVENT_HANDLERS_PER_VM}) exceeded"
+                        )));
+                    }
+                    let key = lua.create_registry_value(handler)?;
+                    r.typed_net_events.entry(name).or_default().push(key);
+                    r.total_event_handlers += 1;
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // F12: `TriggerTypedServerEvent(name, payloadTable)`
+        {
+            let res = Arc::clone(res_arc);
+            let bridge = self.bridge.clone();
+            let manifest = Arc::clone(&manifest_events);
+            globals.set(
+                "TriggerTypedServerEvent",
+                lua.create_function(move |_, (name, payload): (String, Value)| {
+                    if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot emit reserved system event '{name}'"
+                        )));
+                    }
+                    let fields = normalize_lua_table_to_map(
+                        payload,
+                        &format!("TriggerTypedServerEvent('{name}') payload"),
+                    )?;
+                    let envelope = if let Some(spec) = manifest.get(&name) {
+                        let candidate = encode_typed_event_envelope(spec.version, fields);
+                        let validated = validate_typed_event_args(
+                            &res,
+                            spec,
+                            EventDirection::C2S,
+                            &[candidate],
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        validated.to_wire_envelope()
+                    } else if manifest.strict {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "strict typed-events resource '{res}' cannot emit undeclared c2s event '{name}'"
+                        )));
+                    } else {
+                        encode_typed_event_envelope(1, fields)
+                    };
+                    let mut br = bridge.lock_recover();
+                    if br.outbound_events.len() < MAX_PENDING_OPS {
+                        br.outbound_events.push(OutboundEvent::Server {
+                            resource: res.to_string(),
+                            name,
+                            args: vec![envelope],
+                        });
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // F12: `TriggerTypedClientEvent(name, target, payloadTable)`
+        {
+            let res = Arc::clone(res_arc);
+            let bridge = self.bridge.clone();
+            let manifest = Arc::clone(&manifest_events);
+            globals.set(
+                "TriggerTypedClientEvent",
+                lua.create_function(move |_, (name, target, payload): (String, i64, Value)| {
+                    if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot emit reserved system event '{name}'"
+                        )));
+                    }
+                    let ev_target = if target < 0 {
+                        EventTarget::Broadcast
+                    } else if target > 0 && target <= i64::from(u16::MAX) {
+                        EventTarget::Player(PlayerId(target as u16))
+                    } else {
+                        return Err(mlua::Error::RuntimeError(
+                            "TriggerTypedClientEvent target must be -1 (broadcast) or player id > 0"
+                                .to_owned(),
+                        ));
+                    };
+                    let fields = normalize_lua_table_to_map(
+                        payload,
+                        &format!("TriggerTypedClientEvent('{name}') payload"),
+                    )?;
+                    let envelope = if let Some(spec) = manifest.get(&name) {
+                        let candidate = encode_typed_event_envelope(spec.version, fields);
+                        let validated = validate_typed_event_args(
+                            &res,
+                            spec,
+                            EventDirection::S2C,
+                            &[candidate],
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        validated.to_wire_envelope()
+                    } else if manifest.strict {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "strict typed-events resource '{res}' cannot emit undeclared s2c event '{name}'"
+                        )));
+                    } else {
+                        encode_typed_event_envelope(1, fields)
+                    };
+                    let mut br = bridge.lock_recover();
+                    if br.outbound_events.len() < MAX_PENDING_OPS {
+                        br.outbound_events.push(OutboundEvent::Client {
+                            resource: res.to_string(),
+                            name,
+                            target: ev_target,
+                            args: vec![envelope],
+                        });
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // F13: Server-only restart-safe persistent scheduled task bindings.
+        if self.side == ScriptSide::Server {
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SchedulePersistentTask",
+                    lua.create_function(
+                        move |lua,
+                              (job_name, schedule_val, handler_export, payload_val, options_val): (
+                            String,
+                            Value,
+                            String,
+                            Option<Value>,
+                            Option<Value>,
+                        )| {
+                            wd.check_budget()?;
+                            let task_bridge = bridge
+                                .lock_recover()
+                                .persistent_task_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "persistent task scheduler bridge is not available on this server"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let schedule_sv = match lua_to_script_value(schedule_val, 0)? {
+                                ScriptValue::Array(arr) if arr.is_empty() => {
+                                    ScriptValue::Map(BTreeMap::new())
+                                }
+                                other => other,
+                            };
+                            let payload_sv = match payload_val {
+                                None | Some(Value::Nil) => ScriptValue::Null,
+                                Some(v) => lua_to_script_value(v, 0)?,
+                            };
+                            let options_sv = match options_val {
+                                None | Some(Value::Nil) => None,
+                                Some(v) => Some(match lua_to_script_value(v, 0)? {
+                                    ScriptValue::Array(arr) if arr.is_empty() => {
+                                        ScriptValue::Map(BTreeMap::new())
+                                    }
+                                    other => other,
+                                }),
+                            };
+                            let now_utc_ms = task_bridge.now_utc_ms();
+                            let req = parse_schedule_job_request(
+                                &res,
+                                &job_name,
+                                &schedule_sv,
+                                &handler_export,
+                                payload_sv,
+                                options_sv.as_ref(),
+                                now_utc_ms,
+                            )
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            let job = task_bridge
+                                .schedule_job(req)
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            wd.check_budget()?;
+                            script_to_lua_value(lua, &job.inspection_view().to_script_value())
+                        },
+                    )?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "AckPersistentTask",
+                    lua.create_function(
+                        move |_,
+                              (target, ok_opt, err_opt): (
+                            Value,
+                            Option<bool>,
+                            Option<String>,
+                        )| {
+                            wd.check_budget()?;
+                            let task_bridge = bridge
+                                .lock_recover()
+                                .persistent_task_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "persistent task scheduler bridge is not available on this server"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let dispatch_id = match target {
+                                Value::Integer(n) if n > 0 => n as u64,
+                                Value::Number(f) if f.is_finite() && f >= 1.0 && f.fract() == 0.0 => {
+                                    f as u64
+                                }
+                                Value::String(s) => {
+                                    let job_name = s.to_str()?;
+                                    match task_bridge
+                                        .get_job(&res, &job_name)
+                                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+                                    {
+                                        Some(view) => match view.active_dispatch_id {
+                                            Some(did) => did,
+                                            None => return Ok(false),
+                                        },
+                                        None => return Ok(false),
+                                    }
+                                }
+                                _ => {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "AckPersistentTask requires positive dispatch_id or job_name"
+                                            .to_owned(),
+                                    ));
+                                }
+                            };
+                            let ok = ok_opt.unwrap_or(true);
+                            let acked = task_bridge
+                                .ack_job(&res, dispatch_id, ok, err_opt.as_deref())
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            wd.check_budget()?;
+                            Ok(acked)
+                        },
+                    )?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "CancelPersistentTask",
+                    lua.create_function(
+                        move |_, (job_name, reason): (String, Option<String>)| {
+                            wd.check_budget()?;
+                            let task_bridge = bridge
+                                .lock_recover()
+                                .persistent_task_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "persistent task scheduler bridge is not available on this server"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let cancelled = task_bridge
+                                .cancel_job(
+                                    &res,
+                                    &job_name,
+                                    reason.as_deref().unwrap_or("cancelled by script"),
+                                )
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            wd.check_budget()?;
+                            Ok(cancelled)
+                        },
+                    )?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "GetPersistentTask",
+                    lua.create_function(move |lua, job_name: String| {
+                        wd.check_budget()?;
+                        let task_bridge = bridge
+                            .lock_recover()
+                            .persistent_task_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "persistent task scheduler bridge is not available on this server"
+                                        .to_owned(),
+                                )
+                            })?;
+                        let view = task_bridge
+                            .get_job(&res, &job_name)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        wd.check_budget()?;
+                        match view {
+                            Some(v) => script_to_lua_value(lua, &v.to_script_value()),
+                            None => Ok(Value::Nil),
+                        }
+                    })?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ListPersistentTasks",
+                    lua.create_function(move |lua, ()| {
+                        wd.check_budget()?;
+                        let task_bridge = bridge
+                            .lock_recover()
+                            .persistent_task_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "persistent task scheduler bridge is not available on this server"
+                                        .to_owned(),
+                                )
+                            })?;
+                        let views = task_bridge
+                            .list_jobs(&res)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        wd.check_budget()?;
+                        let arr: Vec<ScriptValue> = views
+                            .iter()
+                            .map(americasm_scripting::JobInspectionView::to_script_value)
+                            .collect();
+                        script_to_lua_value(lua, &ScriptValue::Array(arr))
+                    })?,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// The player changed a row of `resource`'s settings tab (`value`; `None`: picked a
     /// button): the tab keeps the value and only `resource` hears
     /// `americasm:settingChanged(tab, row, value)`. Returns the value as scripts see it, or
@@ -1853,6 +2273,7 @@ impl LuaScriptRuntime {
         lua: &Lua,
         local_handlers: Arc<Mutex<LocalReg>>,
         watchdog: &Arc<WatchdogState>,
+        manifest_events: Arc<TypedEventsManifest>,
     ) -> Result<(), mlua::Error> {
         let globals = lua.globals();
         let res_arc: Arc<str> = Arc::from(resource_name);
@@ -2095,6 +2516,16 @@ impl LuaScriptRuntime {
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
         }
+
+        // 8c. F12 typed network event helpers + server-only F13 persistent scheduled tasks.
+        self.install_typed_events_and_scheduler(
+            &globals,
+            lua,
+            &res_arc,
+            &local_handlers,
+            watchdog,
+            manifest_events,
+        )?;
 
         // 9. `OnTick(handler)` (hard-capped at `MAX_TICK_HANDLERS_PER_VM` per resource)
         {
@@ -5260,6 +5691,7 @@ struct StateBagWatcher {
 #[derive(Default)]
 struct LocalReg {
     net_events: HashSet<String>,
+    typed_net_events: HashMap<String, Vec<RegistryKey>>,
     event_handlers: HashMap<String, Vec<RegistryKey>>,
     total_event_handlers: usize,
     command_handlers: HashMap<String, (RegistryKey, bool)>,
@@ -5846,6 +6278,80 @@ impl LuaScriptRuntime {
                 Err(err) => Ok((false, vec![err])),
             };
         }
+        // F12: Validate inbound typed network events before executing any Lua handler.
+        // - Client side: validates all inbound S2C typed events.
+        // - Server side: when invoked directly with a versioned typed envelope (standalone runtime),
+        //   validates C2S + ACE; when invoked via `ResourceManager::dispatch_client_net_event`,
+        //   validation already ran and positional args are passed directly.
+        let mut validated_positional: Option<Vec<ScriptValue>> = None;
+        let mut validated_named: Option<BTreeMap<String, ScriptValue>> = None;
+        if ev.source.is_some() {
+            if self.side == ScriptSide::Client {
+                match self.typed_events.validate_inbound_s2c(&ev.name, &ev.args) {
+                    Ok(Some(v)) => {
+                        validated_positional = Some(v.positional_args);
+                        validated_named = Some(v.named_fields);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        host.log(&err.resource, &err.to_string());
+                        return Ok((false, vec![err.to_script_error()]));
+                    }
+                }
+            } else if ev.args.len() == 1
+                && matches!(
+                    &ev.args[0],
+                    ScriptValue::Map(m) if m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
+                )
+            {
+                match self
+                    .typed_events
+                    .validate_inbound_c2s(&ev.name, &ev.args, |perm| {
+                        ev.source
+                            .is_some_and(|src| host.is_player_ace_allowed(src, perm))
+                    }) {
+                    Ok(Some(v)) => {
+                        validated_positional = Some(v.positional_args);
+                        validated_named = Some(v.named_fields);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        host.log(&err.resource, &err.to_string());
+                        return Ok((false, vec![err.to_script_error()]));
+                    }
+                }
+            }
+        }
+        let effective_args: &[ScriptValue] = validated_positional.as_deref().unwrap_or(&ev.args);
+        let typed_payload_sv: Option<ScriptValue> = if ev.source.is_some() {
+            if let Some(named) = validated_named {
+                Some(ScriptValue::Map(named))
+            } else if ev.args.len() == 1
+                && let ScriptValue::Map(m) = &ev.args[0]
+                && m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
+                && let Some(ScriptValue::Map(fields)) = m.get(TYPED_EVENT_ENVELOPE_FIELDS_KEY)
+            {
+                Some(ScriptValue::Map(fields.clone()))
+            } else if let Some((_, spec)) = self.typed_events.get(&ev.name) {
+                let mut fields = BTreeMap::new();
+                for (i, fspec) in spec.args.iter().enumerate() {
+                    if let Some(val) = effective_args.get(i)
+                        && !matches!(val, ScriptValue::Null)
+                    {
+                        fields.insert(fspec.name.clone(), val.clone());
+                    }
+                }
+                Some(ScriptValue::Map(fields))
+            } else if effective_args.len() == 1
+                && matches!(effective_args[0], ScriptValue::Map(_))
+            {
+                Some(effective_args[0].clone())
+            } else {
+                Some(ScriptValue::Map(BTreeMap::new()))
+            }
+        } else {
+            None
+        };
         {
             let mut br = self.bridge.lock_recover();
             br.sync_from_host(host);
@@ -5902,10 +6408,10 @@ impl LuaScriptRuntime {
                 One(Function),
                 Many(Vec<Function>),
             }
-            let funcs = {
+            let (funcs, typed_funcs) = {
                 let mut reg = vm.regs.lock_recover();
                 reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
-                if is_network && !reg.net_events.contains(&ev.name) {
+                let regular = if is_network && !reg.net_events.contains(&ev.name) {
                     EventFuncs::None
                 } else if let Some(keys) = reg.event_handlers.get(&ev.name) {
                     match keys.as_slice() {
@@ -5922,9 +6428,30 @@ impl LuaScriptRuntime {
                     }
                 } else {
                     EventFuncs::None
-                }
+                };
+                let typed = if is_network {
+                    if let Some(keys) = reg.typed_net_events.get(&ev.name) {
+                        match keys.as_slice() {
+                            [] => EventFuncs::None,
+                            [single] => match vm.lua.registry_value::<Function>(single) {
+                                Ok(f) => EventFuncs::One(f),
+                                Err(_) => EventFuncs::None,
+                            },
+                            many => EventFuncs::Many(
+                                many.iter()
+                                    .filter_map(|k| vm.lua.registry_value::<Function>(k).ok())
+                                    .collect(),
+                            ),
+                        }
+                    } else {
+                        EventFuncs::None
+                    }
+                } else {
+                    EventFuncs::None
+                };
+                (regular, typed)
             };
-            if matches!(funcs, EventFuncs::None) {
+            if matches!(funcs, EventFuncs::None) && matches!(typed_funcs, EventFuncs::None) {
                 continue;
             }
 
@@ -5949,12 +6476,12 @@ impl LuaScriptRuntime {
                     })?;
                     let _guard = vm.watchdog.arm(None);
                     func.call::<()>(mv)
-                } else if ev.args.is_empty() {
+                } else if effective_args.is_empty() {
                     let _guard = vm.watchdog.arm(None);
                     func.call::<()>(())
                 } else {
                     let mut mv = MultiValue::new();
-                    for arg in &ev.args {
+                    for arg in effective_args {
                         let lv = script_to_lua_value(&vm.lua, arg).map_err(|e| {
                             ScriptError::Runtime {
                                 resource: vm.name.clone(),
@@ -5983,7 +6510,44 @@ impl LuaScriptRuntime {
                 Ok(())
             };
 
-            let dispatch_res = match funcs {
+            let side = self.side;
+            let call_one_typed = |vm: &mut ResourceVm, func: Function| -> Result<(), ScriptError> {
+                let payload_val = typed_payload_sv
+                    .as_ref()
+                    .map(|sv| script_to_lua_value(&vm.lua, sv))
+                    .transpose()
+                    .map_err(|e| ScriptError::Runtime {
+                        resource: vm.name.clone(),
+                        message: e.to_string(),
+                    })?
+                    .unwrap_or(Value::Nil);
+                let mut mv = MultiValue::new();
+                mv.push_back(payload_val);
+                if side == ScriptSide::Server {
+                    mv.push_back(Value::Integer(source_int));
+                }
+                let res = {
+                    let _guard = vm.watchdog.arm(None);
+                    func.call::<()>(mv)
+                };
+                let elapsed = vm.watchdog.last_elapsed_us();
+                let warned = vm.watchdog.warned();
+                let tripped = vm.watchdog.tripped();
+                vm.record_sample(elapsed, warned, tripped);
+                if let Err(e) = res {
+                    if tripped {
+                        return Err(ScriptError::WatchdogTimeout {
+                            resource: vm.name.clone(),
+                            elapsed_us: elapsed,
+                            budget_us: vm.watchdog.hard_us(),
+                        });
+                    }
+                    return Err(map_lua_error(&vm.name, e));
+                }
+                Ok(())
+            };
+
+            let mut dispatch_res = match funcs {
                 EventFuncs::None => Ok(()),
                 EventFuncs::One(f) => call_one(&mut vm, f),
                 EventFuncs::Many(list) => {
@@ -5997,6 +6561,22 @@ impl LuaScriptRuntime {
                     r
                 }
             };
+            if dispatch_res.is_ok() {
+                dispatch_res = match typed_funcs {
+                    EventFuncs::None => Ok(()),
+                    EventFuncs::One(f) => call_one_typed(&mut vm, f),
+                    EventFuncs::Many(list) => {
+                        let mut r = Ok(());
+                        for f in list {
+                            if let Err(err) = call_one_typed(&mut vm, f) {
+                                r = Err(err);
+                                break;
+                            }
+                        }
+                        r
+                    }
+                };
+            }
             if let Err(err) = dispatch_res {
                 if matches!(err, ScriptError::WatchdogTimeout { .. }) {
                     to_quarantine.push(vm.name.clone());
@@ -6111,6 +6691,8 @@ impl ScriptRuntime for LuaScriptRuntime {
             ScriptSide::Server => res.load_server_script_sources()?,
             ScriptSide::Client => res.load_client_script_sources()?,
         };
+        self.typed_events
+            .register_resource(&name, &res.manifest.events)?;
 
         {
             let mut br = self.bridge.lock_recover();
@@ -6130,11 +6712,20 @@ impl ScriptRuntime for LuaScriptRuntime {
             db_calls_remaining: MAX_DB_CALLS_ON_LOAD,
             ..LocalReg::default()
         }));
-        self.install_bindings(&name, &lua, local_reg.clone(), &watchdog)
-            .map_err(|e| ScriptError::Runtime {
+        let manifest_events = Arc::new(res.manifest.events.clone());
+        if let Err(e) = self.install_bindings(
+            &name,
+            &lua,
+            local_reg.clone(),
+            &watchdog,
+            manifest_events,
+        ) {
+            self.typed_events.unregister_resource(&name);
+            return Err(ScriptError::Runtime {
                 resource: name.clone(),
                 message: e.to_string(),
-            })?;
+            });
+        }
 
         let load_budget = self
             .config
@@ -6159,6 +6750,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             let elapsed = watchdog.last_elapsed_us();
             if let Err(e) = exec_res {
                 let _ = self.bridge.lock_recover().flush_to_host(host);
+                self.typed_events.unregister_resource(&name);
                 if tripped {
                     self.quarantine_resource_with_host(&name, Some(host));
                     return Err(ScriptError::WatchdogTimeout {
@@ -6209,6 +6801,7 @@ impl ScriptRuntime for LuaScriptRuntime {
     }
 
     fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError> {
+        self.typed_events.unregister_resource(name);
         let removed = self.vms.lock_recover().remove(name);
         let Some(vm_arc) = removed else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
