@@ -58,6 +58,36 @@ fn is_persistent(entry: &HubServerEntry) -> bool {
     entry.saved || entry.favorite || entry.last_connected_unix != 0
 }
 
+const MAX_TAGS: usize = 32;
+
+/// Normalizes, case-insensitively deduplicates, and consistently merges LAN/Internet tags
+/// so LAN->Internet and Internet->LAN produce identical tag lists.
+fn normalize_tags(raw: &[String], include_lan: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let cap = if include_lan { MAX_TAGS - 1 } else { MAX_TAGS };
+    for tag in raw {
+        let cleaned = label(tag);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if include_lan && lower == "lan" {
+            continue;
+        }
+        if seen.insert(lower) {
+            out.push(cleaned);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    if include_lan {
+        out.push("lan".to_owned());
+    }
+    out
+}
+
 fn apply_listings(
     by_endpoint: &mut BTreeMap<String, HubServerEntry>,
     listings: Vec<ServerListing>,
@@ -91,7 +121,7 @@ fn apply_listings(
         } else if row.profile.is_empty() {
             row.profile = listing.profile.to_string();
         }
-        row.tags = listing.tags.iter().take(32).map(|s| label(s)).collect();
+        row.tags = normalize_tags(&listing.tags, row.lan);
         row.gamemode = gamemode(&row.tags);
     }
 }
@@ -117,13 +147,15 @@ fn apply_lan(
                 ..Default::default()
             });
         row.lan = true;
-        if row.name.is_empty() {
-            row.name = label(&local.name);
+        let lan_name = label(&local.name);
+        if row.name.is_empty() || (!is_persistent(row) && !lan_name.is_empty()) {
+            row.name = lan_name;
         }
         row.profile = local.profile.to_string();
         row.players = Some((local.players, local.max_players));
         row.online = Some(true);
         row.ping_ms = Some(local.rtt_ms);
+        row.tags = normalize_tags(&row.tags, true);
     }
 }
 
@@ -165,7 +197,11 @@ pub fn merge_internet_discovery(
             continue;
         }
         row.listed = false;
-        row.tags.clear();
+        row.tags = if row.lan {
+            vec!["lan".to_owned()]
+        } else {
+            Vec::new()
+        };
         row.gamemode.clear();
         if !row.lan {
             row.players = None;
@@ -194,6 +230,7 @@ pub fn merge_lan_discovery(
         if was_lan {
             row.ping_ms = None;
             row.online = None;
+            row.tags.retain(|t| !t.eq_ignore_ascii_case("lan"));
             if !row.listed {
                 row.players = None;
             }
@@ -545,5 +582,80 @@ mod tests {
         assert!(!s5.stale);
         assert_eq!(s5.sample_unix, Some(1_150));
         assert!(rows.is_empty(), "successful empty directory must replace old list");
+    }
+
+    #[test]
+    fn f11_merges_lan_and_internet_tags_consistently_regardless_of_arrival_order() {
+        let lan_dual = LanDiscoveryEntry {
+            addr: "127.0.0.1:30120".parse().unwrap(),
+            profile: ServerProfile::High,
+            players: 7,
+            max_players: 64,
+            name: "Dual Live".into(),
+            rtt_ms: 13,
+        };
+        let lan_only = LanDiscoveryEntry {
+            addr: "127.0.0.1:30125".parse().unwrap(),
+            profile: ServerProfile::Standard,
+            players: 2,
+            max_players: 16,
+            name: "Couch Coop".into(),
+            rtt_ms: 1,
+        };
+        let mut inet_dual = listing("127.0.0.1");
+        inet_dual.tags = vec![
+            "rp-starter".into(),
+            "WHITELISTED".into(),
+            "whitelisted".into(),
+            "LAN".into(),
+        ];
+
+        // Order A: LAN first, then Internet.
+        let mut order_a = Vec::new();
+        merge_lan_discovery(&mut order_a, vec![lan_dual.clone(), lan_only.clone()]);
+        merge_internet_discovery(&mut order_a, vec![inet_dual.clone()]);
+
+        // Order B: Internet first, then LAN.
+        let mut order_b = Vec::new();
+        merge_internet_discovery(&mut order_b, vec![inet_dual.clone()]);
+        merge_lan_discovery(&mut order_b, vec![lan_dual.clone(), lan_only.clone()]);
+
+        // Order C: Both together.
+        let mut order_c = Vec::new();
+        merge_discovery(&mut order_c, vec![inet_dual], vec![lan_dual, lan_only]);
+
+        assert_eq!(order_a, order_b, "LAN->Internet must match Internet->LAN");
+        assert_eq!(order_a, order_c, "incremental merge must match combined merge");
+
+        let dual = order_a
+            .iter()
+            .find(|r| r.endpoint == "127.0.0.1:30120")
+            .unwrap();
+        assert!(dual.listed && dual.lan);
+        assert_eq!(dual.gamemode, "Roleplay");
+        assert_eq!(dual.players, Some((7, 64)));
+        assert_eq!(dual.ping_ms, Some(13));
+        // Deduplicated case-insensitively and includes "lan" tag.
+        assert_eq!(
+            dual.tags
+                .iter()
+                .filter(|t| t.eq_ignore_ascii_case("lan"))
+                .count(),
+            1,
+            "expected exactly one lan tag: {:?}",
+            dual.tags
+        );
+        assert_eq!(
+            dual.tags
+                .iter()
+                .filter(|t| t.eq_ignore_ascii_case("whitelisted"))
+                .count(),
+            1,
+            "expected case-insensitive deduped tags: {:?}",
+            dual.tags
+        );
+
+        // Searching "lan" in All tab finds BOTH LAN-only and dual LAN+Internet rows.
+        assert_eq!(filter_hub_servers(&order_a, "lan", HubTab::All).len(), 2);
     }
 }

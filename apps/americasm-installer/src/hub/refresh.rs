@@ -222,6 +222,98 @@ fn should_probe(row: &HubServerEntry) -> bool {
     }
 }
 
+/// Maximum UDP status probes issued per refresh round.
+pub const MAX_PROBES_PER_REFRESH: usize = 32;
+
+/// Selects up to `limit` probeable rows per refresh round:
+/// 1. Visible rows (in viewport order)
+/// 2. Favorite and recently-connected/saved rows
+/// 3. Remaining rows rotated by `rotation_round` so late-page entries are never starved.
+pub fn select_probe_targets<'a>(
+    candidates: &'a [HubServerEntry],
+    visible_endpoints: &[String],
+    rotation_round: u64,
+    limit: usize,
+) -> Vec<&'a HubServerEntry> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut selected = Vec::with_capacity(limit.min(candidates.len()));
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    // Index probeable rows by canonical endpoint for O(1) visible-row lookup.
+    let mut by_key = std::collections::HashMap::<String, &'a HubServerEntry>::new();
+    for row in candidates {
+        if should_probe(row) {
+            by_key
+                .entry(canonical_endpoint_key(&row.endpoint))
+                .or_insert(row);
+        }
+    }
+
+    // Tier 1: Visible rows (current viewport / filtered page).
+    for raw in visible_endpoints {
+        if selected.len() >= limit {
+            return selected;
+        }
+        let key = canonical_endpoint_key(raw);
+        if let Some(&row) = by_key.get(&key)
+            && seen.insert(key)
+        {
+            selected.push(row);
+        }
+    }
+
+    // Tier 2: Favorites first, then recents/saved.
+    for row in candidates.iter().filter(|r| r.favorite && should_probe(r)) {
+        if selected.len() >= limit {
+            return selected;
+        }
+        let key = canonical_endpoint_key(&row.endpoint);
+        if seen.insert(key) {
+            selected.push(row);
+        }
+    }
+    for row in candidates
+        .iter()
+        .filter(|r| !r.favorite && (r.last_connected_unix > 0 || r.saved) && should_probe(r))
+    {
+        if selected.len() >= limit {
+            return selected;
+        }
+        let key = canonical_endpoint_key(&row.endpoint);
+        if seen.insert(key) {
+            selected.push(row);
+        }
+    }
+
+    // Tier 3: Rotate remaining probeable directory rows across refresh rounds.
+    let remaining_budget = limit.saturating_sub(selected.len());
+    if remaining_budget == 0 {
+        return selected;
+    }
+    let mut rest = Vec::new();
+    let mut rest_seen = std::collections::HashSet::<String>::new();
+    for row in candidates {
+        if !should_probe(row) {
+            continue;
+        }
+        let key = canonical_endpoint_key(&row.endpoint);
+        if !seen.contains(&key) && rest_seen.insert(key) {
+            rest.push(row);
+        }
+    }
+    if !rest.is_empty() {
+        let step = remaining_budget.max(1);
+        let offset = ((rotation_round as usize).saturating_mul(step)) % rest.len();
+        let take = remaining_budget.min(rest.len());
+        for row in rest.iter().cycle().skip(offset).take(take) {
+            selected.push(*row);
+        }
+    }
+    selected
+}
+
 enum SourceDone {
     Lan(Option<Vec<LanDiscoveryEntry>>),
     Internet(Option<Vec<ServerListing>>),
@@ -231,10 +323,20 @@ pub fn start(
     entries: Vec<HubServerEntry>,
     notify: impl Fn() + Send + Sync + 'static,
 ) -> std::io::Result<Receiver<Update>> {
+    start_with_visible(entries, Vec::new(), notify)
+}
+
+/// Starts a refresh round prioritizing `visible_endpoints` (followed by favorites and rotated rest).
+pub fn start_with_visible(
+    entries: Vec<HubServerEntry>,
+    visible_endpoints: Vec<String>,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> std::io::Result<Receiver<Update>> {
     let url = masterlist_url();
     let generation = next_generation();
-    start_with_sources(
+    start_with_sources_and_visible(
         entries,
+        visible_endpoints,
         generation,
         move || fetch_masterlist_servers(&url, Duration::from_secs(3)).ok(),
         move || {
@@ -246,8 +348,29 @@ pub fn start(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn start_with_sources(
     entries: Vec<HubServerEntry>,
+    generation: u64,
+    fetch_directory: impl FnOnce() -> Option<Vec<ServerListing>> + Send + 'static,
+    scan_lan: impl FnOnce() -> Option<Vec<LanDiscoveryEntry>> + Send + 'static,
+    probe_udp: impl Fn(&str) -> Option<HubPingResult> + Send + Sync + 'static,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> std::io::Result<Receiver<Update>> {
+    start_with_sources_and_visible(
+        entries,
+        Vec::new(),
+        generation,
+        fetch_directory,
+        scan_lan,
+        probe_udp,
+        notify,
+    )
+}
+
+pub(crate) fn start_with_sources_and_visible(
+    entries: Vec<HubServerEntry>,
+    visible_endpoints: Vec<String>,
     generation: u64,
     fetch_directory: impl FnOnce() -> Option<Vec<ServerListing>> + Send + 'static,
     scan_lan: impl FnOnce() -> Option<Vec<LanDiscoveryEntry>> + Send + 'static,
@@ -346,13 +469,14 @@ pub(crate) fn start_with_sources(
                 }
             }
 
-            // Keep the existing 32-probe limit. Four lanes bound concurrency. Send
-            // small batches so slow endpoints do not force a redraw per datagram.
-            let targets = candidates
-                .iter()
-                .filter(|row| should_probe(row))
-                .take(32)
-                .collect::<Vec<_>>();
+            // Keep the existing 32-probe limit. Prioritize visible rows, then favorites/recents,
+            // and rotate the remaining directory entries across refresh generations.
+            let targets = select_probe_targets(
+                &candidates,
+                &visible_endpoints,
+                generation,
+                MAX_PROBES_PER_REFRESH,
+            );
             let probe_ref = &probe_udp;
             thread::scope(|scope| {
                 for group in targets.chunks(8) {
@@ -648,5 +772,118 @@ mod tests {
             "successful empty directory must replace old Internet rows"
         );
         assert!(entries.iter().any(|e| e.endpoint == "192.168.1.50:30120"));
+    }
+
+    #[test]
+    fn f11_rotates_probes_across_512_entries_and_never_starves_late_pages() {
+        use americasm_proto::ServerProfile;
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        // 512 public-IP directory entries (203.0.113.10:30120..30631).
+        let make_listings = || -> Vec<ServerListing> {
+            (0..512u16)
+                .map(|i| ServerListing {
+                    server_id: format!("srv-{i:03}"),
+                    name: format!("Server {i:03}"),
+                    endpoint: format!("198.52.100.{}:{}", (i % 200) + 1, 30120 + (i / 200)),
+                    profile: ServerProfile::High,
+                    players: i % 64,
+                    max_players: 64,
+                    tags: vec!["freeroam".into()],
+                    last_seen_unix: 100,
+                })
+                .collect()
+        };
+
+        let probed_round_1 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probed_round_2 = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let p1 = Arc::clone(&probed_round_1);
+        let listings1 = make_listings();
+        let rx1 = start_with_sources(
+            Vec::new(),
+            100,
+            move || Some(listings1),
+            || Some(Vec::new()),
+            move |ep| {
+                p1.lock().unwrap().push(ep.to_owned());
+                None
+            },
+            || {},
+        )
+        .unwrap();
+        while let Ok(ev) = rx1.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, Update::Finished) {
+                break;
+            }
+        }
+
+        let p2 = Arc::clone(&probed_round_2);
+        let listings2 = make_listings();
+        let rx2 = start_with_sources(
+            Vec::new(),
+            101,
+            move || Some(listings2),
+            || Some(Vec::new()),
+            move |ep| {
+                p2.lock().unwrap().push(ep.to_owned());
+                None
+            },
+            || {},
+        )
+        .unwrap();
+        while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, Update::Finished) {
+                break;
+            }
+        }
+
+        let s1: HashSet<String> = probed_round_1.lock().unwrap().iter().cloned().collect();
+        let s2: HashSet<String> = probed_round_2.lock().unwrap().iter().cloned().collect();
+        assert_eq!(s1.len(), 32);
+        assert_eq!(s2.len(), 32);
+        assert!(
+            s1.is_disjoint(&s2),
+            "subsequent refresh repeated the exact same prefix instead of rotating across 512 entries"
+        );
+    }
+
+    #[test]
+    fn f11_prioritizes_visible_and_favorite_rows_before_rotating_remaining_512_entries() {
+        let mut candidates: Vec<HubServerEntry> = (0..512u16)
+            .map(|i| HubServerEntry {
+                endpoint: format!("198.52.100.{}:{}", (i % 200) + 1, 30120 + (i / 200)),
+                name: format!("Server {i:03}"),
+                listed: true,
+                favorite: i == 505,
+                ..Default::default()
+            })
+            .collect();
+        // Add a LAN-discovered entry that must never be UDP-probed again.
+        candidates.push(HubServerEntry {
+            endpoint: "198.52.100.250:30120".into(),
+            name: "LAN Duplicate".into(),
+            listed: true,
+            lan: true,
+            favorite: true,
+            ..Default::default()
+        });
+
+        let visible = vec![
+            candidates[410].endpoint.clone(),
+            candidates[411].endpoint.clone(),
+            "198.52.100.250:30120".into(), // LAN row: must still be skipped
+        ];
+        let plan = select_probe_targets(&candidates, &visible, 3, MAX_PROBES_PER_REFRESH);
+        assert_eq!(plan.len(), MAX_PROBES_PER_REFRESH);
+        // Visible non-LAN rows come first, followed by favorite row #505.
+        assert_eq!(plan[0].endpoint, candidates[410].endpoint);
+        assert_eq!(plan[1].endpoint, candidates[411].endpoint);
+        assert_eq!(plan[2].endpoint, candidates[505].endpoint);
+        assert!(
+            plan.iter().all(|r| !r.lan),
+            "LAN rows must not be re-probed"
+        );
     }
 }
