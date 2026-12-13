@@ -3494,7 +3494,8 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
     use americasm::boot_spawn::{
         BootEngineOps, BootPhase, CAM_FADE_BLACK_ARGB, CAM_FADE_IN_DURATION_MS,
         DEFAULT_SAVEFREE_SPAWN_POS, STREAM_COLLISION_CHECK_RADIUS, STREAM_COLLISION_REQ_RADIUS,
-        STREAM_COLLISION_TYPE_SCENE, STREAM_WORLD_TIMEOUT, SaveFreeBootMachine,
+        STREAM_COLLISION_TYPE_SCENE, STREAM_ENABLE_SETTLE, STREAM_WORLD_TIMEOUT,
+        SaveFreeBootMachine,
     };
     use std::time::{Duration, Instant};
 
@@ -3518,6 +3519,7 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
         fade_layer0_ms: Vec<u32>,
         fade_layer2: Vec<(u32, u32)>,
         pause_cleared_calls: u32,
+        streaming_enabled_calls: u32,
     }
 
     impl BootEngineOps for MockBootOps {
@@ -3597,6 +3599,10 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
             self.pause_cleared_calls += 1;
             2
         }
+        fn enable_world_streaming(&mut self) -> bool {
+            self.streaming_enabled_calls += 1;
+            true
+        }
     }
 
     // Scenario A: Full save-free boot from empty data-mp (LOCAL_PLAYER == null, stuck loading screen -> forced Shutdown(1)).
@@ -3635,13 +3641,28 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
         )]
     );
     assert_eq!(ops.load_all_calls, 1);
+    // Streaming waits STREAM_ENABLE_SETTLE after the session start (GPU hang on AMD otherwise).
+    assert_eq!(ops.streaming_enabled_calls, 0);
+    let t_stream = t0 + Duration::from_millis(100) + STREAM_ENABLE_SETTLE;
+    assert_eq!(
+        bm.step(&mut ops, t_stream - Duration::from_millis(1)),
+        BootPhase::StreamWorld
+    );
+    assert_eq!(ops.streaming_enabled_calls, 0);
+    assert_eq!(bm.step(&mut ops, t_stream), BootPhase::StreamWorld);
+    assert_eq!(ops.streaming_enabled_calls, 1);
 
-    // Bounded 5 s timeout advances cleanly to EnsureLocalPlayer even if collision query stays false!
+    // Collision gets the full timeout once streaming is on ...
     assert_eq!(
         bm.step(
             &mut ops,
-            t0 + Duration::from_millis(100) + STREAM_WORLD_TIMEOUT
+            t_stream + STREAM_WORLD_TIMEOUT - Duration::from_millis(1)
         ),
+        BootPhase::StreamWorld
+    );
+    // ... then the bounded timeout advances cleanly to EnsureLocalPlayer even if collision query stays false!
+    assert_eq!(
+        bm.step(&mut ops, t_stream + STREAM_WORLD_TIMEOUT),
         BootPhase::EnsureLocalPlayer
     );
 
@@ -3649,7 +3670,7 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
     assert_eq!(
         bm.step(
             &mut ops,
-            t0 + Duration::from_millis(150) + STREAM_WORLD_TIMEOUT
+            t_stream + Duration::from_millis(50) + STREAM_WORLD_TIMEOUT
         ),
         BootPhase::DismissLoadingScreen
     );
@@ -3658,7 +3679,7 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
     assert_eq!(ops.focus_cleared, 1);
 
     // DismissLoadingScreen: tick 0 calls native ShutdownLoadingScreen; tick 1 waits; tick 2 escalates to Shutdown(1)!
-    let t_dismiss = t0 + Duration::from_millis(200) + STREAM_WORLD_TIMEOUT;
+    let t_dismiss = t_stream + Duration::from_millis(100) + STREAM_WORLD_TIMEOUT;
     assert_eq!(
         bm.step(&mut ops, t_dismiss),
         BootPhase::DismissLoadingScreen
@@ -3708,6 +3729,23 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
     assert_eq!(ops2.unfrozen_peds, vec![0x2000_2000]);
     assert_eq!(bm2.step(&mut ops2, t0), BootPhase::FadeIn);
     assert_eq!(bm2.step(&mut ops2, t0), BootPhase::Ready);
+
+    // Scenario C: the session never reports started: no streaming in StreamWorld, and the phase
+    // still ends after the timeout plus the settle.
+    let mut bm3 = SaveFreeBootMachine::new([10.0, 20.0, 50.0], 0, t0);
+    let mut ops3 = MockBootOps {
+        local_player: 0x2000_3000,
+        collision_loaded: Some(false),
+        ..MockBootOps::default()
+    };
+    assert_eq!(bm3.step(&mut ops3, t0), BootPhase::StreamWorld);
+    let t_end = t0 + STREAM_WORLD_TIMEOUT + STREAM_ENABLE_SETTLE;
+    assert_eq!(
+        bm3.step(&mut ops3, t_end - Duration::from_millis(1)),
+        BootPhase::StreamWorld
+    );
+    assert_eq!(bm3.step(&mut ops3, t_end), BootPhase::EnsureLocalPlayer);
+    assert_eq!(ops3.streaming_enabled_calls, 0);
 }
 
 #[test]
