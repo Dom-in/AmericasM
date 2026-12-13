@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod dui;
 pub mod host;
 pub mod platform;
 pub mod proton_fallback;
@@ -47,6 +48,7 @@ pub use security::{
 };
 pub use webview2::{
     AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
+    css_matrix3d,
     RawInputApi, RawInputDeviceRecord, RawInputQueryResult, RawInputSnapshot, WebView2Bridge,
     WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
     is_verified_existing_dll, parse_edge_webview_semver, parse_inbound_web_message,
@@ -760,6 +762,26 @@ impl NuiManager {
             });
         }
         Ok(())
+    }
+
+    /// Sends a DUI command (`CreateDui` and friends) to the host page. A DUI page must be a
+    /// resource page (checked here like a frame URL). Returns whether it was sent.
+    pub fn send_dui_cmd(&mut self, cmd: NuiHostCmd) -> bool {
+        let url_ok = match &cmd {
+            NuiHostCmd::MountDui { url, .. } | NuiHostCmd::SetDuiUrl { url, .. } => {
+                validate_nui_url(url).is_ok()
+            }
+            NuiHostCmd::PostDuiMessage { json, .. } => validate_nui_json_payload(json).is_ok(),
+            NuiHostCmd::UnmountDui { .. } | NuiHostCmd::PlaceDui { .. } => true,
+            _ => false,
+        };
+        match (&self.bridge, url_ok) {
+            (Some(bridge), true) => {
+                bridge.send(cmd);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Enqueues an outbound JSON message scoped to `resource`'s mounted `<iframe>`.

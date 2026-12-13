@@ -388,7 +388,42 @@ pub enum NuiHostCmd {
         width: u32,
         height: u32,
     },
+    /// Creates DUI `id` (`CreateDui`): `url` drawn at `w` x `h` CSS pixels, hidden until
+    /// placed.
+    MountDui {
+        id: u32,
+        url: String,
+        w: u32,
+        h: u32,
+    },
+    UnmountDui {
+        id: u32,
+    },
+    SetDuiUrl {
+        id: u32,
+        url: String,
+    },
+    /// A resource's JSON message to DUI `id` (`SendDuiMessage`).
+    PostDuiMessage {
+        id: u32,
+        json: String,
+    },
+    /// Where DUI `id` is shown: the 16 numbers of a CSS `matrix3d` from [`css_matrix3d`], or
+    /// `None` to hide it.
+    PlaceDui {
+        id: u32,
+        matrix: Option<String>,
+    },
     Shutdown,
+}
+
+/// The JSON array of a CSS `matrix3d` (column-major), or `None` if a number is not finite.
+pub fn css_matrix3d(m: &[f32; 16]) -> Option<String> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let parts: Vec<String> = m.iter().map(|v| format!("{v:.6}")).collect();
+    Some(format!("[{}]", parts.join(",")))
 }
 
 /// Inbound NUI callback request sent from sandboxed JavaScript (`WebMessageReceived`) to Rust/Lua.
@@ -480,6 +515,25 @@ pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             if *has_focus { "true" } else { "false" },
             if *has_cursor { "true" } else { "false" },
             json_quote(focus_owner.as_deref().unwrap_or(""))
+        )),
+        NuiHostCmd::MountDui { id, url, w, h } => Some(format!(
+            r#"{{"type":"__host:mountDui","id":{id},"url":{},"w":{w},"h":{h}}}"#,
+            json_quote(url)
+        )),
+        NuiHostCmd::UnmountDui { id } => {
+            Some(format!(r#"{{"type":"__host:unmountDui","id":{id}}}"#))
+        }
+        NuiHostCmd::SetDuiUrl { id, url } => Some(format!(
+            r#"{{"type":"__host:duiUrl","id":{id},"url":{}}}"#,
+            json_quote(url)
+        )),
+        NuiHostCmd::PostDuiMessage { id, json } => Some(format!(
+            r#"{{"type":"__host:duiMessage","id":{id},"dataJson":{}}}"#,
+            json_quote(json)
+        )),
+        NuiHostCmd::PlaceDui { id, matrix } => Some(format!(
+            r#"{{"type":"__host:placeDui","id":{id},"m":{}}}"#,
+            matrix.as_deref().unwrap_or("null")
         )),
         NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => None,
     }
@@ -3422,6 +3476,10 @@ fn estimate_host_cmd_bytes(cmd: &NuiHostCmd) -> usize {
         NuiHostCmd::SetFocus { focus_owner, .. } => {
             40 + focus_owner.as_deref().map_or(0, str::len)
         }
+        NuiHostCmd::MountDui { url, .. } | NuiHostCmd::SetDuiUrl { url, .. } => 48 + url.len(),
+        NuiHostCmd::UnmountDui { .. } => 24,
+        NuiHostCmd::PostDuiMessage { json, .. } => 40 + json.len(),
+        NuiHostCmd::PlaceDui { matrix, .. } => 32 + matrix.as_deref().map_or(0, str::len),
         NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => 16,
     }
 }

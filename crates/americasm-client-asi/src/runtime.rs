@@ -8736,6 +8736,10 @@ fn run_script_tick_inner(paused: bool) {
                 rt_ref.resources.control_block_masks(Instant::now())
             };
             crate::script_controls::publish_blocks(&block_masks);
+            // DUIs (`CreateDui`): sprites drawn this tick and world quads, with the camera.
+            let dui_camera =
+                crate::overlay_d3d12::read_live_camera_snapshot(title.base, &title.world_3d_sync, false);
+            rt_ref.resources.place_duis(dui_camera.as_ref());
             let picks = rt_ref.transport.server_addr().map(|server| {
                 crate::settings_tabs::server_tabs::saved_file(
                     &rt_ref.data_mp_dir(),
