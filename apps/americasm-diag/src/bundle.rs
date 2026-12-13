@@ -506,6 +506,8 @@ pub struct RedFlag {
 #[derive(Clone, Debug, Default)]
 pub struct HealthReport {
     pub runtime_dir: String,
+    /// None for historical recorder-only runs, false for a client with no clean exit.
+    pub client_clean_exit: Option<bool>,
     pub diag_events_parsed: u64,
     pub crash_entries: u64,
     pub vq_calls_total: u64,
@@ -522,19 +524,58 @@ pub struct HealthReport {
     pub red_flags: Vec<RedFlag>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HealthStatus {
+    Unknown,
+    Incomplete,
+    CleanExit,
+    Healthy,
+    RedFlags,
+}
+
+impl HealthStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Incomplete => "incomplete",
+            Self::CleanExit => "clean_exit",
+            Self::Healthy => "healthy",
+            Self::RedFlags => "red_flags",
+        }
+    }
+}
+
 impl HealthReport {
-    /// Returns `true` if zero red flags were detected (`exit code 0`).
+    /// A client start without a clean exit takes precedence over older recorder files.
+    fn status(&self) -> HealthStatus {
+        if !self.red_flags.is_empty() {
+            return HealthStatus::RedFlags;
+        }
+        match self.client_clean_exit {
+            Some(true) => HealthStatus::CleanExit,
+            Some(false) => HealthStatus::Incomplete,
+            None if self.diag_events_parsed > 0 => HealthStatus::Healthy,
+            None => HealthStatus::Unknown,
+        }
+    }
+
+    /// Requires affirmative evidence and no red flags (`exit code 0`).
     pub fn is_healthy(&self) -> bool {
-        self.red_flags.is_empty()
+        matches!(
+            self.status(),
+            HealthStatus::Healthy | HealthStatus::CleanExit
+        )
     }
 
     /// Formats a clean plain-English Red-Flag Health Summary for console output.
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
-        let status = if self.is_healthy() {
-            "HEALTHY (0 red flags)"
-        } else {
-            "RED FLAGS DETECTED"
+        let status = match self.status() {
+            HealthStatus::Healthy => "HEALTHY (0 red flags)",
+            HealthStatus::CleanExit => "HEALTHY (clean client exit)",
+            HealthStatus::Incomplete => "INCOMPLETE (client started without a recorded clean exit)",
+            HealthStatus::Unknown => "UNKNOWN (no usable telemetry or client boot evidence)",
+            HealthStatus::RedFlags => "RED FLAGS DETECTED",
         };
         out.push_str(&format!("=== AmericasM Health Summary: {status} ===\n"));
         out.push_str(&format!("Runtime Dir: {}\n", self.runtime_dir));
@@ -563,9 +604,9 @@ impl HealthReport {
             ));
         }
 
-        if self.red_flags.is_empty() {
+        if self.is_healthy() {
             out.push_str("\nNo anomalies detected.\n");
-        } else {
+        } else if !self.red_flags.is_empty() {
             out.push_str(&format!("\nRed Flags ({}):\n", self.red_flags.len()));
             for flag in &self.red_flags {
                 out.push_str(&format!(
@@ -585,6 +626,7 @@ impl HealthReport {
         let mut out = String::new();
         out.push_str("{\n");
         out.push_str(&format!("  \"healthy\": {},\n", self.is_healthy()));
+        out.push_str(&format!("  \"status\": \"{}\",\n", self.status().as_str()));
         out.push_str(&format!(
             "  \"runtime_dir\": \"{}\",\n",
             escape_json_str(&self.runtime_dir)
@@ -650,6 +692,32 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
     let mut slow_frame_samples = 0u64;
     let mut lua_spike_samples = 0u64;
 
+    // boot_guard records the latest client stage. An in-world client may still be running.
+    for path in [
+        runtime_dir.join("data-mp/boot-state.txt"),
+        runtime_dir.join("boot-state.txt"),
+    ] {
+        if is_confined_regular_file(&canon_root, &path) {
+            let state = read_bounded_utf8(&path, 4096)?;
+            report.client_clean_exit = state
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(key, _)| key.trim() == "stage")
+                .next_back()
+                .and_then(|(_, value)| match value.trim() {
+                    "clean_exit" => Some(true),
+                    "attached"
+                    | "hooks_installed"
+                    | "overlay_first_present"
+                    | "connected"
+                    | "resources_done"
+                    | "in_world" => Some(false),
+                    _ => None,
+                });
+            break;
+        }
+    }
+
     // 1. Inspect crash logs in root and data-mp/.
     let crash_files = [
         runtime_dir.join("crashes.log"),
@@ -669,6 +737,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                 }
                 let lc = trimmed.to_ascii_lowercase();
                 if lc.contains("fatal")
+                    || lc.starts_with("[americasm-panic]")
                     || lc.contains("exception=")
                     || lc.contains("status_access_violation")
                     || lc.contains("status_stack_overflow")
@@ -689,6 +758,10 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
         runtime_dir.join("data-mp").join("admin_audit.jsonl"),
         runtime_dir.join("larp.log"),
         runtime_dir.join("server.log"),
+        runtime_dir.join("logs/americasm.log"),
+        runtime_dir.join("logs/americasm.tail.log"),
+        runtime_dir.join("americasm.log"),
+        runtime_dir.join("americasm.tail.log"),
     ];
     for lf in &extra_logs {
         if !is_confined_regular_file(&canon_root, lf) {
@@ -697,6 +770,15 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
         if let Ok(text) = read_bounded_utf8(lf, 512 * 1024) {
             for line in text.lines() {
                 let lc = line.to_ascii_lowercase();
+                if lc.contains("[session_start]") {
+                    report.client_clean_exit.get_or_insert(false);
+                }
+                if lc.contains("[americasm-veh] unhandled process terminating")
+                    || lc.contains("[americasm-panic]")
+                    || lc.contains("panicked at")
+                {
+                    report.crash_entries = report.crash_entries.saturating_add(1);
+                }
                 check_text_anomalies(&lc, &mut report);
             }
         }
@@ -714,23 +796,24 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
             if let Ok(text) = read_bounded_utf8(&path, 4 * 1024 * 1024) {
                 for line in text.lines() {
                     let trimmed = line.trim();
-                    if !trimmed.starts_with('{') {
+                    let Some(fields) = parse_flat_json_object(trimmed) else {
                         continue;
-                    }
-                    let fields = parse_flat_json_object(trimmed);
+                    };
                     let Some(ev_type) = fields.get("type").map(String::as_str) else {
                         continue;
                     };
-                    report.diag_events_parsed = report.diag_events_parsed.saturating_add(1);
-
+                    // A type label alone is not telemetry. Require a usable field from that event.
+                    let mut parsed = false;
                     match ev_type {
                         "frame_stats" => {
                             if let Some(vq) = parse_u64(&fields, "vq_calls") {
+                                parsed = true;
                                 report.vq_calls_total = report.vq_calls_total.saturating_add(vq);
                             }
                             if let Some(low) = parse_f64(&fields, "fps_1pct_low")
                                 && low > 0.0
                             {
+                                parsed = true;
                                 let x100 = (low * 100.0).round() as u32;
                                 report.min_fps_1pct_low_x100 = Some(
                                     report
@@ -742,6 +825,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                                 }
                             }
                             if let Some(tot) = parse_f64(&fields, "total_ms") {
+                                parsed = true;
                                 let x100 = (tot * 100.0).round() as u32;
                                 report.max_frame_total_ms_x100 =
                                     report.max_frame_total_ms_x100.max(x100);
@@ -752,6 +836,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                         }
                         "net_stats" => {
                             if let Some(rtt) = parse_u64(&fields, "rtt_ms") {
+                                parsed = true;
                                 let rtt32 = rtt.min(u64::from(u32::MAX)) as u32;
                                 report.max_rtt_ms = report.max_rtt_ms.max(rtt32);
                                 if rtt >= 200 {
@@ -759,6 +844,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                                 }
                             }
                             if let Some(loss) = parse_f64(&fields, "loss_pct") {
+                                parsed = true;
                                 let x100 = (loss.max(0.0) * 100.0).round() as u32;
                                 report.max_loss_pct_x100 = report.max_loss_pct_x100.max(x100);
                                 if loss >= 5.0 {
@@ -766,6 +852,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                                 }
                             }
                             if let Some(jitter) = parse_f64(&fields, "jitter_ms") {
+                                parsed = true;
                                 let x100 = (jitter.max(0.0) * 100.0).round() as u32;
                                 report.max_jitter_ms_x100 = report.max_jitter_ms_x100.max(x100);
                                 if jitter >= 50.0 {
@@ -773,6 +860,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                                 }
                             }
                             if let Some(snaps) = parse_u64(&fields, "interp_snaps") {
+                                parsed = true;
                                 report.interp_snaps_total =
                                     report.interp_snaps_total.saturating_add(snaps);
                                 if snaps >= 5 {
@@ -782,10 +870,12 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                         }
                         "lua_tick" => {
                             if let Some(aborts) = parse_u64(&fields, "watchdog_aborts") {
+                                parsed = true;
                                 report.lua_watchdog_aborts =
                                     report.lua_watchdog_aborts.saturating_add(aborts);
                             }
                             if let Some(ms) = parse_f64(&fields, "ms_per_tick") {
+                                parsed = true;
                                 let x100 = (ms.max(0.0) * 100.0).round() as u32;
                                 report.max_lua_ms_x100 = report.max_lua_ms_x100.max(x100);
                                 if ms >= 2.0 {
@@ -795,17 +885,26 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
                         }
                         "sqlite_wal" => {
                             if let Some(wb) = parse_u64(&fields, "wal_bytes") {
+                                parsed = true;
                                 report.max_wal_bytes = report.max_wal_bytes.max(wb);
                             }
                         }
                         "crash_marker" => {
+                            parsed = true;
                             report.crash_entries = report.crash_entries.saturating_add(1);
                         }
                         "custom" => {
+                            // Free-form notes can expose anomalies but cannot establish health.
                             let lc = trimmed.to_ascii_lowercase();
                             check_text_anomalies(&lc, &mut report);
                         }
+                        "metaped_swap" => {
+                            parsed = parse_f64(&fields, "duration_ms").is_some();
+                        }
                         _ => {}
+                    }
+                    if parsed {
+                        report.diag_events_parsed = report.diag_events_parsed.saturating_add(1);
                     }
                 }
             }
@@ -1052,75 +1151,53 @@ fn file_presence_size(canon_root: &Path, path: &Path) -> (bool, u64) {
 }
 
 /// Minimal zero-dependency parser for flat single-line JSON objects emitted by [`FlightRecorder`].
-fn parse_flat_json_object(line: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let (key, next_i) = read_json_string(line, i);
-            let mut colon = next_i;
-            while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
-                colon += 1;
-            }
-            if colon < bytes.len() && bytes[colon] == b':' {
-                let mut val_start = colon + 1;
-                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
-                    val_start += 1;
-                }
-                if val_start < bytes.len() {
-                    if bytes[val_start] == b'"' {
-                        let (val, after_val) = read_json_string(line, val_start);
-                        out.insert(key, val);
-                        i = after_val;
-                        continue;
-                    } else {
-                        let mut val_end = val_start;
-                        while val_end < bytes.len()
-                            && !matches!(bytes[val_end], b',' | b'}' | b' ' | b'\t')
-                        {
-                            val_end += 1;
-                        }
-                        out.insert(key, line[val_start..val_end].to_owned());
-                        i = val_end;
-                        continue;
-                    }
-                }
-            }
-            i = next_i;
+fn parse_flat_json_object(line: &str) -> Option<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    let mut rest = line.strip_prefix('{')?.strip_suffix('}')?.trim();
+    loop {
+        let (key, after_key) = read_json_string(rest)?;
+        rest = after_key.trim_start().strip_prefix(':')?.trim_start();
+        let value = if rest.starts_with('"') {
+            let (value, after_value) = read_json_string(rest)?;
+            rest = after_value.trim_start();
+            value
         } else {
-            i += 1;
+            let end = rest.find(',').unwrap_or(rest.len());
+            let token = rest[..end].trim_end();
+            if !matches!(token, "true" | "false" | "null")
+                && !token.parse::<f64>().is_ok_and(f64::is_finite)
+            {
+                return None;
+            }
+            rest = &rest[end..];
+            token.to_owned()
+        };
+        if fields.insert(key, value).is_some() {
+            return None;
         }
+        if rest.is_empty() {
+            return Some(fields);
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
     }
-    out
 }
 
-fn read_json_string(s: &str, open_quote: usize) -> (String, usize) {
-    let bytes = s.as_bytes();
-    let mut i = open_quote + 1;
+fn read_json_string(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.strip_prefix('"')?.chars();
     let mut out = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let next = bytes[i + 1] as char;
-            match next {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            }
-            i += 2;
-            continue;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some((out, chars.as_str())),
+            '\\' => out.push(match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            }),
+            _ => out.push(ch),
         }
-        if bytes[i] == b'"' {
-            return (out, i + 1);
-        }
-        let ch = s[i..].chars().next().expect("valid utf8");
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    (out, bytes.len())
+    None
 }
 
 fn parse_u64(fields: &BTreeMap<String, String>, key: &str) -> Option<u64> {
@@ -1132,5 +1209,5 @@ fn parse_f64(fields: &BTreeMap<String, String>, key: &str) -> Option<f64> {
         .get(key)?
         .parse::<f64>()
         .ok()
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }

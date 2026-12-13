@@ -334,6 +334,92 @@ fn analyzer_detects_all_red_flags_and_passes_clean_runtime() {
 }
 
 #[test]
+fn cli_requires_recognized_health_evidence() {
+    let dir = temp_runtime_dir("evidence");
+    let analyze = |exit, status: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_americasm-diag"))
+            .args(["analyze", "--json", "--runtime-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{json}");
+        assert!(
+            json.contains(&format!(r#""healthy": {}"#, exit == 0)),
+            "{json}"
+        );
+        assert!(json.contains(&format!(r#""status": "{status}""#)), "{json}");
+    };
+    analyze(2, "unknown");
+    let summary = analyze_runtime(&dir).unwrap().format_summary();
+    assert!(summary.contains("UNKNOWN"));
+    assert!(!summary.contains("No anomalies detected"));
+
+    fs::create_dir_all(dir.join("data-mp/diag")).unwrap();
+    fs::write(dir.join("server.log"), "unrelated text").unwrap();
+    fs::write(dir.join("data-mp/test.db-wal"), b"WAL_BYTES").unwrap();
+    let session = dir.join("data-mp/diag/session-1.jsonl");
+    for line in [
+        "",
+        r#"{"type":"irrelevant"}"#,
+        r#"{"type":"custom","kind":"unrelated","message":"hello"}"#,
+        r#"{"type":"frame_stats","total_ms":-50}"#,
+        r#"{"type":"lua_tick","ms_per_tick":-10}"#,
+        r#"{"type":"net_stats","rtt_ms":20,garbage}"#,
+        r#"{"type":"net_stats","rtt_ms":20,"rtt_ms":30}"#,
+        r#"{"type":"net_stats"}"#,
+        r#"{"type":"net_stats","rtt_ms":"invalid"}"#,
+        r#"{"type":"net_stats","rtt_ms":20"#,
+    ] {
+        fs::write(&session, line).unwrap();
+        analyze(2, "unknown");
+    }
+    // Older session files may contain metrics without a timestamp or boot-state file.
+    fs::write(&session, r#"{"type":"net_stats","rtt_ms":20}"#).unwrap();
+    analyze(0, "healthy");
+    let state = dir.join("data-mp/boot-state.txt");
+    fs::write(&state, "stage=connected\n").unwrap();
+    analyze(2, "incomplete");
+    fs::write(&state, "stage=clean_exit\n").unwrap();
+    analyze(0, "clean_exit");
+    fs::write(
+        dir.join("asi-crash.log"),
+        "[americasm-panic] sha=abcdef thread=main",
+    )
+    .unwrap();
+    analyze(2, "red_flags");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn analyzer_recognizes_active_client_and_server_evidence_without_telemetry() {
+    let dir = temp_runtime_dir("logs");
+    fs::write(dir.join("server.log"), "WARN Lua watchdog abort").unwrap();
+    let warning = analyze_runtime(&dir).unwrap();
+    assert_eq!(warning.lua_watchdog_aborts, 1);
+    assert!(warning.to_json().contains(r#""status": "red_flags""#));
+    fs::remove_file(dir.join("server.log")).unwrap();
+
+    fs::create_dir(dir.join("logs")).unwrap();
+    fs::write(dir.join("logs/americasm.log"), "[session_start] version=v1").unwrap();
+    assert!(
+        analyze_runtime(&dir)
+            .unwrap()
+            .format_summary()
+            .contains("INCOMPLETE")
+    );
+    fs::write(
+        dir.join("logs/americasm.tail.log"),
+        "[americasm-veh] UNHANDLED process terminating exception=0xc0000005",
+    )
+    .unwrap();
+    let failed = analyze_runtime(&dir).unwrap();
+    assert_eq!(failed.crash_entries, 1);
+    assert_eq!(failed.red_flags[0].category, "crash");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_e2e_collect_and_analyze_exit_codes_and_redaction() {
     let exe = env!("CARGO_BIN_EXE_americasm-diag");
 
@@ -379,6 +465,7 @@ fn cli_e2e_collect_and_analyze_exit_codes_and_redaction() {
     assert!(bundle_str.contains("server_db.sqlite"));
     assert!(bundle_str.contains("\"wal_present\": true"));
 
+    fs::write(healthy.join("data-mp/boot-state.txt"), "stage=clean_exit\n").unwrap();
     let analyze_ok = Command::new(exe)
         .args(["analyze", "--runtime-dir", healthy.to_str().unwrap()])
         .output()
