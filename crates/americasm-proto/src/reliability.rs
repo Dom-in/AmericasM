@@ -581,9 +581,24 @@ impl ReliableChannel {
         interval: Duration,
         out: &mut Vec<Packet>,
     ) {
+        self.collect_resends_limited_into(now, interval, out, MAX_RETRANSMITS_PER_TICK);
+    }
+
+    /// Use the caller's remaining allowance when polling several times per tick.
+    /// Deferred packets must keep their original retry deadlines.
+    pub fn collect_resends_limited_into(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        out: &mut Vec<Packet>,
+        remaining: usize,
+    ) {
         out.clear();
+        let limit = remaining.min(MAX_RETRANSMITS_PER_TICK);
+        if limit == 0 {
+            return;
+        }
         let start = self.resend_rr_cursor % ReliableLane::COUNT;
-        self.resend_rr_cursor = (start + 1) % ReliableLane::COUNT;
         for offset in 0..ReliableLane::COUNT {
             let lane = ReliableLane::ALL[(start + offset) % ReliableLane::COUNT];
             let state = &mut self.lanes[lane.as_index()];
@@ -593,7 +608,7 @@ impl ReliableChannel {
             let (ack, ack_bits) = state.ack_pair();
             let mut sent_any_on_lane = false;
             for (&seq, entry) in &mut state.in_flight {
-                if out.len() >= MAX_RETRANSMITS_PER_TICK {
+                if out.len() >= limit {
                     break;
                 }
                 let shift = entry.retries.min(4);
@@ -616,8 +631,9 @@ impl ReliableChannel {
             }
             if sent_any_on_lane {
                 state.ack_dirty = false;
+                self.resend_rr_cursor = (lane.as_index() + 1) % ReliableLane::COUNT;
             }
-            if out.len() >= MAX_RETRANSMITS_PER_TICK {
+            if out.len() >= limit {
                 break;
             }
         }

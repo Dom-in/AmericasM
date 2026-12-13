@@ -1941,6 +1941,7 @@ struct ClientSlot {
     handshake_auth_digest: [u8; 32],
     cipher: SessionCipher,
     reliable: ReliableChannel,
+    resends_remaining: usize,
     guard: ClientGuard,
     last_heard: Instant,
     rtt_ms: u32,
@@ -7178,9 +7179,16 @@ impl Server {
             let tx_packets = &mut self.tx_packets;
             let scratch_resends = &mut self.scratch_resends;
             for client in self.clients.values_mut() {
-                client
-                    .reliable
-                    .collect_resends_into(now, DEFAULT_RESEND_INTERVAL, scratch_resends);
+                if ran_tick {
+                    client.resends_remaining = americasm_proto::MAX_RETRANSMITS_PER_TICK;
+                }
+                client.reliable.collect_resends_limited_into(
+                    now,
+                    DEFAULT_RESEND_INTERVAL,
+                    scratch_resends,
+                    client.resends_remaining,
+                );
+                client.resends_remaining -= scratch_resends.len();
                 for pkt in scratch_resends.iter() {
                     if let Err(err) = encode_packet_into(pkt, tx_buf) {
                         tracing::error!(client_id = %client.player_id, %err, "failed to encode resend packet");
@@ -8648,6 +8656,7 @@ impl Server {
                 handshake_auth_digest: pending.auth_digest,
                 cipher: pending.cipher,
                 reliable,
+                resends_remaining: americasm_proto::MAX_RETRANSMITS_PER_TICK,
                 guard,
                 last_heard: now,
                 rtt_ms: 0,
@@ -19316,6 +19325,38 @@ mod tests {
         );
         assert_eq!(c.egress_bytes_sent, 0);
         assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
+    }
+
+    #[test]
+    fn servernet_polls_share_a_resend_budget_until_the_next_tick() {
+        use americasm_proto::MAX_RETRANSMITS_PER_TICK as LIMIT;
+
+        let mut server = review_server();
+        let (id, _peer) = review_connect(&mut server);
+        let sent = server.next_broadcast_at();
+        server.step(sent);
+        let due = sent + DEFAULT_RESEND_INTERVAL;
+        server.last_broadcast = due - server.tick_interval;
+        let channel = &mut server.clients.get_mut(&id).unwrap().reliable;
+        channel.reset();
+        for _ in 0..LIMIT + 3 {
+            channel
+                .try_queue_reliable_on_lane(
+                    ReliableLane::Resources,
+                    ReliableMsg::Ping {
+                        nonce: 1,
+                        client_time_ms: 0,
+                    },
+                    sent,
+                )
+                .unwrap();
+        }
+        server.step(due);
+        assert_eq!(server.scratch_resends.len(), LIMIT);
+        server.step(due + Duration::from_millis(1));
+        assert!(server.scratch_resends.is_empty(), "poll refilled the budget");
+        server.step(server.next_broadcast_at());
+        assert_eq!(server.scratch_resends.len(), 3);
     }
 
     #[test]
