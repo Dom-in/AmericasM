@@ -4022,6 +4022,23 @@ impl Server {
         packets
     }
 
+    /// Unsent join chunks have no sequence number yet. Retire only the affected
+    /// resource before sequencing a stop or a new generation on the same lane.
+    fn discard_deferred_manifest(&mut self, resource: &str) {
+        for client in self.clients.values_mut() {
+            client.pending_join_msgs.retain(
+                |msg| !matches!(msg, ReliableMsg::ResourceManifest(m) if m.resource == resource),
+            );
+        }
+    }
+
+    fn publish_resource_manifest(&mut self, resource: &str, now: Instant) {
+        self.discard_deferred_manifest(resource);
+        for packet in self.build_resource_manifest_packets(Some(resource)) {
+            self.broadcast_reliable(ReliableMsg::ResourceManifest(packet), None, now);
+        }
+    }
+
     /// Starts a resource (with topological dependencies) and flushes script side-effects.
     pub fn start_resource(&mut self, name: &str) -> Result<Vec<String>, String> {
         let now = Instant::now();
@@ -4036,9 +4053,7 @@ impl Server {
             );
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
             for res in &started {
-                for pkt in self.build_resource_manifest_packets(Some(res)) {
-                    self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
-                }
+                self.publish_resource_manifest(res, now);
                 let payload = self.build_resource_started_payload(res);
                 self.broadcast_reliable(
                     ReliableMsg::NetEvent {
@@ -4069,9 +4084,7 @@ impl Server {
             );
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
             for res in &started {
-                for pkt in self.build_resource_manifest_packets(Some(res)) {
-                    self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
-                }
+                self.publish_resource_manifest(res, now);
                 let payload = self.build_resource_started_payload(res);
                 self.broadcast_reliable(
                     ReliableMsg::NetEvent {
@@ -4096,6 +4109,7 @@ impl Server {
         let stopped = self.resource_mgr.stop(name).map_err(|e| e.to_string())?;
         self.flush_script_outputs(now);
         if stopped {
+            self.discard_deferred_manifest(name);
             self.log_buffer
                 .push("INFO", "resources", format!("stopped resource '{name}'"));
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
@@ -4362,9 +4376,7 @@ impl Server {
             ),
         );
         self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
-        for pkt in self.build_resource_manifest_packets(Some(name)) {
-            self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
-        }
+        self.publish_resource_manifest(name, now);
         let base_json = diff.to_client_json();
         let payload = if let Some(rest) = base_json.strip_prefix('{') {
             format!(r#"{{"revision":{},{rest}"#, self.manifest_revision).into_bytes()
@@ -12861,7 +12873,8 @@ impl Server {
             }
         }
         for (pid, msg) in to_send {
-            let _ = self.queue_client_reliable(pid, ReliableLane::Events, msg, now);
+            let lane = ReliableLane::for_message(&msg);
+            let _ = self.queue_client_reliable(pid, lane, msg, now);
         }
     }
 
@@ -15692,6 +15705,70 @@ mod tests {
         state.pos = spawn;
         server.handle_local_state(pid, state, later + Duration::from_millis(100));
         assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, below);
+    }
+
+    fn test_join_manifest(resource: &str) -> ReliableMsg {
+        ReliableMsg::ResourceManifest(ResourceManifestPacket {
+            revision: 1,
+            total_chunks: 1,
+            chunk_index: 0,
+            resource: resource.to_owned(),
+            blake3_root: [0; 32],
+            files: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn deferred_join_preserves_resource_and_state_bag_lanes() {
+        let mut server = review_server();
+        let (pid, _peer) = review_connect(&mut server);
+        let client = server.clients.get_mut(&pid).unwrap();
+        let counts = |c: &ClientSlot| {
+            [
+                ReliableLane::Resources,
+                ReliableLane::StateBags,
+                ReliableLane::Events,
+            ]
+            .map(|lane| c.reliable.in_flight_count_lane(lane))
+        };
+        let [resources, bags, events] = counts(client);
+        client.pending_join_msgs = VecDeque::from([
+            test_join_manifest("map"),
+            ReliableMsg::StateBagDelta(StateBagDelta {
+                target: BagTarget::Global,
+                key: "weather".to_owned(),
+                value: BagValue::Int(1),
+                revision: 1,
+                replicated: true,
+            }),
+        ]);
+        server.drain_pending_join_msgs(Instant::now());
+        let client = server.clients.get(&pid).unwrap();
+        assert_eq!(counts(client), [resources + 1, bags + 1, events]);
+        assert!(client.pending_join_msgs.is_empty());
+    }
+
+    #[test]
+    fn deferred_join_cannot_republish_a_stopped_resource() {
+        let name = "americasm-lib";
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        server.ensure_resource(name).unwrap();
+        let (pid, _peer) = review_connect(&mut server);
+        let pending = &mut server.clients.get_mut(&pid).unwrap().pending_join_msgs;
+        *pending = VecDeque::from([test_join_manifest(name), test_join_manifest("other")]);
+        assert!(server.stop_resource(name).unwrap());
+        let pending = &server.clients.get(&pid).unwrap().pending_join_msgs;
+        assert_eq!(pending.len(), 1);
+        assert!(
+            matches!(pending.front(), Some(ReliableMsg::ResourceManifest(m)) if m.resource == "other")
+        );
     }
 
     #[test]
