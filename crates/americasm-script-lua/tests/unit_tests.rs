@@ -5542,10 +5542,7 @@ fn death_ems_duplicate_report_does_not_repeat_alerts_before_revive() {
     assert_eq!(report(&mut rt), [1, 64]);
 }
 
-#[test]
-fn death_ems_removes_only_the_resolved_patients_markers() {
-    let (mut server, host) = ems_session();
-    ems_group(&mut server, &host, 64, "ems");
+fn ems_marker_clients(host: &InMemoryHostApi) -> impl FnMut() -> [Vec<String>; 2] + '_ {
     let mut clients = [1, 64].map(|id| {
         let local = InMemoryHostApi::new();
         let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
@@ -5556,7 +5553,7 @@ fn death_ems_removes_only_the_resolved_patients_markers() {
         );
         (PlayerId(id), rt, local)
     });
-    let mut deliver = || {
+    move || {
         for event in host.drain_outbound_events() {
             if let OutboundEvent::Client {
                 target, name, args, ..
@@ -5588,7 +5585,102 @@ fn death_ems_removes_only_the_resolved_patients_markers() {
             labels.sort();
             labels
         })
-    };
+    }
+}
+
+#[test]
+fn death_ems_delivered_markers_belong_to_the_original_world() {
+    for (patient, medic) in [(12, 9), (9, 12), (12, 12), (9, 9)] {
+        let (mut rt, host) = ems_session();
+        ems_group(&mut rt, &host, 64, "ems");
+        let mut deliver = ems_marker_clients(&host);
+        let buckets = |p, m| [(PlayerId(1), p), (PlayerId(2), 9), (PlayerId(64), m)].into();
+        rt.sync_routing_buckets(buckets(9, 9));
+        ems_death(&mut rt, &host, 1);
+        ems_death(&mut rt, &host, 2);
+        for _ in 0..10 {
+            rt.tick(40, &host).unwrap();
+        }
+        assert_eq!(deliver(), [vec!["1"], vec!["1", "2"]]);
+        rt.sync_routing_buckets(buckets(patient, medic));
+        for _ in 0..4 {
+            rt.tick(40, &host).unwrap();
+        }
+        let own = if patient == 9 { vec!["1"] } else { vec![] };
+        let alerts = match (patient, medic) {
+            (9, 9) => vec!["1", "2"],
+            (_, 9) => vec!["2"],
+            _ => vec![],
+        };
+        assert_eq!(deliver(), [own, alerts], "patient {patient}, medic {medic}");
+        rt.call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+        rt.tick(40, &host).unwrap();
+        let other = if medic == 9 { vec!["2"] } else { vec![] };
+        assert_eq!(deliver(), [vec![], other]);
+    }
+}
+
+#[test]
+fn death_ems_delivered_marker_cleanup_shares_the_dispatch_budget() {
+    let (mut rt, host) = ems_session();
+    for player in 2..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host).len(), 64);
+    rt.sync_routing_buckets([(PlayerId(1), 9)].into());
+    ems_death(&mut rt, &host, 2);
+    assert_eq!(distress_targets(&host), [2]);
+    let mut cleared = Vec::new();
+    let mut alerted = Vec::new();
+    for tick in 0..20 {
+        rt.tick(40, &host).unwrap();
+        if tick == 0 {
+            // Return before all 64 clears fit. The original coordinates are still stale.
+            rt.sync_routing_buckets([(PlayerId(1), 0)].into());
+        }
+        let mut sent = 0;
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = ev
+            {
+                let EventTarget::Player(id) = target else {
+                    panic!("broadcast: {name}")
+                };
+                match name.as_str() {
+                    "cta:death:clearDistress" => {
+                        assert_eq!(args, [ScriptValue::Int(1)]);
+                        cleared.push(id.0);
+                    }
+                    "cta:death:emsDistress" => alerted.push(id.0),
+                    _ => continue,
+                }
+                sent += 1;
+            }
+        }
+        assert!(sent <= 16, "{sent} alerts and clears in one tick");
+    }
+    cleared.sort_unstable();
+    alerted.sort_unstable();
+    assert_eq!(cleared, (1..=64).collect::<Vec<_>>());
+    assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_removes_only_the_resolved_patients_markers() {
+    let (mut server, host) = ems_session();
+    ems_group(&mut server, &host, 64, "ems");
+    let mut deliver = ems_marker_clients(&host);
     ems_death(&mut server, &host, 1);
     ems_death(&mut server, &host, 2);
     for _ in 0..10 {
