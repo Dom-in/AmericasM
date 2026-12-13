@@ -146,7 +146,7 @@ return function(ms)
 end
 "#;
 
-/// Rolling telemetry window size (64 ticks per `performance design guidelines` ยง3.3).
+/// Rolling telemetry window size (64 ticks per `performance design guidelines` §3.3).
 const METRICS_WINDOW: usize = 64;
 const METRICS_MASK: usize = METRICS_WINDOW - 1;
 const _: () = assert!(METRICS_WINDOW.is_power_of_two());
@@ -2529,16 +2529,14 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetGroundZAt",
                 lua.create_function(move |_, (x, y): (f64, f64)| {
-                    let probe = bridge.lock_recover().ground_probe.clone();
-                    let (x, y) = (x as f32, y as f32);
-                    if !x.is_finite()
-                        || !y.is_finite()
-                        || x.abs() > MAX_ACTION_COORD_ABS
-                        || y.abs() > MAX_ACTION_COORD_ABS
-                    {
+                    // Check Lua numbers before rounding to the engine's f32 coordinates.
+                    let limit = f64::from(MAX_ACTION_COORD_ABS);
+                    let bounds = -limit..=limit;
+                    if !bounds.contains(&x) || !bounds.contains(&y) {
                         return Ok(None);
                     }
-                    Ok(probe.and_then(|f| f(x, y)).map(f64::from))
+                    let probe = bridge.lock_recover().ground_probe.clone();
+                    Ok(probe.and_then(|f| f(x as f32, y as f32)).map(f64::from))
                 })?,
             )?;
         }
