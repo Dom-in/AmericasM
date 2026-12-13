@@ -19,4 +19,4 @@ Other game data already in the repository:
 | Model key and joaat formulas, MetaPed equip pipeline | [RAGE9 spec](../kerosene_rage9_spec.md) |
 | Byte patterns for every engine function the client uses | [americasm-signatures.toml](../../americasm-signatures.toml), see [Host integration](../HOST_INTEGRATION.md) |
 
-Blip sprites and HUD colours don't have named tables yet. The game looks blip styles up by hash at run time. The HUD colour table (`data/ui/loose/main_colortable`) holds hash and RGBA pairs, but the names of those hashes aren't known yet.
+Blip icons are styles named `BLIP_STYLE_*` (joaat), looked up by hash at run time; about 150 names are known from the game's text (see [blip styles](engine-facts.md#blip-styles-and-setters)). There is no colour id table: blip colours are RGBA words in the blip. The HUD colour table (`data/ui/loose/main_colortable`) holds hash and RGBA pairs, but the names of those hashes aren't known yet.

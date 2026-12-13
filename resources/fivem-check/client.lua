@@ -57,3 +57,60 @@ CreateThread(function()
         Wait(0)
     end
 end)
+
+-- /fivemblips: styled blips around the player, FiveM style, to check on the pause map and
+-- minimap. North: a blue garage named by the text command. East: a red gun shop, short range
+-- and a little see-through. West: a green shop with a route (kept only: no GPS line yet).
+-- South: a 60 m yellow area. On you: a blip that follows you. `/fivemblips clear` removes them.
+local checkBlips = {}
+
+RegisterCommand('fivemblips', function(_, args)
+    for _, b in ipairs(checkBlips) do
+        RemoveBlip(b)
+    end
+    checkBlips = {}
+    if args[1] == 'clear' then
+        print('[fivem-check] blips removed')
+        return
+    end
+    local c = GetEntityCoords(PlayerPedId())
+
+    local garage = AddBlipForCoord(c.x, c.y + 60.0, c.z)
+    SetBlipSprite(garage, 50)
+    SetBlipColour(garage, 3)
+    SetBlipScale(garage, 1.2)
+    BeginTextCommandSetBlipName('STRING')
+    AddTextComponentString('fivem-check garage')
+    EndTextCommandSetBlipName(garage)
+
+    local gun = AddBlipForCoord(c.x + 60.0, c.y, c.z)
+    SetBlipSprite(gun, 110)
+    SetBlipColour(gun, 1)
+    SetBlipAsShortRange(gun, true)
+    SetBlipAlpha(gun, 180)
+    BeginTextCommandSetBlipName('STRING')
+    AddTextComponentSubstringPlayerName('fivem-check gun shop (short range)')
+    EndTextCommandSetBlipName(gun)
+
+    local shop = AddBlipForCoord(c.x - 60.0, c.y, c.z)
+    SetBlipSprite(shop, 52)
+    SetBlipColour(shop, 2)
+    SetBlipRoute(shop, true)
+    SetBlipRouteColour(shop, 2)
+    BeginTextCommandSetBlipName('STRING')
+    AddTextComponentString('fivem-check shop (route)')
+    EndTextCommandSetBlipName(shop)
+
+    local area = AddBlipForRadius(c.x, c.y - 120.0, c.z, 60.0)
+    SetBlipColour(area, 5)
+    SetBlipAlpha(area, 128)
+
+    local me = AddBlipForEntity(PlayerPedId())
+    SetBlipSprite(me, 280)
+    SetBlipColour(me, 27)
+
+    checkBlips = { garage, gun, shop, area, me }
+    local g = GetBlipCoords(garage)
+    print(('[fivem-check] blips %d %d %d %d %d; garage at %.0f %.0f, sprite %d, exists %s'):format(
+        garage, gun, shop, area, me, g.x, g.y, GetBlipSprite(garage), tostring(DoesBlipExist(garage))))
+end, false)

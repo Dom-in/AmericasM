@@ -1322,6 +1322,43 @@ pattern = "56 48 83 EC 20 31 D2 48 89 CE E8 11 00 00 00 48 8B 0E 48 83 C4 20 5E 
 resolve = "direct"
 offset = 0
 
+# Blip setters (b99f876b, each pattern 1/1). Found from the blip natives in the HUD block:
+# every handler that takes a blip reaches blip_from_handle; SET_BLIP_COORDS-like (0x44c28c0,
+# hash 0x1dc2b631b0098b0a) calls blip_set_coords, SET_BLIP_STYLE-like (0x44bc350, hash
+# 0x665c250f429d2678) reaches blip_set_style, ADD_BLIP_FOR_COORD (0x44bc1c0) builds its target
+# with vtable_blip_target_area.
+# Blip* fn(handle: u32): the blip manager's blip for a handle, or null (rva 0x15446d0).
+[[signatures]]
+name = "blip_from_handle"
+pattern = "56 48 83 EC 20 89 CE E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 C1 89 F2 48 83 C4 20 5E E9 ?? ?? ?? ?? 48 83 EC 28 48 8B 01 48 8B 08"
+resolve = "direct"
+offset = 0
+
+# fn(blip, style_hash: u32): drops the blip's styles and gives it this one (rva 0x2a574d0).
+# Unknown hashes leave the blip as it is; a busy blip gets it by message a little later.
+[[signatures]]
+name = "blip_set_style"
+pattern = "56 57 53 48 83 EC 20 8A 81 4B 01 00 00 89 D6 48 89 CF 3C 01 75 4C 0F B7 15 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 41 89 F0 E8 ?? ?? ?? ?? 48 85 C0 74 6D 48 89 F9 B2 01"
+resolve = "direct"
+offset = 0
+
+# bool fn(handle: u32, pos: *const [f32; 4] (16-aligned)): moves a blip, through its target
+# (blip + 0xb0, vtable slot 0x60) (rva 0x44ef2d0).
+[[signatures]]
+name = "blip_set_coords"
+pattern = "56 48 83 EC 30 48 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 21 C5 F8 28 06 48 8B 88 B0 00 00 00 48 8D 54 24 20 C5 F8 29 02 48 8B 01 FF 50 60"
+resolve = "direct"
+offset = 0
+
+# The vtable of a 0x50-byte blip target for a place with a radius: position at +0x20, radius
+# (x4) at +0x30 (the lea at rva 0x44f8caa; vtable rva 0x66247c0).
+[[signatures]]
+name = "vtable_blip_target_area"
+pattern = "48 8D 0D ?? ?? ?? ?? 88 58 18 48 89 08 C5 F8 29 48 20 C5 F8 29 40 30 66 C7 40 40 68 01"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
 [[signatures]]
 name = "object_desc_init"
 pattern = "56 57 53 48 83 EC 20 C5 FA 10 05 ?? ?? ?? ?? 48 89 CB 44 89 C6 89 D7 C5 F8 29 01 C5 FB 10 05"

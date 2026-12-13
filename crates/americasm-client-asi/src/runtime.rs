@@ -46,9 +46,9 @@ use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_
 use crate::keybinds::KeybindRegistry;
 use crate::netdump::{ClientNetdumpRecorder, NetdumpDirection};
 use crate::overlay_ui::{
-    COL_ACCENT_BLUE, CameraProjectionSnapshot, CreatorAppearanceDraft, DEFAULT_RP_PED_MODEL,
-    InWorldHudSnapshot, LoadingScreenTheme, LoadingStage, NametagRender, OverlayCommand,
-    RadarBlipRender, ResmonEntryRender, WorldMarkerRender, WorldTextRender,
+    CameraProjectionSnapshot, CreatorAppearanceDraft, DEFAULT_RP_PED_MODEL, InWorldHudSnapshot,
+    LoadingScreenTheme, LoadingStage, NametagRender, OverlayCommand, ResmonEntryRender,
+    WorldMarkerRender, WorldTextRender,
 };
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::stability_hooks::StabilityHooks;
@@ -56,11 +56,10 @@ use crate::story_purge::StoryPurgeHooks;
 use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
     PED_PHYSICS_VEL_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
-    compute_local_player_flags, detect_seat_with_driver, engine_create_coord_blip,
-    engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs,
-    engine_read_ped_health, engine_read_ped_weapon_hash, engine_remove_native_blip,
-    engine_set_ped_downed, engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash,
-    read_vehicle_steer_angle,
+    compute_local_player_flags, detect_seat_with_driver, engine_equip_ped_weapon,
+    engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs, engine_read_ped_health,
+    engine_read_ped_weapon_hash, engine_remove_native_blip, engine_set_ped_downed,
+    engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash, read_vehicle_steer_angle,
 };
 
 /// Failed tries to put the local player's full health back to 100, per ped. A fix that holds
@@ -2036,6 +2035,8 @@ pub struct AsiRuntime {
     script_to_native_blips: HashMap<u32, u32>,
     /// Native blips of an ended session, removed by the next script tick.
     native_blips_to_release: Vec<u32>,
+    /// What each script blip's game blip was last given (style, name, place, look).
+    script_blip_sync: crate::script_blips::ScriptBlipSync,
     /// Last resource-monitor sample and when it was taken (see [`RESMON_SAMPLE_EVERY`]).
     resmon_entries: Vec<ResmonEntryRender>,
     resmon_sampled_at: Option<Instant>,
@@ -2926,6 +2927,7 @@ impl AsiRuntime {
             active_speakers: HashMap::new(),
             script_to_native_blips: HashMap::new(),
             native_blips_to_release: Vec::new(),
+            script_blip_sync: crate::script_blips::ScriptBlipSync::default(),
             resmon_entries: Vec::new(),
             resmon_sampled_at: None,
             prev_control_keys_down: 0,
@@ -5890,6 +5892,7 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
 /// engine. Disconnects run on the overlay, network-poll or caller thread, where calling into the
 /// blip pool could race the game's own use of it.
 fn release_native_blips_on_game_thread(rt: &mut AsiRuntime) {
+    rt.script_blip_sync.clear();
     if rt.title.is_none() {
         rt.script_to_native_blips.clear();
         mp_blip_allowlist_clear();
@@ -8269,53 +8272,31 @@ fn run_script_tick_inner(paused: bool) {
                 .copy_world_vehicles(&mut rt_ref.scratch_remote_vehs);
             let control_env = rt_ref.config.switches.server_controls_time_weather;
 
-            // Reconcile client Lua script blips with real native minimap/pause map blips
-            // protected by `MP_BLIP_ALLOWLIST` (gracefully falling back to 2D radar blips if
-            // native blip AOBs are absent on an alternate host build).
+            // Script blips (`AddBlipForCoord`, `AddBlipForEntity`, `AddBlipForRadius` and the
+            // blip setters) as the game's own map blips, protected by `MP_BLIP_ALLOWLIST`;
+            // falls back to 2D radar blips if the native blip AOBs are absent.
             let script_blips = rt_ref.resources.active_blips();
-            let active_script_ids: HashSet<u32> = script_blips.iter().map(|b| b.id).collect();
-            let mut removed_script_ids: Vec<u32> = Vec::new();
-            for (&sid, &native_h) in &rt_ref.script_to_native_blips {
-                if !active_script_ids.contains(&sid) {
-                    removed_script_ids.push(sid);
-                    mp_blip_allowlist_remove(native_h);
-                    // SAFETY: running on main script tick thread with valid `title`.
-                    let _ = unsafe {
-                        engine_remove_native_blip(title.base, &title.world_3d_sync, native_h)
-                    };
+            let local_pos = (lp.player_id.0, lp.pos);
+            let remote_pos = &rt_ref.scratch_remote_peds;
+            let player_pos = |pid: u16| {
+                if pid == local_pos.0 {
+                    return Some(local_pos.1);
                 }
-            }
-            for sid in removed_script_ids {
-                rt_ref.script_to_native_blips.remove(&sid);
-            }
-            let mut fallback_radar_blips: Vec<RadarBlipRender> = Vec::new();
-            for sb in &script_blips {
-                if let std::collections::hash_map::Entry::Vacant(e) =
-                    rt_ref.script_to_native_blips.entry(sb.id)
-                {
-                    // SAFETY: running on main script tick thread with valid `title`.
-                    if let Some(native_h) = unsafe {
-                        engine_create_coord_blip(
-                            title.base,
-                            &title.world_3d_sync,
-                            sb.pos,
-                            sb.sprite,
-                            sb.color,
-                            &sb.label,
-                        )
-                    } {
-                        mp_blip_allowlist_insert(native_h);
-                        e.insert(native_h);
-                    } else {
-                        fallback_radar_blips.push(RadarBlipRender {
-                            id: sb.id,
-                            pos: sb.pos,
-                            label: sb.label.clone(),
-                            color: COL_ACCENT_BLUE,
-                        });
-                    }
-                }
-            }
+                remote_pos
+                    .iter()
+                    .find(|(p, _)| p.0 == pid)
+                    .map(|(_, st)| st.pos)
+            };
+            // SAFETY: running on main script tick thread with valid `title`.
+            let fallback_radar_blips = unsafe {
+                rt_ref.script_blip_sync.reconcile(
+                    title.base,
+                    &title.world_3d_sync,
+                    &mut rt_ref.script_to_native_blips,
+                    &script_blips,
+                    &player_pos,
+                )
+            };
 
             // Expire inactive remote voice speakers (> 450 ms since last voice frame).
             rt_ref.active_speakers.retain(|_, activity| {

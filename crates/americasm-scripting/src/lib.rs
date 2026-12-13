@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ace;
+pub mod blips;
 pub mod convar;
 pub mod convars;
 pub mod db;
@@ -465,6 +466,13 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Removes a resource-owned blip by ID. Returns `true` if removed.
     fn remove_blip(&self, _resource: &str, _blip_id: u32) -> bool {
+        false
+    }
+
+    /// Replaces a resource-owned blip with `blip` (same id and resource): its place, name, style
+    /// and look, as the blip setters (`SetBlipSprite`, `SetBlipColour`, ...) leave it. Returns
+    /// `true` if the blip exists and belongs to `blip.resource`.
+    fn put_blip(&self, _blip: ScriptBlip) -> bool {
         false
     }
 
