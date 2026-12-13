@@ -297,6 +297,16 @@ body {
   background-color: var(--bg-surface-hover);
 }
 
+.btn-danger-flat {
+  background-color: var(--status-danger);
+  border-color: var(--status-danger);
+  color: var(--text-primary);
+}
+
+.btn-danger-flat:hover {
+  border-color: var(--text-primary);
+}
+
 .btn-block {
   width: 100%;
   padding: 10px;

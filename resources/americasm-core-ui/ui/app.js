@@ -197,6 +197,32 @@
         td.textContent = String(val);
         tr.appendChild(td);
       }
+      const actionTd = document.createElement("td");
+      actionTd.className = "row-actions";
+      if (p.canBlock) {
+        const voiceBtn = document.createElement("button");
+        voiceBtn.type = "button";
+        voiceBtn.className = p.voiceBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
+        voiceBtn.textContent = p.voiceBlocked ? "Unblock Voice" : "Block Voice";
+        voiceBtn.addEventListener("click", function () {
+          postNui("blocks:toggleVoice", { playerId: p.id });
+        });
+        const textBtn = document.createElement("button");
+        textBtn.type = "button";
+        textBtn.className = p.textBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
+        textBtn.textContent = p.textBlocked ? "Unblock Text" : "Block Text";
+        textBtn.addEventListener("click", function () {
+          postNui("blocks:toggleText", { playerId: p.id });
+        });
+        actionTd.appendChild(voiceBtn);
+        actionTd.appendChild(textBtn);
+      } else {
+        const selfTag = document.createElement("span");
+        selfTag.className = "muted";
+        selfTag.textContent = "You";
+        actionTd.appendChild(selfTag);
+      }
+      tr.appendChild(actionTd);
       tbody.appendChild(tr);
     }
   }
