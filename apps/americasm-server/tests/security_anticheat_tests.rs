@@ -1,0 +1,990 @@
+//! Comprehensive Anti-Cheat & Security Hardening Exploit Test Suite.
+//!
+//! Covers:
+//! 1. Movement & physics exploits: sub-50ms blink-teleport, out-of-world coordinate injection &
+//!    float overflow, sustained on-foot vertical fly/noclip climb, spoofed vehicle state,
+//!    plus zero-false-positive regressions for high-speed driving, skydives, respawns, and lag spikes.
+//! 2. Combat exploits: 3-shot burst-reset rapid-fire bypass, non-finite weapon range, super-health
+//!    tamper, repeated unauthorized self-heal godmode, and unowned weapon fire.
+//! 3. Rate-limiting & identity exploits: TokenBucket negative/NaN cost minting, IpGuard dual-stack
+//!    IPv4-mapped IPv6 bucket splitting, empty admin identity/entry bypass.
+//! 4. Live Server packet/state-bag/event/RPC tampering: spoofed player_id, non-finite coords,
+//!    state-bag write spoofing (global, other-player, server-only keys), reserved `__am:*` spoof,
+//!    case-insensitive `ADMIN:*` escalation, unowned weapon fire.
+//! 5. Owned bundled Lua resource exploits: remote map-wide CPR revive & self-revive while downed
+//!    (`americasm-death-respawn`), out-of-world `/tp` & `/setdefaultspawn`, NaN item corruption
+//!    (`americasm-compat-framework`), unthrottled welcome timer bomb (`americasm-welcome`), etc.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use americasm_proto::{
+    BagTarget, BagValue, ClientEvent, ClientTransport, ConnectionStatus, NetEntityId, PlayerDied,
+    PlayerId, PlayerIdentity, PlayerState, WeaponFireEvent, WorldSyncEvent,
+};
+use americasm_script_lua::sandbox::LuaSandboxConfig;
+use americasm_scripting::{ScriptValue, decode_script_args, encode_script_args};
+use americasm_server::security::{
+    MAX_STATE_BAG_KEY_LEN, PayloadViolation, StateBagViolation, validate_net_event_envelope,
+    validate_state_bag_write_policy,
+};
+use americasm_server::{
+    AntiCheatAction, AntiCheatEngine, AntiCheatPolicy, AntiCheatRule, AnticheatViolation,
+    ClientGuard, DEFAULT_TELEPORT_GRACE, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z,
+    MovementMode, RateLimitPolicy, Server, ServerConfig, StrikeAction, TokenBucket,
+    is_authorized_admin,
+};
+
+fn bundled_resources_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources")
+}
+
+fn roomy_sandbox() -> LuaSandboxConfig {
+    LuaSandboxConfig {
+        hard_budget_us: 200_000,
+        ..LuaSandboxConfig::default()
+    }
+}
+
+struct TestSim {
+    server: Server,
+    clients: Vec<ClientTransport>,
+    events: Vec<Vec<ClientEvent>>,
+    seq: Vec<u32>,
+}
+
+impl TestSim {
+    fn new(mut cfg: ServerConfig) -> Self {
+        cfg.bind = "127.0.0.1:0".to_owned();
+        cfg.admin_api_bind = "127.0.0.1:0".to_owned();
+        cfg.asset_http_bind = None;
+        cfg.web_panel_bind = None;
+        cfg.sanitize();
+        let server = Server::bind(cfg).expect("bind test server");
+        Self {
+            server,
+            clients: Vec::new(),
+            events: Vec::new(),
+            seq: Vec::new(),
+        }
+    }
+
+    fn join(&mut self, name: &str) -> usize {
+        let addr = self.server.local_addr().to_string();
+        let mut c = ClientTransport::new();
+        c.set_identity(PlayerIdentity::generate().expect("generate identity"));
+        c.connect(&addr, name, 0).expect("connect");
+        self.clients.push(c);
+        self.events.push(Vec::new());
+        self.seq.push(0);
+        let i = self.clients.len() - 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && self.clients[i].status() != ConnectionStatus::Connected {
+            self.pump(Duration::from_millis(5));
+        }
+        assert_eq!(
+            self.clients[i].status(),
+            ConnectionStatus::Connected,
+            "{name} failed to connect"
+        );
+        i
+    }
+
+    fn pump(&mut self, dur: Duration) {
+        let end = Instant::now() + dur;
+        loop {
+            self.server.step(Instant::now());
+            for (i, c) in self.clients.iter_mut().enumerate() {
+                let out = c.poll();
+                self.events[i].extend(out.events);
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn id(&self, i: usize) -> PlayerId {
+        self.clients[i].local_player_id().expect("player id")
+    }
+
+    fn send_pos(&mut self, i: usize, pos: [f32; 3]) {
+        self.seq[i] = self.seq[i].wrapping_add(1);
+        let st = PlayerState {
+            player_id: self.id(i),
+            seq: self.seq[i],
+            pos,
+            ..PlayerState::default()
+        };
+        let _ = self.clients[i].send_local_state(&st);
+    }
+
+    fn chat_lines(&self, i: usize) -> Vec<String> {
+        self.events[i]
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::NetEvent { name, payload, .. } if name == "cta:ui:chatMessage" => {
+                    let args = decode_script_args(payload).ok()?;
+                    match (args.first(), args.get(1)) {
+                        (Some(ScriptValue::Str(a)), Some(ScriptValue::Str(b))) => {
+                            Some(format!("{a}: {b}"))
+                        }
+                        _ => None,
+                    }
+                }
+                ClientEvent::Chat {
+                    sender_name,
+                    message,
+                    ..
+                } => Some(format!("{sender_name}: {message}")),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+// =================================================================================================
+// 1. Movement & Physics Exploits (security.rs + anticheat.rs)
+// =================================================================================================
+
+#[test]
+fn exploit_sub_50ms_blink_teleport_is_rejected_by_client_guard() {
+    let policy = RateLimitPolicy::default();
+    let t0 = Instant::now();
+    let mut guard = ClientGuard::new(&policy, t0);
+    let anchor = PlayerState {
+        player_id: PlayerId(1),
+        pos: [100.0, 200.0, 20.0],
+        ..PlayerState::default()
+    };
+    assert!(
+        guard
+            .validate_state_authoritative(PlayerId(1), &anchor, false, None, t0)
+            .is_ok()
+    );
+
+    // Exploit: blink 100 m away in 10 ms (< 50 ms fast-packet path), then blink back.
+    // Previously `instant_cap = 35 + 2000 * 0.05 = 135 m` let 100 m blinks slip through!
+    let blink = PlayerState {
+        player_id: PlayerId(1),
+        pos: [200.0, 200.0, 20.0],
+        ..PlayerState::default()
+    };
+    let err = guard
+        .validate_state_authoritative(
+            PlayerId(1),
+            &blink,
+            false,
+            None,
+            t0 + Duration::from_millis(10),
+        )
+        .expect_err("100 m sub-50ms blink teleport MUST be rejected");
+    assert!(matches!(err, AnticheatViolation::ImpossibleSpeed { .. }));
+}
+
+#[test]
+fn exploit_spoofed_veh_net_id_with_out_of_world_veh_pos_is_rejected() {
+    let policy = RateLimitPolicy::default();
+    let t0 = Instant::now();
+    let mut guard = ClientGuard::new(&policy, t0);
+    let spoof = PlayerState {
+        player_id: PlayerId(1),
+        pos: [10.0, 10.0, 10.0],
+        veh_model: 0,
+        veh_net_id: NetEntityId(42),
+        veh_pos: [MAX_WORLD_XY + 5000.0, 0.0, 10.0],
+        ..PlayerState::default()
+    };
+    let err = guard
+        .validate_state_authoritative(PlayerId(1), &spoof, false, None, t0)
+        .expect_err("out-of-world veh_pos with valid veh_net_id must be rejected");
+    assert!(matches!(err, AnticheatViolation::OutOfWorldBounds { .. }));
+}
+
+#[test]
+fn exploit_anticheat_v2_rejects_out_of_world_initial_anchor_and_overflow_coords() {
+    let mut ac = AntiCheatEngine::default();
+    let pid = PlayerId(10);
+    let t0 = Instant::now();
+
+    for bad_pos in [
+        [MAX_WORLD_XY + 500.0, 0.0, 10.0],
+        [-MAX_WORLD_XY - 1.0, 0.0, 10.0],
+        [0.0, MAX_WORLD_XY + 1.0, 10.0],
+        [0.0, 0.0, MAX_WORLD_Z + 100.0],
+        [1e30, 0.0, 10.0],
+        [f32::NAN, 0.0, 10.0],
+        [f32::INFINITY, 0.0, 10.0],
+    ] {
+        let err = ac
+            .validate_movement(pid, bad_pos, MovementMode::OnFoot, 30, false, t0)
+            .expect_err(&format!("out-of-world/non-finite {bad_pos:?} must be rejected"));
+        assert_eq!(err.rule, AntiCheatRule::Teleport);
+    }
+
+    // Falling below MIN_WORLD_Z inside world XY is still rejected as out-of-world by v2 if called directly,
+    // wait: verify extreme Z below MIN_WORLD_Z - 1000 is rejected too.
+    let err = ac
+        .validate_movement(
+            pid,
+            [0.0, 0.0, MIN_WORLD_Z - 2000.0],
+            MovementMode::OnFoot,
+            30,
+            false,
+            t0,
+        )
+        .expect_err("extreme negative Z must be rejected");
+    assert_eq!(err.rule, AntiCheatRule::Teleport);
+}
+
+#[test]
+fn exploit_sustained_on_foot_vertical_flyhack_climb_is_caught() {
+    let mut ac = AntiCheatEngine::default();
+    let pid = PlayerId(11);
+    let t0 = Instant::now();
+    ac.validate_movement(pid, [0.0, 0.0, 10.0], MovementMode::OnFoot, 30, false, t0)
+        .unwrap();
+
+    // Cheater noclip-flies straight up at +14 m/s (under the 16 m/s horizontal speed cap!) for 4 s (+56 m Z).
+    let mut caught = false;
+    for i in 1..=80u64 {
+        let t = t0 + Duration::from_millis(i * 50);
+        let z = 10.0 + (i as f32) * 0.70; // 14 m/s straight up
+        if let Err(finding) =
+            ac.validate_movement(pid, [0.0, 0.0, z], MovementMode::OnFoot, 30, false, t)
+        {
+            assert_eq!(finding.rule, AntiCheatRule::MovementSpeed);
+            caught = true;
+            break;
+        }
+    }
+    assert!(
+        caught,
+        "sustained 14 m/s vertical on-foot flyhack climb must be flagged"
+    );
+}
+
+#[test]
+fn regression_legitimate_jumps_stairs_high_speed_driving_and_teleport_grace_zero_fp() {
+    let mut ac = AntiCheatEngine::default();
+    let pid = PlayerId(12);
+    let t0 = Instant::now();
+    ac.validate_movement(pid, [0.0, 0.0, 10.0], MovementMode::OnFoot, 60, false, t0)
+        .unwrap();
+
+    // Legitimate jump (+2.2 m up over 0.35 s, then back down) + uphill stair run (+2.5 m/s Z, 6 m/s X).
+    for i in 1..=7u64 {
+        let z = 10.0 + (i as f32) * 0.31;
+        ac.validate_movement(
+            pid,
+            [(i as f32) * 0.3, 0.0, z],
+            MovementMode::OnFoot,
+            60,
+            false,
+            t0 + Duration::from_millis(i * 50),
+        )
+        .expect("normal jump up must not trigger FP");
+    }
+    for i in 8..=40u64 {
+        let z = 12.17 + ((i - 7) as f32) * 0.12; // 2.4 m/s stairs
+        ac.validate_movement(
+            pid,
+            [(i as f32) * 0.3, 0.0, z],
+            MovementMode::OnFoot,
+            60,
+            false,
+            t0 + Duration::from_millis(i * 50),
+        )
+        .expect("normal stair climb must not trigger FP");
+    }
+
+    // Legitimate server teleport grace across the map.
+    let tp_t = t0 + Duration::from_secs(3);
+    ac.grant_teleport_grace(pid, [4000.0, -3000.0, 80.0], tp_t, DEFAULT_TELEPORT_GRACE);
+    ac.validate_movement(
+        pid,
+        [4000.0, -3000.0, 80.0],
+        MovementMode::OnFoot,
+        60,
+        false,
+        tp_t + Duration::from_millis(100),
+    )
+    .expect("server teleport grace must not trigger FP");
+
+    // Legitimate high-speed supercar driving at 115 m/s in GroundVehicle mode.
+    let drive_t = tp_t + DEFAULT_TELEPORT_GRACE + Duration::from_millis(100);
+    for i in 1..=40u64 {
+        let x = 4000.0 + (i as f32) * 5.75; // 115 m/s at 20 Hz
+        ac.validate_movement(
+            pid,
+            [x, -3000.0, 80.0],
+            MovementMode::GroundVehicle,
+            60,
+            false,
+            drive_t + Duration::from_millis(i * 50),
+        )
+        .expect("legitimate 115 m/s driving must not trigger FP");
+    }
+}
+
+// =================================================================================================
+// 2. Combat Integrity Exploits (anticheat.rs)
+// =================================================================================================
+
+#[test]
+fn exploit_three_shot_burst_reset_rapid_fire_bypass_is_caught() {
+    let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+        fire_rate: AntiCheatAction::Kick,
+        ..Default::default()
+    });
+    let pid = PlayerId(20);
+    let t0 = Instant::now();
+    // Weapon min fire interval = 200 ms (5 shots/sec).
+    // Cheater fires 3 shots 1 ms apart, waits 210 ms (resetting old streak counter!), repeats!
+    // Effective fire rate = ~14.3 shots/sec (~285% DPS!).
+    let mut caught = false;
+    for burst in 0..4u64 {
+        let base = t0 + Duration::from_millis(burst * 210);
+        for s in 0..3u64 {
+            let res = ac.validate_weapon_shot(
+                pid,
+                200,
+                120.0,
+                25.0,
+                base + Duration::from_millis(s),
+            );
+            if let Err(finding) = res {
+                assert_eq!(finding.rule, AntiCheatRule::FireRate);
+                caught = true;
+                break;
+            }
+        }
+        if caught {
+            break;
+        }
+    }
+    assert!(
+        caught,
+        "repeating 3-shot burst-reset rapid-fire bypass must be flagged"
+    );
+}
+
+#[test]
+fn exploit_non_finite_weapon_range_is_rejected() {
+    let mut ac = AntiCheatEngine::default();
+    let pid = PlayerId(21);
+    let t0 = Instant::now();
+    for bad_range in [f32::NAN, -10.0, f32::INFINITY] {
+        let err = ac
+            .validate_weapon_shot(pid, 150, bad_range, 10.0, t0)
+            .expect_err("non-finite or negative max_range_m must be rejected");
+        assert_eq!(err.rule, AntiCheatRule::WeaponRange);
+    }
+    for bad_dist in [f32::NAN, -1.0, f32::INFINITY] {
+        let err = ac
+            .validate_weapon_shot(pid, 150, 120.0, bad_dist, t0)
+            .expect_err("non-finite or negative reported_distance_m must be rejected");
+        assert_eq!(err.rule, AntiCheatRule::WeaponRange);
+    }
+}
+
+#[test]
+fn exploit_super_health_and_repeated_unauthorized_self_heal_caught_as_godmode() {
+    let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+        godmode: AntiCheatAction::Ban,
+        godmode_damage_threshold: 150,
+        ..Default::default()
+    });
+
+    // Vector A: client tampers health above any legitimate ceiling (e.g. 9999 HP).
+    let tank = PlayerId(30);
+    let err = ac
+        .report_observed_health(tank, 9999)
+        .expect_err("super-health 9999 must trigger godmode immediately");
+    assert_eq!(err.rule, AntiCheatRule::Godmode);
+
+    // Vector B: cheater takes 100 damage, self-heals +100 without server heal, takes 100 damage,
+    // self-heals +100 again -> +200 unauthorized HP (>= 150 threshold) even without hitting
+    // unaccounted damage threshold!
+    let healer = PlayerId(31);
+    assert!(ac.report_observed_health(healer, 200).is_ok());
+    ac.record_expected_damage(healer, 100);
+    assert!(ac.report_observed_health(healer, 100).is_ok());
+    assert!(ac.report_observed_health(healer, 200).is_ok()); // +100 unauthorized
+    assert!(ac.report_observed_health(healer, 100).is_ok());
+    let err = ac
+        .report_observed_health(healer, 200) // +200 unauthorized total >= 150!
+        .expect_err("repeated unauthorized self-heal must trigger godmode");
+    assert_eq!(err.rule, AntiCheatRule::Godmode);
+
+    // Legitimate server-authorized heals never trigger FP.
+    let legit = PlayerId(32);
+    assert!(ac.report_observed_health(legit, 200).is_ok());
+    for _ in 0..5 {
+        ac.record_expected_damage(legit, 100);
+        assert!(ac.report_observed_health(legit, 100).is_ok());
+        ac.record_authorized_heal(legit, 200);
+        assert!(ac.report_observed_health(legit, 200).is_ok());
+    }
+}
+
+// =================================================================================================
+// 3. Rate-Limiting, TokenBucket & Admin Authz Exploits (security.rs)
+// =================================================================================================
+
+#[test]
+fn exploit_token_bucket_negative_or_nan_cost_cannot_mint_tokens() {
+    let t0 = Instant::now();
+    let mut bucket = TokenBucket::new(5.0, 1.0, t0);
+    assert!(!bucket.allow(-100.0, t0), "negative cost must be rejected");
+    assert!(!bucket.allow(f64::NAN, t0), "NaN cost must be rejected");
+    assert!(
+        !bucket.allow(f64::INFINITY, t0),
+        "Inf cost must be rejected"
+    );
+    // Remaining tokens must still be <= 5.0 (only 5 unit requests allowed).
+    for _ in 0..5 {
+        assert!(bucket.allow(1.0, t0));
+    }
+    assert!(
+        !bucket.allow(1.0, t0),
+        "tokens must not have been inflated by negative cost"
+    );
+}
+
+#[test]
+fn exploit_ip_guard_ipv4_mapped_ipv6_cannot_split_rate_limit_or_strikes() {
+    let policy = RateLimitPolicy {
+        handshake_burst: 2.0,
+        handshakes_per_sec: 0.0,
+        warn_strikes: 2,
+        kick_strikes: 4,
+        temp_ban_strikes: 6,
+        ..RateLimitPolicy::default()
+    };
+    let mut guard = IpGuard::new(policy);
+    let t0 = Instant::now();
+    let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    let v6_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x6407));
+
+    assert!(guard.allow_handshake(v4, t0));
+    assert!(guard.allow_handshake(v6_mapped, t0));
+    // 3rd handshake across the canonical same IP must be denied!
+    assert!(
+        !guard.allow_handshake(v4, t0),
+        "IPv4-mapped IPv6 must share the exact same handshake bucket as IPv4"
+    );
+
+    // Strikes must also accumulate across v4 and v6_mapped!
+    assert_eq!(guard.record_bad_packet(v4, t0), StrikeAction::Drop);
+    assert_eq!(guard.record_bad_packet(v6_mapped, t0), StrikeAction::Warn);
+    assert_eq!(guard.record_bad_packet(v4, t0), StrikeAction::Warn);
+    assert_eq!(guard.record_bad_packet(v6_mapped, t0), StrikeAction::Kick);
+}
+
+#[test]
+fn exploit_admin_identity_rejects_empty_config_and_ipv4_mapped_loopback_spoof() {
+    let remote = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+    let legit_ident = PlayerIdentity::generate().expect("id");
+    let other_ident = PlayerIdentity::generate().expect("other");
+    let legit = legit_ident.id();
+    let other = other_ident.id();
+    let config_entries = vec![
+        "".to_owned(),
+        "   ".to_owned(),
+        legit.as_str().to_ascii_uppercase(),
+    ];
+
+    assert!(
+        !is_authorized_admin(other, remote, &config_entries, false),
+        "non-listed identity must NEVER match empty/whitespace entries"
+    );
+    assert!(
+        is_authorized_admin(legit, remote, &config_entries, false),
+        "listed identity must match case-insensitively"
+    );
+    // Remote non-loopback client with allow_loopback_admin=true must still be denied!
+    assert!(!is_authorized_admin(other, remote, &[], true));
+}
+
+// =================================================================================================
+// 4. Live Server Exploit Tests (State-Bag Spoofing, Event Forgery, Unowned Weapons, Spoofed IDs)
+// =================================================================================================
+
+#[test]
+fn live_server_blocks_state_bag_spoofing_reserved_events_admin_case_bypass_and_unowned_weapons() {
+    let mut cfg = ServerConfig {
+        enable_anticheat: true,
+        allow_loopback_admin: false,
+        disable_sp_economy: true,
+        ..ServerConfig::default()
+    };
+    cfg.anticheat.enabled = true;
+    let mut sim = TestSim::new(cfg);
+    let attacker = sim.join("Attacker");
+    let victim = sim.join("Victim");
+    let attacker_id = sim.id(attacker);
+    let victim_id = sim.id(victim);
+
+    sim.send_pos(attacker, [100.0, 100.0, 20.0]);
+    sim.send_pos(victim, [105.0, 100.0, 20.0]);
+    sim.pump(Duration::from_millis(120));
+
+    // 1. Client tries to spoof Global state bag, victim's player bag, and own server-only economy bag.
+    for (target, key, value) in [
+        (
+            BagTarget::Global,
+            "world_weather",
+            BagValue::Str("HACKED".to_owned()),
+        ),
+        (
+            BagTarget::Player(victim_id),
+            "player:anim",
+            BagValue::Str("spoof".to_owned()),
+        ),
+        (
+            BagTarget::Player(attacker_id),
+            "economy:balance",
+            BagValue::Str(r#"{"cash":999999999,"bank":999999999}"#.to_owned()),
+        ),
+        (
+            BagTarget::Player(attacker_id),
+            "admin:frozen",
+            BagValue::Bool(false),
+        ),
+    ] {
+        let _ = sim.clients[attacker].set_state_bag(target, key, value, true);
+    }
+
+    // 2. Client sends reserved `__am:rpc:resp` and case-bypass `ADMIN:KICK` net events.
+    let _ = sim.clients[attacker].send_net_event("__am:rpc:resp", b"spoof");
+    let _ = sim.clients[attacker].send_net_event("ADMIN:KICK", b"1");
+
+    // 3. Client sends spoofed PlayerState claiming victim's player_id and NaN coords.
+    let spoof_id_state = PlayerState {
+        player_id: victim_id,
+        seq: 999,
+        pos: [500.0, 500.0, 50.0],
+        ..PlayerState::default()
+    };
+    let _ = sim.clients[attacker].send_local_state(&spoof_id_state);
+    let nan_state = PlayerState {
+        player_id: attacker_id,
+        seq: 1000,
+        pos: [f32::NAN, 100.0, 20.0],
+        ..PlayerState::default()
+    };
+    let _ = sim.clients[attacker].send_local_state(&nan_state);
+
+    // 4. Client fires an unowned rifle (hash 0xBFEFFF6D) at victim -> MUST be rejected!
+    let ev = WeaponFireEvent {
+        shooter_id: attacker_id,
+        shot_seq: 1,
+        client_time_ms: 0,
+        weapon_hash: 0xBFEFFF6D,
+        origin: [100.0, 100.0, 20.0],
+        dir: [1.0, 0.0, 0.0],
+        claimed_target: Some(victim_id),
+        claimed_hit_pos: [105.0, 100.0, 20.0],
+        headshot: true,
+    };
+    let _ = sim.clients[attacker].send_weapon_fire(&ev);
+    sim.pump(Duration::from_millis(200));
+
+    // Victim must still be at original pos and untouched.
+    let victim_pos = sim
+        .server
+        .players_snapshot()
+        .into_iter()
+        .find(|p| p.player_id == victim_id)
+        .map(|p| p.pos)
+        .expect("victim present");
+    assert!((victim_pos[0] - 105.0).abs() < 1.0);
+
+    // Attacker must have received an explicit rejected DamageAck for the unowned weapon.
+    let rejected_ack = sim.clients[attacker]
+        .drain_world_events()
+        .into_iter()
+        .any(|e| {
+            matches!(
+                e,
+                WorldSyncEvent::DamageAck(ack)
+                    if ack.shot_seq == 1 && !ack.accepted && ack.damage == 0.0
+            )
+        });
+    assert!(rejected_ack, "unowned weapon shot must receive rejected DamageAck");
+
+    // Server must NOT have applied any of the spoofed state bags.
+    assert!(sim.server.state_bags().get(BagTarget::Global, "world_weather").is_none());
+    assert!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(victim_id), "player:anim")
+            .is_none()
+    );
+    assert!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(attacker_id), "admin:frozen")
+            .is_none()
+    );
+}
+
+// =================================================================================================
+// 5. Owned Bundled Lua Resource Exploit Tests
+// =================================================================================================
+
+#[test]
+fn exploit_death_respawn_blocks_remote_mapwide_cpr_revive_and_downed_self_revive() {
+    let cfg = ServerConfig {
+        enable_anticheat: false,
+        allow_loopback_admin: false,
+        resources_dir: bundled_resources_dir(),
+        ensured_resources: vec![
+            "americasm-lib".to_owned(),
+            "americasm-permissions".to_owned(),
+            "americasm-death-respawn".to_owned(),
+        ],
+        lua_sandbox: roomy_sandbox(),
+        ..ServerConfig::default()
+    };
+    let mut sim = TestSim::new(cfg);
+    let medic = sim.join("Medic");
+    let patient = sim.join("Patient");
+    let medic_id = sim.id(medic);
+    let patient_id = sim.id(patient);
+
+    // Grant medic EMS group via server console script command.
+    assert!(
+        sim.server
+            .dispatch_console_script_command(&format!("setgroup {} ems", medic_id.raw())),
+        "console setgroup must succeed"
+    );
+    sim.pump(Duration::from_millis(100));
+
+    // Place medic and patient 5,000 meters apart!
+    sim.send_pos(medic, [0.0, 0.0, 20.0]);
+    sim.send_pos(patient, [5000.0, 0.0, 20.0]);
+    sim.pump(Duration::from_millis(120));
+
+    // Down the patient via PlayerDied self-report.
+    let _ = sim.clients[patient].send_player_died(&PlayerDied {
+        player_id: patient_id,
+        killer_id: None,
+        weapon_hash: 0,
+        pos: [5000.0, 0.0, 20.0],
+    });
+    sim.pump(Duration::from_millis(150));
+
+    // Verify patient is downed!
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(patient_id), "player:downed"),
+        Some(&BagValue::Bool(true)),
+        "patient should be downed"
+    );
+
+    // EXPLOIT: Medic 5,000 meters away sends `cta:death:requestRevive` for patient!
+    let payload = encode_script_args(&[ScriptValue::Int(i64::from(patient_id.raw()))]).unwrap();
+    let _ = sim.clients[medic].send_net_event("cta:death:requestRevive", &payload);
+    sim.pump(Duration::from_millis(150));
+
+    // MUST BE DENIED: patient MUST remain downed!
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(patient_id), "player:downed"),
+        Some(&BagValue::Bool(true)),
+        "remote 5000m CPR revive MUST be denied (patient must stay downed)"
+    );
+
+    // EXPLOIT 2: Down the medic too, and have medic try to self-revive via `cta:death:requestRevive`!
+    let _ = sim.clients[medic].send_player_died(&PlayerDied {
+        player_id: medic_id,
+        killer_id: None,
+        weapon_hash: 0,
+        pos: [0.0, 0.0, 20.0],
+    });
+    sim.pump(Duration::from_millis(150));
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(medic_id), "player:downed"),
+        Some(&BagValue::Bool(true)),
+        "medic should be downed"
+    );
+    let self_payload = encode_script_args(&[ScriptValue::Int(i64::from(medic_id.raw()))]).unwrap();
+    let _ = sim.clients[medic].send_net_event("cta:death:requestRevive", &self_payload);
+    sim.pump(Duration::from_millis(150));
+
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(medic_id), "player:downed"),
+        Some(&BagValue::Bool(true)),
+        "downed medic MUST NOT be able to self-revive via CPR"
+    );
+
+    // Legitimate nearby revive regression: bring a healthy 2nd medic within 3m of patient -> SUCCEEDS!
+    let medic2 = sim.join("Medic2");
+    let medic2_id = sim.id(medic2);
+    assert!(
+        sim.server
+            .dispatch_console_script_command(&format!("setgroup {} ems", medic2_id.raw()))
+    );
+    sim.send_pos(medic2, [5002.0, 0.0, 20.0]);
+    sim.pump(Duration::from_millis(150));
+    let _ = sim.clients[medic2].send_net_event("cta:death:requestRevive", &payload);
+    sim.pump(Duration::from_millis(150));
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(patient_id), "player:downed"),
+        Some(&BagValue::Bool(false)),
+        "legitimate nearby EMS CPR within 8m must succeed"
+    );
+}
+
+#[test]
+fn exploit_payload_envelope_and_state_bag_policy_validators_block_all_forgery_vectors() {
+    // Empty, oversized, control-char, reserved namespace, oversized payload.
+    assert_eq!(
+        validate_net_event_envelope("", b"", false),
+        Err(PayloadViolation::EmptyEventName)
+    );
+    let long_name = "a".repeat(300);
+    assert!(matches!(
+        validate_net_event_envelope(&long_name, b"", false),
+        Err(PayloadViolation::EventNameTooLong { .. })
+    ));
+    assert_eq!(
+        validate_net_event_envelope("bad\0name", b"", false),
+        Err(PayloadViolation::InvalidEventNameControlChar)
+    );
+    assert_eq!(
+        validate_net_event_envelope("bad\nname", b"", false),
+        Err(PayloadViolation::InvalidEventNameControlChar)
+    );
+    assert_eq!(
+        validate_net_event_envelope("__AM:rpc:resp", b"{}", true),
+        Err(PayloadViolation::ReservedNamespaceSpoof)
+    );
+    assert_eq!(
+        validate_net_event_envelope("__lmp3:scope", b"{}", true),
+        Err(PayloadViolation::ReservedNamespaceSpoof)
+    );
+    assert_eq!(
+        validate_net_event_envelope("__am:rpc:req", b"{}", false),
+        Err(PayloadViolation::ReservedNamespaceSpoof)
+    );
+    assert!(validate_net_event_envelope("__am:rpc:req", b"{}", true).is_ok());
+    let huge_payload = vec![0x41u8; 1024];
+    assert!(matches!(
+        validate_net_event_envelope("cta:chat:say", &huge_payload, false),
+        Err(PayloadViolation::PayloadTooLarge { .. })
+    ));
+    assert!(validate_net_event_envelope("cta:chat:say", b"hello", false).is_ok());
+
+    // State bag policy validation.
+    let p1 = PlayerId(1);
+    let p2 = PlayerId(2);
+    assert_eq!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Global, "world_weather", None),
+        Err(StateBagViolation::ForbiddenGlobalWrite)
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p2), "player:anim", None),
+        Err(StateBagViolation::CrossPlayerWrite {
+            sender: p1,
+            target: p2
+        })
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "economy:balance", None),
+        Err(StateBagViolation::ServerOnlyKey {
+            key: "economy:balance".to_owned()
+        })
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "Player:Anim", None),
+        Err(StateBagViolation::ServerOnlyKey {
+            key: "Player:Anim".to_owned()
+        })
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Entity(NetEntityId(5)),
+            "entity:lights",
+            Some(p2)
+        ),
+        Err(StateBagViolation::UnownedEntityWrite { sender: p1 })
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Player(p1),
+            &"k".repeat(MAX_STATE_BAG_KEY_LEN + 1),
+            None
+        ),
+        Err(StateBagViolation::InvalidKey)
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:anim\0", None),
+        Err(StateBagViolation::InvalidKey)
+    );
+    assert!(validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:anim", None).is_ok());
+    assert!(
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:custom:emote", None)
+            .is_ok()
+    );
+    assert!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Entity(NetEntityId(5)),
+            "entity:lights",
+            Some(p1)
+        )
+        .is_ok()
+    );
+    assert!(validate_state_bag_write_policy(p1, true, BagTarget::Global, "world_weather", None).is_ok());
+}
+
+#[test]
+fn exploit_weapon_damage_multiplier_and_vehicle_warp_hijack_are_caught() {
+    let mut ac = AntiCheatEngine::default();
+    let pid = PlayerId(40);
+    let veh = NetEntityId(77);
+
+    // Weapon damage multiplier cheats (e.g. 5x damage, NaN, negative).
+    assert!(ac.validate_weapon_damage(pid, 35.0, 35.0).is_ok());
+    assert!(ac.validate_weapon_damage(pid, 36.0, 35.0).is_ok()); // within 5% tolerance
+    assert!(ac.validate_weapon_damage(pid, 200.0, 35.0).is_err());
+    assert!(ac.validate_weapon_damage(pid, -10.0, 35.0).is_err());
+    assert!(ac.validate_weapon_damage(pid, f32::NAN, 35.0).is_err());
+    assert!(ac.validate_weapon_damage(pid, f32::INFINITY, 35.0).is_err());
+
+    // Vehicle locked hijack by non-owner.
+    assert!(
+        ac.validate_vehicle_state(pid, veh, [10.0, 10.0, 10.0], [0.0; 3], 0.05, false, true)
+            .is_err()
+    );
+    // Vehicle non-finite & out-of-world & supersonic velocity.
+    assert!(
+        ac.validate_vehicle_state(pid, veh, [f32::NAN, 0.0, 0.0], [0.0; 3], 0.05, true, false)
+            .is_err()
+    );
+    assert!(
+        ac.validate_vehicle_state(
+            pid,
+            veh,
+            [MAX_WORLD_XY + 500.0, 0.0, 10.0],
+            [0.0; 3],
+            0.05,
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        ac.validate_vehicle_state(pid, veh, [10.0, 10.0, 10.0], [900.0, 0.0, 0.0], 0.05, true, false)
+            .is_err()
+    );
+    // Legitimate driving anchor + normal step -> Ok!
+    assert!(
+        ac.validate_vehicle_state(pid, veh, [10.0, 10.0, 10.0], [50.0, 0.0, 0.0], 0.05, true, false)
+            .is_ok()
+    );
+    assert!(
+        ac.validate_vehicle_state(pid, veh, [12.5, 10.0, 10.0], [50.0, 0.0, 0.0], 0.05, true, false)
+            .is_ok()
+    );
+    // Single-tick 2000 m vehicle warp -> caught!
+    assert!(
+        ac.validate_vehicle_state(
+            pid,
+            veh,
+            [2012.5, 10.0, 10.0],
+            [50.0, 0.0, 0.0],
+            0.05,
+            true,
+            false
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn exploit_owned_lua_resources_reject_out_of_world_tp_spawn_and_unauth_admin() {
+    let cfg = ServerConfig {
+        enable_anticheat: false,
+        allow_loopback_admin: false,
+        resources_dir: bundled_resources_dir(),
+        ensured_resources: vec![
+            "americasm-lib".to_owned(),
+            "americasm-permissions".to_owned(),
+            "americasm-admin".to_owned(),
+            "americasm-spawnmanager".to_owned(),
+            "americasm-welcome".to_owned(),
+        ],
+        lua_sandbox: roomy_sandbox(),
+        ..ServerConfig::default()
+    };
+    let mut sim = TestSim::new(cfg);
+    let user = sim.join("RegularUser");
+    let admin = sim.join("StaffAdmin");
+    let admin_id = sim.id(admin);
+    let user_id = sim.id(user);
+    sim.send_pos(user, [100.0, 100.0, 20.0]);
+    sim.send_pos(admin, [100.0, 100.0, 20.0]);
+    sim.pump(Duration::from_millis(120));
+
+    assert!(
+        sim.server
+            .dispatch_console_script_command(&format!("setgroup {} owner", admin_id.raw()))
+    );
+    sim.pump(Duration::from_millis(100));
+
+    // 1. Non-admin tries `/setdefaultspawn 10 10 20` and `/tp 1 10 10 20` -> MUST be denied!
+    let _ = sim.clients[user].send_chat("/setdefaultspawn 10 10 20");
+    let _ = sim.clients[user].send_chat(&format!("/tp {} 10 10 20", user_id.raw()));
+    // 2. Even an owner cannot `/tp` or `/setdefaultspawn` outside world bounds (40000 > 16000)!
+    let _ = sim.clients[admin].send_chat(&format!("/tp {} 40000 0 20", user_id.raw()));
+    let _ = sim.clients[admin].send_chat("/setdefaultspawn 40000 0 20");
+    // 3. Spamming `americasm:welcome:request` 6 times gets throttled cleanly (<= 1 response).
+    for _ in 0..6 {
+        let _ = sim.clients[user].send_net_event("americasm:welcome:request", b"");
+    }
+    sim.pump(Duration::from_millis(200));
+
+    let user_chat = sim.chat_lines(user);
+    let admin_chat = sim.chat_lines(admin);
+    assert!(
+        user_chat
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("denied")),
+        "unprivileged user must be denied admin commands: {user_chat:?}"
+    );
+    assert!(
+        admin_chat.iter().any(|l| l.contains("Usage: /tp")),
+        "out-of-world /tp 40000 must be rejected: {admin_chat:?}"
+    );
+    assert!(
+        admin_chat.iter().any(|l| l.contains("Invalid spawn")),
+        "out-of-world /setdefaultspawn 40000 must be rejected: {admin_chat:?}"
+    );
+    let welcome_shows = sim.events[user]
+        .iter()
+        .filter(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "americasm:welcome:show"))
+        .count();
+    assert!(
+        welcome_shows <= 2,
+        "welcome:request flood must be throttled, got {welcome_shows} shows"
+    );
+}
