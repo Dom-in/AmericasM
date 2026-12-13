@@ -6008,7 +6008,16 @@ pub struct LandingGuard {
     pub fallback: Option<([f32; 3], f32)>,
     /// Moves to the fallback spot so far (at most [`LANDING_RISE_TRIES`]).
     pub rise_put_backs: u32,
+    /// Keep watching until this long after the start even once the player stood (the boot
+    /// spawn: the ground can give way well after the first seconds). `None`: done after
+    /// [`LANDING_SETTLE`] standing.
+    pub hold_for: Option<Duration>,
 }
+
+/// How long the boot spawn is watched. With a cold stream the collision at the default spawn
+/// was not in after the boot's 5 s wait, and the player fell through the airport within ~15 s
+/// of the world being ready (2026-12-13, three runs out of three on an RTX laptop).
+pub const SPAWN_LANDING_HOLD: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandingAction {
@@ -6031,12 +6040,30 @@ impl LandingGuard {
             put_backs: 0,
             fallback: None,
             rise_put_backs: 0,
+            hold_for: None,
+        }
+    }
+
+    /// A guard that watches the spot for the whole of `hold_for`, landed or not.
+    pub fn holding(target: [f32; 3], heading: f32, now: Instant, hold_for: Duration) -> Self {
+        Self {
+            hold_for: Some(hold_for),
+            ..Self::new(target, heading, now)
         }
     }
 
     /// One tick: the player's height and the ground the engine finds under the spot, if any.
     pub fn step(&mut self, ped_z: f32, ground_z: Option<f32>, now: Instant) -> LandingAction {
-        if now.saturating_duration_since(self.started) >= LANDING_GUARD_MAX {
+        let elapsed = now.saturating_duration_since(self.started);
+        if let Some(hold) = self.hold_for {
+            if elapsed >= hold {
+                return if self.stable_since.is_some() {
+                    LandingAction::Done
+                } else {
+                    LandingAction::GiveUp
+                };
+            }
+        } else if elapsed >= LANDING_GUARD_MAX {
             return LandingAction::GiveUp;
         }
         // Ground above the spot is a roof or a floor over it: the spot itself is the floor.
@@ -6059,7 +6086,7 @@ impl LandingGuard {
             return LandingAction::PutBack;
         }
         let since = *self.stable_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= LANDING_SETTLE {
+        if self.hold_for.is_none() && now.saturating_duration_since(since) >= LANDING_SETTLE {
             LandingAction::Done
         } else {
             LandingAction::Wait
@@ -6918,7 +6945,7 @@ pub(crate) fn read_entity_pos(entity: usize) -> Option<[f32; 3]> {
 }
 
 /// An entity's heading from its matrix, with the formula the sender uses for its own ped.
-fn read_entity_heading(entity: usize) -> Option<f32> {
+pub(crate) fn read_entity_heading(entity: usize) -> Option<f32> {
     if entity < MIN_USER_ADDR {
         return None;
     }

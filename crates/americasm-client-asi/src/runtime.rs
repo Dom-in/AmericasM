@@ -4489,6 +4489,30 @@ fn run_script_tick_inner(paused: bool) {
                     title.extended_sync.ui_frontend_active.is_some()
                 ),
             );
+            // The boot gives up waiting for collision after a few seconds; watch the spawn spot
+            // so a fall through ground that was not streamed in yet puts the player back.
+            if savefree_ready
+                && rt.landing_guard.is_none()
+                && let Some(spawn) = rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
+                && let Some(pos) = crate::world_sync::read_entity_pos(local_ped).filter(|p| {
+                    let d = [p[0] - spawn[0], p[1] - spawn[1], p[2] - spawn[2]];
+                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= 25.0
+                })
+            {
+                let heading = crate::world_sync::read_entity_heading(local_ped).unwrap_or(0.0);
+                // SAFETY: main script tick thread with a valid `title`.
+                let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
+                rt.landing_guard = Some(crate::world_sync::LandingGuard::holding(
+                    pos,
+                    heading,
+                    now,
+                    crate::world_sync::SPAWN_LANDING_HOLD,
+                ));
+                crate::diag_log::log(
+                    "spawn_landing_guard",
+                    &format!("spot=[{:.1},{:.1},{:.1}]", pos[0], pos[1], pos[2]),
+                );
+            }
             BLOCK_STORY_SCRIPTS.store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
             crate::pause_ui::sync_switches(true, &rt.config.switches);
             crate::story_purge::sync_switches(true, &rt.config.switches);
