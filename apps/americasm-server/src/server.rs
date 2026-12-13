@@ -1637,7 +1637,26 @@ fn player_state_changed(prev: &PlayerState, cur: &PlayerState) -> bool {
     let dvy = cur.vel[1] - prev.vel[1];
     let dvz = cur.vel[2] - prev.vel[2];
     if dvx * dvx + dvy * dvy + dvz * dvz > 1e-4 {
-        return true;
+        // Match RemotePlayer::cap_at_stop's resting speed. Only horizontal
+        // sensor noise at the same on-foot pose can wait for a heartbeat.
+        const REST_SPEED_SQ: f32 = 0.05 * 0.05;
+        let resting = |[x, y, z]: [f32; 3]| z == 0.0 && x * x + y * y < REST_SPEED_SQ;
+        if !resting(prev.vel)
+            || !resting(cur.vel)
+            || prev.pos != cur.pos
+            || prev.heading != cur.heading
+            || cur.seat_idx >= 0
+            || cur.veh_net_id.is_valid()
+            || cur.veh_model != 0
+            || cur.flags
+                & (player_flags::IN_VEHICLE
+                    | player_flags::DEAD
+                    | player_flags::ACTIONS
+                    | player_flags::SPRINTING)
+                != 0
+        {
+            return true;
+        }
     }
     if (cur.heading - prev.heading).abs() > 1e-3
         || cur.flags != prev.flags
@@ -16858,6 +16877,105 @@ mod tests {
                 .is_none()
         );
         assert_eq!(peer.priority, 0.5);
+    }
+
+    #[test]
+    fn idle_noise_keeps_stationary_peers_on_the_heartbeat_cadence() {
+        use crate::interest::InterestTier::Near;
+
+        // Same generator as netfeel_live, one fresh sensor reading per 25 Hz tick.
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+        let mut noise = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            0.03 * (((rng >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
+        };
+        let mut peers: Vec<_> = (25..=40_u32)
+            .map(|id| (id, None, 0, PeerDelivery::default()))
+            .collect();
+        let mut changes = 0;
+        let mut sends = 0;
+        for tick in 1..=200_u32 {
+            for (id, previous, changed_at, delivery) in &mut peers {
+                let pose = PlayerState {
+                    pos: [10.0, 0.0, 20.0],
+                    vel: [noise(), noise(), 0.0],
+                    ..PlayerState::default()
+                };
+                let relayed = resample_player_state(&pose, 40);
+                assert_eq!(relayed.pos, pose.pos);
+                let first = previous.is_none();
+                let dirty = previous
+                    .as_ref()
+                    .is_none_or(|p| player_state_changed(p, &relayed));
+                if dirty {
+                    *previous = Some(relayed);
+                    *changed_at = tick;
+                }
+                let phase = tick.wrapping_sub(41 + *id);
+                let due = delivery
+                    .priority_for_tick(first, dirty, *changed_at, None, Near, phase)
+                    .is_some();
+                if due {
+                    delivery.sent(tick);
+                }
+                if tick > 50 {
+                    changes += u32::from(dirty);
+                    sends += u32::from(due);
+                    assert_eq!(due, phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR));
+                }
+            }
+        }
+        // The six-second window crosses phase zero. Both u32::MAX and
+        // zero are heartbeat slots, giving 14 extra slots for these IDs.
+        assert_eq!((changes, sends), (0, 174));
+    }
+
+    #[test]
+    fn idle_noise_never_masks_motion_or_changes_in_player_state() {
+        let idle = PlayerState {
+            vel: [0.03, 0.03, 0.0],
+            ..PlayerState::default()
+        };
+        let noise = PlayerState {
+            vel: [-0.03, -0.03, 0.0],
+            ..idle.clone()
+        };
+        let check = |change: fn(&mut PlayerState)| {
+            let mut pose = noise.clone();
+            change(&mut pose);
+            assert!(player_state_changed(&idle, &pose), "{pose:?}");
+            assert!(player_state_changed(&pose, &idle), "{pose:?}");
+        };
+        check(|p| p.pos[0] = 0.0001);
+        check(|p| p.heading = 0.0001);
+        check(|p| p.vel[2] = 0.001);
+        check(|p| p.vel = [0.05, 0.0, 0.0]);
+        check(|p| p.vel = [3.0, 0.0, 0.0]);
+        check(|p| p.ped_model = 9);
+        check(|p| p.weapon_hash = 3);
+        check(|p| p.flags = player_flags::AIMING);
+        for flags in [
+            player_flags::JUMPING,
+            player_flags::DEAD,
+            player_flags::IN_VEHICLE,
+            player_flags::SPRINTING,
+        ] {
+            let mut busy = idle.clone();
+            busy.flags = flags;
+            assert!(player_state_changed(&idle, &busy));
+            assert!(player_state_changed(&busy, &idle));
+            let mut next = busy.clone();
+            next.vel = noise.vel;
+            assert!(player_state_changed(&busy, &next));
+        }
+        let mut seated = idle;
+        seated.seat_idx = 0;
+        seated.veh_net_id = NetEntityId(2);
+        let mut next = seated.clone();
+        next.vel = noise.vel;
+        assert!(player_state_changed(&seated, &next));
     }
 
     #[test]
