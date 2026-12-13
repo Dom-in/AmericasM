@@ -1,9 +1,9 @@
-use americasm_proto::{BagTarget, BagValue, PlayerId};
+use americasm_proto::{BagTarget, BagValue, NetEntityId, PlayerId, VehicleState};
 use americasm_resources::ResourceBundle;
 use americasm_script_lua::{LuaScriptRuntime, sandbox::LuaSandboxConfig};
 use americasm_scripting::{
-    InMemoryHostApi, OutboundEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue,
-    ServerWorldOp,
+    InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
+    ScriptValue, ServerWorldOp,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -177,6 +177,7 @@ fn an_unseated_driver_cannot_claim_a_seat_in_a_different_world() {
     else {
         panic!("no vehicle")
     };
+    accept_spawn(&rt, &host);
     let other = PlayerId(8);
     rt.sync_host_cache(
         [(DRIVER, [40.0, 12.0, 32.0]), (other, [40.0, 12.0, 32.0])].into(),
@@ -259,4 +260,331 @@ fn vehicle_announcements_only_reach_players_in_the_same_world() {
             ]
         );
     }
+}
+
+fn personal_car(
+    rt: &mut LuaScriptRuntime,
+    host: &InMemoryHostApi,
+) -> BTreeMap<String, ScriptValue> {
+    let ScriptValue::Map(rec) = rt
+        .call_export(
+            "americasm-vehicles",
+            "getPlayerVehicle",
+            vec![ScriptValue::Int(7)],
+            host,
+        )
+        .unwrap()
+    else {
+        panic!("no personal vehicle")
+    };
+    rec
+}
+
+#[test]
+fn spawning_a_personal_vehicle_does_not_seat_its_owner() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let car = personal_car(&mut rt, &host);
+    assert_eq!(car["seats"], ScriptValue::Map(BTreeMap::new()));
+    assert_ne!(
+        host.get_state_bag(BagTarget::Player(DRIVER), "vehicle:seat"),
+        Some(BagValue::Int(0))
+    );
+}
+
+#[test]
+fn a_missing_vehicle_cannot_report_success_at_its_old_spawn() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    assert!(
+        rt.dispatch_command_checked(DRIVER, false, "seat", &["1".into()], "/seat 1", &host)
+            .unwrap()
+    );
+    let events = host.drain_outbound_events();
+    assert!(events.iter().any(|e| matches!(e, OutboundEvent::Client {name,args,..}
+        if name=="cta:ui:chatMessage" && matches!(args.last(),Some(ScriptValue::Str(msg)) if msg.contains("[DENIED]")))), "{events:#?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OutboundEvent::Client {name,..}
+        if name=="cta:vehicles:seatChanged"))
+    );
+}
+
+fn accept_spawn(rt: &LuaScriptRuntime, host: &InMemoryHostApi) -> VehicleState {
+    let ops = host.drain_world_ops();
+    let [
+        ServerWorldOp::SpawnServerVehicle {
+            resource,
+            net_id,
+            pos,
+            opts,
+            ..
+        },
+    ] = ops.as_slice()
+    else {
+        panic!("no spawn queued: {ops:?}")
+    };
+    rt.track_spawned_vehicle(resource, *net_id, *pos, opts.routing_bucket);
+    VehicleState {
+        net_id: *net_id,
+        pos: *pos,
+        ..VehicleState::default()
+    }
+}
+
+fn request(
+    rt: &mut LuaScriptRuntime,
+    host: &InMemoryHostApi,
+    player: u16,
+    car: NetEntityId,
+) -> BTreeMap<String, ScriptValue> {
+    let ScriptValue::Map(out) = rt
+        .call_export(
+            "americasm-vehicles",
+            "enterSeat",
+            vec![
+                ScriptValue::Int(player.into()),
+                ScriptValue::Int(car.raw().into()),
+                ScriptValue::Int(1),
+            ],
+            host,
+        )
+        .unwrap()
+    else {
+        panic!("no decision")
+    };
+    out
+}
+
+#[test]
+fn seat_intents_use_live_coordinates_and_do_not_create_occupants() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let mut car = accept_spawn(&rt, &host);
+    let start = car.pos;
+    car.pos[0] += 60.;
+    car.owner = DRIVER;
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.sync_host_cache(
+        [
+            (DRIVER, start),
+            (PlayerId(8), car.pos),
+            (PlayerId(9), car.pos),
+        ]
+        .into(),
+        [],
+    );
+    rt.sync_routing_buckets(
+        [
+            (DRIVER, BUCKET),
+            (PlayerId(8), BUCKET),
+            (PlayerId(9), BUCKET),
+        ]
+        .into(),
+    );
+    assert_eq!(
+        request(&mut rt, &host, 7, car.net_id)["ok"],
+        ScriptValue::Bool(false)
+    );
+    let accepted = request(&mut rt, &host, 8, car.net_id);
+    assert_eq!(accepted["ok"], ScriptValue::Bool(true));
+    assert_eq!(accepted["status"], ScriptValue::Str("pending".into()));
+    assert_eq!(
+        personal_car(&mut rt, &host)["seats"],
+        ScriptValue::Map(BTreeMap::new())
+    );
+    assert_eq!(
+        request(&mut rt, &host, 9, car.net_id)["ok"],
+        ScriptValue::Bool(false)
+    );
+    assert!(
+        !host.drain_outbound_events().iter().any(
+            |e| matches!(e, OutboundEvent::Client {name,..} if name=="cta:vehicles:seatChanged")
+        )
+    );
+    rt.tick(5100, &host).unwrap();
+    assert_eq!(
+        request(&mut rt, &host, 9, car.net_id)["ok"],
+        ScriptValue::Bool(true)
+    );
+}
+
+#[test]
+fn native_seats_override_pending_intents_and_release_once() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let mut car = accept_spawn(&rt, &host);
+    let other = PlayerId(8);
+    rt.sync_host_cache([(DRIVER, car.pos), (other, car.pos)].into(), []);
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+    assert_eq!(
+        request(&mut rt, &host, 7, car.net_id)["ok"],
+        ScriptValue::Bool(true)
+    );
+    host.drain_outbound_events();
+    car.seat_occupants = vec![(1, other)];
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(other), "vehicle:seat"),
+        Some(BagValue::Int(1))
+    );
+    assert_eq!(
+        request(&mut rt, &host, 7, car.net_id)["ok"],
+        ScriptValue::Bool(false)
+    );
+    assert_eq!(
+        request(&mut rt, &host, 8, car.net_id)["status"],
+        ScriptValue::Str("occupied".into())
+    );
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.drain_outbound_events()
+            .iter()
+            .filter(
+                |e| matches!(e, OutboundEvent::Client {name,..} if name=="cta:vehicles:seatChanged")
+            )
+            .count(),
+        1
+    );
+    rt.sync_spawned_vehicles(|_| None);
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(other), "vehicle:seat"),
+        Some(BagValue::Int(-1))
+    );
+    assert_eq!(
+        request(&mut rt, &host, 8, car.net_id)["ok"],
+        ScriptValue::Bool(false)
+    );
+}
+
+#[test]
+fn seat_intents_cancel_on_world_change_death_disconnect_and_lock() {
+    for cancel in ["world", "playerDied", "playerDropped", "lock"] {
+        let (mut rt, host) = load(true);
+        run(&mut rt, &host, "veh");
+        let car = accept_spawn(&rt, &host);
+        let other = PlayerId(8);
+        rt.sync_host_cache([(DRIVER, car.pos), (other, car.pos)].into(), []);
+        rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+        assert_eq!(
+            request(&mut rt, &host, 8, car.net_id)["ok"],
+            ScriptValue::Bool(true)
+        );
+        match cancel {
+            "world" => {
+                rt.sync_spawned_vehicles(|_| Some((&car, BUCKET + 1)));
+                rt.sync_routing_buckets([(DRIVER, BUCKET + 1), (other, BUCKET + 1)].into());
+            }
+            "lock" => {
+                run(&mut rt, &host, "vlock");
+                assert_eq!(
+                    request(&mut rt, &host, 8, car.net_id)["ok"],
+                    ScriptValue::Bool(false)
+                );
+            }
+            name => rt
+                .dispatch_event(
+                    &ScriptEvent {
+                        name: name.into(),
+                        source: None,
+                        args: vec![ScriptValue::Int(8)],
+                    },
+                    &host,
+                )
+                .unwrap(),
+        }
+        rt.tick(40, &host).unwrap();
+        assert_eq!(
+            request(&mut rt, &host, 7, car.net_id)["ok"],
+            ScriptValue::Bool(true),
+            "{cancel}"
+        );
+    }
+}
+
+#[test]
+fn seat_request_obeys_a_lock_set_outside_the_resource() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let car = accept_spawn(&rt, &host);
+    let other = PlayerId(8);
+    rt.sync_host_cache(
+        [(DRIVER, car.pos), (other, car.pos)].into(),
+        [(
+            BagTarget::Entity(car.net_id),
+            "veh:locked".into(),
+            BagValue::Bool(true),
+        )],
+    );
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+    assert_eq!(
+        request(&mut rt, &host, 8, car.net_id)["ok"],
+        ScriptValue::Bool(false)
+    );
+}
+
+#[test]
+fn stale_seat_cannot_announce_a_rider_in_a_different_world() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let mut car = accept_spawn(&rt, &host);
+    let other = PlayerId(8);
+    car.seat_occupants = vec![(1, other)];
+    rt.sync_host_cache([(DRIVER, car.pos), (other, car.pos)].into(), []);
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET + 1)].into());
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.tick(40, &host).unwrap();
+    assert!(
+        !host.drain_outbound_events().iter().any(
+            |e| matches!(e, OutboundEvent::Client {name,..} if name=="cta:vehicles:seatChanged")
+        )
+    );
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(other), "vehicle:seat"),
+        Some(BagValue::Int(1))
+    );
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET + 1)].into());
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(other), "vehicle:seat"),
+        Some(BagValue::Int(-1))
+    );
+}
+
+#[test]
+fn seat_command_and_event_acknowledge_only_a_pending_request() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let car = accept_spawn(&rt, &host);
+    assert!(
+        rt.dispatch_command_checked(DRIVER, false, "seat", &["1".into()], "/seat 1", &host)
+            .unwrap()
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "cta:vehicles:enterSeat".into(),
+            source: Some(DRIVER),
+            args: vec![
+                ScriptValue::Int(car.net_id.raw().into()),
+                ScriptValue::Int(1),
+            ],
+        },
+        &host,
+    )
+    .unwrap();
+    let replies = host.drain_outbound_events();
+    assert_eq!(replies.len(), 2);
+    for event in replies {
+        let OutboundEvent::Client { name, args, .. } = event else {
+            panic!("no seat response")
+        };
+        assert_eq!(name, "cta:ui:chatMessage");
+        assert!(matches!(args.last(), Some(ScriptValue::Str(msg)) if msg.starts_with("[PENDING]")));
+    }
+    assert!(host.drain_world_ops().is_empty());
 }

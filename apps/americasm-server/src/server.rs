@@ -4942,6 +4942,8 @@ impl Server {
             .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
             .collect();
         self.resource_mgr.sync_player_healths(healths);
+        self.resource_mgr
+            .sync_spawned_vehicles(&self.entity_authority);
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr
@@ -5419,12 +5421,12 @@ impl Server {
                     }
                 }
                 ServerWorldOp::SpawnServerVehicle {
+                    resource,
                     net_id,
                     model_hash,
                     pos,
                     heading,
                     opts,
-                    ..
                 } => {
                     let flags = if opts.locked {
                         vehicle_flags::LOCKED
@@ -5440,6 +5442,14 @@ impl Server {
                         flags,
                         &mut self.next_vehicle_id,
                     ) {
+                        if actual_id == net_id {
+                            self.resource_mgr.track_spawned_vehicle(
+                                &resource,
+                                actual_id,
+                                pos,
+                                opts.routing_bucket,
+                            );
+                        }
                         let target = BagTarget::Entity(actual_id);
                         let pairs: [(&str, BagValue); 6] = [
                             ("veh:plate", BagValue::Str(opts.plate)),

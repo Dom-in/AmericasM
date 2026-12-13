@@ -614,6 +614,14 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         other => panic!("unexpected vehicle map: {other:?}"),
     };
 
+    // Mirror the host accepting /veh in this in-memory fixture.
+    rt.track_spawned_vehicle(
+        "americasm-vehicles",
+        americasm_proto::NetEntityId(u32::try_from(net_id).unwrap()),
+        [-5361.0, 3485.8, 67.15],
+        0,
+    );
+
     // Lock vehicle -> non-owner cannot enter seat 1
     assert!(
         rt.dispatch_command(p1, "vlock", &[], "/vlock", &host)

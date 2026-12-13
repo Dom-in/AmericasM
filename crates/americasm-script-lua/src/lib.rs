@@ -262,6 +262,15 @@ impl Drop for ExportDepthGuard {
 /// thread that runs the VM.
 pub type GroundProbe = Arc<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>;
 
+/// A resource may inspect only its own accepted spawns. Motion ownership
+/// can migrate independently and never implies seat occupancy.
+struct ScriptVehicle {
+    resource: Arc<str>,
+    bucket: u32,
+    pos: [f32; 3],
+    seats: Vec<(i8, PlayerId)>,
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -274,6 +283,8 @@ struct BridgeState {
     player_buckets: HashMap<PlayerId, u32>,
     /// Current owner of each server-tracked entity (net ID -> player), for `NetworkGetEntityOwner`.
     entity_owners: HashMap<u32, PlayerId>,
+    spawned_vehicles: HashMap<NetEntityId, ScriptVehicle>,
+    seat_revisions: HashMap<Arc<str>, u64>,
     local_player: Option<LocalPlayerSnapshot>,
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
@@ -338,6 +349,8 @@ impl Default for BridgeState {
             player_in_vehicle: HashSet::new(),
             player_buckets: HashMap::new(),
             entity_owners: HashMap::new(),
+            spawned_vehicles: HashMap::new(),
+            seat_revisions: HashMap::new(),
             local_player: None,
             shop_zones: Arc::from([]),
             shop_zones_version: None,
@@ -1342,7 +1355,65 @@ impl LuaScriptRuntime {
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
     pub fn sync_routing_buckets(&self, buckets: HashMap<PlayerId, u32>) {
-        self.bridge.lock_recover().player_buckets = buckets;
+        let mut br = self.bridge.lock_recover();
+        // A player can change worlds before the car or its seat list updates.
+        if !br.spawned_vehicles.is_empty() && br.player_buckets != buckets {
+            for revision in br.seat_revisions.values_mut() {
+                *revision = revision.wrapping_add(1);
+            }
+        }
+        br.player_buckets = buckets;
+    }
+
+    /// Register only after the authority accepts a script spawn at its requested ID.
+    pub fn track_spawned_vehicle(
+        &self,
+        resource: &str,
+        id: NetEntityId,
+        pos: [f32; 3],
+        bucket: u32,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        let resource = Arc::<str>::from(resource);
+        let revision = br.seat_revisions.entry(Arc::clone(&resource)).or_default();
+        *revision = revision.wrapping_add(1);
+        br.spawned_vehicles.insert(
+            id,
+            ScriptVehicle {
+                resource,
+                bucket,
+                pos,
+                seats: Vec::new(),
+            },
+        );
+    }
+
+    /// Borrow live cars during snapshot refresh. Unchanged seat lists allocate nothing.
+    pub fn sync_spawned_vehicles<'a>(
+        &self,
+        mut lookup: impl FnMut(NetEntityId) -> Option<(&'a americasm_proto::VehicleState, u32)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        let BridgeState {
+            spawned_vehicles,
+            seat_revisions,
+            ..
+        } = &mut *br;
+        spawned_vehicles.retain(|&id, cached| {
+            let current = lookup(id);
+            if let Some((car, bucket)) = current {
+                cached.pos = car.pos;
+                if cached.bucket == bucket && cached.seats == car.seat_occupants {
+                    return true;
+                }
+                cached.bucket = bucket;
+                cached.seats.clone_from(&car.seat_occupants);
+            }
+            if let Some(revision) = seat_revisions.get_mut(&cached.resource) {
+                *revision = revision.wrapping_add(1);
+            }
+            current.is_some()
+        });
     }
 
     /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
@@ -3599,6 +3670,48 @@ impl LuaScriptRuntime {
                                 .push((Arc::clone(&res), trimmed.to_owned()));
                         }
                         Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetSpawnedVehicleState",
+                    lua.create_function(move |lua, id: u32| {
+                        let br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        let Some(car) = br.spawned_vehicles.get(&NetEntityId(id)) else {
+                            return Ok(None);
+                        };
+                        if car.resource != res {
+                            return Ok(None);
+                        }
+                        let state = lua.create_table_with_capacity(0, 3)?;
+                        let pos = lua.create_table_with_capacity(0, 3)?;
+                        pos.set("x", car.pos[0])?;
+                        pos.set("y", car.pos[1])?;
+                        pos.set("z", car.pos[2])?;
+                        state.set("pos", pos)?;
+                        state.set("bucket", car.bucket)?;
+                        let seats = lua.create_table_with_capacity(0, car.seats.len())?;
+                        for &(seat, pid) in &car.seats {
+                            seats.set(seat, pid.raw())?;
+                        }
+                        state.set("seats", seats)?;
+                        Ok(Some(state))
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetVehicleSeatRevision",
+                    lua.create_function(move |_, ()| {
+                        let br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        Ok(br.seat_revisions.get(&res).copied().unwrap_or_default())
                     })?,
                 )?;
             }

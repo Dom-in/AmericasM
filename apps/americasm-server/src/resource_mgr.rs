@@ -787,6 +787,25 @@ impl ResourceManager {
         self.runtime.sync_player_healths(healths);
     }
 
+    pub(crate) fn track_spawned_vehicle(
+        &self,
+        resource: &str,
+        id: americasm_proto::NetEntityId,
+        pos: [f32; 3],
+        bucket: u32,
+    ) {
+        self.runtime
+            .track_spawned_vehicle(resource, id, pos, bucket);
+    }
+
+    pub(crate) fn sync_spawned_vehicles(
+        &self,
+        authority: &crate::entity_authority::EntityAuthority,
+    ) {
+        self.runtime
+            .sync_spawned_vehicles(|id| Some((authority.vehicle(id)?, authority.bucket_of(id))));
+    }
+
     /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
     pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
         self.runtime.sync_entity_owners(owners);
