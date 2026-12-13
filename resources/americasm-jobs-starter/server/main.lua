@@ -232,8 +232,8 @@ local function setOnDuty(playerId, desired)
         return false, "invalid player id"
     end
     local st = ensureJobState(pid)
-    if not isPlayerAlive(pid) then
-        return false, "cannot request a job vehicle while incapacitated"
+    if desired == true and not isPlayerAlive(pid) then
+        return false, "cannot go on duty while incapacitated"
     end
     local def = JobsConfig.jobs[st.job]
     if def == nil or not def.canToggleDuty then

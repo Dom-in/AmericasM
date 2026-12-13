@@ -217,6 +217,10 @@ pub const ON_FOOT_CLIMB_BUDGET_M: f32 = 10.0;
 /// Maximum plausible client-reported health before health-tamper godmode is flagged immediately.
 pub const MAX_LEGITIMATE_HEALTH: u16 = 500;
 
+/// GTA V natural health regeneration ceiling (50% of 200 HP + 50 base = 150 HP); environmental
+/// recovery up to this cap without unaccounted combat damage never counts as unauthorized heal.
+pub const NATURAL_REGEN_CAP_HP: u16 = 150;
+
 /// Leaky-bucket shot burst capacity for sustained fire-rate enforcement (absorbs 3-4 shot
 /// hitch bursts while catching repeating multi-shot burst-reset rapid-fire exploits).
 const FIRE_RATE_BURST_CAPACITY: f64 = 4.0;
@@ -261,7 +265,11 @@ struct PlayerTrack {
     /// Leaky-bucket sustained shot budget preventing 2/3-shot burst-reset rapid-fire bypasses.
     fire_rate_tokens: f64,
     expected_damage_unaccounted: u32,
-    /// Accumulated client-reported health increases without a server-authorized heal.
+    /// Server-authorized health ceiling (set on `record_authorized_heal`, lowered on
+    /// `record_expected_damage`) so stale in-flight low/0 HP packets after a respawn/heal never
+    /// count as unauthorized self-heal when the client subsequently reports the healed HP.
+    authorized_health_ceiling: Option<u16>,
+    /// Accumulated client-reported health increases beyond the authorized ceiling / natural regen.
     unauthorized_heal_accum: u32,
     last_observed_health: Option<u16>,
     /// Lowest client-reported health observed since the last server-authorized heal/respawn.
@@ -297,6 +305,7 @@ impl Default for PlayerTrack {
             rapid_fire_streak: 0,
             fire_rate_tokens: FIRE_RATE_BURST_CAPACITY,
             expected_damage_unaccounted: 0,
+            authorized_health_ceiling: None,
             unauthorized_heal_accum: 0,
             last_observed_health: None,
             min_observed_health_since_heal: None,
@@ -764,9 +773,10 @@ impl AntiCheatEngine {
         let min_interval = Duration::from_millis(min_interval_ms as u64);
         if let Some(prev) = track.last_shot_at {
             let elapsed = now.saturating_duration_since(prev);
-            // Refill leaky-bucket shot budget proportional to elapsed time since previous shot.
+            // Compute refilled leaky-bucket shot budget locally; commit ONLY when accepted
+            // alongside `last_shot_at` so rejected shots at a fixed timestamp cannot double-refill!
             let refill = (elapsed.as_secs_f64() * 1000.0) / min_interval_ms;
-            track.fire_rate_tokens = (track.fire_rate_tokens + refill).min(FIRE_RATE_BURST_CAPACITY);
+            let refilled_tokens = (track.fire_rate_tokens + refill).min(FIRE_RATE_BURST_CAPACITY);
             if elapsed < min_interval {
                 track.rapid_fire_streak = track.rapid_fire_streak.saturating_add(1);
                 if track.rapid_fire_streak >= 3 {
@@ -786,7 +796,7 @@ impl AntiCheatEngine {
             } else {
                 track.rapid_fire_streak = 0;
             }
-            if track.fire_rate_tokens < 1.0 {
+            if refilled_tokens < 1.0 {
                 return Err(AntiCheatFinding {
                     player_id,
                     rule: AntiCheatRule::FireRate,
@@ -794,12 +804,12 @@ impl AntiCheatEngine {
                     detail: format!(
                         "sustained rapid-fire burst exceeded weapon cadence (min={}ms, tokens={:.2})",
                         min_interval.as_millis(),
-                        track.fire_rate_tokens
+                        refilled_tokens
                     ),
                     snapback_pos: None,
                 });
             }
-            track.fire_rate_tokens -= 1.0;
+            track.fire_rate_tokens = refilled_tokens - 1.0;
         } else {
             track.fire_rate_tokens = (FIRE_RATE_BURST_CAPACITY - 1.0).max(0.0);
         }
@@ -824,7 +834,7 @@ impl AntiCheatEngine {
             return Err(AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::WeaponRange,
-                action: self.policy.action_for(AntiCheatRule::FireRate),
+                action: self.policy.action_for(AntiCheatRule::WeaponRange),
                 detail: format!(
                     "impossible weapon damage {:.1} (max {:.1})",
                     reported_damage, max_weapon_damage
@@ -942,12 +952,18 @@ impl AntiCheatEngine {
         track.expected_damage_unaccounted = track
             .expected_damage_unaccounted
             .saturating_add(u32::from(damage));
+        if let Some(ceil) = track.authorized_health_ceiling {
+            track.authorized_health_ceiling = Some(ceil.saturating_sub(damage));
+        } else if let Some(last_hp) = track.last_observed_health {
+            track.authorized_health_ceiling = Some(last_hp.saturating_sub(damage));
+        }
     }
 
     /// Records a server-authorized heal, revive, or health reset so subsequent legitimate
     /// damage is measured cleanly from `new_health`.
     pub fn record_authorized_heal(&mut self, player_id: PlayerId, new_health: u16) {
         let track = self.players.entry(player_id).or_default();
+        track.authorized_health_ceiling = Some(new_health);
         track.min_observed_health_since_heal = Some(new_health);
         track.last_observed_health = Some(new_health);
         track.expected_damage_unaccounted = 0;
@@ -959,7 +975,9 @@ impl AntiCheatEngine {
     ///
     /// Tracks `min_observed_health_since_heal` so a cheater oscillating reported HP
     /// (`200 -> 100 -> 200 -> 100`) without a server-authorized heal cannot drain
-    /// `expected_damage_unaccounted`.
+    /// `expected_damage_unaccounted`, while honoring `authorized_health_ceiling` (for stale
+    /// in-flight low/0 HP packets after a server respawn/heal) and GTA V natural regeneration
+    /// up to [`NATURAL_REGEN_CAP_HP`] when no combat damage is unaccounted.
     pub fn report_observed_health(
         &mut self,
         player_id: PlayerId,
@@ -981,9 +999,28 @@ impl AntiCheatEngine {
         if let Some(prev_hp) = track.last_observed_health
             && observed_health > prev_hp
         {
-            track.unauthorized_heal_accum = track
-                .unauthorized_heal_accum
-                .saturating_add(u32::from(observed_health - prev_hp));
+            let natural_regen =
+                track.expected_damage_unaccounted == 0 && observed_health <= NATURAL_REGEN_CAP_HP;
+            let authorized_ceiling = track.authorized_health_ceiling.unwrap_or(0);
+            if !natural_regen {
+                let baseline = prev_hp.max(authorized_ceiling);
+                if observed_health > baseline {
+                    track.unauthorized_heal_accum = track
+                        .unauthorized_heal_accum
+                        .saturating_add(u32::from(observed_health - baseline));
+                }
+            }
+            // If an in-flight stale low/0 HP packet landed right after `record_authorized_heal`,
+            // re-sync `min_observed_health_since_heal` when the client converges back up to the
+            // authorized ceiling (only while no combat damage is unaccounted).
+            if track.expected_damage_unaccounted == 0
+                && observed_health <= authorized_ceiling
+                && track
+                    .min_observed_health_since_heal
+                    .is_some_and(|m| observed_health > m)
+            {
+                track.min_observed_health_since_heal = Some(observed_health);
+            }
         }
         if let Some(min_hp) = track.min_observed_health_since_heal {
             if observed_health < min_hp {

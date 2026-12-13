@@ -865,7 +865,14 @@ fn exploit_weapon_damage_multiplier_and_vehicle_warp_hijack_are_caught() {
     // Weapon damage multiplier cheats (e.g. 5x damage, NaN, negative).
     assert!(ac.validate_weapon_damage(pid, 35.0, 35.0).is_ok());
     assert!(ac.validate_weapon_damage(pid, 36.0, 35.0).is_ok()); // within 5% tolerance
-    assert!(ac.validate_weapon_damage(pid, 200.0, 35.0).is_err());
+    let dmg_err = ac
+        .validate_weapon_damage(pid, 200.0, 35.0)
+        .expect_err("5x damage must be rejected");
+    assert_eq!(dmg_err.rule, AntiCheatRule::WeaponRange);
+    assert_eq!(
+        dmg_err.action,
+        ac.policy().action_for(AntiCheatRule::WeaponRange)
+    );
     assert!(ac.validate_weapon_damage(pid, -10.0, 35.0).is_err());
     assert!(ac.validate_weapon_damage(pid, f32::NAN, 35.0).is_err());
     assert!(ac.validate_weapon_damage(pid, f32::INFINITY, 35.0).is_err());
@@ -987,4 +994,92 @@ fn exploit_owned_lua_resources_reject_out_of_world_tp_spawn_and_unauth_admin() {
         welcome_shows <= 2,
         "welcome:request flood must be throttled, got {welcome_shows} shows"
     );
+}
+
+#[test]
+fn regression_respawn_and_heal_in_flight_stale_hp_and_natural_regen_zero_fp() {
+    let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+        godmode: AntiCheatAction::Ban,
+        godmode_damage_threshold: 150,
+        ..Default::default()
+    });
+
+    // (a) ServerRespawn calls record_authorized_heal(pid, 200), then 3 stale in-flight DEAD (0 HP)
+    //     packets arrive during RTT before the client's post-respawn 200 HP arrives -> 0% FP!
+    let respawner = PlayerId(50);
+    assert!(ac.report_observed_health(respawner, 0).is_ok());
+    ac.record_authorized_heal(respawner, 200);
+    for _ in 0..3 {
+        assert!(
+            ac.report_observed_health(respawner, 0).is_ok(),
+            "stale in-flight DEAD packet after respawn must not flag godmode"
+        );
+    }
+    assert!(
+        ac.report_observed_health(respawner, 200).is_ok(),
+        "post-respawn convergence back to authorized 200 HP must NOT trigger godmode"
+    );
+    // Subsequent real combat damage after respawn is still cleanly accounted for!
+    ac.record_expected_damage(respawner, 160);
+    assert!(
+        ac.report_observed_health(respawner, 40).is_ok(),
+        "legitimate post-respawn damage drop 200 -> 40 must be credited cleanly"
+    );
+
+    // (b) Medkit / SetPlayerHealth(200) followed by stale in-flight 40 HP then 200 HP -> 0% FP!
+    let medkit_user = PlayerId(51);
+    assert!(ac.report_observed_health(medkit_user, 40).is_ok());
+    ac.record_authorized_heal(medkit_user, 200);
+    assert!(ac.report_observed_health(medkit_user, 40).is_ok());
+    assert!(
+        ac.report_observed_health(medkit_user, 200).is_ok(),
+        "in-flight low-HP packet after authorized heal must NOT trigger godmode"
+    );
+
+    // (c) Repeated environmental car-crash damage + GTA V natural regeneration to 150 HP -> 0% FP!
+    let driver = PlayerId(52);
+    assert!(ac.report_observed_health(driver, 200).is_ok());
+    for _ in 0..10 {
+        assert!(ac.report_observed_health(driver, 80).is_ok());
+        assert!(
+            ac.report_observed_health(driver, 150).is_ok(),
+            "GTA V natural regeneration <= 150 HP without unaccounted combat damage must never flag"
+        );
+    }
+}
+
+#[test]
+fn exploit_rejected_weapon_shots_cannot_double_refill_fire_rate_tokens() {
+    let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+        fire_rate: AntiCheatAction::Kick,
+        ..Default::default()
+    });
+    let pid = PlayerId(53);
+    let t0 = Instant::now();
+    // Min fire interval = 200 ms -> effective min_interval = 170 ms.
+    // Spend initial 4.0-token burst via 3-shot burst + pause + 2 shots so tokens drop < 1.0.
+    for s in 0..3u64 {
+        assert!(
+            ac.validate_weapon_shot(pid, 200, 120.0, 20.0, t0 + Duration::from_millis(s))
+                .is_ok()
+        );
+    }
+    let t_b2 = t0 + Duration::from_millis(200);
+    assert!(ac.validate_weapon_shot(pid, 200, 120.0, 20.0, t_b2).is_ok());
+    assert!(
+        ac.validate_weapon_shot(pid, 200, 120.0, 20.0, t_b2 + Duration::from_millis(1))
+            .is_ok()
+    );
+    // Now tokens are ~0.18 (< 1.0) and last_shot_at = t_b2 + 1ms.
+    // EXPLOIT: spam 20 rejected shots at t_b2 + 50ms. Previously each rejected shot added
+    // +49/170 = +0.29 tokens in-place without updating last_shot_at, minting tokens out of thin air!
+    let t_spam = t_b2 + Duration::from_millis(50);
+    for attempt in 0..20 {
+        let err = ac
+            .validate_weapon_shot(pid, 200, 120.0, 20.0, t_spam)
+            .expect_err(&format!(
+                "rejected shot #{attempt} at fixed timestamp must NEVER inflate tokens to pass"
+            ));
+        assert_eq!(err.rule, AntiCheatRule::FireRate);
+    }
 }
