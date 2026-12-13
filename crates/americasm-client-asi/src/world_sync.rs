@@ -10489,15 +10489,100 @@ pub unsafe fn engine_owned_weapons(
     out
 }
 
-/// Whether the local player may hold `item`: empty hands, a handheld item (rod, binoculars,
-/// flashlight), or a weapon the server gave this session. Anything else came with the body (a
-/// game character's own loadout: 1.2.0 police and gang models started with a rifle or pistol).
+/// Whether the local player may hold `item`: unarmed (`0` / `weapon_unarmed`), or a weapon/gadget
+/// explicitly granted this session (`combat:give_weapon`, `admin:giveweapon`, `combat:sync_loadout`,
+/// or `/gadget`). Anything else came baked into the ped archetype (`default_loadout = 1`) and must
+/// be hidden from Tab, stripped to 0 ammo, and holstered (`WPN-01`/`WPN-02`).
 pub fn weapon_allowed(item: u32, granted: &std::collections::HashSet<u32>) -> bool {
-    use americasm_proto::game_weapons::{game_item_for, is_handheld_item};
-    item == 0
-        || is_handheld_item(item)
+    use americasm_proto::game_weapons::{game_item_for, is_unarmed};
+    is_unarmed(item)
         || granted.contains(&item)
         || granted.iter().any(|&g| game_item_for(g) == item)
+}
+
+/// Clean uppercase display name for the top-right Weapon & Ammo HUD (`HUD-AMMO-01`), sourced
+/// from `docs/game/weapons.md` (`b99f876b` weapon metadata) with `WeaponGroup` fallback.
+pub fn weapon_hud_display_name(hash: u32) -> &'static str {
+    use americasm_proto::game_weapons::{WeaponGroup, game_item_for, weapon_group};
+    let spec = game_item_for(hash);
+    match spec {
+        // Pistols
+        0x29EB_8AE0 => "KALINGA .50",
+        0xA0F6_D6A7 => "NIPPER .38",
+        0x362C_337E => "GIRARDI ES9",
+        0xB46F_4EFE => "GIRARDI ES18",
+        0x5875_B5DC => "KLOSE K17",
+        0x58A6_DAA2 => "KLOSE K17 MCD",
+        0x6370_1876 => "DUKE 1922",
+        0x9FCA_D864 => "SCHLAMM DRX",
+        0xCECD_88AB => "ARRAS FLASHER",
+        // Revolvers
+        0xB094_2FB7 => "HAWK & LITTLE .38",
+        0x40C2_BFB8 => "WORTHAM WCR1",
+        0xA96D_4140 => "SCORPIO AKULUS",
+        0x796A_1F2A => "H&L MORGAN",
+        0x6390_0E61 => "MUSTANG .357",
+        // SMGs
+        0x78F7_8BAD => "ADB PD-90",
+        0x42A2_194A => "SCHLAMM DW-9",
+        0x9B87_7501 => "VOM FEUER VF5",
+        0xEDDA_1BF8 => "VOM FEUER VF5C",
+        0x5EA6_E528 => "BZI VATRA",
+        0x817F_229B => "ZHANG WU TYPE 9",
+        0x241C_85A2 => "WORTHAM W-10",
+        0x3B20_9582 => "DEEVER TECH DSG",
+        // Rifles
+        0x5DD5_E66D => "KOZLOV KZ-59",
+        0x01B4_2DD9 => "KOZLOV HIND",
+        0xD20C_3144 => "ADB FRA",
+        0x1CDD_313E => "HEATHEN",
+        0x298D_4E30 => "DUKE 556",
+        0xB371_B958 => "VOM FEUER VF-G1",
+        0xE685_E32F => "MEDIATOR",
+        0x7708_0F3E => "WORTHAM W-14",
+        0xCF33_9C0D => "M306 TMR",
+        0xACBF_3E81 => "M306",
+        0x5694_B416 => "WORTHAM W-22",
+        // Shotguns
+        0x8A47_693C => "COMSHOT 12",
+        0x6231_5124 => "KVGA-12",
+        0xA4C5_1AAE => "SUPER400",
+        0x6EE1_85AC => "LONGSHOT",
+        0xDD26_FA33 => "SHORTSTRAW",
+        0xF238_661C => "MORELAND 850",
+        0x73C0_E6BD => "GORSE 425",
+        0x3A7F_4DE1 => "DRIFTER",
+        0xF6A4_9C8C => "HOBO",
+        0x2E40_179C => "AZ1200",
+        0x218C_BD7D => "VERRO",
+        // Snipers
+        0x13A8_DC79 => "LAIRD 350",
+        0xF6F0_83A9 => "FAIRVIEW FF-50",
+        0xC4E9_D4ED => "SMS-01",
+        0x3DB0_3763 => "SM-69",
+        0x2F82_4957 => "FAIRVIEW FF-SR",
+        // Heavy & Launchers & Special
+        0xD188_2243 => "ADB M350",
+        0xF2FB_85F4 => "GOODWIN LMG 6",
+        0x9A60_5B86 => "BOOMER",
+        0x7115_D13A => "GLR40",
+        0x1FEF_3CBD | 0x5DDF_8E20 => "HAUNERS H-AT",
+        0x9C77_67FE => "BULLHEAD",
+        0xF591_E1D5 => "COIL SHOCKER",
+        _ => match weapon_group(spec).or_else(|| weapon_group(hash)) {
+            Some(WeaponGroup::Pistol) => "PISTOL",
+            Some(WeaponGroup::Revolver) => "REVOLVER",
+            Some(WeaponGroup::Smg) => "SMG",
+            Some(WeaponGroup::Rifle) => "RIFLE",
+            Some(WeaponGroup::Shotgun) => "SHOTGUN",
+            Some(WeaponGroup::Sniper) => "SNIPER",
+            Some(WeaponGroup::Heavy) => "HEAVY",
+            Some(WeaponGroup::Launcher) => "LAUNCHER",
+            Some(WeaponGroup::StunGun) => "STUN GUN",
+            Some(WeaponGroup::Thrown) => "THROWN",
+            _ => "WEAPON",
+        },
+    }
 }
 
 /// Length of the game's give-item request (`ScriptGiveReq`).
@@ -11512,6 +11597,91 @@ pub unsafe fn engine_fire_cosmetic_shot(
     let fire: FireFn = unsafe { std::mem::transmute(base + fire_rva) };
     let fired = unsafe { fire(weapon as *mut u8, params.as_ptr(), std::ptr::null_mut(), 0) };
     Some(fired != 0)
+}
+
+/// Resolves the live equipped `CWeapon*` in `ped_handle`'s active hand slots (`0..=1`).
+///
+/// # Safety
+/// Main script tick thread only, with a valid mapped `base` and live `ped_handle`.
+unsafe fn resolve_active_cweapon(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_handle: u32,
+) -> Option<usize> {
+    let (Some(mgr_rva), Some(get_rva)) = (cv.ped_weapon_manager_get, cv.weapon_manager_get_weapon)
+    else {
+        return None;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return None;
+    }
+    type GetManagerFn = unsafe extern "C" fn(u32) -> *mut u8;
+    type GetWeaponFn = unsafe extern "C" fn(*mut u8, u32) -> *mut u8;
+    let get_manager: GetManagerFn = unsafe { std::mem::transmute(base + mgr_rva) };
+    let manager = untag_ptr(unsafe { get_manager(ped_handle) } as u64);
+    if !is_plausible_user_ptr(manager) {
+        return None;
+    }
+    let get_weapon: GetWeaponFn = unsafe { std::mem::transmute(base + get_rva) };
+    let slots = (manager + WEAPON_MANAGER_SLOTS_OFF) as *mut u8;
+    [0u32, 1]
+        .into_iter()
+        .map(|hand| untag_ptr(unsafe { get_weapon(slots, hand) } as u64))
+        .find(|&w| is_plausible_user_ptr(w))
+}
+
+/// Reads rounds remaining in a live `CWeapon*` clip (`*(i32*)(*(u64*)(w + 0x328) + 20 * idx + 12)`
+/// with `idx = *(u32*)(w + 0x338) < *(u16*)(w + 0x330)`).
+pub fn read_cweapon_clip_ammo(weapon: usize) -> Option<i32> {
+    if !is_plausible_user_ptr(weapon) {
+        return None;
+    }
+    let idx = read_u32_safe(weapon + 0x338)? as usize;
+    let count = usize::from(read_u16_safe(weapon + 0x330)?);
+    if idx >= count {
+        return None;
+    }
+    let records = untag_ptr(read_u64_safe(weapon + 0x328)?);
+    if !is_plausible_user_ptr(records) {
+        return None;
+    }
+    let raw = read_u32_safe(records + 20 * idx + 12)? as i32;
+    (raw >= 0).then_some(raw)
+}
+
+/// Reads the live clip round count of `ped_handle`'s equipped `CWeapon*` (`HUD-AMMO-01`).
+///
+/// # Safety
+/// Main script tick thread only, with a valid live `ped_handle`.
+pub unsafe fn engine_read_active_weapon_clip_ammo(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_handle: u32,
+) -> Option<i32> {
+    let weapon = unsafe { resolve_active_cweapon(base, cv, ped_handle) }?;
+    read_cweapon_clip_ammo(weapon)
+}
+
+/// Zeroes clip ammo on `ped_handle`'s active `CWeapon*` so an ungranted archetype firearm cannot
+/// fire before the holster completes (`WPN-01`).
+///
+/// # Safety
+/// Main script tick thread only, with a valid live `ped_handle`.
+pub unsafe fn engine_strip_active_weapon_clip(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_handle: u32,
+) -> bool {
+    let Some(rva) = cv.weapon_set_clip_ammo else {
+        return false;
+    };
+    let Some(weapon) = (unsafe { resolve_active_cweapon(base, cv, ped_handle) }) else {
+        return false;
+    };
+    type SetClipFn = unsafe extern "C" fn(*mut u8, i32, i32);
+    let set_clip: SetClipFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe { set_clip(weapon as *mut u8, 0, -1) };
+    true
 }
 
 /// Runs the engine's own revive on `ped` (health refilled, dead bits cleared, default task
@@ -12636,13 +12806,32 @@ mod layout_tests {
     #[test]
     fn only_granted_weapons_are_allowed() {
         let mut granted = std::collections::HashSet::new();
-        // A game character's own rifle, and the binoculars nobody gave.
+        // A game character's own rifle and archetype binoculars/flashlight are rejected until granted (WPN-02).
         assert!(!weapon_allowed(0x298D_4E30, &granted));
         assert!(weapon_allowed(0, &granted));
-        assert!(weapon_allowed(0xA120_AF7B, &granted));
+        assert!(weapon_allowed(0xA271_9263, &granted)); // weapon_unarmed
+        assert!(
+            !weapon_allowed(0xA120_AF7B, &granted),
+            "WPN-02: ungranted archetype binoculars must NOT pass weapon_allowed"
+        );
+        assert!(
+            !weapon_allowed(0xEBA4_BBDE, &granted),
+            "WPN-02: ungranted archetype flashlight must NOT pass weapon_allowed"
+        );
         granted.insert(0x298D_4E30);
+        granted.insert(0xA120_AF7B);
         assert!(weapon_allowed(0x298D_4E30, &granted));
+        assert!(weapon_allowed(0xA120_AF7B, &granted));
         assert!(!weapon_allowed(0xA0F6_D6A7, &granted));
+    }
+
+    #[test]
+    fn hud_ammo_display_name_maps_known_specs_and_groups() {
+        assert_eq!(weapon_hud_display_name(0x29EB_8AE0), "KALINGA .50");
+        assert_eq!(weapon_hud_display_name(0x298D_4E30), "DUKE 556");
+        assert_eq!(weapon_hud_display_name(0xF238_661C), "MORELAND 850");
+        // FiveM alias resolves via game_item_for to the real spec name.
+        assert_eq!(weapon_hud_display_name(0x1B06_D571), "KALINGA .50");
     }
 
     use super::*;

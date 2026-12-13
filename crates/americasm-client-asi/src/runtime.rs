@@ -1841,9 +1841,14 @@ pub struct AsiRuntime {
     /// were last read.
     owned_weapons: Vec<americasm_scripting::OwnedWeapon>,
     /// Weapons the server gave the local player this session (`combat:give_weapon`,
-    /// `admin:giveweapon`). Others the body owns (a game character's own loadout) are hidden from
-    /// the wheel and put away when drawn.
+    /// `admin:giveweapon`, `combat:sync_loadout`, `/gadget`). Others the body owns (a game
+    /// character's own loadout) are stripped, hidden from the wheel, and put away when drawn.
     granted_weapons: std::collections::HashSet<u32>,
+    /// True after spawn, ped recreation/model swap, or `combat:sync_loadout`: the next tick
+    /// strips ungranted archetype weapons to 0 ammo and re-stows missing `granted_weapons` (`WPN-01`/`WPN-03`).
+    pending_body_loadout_sync: bool,
+    /// Per-weapon total ammo ledger keyed by `game_item_for(hash)` for top-right reserve ammo display (`HUD-AMMO-01`).
+    weapon_ammo_ledger: HashMap<u32, i32>,
     /// The item last put away for not being granted (logged once per item).
     unowned_holstered: u32,
     held_weapon: u32,
@@ -2564,6 +2569,7 @@ impl AsiRuntime {
         }
         let removed = |id| game_item_for(id) == item;
         self.owned_weapons.retain(|entry| !removed(entry.hash));
+        self.weapon_ammo_ledger.remove(&item);
         self.owned_weapons_read_at = None;
         if self
             .local_weapon_check
@@ -2589,7 +2595,57 @@ impl AsiRuntime {
         self.held_weapon = 0;
         self.unowned_holstered = 0;
         self.owned_weapons_read_at = None;
+        self.pending_body_loadout_sync = true;
         crate::world_sync::set_local_gadget(0);
+    }
+
+    /// Atomically replaces `granted_weapons` from the server's `combat:sync_loadout` snapshot,
+    /// clears stale weapon cache, arms native body disarm + re-stow, and holsters if the currently
+    /// held weapon is no longer authorized (`WPN-03`).
+    fn apply_server_loadout_sync(&mut self, payload: &[u8]) {
+        use americasm_proto::game_weapons::{game_item_for, is_handheld_item, is_unarmed};
+        let Ok(args) = decode_script_args(payload) else {
+            return;
+        };
+        let mut next_granted = std::collections::HashSet::new();
+        for arg in args {
+            if let ScriptValue::Int(raw) = arg {
+                let hash = raw as u32;
+                if !is_unarmed(hash) {
+                    next_granted.insert(hash);
+                }
+            }
+        }
+        self.granted_weapons = next_granted;
+        let granted = &self.granted_weapons;
+        self.owned_weapons
+            .retain(|entry| crate::world_sync::weapon_allowed(entry.hash, granted));
+        self.weapon_ammo_ledger
+            .retain(|&item, _| crate::world_sync::weapon_allowed(item, granted));
+        for &g in granted {
+            let item = game_item_for(g);
+            if !is_handheld_item(item) {
+                self.weapon_ammo_ledger
+                    .entry(item)
+                    .or_insert(LOCAL_WEAPON_DEFAULT_AMMO);
+            }
+        }
+        self.owned_weapons_read_at = None;
+        self.pending_body_loadout_sync = true;
+        if self
+            .pending_local_weapon
+            .is_some_and(|w| !crate::world_sync::weapon_allowed(w, granted))
+        {
+            self.pending_local_weapon = Some(0);
+        }
+        if !crate::world_sync::weapon_allowed(self.held_weapon, granted) {
+            self.held_weapon = 0;
+            self.pending_local_weapon.get_or_insert(0);
+        }
+        let cur_gadget = crate::world_sync::local_gadget();
+        if cur_gadget != 0 && !crate::world_sync::weapon_allowed(cur_gadget, granted) {
+            crate::world_sync::set_local_gadget(0);
+        }
     }
 
     fn clear_session_intents(&mut self) {
@@ -2600,6 +2656,8 @@ impl AsiRuntime {
         self.pending_local_weapon = None;
         self.local_weapon_ammo = LOCAL_WEAPON_DEFAULT_AMMO;
         self.granted_weapons.clear();
+        self.weapon_ammo_ledger.clear();
+        self.pending_body_loadout_sync = false;
         self.hook_fired_weapons.clear();
         self.local_shot_seq = 0;
         self.last_local_shot_at = None;
@@ -2729,6 +2787,8 @@ impl AsiRuntime {
             local_item_try: None,
             owned_weapons: Vec::new(),
             granted_weapons: std::collections::HashSet::new(),
+            pending_body_loadout_sync: false,
+            weapon_ammo_ledger: HashMap::new(),
             unowned_holstered: 0,
             held_weapon: 0,
             owned_weapons_read_at: None,
@@ -4893,7 +4953,13 @@ fn send_chat_line(rt: &mut AsiRuntime, text: &str, may_queue: bool) {
         .unwrap_or((trimmed, ""));
     if cmd.eq_ignore_ascii_case("/gadget") {
         match crate::overlay_ui::parse_gadget_arg(rest) {
-            Some(item) => rt.pending_local_weapon = Some(item),
+            Some(item) => {
+                if item != 0 {
+                    rt.granted_weapons.insert(item);
+                    rt.owned_weapons_read_at = None;
+                }
+                rt.pending_local_weapon = Some(item);
+            }
             None => crate::overlay_d3d12::push_console_log(
                 "USAGE: /gadget rod|binoculars|flashlight|off".to_owned(),
             ),
@@ -5150,8 +5216,9 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     if let Ok(args) = decode_script_args(&payload)
                         && let Some(ScriptValue::Int(hash)) = args.first()
                     {
-                        rt.pending_local_weapon = Some(*hash as u32);
-                        rt.granted_weapons.insert(*hash as u32);
+                        let h = *hash as u32;
+                        rt.pending_local_weapon = Some(h);
+                        rt.granted_weapons.insert(h);
                         rt.owned_weapons_read_at = None;
                         rt.local_weapon_ammo = match args.get(1) {
                             Some(ScriptValue::Int(ammo)) if *ammo > 0 => i32::try_from(*ammo)
@@ -5159,6 +5226,10 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                                 .min(LOCAL_WEAPON_MAX_AMMO),
                             _ => LOCAL_WEAPON_DEFAULT_AMMO,
                         };
+                        let item = americasm_proto::game_weapons::game_item_for(h);
+                        if !americasm_proto::game_weapons::is_handheld_item(item) {
+                            rt.weapon_ammo_ledger.insert(item, rt.local_weapon_ammo);
+                        }
                     }
                 } else if sender_id == PlayerId::SERVER && name == "admin:giveweapon" {
                     // Console `giveweapon` sends `{"weapon_hash":N}` instead of script args.
@@ -5166,7 +5237,15 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         rt.pending_local_weapon = Some(hash);
                         rt.granted_weapons.insert(hash);
                         rt.owned_weapons_read_at = None;
+                        let item = americasm_proto::game_weapons::game_item_for(hash);
+                        if !americasm_proto::game_weapons::is_handheld_item(item) {
+                            rt.weapon_ammo_ledger
+                                .insert(item, LOCAL_WEAPON_DEFAULT_AMMO);
+                        }
                     }
+                } else if sender_id == PlayerId::SERVER && name == "combat:sync_loadout" {
+                    rt.apply_server_loadout_sync(&payload);
+                    continue;
                 } else if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
                     if let Some(res_name) = parse_resource_event_name(&payload) {
                         rt.transport.remove_authenticated_manifest(&res_name);
@@ -5312,6 +5391,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.character_locked = res.locked;
                 if res.accepted && res.locked {
                     rt.pending_open_creator = false;
+                    rt.pending_body_loadout_sync = true;
                     crate::overlay_d3d12::notify_character_ready();
                     if let Some(app) = res.appearance {
                         let full_name = format!("{} {}", app.first_name, app.last_name)
@@ -5788,6 +5868,7 @@ fn run_script_tick_inner(paused: bool) {
         };
         if ready_now {
             rt.world_ready = true;
+            rt.pending_body_loadout_sync = true;
             if rt.transport.status() == ConnectionStatus::Connected {
                 crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
             }
@@ -6800,6 +6881,91 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
         }
+        // WPN-01/WPN-03: After spawn, ped recreation/model swap, or `combat:sync_loadout`,
+        // strip any baked-in archetype guns (`default_loadout = 1`) to 0 ammo, holster if an
+        // ungranted weapon is in hand, and re-stow missing server-granted weapons onto the body.
+        if rt.pending_body_loadout_sync
+            && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
+        {
+            rt.pending_body_loadout_sync = false;
+            let (base, cv) = (title.base, &title.combat_veh_sync);
+            let body_items = unsafe { crate::world_sync::engine_owned_weapons(base, cv, local_ped) };
+            let mut stripped = 0usize;
+            for w in &body_items {
+                if !crate::world_sync::weapon_allowed(w.hash, &rt.granted_weapons) {
+                    let _ = unsafe {
+                        crate::world_sync::engine_give_item(base, cv, local_ped, w.hash, 0, false)
+                    };
+                    stripped += 1;
+                }
+            }
+            let held_now = unsafe { engine_read_ped_weapon_hash(base, cv, handle) };
+            if !crate::world_sync::weapon_allowed(held_now, &rt.granted_weapons) {
+                let _ = unsafe {
+                    crate::world_sync::engine_strip_active_weapon_clip(base, cv, handle)
+                };
+                let _ = unsafe { engine_equip_ped_weapon(base, cv, local_ped, 0) };
+                rt.held_weapon = 0;
+            }
+            let mut restowed = 0usize;
+            let mut seen_items = std::collections::HashSet::new();
+            for &grant in &rt.granted_weapons {
+                let item = americasm_proto::game_weapons::game_item_for(grant);
+                if americasm_proto::game_weapons::is_unarmed(item) || !seen_items.insert(item) {
+                    continue;
+                }
+                let already_on_body = body_items
+                    .iter()
+                    .any(|w| americasm_proto::game_weapons::game_item_for(w.hash) == item);
+                if !already_on_body {
+                    let ammo = if americasm_proto::game_weapons::is_handheld_item(item) {
+                        crate::world_sync::GIVE_AMMO_NONE
+                    } else {
+                        rt.weapon_ammo_ledger
+                            .get(&item)
+                            .copied()
+                            .unwrap_or(rt.local_weapon_ammo)
+                    };
+                    let _ = unsafe {
+                        crate::world_sync::engine_give_item(base, cv, local_ped, item, ammo, false)
+                    };
+                    restowed += 1;
+                }
+            }
+            if stripped > 0 || restowed > 0 {
+                crate::diag_log::log(
+                    "body_loadout_sync",
+                    &format!(
+                        "stripped={stripped} restowed={restowed} granted={}",
+                        rt.granted_weapons.len()
+                    ),
+                );
+            }
+            rt.owned_weapons_read_at = None;
+        }
+        // WPN-01: Every-tick unowned weapon guard (do not wait up to 400 ms for the wheel poll).
+        if let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF) {
+            let live_held = unsafe {
+                engine_read_ped_weapon_hash(title.base, &title.combat_veh_sync, handle)
+            };
+            if !crate::world_sync::weapon_allowed(live_held, &rt.granted_weapons) {
+                let _ = unsafe {
+                    crate::world_sync::engine_strip_active_weapon_clip(
+                        title.base,
+                        &title.combat_veh_sync,
+                        handle,
+                    )
+                };
+                rt.pending_local_weapon.get_or_insert(0);
+                if rt.unowned_holstered != live_held {
+                    rt.unowned_holstered = live_held;
+                    crate::diag_log::log(
+                        "unowned_weapon_holstered",
+                        &format!("item=0x{live_held:08x}"),
+                    );
+                }
+            }
+        }
         // The weapon wheel's list and the item in the hands, a few times a second.
         if rt
             .owned_weapons_read_at
@@ -7597,6 +7763,10 @@ fn run_script_tick_inner(paused: bool) {
         // Guns fire through the engine's fire call (hooked); fists and melee weapons do not, so
         // a weapon goes the click way until the hook has seen it fire.
         let held = normalize_weapon_hash(lp.weapon_hash);
+        // WPN-01: Never transmit shots or consume ammo for ungranted archetype weapons.
+        if !crate::world_sync::weapon_allowed(held, &rt.granted_weapons) {
+            rt.prev_fire_key_down = false;
+        } else {
         // A firearm with the hook in: only the engine's own fire is a shot. A click it did not
         // fire on (gun not raised, reloading, empty) hit the other player for real (12:15Z).
         let hook_knows_weapon = rt.weapon_fire_hook.is_some()
@@ -7626,6 +7796,12 @@ fn run_script_tick_inner(paused: bool) {
                 false
             };
         if hooked_shots > 0 || fallback_fire {
+            if hooked_shots > 0 {
+                let item = americasm_proto::game_weapons::game_item_for(held);
+                if let Some(total) = rt.weapon_ammo_ledger.get_mut(&item) {
+                    *total = total.saturating_sub(i32::try_from(hooked_shots).unwrap_or(1));
+                }
+            }
             rt.last_local_shot_at = Some(now);
             rt.local_shot_seq = rt.local_shot_seq.wrapping_add(1).max(1);
             let weapon_hash = normalize_weapon_hash(lp.weapon_hash);
@@ -7689,6 +7865,7 @@ fn run_script_tick_inner(paused: bool) {
                 headshot,
             };
             let _ = rt.transport.send_weapon_fire(&fire_ev);
+        }
         }
     }
 
@@ -8190,6 +8367,23 @@ fn run_script_tick_inner(paused: bool) {
                     &rt_ref.scratch_remote_peds,
                     &rt_ref.scratch_remote_vehs,
                 );
+                let live_held_hash = normalize_weapon_hash(lp.weapon_hash);
+                let live_clip = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).and_then(|handle| {
+                    unsafe {
+                        crate::world_sync::engine_read_active_weapon_clip_ammo(
+                            title.base,
+                            &title.combat_veh_sync,
+                            handle,
+                        )
+                    }
+                });
+                let (held_weapon_name, held_weapon_clip, held_weapon_reserve) =
+                    format_hud_weapon_ammo(
+                        live_held_hash,
+                        live_clip,
+                        &rt_ref.granted_weapons,
+                        &rt_ref.weapon_ammo_ledger,
+                    );
                 pending_hud = Some(InWorldHudSnapshot {
                     connection_status: sum.status.as_str().to_owned(),
                     server_name: sum.server_name,
@@ -8227,6 +8421,9 @@ fn run_script_tick_inner(paused: bool) {
                     voice_range: rt_ref.voice_range,
                     local_health: Some(rt_ref.local_health_server),
                     local_armor: rt_ref.local_armor,
+                    held_weapon_name,
+                    held_weapon_clip,
+                    held_weapon_reserve,
                     peers,
                     camera,
                     world_markers,
@@ -8876,19 +9073,37 @@ const FIRE_PARAMS_FIRER_OFF: usize = 0x50;
 /// Rounds left in a weapon's clip: `*(i32*)(*(u64*)(w + 0x328) + 20 * idx + 12)` with
 /// `idx = *(u32*)(w + 0x338)` below the record count `*(u16*)(w + 0x330)`. Read-only, for the log.
 fn read_weapon_clip_ammo(weapon: usize) -> Option<i32> {
-    if weapon < 0x10000 {
-        return None;
+    crate::world_sync::read_cweapon_clip_ammo(weapon)
+}
+
+/// Computes `(name, clip, reserve)` for the top-right Weapon & Ammo HUD (`HUD-AMMO-01`).
+/// Returns `(None, None, None)` when unarmed, holding melee/gadget, or holding an ungranted
+/// archetype weapon so bogus ammo never appears on screen.
+fn format_hud_weapon_ammo(
+    held: u32,
+    live_clip: Option<i32>,
+    granted: &std::collections::HashSet<u32>,
+    ammo_ledger: &HashMap<u32, i32>,
+) -> (Option<String>, Option<i32>, Option<i32>) {
+    use americasm_proto::game_weapons::{
+        game_item_for, is_close_range, is_handheld_item, is_unarmed,
+    };
+    if held == 0
+        || is_unarmed(held)
+        || is_handheld_item(held)
+        || is_close_range(held)
+        || !crate::world_sync::weapon_allowed(held, granted)
+    {
+        return (None, None, None);
     }
-    let idx = read_u32_safe(weapon + 0x338)? as usize;
-    let count = usize::from(read_u16_safe(weapon + 0x330)?);
-    if idx >= count {
-        return None;
-    }
-    let records = untag_ptr(read_u64_safe(weapon + 0x328)?);
-    if records < 0x10000 {
-        return None;
-    }
-    read_u32_safe(records + 20 * idx + 12).map(|v| v as i32)
+    let name = crate::world_sync::weapon_hud_display_name(held).to_owned();
+    let clip = live_clip.filter(|&c| c >= 0);
+    let item = game_item_for(held);
+    let reserve = ammo_ledger
+        .get(&item)
+        .copied()
+        .map(|total| clip.map_or(total.max(0), |c| (total - c).max(0)));
+    (Some(name), clip, reserve)
 }
 
 /// `CVehicleFactory::CreateVehicle + 8` (`ValidateVehicleParams`) after-hook: suppresses local
@@ -11059,6 +11274,126 @@ mod tests {
             item,
             &rt.granted_weapons
         ));
+    }
+
+    #[test]
+    fn wpn02_gadget_command_grants_item_and_invalidates_cache() {
+        let mut rt = runtime_with_cached_inventory();
+        rt.granted_weapons.clear();
+        rt.owned_weapons_read_at = Some(Instant::now());
+
+        let binoculars = 0xA120_AF7B;
+        assert!(!crate::world_sync::weapon_allowed(
+            binoculars,
+            &rt.granted_weapons
+        ));
+        send_chat_line(&mut rt, "/gadget binoculars", false);
+        assert!(
+            crate::world_sync::weapon_allowed(binoculars, &rt.granted_weapons),
+            "WPN-02: /gadget must grant the requested handheld item explicitly"
+        );
+        assert_eq!(rt.pending_local_weapon, Some(binoculars));
+        assert!(rt.owned_weapons_read_at.is_none());
+    }
+
+    #[test]
+    fn wpn03_sync_loadout_replaces_grants_holsters_revoked_and_arms_body_sync() {
+        let mut rt = runtime_with_cached_inventory();
+        let old_pistol = 0x29EB_8AE0;
+        let new_rifle = 0x298D_4E30;
+        rt.granted_weapons.clear();
+        rt.granted_weapons.insert(old_pistol);
+        rt.held_weapon = old_pistol;
+        rt.pending_local_weapon = None;
+        rt.pending_body_loadout_sync = false;
+        rt.owned_weapons_read_at = Some(Instant::now());
+
+        // Server sends empty loadout (e.g. fresh character after Character Creator):
+        // must wipe granted_weapons, holster old pistol, and arm native body strip.
+        let empty_payload = americasm_scripting::encode_script_args(&[]).unwrap();
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "combat:sync_loadout".to_owned(),
+                payload: empty_payload,
+            }],
+        );
+        assert!(rt.granted_weapons.is_empty());
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.pending_local_weapon, Some(0));
+        assert!(rt.pending_body_loadout_sync);
+        assert!(rt.owned_weapons_read_at.is_none());
+
+        // Server sends persisted rifle grant: replaces grants, seeds ammo ledger, arms re-stow.
+        rt.pending_body_loadout_sync = false;
+        let rifle_payload =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(new_rifle))])
+                .unwrap();
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "combat:sync_loadout".to_owned(),
+                payload: rifle_payload,
+            }],
+        );
+        assert!(crate::world_sync::weapon_allowed(
+            new_rifle,
+            &rt.granted_weapons
+        ));
+        assert!(!crate::world_sync::weapon_allowed(
+            old_pistol,
+            &rt.granted_weapons
+        ));
+        assert!(rt.weapon_ammo_ledger.contains_key(&new_rifle));
+        assert!(rt.pending_body_loadout_sync);
+    }
+
+    #[test]
+    fn hud_ammo_01_formats_authorized_firearms_and_hides_unarmed_melee_ungranted() {
+        let mut granted = std::collections::HashSet::new();
+        let mut ledger = HashMap::new();
+        let kalinga = 0x29EB_8AE0;
+        let baton = 0x3043_58ED;
+        let flashlight = 0xEBA4_BBDE;
+
+        // Ungranted firearm -> hidden.
+        assert_eq!(
+            format_hud_weapon_ammo(kalinga, Some(12), &granted, &ledger),
+            (None, None, None)
+        );
+        // Unarmed -> hidden.
+        assert_eq!(
+            format_hud_weapon_ammo(0, Some(0), &granted, &ledger),
+            (None, None, None)
+        );
+
+        // Granted melee & gadget -> hidden.
+        granted.insert(baton);
+        granted.insert(flashlight);
+        assert_eq!(
+            format_hud_weapon_ammo(baton, None, &granted, &ledger),
+            (None, None, None)
+        );
+        assert_eq!(
+            format_hud_weapon_ammo(flashlight, None, &granted, &ledger),
+            (None, None, None)
+        );
+
+        // Granted firearm with clip + ledger -> shows weapon name, clip, and reserve (total - clip).
+        granted.insert(kalinga);
+        ledger.insert(kalinga, 60);
+        assert_eq!(
+            format_hud_weapon_ammo(kalinga, Some(12), &granted, &ledger),
+            (Some("KALINGA .50".to_owned()), Some(12), Some(48))
+        );
+        // Unknown reserve -> clip-only without bogus negative reserve.
+        ledger.clear();
+        assert_eq!(
+            format_hud_weapon_ammo(kalinga, Some(7), &granted, &ledger),
+            (Some("KALINGA .50".to_owned()), Some(7), None)
+        );
     }
 
     #[test]

@@ -4864,6 +4864,36 @@ impl Server {
         }
     }
 
+    /// Sends the player's authoritative granted weapon set (`combat:sync_loadout`) so the client
+    /// atomically replaces `granted_weapons`, strips any baked-in archetype guns from the ped body,
+    /// and re-stows legitimately owned firearms across join / character creation / model swaps (`WPN-03`).
+    fn sync_player_loadout(&mut self, player_id: PlayerId, cta_id: &str, now: Instant) {
+        let args: Vec<americasm_scripting::ScriptValue> = self
+            .economy
+            .get(cta_id)
+            .map(|acc| {
+                acc.weapons
+                    .iter()
+                    .map(|&hash| americasm_scripting::ScriptValue::Int(i64::from(hash)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Ok(payload) = americasm_scripting::encode_script_args(&args) else {
+            return;
+        };
+        let _ = self.queue_client_reliable(
+            player_id,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                target: EventTarget::Player(player_id),
+                sender_id: PlayerId::SERVER,
+                name: "combat:sync_loadout".to_owned(),
+                payload,
+            },
+            now,
+        );
+    }
+
     /// Delivers an owner-private player State Bag delta (see [`owner_private_bag_owner`]) to
     /// that player alone.
     fn send_owner_private_bag(&mut self, owner: PlayerId, delta: StateBagDelta, now: Instant) {
@@ -5983,6 +6013,7 @@ impl Server {
             ReliableMsg::CharacterResult(res.clone()),
             now,
         );
+        self.sync_player_loadout(target_id, identity_id.as_str(), now);
         if let Some(new_model) =
             prev_model.and_then(|prev| script_appearance_model_change(prev, app.ped_model))
         {
@@ -9526,6 +9557,7 @@ impl Server {
         let acc_snapshot = self.economy.ensure_account(&cta_str).clone();
         self.economy_bridge.register_player(player_id, acc_snapshot);
         self.sync_player_economy_bag(player_id, &cta_str, now);
+        self.sync_player_loadout(player_id, &cta_str, now);
 
         // F06: register joining player in persistent block registry, send opaque roster + persisted blocks.
         if self
@@ -11839,6 +11871,7 @@ impl Server {
                     && let Some(app) = &res.appearance
                 {
                     self.persist_character(identity_id.as_str());
+                    self.sync_player_loadout(client_id, identity_id.as_str(), now);
                     if let Some(client) = self.clients.get_mut(&client_id) {
                         client.ped_model = app.ped_model;
                         client.latest_state.ped_model = app.ped_model;
@@ -11936,6 +11969,7 @@ impl Server {
                     && let Some(app) = &res.appearance
                 {
                     self.persist_character(identity_id.as_str());
+                    self.sync_player_loadout(client_id, identity_id.as_str(), now);
                     let bag_delta = self.state_bags.apply_authoritative(
                         BagTarget::Player(client_id),
                         CHARACTER_BAG_KEY,
@@ -21397,6 +21431,72 @@ mod tests {
         assert_eq!(chat[1], [notice]);
         assert!(server.restart_due(now + Duration::from_secs(61)));
         assert!(!server.restart_due(now + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn wpn03_sync_player_loadout_delivered_on_join_with_exact_weapons() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let mut client = americasm_proto::ClientTransport::new();
+        client
+            .connect(&server.local_addr().to_string(), "LoadoutTester", 1)
+            .unwrap();
+
+        // Capture events during join handshake: fresh account must receive combat:sync_loadout [].
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut loadouts: Vec<Vec<americasm_scripting::ScriptValue>> = Vec::new();
+        while (client.local_player_id().is_none() || loadouts.is_empty())
+            && Instant::now() < deadline
+        {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let ClientEvent::NetEvent { name, payload, .. } = ev
+                    && name == "combat:sync_loadout"
+                {
+                    loadouts.push(americasm_scripting::decode_script_args(&payload).unwrap());
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let pid = client.local_player_id().expect("client connected");
+        assert_eq!(
+            loadouts,
+            vec![Vec::<americasm_scripting::ScriptValue>::new()],
+            "WPN-03: joining with fresh account must receive empty combat:sync_loadout"
+        );
+
+        // Grant a weapon to the account, then call sync_player_loadout -> client receives exact hash.
+        let cta_id = server
+            .clients
+            .get(&pid)
+            .unwrap()
+            .identity_id
+            .as_str()
+            .to_owned();
+        let pistol: u32 = 0x29EB_8AE0;
+        assert!(server.set_equipment_grant(&cta_id, pistol, true));
+        server.sync_player_loadout(pid, &cta_id, Instant::now());
+
+        let deadline2 = Instant::now() + Duration::from_millis(450);
+        let mut updated: Vec<Vec<americasm_scripting::ScriptValue>> = Vec::new();
+        while Instant::now() < deadline2 && updated.is_empty() {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let ClientEvent::NetEvent { name, payload, .. } = ev
+                    && name == "combat:sync_loadout"
+                {
+                    updated.push(americasm_scripting::decode_script_args(&payload).unwrap());
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            updated,
+            vec![vec![americasm_scripting::ScriptValue::Int(i64::from(
+                pistol
+            ))]],
+            "WPN-03: combat:sync_loadout must transmit the account's authoritative weapon list"
+        );
     }
 
     #[test]
