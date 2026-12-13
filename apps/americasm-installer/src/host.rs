@@ -80,6 +80,9 @@ pub struct HostSpec {
     /// Further variables the host reads its save folder from; each is set to the isolated
     /// multiplayer data folder.
     pub data_env: Vec<String>,
+    /// Extra launch variables, each `KEY=VALUE`, added after the standard ones and never
+    /// replacing them (see [`parse_extra_env`] for what a profile file may carry).
+    pub extra_env: Vec<String>,
     /// The host is known to load the mod from `mods_dirs`. When `false` the pass-through
     /// library is installed beside the host program as well.
     pub mod_loader_known: bool,
@@ -98,6 +101,7 @@ pub fn builtin_specs() -> Vec<HostSpec> {
         mod_files: vec![file.to_owned()],
         launch_args: Vec::new(),
         data_env: Vec::new(),
+        extra_env: Vec::new(),
         mod_loader_known: true,
         isolation_known: true,
     };
@@ -105,13 +109,19 @@ pub fn builtin_specs() -> Vec<HostSpec> {
         // Upstream larp, the CNF build, larp-dilih: `<root>\mods` is read wherever larp.exe is.
         spec("larp", "larp.exe", "LARP", r"{root}\mods", ASI_FILENAME),
         // VODKA reads only the `mods` folder beside vodka.exe.
-        spec(
-            "vodka",
-            "vodka.exe",
-            "LARP",
-            r"{exe_dir}\mods",
-            ASI_FILENAME,
-        ),
+        // Its mouse is read on a dedicated message-only window thread by default, and the
+        // WebView2 UI of the mod then takes the pointer: the camera stops following the mouse.
+        // `LARP_MOUSE_RAW_THREAD=0` reads it on the main thread (VODKA's `mouselook.rs`).
+        HostSpec {
+            extra_env: vec!["LARP_MOUSE_RAW_THREAD=0".to_owned()],
+            ..spec(
+                "vodka",
+                "vodka.exe",
+                "LARP",
+                r"{exe_dir}\mods",
+                ASI_FILENAME,
+            )
+        },
         // OceanDrive reads only `.dll` files of its per-user folder.
         spec(
             "oceandrive",
@@ -138,6 +148,9 @@ pub struct HostProfile {
     /// Further variables the host reads its save folder from; each is set to the isolated
     /// multiplayer data folder.
     pub data_env: Vec<String>,
+    /// Extra launch variables, each `KEY=VALUE`, added after the standard ones and never
+    /// replacing them (see [`parse_extra_env`] for what a profile file may carry).
+    pub extra_env: Vec<String>,
     /// The host is known to load the mod from `mods_dirs`. When `false` the pass-through
     /// library is installed beside the host program as well.
     pub mod_loader_known: bool,
@@ -164,6 +177,7 @@ pub struct HostProfile {
 /// launch_args = ["--game", "{game_exe}"]   # its own command line
 /// data_env = ["OTHERHOST_SAVE_PATH"]       # variables it reads its save folder from
 /// load = "proxy"                           # it has no mod loader: use the pass-through library
+/// extra_env = ["MYFORK_OPTION=0"]          # further KEY=VALUE variables for its launch
 /// ```
 ///
 /// Only `exe` is required. A host without `mods_dir` gets `{root}\mods`, without `mod_file`
@@ -201,6 +215,7 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
             .into_iter()
             .filter(|v| is_variable_name(v))
             .collect();
+        let extra_env = parse_extra_env(take("extra_env"), &data_env);
         let given_prefix = take("env_prefix");
         // Saves are known to be kept apart only when the profile names the variable.
         let isolation_known = !given_prefix.is_empty() || !data_env.is_empty();
@@ -231,6 +246,7 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
             },
             launch_args: take("launch_args"),
             data_env,
+            extra_env,
             mod_loader_known: !use_proxy,
             isolation_known,
         });
@@ -254,6 +270,59 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
     }
     finish(current, &mut specs);
     specs
+}
+
+/// Longest value an `extra_env` entry may set.
+const MAX_EXTRA_ENV_VALUE_LEN: usize = 1024;
+
+/// Name endings of the variables the launcher manages for every host (`<PREFIX>_DATA_DIR`, ...).
+const MANAGED_ENV_SUFFIXES: [&str; 11] = [
+    "_DATA_DIR",
+    "_CACHE_DIR",
+    "_FRAME_RATE",
+    "_DLSS_PATH",
+    "_FSR_PATH",
+    "_MODS_DIR",
+    "_MP",
+    "_DS_TRIGGERS",
+    "_PROMPTS",
+    "_SERIES_S",
+    "_LMB_MELEE",
+];
+
+/// Whether the launcher sets `name` itself, so a profile's `extra_env` may not: a managed
+/// name ending, the per-user folder variables, or a save variable of the profile (`data_env`).
+fn is_launcher_managed_env(name: &str, data_env: &[String]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "LOCALAPPDATA"
+        || upper == "APPDATA"
+        || MANAGED_ENV_SUFFIXES.iter().any(|s| upper.ends_with(s))
+        || data_env.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// The valid `KEY=VALUE` entries of a profile's `extra_env`: a plain variable name, and a value
+/// of bounded length without control characters. AmericasM's own switches (`AMERICASM_*`,
+/// `CTA_*`) and every variable the launcher manages (data, cache, frame rate, upscaler and mods
+/// folders, multiplayer and controller switches, `LOCALAPPDATA`/`APPDATA`, the profile's own
+/// `data_env`) cannot be set this way: a profile must not turn the isolated multiplayer launch
+/// off or point it back at the singleplayer folders. Anything else is dropped, like the other
+/// profile fields.
+fn parse_extra_env(values: Vec<String>, data_env: &[String]) -> Vec<String> {
+    values
+        .into_iter()
+        .filter(|entry| {
+            let Some((key, value)) = entry.split_once('=') else {
+                return false;
+            };
+            let upper = key.to_ascii_uppercase();
+            is_variable_name(key)
+                && !upper.starts_with("AMERICASM_")
+                && !upper.starts_with("CTA_")
+                && !is_launcher_managed_env(key, data_env)
+                && value.len() <= MAX_EXTRA_ENV_VALUE_LEN
+                && !value.chars().any(char::is_control)
+        })
+        .collect()
 }
 
 /// A plain environment variable name.
@@ -464,6 +533,7 @@ pub fn spec_from_traits(exe_name: &str, traits: &ProgramTraits) -> HostSpec {
         mod_files,
         launch_args: Vec::new(),
         data_env: Vec::new(),
+        extra_env: Vec::new(),
         mod_loader_known: traits.folder_mod_loader,
         isolation_known: true,
     }
@@ -505,6 +575,7 @@ fn profile(spec: HostSpec, exe: PathBuf, source: HostSource) -> HostProfile {
         mod_files: spec.mod_files,
         launch_args: spec.launch_args,
         data_env: spec.data_env,
+        extra_env: spec.extra_env,
         mod_loader_known: spec.mod_loader_known,
         isolation_known: spec.isolation_known,
         source,
@@ -575,6 +646,7 @@ fn guess_host(target_dir: &Path) -> Option<HostProfile> {
         mod_files: vec![ASI_FILENAME.to_owned()],
         launch_args: Vec::new(),
         data_env: Vec::new(),
+        extra_env: Vec::new(),
         mod_loader_known: false,
         isolation_known: false,
     };
@@ -695,7 +767,10 @@ impl HostProfile {
 
     /// Fills `env` with the isolated multiplayer environment for this host. The AmericasM
     /// variables are always set; the host variables use the host's own prefix so its saves and
-    /// caches go to `data_mp_dir` / `cache_dir` and never to singleplayer `data\`.
+    /// caches go to `data_mp_dir` / `cache_dir` and never to singleplayer `data\`. The
+    /// controller options and upscaler folders are also set under the `LARP_` names, as the
+    /// larp family reads them whatever the host. The host's `extra_env` is not applied here:
+    /// see [`HostProfile::apply_extra_env`].
     pub fn apply_launch_env(
         &self,
         env: &mut BTreeMap<String, String>,
@@ -728,14 +803,38 @@ impl HostProfile {
         env.insert(format!("{prefix}_DATA_DIR"), data_mp);
         env.insert(format!("{prefix}_CACHE_DIR"), text(cache_dir.to_path_buf()));
         env.insert(format!("{prefix}_FRAME_RATE"), frame_rate.to_owned());
-        env.insert(format!("{prefix}_DLSS_PATH"), text(bin_dir.join("dlss")));
-        env.insert(format!("{prefix}_FSR_PATH"), text(bin_dir.join("fsr")));
+        // The upscaler folders sit next to the host program: `bin\` for larp, the folder root
+        // for VODKA. The `LARP_` names stay for every host, as they always were.
+        for name in [prefix.as_str(), "LARP"] {
+            env.insert(format!("{name}_DLSS_PATH"), text(bin_dir.join("dlss")));
+            env.insert(format!("{name}_FSR_PATH"), text(bin_dir.join("fsr")));
+        }
         // Hosts with a mods-folder variable (VODKA and its forks) also read this folder, so the
         // standard install location works there even when no profile names the right one.
         env.insert(
             format!("{prefix}_MODS_DIR"),
             text(target_dir.join(MODS_SUBDIR)),
         );
+        // Controller trigger feedback and button prompts (DualSense-style) go under the host's
+        // own prefix and, as before, under the `LARP_` names for every host.
+        for name in [prefix.as_str(), "LARP"] {
+            env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
+            env.insert(format!("{name}_PROMPTS"), "auto".to_owned());
+        }
+    }
+
+    /// Adds the host's `extra_env` to the finished launch environment. It only adds: an entry
+    /// whose name matches an existing variable, ignoring case, is skipped, so a profile can
+    /// never replace anything the launcher set (data, cache, multiplayer switches) or leave a
+    /// second spelling of it. Call it last, after every other variable is in `env`.
+    pub fn apply_extra_env(&self, env: &mut BTreeMap<String, String>) {
+        for entry in &self.extra_env {
+            if let Some((key, value)) = entry.split_once('=')
+                && !env.keys().any(|k| k.eq_ignore_ascii_case(key))
+            {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+        }
     }
 }
 
@@ -998,6 +1097,7 @@ mod tests {
             mod_files: vec![ASI_FILENAME.to_owned()],
             launch_args: Vec::new(),
             data_env: Vec::new(),
+            extra_env: Vec::new(),
             mod_loader_known: true,
             isolation_known: true,
             source: HostSource::ProfileFile,
@@ -1083,6 +1183,75 @@ mod tests {
         // The built-in hosts keep larp's command line.
         let larp = detect("root", &["bin/larp.exe"]).unwrap();
         assert_eq!(larp.custom_launch_args(&game, Path::new("root")), None);
+    }
+
+    #[test]
+    fn vodka_reads_the_mouse_on_the_main_thread_and_a_profile_can_add_variables() {
+        let root = Path::new("root");
+        let data = root.join("data-mp");
+        let env_of = |host: &HostProfile| {
+            let mut env = BTreeMap::new();
+            host.apply_launch_env(&mut env, root, &data, &root.join("cache"), "60");
+            host.apply_extra_env(&mut env);
+            env
+        };
+        let raw_thread = "LARP_MOUSE_RAW_THREAD";
+        let vodka = env_of(&detect("root", &["vodka.exe"]).unwrap());
+        assert_eq!(vodka.get(raw_thread).map(String::as_str), Some("0"));
+        let vodka_in_bin = env_of(&detect("root", &["bin/vodka.exe"]).unwrap());
+        assert_eq!(vodka_in_bin.get(raw_thread).map(String::as_str), Some("0"));
+        // Hosts other than VODKA are left alone.
+        for file in ["bin/larp.exe", "victory.exe"] {
+            assert!(!env_of(&detect("root", &[file]).unwrap()).contains_key(raw_thread));
+        }
+
+        let specs = parse_profiles(
+            "[[host]]\nexe = \"fork.exe\"\ndata_env = [\"FORK_SAVE\"]\nextra_env = [\"FORK_A=1\", \"FORK_B=two words\", \"FORK_EMPTY=\", \
+             \"no equals\", \"bad name=1\", \"=nokey\", \"AMERICASM_MP=0\", \"cta_mp=0\", \"FORK_C=\u{7}\", \
+             \"larp_data_dir=C:\\sp\", \"FORK_SERIES_S=1\", \"localappdata=C:\\x\", \"APPDATA=C:\\x\", \
+             \"fork_save=C:\\sp\", \"fork_mp=0\"]\n\
+             [[host]]\nexe = \"plain.exe\"\n",
+        );
+        assert_eq!(
+            specs[0].extra_env,
+            ["FORK_A=1", "FORK_B=two words", "FORK_EMPTY="]
+        );
+        assert!(specs[1].extra_env.is_empty());
+        let fork = profile(
+            specs[0].clone(),
+            root.join("fork.exe"),
+            HostSource::ProfileFile,
+        );
+        let env = env_of(&fork);
+        assert_eq!(env.get("FORK_A").map(String::as_str), Some("1"));
+        assert_eq!(env.get("FORK_B").map(String::as_str), Some("two words"));
+        assert_eq!(env.get("FORK_EMPTY").map(String::as_str), Some(""));
+        // Extra variables add, they never replace what the launch already sets.
+        let mut overriding = specs[0].clone();
+        let data_key = format!("{}_DATA_DIR", overriding.env_prefix);
+        overriding.extra_env = vec![
+            format!(r"{data_key}=C:\sp\data"),
+            r"americasm_data_dir=C:\sp\data".to_owned(),
+        ];
+        let env_over = env_of(&profile(
+            overriding,
+            root.join("fork.exe"),
+            HostSource::ProfileFile,
+        ));
+        assert_eq!(env_over.get(&data_key), env.get(&data_key));
+        assert!(env_over.contains_key(&data_key));
+        assert!(!env_over.contains_key("americasm_data_dir"));
+        // The variables the isolation depends on were not touched.
+        assert_eq!(env.get("AMERICASM_MP").map(String::as_str), Some("1"));
+        assert_eq!(env.get("CTA_MP").map(String::as_str), Some("1"));
+        assert!(
+            !env_of(&profile(
+                specs[1].clone(),
+                root.join("plain.exe"),
+                HostSource::ProfileFile
+            ))
+            .contains_key("FORK_A")
+        );
     }
 
     #[test]

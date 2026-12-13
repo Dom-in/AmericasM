@@ -56,6 +56,27 @@ fn a_tool_folder_with_data_and_a_program_is_not_a_game() {
 }
 
 #[test]
+fn a_known_host_at_the_root_with_game_dir_txt_is_a_game_folder() {
+    let root = temp_dir("root-host");
+    // VODKA's zip puts vodka.exe at the root, with no bin\ and no data\.
+    let vodka = root.join("Vodka");
+    fs::create_dir_all(&vodka).unwrap();
+    fs::write(vodka.join("vodka.exe"), b"MZ").unwrap();
+    assert!(!is_likely_host_runtime_dir(&vodka));
+    fs::write(vodka.join("game-dir.txt"), "C:\\Game\n").unwrap();
+    assert!(is_likely_host_runtime_dir(&vodka));
+
+    // The path file alone, or an unknown program with it, is still not enough.
+    let other = root.join("Other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("game-dir.txt"), "C:\\Game\n").unwrap();
+    assert!(!is_likely_host_runtime_dir(&other));
+    fs::write(other.join("Recorder.exe"), b"MZ").unwrap();
+    assert!(!is_likely_host_runtime_dir(&other));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn ranking_puts_the_folder_setup_runs_from_first_then_installs_then_configured_games() {
     let root = temp_dir("rank");
     let plain = root.join("Plain");
@@ -183,6 +204,35 @@ fn errors_become_a_title_and_a_next_step() {
         assert_eq!(fe.title, title, "for {raw:?}");
         assert!(!fe.hint.is_empty());
     }
+}
+
+/// A host other than larp has no `configure.cmd`: the error for a missing `game-dir.txt` says what
+/// the file must hold, and still reaches the "game location" explanation.
+#[test]
+fn a_missing_game_dir_file_is_explained_without_requiring_configure_cmd() {
+    let root = temp_dir("no-game-dir");
+    fs::write(root.join("vodka.exe"), b"MZ").unwrap();
+    let err = americasm_installer::build_game_launch_spec(&root)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("game-dir.txt not found"), "{err}");
+    assert!(err.contains("game_scarlett_master.exe"), "{err}");
+    let fe = friendly_error(&err);
+    assert_eq!(fe.title, "The game location isn't set");
+    assert!(fe.hint.contains("game_scarlett_master.exe"), "{}", fe.hint);
+    // The error screen shows two lines.
+    assert!(fe.hint.len() <= 140, "{}", fe.hint);
+
+    // game-dir.txt that points at a folder without the game.
+    fs::write(root.join("game-dir.txt"), root.to_string_lossy().as_bytes()).unwrap();
+    let err = americasm_installer::build_game_launch_spec(&root)
+        .unwrap_err()
+        .to_string();
+    let fe = friendly_error(&err);
+    assert_eq!(fe.title, "The game wasn't found");
+    assert!(fe.hint.contains("game_scarlett_master.exe"), "{}", fe.hint);
+    assert!(fe.hint.len() <= 140, "{}", fe.hint);
+    let _ = fs::remove_dir_all(&root);
 }
 
 fn release(version: &str, files: &[&str]) -> GitHubRelease {

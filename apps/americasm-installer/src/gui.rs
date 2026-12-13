@@ -548,10 +548,10 @@ pub fn spawn_game_silent_with_appdata(
     let mut cmd = Command::new(&spec.larp_exe);
     cmd.current_dir(&spec.working_dir);
     cmd.args(&spec.args);
-    // Strip inherited LARP_* variables (SP settings never leak into MP) and a stray host-UI flag
-    // (it would switch AmericasM off).
+    // Strip inherited LARP_* and host-prefix variables (SP settings never leak into MP) and a
+    // stray host-UI flag (it would switch AmericasM off).
     for (k, _) in std::env::vars() {
-        if americasm_installer::wizard::is_inherited_env_to_strip(&k) {
+        if americasm_installer::wizard::is_inherited_env_to_strip(&k, &spec.env_prefix) {
             cmd.env_remove(&k);
         }
     }
@@ -2311,7 +2311,7 @@ impl WizardWindowState {
                 top,
                 cw,
                 "Choose your game folder",
-                "Pick the folder your game runs from. It usually has a bin folder with larp.exe in it.",
+                "Pick the folder your game runs from. It holds larp.exe (in bin) or vodka.exe.",
             );
 
             let f = self.edit_frame_rect(w);

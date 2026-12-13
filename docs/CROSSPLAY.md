@@ -84,7 +84,7 @@ gets loaded at all and where saves go.
 | Host | Program | Mods are read from | Extensions | Variables |
 |------|---------|--------------------|------------|-----------|
 | larp (upstream, CNF build, larp-dilih) | `larp.exe` | `<root>\mods`, `<exe dir>\mods`, `%LOCALAPPDATA%\larp\mods` | `.asi`, `.dll` | `LARP_*` |
-| VODKA | `vodka.exe` | `<exe dir>\mods`, plus `LARP_MODS_DIR` | `.asi`, `.dll` | `LARP_*` |
+| VODKA | `vodka.exe` (folder root in its zip; `bin\` works too) | `<exe dir>\mods`, plus `LARP_MODS_DIR` | `.asi`, `.dll` | `LARP_*` |
 | OceanDrive | `victory.exe` | `%LOCALAPPDATA%\victory\mods` only | `.dll` only | `VICTORY_*` |
 
 All four share the command line `<host> run <title.exe> --execute [--stream-budget MB] -- <args>`.
@@ -94,7 +94,9 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
 1. The installer and both generated launchers only knew `larp.exe`. On VODKA and OceanDrive the
    folder check warned, and "Play" failed with "larp.exe not found".
 2. The mod was only installed to `<root>\mods\americasm.asi`. VODKA with `vodka.exe` in `bin\`
-   never reads that folder. OceanDrive never reads it either and ignores `.asi` files.
+   never reads that folder. (VODKA's zip puts `vodka.exe` at the folder root, where `<root>\mods`
+   is already right; both layouts work, and the installer follows wherever the program is.)
+   OceanDrive never reads it either and ignores `.asi` files.
 3. Multiplayer save isolation set `LARP_DATA_DIR` only. OceanDrive reads `VICTORY_DATA_DIR`, so a
    multiplayer session there would have written into the singleplayer save folder.
 4. The mod resolved its own data folder from `LARP_DATA_DIR` only.
@@ -106,10 +108,16 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
 - `apps/americasm-installer/src/host.rs`: one profile per host (program name, mods folder, file
   name, variable prefix), detection, and the launch environment. Pure path logic, unit tested.
 - Install also places the verified mod where the detected host loads it
-  (`bin\mods\americasm.asi` for VODKA, `%LOCALAPPDATA%\victory\mods\americasm.dll` for
-  OceanDrive), with the signature profile beside it. No multiplayer marker is written there.
+  (`bin\mods\americasm.asi` for VODKA with `vodka.exe` in `bin\`,
+  `%LOCALAPPDATA%\victory\mods\americasm.dll` for OceanDrive), with the signature profile
+  beside it. No multiplayer marker is written there.
 - `Play-AmericasM.cmd`, `bin\launch-americasm.ps1` and the silent launcher pick whichever host
   program is present and set that host's data, cache and frame-rate variables.
+- The silent launcher drops the inherited `LARP_*` variables and the host's own `<PREFIX>_*`
+  ones, so singleplayer settings of the shell never reach a multiplayer session.
+- The controller options (`DS_TRIGGERS`, `PROMPTS`) and the upscaler folders (`DLSS_PATH`,
+  `FSR_PATH`, next to the host program) are sent under the host's own prefix and, as before,
+  under the `LARP_` names.
 - The mod reads `VICTORY_DATA_DIR` when `LARP_DATA_DIR` is not set.
 - The build descriptor carries the host runtime (record 6, left out when unknown). The server
   logs it per player: `americasm/2.0.0 on vodka proto 2..=2 ...`. Launchers set
@@ -142,9 +150,23 @@ first match wins (`apps/americasm-installer/src/host.rs`).
    env_prefix = "LARP"             # prefix of the host's variables
    mods_dir = '{exe_dir}\mods'     # or a list; {root} {exe_dir} {localappdata}
    mod_file = "americasm.asi"      # or "americasm.dll", or both in a list
+   extra_env = ["MYFORK_OPTION=0"] # further KEY=VALUE variables set for the launch
    ```
 
-   Only `exe` is required. The defaults are larp's.
+   Only `exe` is required. The defaults are larp's. `extra_env` entries only add variables:
+   they are applied last, and a name the launch already sets (compared ignoring case) keeps the
+   launch's value, so no second spelling of it appears. Entries are ignored when the name is not
+   a plain variable name, starts with `AMERICASM_` or `CTA_`, ends in a name the launcher
+   manages (`_DATA_DIR`, `_CACHE_DIR`, `_FRAME_RATE`, `_DLSS_PATH`, `_FSR_PATH`, `_MODS_DIR`,
+   `_MP`, `_DS_TRIGGERS`, `_PROMPTS`, `_SERIES_S`, `_LMB_MELEE`), is `LOCALAPPDATA`, `APPDATA` or
+   one of the profile's `data_env` names, or when the value is longer than 1024 bytes or has
+   control characters.
+
+   The built-in VODKA profile uses `extra_env` for `LARP_MOUSE_RAW_THREAD=0`. VODKA's raw mouse
+   thread exists to avoid zero or duplicate mouse deltas at a fixed frame rate, but with the
+   WebView2 UI of the mod the camera stops following the mouse. The launcher therefore reads the
+   mouse on the main thread, like VODKA's reference launcher. A profile-file entry for
+   `vodka.exe` replaces the built-in one, so it must carry that entry itself.
 2. **Built-in profiles** for larp, VODKA and OceanDrive. They are the same data as a profile
    file, kept in code only because they were verified against the sources.
 3. **Detection by content.** Every fork keeps the variable scheme of its ancestor:
@@ -263,7 +285,7 @@ The loader no longer needs a flag, and a host nobody described no longer needs a
   `LOCALAPPDATA` and `APPDATA` for the host process to
   `<data-mp>\host-appdata\Local` and `\Roaming`. A host keeps its saves under those folders
   unless told otherwise, so multiplayer gets its own. The user's real folders are untouched.
-  The profile file is only an override now (`data_env`, `env_prefix`).
+  The profile file is only an override now (`data_env`, `env_prefix`, `extra_env`).
 - **Release workflow** builds `americasm-proxy` and puts `americasm_proxy.dll` in the zip.
 
 ### What the release owner still has to do

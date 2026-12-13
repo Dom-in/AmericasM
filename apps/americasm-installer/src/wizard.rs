@@ -476,17 +476,17 @@ pub fn friendly_error(message: &str) -> FriendlyError {
     } else if has(&["game executable not found"]) {
         FriendlyError {
             title: "The game wasn't found",
-            hint: "game-dir.txt points to a folder without the game. Run configure.cmd in the game folder to set the location again, then try again.",
+            hint: "game-dir.txt points to a folder without game_scarlett_master.exe. Fix its first line (larp: run configure.cmd), then try again.",
         }
     } else if has(&["game-dir.txt"]) {
         FriendlyError {
             title: "The game location isn't set",
-            hint: "Run configure.cmd in the game folder once to point it at the game, then try again.",
+            hint: "Create game-dir.txt with one line: the folder that holds game_scarlett_master.exe (larp: configure.cmd writes it), then try again.",
         }
     } else if has(&["no host runtime", "no host program"]) {
         FriendlyError {
             title: "The game wasn't found",
-            hint: "Pick the folder that contains bin\\larp.exe (or your game host) and game-dir.txt.",
+            hint: "Pick the folder that contains your game host (bin\\larp.exe, vodka.exe, ...) and game-dir.txt.",
         }
     } else if has(&[
         "winhttp",
@@ -847,6 +847,9 @@ pub struct GameLaunchSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub log_file: PathBuf,
+    /// Prefix of the host's own environment variables (`LARP`, `VICTORY`, ...): the one
+    /// [`is_inherited_env_to_strip`] drops from the shell's environment besides `LARP_*`.
+    pub env_prefix: String,
 }
 
 /// Set by a host build that runs its own multiplayer (the old CTA build of larp): AmericasM then
@@ -854,10 +857,16 @@ pub struct GameLaunchSpec {
 pub const HOST_UI_ACTIVE_ENV: &str = "CTA_MP_HOST_UI_ACTIVE";
 
 /// Whether an inherited environment variable is dropped before a multiplayer launch: the shell's
-/// `LARP_*` settings (singleplayer settings never leak into multiplayer) and
-/// [`HOST_UI_ACTIVE_ENV`], which would leave the game with no multiplayer at all.
-pub fn is_inherited_env_to_strip(name: &str) -> bool {
-    name.to_ascii_uppercase().starts_with("LARP_") || name.eq_ignore_ascii_case(HOST_UI_ACTIVE_ENV)
+/// `LARP_*` settings and the host's own `<env_prefix>_*` settings (singleplayer settings never
+/// leak into multiplayer, whatever the host calls its variables) and [`HOST_UI_ACTIVE_ENV`],
+/// which would leave the game with no multiplayer at all.
+pub fn is_inherited_env_to_strip(name: &str, env_prefix: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let host_prefix =
+        (!env_prefix.is_empty()).then(|| format!("{}_", env_prefix.to_ascii_uppercase()));
+    upper.starts_with("LARP_")
+        || host_prefix.is_some_and(|p| upper.starts_with(&p))
+        || name.eq_ignore_ascii_case(HOST_UI_ACTIVE_ENV)
 }
 
 /// Builds the exact command line and isolated MP environment for launching AmericasM standalone
@@ -870,15 +879,16 @@ pub fn is_inherited_env_to_strip(name: &str) -> bool {
 /// - Never writes into `<target>\data\`.
 /// - A host that takes it gets `--console series-x` (the Series S switch is off here).
 pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, InstallerError> {
-    build_game_launch_spec_for_console(target_dir, false)
+    build_game_launch_spec_with_appdata(target_dir, None, false, None)
 }
 
-/// [`build_game_launch_spec`] with the console the title should see: `--console series-s` when
-/// `series_s_mode`, else `--console series-x`, for hosts that take the flag.
+/// The launch spec with the console the title should see (`--console series-s` when
+/// `series_s_mode`, else `--console series-x`, for hosts that take the flag), and the host it
+/// was built for: the caller adds the host's `extra_env` once the environment is final.
 fn build_game_launch_spec_for_console(
     target_dir: &Path,
     series_s_mode: bool,
-) -> Result<GameLaunchSpec, InstallerError> {
+) -> Result<(GameLaunchSpec, crate::host::HostProfile), InstallerError> {
     validate_target_dir(target_dir)?;
 
     let bin_dir = target_dir.join("bin");
@@ -894,7 +904,8 @@ fn build_game_launch_spec_for_console(
     let game_dir_file = target_dir.join("game-dir.txt");
     if !game_dir_file.is_file() {
         return Err(InstallerError::Manifest(format!(
-            "game-dir.txt not found in '{}': run configure.cmd first",
+            "game-dir.txt not found in '{}': it must hold the folder that contains \
+             game_scarlett_master.exe (with larp, configure.cmd writes it)",
             target_dir.display()
         )));
     }
@@ -964,16 +975,10 @@ fn build_game_launch_spec_for_console(
         cache_dir.to_string_lossy().into_owned(),
     );
     env.insert("LARP_FRAME_RATE".to_owned(), frame_rate);
-    env.insert(
-        "LARP_DLSS_PATH".to_owned(),
-        bin_dir.join("dlss").to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "LARP_FSR_PATH".to_owned(),
-        bin_dir.join("fsr").to_string_lossy().into_owned(),
-    );
-    env.insert("LARP_DS_TRIGGERS".to_owned(), "1".to_owned());
-    env.insert("LARP_PROMPTS".to_owned(), "auto".to_owned());
+    // The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`) and the controller
+    // options (`<PREFIX>_DS_TRIGGERS`, `<PREFIX>_PROMPTS`) come from `apply_launch_env`, under
+    // the host's prefix and the `LARP_` names. The upscaler folders sit next to the host
+    // program: `bin\` for larp, the folder root for VODKA, whose zip puts `vodka.exe` there.
     // Unarmed on foot, left click punches (the emulator default leaves melee unbound).
     env.insert("LARP_LMB_MELEE".to_owned(), "1".to_owned());
 
@@ -1006,14 +1011,19 @@ fn build_game_launch_spec_for_console(
         args = custom;
     }
 
-    Ok(GameLaunchSpec {
-        larp_exe,
-        game_exe,
-        working_dir: target_dir.to_path_buf(),
-        args,
-        env,
-        log_file,
-    })
+    let env_prefix = host.env_prefix.clone();
+    Ok((
+        GameLaunchSpec {
+            larp_exe,
+            game_exe,
+            working_dir: target_dir.to_path_buf(),
+            args,
+            env,
+            log_file,
+            env_prefix,
+        },
+        host,
+    ))
 }
 
 /// Builds a [`GameLaunchSpec`] and optionally attaches a validated `americasm://connect/`
@@ -1035,7 +1045,7 @@ pub fn build_game_launch_spec_with_appdata(
     series_s_mode: bool,
     appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<GameLaunchSpec, InstallerError> {
-    let mut spec = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
+    let (mut spec, host) = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
     if let Some(layout) = appdata_layout {
         let data_mp_probe = layout.data_mp_dir.join(".probe");
         let play_log = layout.play_log_path();
@@ -1067,6 +1077,8 @@ pub fn build_game_launch_spec_with_appdata(
         spec.env
             .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
     }
+    // Last, so the host's extra variables can only add to the final environment.
+    host.apply_extra_env(&mut spec.env);
     Ok(spec)
 }
 

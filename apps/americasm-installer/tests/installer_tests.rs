@@ -1476,6 +1476,220 @@ fn hub_write_guards_fail_closed_on_dangling_junction() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`) follow the folder of the host
+/// program (`bin\` for larp, the folder root for VODKA).
+#[test]
+fn upscaler_paths_follow_the_host_program_folder() {
+    use americasm_installer::wizard::build_game_launch_spec;
+
+    let base = std::env::temp_dir().join(format!("americasm-upscaler-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let game = base.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe_rel: &str| {
+        let root = base.join(name);
+        let exe = root.join(exe_rel);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        root
+    };
+    let env_path = |spec: &americasm_installer::GameLaunchSpec, key: &str| {
+        spec.env.get(key).map(std::path::PathBuf::from)
+    };
+
+    // larp keeps its program and the upscaler folders in `bin\`.
+    let larp = make("larp", "bin/larp.exe");
+    let spec = build_game_launch_spec(&larp).unwrap();
+    assert_eq!(
+        env_path(&spec, "LARP_DLSS_PATH"),
+        Some(larp.join("bin").join("dlss"))
+    );
+    assert_eq!(
+        env_path(&spec, "LARP_FSR_PATH"),
+        Some(larp.join("bin").join("fsr"))
+    );
+
+    // VODKA's zip puts `vodka.exe`, `dlss\` and `fsr\` at the folder root: no `bin\`.
+    let vodka = make("vodka", "vodka.exe");
+    let spec = build_game_launch_spec(&vodka).unwrap();
+    assert_eq!(spec.larp_exe, vodka.join("vodka.exe"));
+    assert_eq!(env_path(&spec, "LARP_DLSS_PATH"), Some(vodka.join("dlss")));
+    assert_eq!(env_path(&spec, "LARP_FSR_PATH"), Some(vodka.join("fsr")));
+
+    // A host with its own prefix gets the folders under it and, as before, under the `LARP_`
+    // names.
+    let ocean = make("ocean", "victory.exe");
+    let spec = build_game_launch_spec(&ocean).unwrap();
+    for name in ["VICTORY_DLSS_PATH", "LARP_DLSS_PATH"] {
+        assert_eq!(env_path(&spec, name), Some(ocean.join("dlss")), "{name}");
+    }
+    for name in ["VICTORY_FSR_PATH", "LARP_FSR_PATH"] {
+        assert_eq!(env_path(&spec, name), Some(ocean.join("fsr")), "{name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The controller options reach every host under its own prefix and, as before, under the
+/// `LARP_` names; the larp-only left-click melee option stays as it was.
+#[test]
+fn controller_options_use_the_prefix_of_the_host() {
+    use americasm_installer::wizard::build_game_launch_spec;
+
+    let base = fresh_temp_dir("controller-prefix");
+    let game = base.join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe_rel: &str, hosts_file: Option<&str>| {
+        let root = base.join(name);
+        let exe = root.join(exe_rel);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+        fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        if let Some(text) = hosts_file {
+            fs::write(root.join("americasm-hosts.toml"), text).unwrap();
+        }
+        root
+    };
+    let value = |spec: &americasm_installer::GameLaunchSpec, key: &str| spec.env.get(key).cloned();
+
+    for (name, exe, hosts_file, prefix) in [
+        ("larp", "bin/larp.exe", None, "LARP"),
+        ("vodka", "vodka.exe", None, "LARP"),
+        ("ocean", "victory.exe", None, "VICTORY"),
+        (
+            "nova",
+            "nova.exe",
+            Some("[[host]]\nexe = \"nova.exe\"\nenv_prefix = \"NOVA\"\n"),
+            "NOVA",
+        ),
+    ] {
+        let spec = build_game_launch_spec(&make(name, exe, hosts_file)).unwrap();
+        assert_eq!(spec.env_prefix, prefix, "{name}");
+        assert_eq!(
+            value(&spec, &format!("{prefix}_DS_TRIGGERS")).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            value(&spec, &format!("{prefix}_PROMPTS")).as_deref(),
+            Some("auto")
+        );
+        // The `LARP_` names stay for every host, as they always were.
+        assert_eq!(value(&spec, "LARP_DS_TRIGGERS").as_deref(), Some("1"));
+        assert_eq!(value(&spec, "LARP_PROMPTS").as_deref(), Some("auto"));
+        assert_eq!(
+            value(&spec, "LARP_LMB_MELEE").as_deref(),
+            Some("1"),
+            "{name}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A profile's `extra_env` is applied once, last, on every launch path, and only adds: it never
+/// leaves a second spelling of a variable the launcher sets, and the names the launcher manages
+/// are refused when the profile is read. VODKA's built-in `LARP_MOUSE_RAW_THREAD=0` reaches both
+/// the portable and the AppData launch.
+#[test]
+fn extra_env_never_collides_with_what_the_launcher_sets() {
+    use americasm_installer::AppDataLayout;
+    use americasm_installer::wizard::{
+        build_game_launch_spec, build_game_launch_spec_with_appdata,
+    };
+
+    let base = fresh_temp_dir("extra-env");
+    let game = base.join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe: &str, hosts_file: Option<&str>| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join(exe).parent().unwrap()).unwrap();
+        fs::write(root.join(exe), b"MZ").unwrap();
+        fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        if let Some(text) = hosts_file {
+            fs::write(root.join("americasm-hosts.toml"), text).unwrap();
+        }
+        root
+    };
+    let count = |spec: &americasm_installer::GameLaunchSpec, name: &str| {
+        spec.env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(name))
+            .count()
+    };
+    let layout = AppDataLayout::from_root(base.join("LocalAppData").join("AmericasM"));
+
+    let nova = make(
+        "nova",
+        "nova.exe",
+        Some(
+            "[[host]]\nexe = \"nova.exe\"\nenv_prefix = \"NOVA\"\n\
+             extra_env = [\"larp_data_dir=C:\\\\sp\", \"LARP_SERIES_S=1\", \"localappdata=C:\\\\x\", \
+             \"NOVA_OPTION=1\"]\n",
+        ),
+    );
+    for series_s in [false, true] {
+        let portable = if series_s {
+            build_game_launch_spec_with_appdata(&nova, None, true, None).unwrap()
+        } else {
+            build_game_launch_spec(&nova).unwrap()
+        };
+        let appdata =
+            build_game_launch_spec_with_appdata(&nova, None, series_s, Some(&layout)).unwrap();
+        for (mode, spec, data) in [
+            ("portable", &portable, nova.join("data-mp")),
+            ("appdata", &appdata, layout.data_mp_dir.clone()),
+        ] {
+            let what = format!("{mode}, series_s={series_s}");
+            assert_eq!(count(spec, "LARP_DATA_DIR"), 1, "{what}");
+            assert_eq!(
+                spec.env.get("LARP_DATA_DIR").map(String::as_str),
+                Some(data.to_string_lossy().as_ref()),
+                "{what}"
+            );
+            assert_eq!(count(spec, "LOCALAPPDATA"), 0, "{what}");
+            assert_eq!(
+                spec.env.get("NOVA_OPTION").map(String::as_str),
+                Some("1"),
+                "{what}"
+            );
+            // `LARP_SERIES_S` comes from the Series S switch alone.
+            assert_eq!(
+                count(spec, "LARP_SERIES_S"),
+                usize::from(series_s),
+                "{what}"
+            );
+        }
+    }
+
+    // VODKA's built-in entry reaches the portable and the AppData launch.
+    let vodka = make("vodka", "vodka.exe", None);
+    let portable = build_game_launch_spec(&vodka).unwrap();
+    let appdata = build_game_launch_spec_with_appdata(&vodka, None, false, Some(&layout)).unwrap();
+    for (mode, spec) in [("portable", &portable), ("appdata", &appdata)] {
+        assert_eq!(
+            spec.env.get("LARP_MOUSE_RAW_THREAD").map(String::as_str),
+            Some("0"),
+            "{mode}"
+        );
+    }
+    // larp has no extra variable.
+    let larp = make("larp", "bin/larp.exe", None);
+    assert_eq!(
+        count(
+            &build_game_launch_spec(&larp).unwrap(),
+            "LARP_MOUSE_RAW_THREAD"
+        ),
+        0
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 /// Crossplay across host runtimes: the mod is also placed where each host loads mods from, the
 /// launch environment uses the variable names of the detected host, and a fork nobody listed is
 /// handled by its profile file or by what its program contains.
@@ -1757,7 +1971,10 @@ fn own_launchers_never_pass_on_the_host_ui_flag() {
         "LARP_MP",
         "larp_data_dir",
     ] {
-        assert!(is_inherited_env_to_strip(name), "{name} must be dropped");
+        assert!(
+            is_inherited_env_to_strip(name, "LARP"),
+            "{name} must be dropped"
+        );
     }
     for name in [
         "AMERICASM_MP",
@@ -1766,8 +1983,25 @@ fn own_launchers_never_pass_on_the_host_ui_flag() {
         "CTA_MP_HOST_UI",
         "XLARP_MP",
     ] {
-        assert!(!is_inherited_env_to_strip(name), "{name} must be kept");
+        assert!(
+            !is_inherited_env_to_strip(name, "LARP"),
+            "{name} must be kept"
+        );
     }
+    // A host with its own prefix loses its own settings too, and only its own.
+    for name in ["VICTORY_DATA_DIR", "victory_dlss_path", "LARP_MP"] {
+        assert!(
+            is_inherited_env_to_strip(name, "VICTORY"),
+            "{name} must be dropped"
+        );
+    }
+    for name in ["VICTORY_DATA_DIR", "XVICTORY_MP", "VICTORYX"] {
+        assert!(
+            !is_inherited_env_to_strip(name, "LARP"),
+            "{name} must be kept for another host"
+        );
+    }
+    assert!(!is_inherited_env_to_strip("PATH", ""));
 
     let root = fresh_temp_dir("host-ui-flag");
     fs::create_dir_all(root.join("bin")).unwrap();
