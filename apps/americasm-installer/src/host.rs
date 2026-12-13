@@ -815,11 +815,16 @@ fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
 
 /// Scans the programs of `bin\` and of the folder itself and takes the one with the most host
 /// variables.
+fn is_americasm_program(bytes: &[u8]) -> bool {
+    find(bytes, b"AMERICASM_DATA_DIR").is_some()
+}
+
 pub(crate) fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(ProgramTraits, PathBuf)> = None;
     for path in programs_in(target_dir) {
-        let Some(traits) =
-            read_capped(&path, MAX_SCAN_BYTES).and_then(|bytes| scan_host_program(&bytes))
+        let Some(traits) = read_capped(&path, MAX_SCAN_BYTES)
+            .filter(|bytes| !is_americasm_program(bytes))
+            .and_then(|bytes| scan_host_program(&bytes))
         else {
             continue;
         };
@@ -1107,6 +1112,24 @@ mod tests {
             files.iter().any(|f| f == p)
         })
         .map(|(spec, exe)| profile(spec, exe, HostSource::BuiltIn))
+    }
+
+    #[test]
+    fn americasms_own_program_is_never_taken_for_a_host() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_self_host_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_launcher = b"MZ\0LARP_DATA_DIR\0LARP_MODS_DIR\0LARP_FRAME_RATE\0\
+            LARP_RT\0LARP_SUBRENDER_WORKERS\0AMERICASM_DATA_DIR\0";
+        std::fs::write(dir.join("AmericasM.exe"), fake_launcher).unwrap();
+        assert!(
+            detect_by_content(&dir).is_none(),
+            "AmericasM.exe embedding LARP_* env names must never be detected as a host"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
