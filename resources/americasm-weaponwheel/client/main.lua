@@ -1,13 +1,26 @@
 -- Weapon wheel: hold Tab (rebindable), point at an entry, let go to draw it; or tap Tab and click.
 -- Lists what GetOwnedWeapons returns (owned weapons, then owned gadgets: a new player has none);
 -- SelectWeapon draws the pick, which everyone nearby sees. The centre puts the hands away.
+-- Lifecycle guarantees (U19):
+--   * Buffer the latest open request until the NUI page acknowledges `ready`.
+--   * Grant NUI focus ONLY after the page acknowledges `rendered` for the active `seq`.
+--   * Cancel unrendered opens on early release (`-weaponwheel`), timeout, or resource stop.
+--   * Never steal focus when another NUI already owns focus.
 
 local wheelOpen = false
+local uiReady = false
+local focusOwned = false
+local openSeq = 0
+local renderedSeq = 0
+local pendingOpen = nil
 local entries = {}
 -- When the wheel last closed. The Tab release that picked an entry can reach the game as a fresh
 -- press once the wheel lets go of the keyboard, which opened the wheel again straight away.
 local closedAt = -1000000
 local REOPEN_GUARD_MS = 350
+local RENDER_ACK_TIMEOUT_MS = 500
+local MAX_TRACE_EVENTS = 64
+local trace = {}
 
 local GADGET_ICONS = {
     ["Binoculars"] = "binoculars",
@@ -23,6 +36,48 @@ local function nowMs()
         end
     end
     return math.floor(os.clock() * 1000)
+end
+
+local function recordTrace(event, seq, detail)
+    trace[#trace + 1] = {
+        t = nowMs(),
+        event = event,
+        seq = seq or openSeq,
+        detail = detail or "",
+    }
+    if #trace > MAX_TRACE_EVENTS then
+        table.remove(trace, 1)
+    end
+end
+
+local function otherNuiOwnsFocus()
+    if focusOwned then
+        return false
+    end
+    if type(IsNuiFocused) == "function" then
+        local ok, focused = pcall(IsNuiFocused)
+        if ok and focused == true then
+            return true
+        end
+    end
+    if type(GlobalState) == "table" then
+        local owner = GlobalState.nui_focus_owner
+        if type(owner) == "string" and owner ~= "" and owner ~= "americasm-weaponwheel" then
+            return true
+        end
+    end
+    return false
+end
+
+local function releaseFocus(reason)
+    local hadFocus = focusOwned
+    focusOwned = false
+    if type(SetNuiFocus) == "function" and (hadFocus or reason == "resource_stop" or reason == "timeout_close") then
+        pcall(SetNuiFocus, false, false)
+    end
+    if hadFocus or reason == "resource_stop" or reason == "timeout_close" then
+        recordTrace("focus_release", openSeq, reason)
+    end
 end
 
 -- Wheel entries from the game's list: weapons named by group ("Pistol 2" when there are more),
@@ -80,30 +135,95 @@ local function buildEntries()
     return out
 end
 
-local function setWheel(open)
-    if wheelOpen and open ~= true then
+local function closeWheel(reason)
+    local seq = pendingOpen and pendingOpen.seq or openSeq
+    if wheelOpen or pendingOpen ~= nil or focusOwned then
         closedAt = nowMs()
     end
-    wheelOpen = open == true
-    if wheelOpen then
-        entries = buildEntries()
-    end
+    wheelOpen = false
+    pendingOpen = nil
+    renderedSeq = 0
+    recordTrace(reason or "close", seq)
     if type(SendNUIMessage) == "function" then
-        local held = 0
-        if type(GetSelectedWeapon) == "function" then
-            local ok, h = pcall(GetSelectedWeapon)
-            held = ok and h or 0
-        end
         pcall(SendNUIMessage, {
-            action = wheelOpen and "open" or "close",
-            entries = wheelOpen and entries or {},
-            emptyHands = held == 0,
+            action = "close",
+            seq = seq,
+            entries = {},
+            emptyHands = true,
         })
     end
-    if type(SetNuiFocus) == "function" then
-        pcall(SetNuiFocus, wheelOpen, wheelOpen)
+    releaseFocus(reason or "close")
+    return false
+end
+
+local function dispatchOpen(req)
+    req.sent = true
+    recordTrace("open_sent", req.seq)
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, {
+            action = "open",
+            seq = req.seq,
+            entries = req.entries,
+            emptyHands = req.emptyHands,
+        })
     end
-    return wheelOpen
+end
+
+local function checkPendingTimeout(nowOverride)
+    if pendingOpen == nil then
+        return false
+    end
+    if renderedSeq == pendingOpen.seq then
+        return false
+    end
+    local now = type(nowOverride) == "number" and nowOverride or nowMs()
+    if now - pendingOpen.requestedAt >= RENDER_ACK_TIMEOUT_MS then
+        closeWheel("timeout_close")
+        return true
+    end
+    return false
+end
+
+local function setWheel(open)
+    if open ~= true then
+        return closeWheel("close")
+    end
+    if otherNuiOwnsFocus() then
+        recordTrace("blocked_other_nui", openSeq)
+        return false
+    end
+    openSeq = openSeq + 1
+    entries = buildEntries()
+    local held = 0
+    if type(GetSelectedWeapon) == "function" then
+        local ok, h = pcall(GetSelectedWeapon)
+        held = ok and h or 0
+    end
+    local req = {
+        seq = openSeq,
+        entries = entries,
+        emptyHands = held == 0,
+        requestedAt = nowMs(),
+        sent = false,
+    }
+    wheelOpen = true
+    pendingOpen = req
+    renderedSeq = 0
+    recordTrace("input_open", req.seq)
+    if uiReady then
+        dispatchOpen(req)
+    else
+        recordTrace("open_buffered", req.seq)
+    end
+    if type(SetTimeout) == "function" then
+        local expectedSeq = req.seq
+        pcall(SetTimeout, RENDER_ACK_TIMEOUT_MS, function()
+            if pendingOpen ~= nil and pendingOpen.seq == expectedSeq then
+                checkPendingTimeout()
+            end
+        end)
+    end
+    return true
 end
 
 local function selectById(id)
@@ -126,33 +246,91 @@ RegisterCommand("weaponwheel", function()
     setWheel(not wheelOpen)
 end)
 
--- Press opens (or closes an open wheel). A release that reaches the game before the wheel has
--- the keyboard is passed on, so hold-point-release works either way.
+-- Press opens (or closes an open wheel). A release before ready/first-paint cancels the pending
+-- open immediately so no invisible wheel or stuck cursor can appear later.
 RegisterCommand("+weaponwheel", function()
     if not wheelOpen and nowMs() - closedAt >= REOPEN_GUARD_MS then
         setWheel(true)
     end
 end)
 RegisterCommand("-weaponwheel", function()
-    if wheelOpen and type(SendNUIMessage) == "function" then
-        pcall(SendNUIMessage, { action = "release" })
+    recordTrace("input_release", openSeq)
+    if not wheelOpen then
+        return
+    end
+    if pendingOpen ~= nil and renderedSeq ~= pendingOpen.seq then
+        closeWheel("release_before_ready")
+        return
+    end
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, { action = "release", seq = renderedSeq })
     end
 end)
 RegisterKeyMapping("+weaponwheel", "Weapon wheel", "keyboard", WeaponWheelConfig.key)
 
 if type(RegisterNUICallback) == "function" then
+    RegisterNUICallback("ready", function(_data, cb)
+        uiReady = true
+        recordTrace("mount_ready", openSeq)
+        if pendingOpen ~= nil and not pendingOpen.sent then
+            if not checkPendingTimeout() then
+                dispatchOpen(pendingOpen)
+            end
+        end
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+    RegisterNUICallback("rendered", function(data, cb)
+        local seq = type(data) == "table" and tonumber(data.seq) or 0
+        if wheelOpen and pendingOpen ~= nil and pendingOpen.seq == seq then
+            if otherNuiOwnsFocus() then
+                closeWheel("blocked_other_nui")
+                if type(cb) == "function" then
+                    cb({ ok = false, reason = "blocked_other_nui" })
+                end
+                return
+            end
+            renderedSeq = seq
+            pendingOpen = nil
+            recordTrace("first_paint", seq)
+            focusOwned = true
+            recordTrace("focus_set", seq)
+            if type(SetNuiFocus) == "function" then
+                pcall(SetNuiFocus, true, true)
+            end
+            if type(cb) == "function" then
+                cb({ ok = true })
+            end
+        else
+            if type(SendNUIMessage) == "function" then
+                pcall(SendNUIMessage, { action = "close", seq = seq })
+            end
+            if type(cb) == "function" then
+                cb({ ok = false, reason = "stale_seq" })
+            end
+        end
+    end)
     RegisterNUICallback("pick", function(data, cb)
         local id = type(data) == "table" and data.id or nil
         local ok = selectById(id)
-        setWheel(false)
+        closeWheel("pick")
         if type(cb) == "function" then
             cb({ ok = ok })
         end
     end)
     RegisterNUICallback("close", function(_data, cb)
-        setWheel(false)
+        closeWheel("ui_close")
         if type(cb) == "function" then
             cb({ ok = true })
+        end
+    end)
+end
+
+if type(AddEventHandler) == "function" then
+    AddEventHandler("onResourceStop", function(resName)
+        if resName == "americasm-weaponwheel" then
+            closeWheel("resource_stop")
         end
     end)
 end
@@ -162,7 +340,7 @@ exports("OpenWheel", function()
 end)
 
 exports("CloseWheel", function()
-    setWheel(false)
+    closeWheel("close")
     return true
 end)
 
@@ -175,4 +353,24 @@ exports("SelectById", function(id)
         entries = buildEntries()
     end
     return selectById(id)
+end)
+
+exports("IsWheelOpen", function()
+    return wheelOpen
+end)
+
+exports("IsWheelFocused", function()
+    return focusOwned
+end)
+
+exports("IsWheelRendered", function()
+    return wheelOpen and renderedSeq > 0 and pendingOpen == nil
+end)
+
+exports("TickTimeout", function(nowOverride)
+    return checkPendingTimeout(nowOverride)
+end)
+
+exports("GetTrace", function()
+    return trace
 end)
