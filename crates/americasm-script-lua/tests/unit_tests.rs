@@ -399,6 +399,16 @@ RegisterNetEvent("test:ground", function()
     GlobalState.ground_z = gz or -1.0
     GlobalState.ground_nan = GetGroundZAt(0/0, 1.0) == nil
 end)
+
+RegisterNetEvent("test:ground-bounds", function()
+    GlobalState.ground_edge = GetGroundZAt(20000, -20000)
+    -- The fractional excess rounds away in f32, but the Lua input is outside.
+    for _, v in ipairs({ 1e9, -1e9, 20000.0001, -20000.0001, 0/0, 1/0, -1/0 }) do
+        assert(GetGroundZAt(v, 0) == nil, "unexpected ground at x=" .. tostring(v))
+        assert(GetGroundZAt(0, v) == nil, "unexpected ground at y=" .. tostring(v))
+    end
+    GlobalState.ground_checked = true
+end)
 "#,
     )
     .unwrap();
@@ -496,6 +506,31 @@ end)
         host.get_state_bag(BagTarget::Global, "ground_nan"),
         Some(BagValue::Bool(true))
     );
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    rt.set_ground_probe(Some(std::sync::Arc::new(move |_, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(17.5)
+    })));
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:ground-bounds".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ground_edge"),
+        Some(BagValue::Float(17.5))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ground_checked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -33,8 +33,8 @@ impl<T> LockRecover<T> for Mutex<T> {
 }
 
 use americasm_proto::{
-    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopKind,
-    ShopZone,
+    BagTarget, BagValue, EventTarget, MAX_ACTION_COORD_ABS, NetEntityId, PlayerId,
+    ShopAppearanceRequest, ShopKind, ShopZone,
 };
 use americasm_resources::ResourceBundle;
 use americasm_scripting::mysql_compat::{self, MYSQL_SHARED_RESOURCE, MySqlParams, MySqlVerb};
@@ -2685,17 +2685,20 @@ impl LuaScriptRuntime {
         }
         // `GetGroundZAt(x, y)` -> the topmost ground surface's z (indoors: the roof), or nil
         // where the world is not loaded or no probe is attached (server side).
+        // A point outside the world's coordinate range is refused before the probe is called.
         {
             let bridge = self.bridge.clone();
             globals.set(
                 "GetGroundZAt",
                 lua.create_function(move |_, (x, y): (f64, f64)| {
-                    let probe = bridge.lock_recover().ground_probe.clone();
-                    let (x, y) = (x as f32, y as f32);
-                    if !x.is_finite() || !y.is_finite() {
+                    // Check Lua numbers before rounding to the engine's f32 coordinates.
+                    let limit = f64::from(MAX_ACTION_COORD_ABS);
+                    let bounds = -limit..=limit;
+                    if !bounds.contains(&x) || !bounds.contains(&y) {
                         return Ok(None);
                     }
-                    Ok(probe.and_then(|f| f(x, y)).map(f64::from))
+                    let probe = bridge.lock_recover().ground_probe.clone();
+                    Ok(probe.and_then(|f| f(x as f32, y as f32)).map(f64::from))
                 })?,
             )?;
         }
