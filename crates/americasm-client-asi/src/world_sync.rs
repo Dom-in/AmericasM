@@ -288,8 +288,8 @@ const HANDLE_INDEX_MASK: u32 = 0x1_FFFF;
 const HANDLE_GENERATION_SHIFT: u32 = 22;
 const MODEL_INFO_TYPE_OFF: usize = 0x99;
 const MODEL_TYPE_MASK: u8 = 0x07;
-const MODEL_TYPE_VEHICLE: u8 = 5;
-const MODEL_TYPE_PED: u8 = 6;
+pub(crate) const MODEL_TYPE_VEHICLE: u8 = 5;
+pub(crate) const MODEL_TYPE_PED: u8 = 6;
 const MODEL_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 const SPAWN_FAIL_COOLDOWN: Duration = Duration::from_secs(1);
 /// A remote vehicle the engine deletes within this long of creating it...
@@ -2591,6 +2591,8 @@ pub struct StandaloneWorldSync {
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
+    /// Engine objects standing for `replicated_props` near the local player.
+    engine_props: crate::world_props::EnginePropMirror,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
     onesync_pop_mode: String,
     last_friendly_attack_local_ped: usize,
@@ -3672,7 +3674,24 @@ impl StandaloneWorldSync {
 
         // 7. Reconcile replicated `WorldProp` and `ServerPed` entries from State Bags.
         self.sync_replicated_props(state_bags);
+        if local_ped >= MIN_USER_ADDR {
+            unsafe {
+                self.engine_props.tick(
+                    title.base,
+                    &ws,
+                    &w3d,
+                    &self.replicated_props,
+                    local_pos,
+                    now,
+                )
+            };
+        }
         self.sync_replicated_peds(state_bags);
+    }
+
+    /// How many world props stand in the world as engine objects.
+    pub fn engine_prop_count(&self) -> usize {
+        self.engine_props.len()
     }
 
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
@@ -3891,6 +3910,10 @@ impl StandaloneWorldSync {
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
+        unsafe {
+            self.engine_props
+                .remove_all(title.base, &title.world_3d_sync)
+        };
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -4287,6 +4310,7 @@ impl StandaloneWorldSync {
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
+        self.engine_props.forget_all();
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -6766,14 +6790,14 @@ pub fn clock_needs_sync(cur: (i32, i32, i32), target: (i32, i32, i32)) -> bool {
 // Memory-guarded entity inspection & direct AOB-resolved C++ calls
 // ---------------------------------------------------------------------------
 
-fn read_u8_safe(addr: usize) -> Option<u8> {
+pub(crate) fn read_u8_safe(addr: usize) -> Option<u8> {
     if addr < MIN_USER_ADDR || !is_readable_range(addr, 1) {
         return None;
     }
     Some(unsafe { (addr as *const u8).read_unaligned() })
 }
 
-fn read_u32_safe(addr: usize) -> Option<u32> {
+pub(crate) fn read_u32_safe(addr: usize) -> Option<u32> {
     if addr < MIN_USER_ADDR || !is_readable_range(addr, 4) {
         return None;
     }
@@ -6788,7 +6812,7 @@ fn read_f32_safe(addr: usize) -> Option<f32> {
     read_u32_safe(addr).map(f32::from_bits)
 }
 
-fn read_u64_safe(addr: usize) -> Option<u64> {
+pub(crate) fn read_u64_safe(addr: usize) -> Option<u64> {
     if addr < MIN_USER_ADDR || !is_readable_range(addr, 8) {
         return None;
     }
@@ -6878,7 +6902,7 @@ pub fn is_valid_vehicle_entity(
         && read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
 }
 
-fn read_entity_pos(entity: usize) -> Option<[f32; 3]> {
+pub(crate) fn read_entity_pos(entity: usize) -> Option<[f32; 3]> {
     if entity < MIN_USER_ADDR || !is_readable_range(entity + 0x70, 0x10) {
         return None;
     }
@@ -6917,7 +6941,7 @@ fn read_entity_mat_w_lanes(entity: usize) -> [f32; 3] {
     ]
 }
 
-unsafe fn engine_get_model_info_from_hash(
+pub(crate) unsafe fn engine_get_model_info_from_hash(
     base: usize,
     ws: &ResolvedWorldSync,
     model_hash: u64,
@@ -7607,7 +7631,7 @@ fn is_valid_ped_handle(ped_handle: u32) -> bool {
 }
 
 #[inline]
-fn is_plausible_user_ptr(addr: usize) -> bool {
+pub(crate) fn is_plausible_user_ptr(addr: usize) -> bool {
     (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&addr)
 }
 
@@ -7730,7 +7754,7 @@ unsafe fn has_active_hit_reaction_or_ragdoll(
     is_plausible_user_ptr(prio0) || is_plausible_user_ptr(prio1)
 }
 
-unsafe fn engine_set_ped_pos(
+pub(crate) unsafe fn engine_set_ped_pos(
     base: usize,
     ws: &ResolvedWorldSync,
     ped: usize,
@@ -7762,13 +7786,21 @@ unsafe fn engine_set_ped_heading(
     unsafe { f(ped as *mut u8, sanitize_f32(heading_rad)) };
 }
 
-unsafe fn engine_have_assets_loaded(base: usize, ws: &ResolvedWorldSync, fw_model_id: u32) -> bool {
+pub(crate) unsafe fn engine_have_assets_loaded(
+    base: usize,
+    ws: &ResolvedWorldSync,
+    fw_model_id: u32,
+) -> bool {
     type FnType = unsafe extern "C" fn(u32) -> u8;
     let f: FnType = unsafe { std::mem::transmute(base + ws.have_assets_loaded) };
     unsafe { f(fw_model_id) != 0 }
 }
 
-unsafe fn engine_request_vehicle_model(base: usize, ws: &ResolvedWorldSync, fw_model_id: u32) {
+pub(crate) unsafe fn engine_request_vehicle_model(
+    base: usize,
+    ws: &ResolvedWorldSync,
+    fw_model_id: u32,
+) {
     type FnType = unsafe extern "C" fn(u32, u32, u32) -> u8;
     let f: FnType = unsafe { std::mem::transmute(base + ws.request_vehicle_model) };
     unsafe {

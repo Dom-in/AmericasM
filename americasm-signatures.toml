@@ -1323,6 +1323,31 @@ resolve = "direct"
 offset = 0
 
 [[signatures]]
+name = "object_desc_init"
+pattern = "56 57 53 48 83 EC 20 C5 FA 10 05 ?? ?? ?? ?? 48 89 CB 44 89 C6 89 D7 C5 F8 29 01 C5 FB 10 05"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_create_from_desc"
+pattern = "56 57 53 48 83 EC 20 48 89 CE 48 83 C1 40 E8 ?? ?? ?? ?? 48 89 F1 31 D2 31 FF E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_delete"
+pattern = "56 57 53 48 83 EC 30 48 89 4C 24 28 48 85 C9 0F 84 ?? ?? ?? ?? 89 D3 48 89 CE 84 D2 75 ?? 8B 8E B4 00 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "object_pool"
+pattern = "56 57 53 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 53 44 8B 05 ?? ?? ?? ?? 8B 50 0C 48 8D 5C 24 28 48 8D 74 24 2C 48 8D 0D ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? C7 06 04 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 10
+instr_end_offset = 14
+
+[[signatures]]
 name = "anim_manager"
 pattern = "48 8B 05 ?? ?? ?? ?? C5 FA 10 B4 24 50 01 00 00 44 8A A4 24 58 01 00 00 44 8A AC 24 48 01 00 00"
 resolve = "rip_rel32"
