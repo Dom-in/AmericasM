@@ -25,8 +25,8 @@ The VM fills the context this way just before the call:
 
 Found in the disassembly of the `NATIVE` opcode, just before `script_vm_native_dispatch_site`: `[rsp+0xa8]` gets the argument pointer, `[rsp+0xb0]` the return pointer, `[rsp+0xb8]` the argument count and `[rsp+0xbc]` the return count. Native calls built with this layout worked in a game test: `REQUEST_MODEL` was called with a model name, and the model loaded.
 
-> [!WARNING]
-> `NativeCallContext` in `crates/americasm-client-asi/src/native_invoker.rs` puts the return pointer at `+0x00`, the argument count at `+0x08` and the arguments at `+0x10`. That doesn't match what the VM builds on this build. A handler called through it reads its arguments from the wrong place. Check this before relying on invoker calls that take arguments.
+> [!NOTE]
+> `NativeCallContext` in `crates/americasm-client-asi/src/native_invoker.rs` follows this layout: arguments at `+0x00`, return pointer at `+0x08`, argument count at `+0x10` and return count at `+0x14`. Earlier versions had the return pointer at `+0x00` and the arguments at `+0x10`, so handlers read their arguments from the wrong place.
 
 ## Handlers
 
