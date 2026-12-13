@@ -2796,8 +2796,11 @@ mod nui_emergency_release_tests {
         );
     }
 
+    static OVERLAY_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn chat_and_toast_survive_a_busy_present_thread_once() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let held = overlay_state_lock().lock().expect("overlay lock");
         super::push_incoming_chat("test chat during rasterization".into());
         super::push_toast("test toast during rasterization".into());
@@ -2823,6 +2826,7 @@ mod nui_emergency_release_tests {
 
     #[test]
     fn nui_05_shift_esc_survives_overlay_lock_contention() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_nui_focus_state(true, true, false);
         // Simulate the Present thread rasterizing while Shift+Esc arrives.
         let held = overlay_state_lock().lock().expect("overlay lock");
@@ -2837,6 +2841,7 @@ mod nui_emergency_release_tests {
 
     #[test]
     fn creator_open_and_input_capture_flags_never_flap_under_present_lock_contention() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         super::notify_entered_world();
         super::notify_character_required("TestChar");
         assert!(super::is_creator_open());

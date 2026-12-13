@@ -481,8 +481,12 @@ impl StandaloneOverlayUi {
             return;
         }
 
-        // 1. Compact HUD Inbox Badge Pill (top-right, clear of Cash/Bank when paused).
-        if !paused && !(self.creator_open && self.creator_browse_open) {
+        // 1. Compact HUD Inbox Badge Pill (top-right, shown only when history is non-empty or
+        //    the inbox drawer is open so idle gameplay stays uncluttered and clear of Cash/Bank).
+        if !paused
+            && !(self.creator_open && self.creator_browse_open)
+            && (!self.notification_center.is_empty() || self.notification_inbox_ui.open)
+        {
             self.render_inbox_badge_pill(canvas, suppress_sensitive);
         }
 
