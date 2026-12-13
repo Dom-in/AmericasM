@@ -77,6 +77,7 @@ fn directory_obs(
         max_players,
         tags: vec!["rp".to_owned()],
         last_seen_unix,
+        ..ServerListing::default()
     };
     ServerObservation::from_listing(&listing, observed_at_unix)
 }
@@ -692,6 +693,7 @@ fn refresh_update_wan_ping_disabled_server_does_not_false_flap_offline() {
         max_players: 64,
         tags: vec!["rp".to_owned()],
         last_seen_unix: last_seen,
+        ..ServerListing::default()
     };
 
     // Fresh directory heartbeat establishes OnlineOpen baseline.
@@ -1018,6 +1020,7 @@ fn single_refresh_cycle_discovered_plus_udp_status_counts_as_one_confirmation() 
         max_players: 64,
         tags: vec!["rp".to_owned()],
         last_seen_unix: last_seen,
+        ..ServerListing::default()
     };
     let ping = |players: u16| HubPingResult {
         endpoint: ep.to_owned(),
@@ -1100,6 +1103,7 @@ fn single_refresh_cycle_disagreeing_udp_probe_resets_pending_confirmation_streak
             max_players: 64,
             tags: vec!["rp".to_owned()],
             last_seen_unix: 110_025,
+            ..ServerListing::default()
         }],
         local: vec![],
         directory_failed: false,

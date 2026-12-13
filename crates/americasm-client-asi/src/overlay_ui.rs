@@ -2949,6 +2949,7 @@ impl StandaloneOverlayUi {
                             max_players: entry.max_players,
                             tags: vec!["lan".to_owned()],
                             last_seen_unix: 0,
+                            ..ServerListing::default()
                         });
                     }
                 }
@@ -3129,6 +3130,7 @@ impl StandaloneOverlayUi {
                         max_players: saved.profile.default_max_players(),
                         tags: vec!["recent".to_owned()],
                         last_seen_unix: saved.last_connected_unix,
+                        ..ServerListing::default()
                     });
                 }
             }
@@ -3162,6 +3164,7 @@ impl StandaloneOverlayUi {
                         max_players: saved.profile.default_max_players(),
                         tags: vec!["favorite".to_owned()],
                         last_seen_unix: saved.last_connected_unix,
+                        ..ServerListing::default()
                     });
                 }
             }
@@ -10158,6 +10161,7 @@ mod browser_perf_tests {
             tags: vec!["rp".to_owned()],
             profile: ServerProfile::default(),
             last_seen_unix: 1_700_000_000,
+            ..ServerListing::default()
         }
     }
 
@@ -10416,6 +10420,7 @@ mod browser_perf_tests {
                 tags: vec!["roleplay".to_owned(), "onesync".to_owned()],
                 profile: ServerProfile::default(),
                 last_seen_unix: 1_700_000_000,
+                ..ServerListing::default()
             },
             ServerListing {
                 server_id: "srv-b".to_owned(),
@@ -10426,6 +10431,7 @@ mod browser_perf_tests {
                 tags: vec!["freeroam".to_owned(), "drift".to_owned()],
                 profile: ServerProfile::default(),
                 last_seen_unix: 1_700_000_000,
+                ..ServerListing::default()
             },
         ];
         ui.server_pings.insert("10.0.0.10:30120".to_owned(), 32);
@@ -11646,6 +11652,7 @@ mod f09_f11_browser_refresh_tests {
             max_players: 64,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             last_seen_unix: 0,
+            ..ServerListing::default()
         }
     }
 

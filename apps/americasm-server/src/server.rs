@@ -6670,7 +6670,7 @@ impl Server {
         {
             tags.push("whitelist-apps".to_owned());
         }
-        SignedHeartbeat::sign_with_whitelist(
+        SignedHeartbeat::sign_with_metadata(
             &self.server_identity,
             self.config.name.clone(),
             endpoint,
@@ -6679,6 +6679,7 @@ impl Server {
             self.config.max_players,
             tags,
             self.config.whitelist_only,
+            self.config.server_metadata(),
             BanList::now_unix_secs(),
         )
     }
@@ -22339,5 +22340,49 @@ mod tests {
             1,
             "EconomyStore must evict untouched default offline accounts and retain only mutated accounts"
         );
+    }
+
+    #[test]
+    fn build_signed_heartbeat_emits_sanitized_server_metadata_and_verifies() {
+        let cfg = ServerConfig::parse_toml(
+            r#"
+[server]
+bind = "127.0.0.1:0"
+name = "Portwatch RP"
+icon_url = "https://cdn.americasm.tech/pw/icon.png"
+banner_url = "https://cdn.americasm.tech/pw/banner.jpg"
+description = "Coastal RP with jobs & economy."
+website = "https://portwatch.example.com"
+discord = "https://discord.gg/portwatch2"
+"#,
+        );
+        let server = Server::bind(cfg).expect("bind server with metadata");
+        let hb = server.build_signed_heartbeat();
+        assert_eq!(hb.verify(BanList::now_unix_secs()), Ok(()));
+        assert_eq!(
+            hb.icon_url.as_deref(),
+            Some("https://cdn.americasm.tech/pw/icon.png")
+        );
+        assert_eq!(
+            hb.banner_url.as_deref(),
+            Some("https://cdn.americasm.tech/pw/banner.jpg")
+        );
+        assert_eq!(
+            hb.description.as_deref(),
+            Some("Coastal RP with jobs & economy.")
+        );
+        assert_eq!(hb.website.as_deref(), Some("https://portwatch.example.com"));
+        assert_eq!(hb.discord.as_deref(), Some("https://discord.gg/portwatch2"));
+
+        let parsed = SignedHeartbeat::parse_json(&hb.to_json()).unwrap();
+        assert_eq!(parsed.verify(BanList::now_unix_secs()), Ok(()));
+        let listing = parsed.to_listing(BanList::now_unix_secs());
+        assert_eq!(listing.icon_url, hb.icon_url);
+        assert_eq!(listing.discord, hb.discord);
+
+        // Server without metadata emits compact 1.x heartbeat without metadata keys.
+        let plain_hb = review_server().build_signed_heartbeat();
+        assert_eq!(plain_hb.verify(BanList::now_unix_secs()), Ok(()));
+        assert!(!plain_hb.to_json().contains("icon_url"));
     }
 }

@@ -34,6 +34,7 @@ fn city() -> StandaloneOverlayUi {
             max_players: 64,
             profile: Default::default(),
             last_seen_unix: 1_700_000_000,
+            ..ServerListing::default()
         });
     }
     ui.record_recent_server("192.0.2.1:30120", "Harbor City", Default::default());

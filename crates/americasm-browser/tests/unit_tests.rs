@@ -81,6 +81,7 @@ fn masterlist_http_fetch_filtering_and_servers_toml_persistence() {
             max_players: 64,
             tags: vec!["rp".to_owned(), "high".to_owned()],
             last_seen_unix: 1_750_000_000,
+            ..ServerListing::default()
         },
         ServerListing {
             server_id: "cta:22222222222222222222222222222222".to_owned(),
@@ -91,6 +92,7 @@ fn masterlist_http_fetch_filtering_and_servers_toml_persistence() {
             max_players: 32,
             tags: vec!["freeroam".to_owned(), "standard".to_owned()],
             last_seen_unix: 1_750_000_000,
+            ..ServerListing::default()
         },
     ];
     let body = encode_server_listings_json(&listings);
@@ -501,4 +503,96 @@ fn browser_normalizes_hostnames_and_rejects_invalid_addresses() {
             .endpoint,
         "[::1]:30120"
     );
+}
+
+#[test]
+fn masterlist_http_fetch_propagates_and_sanitizes_showcase_metadata() {
+    let raw_json = r#"[
+        {
+            "server_id": "cta:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "Portwatch RP",
+            "endpoint": "203.0.113.50:30120",
+            "profile": "high",
+            "players": 31,
+            "max_players": 64,
+            "tags": ["rp"],
+            "whitelisted": true,
+            "last_seen_unix": 1800000500,
+            "icon_url": "https://cdn.americasm.tech/pw/icon.png",
+            "banner_url": "https://cdn.americasm.tech/pw/banner.jpg",
+            "description": "Coastal community RP with custom jobs.",
+            "website": "https://portwatch.example.com",
+            "discord": "https://discord.gg/portwatch"
+        },
+        {
+            "server_id": "cta:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "name": "Unsafe Meta",
+            "endpoint": "203.0.113.51:30120",
+            "profile": "standard",
+            "players": 4,
+            "max_players": 32,
+            "tags": ["freeroam"],
+            "whitelisted": false,
+            "last_seen_unix": 1800000500,
+            "icon_url": "javascript:alert(1)",
+            "banner_url": "https://127.0.0.1/secret.png",
+            "description": "Plain\u0000 text",
+            "website": "http://insecure.example.com",
+            "discord": "https://evil.example.com/invite/abc"
+        }
+    ]"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = [0u8; 512];
+        let _ = stream.read(&mut req);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            raw_json.len(),
+            raw_json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let servers = fetch_masterlist_servers(&format!("http://{http_addr}"), Duration::from_secs(2))
+        .expect("fetch masterlist with showcase metadata");
+    srv.join().unwrap();
+    assert_eq!(servers.len(), 2);
+
+    let pw = servers.iter().find(|s| s.name == "Portwatch RP").unwrap();
+    assert_eq!(
+        pw.icon_url.as_deref(),
+        Some("https://cdn.americasm.tech/pw/icon.png")
+    );
+    assert_eq!(
+        pw.banner_url.as_deref(),
+        Some("https://cdn.americasm.tech/pw/banner.jpg")
+    );
+    assert_eq!(
+        pw.description.as_deref(),
+        Some("Coastal community RP with custom jobs.")
+    );
+    assert_eq!(pw.website.as_deref(), Some("https://portwatch.example.com"));
+    assert_eq!(pw.discord.as_deref(), Some("https://discord.gg/portwatch"));
+
+    // Filter also matches description text cleanly.
+    let by_desc = filter_listings(
+        &servers,
+        &ServerFilter {
+            query: "custom jobs".to_owned(),
+            ..ServerFilter::default()
+        },
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(by_desc.len(), 1);
+    assert_eq!(by_desc[0].name, "Portwatch RP");
+
+    let bad = servers.iter().find(|s| s.name == "Unsafe Meta").unwrap();
+    assert_eq!(bad.icon_url, None);
+    assert_eq!(bad.banner_url, None);
+    assert_eq!(bad.description.as_deref(), Some("Plain text"));
+    assert_eq!(bad.website, None);
+    assert_eq!(bad.discord, None);
 }
