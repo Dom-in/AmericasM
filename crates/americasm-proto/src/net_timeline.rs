@@ -53,6 +53,7 @@ pub struct SenderTimeline {
     len: usize,
     head: usize,
     min: i64,
+    last_receiver_ms: Option<u64>,
     /// Exponential average of how far each sample sits above the minimum (ms).
     excess_avg: f32,
     /// Fast-attack, slow-decay peak of the excess (ms).
@@ -72,6 +73,7 @@ impl SenderTimeline {
             len: 0,
             head: 0,
             min: 0,
+            last_receiver_ms: None,
             excess_avg: 0.0,
             excess_peak: 0.0,
         }
@@ -116,15 +118,31 @@ impl SenderTimeline {
         self.min = self.offsets_iter().min().unwrap_or(off);
         let polling = clamp_i64(poll_gap_ms.min(1_000));
         let excess = (off - self.min - polling).clamp(0, 1_000) as f32;
+        let dt_ms = self
+            .last_receiver_ms
+            .map_or(0.0, |prev| receiver_ms.saturating_sub(prev).min(10_000) as f32);
+        self.last_receiver_ms = Some(receiver_ms);
         if self.len == 1 {
             self.excess_avg = 0.0;
             self.excess_peak = 0.0;
         } else {
-            self.excess_avg += (excess - self.excess_avg) * 0.1;
+            // Time-weight jitter decay (~400 ms avg, ~2 s peak — matching 0.1 / 0.02 at 25 Hz)
+            // so low-rate idle heartbeats recover low display age at the same wall-clock speed.
+            let alpha_avg = if dt_ms > 0.0 {
+                1.0 - (-dt_ms / 400.0).exp()
+            } else {
+                0.1
+            };
+            let alpha_peak = if dt_ms > 0.0 {
+                1.0 - (-dt_ms / 2_000.0).exp()
+            } else {
+                0.0
+            };
+            self.excess_avg += (excess - self.excess_avg) * alpha_avg;
             self.excess_peak = if excess > self.excess_peak {
                 excess
             } else {
-                self.excess_peak + (excess - self.excess_peak) * 0.02
+                self.excess_peak + (excess - self.excess_peak) * alpha_peak
             };
         }
     }
@@ -705,6 +723,38 @@ mod tests {
             rough.delay_ms() > calm.delay_ms() + 30.0,
             "rough={}",
             rough.delay_ms()
+        );
+    }
+
+    #[test]
+    fn render_clock_recovers_delay_during_low_rate_idle_heartbeats() {
+        let mut clock = RenderClock::new(40.0);
+        // Prime steady baseline at 25 Hz.
+        for i in 0..10u64 {
+            let t = i * 40;
+            clock.observe(t + 20, t);
+            let _ = clock.render_ms(t + 20);
+        }
+        // Inject one transient 80 ms spike.
+        clock.observe(400 + 20 + 80, 400);
+        let _ = clock.render_ms(500);
+        assert!(
+            clock.target_delay_ms() > RENDER_DELAY_MIN_MS + 40.0,
+            "spike did not raise target delay: {}",
+            clock.target_delay_ms()
+        );
+        // Follow with low-rate 600 ms idle heartbeats for 4 seconds.
+        let mut t = 1_000u64;
+        while t <= 4_400 {
+            clock.observe(t + 20, t);
+            let _ = clock.render_ms(t + 20);
+            t += 600;
+        }
+        assert!(
+            clock.target_delay_ms() <= RENDER_DELAY_MIN_MS + 5.0,
+            "idle heartbeats starved jitter decay: target_delay_ms={} (min={})",
+            clock.target_delay_ms(),
+            RENDER_DELAY_MIN_MS
         );
     }
 }

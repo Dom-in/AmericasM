@@ -191,7 +191,8 @@ const HISTORY_MS: u64 = 500;
 #[derive(Clone, Debug, PartialEq)]
 struct VehicleReceipt {
     stamp: VehicleStamp,
-    published_ms: Option<u64>,
+    published_ms: std::cell::Cell<Option<u64>>,
+    polled: bool,
     received: Instant,
     consumed: bool,
     earlier: Vec<VehicleMotion>,
@@ -201,7 +202,8 @@ impl VehicleReceipt {
     fn new(stamp: VehicleStamp, received: Instant) -> Self {
         Self {
             stamp,
-            published_ms: None,
+            published_ms: std::cell::Cell::new(None),
+            polled: false,
             received,
             consumed: false,
             earlier: Vec::new(),
@@ -234,7 +236,8 @@ impl VehicleReceipt {
             }
         }
         if self.stamp.tick != stamp.tick {
-            self.published_ms = None;
+            self.published_ms.set(None);
+            self.polled = false;
         }
         self.stamp = stamp;
         self.received = now;
@@ -518,6 +521,11 @@ pub struct ClientTransport {
     /// Last publication actually seen for a previous visit. Only active
     /// and recently departed players can retain an entry in this session.
     retired_pose_ticks: BTreeMap<PlayerId, u32>,
+    /// Per-peer visibility generation incremented on every `PlayerLeave` and `PlayerJoin`
+    /// so pose, seat, emote, and voice state share one consistent lifecycle epoch.
+    peer_visibility_gen: BTreeMap<PlayerId, u32>,
+    /// Last reported local player position used for S08 vehicle-cap distance priority.
+    last_local_pos: [f32; 3],
     state_bags: StateBagStore,
     bag_notifications: bool,
     pending_bag_deltas: Vec<StateBagDelta>,
@@ -629,6 +637,8 @@ impl ClientTransport {
             remote_players: BTreeMap::new(),
             recently_left: BTreeMap::new(),
             retired_pose_ticks: BTreeMap::new(),
+            peer_visibility_gen: BTreeMap::new(),
+            last_local_pos: [0.0; 3],
             state_bags: StateBagStore::new(),
             bag_notifications: true,
             pending_bag_deltas: Vec::new(),
@@ -926,6 +936,8 @@ impl ClientTransport {
         self.remote_players.clear();
         self.recently_left.clear();
         self.retired_pose_ticks.clear();
+        self.peer_visibility_gen.clear();
+        self.last_local_pos = [0.0; 3];
         self.state_bags.clear();
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
@@ -1410,11 +1422,90 @@ impl ClientTransport {
         }
     }
 
+    /// Current visibility generation for `id` (incremented on every `PlayerJoin` / `PlayerLeave`).
+    pub fn peer_visibility_gen(&self, id: PlayerId) -> u32 {
+        self.peer_visibility_gen.get(&id).copied().unwrap_or(0)
+    }
+
+    fn bump_peer_visibility_gen(&mut self, id: PlayerId) {
+        if self.peer_visibility_gen.len() >= MAX_RECENTLY_LEFT * 2
+            && !self.peer_visibility_gen.contains_key(&id)
+            && let Some(&evicted) = self
+                .peer_visibility_gen
+                .keys()
+                .find(|pid| !self.remote_players.contains_key(pid))
+        {
+            self.peer_visibility_gen.remove(&evicted);
+        }
+        let epoch = self.peer_visibility_gen.entry(id).or_insert(0);
+        *epoch = epoch.wrapping_add(1).max(1);
+    }
+
+    fn highest_observed_server_tick(&self) -> Option<u32> {
+        let mut best: Option<u32> = (self.rx_tick_bits != 0).then_some(self.last_rx_snapshot_tick);
+        let mut consider = |tick: u32| {
+            best = Some(match best {
+                Some(cur) if (tick.wrapping_sub(cur) as i32) <= 0 => cur,
+                _ => tick,
+            });
+        };
+        for &(t, _) in self.tick_times.iter().flatten() {
+            consider(t);
+        }
+        for receipt in self.vehicle_last_seen.values() {
+            consider(receipt.stamp.tick);
+        }
+        best
+    }
+
+    fn select_vehicle_eviction_victim(&self, incoming: &VehicleState) -> Option<NetEntityId> {
+        let local_id = self.local_player_id;
+        let incoming_occupied = !incoming.seat_occupants.is_empty()
+            || (incoming.owner.is_valid() && Some(incoming.owner) == local_id);
+        let dist_sq = |p: [f32; 3]| {
+            let dx = p[0] - self.last_local_pos[0];
+            let dy = p[1] - self.last_local_pos[1];
+            let dz = p[2] - self.last_local_pos[2];
+            let sq = dx * dx + dy * dy + dz * dz;
+            if sq.is_finite() { sq } else { f32::MAX }
+        };
+        let incoming_dist = dist_sq(incoming.pos).sqrt();
+        let mut victim: Option<(NetEntityId, f32, Instant)> = None;
+        for (&vid, v) in &self.vehicles {
+            if !v.seat_occupants.is_empty() || (v.owner.is_valid() && Some(v.owner) == local_id) {
+                continue;
+            }
+            let d = dist_sq(v.pos).sqrt();
+            let rx = self
+                .vehicle_last_seen
+                .get(&vid)
+                .map_or(self.started_at, |r| r.received);
+            let better = match victim {
+                None => true,
+                Some((_, best_d, best_rx)) => {
+                    d > best_d + 1.0 || ((d - best_d).abs() <= 1.0 && rx < best_rx)
+                }
+            };
+            if better {
+                victim = Some((vid, d, rx));
+            }
+        }
+        let (vid, victim_dist, _) = victim?;
+        if incoming_occupied || incoming_dist + 25.0 < victim_dist {
+            Some(vid)
+        } else {
+            None
+        }
+    }
+
     /// Sends the local player's latest transform/vehicle state over the encrypted unreliable channel.
     pub fn send_local_state(&mut self, state: &PlayerState) -> Result<(), TransportError> {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
         };
+        if state.pos.iter().all(|v| v.is_finite()) {
+            self.last_local_pos = state.pos;
+        }
         let mut stamped = state.clone();
         stamped.player_id = local_id;
         if stamped.seq == 0 {
@@ -1799,9 +1890,9 @@ impl ClientTransport {
             let last_seen = &mut self.vehicle_last_seen;
             self.vehicles.retain(|net_id, _| {
                 let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
-                    // The latest-state view must not report a fresh sample just
-                    // because a matching rider arrived on a subsequent poll.
-                    receipt.published_ms.get_or_insert(receipt.stamp.server_ms);
+                    // Mark polled so the first caller reading `vehicle_server_time_ms` freezes the
+                    // published stamp for this tick, without freezing before unread polls refine it.
+                    receipt.polled = true;
                     now.saturating_duration_since(receipt.received) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
@@ -2288,7 +2379,12 @@ impl ClientTransport {
                     }
                     let exists = self.vehicles.contains_key(&vehicle.net_id);
                     if !exists && self.vehicles.len() >= MAX_CLIENT_VEHICLES {
-                        continue;
+                        if let Some(victim) = self.select_vehicle_eviction_victim(&vehicle) {
+                            self.vehicles.remove(&victim);
+                            self.vehicle_last_seen.remove(&victim);
+                        } else {
+                            continue;
+                        }
                     }
                     if vehicle.model == 0
                         && let Some(prev) = self.vehicles.get(&vehicle.net_id)
@@ -2461,6 +2557,7 @@ impl ClientTransport {
                     return;
                 }
                 self.recently_left.remove(&player.player_id);
+                self.bump_peer_visibility_gen(player.player_id);
                 let entry = self
                     .remote_players
                     .entry(player.player_id)
@@ -2472,11 +2569,19 @@ impl ClientTransport {
                 events.push(ClientEvent::PlayerJoined(player));
             }
             ReliableMsg::PlayerLeave { player_id, reason } => {
-                if let Some(tick) = self
+                self.bump_peer_visibility_gen(player_id);
+                let seen_tick = self
                     .remote_players
                     .remove(&player_id)
-                    .and_then(|peer| peer.last_snapshot_tick)
+                    .and_then(|peer| peer.last_snapshot_tick);
+                if let Some(tick) = seen_tick {
+                    self.retired_pose_ticks.insert(player_id, tick);
+                } else if !self.retired_pose_ticks.contains_key(&player_id)
+                    && let Some(tick) = self.highest_observed_server_tick()
                 {
+                    // Peer left before any pose arrived for this visit: seed the retired
+                    // boundary with the highest observed server tick so delayed in-flight
+                    // snapshots from the departed visit cannot resurrect after rejoin (S03).
                     self.retired_pose_ticks.insert(player_id, tick);
                 }
                 self.pending_snapshot_seen.remove(&player_id);
@@ -2960,6 +3065,14 @@ impl ClientTransport {
         }
         match best {
             Some((d, ms)) if d.abs() <= 250 => (ms as i64 + d * interval).max(0) as u64,
+            Some((d, ms)) if d.abs() <= 10_000 && fallback_ms > 0 => {
+                let projected = (ms as i64 + d * interval).max(0) as u64;
+                if projected.abs_diff(fallback_ms) <= 500 {
+                    projected
+                } else {
+                    fallback_ms
+                }
+            }
             _ => fallback_ms,
         }
     }
@@ -2980,9 +3093,17 @@ impl ClientTransport {
     /// Stable for that tick. Interpolators can refine an undisplayed pose
     /// through [`Self::drain_vehicle_motion`].
     pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
-        self.vehicle_last_seen
-            .get(&id)
-            .map(|last| last.published_ms.unwrap_or(last.stamp.server_ms))
+        self.vehicle_last_seen.get(&id).map(|last| {
+            if let Some(ms) = last.published_ms.get() {
+                ms
+            } else {
+                let ms = last.stamp.server_ms;
+                if last.polled {
+                    last.published_ms.set(Some(ms));
+                }
+                ms
+            }
+        })
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
@@ -3015,6 +3136,8 @@ impl ClientTransport {
         self.remote_players.clear();
         self.recently_left.clear();
         self.retired_pose_ticks.clear();
+        self.peer_visibility_gen.clear();
+        self.last_local_pos = [0.0; 3];
         self.state_bags.clear();
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
@@ -4261,6 +4384,55 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_time_refinement_before_read_updates_published_timestamp() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        c.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_car(101, 1.), now, 4040, &mut Vec::new());
+        // Poll runs before the 60 Hz frame consumes vehicle_server_time_ms.
+        let _ = c.poll();
+        // Matching StateSnapshot arrives on a later poll before the frame reads the timestamp.
+        c.handle_packet(timed_rider(101, 4070), now, 4070, &mut Vec::new());
+        let _ = c.poll();
+        assert_eq!(
+            c.vehicle_server_time_ms(id),
+            Some(4070),
+            "unread poll prematurely froze nominal vehicle timestamp"
+        );
+    }
+
+    #[test]
+    fn vehicle_time_stays_continuous_past_250_ticks_without_actor_snapshots() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        // Anchor tick 100 at 4000 ms.
+        c.handle_packet(timed_rider(100, 4000), now, 4020, &mut Vec::new());
+        // Advance >250 ticks with KeepaliveAcks keeping render_clock alive and jittery arrival.
+        let ack = c.reliable.build_unreliable(UnreliableMsg::KeepaliveAck {
+            nonce: 1,
+            client_time_ms: 0,
+            server_time_ms: 14_000,
+        });
+        c.handle_packet(ack, now, 14_020, &mut Vec::new());
+        c.handle_packet(timed_car(350, 10.0), now, 14_020, &mut Vec::new());
+        let t_250 = c.vehicle_server_time_ms(id).unwrap();
+        // Tick 351 arrives 30 ms late due to jitter.
+        c.handle_packet(timed_car(351, 10.8), now, 14_090, &mut Vec::new());
+        let t_251 = c.vehicle_server_time_ms(id).unwrap();
+        assert_eq!(
+            t_251.saturating_sub(t_250),
+            40,
+            "tick 351 jumped from {t_250} to {t_251} past 250-tick window"
+        );
+    }
+
+    #[test]
     fn vehicle_time_matches_its_rider_after_a_late_tick_and_catch_up_in_either_order() {
         let now = Instant::now();
         let stamps = |car_first: bool| {
@@ -5003,6 +5175,99 @@ mod tests {
         let veh = &client.vehicles()[&NetEntityId(10)];
         assert_eq!(veh.owner, PlayerId::NONE);
         assert_eq!(veh.seat_occupants, vec![(1, PlayerId(1))]);
+    }
+
+    #[test]
+    fn s03_unseen_visit_leave_rejects_delayed_pre_leave_pose_after_rejoin() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let mut ev = Vec::new();
+        // Peer 3 establishes server timeline at tick 100 while Peer 2 has no seen pose yet.
+        c.handle_packet(compact_peer_pose(3, 100, 1, 20.0), now, 100, &mut ev);
+        let gen0 = c.peer_visibility_gen(PlayerId(2));
+        // Peer 2 leaves before any pose for Peer 2 was received, then rejoins.
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "routing_bucket".to_owned(),
+            },
+            now,
+            110,
+            &mut ev,
+        );
+        let gen1 = c.peer_visibility_gen(PlayerId(2));
+        assert!(gen1 > gen0, "leave must advance peer visibility generation");
+        c.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Peer2".to_owned(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+            120,
+            &mut ev,
+        );
+        let gen2 = c.peer_visibility_gen(PlayerId(2));
+        assert!(gen2 > gen1, "rejoin must advance peer visibility generation");
+        // Delayed unseen pose from visit 1 (tick 98 <= 100) must NOT resurrect after rejoin.
+        c.handle_packet(compact_peer_pose(2, 98, 2, 55.0), now, 130, &mut ev);
+        assert!(
+            c.remote_player(PlayerId(2))
+                .unwrap()
+                .latest_state()
+                .is_none(),
+            "delayed unseen pose from departed visit resurrected after rejoin"
+        );
+        // Fresh visit 2 pose (tick 105 > 100) is accepted cleanly.
+        c.handle_packet(compact_peer_pose(2, 105, 3, 99.0), now, 140, &mut ev);
+        assert_eq!(
+            c.remote_player(PlayerId(2))
+                .unwrap()
+                .latest_state()
+                .unwrap()
+                .pos[0],
+            99.0
+        );
+    }
+
+    #[test]
+    fn s08_occupied_vehicle_evicts_farthest_parked_car_at_cap() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        let mut ev = Vec::new();
+        // Fill all 64 slots with unoccupied parked cars at distances 10..=640 m.
+        let parked: Vec<VehicleState> = (1..=MAX_CLIENT_VEHICLES as u32)
+            .map(|i| VehicleState {
+                net_id: NetEntityId(i),
+                owner: PlayerId::NONE,
+                model: 0xabcd,
+                pos: [i as f32 * 10.0, 0.0, 0.0],
+                ..VehicleState::default()
+            })
+            .collect();
+        c.handle_packet(vehicle_update(10, parked), now, 100, &mut ev);
+        assert_eq!(c.vehicles().len(), MAX_CLIENT_VEHICLES);
+        // Approaching occupied car (net_id 999) must evict farthest parked car (net_id 64).
+        let occupied = VehicleState {
+            net_id: NetEntityId(999),
+            owner: PlayerId(2),
+            model: 0xabcd,
+            pos: [30.0, 0.0, 0.0],
+            seat_occupants: vec![(0, PlayerId(2))],
+            ..VehicleState::default()
+        };
+        c.handle_packet(vehicle_update(11, vec![occupied]), now, 140, &mut ev);
+        assert_eq!(c.vehicles().len(), MAX_CLIENT_VEHICLES);
+        assert!(
+            c.vehicles().contains_key(&NetEntityId(999)),
+            "approaching occupied vehicle was rejected by 64 parked cars"
+        );
+        assert!(
+            !c.vehicles().contains_key(&NetEntityId(MAX_CLIENT_VEHICLES as u32)),
+            "expected farthest parked car to be evicted"
+        );
     }
 
     #[test]

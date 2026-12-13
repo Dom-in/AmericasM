@@ -1817,6 +1817,18 @@ impl EntityAuthority {
         net_id: NetEntityId,
         candidates: &[(PlayerId, [f32; 3], u32)],
     ) -> Option<EpochOwnershipTransfer> {
+        self.handoff_on_vehicle_exit_mode(exiting_player, net_id, candidates, true)
+    }
+
+    /// Unified exit handoff for both Infinity (`allow_nearby_observer = true`) and default
+    /// non-Infinity (`allow_nearby_observer = false`, seated passenger only) population modes.
+    pub fn handoff_on_vehicle_exit_mode(
+        &mut self,
+        exiting_player: PlayerId,
+        net_id: NetEntityId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+        allow_nearby_observer: bool,
+    ) -> Option<EpochOwnershipTransfer> {
         let _ = self.release_player_seat(exiting_player);
         let idx = self.find_idx(net_id).ok()?;
         let old_owner = self.vehicles[idx].owner;
@@ -1826,7 +1838,8 @@ impl EntityAuthority {
         let veh_pos = self.vehicles[idx].pos;
         let veh_bucket = self.bucket_of(net_id);
 
-        // Prefer a remaining seated passenger first, otherwise nearest observer within 220 m.
+        // Prefer a remaining seated passenger first (in BOTH population modes); only hand an empty
+        // vehicle to an on-foot observer when `allow_nearby_observer` (Infinity mode) is enabled.
         let passenger_candidate = self.vehicles[idx]
             .seat_occupants
             .iter()
@@ -1834,8 +1847,9 @@ impl EntityAuthority {
 
         let new_owner = if let Some(p) = passenger_candidate {
             p
-        } else if let Some((best_id, best_dist_sq)) =
-            nearest_player_in_bucket(veh_pos, veh_bucket, exiting_player, candidates)
+        } else if allow_nearby_observer
+            && let Some((best_id, best_dist_sq)) =
+                nearest_player_in_bucket(veh_pos, veh_bucket, exiting_player, candidates)
             && best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ
         {
             best_id

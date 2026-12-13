@@ -480,12 +480,24 @@ pub(crate) fn engine_walk_step(
     (if forward.is_finite() { forward } else { 0.0 }, net_step)
 }
 
-/// Bounded per-player emote lifecycle tracker (`pending_anims`, `active_anims`, and
-/// `interrupted_emotes`) extracted from `StandaloneWorldSync`.
+/// Maximum time a persistent (looping/hold) remote emote waits for its target avatar to finish
+/// streaming in before expiring (S12).
+pub(crate) const MAX_DEFERRED_EMOTE_AGE: Duration = Duration::from_secs(15);
+
+/// True when an `AnimSync` persists until explicitly stopped (RAGE9 loop `0x20`, legacy loop
+/// `0x01`, or play-once-and-hold without the one-shot auto-blend-out flag `0x8000`).
+#[inline]
+pub(crate) fn is_persistent_emote_flags(flags: u32) -> bool {
+    (flags & 0x20) != 0 || (flags & 0x01) != 0 || (flags & 0x8000) == 0
+}
+
+/// Bounded per-player emote lifecycle tracker (`pending_anims`, `active_anims`,
+/// `deferred_remote_anims`, and `interrupted_emotes`) extracted from `StandaloneWorldSync`.
 #[derive(Debug, Default)]
 pub(crate) struct RemoteEmoteTracker {
     pending_anims: Vec<AnimSync>,
     active_anims: HashMap<PlayerId, AnimSync>,
+    deferred_remote_anims: HashMap<PlayerId, (AnimSync, Instant)>,
     interrupted_emotes: Vec<PlayerId>,
 }
 
@@ -515,16 +527,18 @@ impl RemoteEmoteTracker {
     /// Retires queued plays for `player_id` and records a native stop if an emote was active.
     pub(crate) fn interrupt_emote(&mut self, player_id: PlayerId) {
         self.pending_anims.retain(|a| a.player_id != player_id);
+        self.deferred_remote_anims.remove(&player_id);
         if self.active_anims.remove(&player_id).is_some() {
             self.interrupted_emotes.push(player_id);
         }
     }
 
-    /// Drops all pending, active, and interrupted emote records for `player_id` (used on
+    /// Drops all pending, active, deferred, and interrupted emote records for `player_id` (used on
     /// departure, remote respawn, and local ped recreation).
     pub(crate) fn clear_ped_emotes(&mut self, player_id: PlayerId) {
         self.pending_anims.retain(|a| a.player_id != player_id);
         self.active_anims.remove(&player_id);
+        self.deferred_remote_anims.remove(&player_id);
         self.interrupted_emotes.retain(|&id| id != player_id);
     }
 
@@ -539,6 +553,7 @@ impl RemoteEmoteTracker {
     /// Records the play or stop transition in `active_anims`, returning `true` if `anim` is a stop.
     pub(crate) fn apply_anim_state(&mut self, anim: &AnimSync) -> bool {
         let is_stop = anim.dict_hash == 0 || anim.clip_hash == 0;
+        self.deferred_remote_anims.remove(&anim.player_id);
         if is_stop {
             self.active_anims.remove(&anim.player_id);
         } else {
@@ -547,13 +562,51 @@ impl RemoteEmoteTracker {
         is_stop
     }
 
-    pub(crate) fn retain_live(&mut self, mut keep: impl FnMut(PlayerId) -> bool) {
-        self.active_anims.retain(|&pid, _| keep(pid));
+    /// Defers a persistent remote emote while the target player's avatar is still streaming in (S12).
+    pub(crate) fn defer_remote_anim(&mut self, anim: AnimSync, now: Instant) {
+        if anim.dict_hash == 0 || anim.clip_hash == 0 || !is_persistent_emote_flags(anim.flags) {
+            return;
+        }
+        self.deferred_remote_anims
+            .insert(anim.player_id, (anim, now));
+    }
+
+    /// Drains deferred persistent emotes whose target avatar is now ready to play them.
+    pub(crate) fn take_ready_deferred(&mut self, mut is_ready: impl FnMut(PlayerId) -> bool) -> Vec<AnimSync> {
+        let ready_pids: Vec<PlayerId> = self
+            .deferred_remote_anims
+            .keys()
+            .copied()
+            .filter(|&pid| is_ready(pid))
+            .collect();
+        let mut out = Vec::with_capacity(ready_pids.len());
+        for pid in ready_pids {
+            if let Some((anim, _)) = self.deferred_remote_anims.remove(&pid) {
+                out.push(anim);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn retain_live_with_deadline(
+        &mut self,
+        now: Instant,
+        mut keep_active: impl FnMut(PlayerId) -> bool,
+        mut keep_deferred_peer: impl FnMut(PlayerId) -> bool,
+    ) {
+        self.deferred_remote_anims.retain(|&pid, &mut (_, queued_at)| {
+            keep_deferred_peer(pid)
+                && now.saturating_duration_since(queued_at) < MAX_DEFERRED_EMOTE_AGE
+        });
+        let deferred = &self.deferred_remote_anims;
+        self.active_anims
+            .retain(|&pid, _| keep_active(pid) || deferred.contains_key(&pid));
     }
 
     pub(crate) fn clear(&mut self) {
         self.pending_anims.clear();
         self.active_anims.clear();
+        self.deferred_remote_anims.clear();
         self.interrupted_emotes.clear();
     }
 
@@ -625,5 +678,57 @@ mod tests {
         let pending = tracker.take_pending();
         assert_eq!(pending.len(), MAX_PENDING_ANIMS);
         assert_eq!(pending[0].clip_hash, 11);
+    }
+
+    #[test]
+    fn s12_deferred_persistent_emote_survives_avatar_streaming_and_expires_after_deadline() {
+        let mut tracker = RemoteEmoteTracker::default();
+        let pid = PlayerId(9);
+        let now = Instant::now();
+        // Persistent looping emote (0x20) arrives while remote avatar is still streaming in.
+        let mut loop_anim = sample_anim(9, 0x1111, 0x2222);
+        loop_anim.flags = 0x20;
+        tracker.queue_anim_sync(loop_anim.clone());
+        let drained = tracker.take_pending();
+        for a in drained {
+            assert!(!tracker.apply_anim_state(&a));
+            tracker.defer_remote_anim(a, now);
+        }
+        // Avatar is not spawned yet, but peer is still in `remote_players`: must NOT erase active!
+        tracker.retain_live_with_deadline(now + Duration::from_secs(2), |_| false, |p| p == pid);
+        assert_eq!(tracker.active_anim(pid), Some(&loop_anim));
+        // Avatar finishes streaming in at t+3s -> deferred emote drains and plays.
+        let ready = tracker.take_ready_deferred(|p| p == pid);
+        assert_eq!(ready, vec![loop_anim.clone()]);
+
+        // Deferred emote expires past MAX_DEFERRED_EMOTE_AGE (15 s) if avatar never loads.
+        tracker.apply_anim_state(&loop_anim);
+        tracker.defer_remote_anim(loop_anim.clone(), now);
+        tracker.retain_live_with_deadline(
+            now + MAX_DEFERRED_EMOTE_AGE + Duration::from_secs(1),
+            |_| false,
+            |p| p == pid,
+        );
+        assert!(tracker.active_anim(pid).is_none());
+        assert!(tracker.take_ready_deferred(|_| true).is_empty());
+
+        // One-shot auto-blend-out gesture (0x8000 without 0x20/0x01) is NOT deferred.
+        let mut one_shot = sample_anim(9, 0x3333, 0x4444);
+        one_shot.flags = 0x208000;
+        assert!(!is_persistent_emote_flags(one_shot.flags));
+        tracker.apply_anim_state(&one_shot);
+        tracker.defer_remote_anim(one_shot, now);
+        assert!(tracker.take_ready_deferred(|_| true).is_empty());
+
+        // Hold-at-end emote (`flags = 0`, e.g., sit / crossarms) IS persistent and deferred.
+        let mut sit = sample_anim(9, 0x5555, 0x6666);
+        sit.flags = 0;
+        assert!(is_persistent_emote_flags(sit.flags));
+        tracker.apply_anim_state(&sit);
+        tracker.defer_remote_anim(sit.clone(), now);
+        // Interrupt / peer leave clears deferred emote cleanly.
+        tracker.clear_ped_emotes(pid);
+        assert!(tracker.take_ready_deferred(|_| true).is_empty());
+        assert!(tracker.active_anim(pid).is_none());
     }
 }

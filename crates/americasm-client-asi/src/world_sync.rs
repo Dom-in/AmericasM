@@ -7,7 +7,7 @@
 //!   `CWeather::FindIndex` / `ForceNow` / `SetOverTime`, clean release on disconnect)
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -2044,6 +2044,8 @@ pub struct VehicleInterpSample {
 pub struct VehicleSampledPose {
     pub pos: [f32; 3],
     pub rot_quat: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
     pub steer_angle: f32,
     pub dead_reckoned: bool,
 }
@@ -2356,23 +2358,46 @@ impl VehicleInterpBuffer {
             return false;
         }
         let dt = duration.as_secs_f32();
-        // Both tangents must point along the chord and cover its length.
-        // Comparing speed separately allows for the curvature of a bend.
+        // Turn- and accel-aware consistency check: allow realistic cornering (up to 60 deg over
+        // the <= 0.5 s gap) and realistic vehicle accel/decel (<= 25 m/s^2), while still rejecting
+        // real stops, reversals, 90 deg jumps, and lateral excursions.
         let chord: [f32; 3] = std::array::from_fn(|i| next.pos[i] - prev.pos[i]);
         let length = d2.sqrt();
-        let dot = |v: [f32; 3]| chord[0] * v[0] + chord[1] * v[1] + chord[2] * v[2];
-        for vel in [prev.vel, next.vel] {
-            let speed = dist_sq_3d(vel, [0.; 3]).sqrt();
-            if (speed * dt - length).abs() > 0.08 * length + 0.02
-                || dot(vel) < 0.98 * length * speed
-            {
-                return false;
-            }
+        let prev_speed = dist_sq_3d(prev.vel, [0.; 3]).sqrt();
+        let next_speed = dist_sq_3d(next.vel, [0.; 3]).sqrt();
+        if prev_speed < 0.5 || next_speed < 0.5 {
+            return false;
         }
-        // Never cut across a lateral move or an excursion past the endpoint.
-        let u = dot(std::array::from_fn(|i| held.pos[i] - prev.pos[i])) / d2;
+        let dot_v = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cos_turn = (dot_v(prev.vel, next.vel) / (prev_speed * next_speed)).clamp(-1.0, 1.0);
+        if cos_turn < 0.5 {
+            return false;
+        }
+        if dot_v(chord, prev.vel) < 0.70 * length * prev_speed
+            || dot_v(chord, next.vel) < 0.70 * length * next_speed
+        {
+            return false;
+        }
+        if (next_speed - prev_speed).abs() > 25.0 * dt + 0.5 {
+            return false;
+        }
+        let theta = cos_turn.acos();
+        let half_theta = theta * 0.5;
+        let sinc_half = if half_theta > 1e-3 {
+            half_theta.sin() / half_theta
+        } else {
+            1.0
+        };
+        let expected_chord = 0.5 * (prev_speed + next_speed) * dt * sinc_half;
+        if (expected_chord - length).abs() > 0.12 * length + 0.05 {
+            return false;
+        }
+        // Never cut across a lateral move or an excursion past the endpoint; permit arc sagitta
+        // proportional to the turn angle.
+        let u = dot_v(chord, std::array::from_fn(|i| held.pos[i] - prev.pos[i])) / d2;
         let closest = std::array::from_fn(|i| prev.pos[i] + u * chord[i]);
-        if !(-0.02..=1.02).contains(&u) || dist_sq_3d(held.pos, closest) > 0.01 * d2 + 0.0004 {
+        let max_lat = 0.10 * length + 0.02 + 0.5 * length * half_theta.sin();
+        if !(-0.02..=1.02).contains(&u) || dist_sq_3d(held.pos, closest) > max_lat * max_lat {
             return false;
         }
 
@@ -2383,17 +2408,19 @@ impl VehicleInterpBuffer {
             && at < next.recv_at
             && self.dr_basis.is_none_or(|s| s.recv_at >= start.recv_at)
         {
-            let (old_pos, old_rot, _) = vehicle_pose_between(prev, start, at);
-            let (pos, rot, _) = vehicle_pose_between(prev, next, at);
+            let (old_pos, old_rot, _, _, _) = vehicle_pose_between(prev, start, at);
+            let (pos, rot, _, _) = vehicle_hermite_between(prev, next, at);
             self.absorb_correction(old_pos, old_rot, pos, rot);
             self.was_dead_reckoning = false;
             self.dr_basis = None;
         }
         for i in first..self.len {
             if let Some(s) = &mut self.ring[(self.head + i) % VEH_INTERP_RING_CAP] {
-                let (pos, rot, _) = vehicle_pose_between(prev, next, s.recv_at);
+                let (pos, rot, vel, ang_vel) = vehicle_hermite_between(prev, next, s.recv_at);
                 s.pos = pos;
                 s.rot_quat = rot;
+                s.vel = vel;
+                s.ang_vel = ang_vel;
             }
         }
         true
@@ -2484,9 +2511,13 @@ impl VehicleInterpBuffer {
             // prediction was visible, not the intermediate packet in the ring.
             if let Some(basis) = self.dr_basis {
                 let (pos, rot_quat) = dead_reckon_vehicle(&basis, at);
+                let active = at.saturating_duration_since(basis.recv_at)
+                    < Duration::from_millis(VEH_DEAD_RECKON_MAX_MS);
                 Some(VehicleSampledPose {
                     pos,
                     rot_quat,
+                    vel: if active { basis.vel } else { [0.0; 3] },
+                    ang_vel: if active { basis.ang_vel } else { [0.0; 3] },
                     steer_angle: basis.steer_angle,
                     dead_reckoned: true,
                 })
@@ -2527,7 +2558,8 @@ impl VehicleInterpBuffer {
                 let crossing = prev.recv_at + span.mul_f64(f64::from(distance / path2));
                 if crossing > prev.recv_at {
                     s.recv_at = crossing;
-                    (_, s.rot_quat, s.steer_angle) = vehicle_pose_between(prev, beyond, crossing);
+                    (_, s.rot_quat, s.steer_angle, _, _) =
+                        vehicle_pose_between(prev, beyond, crossing);
                 }
             }
         }
@@ -2559,13 +2591,32 @@ impl VehicleInterpBuffer {
         let oldest = get(0)?;
         let latest = get(self.len - 1)?;
 
-        let (pos, rot_quat, steer_angle, dead_reckoned) =
+        let (pos, rot_quat, vel, ang_vel, steer_angle, dead_reckoned) =
             if self.len == 1 || render_at >= latest.recv_at {
                 let (pos, rot) = dead_reckon_vehicle(&latest, render_at);
+                let elapsed = render_at.saturating_duration_since(latest.recv_at);
                 let moved = render_at > latest.recv_at;
-                (pos, rot, latest.steer_angle, moved)
+                let active_dr = elapsed < Duration::from_millis(VEH_DEAD_RECKON_MAX_MS);
+                let (vel, ang_vel) = if active_dr {
+                    (latest.vel, latest.ang_vel)
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+                (pos, rot, vel, ang_vel, latest.steer_angle, moved)
             } else if render_at <= oldest.recv_at {
-                (oldest.pos, oldest.rot_quat, oldest.steer_angle, false)
+                let (vel, ang_vel) = if render_at == oldest.recv_at {
+                    (oldest.vel, oldest.ang_vel)
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+                (
+                    oldest.pos,
+                    oldest.rot_quat,
+                    vel,
+                    ang_vel,
+                    oldest.steer_angle,
+                    false,
+                )
             } else {
                 // Find bracketing pair `(a, b)` where `a.recv_at <= render_at <= b.recv_at`.
                 let mut pair = (oldest, latest);
@@ -2579,13 +2630,15 @@ impl VehicleInterpBuffer {
                     }
                 }
                 let (a, b) = pair;
-                let (pos, rot, steer) = vehicle_pose_between(a, b, render_at);
-                (pos, rot, steer, false)
+                let (pos, rot, steer, vel, ang_vel) = vehicle_pose_between(a, b, render_at);
+                (pos, rot, vel, ang_vel, steer, false)
             };
 
         Some(VehicleSampledPose {
             pos,
             rot_quat,
+            vel,
+            ang_vel,
             steer_angle,
             dead_reckoned,
         })
@@ -2606,6 +2659,8 @@ impl VehicleInterpBuffer {
         let VehicleSampledPose {
             pos: raw_pos,
             rot_quat: raw_quat,
+            vel,
+            ang_vel,
             steer_angle,
             dead_reckoned,
         } = self.raw_at(render_at)?;
@@ -2658,6 +2713,8 @@ impl VehicleInterpBuffer {
         Some(VehicleSampledPose {
             pos,
             rot_quat: filtered_quat,
+            vel,
+            ang_vel,
             steer_angle,
             dead_reckoned,
         })
@@ -2696,7 +2753,7 @@ fn vehicle_pose_between(
     a: VehicleInterpSample,
     b: VehicleInterpSample,
     render_at: Instant,
-) -> ([f32; 3], [f32; 4], f32) {
+) -> ([f32; 3], [f32; 4], f32, [f32; 3], [f32; 3]) {
     let span_s = b.recv_at.saturating_duration_since(a.recv_at).as_secs_f32();
     let t = if span_s > 1e-6 {
         (render_at.saturating_duration_since(a.recv_at).as_secs_f32() / span_s).clamp(0.0, 1.0)
@@ -2710,7 +2767,45 @@ fn vehicle_pose_between(
     ];
     let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
     let steer = a.steer_angle + (b.steer_angle - a.steer_angle) * t;
-    (pos, rot, steer)
+    let vel = [
+        a.vel[0] + (b.vel[0] - a.vel[0]) * t,
+        a.vel[1] + (b.vel[1] - a.vel[1]) * t,
+        a.vel[2] + (b.vel[2] - a.vel[2]) * t,
+    ];
+    let ang_vel = [
+        a.ang_vel[0] + (b.ang_vel[0] - a.ang_vel[0]) * t,
+        a.ang_vel[1] + (b.ang_vel[1] - a.ang_vel[1]) * t,
+        a.ang_vel[2] + (b.ang_vel[2] - a.ang_vel[2]) * t,
+    ];
+    (pos, rot, steer, vel, ang_vel)
+}
+
+/// Cubic Hermite arc interpolation used by `bridge_relay_hold` to repair relay-capped poses
+/// across turns and accelerations without cutting corners or zeroing interpolated velocity.
+fn vehicle_hermite_between(
+    a: VehicleInterpSample,
+    b: VehicleInterpSample,
+    render_at: Instant,
+) -> ([f32; 3], [f32; 4], [f32; 3], [f32; 3]) {
+    let dt = b.recv_at.saturating_duration_since(a.recv_at).as_secs_f32();
+    let t = if dt > 1e-6 {
+        (render_at.saturating_duration_since(a.recv_at).as_secs_f32() / dt).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    let pos = std::array::from_fn(|i| {
+        h00 * a.pos[i] + h10 * (a.vel[i] * dt) + h01 * b.pos[i] + h11 * (b.vel[i] * dt)
+    });
+    let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
+    let vel = std::array::from_fn(|i| a.vel[i] + (b.vel[i] - a.vel[i]) * t);
+    let ang_vel = std::array::from_fn(|i| a.ang_vel[i] + (b.ang_vel[i] - a.ang_vel[i]) * t);
+    (pos, rot, vel, ang_vel)
 }
 
 fn clean_vehicle_sample(
@@ -2865,6 +2960,75 @@ pub enum OwnVehSpot {
     Move { pos: [f32; 3], dir: &'static str },
 }
 
+/// Maximum number of desired authoritative world doors retained by `door_hash` (S09).
+pub const MAX_DESIRED_DOORS: usize = 2_048;
+
+/// Maximum door apply/restream probes performed per script tick (S09).
+pub const MAX_DOOR_PROBES_PER_TICK: usize = 16;
+
+/// Explicit 2.0.0 client capability matrix for replicated `ServerPed` entities (S11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerPedBodySupport {
+    /// Replicated `ServerPed` metadata (`ped:meta` state bag, bucket filtering, lifecycle,
+    /// blips/markers, and `replicated_peds()` inspection) is supported; native engine NPC ped
+    /// body spawning remains gated until live RAGE9 NPC ped AI/scenario verification lands.
+    MetadataOnly,
+}
+
+/// Reads the local player's authoritative routing bucket from `StateBagStore` (`0` default — S10).
+pub fn local_routing_bucket(
+    state_bags: &StateBagStore,
+    local_player_id: Option<PlayerId>,
+) -> u32 {
+    let Some(pid) = local_player_id else {
+        return 0;
+    };
+    match state_bags.get(BagTarget::Player(pid), "routing_bucket") {
+        Some(BagValue::Int(b)) if *b >= 0 => u32::try_from(*b).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Selects a farthest unoccupied non-local remote vehicle to evict when at `MAX_REMOTE_VEHICLES`
+/// so approaching occupied vehicles are never blocked by distant parked cars (S08).
+#[allow(clippy::too_many_arguments)]
+fn select_remote_vehicle_eviction(
+    vehicles: &HashMap<NetEntityId, RemoteVehicle>,
+    states: &[(NetEntityId, VehicleState)],
+    local_pos: [f32; 3],
+    local_player_id: Option<PlayerId>,
+    local_veh_ptr: Option<usize>,
+    local_veh_net_id: NetEntityId,
+    incoming_occupied: bool,
+    incoming_pos: [f32; 3],
+) -> Option<NetEntityId> {
+    let incoming_dist = dist_sq_3d(incoming_pos, local_pos).sqrt();
+    let mut victim: Option<(NetEntityId, f32)> = None;
+    for (&vid, rv) in vehicles {
+        if Some(rv.veh_ptr) == local_veh_ptr || vid == local_veh_net_id || rv.was_local_driver {
+            continue;
+        }
+        let state = states.iter().find(|(id, _)| *id == vid).map(|(_, st)| st);
+        if state.is_some_and(|st| {
+            !st.seat_occupants.is_empty()
+                || (st.owner.is_valid() && Some(st.owner) == local_player_id)
+        }) {
+            continue;
+        }
+        let pos = state.map_or(rv.last_pos, |st| st.pos);
+        let d = dist_sq_3d(pos, local_pos).sqrt();
+        if victim.is_none_or(|(_, best_d)| d > best_d) {
+            victim = Some((vid, d));
+        }
+    }
+    let (vid, victim_dist) = victim?;
+    if incoming_occupied || incoming_dist + 25.0 < victim_dist {
+        Some(vid)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
@@ -2899,7 +3063,12 @@ pub struct StandaloneWorldSync {
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
     env: EnvSyncState,
-    pending_doors: Vec<DoorState>,
+    /// Desired authoritative world door states deduplicated by `door_hash` (S09).
+    desired_doors: BTreeMap<u32, DoorState>,
+    /// Doors awaiting immediate apply or retry after an unstreamed chunk miss.
+    dirty_doors: BTreeSet<u32>,
+    /// Round-robin cursor over `desired_doors` for bounded restream verification.
+    door_retry_cursor: Option<u32>,
     applied_doors: HashMap<u32, DoorState>,
     /// Shots of other players relayed by the server, played on their characters next tick.
     pending_remote_shots: Vec<americasm_proto::combat_sync::RemoteShot>,
@@ -2916,9 +3085,19 @@ pub struct StandaloneWorldSync {
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
+    /// Cached `"prop:meta"` state-bag revisions so unchanged props are not re-parsed each frame (S10).
+    prop_bag_revisions: HashMap<NetEntityId, u64>,
+    /// Last routing bucket used to filter `replicated_props` (forces rebuild on bucket hop).
+    prop_sync_bucket: Option<u32>,
     /// Engine objects standing for `replicated_props` near the local player.
     engine_props: crate::world_props::EnginePropMirror,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
+    /// Cached `"ped:meta"` state-bag revisions (S10).
+    ped_bag_revisions: HashMap<NetEntityId, u64>,
+    /// Last routing bucket used to filter `replicated_peds`.
+    ped_sync_bucket: Option<u32>,
+    /// Whether the S11 `ServerPedBodySupport::MetadataOnly` notice was logged this session.
+    server_ped_matrix_logged: bool,
     onesync_pop_mode: String,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
@@ -3149,10 +3328,99 @@ impl StandaloneWorldSync {
     }
 
     pub fn queue_door_state(&mut self, door: DoorState) {
-        if self.pending_doors.len() >= 256 {
-            self.pending_doors.remove(0);
+        if !self.desired_doors.contains_key(&door.door_hash)
+            && self.desired_doors.len() >= MAX_DESIRED_DOORS
+            && let Some(&oldest_key) = self.desired_doors.keys().next()
+        {
+            self.desired_doors.remove(&oldest_key);
+            self.dirty_doors.remove(&oldest_key);
         }
-        self.pending_doors.push(door);
+        let hash = door.door_hash;
+        self.desired_doors.insert(hash, door);
+        self.dirty_doors.insert(hash);
+    }
+
+    /// Applies dirty and unapplied/restreamed desired doors within a bounded per-tick probe budget
+    /// (`MAX_DOOR_PROBES_PER_TICK` = 16). Doors whose native apply returns `false` (unstreamed
+    /// interior/chunk) stay in `desired_doors` for retry on later ticks instead of being dropped (S09).
+    pub(crate) fn step_desired_doors(&mut self, mut apply: impl FnMut(&DoorState) -> bool) -> usize {
+        if self.desired_doors.is_empty() {
+            self.dirty_doors.clear();
+            self.door_retry_cursor = None;
+            return 0;
+        }
+        let mut probed = 0usize;
+        let mut probed_hashes = [0u32; MAX_DOOR_PROBES_PER_TICK];
+
+        // 1. Prioritize newly received / dirty doors first. Failed (unstreamed) doors are NOT
+        //    re-inserted into `dirty_doors` — removing any stale `applied_doors` entry hands them
+        //    to Step 2's round-robin cursor so >= 16 unstreamed low-hash doors never starve
+        //    higher-hash streamed doors.
+        while probed < MAX_DOOR_PROBES_PER_TICK
+            && let Some(hash) = self.dirty_doors.pop_first()
+        {
+            let Some(door) = self.desired_doors.get(&hash).cloned() else {
+                continue;
+            };
+            probed_hashes[probed] = hash;
+            probed += 1;
+            if apply(&door) {
+                record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
+            } else {
+                self.applied_doors.remove(&hash);
+            }
+        }
+
+        // 2. Use remaining budget to retry unapplied / restreamed doors round-robin.
+        if probed < MAX_DOOR_PROBES_PER_TICK && !self.desired_doors.is_empty() {
+            let start = self.door_retry_cursor;
+            let mut next_cursor = None;
+            let total = self.desired_doors.len();
+            let iter = match start {
+                Some(cursor) => self
+                    .desired_doors
+                    .range((std::ops::Bound::Excluded(cursor), std::ops::Bound::Unbounded))
+                    .chain(
+                        self.desired_doors
+                            .range((std::ops::Bound::Unbounded, std::ops::Bound::Included(cursor))),
+                    ),
+                None => self
+                    .desired_doors
+                    .range(..)
+                    .chain(self.desired_doors.range(0..0)),
+            };
+            let mut to_probe: Vec<DoorState> = Vec::new();
+            for (visited, (&hash, door)) in iter.enumerate() {
+                if probed + to_probe.len() >= MAX_DOOR_PROBES_PER_TICK || visited >= total {
+                    break;
+                }
+                next_cursor = Some(hash);
+                if probed_hashes[..probed].contains(&hash) {
+                    continue;
+                }
+                if self.applied_doors.get(&hash) != Some(door) {
+                    to_probe.push(door.clone());
+                }
+            }
+            self.door_retry_cursor = next_cursor;
+            for door in to_probe {
+                probed += 1;
+                if apply(&door) {
+                    record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
+                }
+            }
+        }
+        probed
+    }
+
+    /// Returns the desired authoritative [`DoorState`] tracked for `door_hash`, if any.
+    pub fn desired_door(&self, door_hash: u32) -> Option<&DoorState> {
+        self.desired_doors.get(&door_hash)
+    }
+
+    /// Returns the explicit 2.0.0 client capability mode for replicated `ServerPed` entities (S11).
+    pub const fn server_ped_body_support() -> ServerPedBodySupport {
+        ServerPedBodySupport::MetadataOnly
     }
 
     /// Returns the most recently applied [`DoorState`] for `door_hash`, if any.
@@ -3229,20 +3497,58 @@ impl StandaloneWorldSync {
         self.emotes.active_anim(player_id)
     }
 
-    /// Reconciles client-tracked replicated `WorldProp`s directly from `BagTarget::Entity(id)`
-    /// `"prop:meta"` state bags (removing deleted props cleanly).
+    /// Reconciles all client-tracked replicated `WorldProp`s from `BagTarget::Entity(id)`
+    /// `"prop:meta"` state bags without bucket filtering. Live world ticks use
+    /// [`Self::sync_replicated_props_for_bucket`] to isolate routing buckets (S10).
     pub fn sync_replicated_props(&mut self, state_bags: &StateBagStore) {
+        self.sync_replicated_props_inner(state_bags, None);
+    }
+
+    /// Reconciles client-tracked replicated `WorldProp`s filtered strictly to `local_bucket`,
+    /// caching parsed metadata by per-entity state-bag revision so unchanged props are not
+    /// re-parsed every frame and out-of-bucket solid props are immediately removed on bucket hop (S10).
+    pub fn sync_replicated_props_for_bucket(
+        &mut self,
+        state_bags: &StateBagStore,
+        local_bucket: u32,
+    ) {
+        self.sync_replicated_props_inner(state_bags, Some(local_bucket));
+    }
+
+    fn sync_replicated_props_inner(
+        &mut self,
+        state_bags: &StateBagStore,
+        filter_bucket: Option<u32>,
+    ) {
+        let bucket_changed = self.prop_sync_bucket != filter_bucket;
+        self.prop_sync_bucket = filter_bucket;
         let mut next: BTreeMap<NetEntityId, ReplicatedWorldProp> = BTreeMap::new();
+        let mut next_revs: HashMap<NetEntityId, u64> = HashMap::new();
         for delta in state_bags.replicated_snapshot() {
             if let BagTarget::Entity(net_id) = delta.target
                 && delta.key == WORLD_PROP_META_BAG_KEY
                 && let BagValue::Str(ref json) = delta.value
-                && let Some(prop) = parse_world_prop_meta_json(net_id, json)
             {
-                next.insert(net_id, prop);
+                if !bucket_changed
+                    && self.prop_bag_revisions.get(&net_id) == Some(&delta.revision)
+                    && let Some(existing) = self.replicated_props.get(&net_id)
+                {
+                    if filter_bucket.is_none_or(|b| existing.routing_bucket == b) {
+                        next.insert(net_id, existing.clone());
+                    }
+                    next_revs.insert(net_id, delta.revision);
+                    continue;
+                }
+                if let Some(prop) = parse_world_prop_meta_json(net_id, json) {
+                    next_revs.insert(net_id, delta.revision);
+                    if filter_bucket.is_none_or(|b| prop.routing_bucket == b) {
+                        next.insert(net_id, prop);
+                    }
+                }
             }
         }
         self.replicated_props = next;
+        self.prop_bag_revisions = next_revs;
     }
 
     /// Returns all currently replicated server-authoritative `WorldProp`s tracked on the client.
@@ -3250,18 +3556,53 @@ impl StandaloneWorldSync {
         &self.replicated_props
     }
 
-    /// Reconciles client-tracked replicated `ServerPed`s directly from `BagTarget::Entity(id)`
-    /// `"ped:meta"` state bags (anti-cloning 1:1 `NetEntityId` map + removal on delete/disconnect)
-    /// and caches the server's active `world:pop_mode` (`"off" | "vehicles" | "full"`).
+    /// Reconciles all client-tracked replicated `ServerPed`s from `BagTarget::Entity(id)`
+    /// `"ped:meta"` state bags without bucket filtering. Live world ticks use
+    /// [`Self::sync_replicated_peds_for_bucket`] to isolate routing buckets (S10/S11).
     pub fn sync_replicated_peds(&mut self, state_bags: &StateBagStore) {
+        self.sync_replicated_peds_inner(state_bags, None);
+    }
+
+    /// Reconciles client-tracked replicated `ServerPed`s filtered strictly to `local_bucket`,
+    /// caching parsed metadata by per-entity state-bag revision (S10/S11).
+    pub fn sync_replicated_peds_for_bucket(
+        &mut self,
+        state_bags: &StateBagStore,
+        local_bucket: u32,
+    ) {
+        self.sync_replicated_peds_inner(state_bags, Some(local_bucket));
+    }
+
+    fn sync_replicated_peds_inner(
+        &mut self,
+        state_bags: &StateBagStore,
+        filter_bucket: Option<u32>,
+    ) {
+        let bucket_changed = self.ped_sync_bucket != filter_bucket;
+        self.ped_sync_bucket = filter_bucket;
         let mut next: BTreeMap<NetEntityId, ReplicatedServerPed> = BTreeMap::new();
+        let mut next_revs: HashMap<NetEntityId, u64> = HashMap::new();
         for delta in state_bags.replicated_snapshot() {
             if let BagTarget::Entity(net_id) = delta.target
                 && delta.key == SERVER_PED_META_BAG_KEY
                 && let BagValue::Str(ref json) = delta.value
-                && let Some(ped) = parse_server_ped_meta_json(net_id, json)
             {
-                next.insert(net_id, ped);
+                if !bucket_changed
+                    && self.ped_bag_revisions.get(&net_id) == Some(&delta.revision)
+                    && let Some(existing) = self.replicated_peds.get(&net_id)
+                {
+                    if filter_bucket.is_none_or(|b| existing.routing_bucket == b) {
+                        next.insert(net_id, existing.clone());
+                    }
+                    next_revs.insert(net_id, delta.revision);
+                    continue;
+                }
+                if let Some(ped) = parse_server_ped_meta_json(net_id, json) {
+                    next_revs.insert(net_id, delta.revision);
+                    if filter_bucket.is_none_or(|b| ped.routing_bucket == b) {
+                        next.insert(net_id, ped);
+                    }
+                }
             } else if delta.target == BagTarget::Global
                 && delta.key == "world:pop_mode"
                 && let BagValue::Str(ref mode) = delta.value
@@ -3269,7 +3610,20 @@ impl StandaloneWorldSync {
                 self.onesync_pop_mode = mode.clone();
             }
         }
+        if !next.is_empty() && !self.server_ped_matrix_logged {
+            self.server_ped_matrix_logged = true;
+            crate::diag_log::log(
+                "server_ped_support",
+                &format!(
+                    "mode={:?} tracked={} bucket={:?} (metadata/bags/bucket replicated; engine NPC body spawn gated)",
+                    Self::server_ped_body_support(),
+                    next.len(),
+                    filter_bucket
+                ),
+            );
+        }
         self.replicated_peds = next;
+        self.ped_bag_revisions = next_revs;
     }
 
     /// Returns all currently replicated server-authoritative `ServerPed`s tracked on the client.
@@ -3893,15 +4247,10 @@ impl StandaloneWorldSync {
             release_world_env(title.base, &ws, &ext, &mut self.env);
         }
 
-        // 2. Apply queued authoritative world door state updates (`WorldSyncEvent::DoorState`).
-        if !self.pending_doors.is_empty() {
-            let doors = std::mem::take(&mut self.pending_doors);
-            for door in doors {
-                if unsafe { engine_apply_door_state(title.base, &cv, &door) } {
-                    record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
-                }
-            }
-        }
+        // 2. Apply queued & restreamed authoritative world door states (`WorldSyncEvent::DoorState`).
+        let _ = self.step_desired_doors(|door| unsafe {
+            engine_apply_door_state(title.base, &cv, door)
+        });
 
         // 2b. Shots other players fired, played on their avatar with the engine's own fire call
         //     (muzzle flash, sound, tracer). Cosmetic: the server applies the damage.
@@ -4164,16 +4513,40 @@ impl StandaloneWorldSync {
                 let _ = unsafe {
                     engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
                 };
+            } else if !is_stop {
+                // Avatar is still streaming in: retain persistent/looping emotes up to 15 s (S12).
+                self.emotes.defer_remote_anim(anim, now);
+            }
+        }
+        // Trigger deferred persistent emotes whose remote avatar has now finished spawning/streaming.
+        let ready_deferred = self.emotes.take_ready_deferred(|pid| {
+            self.avatars.get(&pid).is_some_and(|av| {
+                av.missing_comps == 0 && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+            })
+        });
+        for anim in ready_deferred {
+            if let Some(av) = self.avatars.get(&anim.player_id)
+                && av.missing_comps == 0
+                && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+            {
+                let _ = unsafe {
+                    engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
+                };
             }
         }
         let avatars = &self.avatars;
-        self.emotes
-            .retain_live(|pid| Some(pid) == local_player_id || avatars.contains_key(&pid));
+        self.emotes.retain_live_with_deadline(
+            now,
+            |pid| Some(pid) == local_player_id || avatars.contains_key(&pid),
+            |pid| remote_players.iter().any(|(rpid, _)| *rpid == pid),
+        );
         // Start emote clips whose set streamed in; keep playing ones updated.
         unsafe { crate::emote_clip::tick(Instant::now()) };
 
-        // 7. Reconcile replicated `WorldProp` and `ServerPed` entries from State Bags.
-        self.sync_replicated_props(state_bags);
+        // 7. Reconcile replicated `WorldProp` and `ServerPed` entries strictly for the local
+        //    player's authoritative routing bucket so zero solid cross-world ghost props leak (S10).
+        let local_bucket = local_routing_bucket(state_bags, local_player_id);
+        self.sync_replicated_props_for_bucket(state_bags, local_bucket);
         if local_ped >= MIN_USER_ADDR {
             unsafe {
                 self.engine_props.tick(
@@ -4186,7 +4559,7 @@ impl StandaloneWorldSync {
                 )
             };
         }
-        self.sync_replicated_peds(state_bags);
+        self.sync_replicated_peds_for_bucket(state_bags, local_bucket);
     }
 
     /// How many world props stand in the world as engine objects.
@@ -4415,7 +4788,9 @@ impl StandaloneWorldSync {
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
         self.passenger_redirect.reset();
-        self.pending_doors.clear();
+        self.desired_doors.clear();
+        self.dirty_doors.clear();
+        self.door_retry_cursor = None;
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
@@ -4428,7 +4803,12 @@ impl StandaloneWorldSync {
                 .remove_all(title.base, &title.world_3d_sync)
         };
         self.replicated_props.clear();
+        self.prop_bag_revisions.clear();
+        self.prop_sync_bucket = None;
         self.replicated_peds.clear();
+        self.ped_bag_revisions.clear();
+        self.ped_sync_bucket = None;
+        self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
@@ -4953,7 +5333,9 @@ impl StandaloneWorldSync {
         self.pending_local_swap = None;
         self.stale_local_reqs.clear();
         self.last_local_swap_at = None;
-        self.pending_doors.clear();
+        self.desired_doors.clear();
+        self.dirty_doors.clear();
+        self.door_retry_cursor = None;
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
@@ -4963,7 +5345,12 @@ impl StandaloneWorldSync {
         self.wardrobe_mgr.clear();
         self.engine_props.forget_all();
         self.replicated_props.clear();
+        self.prop_bag_revisions.clear();
+        self.prop_sync_bucket = None;
         self.replicated_peds.clear();
+        self.ped_bag_revisions.clear();
+        self.ped_sync_bucket = None;
+        self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
@@ -6482,8 +6869,40 @@ impl StandaloneWorldSync {
                         continue;
                     }
                 }
-                if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
+                if st.model == 0 {
                     continue;
+                }
+                if self.vehicles.len() >= MAX_REMOTE_VEHICLES {
+                    let incoming_occupied = !st.seat_occupants.is_empty()
+                        || (st.owner.is_valid() && Some(st.owner) == local_player_id);
+                    if let Some(victim_id) = select_remote_vehicle_eviction(
+                        &self.vehicles,
+                        remote_vehicles,
+                        local_pos,
+                        local_player_id,
+                        local_veh_ptr,
+                        local_veh_net_id,
+                        incoming_occupied,
+                        st.pos,
+                    ) && let Some(evicted) = self.vehicles.remove(&victim_id)
+                    {
+                        if is_valid_vehicle_entity(evicted.veh_ptr, evicted.handle, evicted.vtable)
+                        {
+                            unsafe {
+                                self.unseat_avatars_from(
+                                    base,
+                                    ext,
+                                    cv,
+                                    victim_id,
+                                    evicted.veh_ptr,
+                                    now,
+                                );
+                                self.destroy_vehicle_fenced(base, ws, &evicted);
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
                 }
                 if self
                     .veh_spawn_cooldown
@@ -6770,10 +7189,18 @@ impl StandaloneWorldSync {
                     rv.interp.sample(now)
                 }
             };
-            let moving = st.vel.iter().map(|v| v * v).sum::<f32>() > 0.5 * 0.5;
+            let sampled = sampled.unwrap_or(VehicleSampledPose {
+                pos: st.pos,
+                rot_quat: quat_normalize(st.rot_quat),
+                vel: st.vel,
+                ang_vel: st.ang_vel,
+                steer_angle: st.steer_angle,
+                dead_reckoned: false,
+            });
+            let moving = sampled.vel.iter().map(|v| v * v).sum::<f32>() > 0.5 * 0.5;
             if moving {
                 self.feel.veh_frames = self.feel.veh_frames.saturating_add(1);
-                if sampled.is_some_and(|p| p.dead_reckoned) {
+                if sampled.dead_reckoned {
                     self.feel.veh_dead_reckoned = self.feel.veh_dead_reckoned.saturating_add(1);
                 }
             }
@@ -6781,12 +7208,6 @@ impl StandaloneWorldSync {
                 .feel
                 .veh_max_correction_m
                 .max(rv.interp.take_max_correction());
-            let sampled = sampled.unwrap_or(VehicleSampledPose {
-                pos: st.pos,
-                rot_quat: quat_normalize(st.rot_quat),
-                steer_angle: st.steer_angle,
-                dead_reckoned: false,
-            });
             let visuals = vehicle_visuals_at(st, sampled.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
 
@@ -6846,7 +7267,9 @@ impl StandaloneWorldSync {
                 .min(u128::from(u64::MAX)) as u64;
             if car_physics == CarPhysicsMode::Wake && moving {
                 // SAFETY: live remote car on the script thread; verified RVAs.
-                match unsafe { drive_car_physics(base, cv, vid, rv, st.vel, st.ang_vel, now) } {
+                match unsafe {
+                    drive_car_physics(base, cv, vid, rv, sampled.vel, sampled.ang_vel, now)
+                } {
                     CarFeed::Fed => {
                         self.feel.veh_body_fed = self.feel.veh_body_fed.saturating_add(1);
                     }
@@ -13561,6 +13984,392 @@ mod layout_tests {
             send_gap_sample(&mut buf, at(ms), end, vel);
             assert!(dist_sq_3d(buf.sample_at(at(40), 0.).unwrap().pos, held) < 1e-6);
         }
+    }
+
+    #[test]
+    fn bridge_relay_hold_repairs_cornering_and_accelerating_vehicle() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        // R = 12 m circular intersection turn accelerating from 15 m/s to 19 m/s over 240 ms.
+        let r = 12.0_f32;
+        let pose_at = |t_s: f32| {
+            let v0 = 15.0_f32;
+            let a = (19.0 - 15.0) / 0.24;
+            let s = v0 * t_s + 0.5 * a * t_s * t_s;
+            let speed = v0 + a * t_s;
+            let theta = s / r;
+            let pos = [r * theta.sin(), r * (1.0 - theta.cos()), 0.0];
+            let vel = [speed * theta.cos(), speed * theta.sin(), 0.0];
+            let quat = [0.0, 0.0, (theta * 0.5).sin(), (theta * 0.5).cos()];
+            let ang_vel = [0.0, 0.0, speed / r];
+            (pos, vel, quat, ang_vel)
+        };
+        let (p0, v0, q0, w0) = pose_at(0.0);
+        let (ph, _, qh, _) = pose_at(0.08);
+        let (p1, v1, q1, w1) = pose_at(0.24);
+        buf.push_server_sample(at(0), p0, q0, v0, w0, 0.25, Duration::from_millis(40));
+        // Two relay-capped hold ticks with zero velocity.
+        buf.push_server_sample(at(80), ph, qh, [0.0; 3], [0.0; 3], 0.25, Duration::from_millis(40));
+        buf.push_server_sample(at(120), ph, qh, [0.0; 3], [0.0; 3], 0.25, Duration::from_millis(40));
+        // Motion resumes mid-turn at 19 m/s.
+        buf.push_server_sample(at(240), p1, q1, v1, w1, 0.25, Duration::from_millis(40));
+
+        let mut prev_pos = buf.sample_at(at(0), 0.0).unwrap().pos;
+        let mut min_speed = f32::INFINITY;
+        let mut back_steps = 0u32;
+        for ms in (16..=240).step_by(16) {
+            let pos = buf.sample_at(at(ms), 0.0).unwrap().pos;
+            let d = [pos[0] - prev_pos[0], pos[1] - prev_pos[1], 0.0];
+            let step = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let speed = step / 0.016;
+            min_speed = min_speed.min(speed);
+            let (_, true_vel, _, _) = pose_at(ms as f32 / 1000.0);
+            if d[0] * true_vel[0] + d[1] * true_vel[1] < -0.01 {
+                back_steps += 1;
+            }
+            prev_pos = pos;
+        }
+        assert_eq!(back_steps, 0, "car stepped backward mid-turn");
+        assert!(
+            min_speed >= 14.0,
+            "bridge_relay_hold failed on cornering/accelerating car: min_speed={min_speed:.2} m/s"
+        );
+    }
+
+    #[test]
+    fn drive_car_physics_uses_render_time_sampled_velocity() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        buf.push_server_sample(
+            at(0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            0.0,
+            Duration::from_millis(40),
+        );
+        buf.push_server_sample(
+            at(40),
+            [0.6, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            0.0,
+            Duration::from_millis(40),
+        );
+        buf.push_server_sample(
+            at(80),
+            [1.2, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            0.0,
+            Duration::from_millis(40),
+        );
+        // A future braking/zero-velocity packet arrives 120 ms ahead of render_ms = 40 ms.
+        buf.push_server_sample(
+            at(160),
+            [1.8, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            0.0,
+            Duration::from_millis(40),
+        );
+        let sampled_mid = buf.sample_at(at(40), 0.0).unwrap();
+        let speed_mid = dist_sq_3d(sampled_mid.vel, [0.0; 3]).sqrt();
+        assert!(
+            speed_mid > 10.0,
+            "future braking packet zeroed render-time sampled velocity: {sampled_mid:?}"
+        );
+        assert!(
+            (sampled_mid.ang_vel[2] - 0.2).abs() < 1e-4,
+            "expected render-time angular velocity 0.2, got {:?}",
+            sampled_mid.ang_vel
+        );
+        // Once render time reaches the stop (and past dead-reckon cap), velocity is zero.
+        let sampled_stop = buf.sample_at(at(160), 0.0).unwrap();
+        assert_eq!(sampled_stop.vel, [0.0; 3]);
+        assert_eq!(sampled_stop.ang_vel, [0.0; 3]);
+        // Past dead-reckon limit on a moving tail must also zero velocity.
+        let mut dr_buf = VehicleInterpBuffer::default();
+        dr_buf.push_server_sample(
+            at(0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [12.0, 0.0, 0.0],
+            [0.0, 0.0, 0.3],
+            0.0,
+            Duration::from_millis(40),
+        );
+        assert_eq!(dr_buf.sample_at(at(100), 0.0).unwrap().vel, [12.0, 0.0, 0.0]);
+        assert_eq!(
+            dr_buf
+                .sample_at(at(VEH_DEAD_RECKON_MAX_MS + 10), 0.0)
+                .unwrap()
+                .vel,
+            [0.0; 3]
+        );
+    }
+
+    #[test]
+    fn s08_remote_vehicle_eviction_prefers_farthest_unoccupied_and_protects_occupied() {
+        let now = Instant::now();
+        let mut vehicles = HashMap::new();
+        let mut states = Vec::new();
+        let mk_rv = |ptr: usize, pos: [f32; 3]| RemoteVehicle {
+            veh_ptr: ptr,
+            handle: ptr as u32,
+            vtable: 0x1000,
+            model_hash: 0x1234,
+            last_pos: pos,
+            last_rot_quat: [0.0, 0.0, 0.0, 1.0],
+            interp: VehicleInterpBuffer::default(),
+            last_flags: 0,
+            steer_seen: false,
+            last_plate: String::new(),
+            last_color_primary: None,
+            last_color_secondary: None,
+            last_body_hp: None,
+            last_engine_hp: None,
+            spawned_at: now,
+            was_local_driver: false,
+            driver_entry: None,
+            driver_exit_grace_until: None,
+            local_exit_retry_at: None,
+            physics_fed_at: None,
+            parked_angle: ParkedAngle::default(),
+            physics_checked: false,
+            damage_proof: CarProtection::Unchecked,
+        };
+        // Car 1: parked at 100 m; Car 2: parked at 400 m; Car 3: occupied at 600 m.
+        vehicles.insert(NetEntityId(1), mk_rv(0x10000, [100.0, 0.0, 0.0]));
+        vehicles.insert(NetEntityId(2), mk_rv(0x20000, [400.0, 0.0, 0.0]));
+        vehicles.insert(NetEntityId(3), mk_rv(0x30000, [600.0, 0.0, 0.0]));
+        states.push((
+            NetEntityId(1),
+            VehicleState {
+                net_id: NetEntityId(1),
+                pos: [100.0, 0.0, 0.0],
+                ..VehicleState::default()
+            },
+        ));
+        states.push((
+            NetEntityId(2),
+            VehicleState {
+                net_id: NetEntityId(2),
+                pos: [400.0, 0.0, 0.0],
+                ..VehicleState::default()
+            },
+        ));
+        states.push((
+            NetEntityId(3),
+            VehicleState {
+                net_id: NetEntityId(3),
+                owner: PlayerId(5),
+                pos: [600.0, 0.0, 0.0],
+                seat_occupants: vec![(0, PlayerId(5))],
+                ..VehicleState::default()
+            },
+        ));
+        // Approaching occupied car evicts Car 2 (farthest unoccupied), NEVER Car 3 (occupied).
+        assert_eq!(
+            select_remote_vehicle_eviction(
+                &vehicles,
+                &states,
+                [0.0; 3],
+                Some(PlayerId(1)),
+                None,
+                NetEntityId::NONE,
+                true,
+                [20.0, 0.0, 0.0],
+            ),
+            Some(NetEntityId(2))
+        );
+        // Unoccupied car only 10 m closer than Car 2 is rejected by 25 m hysteresis.
+        assert_eq!(
+            select_remote_vehicle_eviction(
+                &vehicles,
+                &states,
+                [0.0; 3],
+                Some(PlayerId(1)),
+                None,
+                NetEntityId::NONE,
+                false,
+                [390.0, 0.0, 0.0],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn s09_desired_doors_deduplicate_beyond_256_and_retry_unstreamed_chunks() {
+        let mut ws = StandaloneWorldSync::new();
+        // Queue 300 distinct doors (exceeding old 256 FIFO cap) plus duplicate updates.
+        for i in 1..=300u32 {
+            ws.queue_door_state(DoorState {
+                door_hash: i,
+                locked: true,
+                open_ratio: 0.0,
+            });
+        }
+        // Update door 1 to unlocked: must coalesce in place without losing door 2..300.
+        ws.queue_door_state(DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 0.5,
+        });
+        assert_eq!(ws.desired_doors.len(), 300);
+        assert!(!ws.desired_door(1).unwrap().locked);
+        assert!(ws.desired_door(2).is_some(), "old 256 FIFO cap dropped door");
+
+        // Tick 1: door 1's chunk is NOT streamed yet (returns false), others succeed.
+        let mut chunk_streamed = false;
+        let probed = ws.step_desired_doors(|d| d.door_hash != 1 || chunk_streamed);
+        assert_eq!(probed, MAX_DOOR_PROBES_PER_TICK);
+        assert!(
+            ws.applied_door(1).is_none(),
+            "failed door must not be marked applied"
+        );
+        // Once chunk streams in, remaining dirty doors drain first and Step 2 round-robin retries
+        // door 1 so all 300 doors (including previously unstreamed door 1) apply cleanly!
+        chunk_streamed = true;
+        for _ in 0..22 {
+            let _ = ws.step_desired_doors(|d| d.door_hash != 1 || chunk_streamed);
+        }
+        assert_eq!(
+            ws.applied_door(1).map(|d| (d.locked, d.open_ratio)),
+            Some((false, 0.5))
+        );
+        assert!(ws.applied_door(300).is_some());
+    }
+
+    #[test]
+    fn s09_unstreamed_low_hash_doors_never_starve_streamed_high_hash_door() {
+        let mut ws = StandaloneWorldSync::new();
+        // 20 permanently unstreamed low-hash doors (> MAX_DOOR_PROBES_PER_TICK = 16).
+        for hash in 1..=20u32 {
+            ws.queue_door_state(DoorState {
+                door_hash: hash,
+                locked: true,
+                open_ratio: 0.0,
+            });
+        }
+        // High-hash door right next to the player (already streamed) + another streaming in later.
+        ws.queue_door_state(DoorState {
+            door_hash: 999,
+            locked: true,
+            open_ratio: 0.0,
+        });
+        ws.queue_door_state(DoorState {
+            door_hash: 1_000,
+            locked: false,
+            open_ratio: 0.75,
+        });
+
+        let mut door_1000_streamed = false;
+        // Tick 1 probes dirty doors 1..=16 (all fail, NOT re-inserted into dirty_doors).
+        assert_eq!(
+            ws.step_desired_doors(|d| d.door_hash == 999 || (d.door_hash == 1_000 && door_1000_streamed)),
+            MAX_DOOR_PROBES_PER_TICK
+        );
+        // Tick 2 drains remaining dirty doors (17..=20, 999, 1000): door 999 MUST apply immediately!
+        let _ = ws.step_desired_doors(|d| {
+            d.door_hash == 999 || (d.door_hash == 1_000 && door_1000_streamed)
+        });
+        assert_eq!(
+            ws.applied_door(999).map(|d| d.locked),
+            Some(true),
+            "20 unstreamed low-hash doors starved streamed high-hash door 999"
+        );
+        assert!(ws.applied_door(1_000).is_none());
+
+        // Later, door 1000's interior streams in while all 20 low-hash doors stay unstreamed:
+        // Step 2 round-robin cursor MUST reach and apply door 1000 within 2 ticks!
+        door_1000_streamed = true;
+        for _ in 0..3 {
+            let _ = ws.step_desired_doors(|d| {
+                d.door_hash == 999 || (d.door_hash == 1_000 && door_1000_streamed)
+            });
+        }
+        assert_eq!(
+            ws.applied_door(1_000).map(|d| (d.locked, d.open_ratio)),
+            Some((false, 0.75)),
+            "Step 2 round-robin failed to reach restreamed high-hash door 1000"
+        );
+    }
+
+    #[test]
+    fn s10_and_s11_replicated_props_and_peds_filter_strictly_by_local_routing_bucket() {
+        let mut ws = StandaloneWorldSync::new();
+        let mut bags = americasm_proto::StateBagStore::new();
+        let local_pid = PlayerId(1);
+        // Prop 10 and Ped 20 in bucket 0; Prop 11 and Ped 21 in bucket 4.
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(10)),
+            WORLD_PROP_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":100,"pos":[1.0,2.0,3.0],"heading":0.0,"bucket":0}"#.into(),
+            ),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(11)),
+            WORLD_PROP_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":101,"pos":[4.0,5.0,6.0],"heading":0.0,"bucket":4}"#.into(),
+            ),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(20)),
+            SERVER_PED_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":200,"pos":[1.0,2.0,3.0],"heading":0.0,"bucket":0}"#.into(),
+            ),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(21)),
+            SERVER_PED_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":201,"pos":[4.0,5.0,6.0],"heading":0.0,"bucket":4}"#.into(),
+            ),
+            true,
+        );
+
+        // Local player in bucket 0 sees ONLY bucket 0 props/peds.
+        let b0 = local_routing_bucket(&bags, Some(local_pid));
+        assert_eq!(b0, 0);
+        ws.sync_replicated_props_for_bucket(&bags, b0);
+        ws.sync_replicated_peds_for_bucket(&bags, b0);
+        assert!(ws.replicated_props().contains_key(&NetEntityId(10)));
+        assert!(!ws.replicated_props().contains_key(&NetEntityId(11)));
+        assert!(ws.replicated_peds().contains_key(&NetEntityId(20)));
+        assert!(!ws.replicated_peds().contains_key(&NetEntityId(21)));
+        assert_eq!(
+            StandaloneWorldSync::server_ped_body_support(),
+            ServerPedBodySupport::MetadataOnly
+        );
+
+        // Local player hops to bucket 4: bucket 0 props/peds immediately vanish, bucket 4 appear.
+        bags.apply_authoritative(
+            BagTarget::Player(local_pid),
+            "routing_bucket",
+            BagValue::Int(4),
+            true,
+        );
+        let b4 = local_routing_bucket(&bags, Some(local_pid));
+        assert_eq!(b4, 4);
+        ws.sync_replicated_props_for_bucket(&bags, b4);
+        ws.sync_replicated_peds_for_bucket(&bags, b4);
+        assert!(!ws.replicated_props().contains_key(&NetEntityId(10)));
+        assert!(ws.replicated_props().contains_key(&NetEntityId(11)));
+        assert!(!ws.replicated_peds().contains_key(&NetEntityId(20)));
+        assert!(ws.replicated_peds().contains_key(&NetEntityId(21)));
     }
 
     #[test]
