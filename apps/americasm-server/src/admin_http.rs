@@ -499,12 +499,22 @@ impl AdminFeatureHost {
     }
 }
 
+/// Canonical parsed HTTP/HTTPS `Origin` (`scheme://host[:port]`, with default ports stripped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedOrigin {
+    scheme: &'static str,
+    host: String,
+    port: Option<u16>,
+}
+
 /// Strictly non-blocking bearer-token-authenticated Admin REST API & optional built-in Web Panel server.
 pub struct AdminHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     token_hash: [u8; 32],
     serve_web_ui: bool,
+    allowed_origins: Vec<ParsedOrigin>,
+    trusted_proxies: Vec<IpAddr>,
     ip_buckets: HashMap<IpAddr, TrackedAdminBucket>,
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
@@ -534,11 +544,30 @@ impl AdminHttpServer {
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
         let token_hash = *blake3::hash(token.as_bytes()).as_bytes();
+        let allowed_origins = std::env::var("AMERICASM_ADMIN_ALLOWED_ORIGINS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(parse_allowed_origin)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let trusted_proxies = std::env::var("AMERICASM_ADMIN_TRUSTED_PROXIES")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                    .map(crate::bans::canonicalize_ip)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         Ok(Self {
             listener,
             local_addr,
             token_hash,
             serve_web_ui,
+            allowed_origins,
+            trusted_proxies,
             ip_buckets: HashMap::new(),
             auth_failures: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_ADMIN_CONNS),
@@ -663,6 +692,32 @@ impl AdminHttpServer {
                     && raw.len() <= MAX_FEATURE_JSON_BODY_BYTES + 4096
             });
         self.process_request(raw, ip, now, false, extended_json, handler)
+    }
+
+    /// Configures explicit allowed public `https://` origins (or loopback origins) for browser requests.
+    /// Plaintext non-loopback `http://` origins and wildcards are ignored.
+    pub fn with_allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.allowed_origins = origins
+            .into_iter()
+            .filter_map(|o| parse_allowed_origin(o.as_ref()))
+            .collect();
+        self
+    }
+
+    /// Configures explicit trusted reverse-proxy peer IPs allowed to forward configured public origins/hosts.
+    pub fn with_trusted_proxies<I>(mut self, proxies: I) -> Self
+    where
+        I: IntoIterator<Item = IpAddr>,
+    {
+        self.trusted_proxies = proxies
+            .into_iter()
+            .map(crate::bans::canonicalize_ip)
+            .collect();
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -880,11 +935,27 @@ impl AdminHttpServer {
         if has_duplicate_security_header(&headers) {
             return Err((400, r#"{"error":"duplicate security header"}"#));
         }
-        if !is_allowed_admin_host(extract_header(&headers, "host"), self.local_addr) {
-            return Err((403, r#"{"error":"forbidden host"}"#));
+        if self
+            .check_admin_host(extract_header(&headers, "host"), ip)
+            .is_err()
+        {
+            return Err((
+                403,
+                r#"{"error":"forbidden host","hint":"bind on loopback or forward from AMERICASM_ADMIN_TRUSTED_PROXIES for a configured origin"}"#,
+            ));
         }
-        if !is_allowed_admin_origin(extract_header(&headers, "origin"), self.local_addr) {
-            return Err((403, r#"{"error":"forbidden origin"}"#));
+        if self
+            .check_admin_origin(
+                extract_header(&headers, "origin"),
+                extract_header(&headers, "x-forwarded-proto"),
+                ip,
+            )
+            .is_err()
+        {
+            return Err((
+                403,
+                r#"{"error":"forbidden origin","hint":"configure AMERICASM_ADMIN_ALLOWED_ORIGINS (https://...) and AMERICASM_ADMIN_TRUSTED_PROXIES for proxied access"}"#,
+            ));
         }
         if is_ext_json {
             if !is_player_signed_whitelist_route(method, path) {
@@ -1059,8 +1130,11 @@ impl AdminHttpServer {
         if has_duplicate_security_header(header_str) {
             return build_json_response(400, r#"{"error":"duplicate security header"}"#);
         }
-        if !is_allowed_admin_host(extract_header(header_str, "host"), self.local_addr) {
-            return build_json_response(403, r#"{"error":"forbidden host"}"#);
+        if let Err(hint) = self.check_admin_host(extract_header(header_str, "host"), ip) {
+            return build_json_response(
+                403,
+                &format!(r#"{{"error":"forbidden host","hint":"{hint}"}}"#),
+            );
         }
         let body_bytes = &raw[hdr_end + 4..];
         let body_cap = if extended_json {
@@ -1088,12 +1162,19 @@ impl AdminHttpServer {
             None => (raw_target, None),
         };
 
-        // Defense-in-depth CSRF protection: reject non-loopback Origin headers on POST /v1/*
+        // Defense-in-depth CSRF protection: reject untrusted Origin headers on POST /v1/*
         if method == "POST"
             && path.starts_with("/v1/")
-            && !is_allowed_admin_origin(extract_header(header_str, "origin"), self.local_addr)
+            && let Err(hint) = self.check_admin_origin(
+                extract_header(header_str, "origin"),
+                extract_header(header_str, "x-forwarded-proto"),
+                ip,
+            )
         {
-            return build_json_response(403, r#"{"error":"forbidden origin"}"#);
+            return build_json_response(
+                403,
+                &format!(r#"{{"error":"forbidden origin","hint":"{hint}"}}"#),
+            );
         }
 
         // Lightweight unauthenticated liveness probe (zero secrets leaked) for Docker / Pterodactyl.
@@ -3792,43 +3873,170 @@ fn is_allowed_admin_host(host_header: Option<&str>, local_addr: SocketAddr) -> b
         || host_lc == format!("[{ip_str}]")
 }
 
-fn is_allowed_admin_origin(origin_header: Option<&str>, local_addr: SocketAddr) -> bool {
-    let Some(raw) = origin_header.map(str::trim).filter(|s| !s.is_empty()) else {
-        // Non-browser clients (curl, CLI, server-to-server) omit Origin.
-        return true;
-    };
-    if raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-        return false;
-    }
-    let rest = if let Some(r) = raw.strip_prefix("http://") {
-        r
-    } else if let Some(r) = raw.strip_prefix("https://") {
-        r
-    } else {
-        return false;
-    };
-    if rest.is_empty() || rest.contains('/') || rest.contains('@') {
-        return false;
-    }
-    let host = if let Some(after_open) = rest.strip_prefix('[') {
-        match after_open.find(']') {
-            Some(end) => &rest[..=end + 1],
-            None => return false,
+impl AdminHttpServer {
+    fn check_admin_host(&self, host_header: Option<&str>, peer_ip: IpAddr) -> Result<(), &'static str> {
+        if is_allowed_admin_host(host_header, self.local_addr) {
+            return Ok(());
         }
-    } else if let Some((h, _p)) = rest.rsplit_once(':')
+        let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("missing Host header");
+        };
+        if self.trusted_proxies.contains(&peer_ip)
+            && host_matches_allowed_origin(raw, &self.allowed_origins)
+        {
+            return Ok(());
+        }
+        if !self.allowed_origins.is_empty() && !self.trusted_proxies.contains(&peer_ip) {
+            return Err("peer IP is not in AMERICASM_ADMIN_TRUSTED_PROXIES for remote Host header");
+        }
+        Err("Host header is not permitted for this bind address; use loopback or configure AMERICASM_ADMIN_ALLOWED_ORIGINS + AMERICASM_ADMIN_TRUSTED_PROXIES")
+    }
+
+    fn check_admin_origin(
+        &self,
+        origin_header: Option<&str>,
+        forwarded_proto: Option<&str>,
+        peer_ip: IpAddr,
+    ) -> Result<(), &'static str> {
+        let Some(raw) = origin_header.map(str::trim).filter(|s| !s.is_empty()) else {
+            // Non-browser clients (curl, CLI, server-to-server) omit Origin.
+            return Ok(());
+        };
+        let Some(parsed) = parse_origin(raw) else {
+            return Err("malformed Origin header");
+        };
+        if is_loopback_or_local_origin(&parsed, self.local_addr) {
+            return Ok(());
+        }
+        if !self.allowed_origins.iter().any(|allowed| allowed == &parsed) {
+            return Err("origin is not listed in AMERICASM_ADMIN_ALLOWED_ORIGINS (use loopback or configure an explicit https:// origin)");
+        }
+        if let Some(proto) = forwarded_proto.map(str::trim).filter(|s| !s.is_empty())
+            && !proto.eq_ignore_ascii_case("https")
+        {
+            return Err("reverse proxy sent non-https X-Forwarded-Proto; terminate TLS before forwarding");
+        }
+        if !self.trusted_proxies.is_empty() && !self.trusted_proxies.contains(&peer_ip) {
+            return Err("request peer is not listed in AMERICASM_ADMIN_TRUSTED_PROXIES");
+        }
+        Ok(())
+    }
+}
+
+fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let (scheme, rest) = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        ("http", &raw[7..])
+    } else if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        ("https", &raw[8..])
+    } else {
+        return None;
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('\\')
+        || rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('*')
+    {
+        return None;
+    }
+    let (host, port_str) = split_host_and_port(rest)?;
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port_str {
+        Some(p) => {
+            let parsed = p.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            if (scheme == "http" && parsed == 80) || (scheme == "https" && parsed == 443) {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+        None => None,
+    };
+    Some(ParsedOrigin {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port,
+    })
+}
+
+fn parse_allowed_origin(raw: &str) -> Option<ParsedOrigin> {
+    let parsed = parse_origin(raw)?;
+    let is_loopback = matches!(parsed.host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    if parsed.scheme != "https" && !is_loopback {
+        // Never allow plaintext remote origins in the explicit allowlist.
+        return None;
+    }
+    Some(parsed)
+}
+
+fn split_host_and_port(rest: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let end = after_open.find(']')?;
+        let host = &rest[..=end + 1];
+        let rem = &rest[end + 2..];
+        if rem.is_empty() {
+            Some((host, None))
+        } else if let Some(p) = rem.strip_prefix(':') {
+            Some((host, Some(p)))
+        } else {
+            None
+        }
+    } else if let Some((h, p)) = rest.rsplit_once(':')
         && !h.contains(':')
     {
-        h
+        Some((h, Some(p)))
     } else {
-        rest
+        Some((rest, None))
+    }
+}
+
+fn host_matches_allowed_origin(host_header: &str, allowed_origins: &[ParsedOrigin]) -> bool {
+    if host_header.bytes().any(|b| {
+        b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'*')
+    }) {
+        return false;
+    }
+    let Some((host, port_str)) = split_host_and_port(host_header) else {
+        return false;
     };
-    let ip_str = crate::bans::canonicalize_ip(local_addr.ip()).to_string();
+    let port = match port_str {
+        Some(p) => match p.parse::<u16>() {
+            Ok(v) if v > 0 => Some(v),
+            _ => return false,
+        },
+        None => None,
+    };
     let host_lc = host.to_ascii_lowercase();
-    host_lc == "localhost"
-        || host_lc == "127.0.0.1"
-        || host_lc == "[::1]"
-        || host_lc == ip_str
-        || host_lc == format!("[{ip_str}]")
+    allowed_origins.iter().any(|allowed| {
+        if allowed.host != host_lc {
+            return false;
+        }
+        let norm_port = match (allowed.scheme, port) {
+            ("https", Some(443)) | ("http", Some(80)) => None,
+            (_, other) => other,
+        };
+        allowed.port == norm_port
+    })
+}
+
+fn is_loopback_or_local_origin(parsed: &ParsedOrigin, local_addr: SocketAddr) -> bool {
+    let ip_str = crate::bans::canonicalize_ip(local_addr.ip()).to_string();
+    parsed.host == "localhost"
+        || parsed.host == "127.0.0.1"
+        || parsed.host == "[::1]"
+        || (!local_addr.ip().is_unspecified()
+            && (parsed.host == ip_str || parsed.host == format!("[{ip_str}]")))
 }
 
 fn extract_bearer_token(headers: &str) -> Option<&str> {
@@ -5384,5 +5592,117 @@ mod tests {
         assert_eq!(valid.clock_hour, Some(23));
         assert_eq!(valid.clock_minute, Some(59));
         assert_eq!(valid.weather.as_deref(), Some("CLEAR"));
+    }
+
+    #[test]
+    fn o04_explicit_https_origin_and_trusted_proxy_validation() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let untrusted: IpAddr = "198.51.100.42".parse().unwrap();
+
+        // 1. Embedded web panel with explicit allowed HTTPS origin + trusted loopback proxy:
+        let mut srv = AdminHttpServer::bind_web_panel("127.0.0.1:0", "o04-panel-token")
+            .unwrap()
+            .with_allowed_origins(["https://panel.example.com", "http://insecure.example.com"])
+            .with_trusted_proxies([loopback]);
+        let addr = srv.local_addr();
+        let t0 = Instant::now();
+
+        let post = |srv: &mut AdminHttpServer, host: &str, extra_hdrs: &str| -> (u16, String) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let body = r#"{"command":"status"}"#;
+            let req = format!(
+                "POST /v1/console HTTP/1.1\r\nHost: {host}\r\n{extra_hdrs}Authorization: Bearer o04-panel-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            for _ in 0..40 {
+                srv.poll(t0, |_| (200, r#"{"ok":true}"#.to_owned()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            let status = out
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            (status, out)
+        };
+
+        // Valid configured HTTPS origin via trusted loopback proxy (including canonical :443) -> 200
+        let (st_https, _) = post(
+            &mut srv,
+            "panel.example.com",
+            "Origin: https://panel.example.com\r\nX-Forwarded-Proto: https\r\n",
+        );
+        assert_eq!(st_https, 200, "configured HTTPS origin via trusted proxy must succeed");
+
+        let (st_https_443, _) = post(
+            &mut srv,
+            "panel.example.com:443",
+            "Origin: https://panel.example.com:443\r\nX-Forwarded-Proto: https\r\n",
+        );
+        assert_eq!(st_https_443, 200, "canonical :443 HTTPS origin must match");
+
+        // Plaintext HTTP non-loopback origin must never be accepted even if passed to builder
+        let (st_http_pub, body_http_pub) = post(
+            &mut srv,
+            &addr.to_string(),
+            "Origin: http://insecure.example.com\r\n",
+        );
+        assert_eq!(st_http_pub, 403, "plaintext public origin must be denied: {body_http_pub}");
+
+        // Wrong origin remains denied with diagnostic hint
+        let (st_evil, body_evil) = post(
+            &mut srv,
+            &addr.to_string(),
+            "Origin: https://evil.example.com\r\n",
+        );
+        assert_eq!(st_evil, 403);
+        assert!(body_evil.contains("forbidden origin") && body_evil.contains("hint"), "{body_evil}");
+
+        // Downgraded X-Forwarded-Proto: http from proxy is denied
+        let (st_downgrade, body_down) = post(
+            &mut srv,
+            "panel.example.com",
+            "Origin: https://panel.example.com\r\nX-Forwarded-Proto: http\r\n",
+        );
+        assert_eq!(st_downgrade, 403, "http X-Forwarded-Proto must be denied: {body_down}");
+        assert!(body_down.contains("hint"), "{body_down}");
+
+        // Loopback origin continues to work
+        let (st_loop, _) = post(
+            &mut srv,
+            &addr.to_string(),
+            &format!("Origin: http://{addr}\r\n"),
+        );
+        assert_eq!(st_loop, 200, "loopback origin must still be allowed");
+
+        // 2. Untrusted proxy peer: configured trusted_proxies excludes the actual peer IP -> denied!
+        let mut strict_proxy_srv = AdminHttpServer::bind("127.0.0.1:0", "o04-panel-token")
+            .unwrap()
+            .with_allowed_origins(["https://panel.example.com"])
+            .with_trusted_proxies([untrusted]);
+        let strict_addr = strict_proxy_srv.local_addr();
+        let mut s = TcpStream::connect(strict_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let body = r#"{"command":"status"}"#;
+        let req = format!(
+            "POST /v1/console HTTP/1.1\r\nHost: {strict_addr}\r\nOrigin: https://panel.example.com\r\nX-Forwarded-Proto: https\r\nAuthorization: Bearer o04-panel-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        for _ in 0..40 {
+            strict_proxy_srv.poll(t0, |_| (200, r#"{"ok":true}"#.to_owned()));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(
+            out.starts_with("HTTP/1.1 403") && out.contains("hint"),
+            "peer outside trusted_proxies must be denied with diagnostic hint: {out}"
+        );
     }
 }
