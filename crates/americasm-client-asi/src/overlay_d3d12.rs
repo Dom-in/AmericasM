@@ -9,7 +9,7 @@
 //!   right before `Present` with resize-safe RTV teardown and zero-leak cleanup on detach.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +69,22 @@ static GAME_PAUSED: AtomicBool = AtomicBool::new(false);
 static MEASURED_FPS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED_GAME_HWND: AtomicIsize = AtomicIsize::new(0);
 static LIVE_CAMERA_SOURCE: OnceLock<Mutex<Option<(usize, ResolvedWorld3dSync)>>> = OnceLock::new();
+/// The swapchain's size in pixels (`width << 32 | height`; 0 before the first `Present`).
+static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// The game's back buffer size in pixels, once the overlay has seen a `Present`.
+pub fn swapchain_size() -> Option<(u32, u32)> {
+    let v = SWAPCHAIN_SIZE.load(Ordering::Relaxed);
+    let (w, h) = ((v >> 32) as u32, v as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The live game camera (see [`read_live_camera_snapshot`]), from any thread; `None` before
+/// the camera source is set or when it cannot be read.
+pub fn live_camera_snapshot(prefer_render_thread: bool) -> Option<CameraProjectionSnapshot> {
+    let (base, w3d) = LIVE_CAMERA_SOURCE.get()?.lock().ok().and_then(|g| *g)?;
+    read_live_camera_snapshot(base, &w3d, prefer_render_thread)
+}
 
 /// Size in bytes of a single `grcViewport` entry in the render-thread double-buffered array.
 pub const GRC_VIEWPORT_STRIDE: usize = 0x730;
@@ -2143,6 +2159,10 @@ mod d3d12_backend {
             let full_upload = overlay_full_upload_fallback();
             let prev_phys = (render_canvas.phys_width, render_canvas.phys_height);
             render_canvas.resize_physical(desc.Width, desc.Height);
+            super::SWAPCHAIN_SIZE.store(
+                (u64::from(desc.Width) << 32) | u64::from(desc.Height),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if prev_phys != (render_canvas.phys_width, render_canvas.phys_height) {
                 super::store_canvas_logical_size(render_canvas.width, render_canvas.height);
                 crate::diag_log::log(

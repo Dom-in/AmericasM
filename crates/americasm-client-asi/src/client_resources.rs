@@ -332,6 +332,14 @@ pub struct ClientResourceManager {
     settings_saved_path: Option<PathBuf>,
     /// Tracks `host.commands().len()` so lazily registered Lua commands sync into F01 Palette.
     last_synced_command_count: usize,
+    /// What client scripts drew in the last tick (`DrawText`, `DrawRect`), shown until the next.
+    script_draws: Arc<americasm_scripting::draw::DrawFrame>,
+    /// Client Lua errors and stopped resources for the F8 console, sent with the next flush.
+    script_problems: Vec<(String, String)>,
+    /// Resources the Lua watchdog stopped that were already reported.
+    reported_quarantines: BTreeSet<String>,
+    /// The last error reported and when, so an error repeating every tick is reported once.
+    last_script_error: Option<(String, Instant)>,
 }
 
 impl Default for ClientResourceManager {
@@ -348,8 +356,10 @@ impl ClientResourceManager {
             hard_budget_us: CLIENT_LUA_HARD_BUDGET_US,
             gc_step_kb: 8,
         };
+        let runtime = LuaScriptRuntime::new(ScriptSide::Client, sandbox);
+        runtime.set_draw_host(Some(Arc::new(crate::script_draw::GameDrawHost::default())));
         Self {
-            runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
+            runtime,
             host: InMemoryHostApi::new(),
             ground_probe_key: None,
             screen_effects_key: None,
@@ -383,6 +393,77 @@ impl ClientResourceManager {
             settings_saved: Default::default(),
             settings_saved_path: None,
             last_synced_command_count: 0,
+            script_draws: Arc::default(),
+            script_problems: Vec::new(),
+            reported_quarantines: BTreeSet::new(),
+            last_script_error: None,
+        }
+    }
+
+    /// Reports a client Lua error to the diag log (`lua_error`) and the F8 console. The same
+    /// message again within 5 s is not repeated.
+    fn report_script_error(&mut self, context: &str, err: &ScriptError) {
+        let resource = match err {
+            ScriptError::WatchdogTimeout { resource, .. }
+            | ScriptError::Runtime { resource, .. }
+            | ScriptError::ResourceNotLoaded(resource) => resource.clone(),
+            _ => "lua".to_owned(),
+        };
+        let message = format!("{context}: {err}");
+        let now = Instant::now();
+        if self.last_script_error.as_ref().is_some_and(|(last, at)| {
+            *last == message && now.saturating_duration_since(*at) < Duration::from_secs(5)
+        }) {
+            return;
+        }
+        self.last_script_error = Some((message.clone(), now));
+        crate::diag_log::log("lua_error", &message);
+        if self.script_problems.len() < 32 {
+            self.script_problems
+                .push((resource, format!("error: {message}")));
+        }
+    }
+
+    /// Reports each resource the Lua watchdog stopped since the last call (`lua_quarantine` in
+    /// the diag log, and the F8 console).
+    fn report_quarantines(&mut self) {
+        let stopped = self.runtime.quarantined_resources();
+        self.reported_quarantines.retain(|r| stopped.contains(r));
+        for name in stopped {
+            if !self.reported_quarantines.insert(name.clone()) {
+                continue;
+            }
+            let last_us = self.runtime.metrics(&name).map_or(0, |m| m.last_tick_us);
+            let message = format!(
+                "resource {name} stopped by the Lua watchdog (last run {last_us} us, budget {CLIENT_LUA_HARD_BUDGET_US} us per tick); restart it to run it again"
+            );
+            crate::diag_log::log("lua_quarantine", &message);
+            if self.script_problems.len() < 32 {
+                self.script_problems.push((name, message));
+            }
+        }
+    }
+
+    /// What client scripts drew in the last tick, for the HUD snapshot.
+    pub fn script_draws(&self) -> Arc<americasm_scripting::draw::DrawFrame> {
+        Arc::clone(&self.script_draws)
+    }
+
+    /// Takes the tick's drawing from the scripts; logs when scripts start or stop drawing.
+    fn swap_script_draws(&mut self) {
+        let frame = self.runtime.take_draw_frame();
+        if frame.is_empty() != self.script_draws.is_empty() {
+            crate::diag_log::log(
+                "script_draw",
+                &format!(
+                    "items={} anchored={}",
+                    frame.items.len(),
+                    frame.items.iter().filter(|i| i.anchor().is_some()).count()
+                ),
+            );
+        }
+        if !(frame.is_empty() && self.script_draws.is_empty()) {
+            self.script_draws = Arc::new(frame);
         }
     }
 
@@ -757,14 +838,16 @@ impl ClientResourceManager {
     /// Unloads a single client resource cleanly: fires `onClientResourceStop`, disposes all
     /// `ResourceOwnershipRegistry` handles, unmounts VFS, and unregisters its NUI frame/focus lease.
     pub fn unload_resource(&mut self, name: &str) {
-        let _ = self.runtime.dispatch_event(
+        if let Err(e) = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: "onClientResourceStop".to_owned(),
                 source: None,
                 args: vec![ScriptValue::Str(name.to_owned())],
             },
             &self.host,
-        );
+        ) {
+            self.report_script_error("event", &e);
+        }
         if self
             .runtime
             .unload_resource_with_host(name, &self.host)
@@ -1071,6 +1154,7 @@ impl ClientResourceManager {
         crate::script_controls::publish_blocks(
             &americasm_script_lua::controls::BlockMasks::default(),
         );
+        self.swap_script_draws();
     }
 
     pub fn poll_and_tick(
@@ -1111,6 +1195,9 @@ impl ClientResourceManager {
         }
 
         if self.active_bundles.is_empty() {
+            if !self.script_draws.is_empty() {
+                self.swap_script_draws();
+            }
             let (block_cbs, processed) = self.drain_standalone_block_nui_callbacks();
             if self.pending_notifications.is_empty()
                 && self.pending_help_text.is_none()
@@ -1188,7 +1275,10 @@ impl ClientResourceManager {
                 .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
         }
 
-        let _ = self.runtime.tick(dt_ms, &self.host);
+        if let Err(e) = self.runtime.tick(dt_ms, &self.host) {
+            self.report_script_error("tick", &e);
+        }
+        self.swap_script_draws();
         let mut flush = self.drain_flush();
         flush.nui_callbacks_processed = nui_callbacks_processed;
         flush.player_block_nui_callbacks = player_block_nui_callbacks;
@@ -1246,7 +1336,9 @@ impl ClientResourceManager {
             source: None,
             args,
         };
-        let _ = self.runtime.dispatch_event(&ev, &self.host);
+        if let Err(e) = self.runtime.dispatch_event(&ev, &self.host) {
+            self.report_script_error("event", &e);
+        }
         self.drain_flush()
     }
 
@@ -1311,14 +1403,16 @@ impl ClientResourceManager {
                 ..Default::default()
             };
         }
-        let _ = self.runtime.dispatch_event(
+        if let Err(e) = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
                 source: Some(sender_id),
                 args,
             },
             &self.host,
-        );
+        ) {
+            self.report_script_error("event", &e);
+        }
         let mut flush = self.drain_flush_except_proximity(proximity_chat.as_deref());
         flush.proximity_chat = proximity_chat;
         flush
@@ -1339,7 +1433,10 @@ impl ClientResourceManager {
             .dispatch_command(local_player, cmd, args, raw, &self.host)
         {
             Ok(handled) => (handled, self.drain_flush()),
-            Err(_) => (true, self.drain_flush()),
+            Err(e) => {
+                self.report_script_error(&format!("/{cmd}"), &e);
+                (true, self.drain_flush())
+            }
         }
     }
 
@@ -1593,14 +1690,16 @@ impl ClientResourceManager {
         // (same as the server side); `onClientResourceStart` is kept for FiveM-style scripts.
         if has_scripts {
             for event in ["onClientResourceStart", "onResourceStart"] {
-                let _ = self.runtime.dispatch_event(
+                if let Err(e) = self.runtime.dispatch_event(
                     &ScriptEvent {
                         name: event.to_owned(),
                         source: None,
                         args: vec![ScriptValue::Str(name.clone())],
                     },
                     &self.host,
-                );
+                ) {
+                    self.report_script_error("event", &e);
+                }
             }
             // Sync F01 client commands BEFORE draining local events so start-time
             // `RegisterCommandMetadata` enriches the freshly registered entries immediately.
@@ -1734,8 +1833,11 @@ impl ClientResourceManager {
     // It emits both a short HUD notice and a local event for the web view.
     // Filter only that resource's matching outputs during this dispatch.
     fn drain_flush_except_proximity(&mut self, line: Option<&str>) -> ClientScriptFlush {
+        self.report_quarantines();
+        let mut logs = self.host.drain_logs();
+        logs.append(&mut self.script_problems);
         let mut flush = ClientScriptFlush {
-            logs: self.host.drain_logs(),
+            logs,
             notifications: std::mem::take(&mut self.pending_notifications),
             help_text: self.pending_help_text.take(),
             server_events: std::mem::take(&mut self.pending_server_events),
@@ -1795,14 +1897,16 @@ impl ClientResourceManager {
                     if handle_core_ui_local_bridge_event(&resource, &name, &args) {
                         continue;
                     }
-                    let _ = self.runtime.dispatch_event(
+                    if let Err(e) = self.runtime.dispatch_event(
                         &ScriptEvent {
                             name,
                             source: None,
                             args,
                         },
                         &self.host,
-                    );
+                    ) {
+                        self.report_script_error("event", &e);
+                    }
                 }
                 OutboundEvent::Client { .. } => {}
             }
@@ -3848,5 +3952,72 @@ mod throttle_retry_tests {
         crate::script_controls::publish_blocks(&masks);
         mgr.unload_all();
         assert!(mgr.control_block_masks(Instant::now()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod script_problem_tests {
+    use super::*;
+
+    #[test]
+    fn lua_errors_and_watchdog_stops_reach_the_console_lines() {
+        let temp = std::env::temp_dir().join(format!(
+            "am_script_problems_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(
+            temp.join("resource.toml"),
+            "[resource]\napi_version = 2\nname = \"broken\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("main.lua"),
+            r#"
+RegisterCommand("boom", function() error("kaboom") end, false)
+RegisterCommand("spin", function() CreateThread(function() while true do end end) end, false)
+"#,
+        )
+        .unwrap();
+        let mut manager = ClientResourceManager::new();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&temp).unwrap())
+            .unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
+        let _ = manager.drain_flush();
+
+        let (handled, flush) = manager.dispatch_chat_command(PlayerId(1), "boom", &[], "boom");
+        assert!(handled);
+        assert!(
+            flush.logs.iter().any(|(res, line)| res == "broken"
+                && line.contains("/boom")
+                && line.contains("kaboom")),
+            "{:?}",
+            flush.logs
+        );
+
+        let _ = manager.dispatch_chat_command(PlayerId(1), "spin", &[], "spin");
+        let flush = manager.poll_and_tick(
+            Instant::now(),
+            BTreeMap::new(),
+            &StateBagStore::new(),
+            &[],
+            None,
+        );
+        assert!(
+            flush
+                .logs
+                .iter()
+                .any(|(res, line)| res == "broken" && line.contains("stopped by the Lua watchdog")),
+            "{:?}",
+            flush.logs
+        );
+        // Reported once.
+        let flush = manager.drain_flush();
+        assert!(!flush.logs.iter().any(|(_, l)| l.contains("stopped")));
     }
 }

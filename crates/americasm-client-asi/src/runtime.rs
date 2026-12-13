@@ -5022,6 +5022,10 @@ fn export_diagnostics_from_runtime() {
 }
 
 fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
+    // Client scripts' `print` output, their errors and the resources the Lua watchdog stopped.
+    for (resource, line) in flush.logs {
+        crate::overlay_d3d12::push_console_log(format!("[{resource}] {line}"));
+    }
     for (name, payload) in flush.server_events {
         let _ = rt.transport.send_net_event(&name, &payload);
     }
@@ -8620,6 +8624,7 @@ fn run_script_tick_inner(paused: bool) {
                     camera,
                     world_markers,
                     world_texts,
+                    script_draws: rt_ref.resources.script_draws(),
                     nametags,
                     radar_blips: fallback_radar_blips,
                     resmon_entries,
