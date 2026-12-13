@@ -123,6 +123,7 @@ pub struct SnapshotMotionTracker {
     pub rubberband_snapbacks: u64,
     pub max_snapback_m: f32,
     pub position_discontinuities: u64,
+    first_discontinuity_sample: Option<u64>,
     pub max_step_m: f32,
 }
 
@@ -139,6 +140,7 @@ impl SnapshotMotionTracker {
             rubberband_snapbacks: 0,
             max_snapback_m: 0.0,
             position_discontinuities: 0,
+            first_discontinuity_sample: None,
             max_step_m: 0.0,
         }
     }
@@ -153,6 +155,7 @@ impl SnapshotMotionTracker {
         self.rubberband_snapbacks = 0;
         self.max_snapback_m = 0.0;
         self.position_discontinuities = 0;
+        self.first_discontinuity_sample = None;
         self.max_step_m = 0.0;
     }
 
@@ -197,6 +200,8 @@ impl SnapshotMotionTracker {
         }
         if dist > self.discontinuity_threshold_m {
             self.position_discontinuities += 1;
+            self.first_discontinuity_sample
+                .get_or_insert(self.samples_processed);
         }
 
         if dist >= 0.02 {
@@ -275,7 +280,8 @@ pub struct StressReport {
 
 impl StressReport {
     /// Returns `true` iff every client completed its encrypted handshake, zero clients
-    /// disconnected unexpectedly, and zero rubber-banding snapbacks or force-teleports occurred.
+    /// disconnected unexpectedly, and the measured circular tracks had sufficient
+    /// coverage and no discontinuities, snapbacks or forced teleports.
     pub fn passed(&self) -> bool {
         self.clients_requested > 0
             && self.handshake_failures == 0
@@ -283,6 +289,7 @@ impl StressReport {
             && self.clients_encrypted == self.clients_requested
             && self.unexpected_disconnects == 0
             && self.rubberband_snapbacks == 0
+            && self.position_discontinuities == 0
             && self.force_teleports_received == 0
             && (self.clients_requested < 2 || self.min_peer_samples >= MIN_FRESH_SAMPLES_PER_PEER)
     }
@@ -317,11 +324,12 @@ impl StressReport {
         );
         let _ = writeln!(
             out,
-            "{:<28} : {} sent, {} snapshots rx, {} remote samples checked",
+            "{:<28} : {} sent, {} snapshots rx, {} remote samples checked (min {} per peer)",
             "Movement / Snapshots",
             self.total_state_updates_sent,
             self.total_snapshots_received,
-            self.total_remote_samples_checked
+            self.total_remote_samples_checked,
+            self.min_peer_samples
         );
         let _ = writeln!(
             out,
@@ -377,7 +385,7 @@ impl StressReport {
     pub fn to_json(&self) -> String {
         let verdict = if self.passed() { "PASS" } else { "FAIL" };
         format!(
-            "{{\"verdict\":\"{}\",\"addr\":\"{}\",\"clients_requested\":{},\"clients_connected\":{},\"clients_encrypted\":{},\"handshake_failures\":{},\"unexpected_disconnects\":{},\"ramp_duration_ms\":{},\"steady_duration_ms\":{},\"tick_hz\":{},\"state_updates_sent\":{},\"snapshots_received\":{},\"remote_samples_checked\":{},\"chat_sent\":{},\"chat_received\":{},\"state_bags_sent\":{},\"state_bag_deltas_received\":{},\"rubberband_snapbacks\":{},\"force_teleports_received\":{},\"max_snapback_m\":{:.4},\"position_discontinuities\":{},\"max_step_m\":{:.4},\"avg_packet_loss_pct\":{:.3},\"max_packet_loss_pct\":{:.3},\"avg_rx_pps\":{:.2},\"rtt_samples\":{},\"rtt_min_ms\":{},\"rtt_p50_ms\":{},\"rtt_p95_ms\":{},\"rtt_p99_ms\":{},\"rtt_max_ms\":{}}}",
+            "{{\"verdict\":\"{}\",\"addr\":\"{}\",\"clients_requested\":{},\"clients_connected\":{},\"clients_encrypted\":{},\"handshake_failures\":{},\"unexpected_disconnects\":{},\"ramp_duration_ms\":{},\"steady_duration_ms\":{},\"tick_hz\":{},\"state_updates_sent\":{},\"snapshots_received\":{},\"remote_samples_checked\":{},\"min_peer_samples\":{},\"chat_sent\":{},\"chat_received\":{},\"state_bags_sent\":{},\"state_bag_deltas_received\":{},\"rubberband_snapbacks\":{},\"force_teleports_received\":{},\"max_snapback_m\":{:.4},\"position_discontinuities\":{},\"max_step_m\":{:.4},\"avg_packet_loss_pct\":{:.3},\"max_packet_loss_pct\":{:.3},\"avg_rx_pps\":{:.2},\"rtt_samples\":{},\"rtt_min_ms\":{},\"rtt_p50_ms\":{},\"rtt_p95_ms\":{},\"rtt_p99_ms\":{},\"rtt_max_ms\":{}}}",
             verdict,
             json_escape(&self.addr),
             self.clients_requested,
@@ -391,6 +399,7 @@ impl StressReport {
             self.total_state_updates_sent,
             self.total_snapshots_received,
             self.total_remote_samples_checked,
+            self.min_peer_samples,
             self.chat_sent,
             self.chat_received,
             self.state_bags_sent,
@@ -765,7 +774,13 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
                 min_peer_samples = min_peer_samples.min(tracker.samples_processed);
             }
         }
-        for tracker in c.trackers.values() {
+        for (&pid, tracker) in &c.trackers {
+            if let Some(sample) = tracker.first_discontinuity_sample {
+                errors.push(format!(
+                    "client {} observed player {} jump between samples {} and {sample}",
+                    c.idx, pid.raw(), sample - 1
+                ));
+            }
             total_remote_samples_checked += tracker.samples_processed;
             rubberband_snapbacks += tracker.rubberband_snapbacks;
             if tracker.max_snapback_m > max_snapback_m {
@@ -1115,6 +1130,22 @@ mod tests {
         let json = report.to_json();
         assert!(json.contains("\"verdict\":\"PASS\""));
         assert!(json.contains("\"rtt_p99_ms\":8"));
+
+        // A straight-ahead jump crosses the discontinuity threshold without
+        // reversing direction. The same verdict feeds both CLI exit and JSON.
+        let mut track = SnapshotMotionTracker::new(0.5, 3.0);
+        for x in [0.0, 0.25, 5.0] {
+            track.push_position([x, 0.0, 0.0]);
+        }
+        assert_eq!(track.rubberband_snapbacks, 0);
+        assert_eq!(track.position_discontinuities, 1);
+        assert_eq!(track.first_discontinuity_sample, Some(3));
+        assert!(json.contains(r#""min_peer_samples":5000"#));
+        report.position_discontinuities = track.position_discontinuities;
+        assert!(!report.passed());
+        assert!(report.to_json().contains(r#""verdict":"FAIL""#));
+        assert!(report.format_table().contains("[FAIL]"));
+        report.position_discontinuities = 0;
 
         report.rubberband_snapbacks = 1;
         assert!(!report.passed());
