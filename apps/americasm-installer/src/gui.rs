@@ -579,7 +579,7 @@ pub fn spawn_game_silent_with_appdata(
     // folder, or ask for it once. A file that exists is never rewritten.
     americasm_installer::game_dir::heal_game_dir_file(target_dir, || ask_for_game_folder(owner))
         .context("record the game folder")?;
-    let spec = build_game_launch_spec_with_appdata(
+    let mut spec = build_game_launch_spec_with_appdata(
         target_dir,
         connect_target,
         series_s_mode,
@@ -593,13 +593,31 @@ pub fn spawn_game_silent_with_appdata(
     }
     prepare_isolated_launch_dirs_with_appdata(target_dir, appdata_layout)
         .context("prepare isolated data-mp directories")?;
+    // The host's own picture settings (upscaler, frame generation, ...) come along (#38).
+    let host_settings = match (
+        americasm_installer::host::detect_host(target_dir),
+        spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
+    ) {
+        (Some(host), Some(mp_data)) => Some(americasm_installer::host_settings::apply(
+            target_dir,
+            &host,
+            &mp_data,
+            std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
+            &mut spec.env,
+        )),
+        _ => None,
+    };
 
-    let log_out = OpenOptions::new()
+    let mut log_out = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&spec.log_file)
         .with_context(|| format!("open launch log '{}'", spec.log_file.display()))?;
+    if let Some(line) = host_settings {
+        use std::io::Write as _;
+        let _ = writeln!(log_out, "[americasm-launcher] {line}");
+    }
     let log_err = log_out.try_clone().context("clone launch log handle")?;
 
     let mut cmd = Command::new(&spec.larp_exe);
