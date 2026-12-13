@@ -12,6 +12,7 @@ pub mod platform;
 pub mod proton_fallback;
 pub mod security;
 pub mod webview2;
+pub mod workbench;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};

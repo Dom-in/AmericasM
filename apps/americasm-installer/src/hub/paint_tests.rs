@@ -31,6 +31,9 @@ fn state(dpi: u32) -> HubWindowState {
         updates: None,
         tab_counts: [0; 5],
         launched: None,
+        alerts_config_path: None,
+        alert_tracker: AvailabilityAlertTracker::default(),
+        pending_alert_join: None,
     };
     for (name, mode, n, ping) in [
         ("Harbor City", "Roleplay", 27, 38),
@@ -415,4 +418,228 @@ fn server_table_has_room_for_headings_and_two_status_lines() {
         );
         assert!(layout.list.bottom < layout.addr_label_y);
     }
+}
+
+#[test]
+fn f05_favorite_toggle_persists_alert_watch() {
+    use americasm_installer::hub::alerts::{
+        availability_alerts_path_for_target, load_alert_config,
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_f05_gui_red_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ks_path = known_servers_path_for_target(&dir).unwrap();
+    let alerts_path = availability_alerts_path_for_target(&dir).unwrap();
+
+    let mut st = state(96);
+    st.target_dir = Some(dir.clone());
+    st.known_servers_path = Some(ks_path);
+
+    // Toggle favorite on Coastline (index 1, currently not favorited).
+    st.toggle_favorite(1);
+
+    assert!(
+        alerts_path.is_file(),
+        "toggling a favorite in Quick Play Hub must persist availability alerts config at {}",
+        alerts_path.display()
+    );
+    let snap = load_alert_config(&alerts_path).expect("load persisted alert config");
+    assert!(
+        snap.watched_servers
+            .iter()
+            .any(|w| w.endpoint == "play8.example:30120" && w.auto_watched_favorite),
+        "favorite server must be auto-watched in persisted alert config"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f05_refresh_processing_renders_visible_alert_and_dismiss_disarms_watch() {
+    use americasm_installer::HubPingResult;
+    use americasm_installer::hub::alerts::{
+        availability_alerts_path_for_target, load_alert_config,
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_f05_gui_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ks_path = known_servers_path_for_target(&dir).unwrap();
+    let alerts_path = availability_alerts_path_for_target(&dir).unwrap();
+
+    let mut st = state(96);
+    st.target_dir = Some(dir.clone());
+    st.known_servers_path = Some(ks_path);
+    st.alerts_config_path = Some(alerts_path.clone());
+
+    // 1. Toggle Coastline (play8.example:30120) as favorite -> arms auto-watch & persists.
+    st.toggle_favorite(1);
+    assert!(st.alert_tracker.watch_rule("play8.example:30120").is_some());
+
+    // 2. Baseline refresh: server offline (silent baseline, no alert yet).
+    let (tx, rx) = std::sync::mpsc::channel();
+    st.updates = Some(rx);
+    tx.send(Update::Status(vec![Err("play8.example:30120".into())]))
+        .unwrap();
+    tx.send(Update::Finished).unwrap();
+    st.apply_updates_at(1_700_000_000);
+    assert!(st.alert_tracker.active_alerts().is_empty());
+
+    // 3. First online confirmation sample (still needs 2nd confirmation).
+    let (tx, rx) = std::sync::mpsc::channel();
+    st.updates = Some(rx);
+    tx.send(Update::Status(vec![Ok(HubPingResult {
+        endpoint: "play8.example:30120".into(),
+        rtt_ms: 28,
+        server_name: Some("Coastline".into()),
+        player_count: 10,
+        max_players: 64,
+    })]))
+    .unwrap();
+    tx.send(Update::Finished).unwrap();
+    st.apply_updates_at(1_700_000_015);
+    assert!(st.alert_tracker.active_alerts().is_empty());
+
+    // 4. Second online confirmation sample -> fires visible local alert!
+    let (tx, rx) = std::sync::mpsc::channel();
+    st.updates = Some(rx);
+    tx.send(Update::Status(vec![Ok(HubPingResult {
+        endpoint: "play8.example:30120".into(),
+        rtt_ms: 25,
+        server_name: Some("Coastline".into()),
+        player_count: 12,
+        max_players: 64,
+    })]))
+    .unwrap();
+    tx.send(Update::Finished).unwrap();
+    st.apply_updates_at(1_700_000_030);
+
+    let active = st.alert_tracker.active_alerts();
+    assert_eq!(active.len(), 1);
+    let alert_id = active[0].alert_id;
+
+    // 5. Paint at multiple DPIs: verify Join & Dismiss buttons exist inside layout.status with zero overlap.
+    for dpi in [96, 120, 144, 192] {
+        st.set_dpi(dpi);
+        let (w, h) = (st.s(HUB_CLIENT_W), st.s(HUB_CLIENT_H));
+        let layout = st.layout(w, h);
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            st.paint(dc, w, h);
+            DeleteDC(dc);
+        }
+        let join_r = st
+            .hits
+            .iter()
+            .find(|hit| hit.id == HubControlId::BtnAlertJoin(alert_id))
+            .expect("visible Join alert button must be painted")
+            .rect;
+        let dismiss_r = st
+            .hits
+            .iter()
+            .find(|hit| hit.id == HubControlId::BtnAlertDismiss(alert_id))
+            .expect("visible Dismiss alert button must be painted")
+            .rect;
+        assert!(join_r.right < dismiss_r.left, "Join and Dismiss overlapped at {dpi} DPI");
+        assert!(
+            join_r.left >= layout.status.left
+                && dismiss_r.right <= layout.status.right
+                && join_r.top >= layout.status.top
+                && dismiss_r.bottom <= layout.status.bottom,
+            "Alert buttons escaped status bar at {dpi} DPI"
+        );
+    }
+
+    // 6. Click Join -> must NOT launch game; opens explicit two-step confirmation bar.
+    st.handle_click(HubControlId::BtnAlertJoin(alert_id));
+    assert!(st.launched.is_none());
+    assert!(st.pending_alert_join.is_some());
+    let (w, h) = (st.s(HUB_CLIENT_W), st.s(HUB_CLIENT_H));
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        st.paint(dc, w, h);
+        DeleteDC(dc);
+    }
+    assert!(
+        st.hits
+            .iter()
+            .any(|hit| hit.id == HubControlId::BtnAlertConfirmJoin(alert_id)),
+        "Confirm Join button must be visible after clicking Join"
+    );
+    assert!(
+        st.hits
+            .iter()
+            .any(|hit| hit.id == HubControlId::BtnAlertCancelJoin(alert_id)),
+        "Cancel button must be visible after clicking Join"
+    );
+
+    // Cancel returns to active alert banner without launching.
+    st.handle_click(HubControlId::BtnAlertCancelJoin(alert_id));
+    assert!(st.pending_alert_join.is_none());
+    assert!(st.launched.is_none());
+
+    // 7. Click Dismiss -> clears banner, disarms watch, persists disarmed state, and suppresses future alerts.
+    st.handle_click(HubControlId::BtnAlertDismiss(alert_id));
+    assert!(st.alert_tracker.active_alerts().is_empty());
+    assert!(
+        !st.alert_tracker
+            .watch_rule("play8.example:30120")
+            .expect("watch rule still present")
+            .armed,
+        "dismissal must disarm watch for target server"
+    );
+    let persisted = load_alert_config(&alerts_path).expect("reload persisted alerts");
+    assert!(
+        persisted
+            .watched_servers
+            .iter()
+            .any(|w| w.endpoint == "play8.example:30120" && !w.armed),
+        "disarmed state must be persisted to disk"
+    );
+
+    // Subsequent offline -> 2x online refresh cycles must NOT re-fire while disarmed.
+    for (t, online) in [
+        (1_700_000_400, false),
+        (1_700_000_420, false),
+        (1_700_000_440, true),
+        (1_700_000_460, true),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.updates = Some(rx);
+        if online {
+            tx.send(Update::Status(vec![Ok(HubPingResult {
+                endpoint: "play8.example:30120".into(),
+                rtt_ms: 20,
+                server_name: Some("Coastline".into()),
+                player_count: 5,
+                max_players: 64,
+            })]))
+            .unwrap();
+        } else {
+            tx.send(Update::Status(vec![Err("play8.example:30120".into())]))
+                .unwrap();
+        }
+        tx.send(Update::Finished).unwrap();
+        st.apply_updates_at(t);
+    }
+    assert!(
+        st.alert_tracker.active_alerts().is_empty(),
+        "disarmed watch must not re-fire until user re-arms"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

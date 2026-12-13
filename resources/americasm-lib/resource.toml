@@ -10,7 +10,7 @@ dependencies = []
 nui = true
 
 [scripts]
-shared = ["shared/config.lua", "init.lua"]
+shared = ["shared/config.lua", "init.lua", "shared/locale.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
 
