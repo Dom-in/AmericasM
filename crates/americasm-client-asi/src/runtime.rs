@@ -160,6 +160,11 @@ pub const fn untag_ptr(ptr: u64) -> usize {
 /// Fast-path lock-free flag checked by `scrThread::CreateThread` detour.
 static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
+/// The `scrThread::CreateThread` detour is installed, so [`SCRIPT_THREAD_SEEN`] can be trusted (PR #45).
+static SCRIPT_THREAD_HOOKED: AtomicBool = AtomicBool::new(false);
+/// The title has started at least one script thread: its script engine is running (PR #45).
+static SCRIPT_THREAD_SEEN: AtomicBool = AtomicBool::new(false);
+
 /// Captures `CTheScripts::UpdateAll`'s `cl` argument (`cl != 0` = active/unpaused gameplay tick,
 /// `cl == 0` = paused/loading) in the `before` callback so the `after` callback never reads a
 /// callee-clobbered volatile `rcx` register!
@@ -1281,13 +1286,51 @@ const RESMON_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 /// Maximum ticks to retry a failed local health/downed/revive native write before giving up (S13).
 const MAX_LOCAL_HEALTH_RETRIES: u8 = 15;
 
-/// Cold-start budget while waiting for the host emulator to finish shader/pipeline compilation
-/// and load the game title image before title attach (Issue #39 / M3-39-01).
-const AWAITING_TITLE_ATTACH_TIMEOUT: Duration = Duration::from_secs(600);
+/// Cold-start fallback budget when `scrThread::CreateThread` is not hooked (PR #45).
+const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(240);
 
-/// Default cold-boot DXIL shader/pipeline compilation wait once the script-tick hook is armed
-/// (`M3-39-01`, overridable via `AMERICASM_FIRST_TICK_TIMEOUT_SECS`).
-const ARMED_COLD_SHADER_TIMEOUT: Duration = Duration::from_secs(900);
+/// With the `scrThread::CreateThread` detour in place, how long the title may run scripts
+/// without our tick hook firing before the hook counts as broken (PR #45).
+const SCRIPTS_WITHOUT_TICK_GIVE_UP: Duration = Duration::from_secs(90);
+
+/// Last resort while the title has not started its scripts at all (cold pipeline cache on
+/// VODKA 0.6.3 took 762 s / ~12.7 min for ~81,000 pipelines — PR #45 / Issue #39).
+const NO_SCRIPTS_GIVE_UP: Duration = Duration::from_secs(45 * 60);
+
+/// What a connected session that has had no script tick yet does now (PR #45).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoTickWait {
+    /// Keep waiting.
+    Wait,
+    /// Keep waiting: the title has not started its scripts yet (still compiling pipelines/loading).
+    GameStillLoading,
+    /// The tick is not coming: leave with a clear reason.
+    GiveUp,
+}
+
+/// Decides [`NoTickWait`] from the time since connect/attach, the time since the title started
+/// its first script thread, and whether that start can be observed via `scrThread::CreateThread`.
+fn no_tick_wait(
+    since_connect: Duration,
+    since_scripts: Option<Duration>,
+    thread_hooked: bool,
+) -> NoTickWait {
+    if !thread_hooked {
+        // No way to tell a slow load from a broken hook: bounded fallback.
+        return if since_connect >= NO_GAME_TICK_GIVE_UP {
+            NoTickWait::GiveUp
+        } else {
+            NoTickWait::Wait
+        };
+    }
+    match since_scripts {
+        Some(running) if running >= SCRIPTS_WITHOUT_TICK_GIVE_UP => NoTickWait::GiveUp,
+        Some(_) => NoTickWait::Wait,
+        None if since_connect >= NO_SCRIPTS_GIVE_UP => NoTickWait::GiveUp,
+        None if since_connect >= NO_GAME_TICK_GIVE_UP => NoTickWait::GameStillLoading,
+        None => NoTickWait::Wait,
+    }
+}
 
 /// Grace period after connect + live script ticks before bypassing an unrendered D3D12 overlay
 /// so `runtime.rs` never freezes a player in an invisible Character Creator (`M3-35-01`).
@@ -1333,17 +1376,17 @@ fn evaluate_creator_overlay_gate(
     }
 }
 
-fn armed_first_tick_budget() -> Duration {
+fn armed_fallback_timeout() -> Duration {
     std::env::var("AMERICASM_FIRST_TICK_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&secs| secs >= 60)
-        .map_or(ARMED_COLD_SHADER_TIMEOUT, |secs| {
-            Duration::from_secs(secs.min(3_600))
+        .map_or(NO_GAME_TICK_GIVE_UP, |secs| {
+            Duration::from_secs(secs.min(45 * 60))
         })
 }
 
-/// Classifies why no script tick has fired yet during join (Issue #39).
+/// Classifies why no script tick has fired yet during join (Issue #39 / PR #45 + M3-39-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstTickSource {
     /// Title module has not even attached yet (e.g., Vodka/AMD shader/pipeline compilation).
@@ -1357,6 +1400,7 @@ enum FirstTickSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstTickWaitOutcome {
     KeepWaiting,
+    GameStillLoading,
     GiveUp(&'static str),
 }
 
@@ -1364,26 +1408,46 @@ fn evaluate_first_tick_wait(
     source: FirstTickSource,
     since_connected: Duration,
     since_attached: Option<Duration>,
+    since_scripts: Option<Duration>,
+    thread_hooked: bool,
 ) -> FirstTickWaitOutcome {
     match source {
         FirstTickSource::AwaitingTitleAttach => {
-            if since_connected >= AWAITING_TITLE_ATTACH_TIMEOUT {
+            if since_connected >= NO_SCRIPTS_GIVE_UP {
                 FirstTickWaitOutcome::GiveUp(
                     "The game is still compiling shaders or starting up. Wait until it finishes loading, then reconnect.",
                 )
+            } else if since_connected >= NO_GAME_TICK_GIVE_UP {
+                FirstTickWaitOutcome::GameStillLoading
             } else {
                 FirstTickWaitOutcome::KeepWaiting
             }
         }
         FirstTickSource::HookInstalled => {
             let wait = since_attached.unwrap_or(since_connected);
-            let budget = armed_first_tick_budget();
-            if wait >= budget {
-                FirstTickWaitOutcome::GiveUp(
-                    "The game did not finish compiling shaders or starting in time. Let it finish loading, then reconnect.",
-                )
-            } else {
-                FirstTickWaitOutcome::KeepWaiting
+            if !thread_hooked {
+                return if wait >= armed_fallback_timeout() {
+                    FirstTickWaitOutcome::GiveUp(
+                        "The game did not finish starting in time. Let it finish loading, then reconnect.",
+                    )
+                } else {
+                    FirstTickWaitOutcome::KeepWaiting
+                };
+            }
+            match no_tick_wait(wait, since_scripts, true) {
+                NoTickWait::Wait => FirstTickWaitOutcome::KeepWaiting,
+                NoTickWait::GameStillLoading => FirstTickWaitOutcome::GameStillLoading,
+                NoTickWait::GiveUp => {
+                    if since_scripts.is_some() {
+                        FirstTickWaitOutcome::GiveUp(
+                            "AmericasM could not hook this game build's script tick, so the world cannot sync. Update AmericasM or the game.",
+                        )
+                    } else {
+                        FirstTickWaitOutcome::GiveUp(
+                            "The game did not finish compiling shaders or starting in time. Let it finish loading, then reconnect.",
+                        )
+                    }
+                }
             }
         }
         FirstTickSource::HookFailed => {
@@ -1844,6 +1908,10 @@ pub struct AsiRuntime {
     attached_at: Option<Instant>,
     /// Whether `awaiting_title_attach` was already logged while shaders compile (Issue #39).
     awaiting_title_logged: bool,
+    /// When the title was first seen starting a script thread (see [`SCRIPT_THREAD_SEEN`] — PR #45).
+    scripts_seen_at: Option<Instant>,
+    /// Whether the "still waiting for the game's scripts" line was logged for this connection (PR #45).
+    waiting_for_scripts_logged: bool,
     /// Post-`Ready` missing local ped recovery timers/count (Issue #35).
     missing_local_ped_since: Option<Instant>,
     local_ped_retry_at: Option<Instant>,
@@ -1996,6 +2064,8 @@ impl AsiRuntime {
         self.env_death_at = None;
         self.local_health_apply_retries = 0;
         self.awaiting_title_logged = false;
+        self.scripts_seen_at = None;
+        self.waiting_for_scripts_logged = false;
         self.missing_local_ped_since = None;
         self.local_ped_retry_at = None;
         self.local_ped_retries = 0;
@@ -2562,6 +2632,8 @@ impl AsiRuntime {
         self.env_death_at = None;
         self.local_health_apply_retries = 0;
         self.awaiting_title_logged = false;
+        self.scripts_seen_at = None;
+        self.waiting_for_scripts_logged = false;
         self.missing_local_ped_since = None;
         self.local_ped_retry_at = None;
         self.local_ped_retries = 0;
@@ -2679,6 +2751,8 @@ impl AsiRuntime {
             local_health_apply_retries: 0,
             attached_at: None,
             awaiting_title_logged: false,
+            scripts_seen_at: None,
+            waiting_for_scripts_logged: false,
             missing_local_ped_since: None,
             local_ped_retry_at: None,
             local_ped_retries: 0,
@@ -3164,7 +3238,10 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         // Install `scrThread::CreateThread` entry detour via `americasm_hook`.
         let script_hook = match unsafe { EntryDetour::install(create_thread, on_create_thread, 0) }
         {
-            Ok(h) => Some(h),
+            Ok(h) => {
+                SCRIPT_THREAD_HOOKED.store(true, Ordering::Relaxed);
+                Some(h)
+            }
             Err(err) => {
                 tracing::warn!(%err, "optional scrThread::CreateThread detour failed; continuing");
                 None
@@ -4022,7 +4099,12 @@ pub fn detach() {
         rt.veh_spawn_gate_hook = None;
         rt.tick_hook = None;
         rt.script_hook = None;
+        SCRIPT_THREAD_HOOKED.store(false, Ordering::SeqCst);
+        SCRIPT_THREAD_SEEN.store(false, Ordering::SeqCst);
         rt.title = None;
+        rt.attached_at = None;
+        rt.scripts_seen_at = None;
+        rt.waiting_for_scripts_logged = false;
         rt.world_ready = false;
         rt.world_ready_since = None;
         rt.pending_despawn_all = false;
@@ -5120,8 +5202,18 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     }
     // Entering the world needs the game thread: remote peds, vehicles and the local player are
     // all driven from the script tick. Distinguish Vodka/AMD cold shader compilation before title
-    // attach (`AwaitingTitleAttach`) from a genuinely failed hook (`HookFailed`) so slow shader
-    // compilation never triggers a false "could not hook this game build's script tick" error (#39).
+    // attach (`AwaitingTitleAttach`) and before `scrThread::CreateThread` fires (PR #45) from a
+    // genuinely failed hook (`HookFailed`) so cold pipeline builds never trigger false errors (#39).
+    if rt.scripts_seen_at.is_none() && SCRIPT_THREAD_SEEN.load(Ordering::Relaxed) {
+        rt.scripts_seen_at = Some(Instant::now());
+        crate::diag_log::log(
+            "script_engine",
+            &format!(
+                "first script thread {} s after the connect",
+                rt.connected_at.map_or(0, |t| t.elapsed().as_secs())
+            ),
+        );
+    }
     let tick_source = if rt.tick_hook.is_some() || rt.host_tick_registered {
         FirstTickSource::HookInstalled
     } else if rt.title.is_none() {
@@ -5145,17 +5237,35 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         let since_attached = rt
             .attached_at
             .map(|att| att.max(connected_at).elapsed());
-        if let FirstTickWaitOutcome::GiveUp(reason_str) =
-            evaluate_first_tick_wait(tick_source, since_connected, since_attached)
-        {
-            let reason = reason_str.to_owned();
-            crate::diag_log::log("no_game_tick", &reason);
-            rt.transport.disconnect("client has no game tick");
-            rt.end_session_state();
-            rt.last_error = Some(reason.clone());
-            let ep = rt.last_connected_endpoint.clone();
-            crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
-            return;
+        let since_scripts = rt.scripts_seen_at.map(|t| t.elapsed());
+        match evaluate_first_tick_wait(
+            tick_source,
+            since_connected,
+            since_attached,
+            since_scripts,
+            SCRIPT_THREAD_HOOKED.load(Ordering::Relaxed),
+        ) {
+            FirstTickWaitOutcome::KeepWaiting => {}
+            FirstTickWaitOutcome::GameStillLoading => {
+                if !rt.waiting_for_scripts_logged {
+                    rt.waiting_for_scripts_logged = true;
+                    crate::diag_log::log(
+                        "no_game_tick",
+                        "the game has not started its scripts yet (a first start can spend many minutes \
+                         building shader pipelines); still waiting",
+                    );
+                }
+            }
+            FirstTickWaitOutcome::GiveUp(reason_str) => {
+                let reason = reason_str.to_owned();
+                crate::diag_log::log("no_game_tick", &reason);
+                rt.transport.disconnect("client has no game tick");
+                rt.end_session_state();
+                rt.last_error = Some(reason.clone());
+                let ep = rt.last_connected_endpoint.clone();
+                crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
+                return;
+            }
         }
     }
     if rt.transport.status() == ConnectionStatus::Connected
@@ -8486,6 +8596,7 @@ extern "C" fn on_vehicle_validate_after(regs: *mut HookRegs, _user: usize) {
 /// `scrThread::CreateThread` entry detour filtering blocked SP story/prologue script hashes.
 extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_create_thread", (), || {
+        SCRIPT_THREAD_SEEN.store(true, Ordering::Relaxed);
         if !BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed) || regs.is_null() {
             return;
         }
@@ -10096,32 +10207,67 @@ mod tests {
     }
 
     #[test]
+    fn a_title_still_loading_is_waited_for_and_a_broken_tick_hook_is_not() {
+        let s = Duration::from_secs;
+        // The title has not started its scripts: wait, past the old 240 s, up to the last resort.
+        assert_eq!(no_tick_wait(s(100), None, true), NoTickWait::Wait);
+        assert_eq!(
+            no_tick_wait(s(720), None, true),
+            NoTickWait::GameStillLoading
+        );
+        assert_eq!(no_tick_wait(s(45 * 60), None, true), NoTickWait::GiveUp);
+        // Scripts run but our tick never comes: the hook is broken.
+        assert_eq!(no_tick_wait(s(300), Some(s(30)), true), NoTickWait::Wait);
+        assert_eq!(no_tick_wait(s(300), Some(s(90)), true), NoTickWait::GiveUp);
+        // Without the thread detour a slow load cannot be told apart: the old 240 s rule.
+        assert_eq!(no_tick_wait(s(239), None, false), NoTickWait::Wait);
+        assert_eq!(no_tick_wait(s(240), None, false), NoTickWait::GiveUp);
+    }
+
+    #[test]
     fn issue39_cold_shader_compile_before_title_attach_never_claims_hook_failed() {
+        let s = Duration::from_secs;
         // After 90 s of Vodka shader compilation with no title attached yet, we MUST keep waiting
         // instead of hitting the 45 s HookFailed timeout!
         assert_eq!(
-            evaluate_first_tick_wait(
-                FirstTickSource::AwaitingTitleAttach,
-                Duration::from_secs(90),
-                None,
-            ),
+            evaluate_first_tick_wait(FirstTickSource::AwaitingTitleAttach, s(90), None, None, false),
             FirstTickWaitOutcome::KeepWaiting
         );
-        // Even if title finally attaches at 90 s with hook installed, cold DXIL shader compile
-        // keeps waiting past 240 s up to ARMED_COLD_SHADER_TIMEOUT (900 s) without dropping session.
+        // Past 240 s awaiting title attach reports GameStillLoading (never blames tick hook).
+        assert_eq!(
+            evaluate_first_tick_wait(FirstTickSource::AwaitingTitleAttach, s(762), None, None, false),
+            FirstTickWaitOutcome::GameStillLoading
+        );
+        // Live VODKA 0.6.3 cold pipeline load (762 s / ~12.7 min) with tick + CreateThread hooks
+        // armed and no script thread seen yet keeps waiting cleanly (up to 45 min).
         assert_eq!(
             evaluate_first_tick_wait(
                 FirstTickSource::HookInstalled,
-                Duration::from_secs(400),
-                Some(Duration::from_secs(310)),
+                s(800),
+                Some(s(762)),
+                None,
+                true,
             ),
-            FirstTickWaitOutcome::KeepWaiting
+            FirstTickWaitOutcome::GameStillLoading
         );
-        // Only genuinely failed hook AFTER title attach reports "could not hook".
+        // Once scripts start, if the tick hook stays silent for 90 s, give up with hook reason.
+        let FirstTickWaitOutcome::GiveUp(broken_msg) = evaluate_first_tick_wait(
+            FirstTickSource::HookInstalled,
+            s(860),
+            Some(s(852)),
+            Some(s(90)),
+            true,
+        ) else {
+            panic!("expected silent tick hook 90 s after scripts started to give up");
+        };
+        assert!(broken_msg.contains("could not hook"));
+        // Only genuinely failed hook AFTER title attach reports "could not hook" at 45 s.
         let FirstTickWaitOutcome::GiveUp(msg) = evaluate_first_tick_wait(
             FirstTickSource::HookFailed,
-            Duration::from_secs(50),
-            Some(Duration::from_secs(46)),
+            s(50),
+            Some(s(46)),
+            None,
+            true,
         ) else {
             panic!("expected HookFailed to give up after 45 s post-attach");
         };
