@@ -317,6 +317,8 @@ struct BridgeState {
     /// Source `StateBagStore::mutation_epoch()` matching `bag_cache`, or `None` once Lua writes
     /// to `bag_cache` or an un-epoched sync replaces it.
     bag_cache_epoch: Option<u64>,
+    /// Number of full `bag_cache` rebuilds executed (diagnostic/test counter for `SYNC-QA-02`).
+    bag_cache_rebuilds: u64,
     convars: ConVarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
@@ -394,6 +396,7 @@ impl Default for BridgeState {
             shop_zones_version: None,
             bag_cache: BTreeMap::new(),
             bag_cache_epoch: None,
+            bag_cache_rebuilds: 0,
             convars: ConVarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
@@ -549,55 +552,14 @@ impl BridgeState {
             .next_world_text_id
             .max(host.next_world_text_id_hint().max(1));
         self.next_entity_id = self.next_entity_id.max(host.next_entity_id_hint().max(1));
-        if let Some(snapshot) = host.synced_state_bags_snapshot() {
-            let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
-                BTreeMap::new();
-            if let Some(global_map) = self.bag_cache.get(&BagTarget::Global) {
-                for (k, v) in global_map {
-                    if k.starts_with("__cta_lp_") {
-                        next_cache
-                            .entry(BagTarget::Global)
-                            .or_default()
-                            .insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            for (target, key, val, rep) in snapshot {
-                if !matches!(val, BagValue::Null) {
-                    let changed = self
-                        .bag_cache
-                        .get(&target)
-                        .and_then(|m| m.get(&key))
-                        .is_none_or(|(old_v, _)| old_v != &val);
-                    if changed {
-                        self.record_bag_change(target, &key, val.clone(), rep);
-                    }
-                    next_cache
-                        .entry(target)
-                        .or_default()
-                        .insert(key, (val, rep));
-                }
-            }
-            // Detect deleted keys and notify watchers with BagValue::Null.
-            let mut removed_changes = Vec::new();
-            for (&target, old_map) in &self.bag_cache {
-                for (old_k, (_, old_rep)) in old_map {
-                    if old_k.starts_with("__cta_lp_") {
-                        continue;
-                    }
-                    let still_exists = next_cache
-                        .get(&target)
-                        .is_some_and(|m| m.contains_key(old_k));
-                    if !still_exists {
-                        removed_changes.push((target, old_k.clone(), *old_rep));
-                    }
-                }
-            }
-            self.bag_cache = next_cache;
-            self.bag_cache_epoch = None;
-            for (target, k, rep) in removed_changes {
-                self.record_bag_change(target, &k, BagValue::Null, rep);
-            }
+        let host_bag_epoch = host.synced_state_bags_epoch();
+        let bag_cache_fresh =
+            host_bag_epoch.is_some() && self.bag_cache_epoch == host_bag_epoch;
+        if !bag_cache_fresh
+            && let Some(snapshot) = host.synced_state_bags_snapshot()
+        {
+            LuaScriptRuntime::apply_host_cache_full(self, snapshot);
+            self.bag_cache_epoch = host_bag_epoch;
         }
         for (key, val, scope) in host.convars_scoped_snapshot() {
             let _ = self.convars.set_scoped(&key, &val, scope);
@@ -1681,12 +1643,18 @@ impl LuaScriptRuntime {
             }
         }
         br.bag_cache = next_cache;
+        br.bag_cache_rebuilds = br.bag_cache_rebuilds.saturating_add(1);
         for (t, k, v, rep) in changed_entries {
             br.record_bag_change(t, &k, v, rep);
         }
         for (t, k, rep) in removed_entries {
             br.record_bag_change(t, &k, BagValue::Null, rep);
         }
+    }
+
+    /// Number of full `bag_cache` rebuilds executed since runtime creation.
+    pub fn bag_cache_rebuild_count(&self) -> u64 {
+        self.bridge.lock_recover().bag_cache_rebuilds
     }
 
     /// Number of distinct [`BagTarget`] entries currently held in `BridgeState::bag_cache`.
@@ -9397,6 +9365,100 @@ mod watchdog_strike_tests {
             )]
         }));
         assert_eq!(calls, 2);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Global, "world:weather"),
+            Some(&BagValue::Str("CLEAR".to_owned()))
+        );
+    }
+
+    #[test]
+    fn sync_qa_02_tick_loop_preserves_bag_cache_epoch_and_prunes_deleted_keys() {
+        use americasm_proto::StateBagStore;
+        use americasm_scripting::{InMemoryHostApi, ScriptRuntime};
+
+        let mut store = StateBagStore::new();
+        store.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("CLEAR".to_owned()),
+            true,
+        );
+        store.apply_authoritative(
+            BagTarget::Player(PlayerId(1)),
+            "player:temp",
+            BagValue::Int(42),
+            true,
+        );
+
+        let host = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let players = HashMap::from([(PlayerId(1), [1.0, 2.0, 3.0])]);
+
+        // Tick 1: initial population builds bag_cache exactly once; subsequent runtime.tick()
+        // MUST see the matching host epoch and skip rebuilding!
+        host.sync_state_bags_from(&store);
+        assert!(rt.replace_host_cache_full_if_changed(
+            players.clone(),
+            store.mutation_epoch(),
+            || store
+                .iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                .collect::<Vec<_>>(),
+        ));
+        rt.tick(40, &host).expect("tick 1");
+        assert_eq!(
+            rt.bag_cache_rebuild_count(),
+            1,
+            "SYNC-QA-02: sync_from_host inside tick() must hit matching epoch (0 extra rebuilds)"
+        );
+
+        // Ticks 2..=10 with unchanged bags: 0 rebuilds across both sync_snapshot and tick()!
+        for _ in 0..9 {
+            host.sync_state_bags_from(&store);
+            assert!(!rt.replace_host_cache_full_if_changed(
+                players.clone(),
+                store.mutation_epoch(),
+                || -> Vec<(BagTarget, String, BagValue, bool)> {
+                    panic!("bag snapshot closure must not run when epoch is unchanged")
+                },
+            ));
+            rt.tick(40, &host).expect("unchanged tick");
+        }
+        assert_eq!(rt.bag_cache_rebuild_count(), 1);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Player(PlayerId(1)), "player:temp"),
+            Some(&BagValue::Int(42))
+        );
+
+        // Delete a key from the authoritative store: next sync prunes it cleanly in 1 rebuild!
+        store.apply_authoritative(
+            BagTarget::Player(PlayerId(1)),
+            "player:temp",
+            BagValue::Null,
+            true,
+        );
+        host.sync_state_bags_from(&store);
+        assert!(rt.replace_host_cache_full_if_changed(
+            players.clone(),
+            store.mutation_epoch(),
+            || store
+                .iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                .collect::<Vec<_>>(),
+        ));
+        rt.tick(40, &host).expect("tick after delete");
+        assert_eq!(rt.bag_cache_rebuild_count(), 2);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Player(PlayerId(1)), "player:temp"),
+            None,
+            "SYNC-QA-02: deleted bag key must be pruned from bag_cache"
+        );
         assert_eq!(
             rt.bridge
                 .lock_recover()

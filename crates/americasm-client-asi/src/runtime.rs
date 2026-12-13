@@ -1362,15 +1362,19 @@ enum CreatorOverlayGate {
 fn evaluate_creator_overlay_gate(
     overlay_active: bool,
     has_rendered_frame: bool,
-    captured_hwnd: usize,
-    overlay_fps: u32,
+    _captured_hwnd: usize,
+    _overlay_fps: u32,
     connected_elapsed: Option<Duration>,
     has_script_tick: bool,
 ) -> CreatorOverlayGate {
     if !overlay_active {
         return CreatorOverlayGate::BypassUnrendered;
     }
-    if has_rendered_frame || captured_hwnd != 0 || overlay_fps > 0 {
+    // M3-35-01 / SYNC-QA-01: require an actual rendered overlay frame. `CAPTURED_GAME_HWND`
+    // and `MEASURED_FPS` are recorded earlier in Present() before queue resolution, compositor
+    // creation, and ExecuteCommandLists, so trusting them can freeze players in an invisible
+    // Character Creator when queue resolution or compositor init fails.
+    if has_rendered_frame {
         return CreatorOverlayGate::Ready;
     }
     if has_script_tick
@@ -1380,6 +1384,29 @@ fn evaluate_creator_overlay_gate(
     } else {
         CreatorOverlayGate::WaitForPresent
     }
+}
+
+/// Returns `true` when ending a session should mute process audio (`V04` / `SND-03`).
+/// Only sessions that actually entered the live world may mute; failed initial connects
+/// from the Startup Server Browser must never mute Windows Volume Mixer.
+#[inline]
+fn should_mute_audio_on_session_end(entered_world_notified: bool) -> bool {
+    entered_world_notified
+}
+
+/// Resolves fallback weapon ammo for `local_weapon_check`, preferring the weapon's
+/// authoritative ledger entry over the last-given `local_weapon_ammo`.
+#[inline]
+fn resolve_local_weapon_fallback_ammo(
+    weapon_ammo_ledger: &HashMap<u32, i32>,
+    local_weapon_ammo: i32,
+    weapon_hash: u32,
+) -> i32 {
+    let item = americasm_proto::game_weapons::game_item_for(weapon_hash);
+    weapon_ammo_ledger
+        .get(&item)
+        .copied()
+        .unwrap_or(local_weapon_ammo)
 }
 
 fn armed_fallback_timeout() -> Duration {
@@ -2682,8 +2709,10 @@ impl AsiRuntime {
         self.voice_range = VoiceRange::Normal;
         self.voice_radio_freq = 0;
         self.last_voice_tx_active = false;
-        // V04: mute session audio on disconnect even when overlay/HUD is disabled.
-        crate::process_audio::set_muted(true);
+        // V04 / SND-03: mute session audio on disconnect only if a live world session had started.
+        if should_mute_audio_on_session_end(self.entered_world_notified) {
+            crate::process_audio::set_muted(true);
+        }
         self.player_blocks.on_disconnected();
         self.pending_rules_prompt = None;
         self.presentation_events_buf.clear();
@@ -5260,6 +5289,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         rt.pending_local_weapon = Some(hash);
                         rt.granted_weapons.insert(hash);
                         rt.owned_weapons_read_at = None;
+                        rt.local_weapon_ammo = LOCAL_WEAPON_DEFAULT_AMMO;
                         let item = americasm_proto::game_weapons::game_item_for(hash);
                         if !americasm_proto::game_weapons::is_handheld_item(item) {
                             rt.weapon_ammo_ledger
@@ -5460,9 +5490,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         Duration::from_millis(800)
     };
     if rt.transport.status() == ConnectionStatus::Connected && !rt.entered_world_notified {
-        let overlay_presenting = crate::overlay_d3d12::has_rendered_overlay_frame()
-            || crate::overlay_d3d12::captured_game_hwnd() != 0
-            || crate::overlay_d3d12::current_fps() > 0;
+        let overlay_presenting = crate::overlay_d3d12::has_rendered_overlay_frame();
         let overlay_unrendered_bypass = crate::overlay_d3d12::is_overlay_active()
             && !overlay_presenting
             && rt.last_script_tick.is_some()
@@ -7136,7 +7164,11 @@ fn run_script_tick_inner(paused: bool) {
                 && !gave
                 && !americasm_proto::game_weapons::is_handheld_item(weapon_hash)
             {
-                let ammo = rt.local_weapon_ammo;
+                let ammo = resolve_local_weapon_fallback_ammo(
+                    &rt.weapon_ammo_ledger,
+                    rt.local_weapon_ammo,
+                    weapon_hash,
+                );
                 let outcome = unsafe {
                     crate::world_sync::engine_give_item(
                         title.base,
@@ -10832,11 +10864,13 @@ mod tests {
             evaluate_creator_overlay_gate(true, false, 0, 0, Some(Duration::from_secs(6)), true),
             CreatorOverlayGate::BypassUnrendered
         );
-        // Once overlay actually renders a frame, captures HWND, or reports FPS: Ready!
+        // Once overlay actually renders a frame: Ready!
         assert_eq!(
             evaluate_creator_overlay_gate(true, true, 0, 0, Some(Duration::from_secs(1)), true),
             CreatorOverlayGate::Ready
         );
+        // SYNC-QA-01: early CAPTURED_GAME_HWND / MEASURED_FPS before ExecuteCommandLists
+        // (or stale after TDR) must NOT bypass has_rendered_frame == false!
         assert_eq!(
             evaluate_creator_overlay_gate(
                 true,
@@ -10846,11 +10880,65 @@ mod tests {
                 Some(Duration::from_secs(1)),
                 true
             ),
-            CreatorOverlayGate::Ready
+            CreatorOverlayGate::WaitForPresent
+        );
+        assert_eq!(
+            evaluate_creator_overlay_gate(
+                true,
+                false,
+                0x1234,
+                60,
+                Some(Duration::from_secs(6)),
+                true
+            ),
+            CreatorOverlayGate::BypassUnrendered
         );
         assert_eq!(
             evaluate_creator_overlay_gate(true, false, 0, 60, Some(Duration::from_secs(1)), true),
-            CreatorOverlayGate::Ready
+            CreatorOverlayGate::WaitForPresent
+        );
+    }
+
+    #[test]
+    fn snd03_end_session_state_mutes_only_after_world_entry() {
+        assert!(
+            !should_mute_audio_on_session_end(false),
+            "failed initial connect from Startup Server Browser must never mute process audio"
+        );
+        assert!(
+            should_mute_audio_on_session_end(true),
+            "disconnect after live world entry must mute process audio (V04)"
+        );
+        // Verify AsiRuntime::end_session_state clears entered_world_notified cleanly either way.
+        let mut rt = AsiRuntime::new();
+        assert!(!rt.entered_world_notified);
+        rt.end_session_state();
+        assert!(!rt.entered_world_notified);
+        rt.entered_world_notified = true;
+        rt.end_session_state();
+        assert!(!rt.entered_world_notified);
+    }
+
+    #[test]
+    fn wpn03_admin_giveweapon_fallback_uses_ledger_not_stale_local_ammo() {
+        let mut ledger = HashMap::new();
+        let pistol_a = 0x29EB_8AE0;
+        let pistol_b = 0x362C_337E;
+        // Earlier combat:give_weapon gave pistol_a with custom ammo = 17.
+        ledger.insert(americasm_proto::game_weapons::game_item_for(pistol_a), 17);
+        let stale_local_ammo = 17;
+        // Later admin:giveweapon records pistol_b with LOCAL_WEAPON_DEFAULT_AMMO.
+        ledger.insert(
+            americasm_proto::game_weapons::game_item_for(pistol_b),
+            LOCAL_WEAPON_DEFAULT_AMMO,
+        );
+        assert_eq!(
+            resolve_local_weapon_fallback_ammo(&ledger, stale_local_ammo, pistol_b),
+            LOCAL_WEAPON_DEFAULT_AMMO
+        );
+        assert_eq!(
+            resolve_local_weapon_fallback_ammo(&ledger, stale_local_ammo, pistol_a),
+            17
         );
     }
 

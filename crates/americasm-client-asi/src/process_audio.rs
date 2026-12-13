@@ -420,7 +420,11 @@ impl<B: SessionAudioBackend> SessionAudioOwner<B> {
                                     "legacy_migration=true unmuted={n} saw_session={saw_any} finalizing={finalizing}"
                                 ),
                             );
-                            if saw_any || finalizing {
+                            // SYNC-QA-04: mark legacy migration complete only when we actually
+                            // unmuted a stuck session (`n > 0`) or during final shutdown, so an
+                            // early unmuted voice session on `eCommunications` cannot prematurely
+                            // end migration before the game opens its `eConsole` render session.
+                            if n > 0 || finalizing {
                                 write_legacy_flag(storage_dir.as_deref());
                                 legacy_completed = true;
                             }
@@ -434,15 +438,13 @@ impl<B: SessionAudioBackend> SessionAudioOwner<B> {
                     }
                 }
                 if !muted_by_us.is_empty() {
-                    // Only clear unmatched keys once we actually observe active audio sessions for
-                    // this PID (or during final shutdown). If the game hasn't opened its WASAPI
-                    // session yet at DLL attach (`saw_any == false`), keep persisted keys on disk
-                    // so the follow-up `set_muted(false)` on world entry unmutes them.
+                    // SYNC-QA-04: `restore_muted_sessions` removes every matched key on active
+                    // render devices. Keep unmatched keys pending during boot/world-entry (do NOT
+                    // clear on first `saw_any`) so a voice session opening first on `eCommunications`
+                    // cannot discard a game render session's recovery key on `eConsole`. Final
+                    // shutdown (`finalizing == true`) clears any permanently retired device keys.
                     match backend.restore_muted_sessions(pid, &mut muted_by_us, finalizing) {
                         Ok((n, saw_any)) => {
-                            if saw_any && !finalizing {
-                                muted_by_us.clear();
-                            }
                             persist_ledger_keys(storage_dir.as_deref(), &muted_by_us);
                             crate::diag_log::log(
                                 "process_audio",
@@ -1377,6 +1379,59 @@ mod tests {
             !ledger_path(&dir).exists(),
             "SND-01: shutdown_and_restore_sync must delete ledger before exit"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snd01_dual_device_voice_session_before_game_keeps_game_ledger_pending() {
+        let dir = unique_temp_dir("dual-device-recover");
+        std::fs::write(ledger_path(&dir), b"dev_console::game-main\n").unwrap();
+
+        // At DLL attach, only americasm-voice opened an unmuted session on eCommunications;
+        // the game has not opened its muted eConsole render session yet.
+        let backend = Arc::new(MockAudioBackend::new(vec![MockSession {
+            key: "dev_comm::voice".into(),
+            pid: 4096,
+            muted: false,
+            volume: 1.0,
+        }]));
+        let owner = SessionAudioOwner::new(4096, Arc::clone(&backend));
+        owner.init_and_recover_on_boot(&dir);
+        owner.wait_idle();
+
+        assert!(
+            ledger_path(&dir).exists(),
+            "SYNC-QA-04: seeing eCommunications voice session must not clear unmatched eConsole game key"
+        );
+        assert!(
+            !legacy_flag_path(&dir).exists(),
+            "SYNC-QA-04: unmuted voice session (n=0) must not mark legacy migration complete before game opens"
+        );
+
+        // Later on world entry, the game opens its muted eConsole session.
+        backend.set_sessions(vec![
+            MockSession {
+                key: "dev_comm::voice".into(),
+                pid: 4096,
+                muted: false,
+                volume: 1.0,
+            },
+            MockSession {
+                key: "dev_console::game-main".into(),
+                pid: 4096,
+                muted: true,
+                volume: 1.0,
+            },
+        ]);
+        owner.set_muted(false);
+        owner.wait_idle();
+
+        assert!(
+            !backend.is_muted("dev_console::game-main"),
+            "SYNC-QA-04: eConsole game session must still be recovered on world entry"
+        );
+        assert!(!ledger_path(&dir).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

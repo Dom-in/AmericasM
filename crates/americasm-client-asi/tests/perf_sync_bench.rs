@@ -17,7 +17,7 @@ use americasm::world_sync::{
 use americasm_proto::{BagTarget, BagValue, NetEntityId, PlayerId, StateBagStore};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
-use americasm_scripting::{InMemoryHostApi, ScriptSide};
+use americasm_scripting::{InMemoryHostApi, ScriptRuntime, ScriptSide};
 
 const PLAYERS: u16 = 64;
 const BAGS_PER_PLAYER: usize = 12;
@@ -189,7 +189,7 @@ fn world_bag_derivation_and_host_copy_per_frame_cost() {
     }
     let current_host = per_frame_us(t, host_frames);
 
-    // --- Lua bridge bag cache sync (20 Hz client & every server script snapshot) ---
+    // --- Lua bridge bag cache sync + live tick() loop (20 Hz client & server script ticks) ---
     let lua_rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
     let players_map: HashMap<PlayerId, [f32; 3]> = (1..=PLAYERS)
         .map(|pid| (PlayerId(pid), [f32::from(pid), 0.0, 20.0]))
@@ -204,14 +204,23 @@ fn world_bag_derivation_and_host_copy_per_frame_cost() {
         lua_rt.replace_host_cache_full(players_map.clone(), entries);
     }
     let legacy_lua = per_frame_us(t, host_frames);
-    lua_rt.replace_host_cache_full_if_changed(players_map.clone(), bags.mutation_epoch(), || {
-        bags.iter_entries()
-            .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
-            .collect::<Vec<_>>()
-    });
+    let mut lua_rt_opt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    host.sync_state_bags_from(&bags);
+    lua_rt_opt.replace_host_cache_full_if_changed(
+        players_map.clone(),
+        bags.mutation_epoch(),
+        || {
+            bags.iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                .collect::<Vec<_>>()
+        },
+    );
+    lua_rt_opt.tick(40, &host).expect("warmup tick");
+    let rebuilds_after_warmup = lua_rt_opt.bag_cache_rebuild_count();
     let t = Instant::now();
     for _ in 0..host_frames {
-        let rebuilt = lua_rt.replace_host_cache_full_if_changed(
+        host.sync_state_bags_from(&bags);
+        let rebuilt = lua_rt_opt.replace_host_cache_full_if_changed(
             players_map.clone(),
             bags.mutation_epoch(),
             || {
@@ -220,9 +229,15 @@ fn world_bag_derivation_and_host_copy_per_frame_cost() {
                     .collect::<Vec<_>>()
             },
         );
+        lua_rt_opt.tick(40, &host).expect("steady tick");
         sink += usize::from(rebuilt);
     }
     let current_lua = per_frame_us(t, host_frames);
+    assert_eq!(
+        lua_rt_opt.bag_cache_rebuild_count(),
+        rebuilds_after_warmup,
+        "SYNC-QA-02: live tick() loop must achieve 100% bag-cache epoch hit rate on unchanged ticks"
+    );
 
     println!("{:<44} {:>12} {:>12}", "per call (us)", "legacy", "current");
     println!("{:<44} {:>12.1} {:>12.2}", "props+peds, bags unchanged", legacy_idle, current_idle);

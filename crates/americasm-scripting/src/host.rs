@@ -2709,11 +2709,24 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         Some(
             st.state_bags
-                .all_entries_snapshot()
-                .into_iter()
-                .map(|d| (d.target, d.key, d.value, d.replicated))
+                .iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
                 .collect(),
         )
+    }
+
+    fn synced_state_bags_epoch(&self) -> Option<u64> {
+        let st = self.inner.lock().expect("host lock");
+        if !st.state_bags_synced_from_store {
+            return None;
+        }
+        let copy_epoch = st.state_bags.mutation_epoch();
+        match st.synced_bag_epochs {
+            Some((source_epoch, synced_copy_epoch)) if synced_copy_epoch == copy_epoch => {
+                Some(source_epoch)
+            }
+            _ => Some(copy_epoch),
+        }
     }
 
     fn player_identifier(&self, player_id: PlayerId) -> Option<String> {
