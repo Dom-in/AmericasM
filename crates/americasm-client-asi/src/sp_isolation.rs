@@ -140,6 +140,18 @@ fn resolve_existing_junction_target(normalized: &Path) -> Result<Option<PathBuf>
     }
 }
 
+/// Host runtime executables the mod is loaded into: larp, VODKA and OceanDrive.
+const HOST_RUNTIME_EXES: [&str; 3] = ["larp.exe", "vodka.exe", "victory.exe"];
+
+/// True when `dir` is a host runtime root, i.e. one of [`HOST_RUNTIME_EXES`] sits in `dir\bin\`
+/// (larp) or directly in `dir` (VODKA is usually at the folder root). A `data` folder beside one
+/// is the host's singleplayer data.
+fn is_host_runtime_root(dir: &Path) -> bool {
+    HOST_RUNTIME_EXES
+        .iter()
+        .any(|exe| dir.join("bin").join(exe).is_file() || dir.join(exe).is_file())
+}
+
 fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
     // Collect normal path segments along with the prefix path before each segment.
     let mut normal_segments: Vec<(PathBuf, String)> = Vec::new();
@@ -187,7 +199,7 @@ fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
     //    Permit an ancestor directory named `Data` (e.g. `D:\Data\Larp Game\data-mp\known_servers.json`)
     //    ONLY when an explicit isolated `data-mp`, `americasm-data`, or `americasm.app` segment appears
     //    strictly later (at least 2 segments after `data`, never `data\data-mp`) AND the `data` segment's
-    //    parent directory on disk is not a LARP runtime root.
+    //    parent directory on disk is not a host runtime root (larp, VODKA or OceanDrive).
     let isolated_pos = normal_segments.iter().rposition(|(_, seg)| {
         seg.eq_ignore_ascii_case("data-mp")
             || seg.eq_ignore_ascii_case("americasm-data")
@@ -205,7 +217,7 @@ fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
             if !parent_dir.as_os_str().is_empty()
                 && (parent_dir.join("options.ini").is_file()
                     || parent_dir.join("controls.ini").is_file()
-                    || parent_dir.join("bin").join("larp.exe").is_file())
+                    || is_host_runtime_root(parent_dir))
             {
                 return Err(format!(
                     "SP isolation violation: refused write into Singleplayer 'data' directory ('{}')",
@@ -397,6 +409,66 @@ mod tests {
         assert!(guard_mp_write_path(&exe_self).is_err());
 
         let _ = fs::remove_dir_all(&tmp_game_dir);
+    }
+
+    #[test]
+    fn rejects_data_ancestor_beside_any_known_host_runtime() {
+        // An ancestor named `Data` beside a host runtime is that host's singleplayer data, even
+        // when an isolated `data-mp` follows it. Covers larp (`bin\`), VODKA (usually at the
+        // root) and OceanDrive, in both places.
+        let layouts: [&[&str]; 6] = [
+            &["bin", "larp.exe"],
+            &["bin", "vodka.exe"],
+            &["vodka.exe"],
+            &["bin", "victory.exe"],
+            &["victory.exe"],
+            &["larp.exe"],
+        ];
+        for (i, layout) in layouts.iter().enumerate() {
+            let root = std::env::temp_dir().join(format!(
+                "americasm_sp_guard_host_{}_{i}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let mut exe = root.clone();
+            for part in *layout {
+                exe.push(part);
+            }
+            fs::create_dir_all(exe.parent().expect("exe parent")).expect("create host dir");
+            fs::write(&exe, b"MZ").expect("write dummy host exe");
+
+            let target = root
+                .join("Data")
+                .join("Game")
+                .join("data-mp")
+                .join("identity.key");
+            let res = guard_mp_write_path(&target);
+            assert!(
+                res.is_err(),
+                "expected REJECT for host layout {layout:?}, got {res:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn allows_data_ancestor_when_no_host_runtime_is_beside_it() {
+        let root =
+            std::env::temp_dir().join(format!("americasm_sp_guard_nohost_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).expect("create bin");
+        fs::write(root.join("bin").join("other.exe"), b"MZ").expect("write other exe");
+        let target = root
+            .join("Data")
+            .join("Game")
+            .join("data-mp")
+            .join("identity.key");
+        let res = guard_mp_write_path(&target);
+        assert!(
+            res.is_ok(),
+            "expected ALLOW without a host exe, got {res:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
