@@ -6423,7 +6423,8 @@ impl StandaloneWorldSync {
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
-                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                        let visuals = vehicle_visuals_at(st, st.steer_angle);
+                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                     }
                 } else {
                     self.veh_spawn_cooldown
@@ -6466,7 +6467,8 @@ impl StandaloneWorldSync {
                     rv.damage_proof = CarProtection::Unchecked;
                     crate::diag_log::log("car_damage_proof", &format!("vid={} on=false", vid.0));
                 }
-                unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                let visuals = vehicle_visuals_at(st, st.steer_angle);
+                unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                 let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(st.pos);
                 rv.last_pos = live_pos;
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
@@ -6497,7 +6499,8 @@ impl StandaloneWorldSync {
                 );
                 rv.driver_exit_grace_until = Some(now + Duration::from_millis(250));
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
-                unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                let visuals = vehicle_visuals_at(st, st.steer_angle);
+                unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                 continue;
             }
             if let Some(until) = rv.driver_exit_grace_until {
@@ -6505,7 +6508,8 @@ impl StandaloneWorldSync {
                     let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
                     if hold_parked_pose(live_pos, st, local_player_id) {
                         rv.last_pos = live_pos;
-                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                        let visuals = vehicle_visuals_at(st, st.steer_angle);
+                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                         continue;
                     }
                 }
@@ -6550,9 +6554,8 @@ impl StandaloneWorldSync {
                 steer_angle: st.steer_angle,
                 dead_reckoned: false,
             });
-            let mut smoothed_st = st.clone();
-            smoothed_st.steer_angle = sampled.steer_angle;
-            unsafe { engine_apply_vehicle_visuals(base, cv, rv, &smoothed_st, state_bags) };
+            let visuals = vehicle_visuals_at(st, sampled.steer_angle);
+            unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
 
             let orient_delta = quat_angle_between_rad(rv.last_rot_quat, sampled.rot_quat);
             let warp = match plan_vehicle_pose_write(
@@ -6674,7 +6677,8 @@ impl StandaloneWorldSync {
             },
         );
         if let Some(rv) = self.vehicles.get_mut(&vid) {
-            unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+            let visuals = vehicle_visuals_at(st, st.steer_angle);
+            unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
         }
         unsafe { engine_make_mission_vehicle(base, cv, veh_ptr) }
     }
@@ -12120,6 +12124,21 @@ struct WarpSeatArgs {
     _pad: u32,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct VehicleVisuals {
+    net_id: NetEntityId,
+    flags: u16,
+    steer_angle: f32,
+}
+
+fn vehicle_visuals_at(st: &VehicleState, steer_angle: f32) -> VehicleVisuals {
+    VehicleVisuals {
+        net_id: st.net_id,
+        flags: st.flags,
+        steer_angle,
+    }
+}
+
 /// Applies `vehicle_flags` (`HEADLIGHTS`, `HIGHBEAMS`, `SIREN_LIGHTS`, `SIREN_AUDIO`, `LOCKED`),
 /// `steer_angle`, and replicated `BagTarget::Entity(vid)` metadata (`veh:plate`, `veh:color_primary`,
 /// `veh:color_secondary`, `veh:body_hp`, `veh:engine_hp`) to a tracked remote vehicle.
@@ -12130,7 +12149,7 @@ unsafe fn engine_apply_vehicle_visuals(
     base: usize,
     cv: &ResolvedCombatVehicleSync,
     rv: &mut RemoteVehicle,
-    st: &VehicleState,
+    st: VehicleVisuals,
     state_bags: &StateBagStore,
 ) {
     if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(rv.veh_ptr) {
@@ -14684,6 +14703,31 @@ mod layout_tests {
         // A ped stuck outside a vehicle logs a handful of lines, not one per attempt.
         let logged: Vec<u16> = (1..=100).filter(|&a| should_log_seat_attempt(a)).collect();
         assert_eq!(logged, [1, 2, 4, 8, 16, 32, 64]);
+    }
+
+    #[test]
+    fn vehicle_visuals_sample_steering_without_owning_a_second_seat_list() {
+        let st = VehicleState {
+            net_id: NetEntityId(14),
+            flags: vehicle_flags::LOCKED,
+            steer_angle: 0.6,
+            seat_occupants: vec![(0, PlayerId(7)), (2, PlayerId(8))],
+            ..VehicleState::default()
+        };
+        let draw = vehicle_visuals_at(&st, -0.3);
+        assert_eq!((draw.net_id, draw.flags), (st.net_id, st.flags));
+        assert_eq!(draw.steer_angle, -0.3);
+        assert_eq!(st.steer_angle, 0.6);
+        assert_eq!(st.seat_occupants, [(0, PlayerId(7)), (2, PlayerId(8))]);
+        let raw = vehicle_visuals_at(&st, st.steer_angle);
+        assert_eq!(raw.steer_angle, st.steer_angle);
+        fn owns_storage<T>(_: &T) -> bool {
+            std::mem::needs_drop::<T>()
+        }
+        assert!(
+            !owns_storage(&draw),
+            "per-frame visuals still own the seat list"
+        );
     }
 
     #[test]
