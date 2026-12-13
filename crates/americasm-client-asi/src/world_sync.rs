@@ -3536,11 +3536,32 @@ impl StandaloneWorldSync {
     }
 
     fn wake_after_equip(&self, equipped: &[(u64, usize)], mut wake: impl FnMut(&RemoteAvatar)) {
-        if !equipped.is_empty() {
-            for av in self.avatars.values() {
-                if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
-                    wake(av);
-                }
+        for &(key, body) in equipped {
+            let Ok(raw) = u16::try_from(key) else {
+                continue;
+            };
+            let pid = PlayerId(raw);
+            let Some(av) = self.avatars.get(&pid) else {
+                continue;
+            };
+            // This is a primary walking task. Sending it to an unrelated or
+            // busy body can interrupt driving, a transfer or a running stride.
+            if pid.is_valid()
+                && av.ped_ptr == body
+                && av.missing_comps == 0
+                && !av.downed
+                && av.seated_veh.is_none()
+                && av.seat_try.is_none()
+                && av.exit_retry.is_none()
+                && !self.seat_fence.holds(body)
+                && !self.active_anims.contains_key(&pid)
+                && !av.height.is_jumping()
+                && !av.loco.active_move_task
+                && av.loco.last_gait == crate::locomotion::GaitTier::Idle
+                && av.loco.settling_xy().is_none()
+                && is_valid_ped_entity(body, av.handle, av.vtable)
+            {
+                wake(av);
             }
         }
     }
@@ -14800,6 +14821,68 @@ mod layout_tests {
         ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&av.handle.to_ne_bytes());
         assert!(is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable));
         av
+    }
+
+    #[test]
+    fn wardrobe_wake_cannot_send_a_walking_task_to_other_players_or_riders() {
+        let now = Instant::now();
+        let mut world = StandaloneWorldSync::new();
+        let target = (NetEntityId(9), 1, 0x210000);
+        let mut bodies = [[0u8; 256]; 3];
+        let mut ptrs = [0; 3];
+        for (i, body) in bodies.iter_mut().enumerate() {
+            let mut av = attached_avatar(now, body, target, true);
+            ptrs[i] = av.ped_ptr;
+            if i != 2 {
+                av.seated_veh = None;
+            }
+            world.avatars.insert(PlayerId(2 + i as u16), av);
+        }
+        let wakes = |w: &StandaloneWorldSync, recipients: &[(u64, usize)]| {
+            let mut sent = Vec::new();
+            w.wake_after_equip(recipients, |av| sent.push(av.ped_ptr));
+            sent
+        };
+        assert_eq!(wakes(&world, &[(2, ptrs[0]), (4, ptrs[2])]), [ptrs[0]]);
+        assert!(wakes(&world, &[(0, ptrs[0])]).is_empty(), "local outfit");
+        assert!(
+            wakes(&world, &[(2, ptrs[1])]).is_empty(),
+            "replacement body"
+        );
+        assert!(wakes(&world, &[(65538, ptrs[0])]).is_empty(), "entity key");
+        std::hint::black_box(&bodies);
+    }
+
+    #[test]
+    fn wardrobe_wake_respects_an_entry_job_a_recent_exit_and_a_running_task() {
+        let now = Instant::now();
+        let mut world = StandaloneWorldSync::new();
+        let id = PlayerId(2);
+        let target = (NetEntityId(9), 0, 0x210000);
+        let mut body = [0u8; 256];
+        let av = attached_avatar(now, &mut body, target, false);
+        let ptr = av.ped_ptr;
+        world.avatars.insert(id, av);
+        let count = |w: &StandaloneWorldSync| {
+            let mut sent = 0;
+            w.wake_after_equip(&[(2, ptr)], |_| sent += 1);
+            sent
+        };
+        assert_eq!(count(&world), 0, "queued entry");
+        world.avatars.get_mut(&id).unwrap().seat_try = None;
+        world.seat_fence.record(ptr, target.2, 0, now);
+        assert_eq!(count(&world), 0, "recent seat change");
+        world
+            .seat_fence
+            .expire(SEAT_CHANGE_FENCE_TICKS, now + SEAT_CHANGE_FENCE);
+        world.avatars.get_mut(&id).unwrap().loco.active_move_task = true;
+        assert_eq!(count(&world), 0, "moving");
+        world.avatars.get_mut(&id).unwrap().loco.active_move_task = false;
+        world.avatars.get_mut(&id).unwrap().downed = true;
+        assert_eq!(count(&world), 0, "downed");
+        world.avatars.get_mut(&id).unwrap().downed = false;
+        assert_eq!(count(&world), 1, "idle after recovery");
+        std::hint::black_box(&body);
     }
 
     #[test]
