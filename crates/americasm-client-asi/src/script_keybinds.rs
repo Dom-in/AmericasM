@@ -115,10 +115,36 @@ impl ScriptKeyDispatcher {
     }
 
     /// Samples every bound key with `is_down(vk)` and returns the command lines to run, in order.
+    ///
+    /// When `suppressed` is `true`, blocks new presses and forces held `+command` bindings to
+    /// release immediately (e.g. pause menu, chat, or `F8` console).
     pub fn poll(&mut self, is_down: impl Fn(u32) -> bool, suppressed: bool) -> Vec<String> {
+        self.poll_with_hold_policy(is_down, suppressed, suppressed)
+    }
+
+    /// Samples every bound key with separate policies for blocking new presses vs forcing held
+    /// `+command` bindings to release.
+    ///
+    /// When a hold-to-open NUI surface (such as `+weaponwheel` on `Tab` or `+emotewheel` on `F5`)
+    /// takes NUI focus, `suppress_new_presses` is `true` while `force_release_holds` stays `false`
+    /// so other keybinds cannot fire yet the held trigger key keeps tracking until physical release
+    /// (preventing a synthetic 1-frame `-weaponwheel` release while `Tab` is still held).
+    /// Pause, chat, `F8` console, and photo mode set `force_release_holds = true` so nothing stays
+    /// stuck down.
+    pub fn poll_with_hold_policy(
+        &mut self,
+        is_down: impl Fn(u32) -> bool,
+        suppress_new_presses: bool,
+        force_release_holds: bool,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         for b in &mut self.bindings {
-            let now_down = !suppressed && is_down(b.vk);
+            let physical_down = is_down(b.vk);
+            let now_down = if b.down {
+                !force_release_holds && physical_down
+            } else {
+                !suppress_new_presses && physical_down
+            };
             if now_down && !b.down {
                 out.push(b.command.clone());
             } else if !now_down
@@ -203,5 +229,70 @@ mod tests {
         d.sync(&maps, &mut reg);
         let f9 = reg.vk_for_action("menu").unwrap();
         assert_eq!(d.poll(|vk| vk == f9, false), vec!["menu"]);
+    }
+
+    #[test]
+    fn ww01_nui_focus_keeps_held_weaponwheel_until_physical_release_while_blocking_other_presses() {
+        let mut reg = KeybindRegistry::new();
+        let mut d = ScriptKeyDispatcher::new();
+        d.sync(
+            &[
+                mapping("americasm-weaponwheel", "+weaponwheel", "TAB"),
+                mapping("americasm-inventory", "+americasm_inventory", "I"),
+            ],
+            &mut reg,
+        );
+        let tab = reg.vk_for_action("weaponwheel").unwrap();
+        let inv = reg.vk_for_action("americasm_inventory").unwrap();
+
+        // Frame 1: physical Tab press opens weapon wheel.
+        assert_eq!(
+            d.poll_with_hold_policy(|vk| vk == tab, false, false),
+            vec!["+weaponwheel"]
+        );
+
+        // Frame 2 (+16 ms): weapon wheel called SetNuiFocus(true, true) -> suppress_new_presses=true,
+        // force_release_holds=false. Tab is STILL physically held: MUST NOT emit premature -weaponwheel!
+        assert!(
+            d.poll_with_hold_policy(|vk| vk == tab, true, false).is_empty(),
+            "WW-01: NUI focus must NOT synthesize premature -weaponwheel while Tab is held"
+        );
+
+        // Pressing another keybind (I) while NUI is focused must still be suppressed.
+        assert!(
+            d.poll_with_hold_policy(|vk| vk == tab || vk == inv, true, false).is_empty(),
+            "new presses for other keybinds must remain suppressed under NUI focus"
+        );
+
+        // Physical release of Tab (500 ms later) while NUI is still focused MUST emit -weaponwheel.
+        assert_eq!(
+            d.poll_with_hold_policy(|_| false, true, false),
+            vec!["-weaponwheel"]
+        );
+
+        // Subsequent idle frame emits nothing.
+        assert!(d.poll_with_hold_policy(|_| false, false, false).is_empty());
+    }
+
+    #[test]
+    fn ww01_force_release_holds_emits_release_when_pause_or_console_opens() {
+        let mut reg = KeybindRegistry::new();
+        let mut d = ScriptKeyDispatcher::new();
+        d.sync(
+            &[mapping("americasm-weaponwheel", "+weaponwheel", "TAB")],
+            &mut reg,
+        );
+        let tab = reg.vk_for_action("weaponwheel").unwrap();
+
+        assert_eq!(
+            d.poll_with_hold_policy(|vk| vk == tab, false, false),
+            vec!["+weaponwheel"]
+        );
+        // Pause / F8 console / chat opens while Tab is still held -> force_release_holds=true.
+        assert_eq!(
+            d.poll_with_hold_policy(|vk| vk == tab, true, true),
+            vec!["-weaponwheel"]
+        );
+        assert!(d.poll_with_hold_policy(|vk| vk == tab, true, true).is_empty());
     }
 }

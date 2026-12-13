@@ -113,7 +113,7 @@
       if (!open) {
         return;
       }
-      if (ev.key === "Escape" || ev.key === "Backspace") {
+      if (ev.key === "Escape" || ev.key === "Backspace" || (ev.key === "F5" && !ev.repeat)) {
         ev.preventDefault();
         postNui("close", {});
         return;

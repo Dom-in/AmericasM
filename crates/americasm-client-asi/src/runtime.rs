@@ -1148,7 +1148,11 @@ fn tick_photo_mode(
 }
 
 /// Runs client resource commands bound with `RegisterKeyMapping` (`+cmd` / `-cmd` on hold).
-fn run_script_key_mappings(rt: &mut AsiRuntime, suppressed: bool) {
+fn run_script_key_mappings(
+    rt: &mut AsiRuntime,
+    suppress_new_presses: bool,
+    force_release_holds: bool,
+) {
     let mappings = rt.resources.script_key_mappings();
     if rt.script_keys.sync(&mappings, &mut rt.keybinds) {
         crate::diag_log::log(
@@ -1160,7 +1164,7 @@ fn run_script_key_mappings(rt: &mut AsiRuntime, suppressed: bool) {
     let foreground = game_window_is_foreground();
     #[cfg(not(windows))]
     let foreground = false;
-    let commands = rt.script_keys.poll(
+    let commands = rt.script_keys.poll_with_hold_policy(
         |vk| {
             #[cfg(windows)]
             {
@@ -1177,7 +1181,8 @@ fn run_script_key_mappings(rt: &mut AsiRuntime, suppressed: bool) {
                 false
             }
         },
-        suppressed,
+        suppress_new_presses,
+        force_release_holds,
     );
     if commands.is_empty() {
         return;
@@ -3088,6 +3093,7 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
     }
     if let Some(dir) = crash_dir {
         let _ = crate::crash::install_veh_crash_handler(&dir);
+        crate::process_audio::init_and_recover_on_boot(&dir);
     }
     if enabled && let Some(reg_fn) = register_tick {
         // SAFETY: host supplied a valid C-ABI `register_tick_cb` in `HostAbi`.
@@ -3207,6 +3213,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
         if let Some(mp_dir) = ini_path.parent() {
             let _ = crate::crash::install_veh_crash_handler(mp_dir);
+            crate::process_audio::init_and_recover_on_boot(mp_dir);
             // Crash-loop guard: record this start and read how the previous one ended.
             let boot_prev = crate::boot_guard::begin(mp_dir, rt.config.auto_connect);
             crate::diag_log::log(
@@ -4044,6 +4051,7 @@ pub fn leave_on_window_close() {
     if SENT.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     for _ in 0..20 {
         if let Ok(mut rt) = runtime_lock().try_lock() {
             crate::diag_log::log("disconnect", "reason=game window closed");
@@ -4136,6 +4144,7 @@ pub fn mark_detaching() {
 /// (see [`pin_self_module`]), so `FreeLibrary` cannot unmap live hook or VEH targets.
 pub fn detach() {
     crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit);
+    crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     mark_detaching();
     crate::discovery::bump_page_cache_epoch();
     crate::overlay_d3d12::set_live_camera_source(None);
@@ -4288,11 +4297,15 @@ fn drain_overlay_commands() {
                 let _ = std::thread::Builder::new()
                     .name("cta-asi-connect".to_owned())
                     .spawn(move || {
-                        let (nick, model) = {
+                        let (nick, model, world_was_entered) = {
                             let Ok(rt) = runtime_lock().lock() else {
                                 return;
                             };
-                            (rt.config.nickname.clone(), rt.config.ped_model)
+                            (
+                                rt.config.nickname.clone(),
+                                rt.config.ped_model,
+                                rt.entered_world_notified,
+                            )
                         };
                         if !connect_request(attempt, &endpoint, &nick, model) {
                             let err = runtime_lock()
@@ -4303,10 +4316,11 @@ fn drain_overlay_commands() {
                             if CONNECT_REQUEST.load(Ordering::SeqCst) != attempt {
                                 return;
                             }
-                            crate::overlay_d3d12::notify_unexpected_disconnect(
+                            crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(
                                 endpoint,
                                 server_name,
                                 err,
+                                world_was_entered,
                             );
                         }
                     });
@@ -5138,6 +5152,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     {
                         rt.pending_local_weapon = Some(*hash as u32);
                         rt.granted_weapons.insert(*hash as u32);
+                        rt.owned_weapons_read_at = None;
                         rt.local_weapon_ammo = match args.get(1) {
                             Some(ScriptValue::Int(ammo)) if *ammo > 0 => i32::try_from(*ammo)
                                 .unwrap_or(i32::MAX)
@@ -5150,6 +5165,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     if let Some(hash) = parse_admin_weapon_hash(&payload) {
                         rt.pending_local_weapon = Some(hash);
                         rt.granted_weapons.insert(hash);
+                        rt.owned_weapons_read_at = None;
                     }
                 } else if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
                     if let Some(res_name) = parse_resource_event_name(&payload) {
@@ -5212,6 +5228,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 let log_path = rt.diag_log_path();
                 append_diag_log(&log_path, "disconnected", &reason);
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));
+                let was_in_world = rt.entered_world_notified;
                 // Possibly on the network poll thread: `end_session_state` makes no engine calls.
                 rt.end_session_state();
                 crate::overlay_d3d12::set_nui_focus_state(false, false, false);
@@ -5226,7 +5243,12 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 } else {
                     rt.last_connected_server_name.clone()
                 };
-                crate::overlay_d3d12::notify_unexpected_disconnect(ep, srv_name, reason);
+                crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(
+                    ep,
+                    srv_name,
+                    reason,
+                    was_in_world,
+                );
             }
             _ => {}
         }
@@ -5416,7 +5438,12 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.end_session_state();
                 rt.last_error = Some(reason.clone());
                 let ep = rt.last_connected_endpoint.clone();
-                crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
+                crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(
+                    ep.clone(),
+                    ep,
+                    reason,
+                    false,
+                );
                 return;
             }
         }
@@ -5427,7 +5454,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         && rt.last_script_tick.is_some()
     {
         rt.entered_world_notified = true;
-        // V04: restore session audio on world entry independent of overlay/HUD state.
+        // V04 / SND-02: Unmute process audio unconditionally on world entry even if the D3D12
+        // overlay has not presented yet (avoid latching entered_world_notified while skipping unmute).
         crate::process_audio::set_muted(false);
         if crate::overlay_d3d12::is_overlay_active() {
             crate::overlay_d3d12::notify_loading_stage(LoadingStage::EnteringWorld);
@@ -6846,6 +6874,8 @@ fn run_script_tick_inner(paused: bool) {
             if weapon_hash != 0 && !handheld {
                 rt.local_weapon_check = Some((weapon_hash, now, false));
             }
+            // Refresh the weapon wheel's cached list on the next tick instead of waiting 400 ms.
+            rt.owned_weapons_read_at = None;
         }
         // The give is async: draw the gadget once it is owned, and check that it is held.
         if let Some(t) = rt.local_item_try
@@ -8218,16 +8248,16 @@ fn run_script_tick_inner(paused: bool) {
             // Poll edge-triggered gameplay controls (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) for
             // client Lua `IsControlJustPressed`, suppressed whenever chat / F8 / focused NUI is open.
             // Photo mode too: E or F reaching a resource opened a shop prompt behind the camera.
-            let input_suppressed =
-                crate::overlay_d3d12::is_gameplay_input_suppressed() || rt_ref.photo.is_some();
+            let (paused_sup, nui_sup, overlay_sup) =
+                crate::overlay_d3d12::gameplay_input_suppression_reasons();
+            let force_release_holds = paused_sup || overlay_sup || rt_ref.photo.is_some();
+            let input_suppressed = force_release_holds || nui_sup;
             if input_suppressed != rt_ref.last_input_suppressed {
                 rt_ref.last_input_suppressed = input_suppressed;
-                let (paused, nui, overlay) =
-                    crate::overlay_d3d12::gameplay_input_suppression_reasons();
                 crate::diag_log::log(
                     "input_suppressed",
                     &format!(
-                        "{input_suppressed} paused={paused} nui_focus={nui} overlay={overlay} photo={} pause_mouse_dropped={}",
+                        "{input_suppressed} paused={paused_sup} nui_focus={nui_sup} overlay={overlay_sup} photo={} pause_mouse_dropped={}",
                         rt_ref.photo.is_some(),
                         crate::mouse_sens::PAUSED_DROPPED.load(Ordering::Relaxed)
                     ),
@@ -8238,7 +8268,7 @@ fn run_script_tick_inner(paused: bool) {
             rt_ref
                 .resources
                 .set_control_input_state(pressed_edges, input_suppressed);
-            run_script_key_mappings(rt_ref, input_suppressed);
+            run_script_key_mappings(rt_ref, input_suppressed, force_release_holds);
 
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
             // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
@@ -10945,6 +10975,50 @@ mod tests {
         assert_eq!(rt.pending_local_weapon, Some(other));
         assert!(rt.local_weapon_check.is_none());
         assert!(rt.granted_weapons.contains(&other));
+    }
+
+    #[test]
+    fn ww05_weapon_grant_invalidates_owned_weapons_cache_immediately() {
+        let mut rt = runtime_with_cached_inventory();
+        assert!(rt.owned_weapons_read_at.is_some());
+
+        let pistol_hash: u32 = 0x1B06_D571;
+        let payload = americasm_scripting::encode_script_args(&[
+            ScriptValue::Int(i64::from(pistol_hash)),
+            ScriptValue::Int(60),
+        ])
+        .unwrap();
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "combat:give_weapon".to_owned(),
+                payload,
+            }],
+        );
+        assert!(rt.granted_weapons.contains(&pistol_hash));
+        assert_eq!(rt.pending_local_weapon, Some(pistol_hash));
+        assert!(
+            rt.owned_weapons_read_at.is_none(),
+            "WW-05: combat:give_weapon must invalidate owned_weapons_read_at immediately"
+        );
+
+        rt.owned_weapons_read_at = Some(Instant::now());
+        let smg_hash: u32 = 0x2BE6_766B;
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "admin:giveweapon".to_owned(),
+                payload: format!(r#"{{"weapon_hash":{smg_hash}}}"#).into_bytes(),
+            }],
+        );
+        assert!(rt.granted_weapons.contains(&smg_hash));
+        assert_eq!(rt.pending_local_weapon, Some(smg_hash));
+        assert!(
+            rt.owned_weapons_read_at.is_none(),
+            "WW-05: admin:giveweapon must invalidate owned_weapons_read_at immediately"
+        );
     }
 
     #[test]

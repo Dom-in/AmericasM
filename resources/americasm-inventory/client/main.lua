@@ -8,6 +8,7 @@ local localInventory = {
     maxWeightGrams = InventoryConfig.maxWeightGrams,
 }
 local dropTargets = {} -- [dropId] = targetZoneId
+local hasInitialSync = false
 
 local function notifyInv(msg, kind)
     if type(lib) == "table" and type(lib.notify) == "function" then
@@ -15,6 +16,55 @@ local function notifyInv(msg, kind)
     elseif ShowNotification then
         ShowNotification(tostring(msg))
     end
+end
+
+local function isItemUsable(def)
+    return type(def) == "table" and ((tonumber(def.heal) or 0) > 0 or def.usable ~= nil)
+end
+
+local function openItemActionMenu(itemId, count, def)
+    if type(lib) ~= "table" or type(lib.registerContext) ~= "function" then
+        return
+    end
+    local label = (def and def.label) or itemId
+    local grams = ((def and def.weightGrams) or 0) * count
+    local actions = {}
+    if isItemUsable(def) then
+        local actionTitle = (def and def.usable == "radio") and ("Open " .. label) or ("Use " .. label)
+        local actionDesc = (def and def.usable == "radio")
+            and "Open Handheld Radio tuner (not consumed)"
+            or string.format("Consume 1x %s (+%d health)", label, tonumber(def.heal) or 0)
+        actions[#actions + 1] = {
+            title = actionTitle,
+            description = actionDesc,
+            onSelect = function()
+                TriggerServerEvent("cta:inventory:use", itemId)
+            end,
+        }
+    end
+    actions[#actions + 1] = {
+        title = "Drop 1x " .. label,
+        description = "Place 1x on the ground as a world pickup",
+        onSelect = function()
+            TriggerServerEvent("cta:inventory:drop", itemId, 1)
+        end,
+    }
+    if count > 1 then
+        actions[#actions + 1] = {
+            title = string.format("Drop All (%dx %s)", count, label),
+            description = string.format("Place all %.2f kg on the ground", grams / 1000.0),
+            onSelect = function()
+                TriggerServerEvent("cta:inventory:drop", itemId, count)
+            end,
+        }
+    end
+    lib.registerContext({
+        id = "americasm_inventory_item_actions",
+        title = string.format("%s (x%d · %.2f kg)", label, count, grams / 1000.0),
+        menu = "americasm_inventory_grid",
+        options = actions,
+    })
+    lib.showContext("americasm_inventory_item_actions")
 end
 
 local function openInventoryMenu()
@@ -27,11 +77,12 @@ local function openInventoryMenu()
             local def = InventoryConfig.items[itemId]
             local label = (def and def.label) or itemId
             local grams = ((def and def.weightGrams) or 0) * count
+            local hint = isItemUsable(def) and "click to use or drop" or "click for actions"
             options[#options + 1] = {
                 title = string.format("%s x%d", label, count),
-                description = string.format("%.2f kg — click to drop 1 on ground", grams / 1000.0),
+                description = string.format("%.2f kg — %s", grams / 1000.0, hint),
                 onSelect = function()
-                    TriggerServerEvent("cta:inventory:drop", itemId, 1)
+                    openItemActionMenu(itemId, count, def)
                 end,
             }
         end
@@ -60,7 +111,8 @@ RegisterKeyMapping("+americasm_inventory", "Open Inventory", "keyboard", "I")
 
 RegisterCommand("+americasm_inventory", function(_src, _args)
     if type(lib) == "table" and type(lib.getOpenContextMenu) == "function" then
-        if lib.getOpenContextMenu() == "americasm_inventory_grid" then
+        local openMenu = lib.getOpenContextMenu()
+        if openMenu == "americasm_inventory_grid" or openMenu == "americasm_inventory_item_actions" then
             lib.hideContext(false)
             return
         end
@@ -77,12 +129,22 @@ RegisterNetEvent("cta:inventory:updated", function(payload)
     localInventory.maxSlots = tonumber(payload.maxSlots) or InventoryConfig.maxSlots
     localInventory.weightGrams = tonumber(payload.weightGrams) or 0
     localInventory.maxWeightGrams = tonumber(payload.maxWeightGrams) or InventoryConfig.maxWeightGrams
+    if not hasInitialSync or payload.silent == true then
+        hasInitialSync = true
+        return
+    end
     notifyInv(string.format(
         "Inventory updated (%d/%d slots, %.1f kg)",
         localInventory.slots,
         localInventory.maxSlots,
         localInventory.weightGrams / 1000.0
     ), "info")
+end)
+
+RegisterNetEvent("cta:inventory:useResult", function(ok, msg)
+    if type(msg) == "string" and msg ~= "" then
+        notifyInv(msg, ok == true and "success" or "error")
+    end
 end)
 
 RegisterNetEvent("cta:inventory:dropSpawned", function(drop)

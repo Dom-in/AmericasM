@@ -4171,3 +4171,542 @@ fn review_death_resource_stop_releases_the_respawn_claim() {
         });
     assert!(released, "a restart must not leave the claim set");
 }
+
+#[test]
+fn m4_radio_and_inventory_handset_end_to_end() {
+    let dir = repo_resources_dir();
+    let mut catalog = ResourceCatalog::new(&dir);
+    let (_, errors) = catalog.refresh();
+    assert!(errors.is_empty(), "errors: {errors:?}");
+
+    let server_host = InMemoryHostApi::new();
+    let client_host = InMemoryHostApi::new();
+    let mut server_rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    let mut client_rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+
+    let addons = [
+        "americasm-lib",
+        "americasm-permissions",
+        "americasm-voice-ui",
+        "americasm-inventory",
+    ];
+    for res_name in addons {
+        let bundles = catalog.start_with_deps(res_name).expect("start addon");
+        for bundle in bundles {
+            if server_rt.loaded_resources().iter().all(|r| r != bundle.name()) {
+                server_rt
+                    .load_resource(&bundle, &server_host)
+                    .expect("server load");
+                client_rt
+                    .load_resource(&bundle, &client_host)
+                    .expect("client load");
+                let start_ev = ScriptEvent {
+                    name: "onResourceStart".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(bundle.name().to_owned())],
+                };
+                server_rt
+                    .dispatch_event(&start_ev, &server_host)
+                    .expect("server start");
+                client_rt
+                    .dispatch_event(&start_ev, &client_host)
+                    .expect("client start");
+            }
+        }
+    }
+
+    let p1 = PlayerId(1);
+    server_host.set_player_identifier(p1, "cta:11111111111111111111111111111111".to_owned());
+    let online: BTreeMap<PlayerId, [f32; 3]> = [(p1, [0.0_f32, 0.0, 70.0])].into_iter().collect();
+    server_host.set_player_snapshot(online.clone());
+    server_rt.sync_host_cache(online.into_iter().collect(), std::iter::empty());
+
+    // RAD-01 & RES-KEY-02: Default "P" keybind opens radio, and no duplicate "N" PTT bind exists.
+    let mappings = client_host.key_mappings();
+    assert!(
+        mappings.iter().any(|m| {
+            m.resource == "americasm-voice-ui"
+                && m.command == "+americasm_radio"
+                && m.key.eq_ignore_ascii_case("P")
+        }),
+        "RAD-01: americasm-voice-ui must bind +americasm_radio to P, got {mappings:?}"
+    );
+    assert!(
+        !mappings
+            .iter()
+            .any(|m| m.resource == "americasm-voice-ui" && m.command == "+americasm_voice_ptt"),
+        "RES-KEY-02: americasm-voice-ui must not register duplicate N +americasm_voice_ptt"
+    );
+
+    let pump_client_local = |rt: &mut LuaScriptRuntime, host: &InMemoryHostApi| {
+        for _ in 0..4 {
+            let mut pumped = false;
+            for ev in host.drain_outbound_events() {
+                if let OutboundEvent::Local { name, args, .. } = ev {
+                    rt.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: None,
+                            args,
+                        },
+                        host,
+                    )
+                    .expect("pump local event");
+                    pumped = true;
+                }
+            }
+            if !pumped {
+                break;
+            }
+        }
+    };
+
+    // RAD-01: Pressing +americasm_radio opens the radio context menu NUI.
+    let _ = client_host.drain_outbound_events();
+    let _ = client_host.drain_nui_messages();
+    assert!(
+        client_rt
+            .dispatch_command(
+                p1,
+                "+americasm_radio",
+                &[],
+                "+americasm_radio",
+                &client_host
+            )
+            .expect("+americasm_radio")
+    );
+    pump_client_local(&mut client_rt, &client_host);
+    let nui_msgs = client_host.drain_nui_messages();
+    assert!(
+        nui_msgs
+            .iter()
+            .any(|m| m.payload_json.contains("americasm_radio_menu")
+                && m.payload_json.contains("Handheld Radio")),
+        "RAD-01: +americasm_radio must open Handheld Radio context menu, got {nui_msgs:?}"
+    );
+
+    // RAD-02: /radio with no args fires cta:voice:openRadio to client instead of chat status.
+    let _ = server_host.drain_outbound_events();
+    assert!(
+        server_rt
+            .dispatch_command(p1, "radio", &[], "/radio", &server_host)
+            .expect("/radio")
+    );
+    let srv_evs = server_host.drain_outbound_events();
+    assert!(
+        srv_evs.iter().any(|e| matches!(
+            e,
+            OutboundEvent::Client { target, name, .. }
+                if *target == americasm_proto::EventTarget::Player(p1) && name == "cta:voice:openRadio"
+        )),
+        "RAD-02: /radio with no args must emit cta:voice:openRadio, got {srv_evs:?}"
+    );
+
+    // RAD-04: Restricted channel (1..20) via cta:voice:setRadio returns explicit error to client.
+    let _ = server_host.drain_outbound_events();
+    server_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "cta:voice:setRadio".to_owned(),
+                source: Some(p1),
+                args: vec![ScriptValue::Int(1)],
+            },
+            &server_host,
+        )
+        .expect("cta:voice:setRadio restricted");
+    let radio_evs = server_host.drain_outbound_events();
+    let err_args = radio_evs
+        .into_iter()
+        .find_map(|e| match e {
+            OutboundEvent::Client {
+                target,
+                name,
+                args,
+                ..
+            } if target == americasm_proto::EventTarget::Player(p1) && name == "cta:voice:radioResult" => Some(args),
+            _ => None,
+        })
+        .expect("RAD-04: cta:voice:setRadio must send cta:voice:radioResult on restricted channel");
+    assert_eq!(err_args.first(), Some(&ScriptValue::Bool(false)));
+    assert!(
+        matches!(err_args.get(1), Some(ScriptValue::Str(s)) if s.to_ascii_lowercase().contains("restricted")),
+        "RAD-04: error reason must mention restricted, got {err_args:?}"
+    );
+
+    // Deliver cta:voice:radioResult error to client and verify error toast is surfaced via NUI.
+    let _ = client_host.drain_outbound_events();
+    let _ = client_host.drain_nui_messages();
+    client_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "cta:voice:radioResult".to_owned(),
+                source: None,
+                args: err_args,
+            },
+            &client_host,
+        )
+        .expect("client cta:voice:radioResult");
+    pump_client_local(&mut client_rt, &client_host);
+    let toast_msgs = client_host.drain_nui_messages();
+    assert!(
+        toast_msgs
+            .iter()
+            .any(|m| m.payload_json.contains("restricted") && m.payload_json.contains("error")),
+        "RAD-04: client must surface restricted-channel error toast, got {toast_msgs:?}"
+    );
+
+    // RAD-03: Give player radio_handset, verify /use radio_handset opens radio without consuming it.
+    let add_res = server_rt
+        .call_export(
+            "americasm-inventory",
+            "AddItem",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("radio_handset".to_owned()),
+                ScriptValue::Int(1),
+            ],
+            &server_host,
+        )
+        .expect("AddItem radio_handset");
+    assert!(ok_is(&add_res, true), "AddItem failed: {add_res:?}");
+
+    let _ = server_host.drain_outbound_events();
+    assert!(
+        server_rt
+            .dispatch_command(
+                p1,
+                "use",
+                &["radio_handset".to_owned()],
+                "/use radio_handset",
+                &server_host
+            )
+            .expect("/use radio_handset")
+    );
+    let use_evs = server_host.drain_outbound_events();
+    assert!(
+        use_evs.iter().any(|e| matches!(
+            e,
+            OutboundEvent::Client { target, name, .. }
+                if *target == americasm_proto::EventTarget::Player(p1) && name == "cta:voice:openRadio"
+        )),
+        "RAD-03: /use radio_handset must emit cta:voice:openRadio, got {use_evs:?}"
+    );
+    let still_has = server_rt
+        .call_export(
+            "americasm-inventory",
+            "HasItem",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("radio_handset".to_owned()),
+                ScriptValue::Int(1),
+            ],
+            &server_host,
+        )
+        .expect("HasItem radio_handset");
+    assert_eq!(
+        still_has,
+        ScriptValue::Bool(true),
+        "RAD-03: using radio_handset must NOT consume it"
+    );
+
+    // RAD-03: Client C2S cta:inventory:use for radio_handset also opens radio without dropping it.
+    let _ = server_host.drain_outbound_events();
+    server_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "cta:inventory:use".to_owned(),
+                source: Some(p1),
+                args: vec![ScriptValue::Str("radio_handset".to_owned())],
+            },
+            &server_host,
+        )
+        .expect("cta:inventory:use radio_handset");
+    let c2s_use_evs = server_host.drain_outbound_events();
+    assert!(
+        c2s_use_evs.iter().any(|e| matches!(
+            e,
+            OutboundEvent::Client { target, name, .. }
+                if *target == americasm_proto::EventTarget::Player(p1) && name == "cta:voice:openRadio"
+        )),
+        "RAD-03: cta:inventory:use radio_handset must emit cta:voice:openRadio, got {c2s_use_evs:?}"
+    );
+
+    // RAD-03 + RES-PERF-05: Sync inventory to client (initial sync silent), open [I] Inventory,
+    // click Handheld Radio -> opens item action submenu (Open/Drop) instead of dropping on ground!
+    let _ = client_host.drain_outbound_events();
+    let _ = client_host.drain_nui_messages();
+    let mut inv_items = BTreeMap::new();
+    inv_items.insert("radio_handset".to_owned(), ScriptValue::Int(1));
+    let mut inv_payload = BTreeMap::new();
+    inv_payload.insert("items".to_owned(), ScriptValue::Map(inv_items));
+    inv_payload.insert("slots".to_owned(), ScriptValue::Int(1));
+    inv_payload.insert("maxSlots".to_owned(), ScriptValue::Int(30));
+    inv_payload.insert("weightGrams".to_owned(), ScriptValue::Int(600));
+    inv_payload.insert("maxWeightGrams".to_owned(), ScriptValue::Int(50000));
+    client_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "cta:inventory:updated".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Map(inv_payload)],
+            },
+            &client_host,
+        )
+        .expect("initial cta:inventory:updated");
+    pump_client_local(&mut client_rt, &client_host);
+    assert!(
+        client_host.drain_nui_messages().is_empty(),
+        "RES-PERF-05: initial inventory sync must not spam toast"
+    );
+
+    assert!(
+        client_rt
+            .dispatch_command(
+                p1,
+                "+americasm_inventory",
+                &[],
+                "+americasm_inventory",
+                &client_host
+            )
+            .expect("+americasm_inventory")
+    );
+    pump_client_local(&mut client_rt, &client_host);
+    let inv_menu_msgs = client_host.drain_nui_messages();
+    assert!(
+        inv_menu_msgs
+            .iter()
+            .any(|m| m.payload_json.contains("americasm_inventory_grid")
+                && m.payload_json.contains("Handheld Radio x1")
+                && m.payload_json.contains("click to use or drop")),
+        "RAD-03: inventory grid must show use-or-drop hint, got {inv_menu_msgs:?}"
+    );
+
+    // Selecting option 1 in americasm_inventory_grid must open item action submenu, NOT drop!
+    let mut sel_payload = BTreeMap::new();
+    sel_payload.insert(
+        "caller".to_owned(),
+        ScriptValue::Str("americasm-inventory".to_owned()),
+    );
+    sel_payload.insert(
+        "id".to_owned(),
+        ScriptValue::Str("americasm_inventory_grid".to_owned()),
+    );
+    sel_payload.insert("index".to_owned(), ScriptValue::Int(1));
+    let _ = client_host.drain_outbound_events();
+    let _ = client_host.drain_nui_messages();
+    client_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "americasm:lib:nui:reply".to_owned(),
+                source: None,
+                args: vec![
+                    ScriptValue::Str("contextSelect".to_owned()),
+                    ScriptValue::Map(sel_payload),
+                ],
+            },
+            &client_host,
+        )
+        .expect("select Handheld Radio in inventory grid");
+    let after_select_evs = client_host.drain_outbound_events();
+    assert!(
+        !after_select_evs
+            .iter()
+            .any(|e| matches!(e, OutboundEvent::Server { name, .. } if name == "cta:inventory:drop")),
+        "RAD-03: clicking Handheld Radio in [I] Inventory must NOT immediately drop it! got {after_select_evs:?}"
+    );
+    for ev in after_select_evs {
+        if let OutboundEvent::Local { name, args, .. } = ev {
+            client_rt
+                .dispatch_event(
+                    &ScriptEvent {
+                        name,
+                        source: None,
+                        args,
+                    },
+                    &client_host,
+                )
+                .expect("deliver submenu local event");
+        }
+    }
+    let submenu_msgs = client_host.drain_nui_messages();
+    assert!(
+        submenu_msgs.iter().any(|m| {
+            m.payload_json.contains("americasm_inventory_item_actions")
+                && m.payload_json.contains("Open Handheld Radio")
+                && m.payload_json.contains("Drop 1x Handheld Radio")
+        }),
+        "RAD-03: clicking Handheld Radio must open Use/Drop submenu, got {submenu_msgs:?}"
+    );
+}
+
+#[test]
+fn m4_in_car_q_radio_wheel_gated_on_vehicle() {
+    let dir = repo_resources_dir();
+    let mut catalog = ResourceCatalog::new(&dir);
+    let (_, errors) = catalog.refresh();
+    assert!(errors.is_empty(), "errors: {errors:?}");
+
+    let server_host = InMemoryHostApi::new();
+    let client_host = InMemoryHostApi::new();
+    let mut server_rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    let mut client_rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+
+    for res_name in ["americasm-lib", "americasm-permissions", "americasm-voice-ui"] {
+        let bundles = catalog.start_with_deps(res_name).expect("start addon");
+        for bundle in bundles {
+            if server_rt.loaded_resources().iter().all(|r| r != bundle.name()) {
+                server_rt
+                    .load_resource(&bundle, &server_host)
+                    .expect("server load");
+                client_rt
+                    .load_resource(&bundle, &client_host)
+                    .expect("client load");
+                let start_ev = ScriptEvent {
+                    name: "onResourceStart".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(bundle.name().to_owned())],
+                };
+                server_rt
+                    .dispatch_event(&start_ev, &server_host)
+                    .expect("server start");
+                client_rt
+                    .dispatch_event(&start_ev, &client_host)
+                    .expect("client start");
+            }
+        }
+    }
+
+    let p1 = PlayerId(1);
+    server_host.set_player_identifier(p1, "cta:22222222222222222222222222222222".to_owned());
+    let online: BTreeMap<PlayerId, [f32; 3]> = [(p1, [0.0_f32, 0.0, 70.0])].into_iter().collect();
+    server_host.set_player_snapshot(online.clone());
+    server_rt.sync_host_cache(online.into_iter().collect(), std::iter::empty());
+
+    // RAD-05: "Q" keymapping must be registered for +americasm_car_radio.
+    let mappings = client_host.key_mappings();
+    assert!(
+        mappings.iter().any(|m| {
+            m.resource == "americasm-voice-ui"
+                && m.command == "+americasm_car_radio"
+                && m.key.eq_ignore_ascii_case("Q")
+        }),
+        "RAD-05: americasm-voice-ui must bind +americasm_car_radio to Q, got {mappings:?}"
+    );
+
+    // On foot (in_vehicle = false): pressing Q must NOT open the car radio wheel.
+    let snap_foot = americasm_scripting::LocalPlayerSnapshot {
+        player_id: p1,
+        pos: [0.0, 0.0, 70.0],
+        heading: 0.0,
+        in_vehicle: false,
+        ..Default::default()
+    };
+    client_host.set_local_player_snapshot(snap_foot.clone());
+    client_rt.sync_local_player_snapshot(snap_foot);
+    let _ = client_host.drain_nui_messages();
+    assert!(
+        client_rt
+            .dispatch_command(
+                p1,
+                "+americasm_car_radio",
+                &[],
+                "+americasm_car_radio",
+                &client_host
+            )
+            .expect("+americasm_car_radio on foot")
+    );
+    let hud_foot = client_rt
+        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
+        .expect("GetVoiceHudState on foot");
+    let ScriptValue::Map(m_foot) = hud_foot else {
+        panic!("expected hud map");
+    };
+    assert_eq!(
+        m_foot.get("car_wheel_open"),
+        Some(&ScriptValue::Bool(false)),
+        "RAD-05: pressing Q on foot must NOT open car radio wheel"
+    );
+
+    // Inside a vehicle (in_vehicle = true): pressing Q MUST open the car radio wheel.
+    let snap_car = americasm_scripting::LocalPlayerSnapshot {
+        player_id: p1,
+        pos: [0.0, 0.0, 70.0],
+        heading: 0.0,
+        in_vehicle: true,
+        ..Default::default()
+    };
+    client_host.set_local_player_snapshot(snap_car.clone());
+    client_rt.sync_local_player_snapshot(snap_car);
+    assert!(
+        client_rt
+            .dispatch_command(
+                p1,
+                "+americasm_car_radio",
+                &[],
+                "+americasm_car_radio",
+                &client_host
+            )
+            .expect("+americasm_car_radio in vehicle")
+    );
+    let hud_car = client_rt
+        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
+        .expect("GetVoiceHudState in vehicle");
+    let ScriptValue::Map(m_car) = hud_car else {
+        panic!("expected hud map");
+    };
+    assert_eq!(
+        m_car.get("car_wheel_open"),
+        Some(&ScriptValue::Bool(true)),
+        "RAD-05: pressing Q inside a vehicle must open car radio wheel"
+    );
+
+    // Leaving vehicle while wheel is open auto-closes it on tick.
+    let snap_exit = americasm_scripting::LocalPlayerSnapshot {
+        player_id: p1,
+        pos: [0.0, 0.0, 70.0],
+        heading: 0.0,
+        in_vehicle: false,
+        ..Default::default()
+    };
+    client_host.set_local_player_snapshot(snap_exit.clone());
+    client_rt.sync_local_player_snapshot(snap_exit);
+    client_rt.tick(50, &client_host).expect("tick after exit");
+    let hud_after_exit = client_rt
+        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
+        .expect("GetVoiceHudState after exit");
+    let ScriptValue::Map(m_exit) = hud_after_exit else {
+        panic!("expected hud map");
+    };
+    assert_eq!(
+        m_exit.get("car_wheel_open"),
+        Some(&ScriptValue::Bool(false)),
+        "RAD-05: exiting vehicle must auto-close car radio wheel"
+    );
+
+    // Server validates and syncs cta:voice:setCarStation.
+    server_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "cta:voice:setCarStation".to_owned(),
+                source: Some(p1),
+                args: vec![ScriptValue::Str("vice_fm".to_owned())],
+            },
+            &server_host,
+        )
+        .expect("cta:voice:setCarStation valid");
+    let vst = server_rt
+        .call_export(
+            "americasm-voice-ui",
+            "GetPlayerVoiceState",
+            vec![ScriptValue::Int(1)],
+            &server_host,
+        )
+        .expect("GetPlayerVoiceState");
+    let ScriptValue::Map(vmap) = vst else {
+        panic!("expected voice state map");
+    };
+    assert_eq!(
+        vmap.get("carStation"),
+        Some(&ScriptValue::Str("vice_fm".to_owned()))
+    );
+}

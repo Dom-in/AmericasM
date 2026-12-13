@@ -6,6 +6,9 @@ author = "AmericasM Core"
 description = "Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via State Bags and Flat Industrial NUI"
 dependencies = ["americasm-lib"]
 
+[capabilities]
+nui = true
+
 [imports]
 shared = ["@americasm-lib/init.lua"]
 
@@ -13,6 +16,17 @@ shared = ["@americasm-lib/init.lua"]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "public"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
 
 [exports]
 server = [

@@ -308,7 +308,8 @@
         return;
       }
       if (!pick(active)) {
-        postNui("close", {});
+        open = false;
+        postNui("close", { seq: currentSeq });
       }
     });
     document.addEventListener("keydown", function (ev) {
@@ -317,15 +318,19 @@
       }
       if (ev.key === "Tab") {
         ev.preventDefault();
-        // Holding Tab repeats keydown; a fresh press on an open wheel closes it.
+        // Holding Tab repeats keydown; a fresh press on an open wheel picks the pointed slice or closes it.
         if (!ev.repeat && Date.now() - openedAt > TAP_MS) {
-          postNui("close", {});
+          if (!pick(active)) {
+            open = false;
+            postNui("close", { seq: currentSeq });
+          }
         }
         return;
       }
       if (ev.key === "Escape" || ev.key === "Backspace") {
         ev.preventDefault();
-        postNui("close", {});
+        open = false;
+        postNui("close", { seq: currentSeq });
         return;
       }
       if (ev.key === "Enter") {
