@@ -10137,6 +10137,12 @@ impl Server {
                 )
             {
                 if violation == AnticheatViolation::PendingSnapBack {
+                    // Forward noncompliance to anticheat_v2 while its snapback window is active
+                    // so a cheater ignoring ForceTeleport still increments `snapbacks_ignored`
+                    // and gets kicked once the window expires.
+                    if self.config.anticheat.enabled {
+                        self.anticheat_v2.mark_snapback_noncompliant(client_id, now);
+                    }
                     // Drop stale in-flight UDP packet without mutating state or piling up strikes.
                     return;
                 }
@@ -10287,12 +10293,12 @@ impl Server {
         // V3 Anti-Cheat v2 live movement envelope validation (default safe Warn/Log mode).
         if self.config.anticheat.enabled {
             let rtt_ms = self.clients.get(&client_id).map_or(0, |c| c.rtt_ms);
-            // Strictly server-authoritative mode & ragdoll state (`SEC-CRIT-02`): pass ONLY
-            // server-tracked vehicle seats to `movement_mode_for_seat` (never untrusted
-            // client-claimed `veh_model`/`veh_net_id`!). Only a genuine untracked ambient/AI
-            // passenger (`seat_idx > 0`, `veh_model != 0`, `!veh_net_id.is_valid()`, `veh_pos`
-            // finite & within 8 m of `pos`) receives the bounded `UntrackedPassenger` envelope
-            // (45 m/s horizontal + authoritative `dz/dt` climb validation).
+            // Strictly server-authoritative mode & ragdoll state (`SEC-CRIT-02` / `SEC-CRIT-02-R2`):
+            // pass ONLY server-tracked vehicle seats to `movement_mode_for_seat`. Only a genuine
+            // untracked ambient transit passenger (ambient traffic enabled, allowlisted transit
+            // model hash, `seat_idx > 0`, `!veh_net_id.is_valid()`, finite `veh_pos` within 8 m
+            // of `pos`, and velocity vector consistent with displacement when exceeding on-foot
+            // speed) receives `UntrackedPassenger` (bounded + rolling-window slope/tortuosity).
             let tracked_seat = authoritative_seat.map(|(vid, _)| vid);
             let mut mode = self
                 .anticheat_v2
@@ -10303,11 +10309,30 @@ impl Server {
                 let dz = f64::from(state.veh_pos[2]) - f64::from(state.pos[2]);
                 (dx * dx + dy * dy + dz * dz) <= (8.0 * 8.0)
             };
+            let untracked_vel_consistent = state.vel.iter().all(|v| v.is_finite())
+                && self.clients.get(&client_id).is_none_or(|c| {
+                    if !c.has_state {
+                        return true;
+                    }
+                    let ddx = f64::from(state.pos[0]) - f64::from(c.latest_state.pos[0]);
+                    let ddy = f64::from(state.pos[1]) - f64::from(c.latest_state.pos[1]);
+                    let disp = ddx.hypot(ddy);
+                    if disp <= 0.8 {
+                        return true;
+                    }
+                    let vx = f64::from(state.vel[0]);
+                    let vy = f64::from(state.vel[1]);
+                    let vmag = vx.hypot(vy);
+                    vmag >= 10.0 && ((vx * ddx + vy * ddy) / (vmag * disp)) >= 0.5
+                });
             if tracked_seat.is_none()
+                && self.traffic_density > 0
+                && self.config.traffic_density > 0.0
                 && state.seat_idx > 0
-                && state.veh_model != 0
+                && crate::anticheat::is_ambient_transit_vehicle_model(state.veh_model)
                 && !state.veh_net_id.is_valid()
                 && untracked_passenger_pos_ok
+                && untracked_vel_consistent
             {
                 mode = crate::anticheat::MovementMode::UntrackedPassenger;
             }

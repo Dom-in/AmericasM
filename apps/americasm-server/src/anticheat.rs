@@ -220,10 +220,33 @@ pub const MAX_ON_FOOT_CLIMB_SPEED_MPS: f32 = 8.0;
 
 /// Horizontal-slope-bound climb limits for [`MovementMode::UntrackedPassenger`]: wheeled ambient
 /// taxis/buses cannot ascend vertically while stationary (`dx = dy = 0`), while steep mountain
-/// roads at normal speed stay below `horiz_mps * 0.45` clamped to `[2.5, 10.0]` m/s (`SEC-CRIT-02`).
+/// roads at normal speed stay below `effective_horiz_mps * 0.45` clamped to `[2.5, 10.0]` m/s
+/// (`SEC-CRIT-02` / `SEC-CRIT-02-R2`).
 pub const UNTRACKED_PASSENGER_SLOPE_RATIO: f32 = 0.45;
 pub const MIN_UNTRACKED_PASSENGER_CLIMB_MPS: f32 = 2.5;
 pub const MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS: f32 = 10.0;
+
+/// Returns `true` only for genuine GTA ambient transit/AI-passenger vehicle model hashes
+/// (`taxi`, `cabby`, `rom`, `bus`, `airbus`, `coach`, `tourbus`, `rentalbus`, `cablecar`,
+/// `freight`, `metrotrain`) so arbitrary `veh_model = 1` spoofing cannot claim
+/// [`MovementMode::UntrackedPassenger`] (`SEC-CRIT-02-R2`).
+#[inline]
+pub const fn is_ambient_transit_vehicle_model(model: u64) -> bool {
+    matches!(
+        model,
+        0xC703_DB5F // taxi
+            | 0x705A_3E41 // cabby
+            | 0x2560_B2FC // rom (Roman's taxi)
+            | 0xD577_C962 // bus
+            | 0x4C80_EB0E // airbus
+            | 0x8471_8D34 // coach
+            | 0x73B1_C3CB // tourbus
+            | 0xBE81_9C63 // rentalbus
+            | 0xC6C3_242D // cablecar
+            | 0x3D6A_AA9B // freight
+            | 0x2FBC_4D30 // metrotrain
+    )
+}
 
 /// Minimum continuous downward duration (s) and vertical drop (m) before an on-foot player is
 /// promoted to [`MovementMode::Parachute`] (blocks single-tick saw-tooth Z-oscillation bypasses).
@@ -283,6 +306,13 @@ struct PlayerTrack {
     /// Consecutive continuous downward duration (s) & drop (m) for sustained airborne promotion.
     sustained_descent_s: f32,
     sustained_descent_m: f32,
+    /// Rolling ~1.0 s displacement/tortuosity window for [`MovementMode::UntrackedPassenger`]
+    /// (`SEC-CRIT-02-R2`: closes zig-zag and helical spiral climbs + high-speed strafe reversals).
+    untracked_win_pos: Option<[f32; 3]>,
+    untracked_win_at: Option<Instant>,
+    untracked_win_horiz_path_m: f32,
+    untracked_prev_horiz_dir: Option<[f32; 2]>,
+    untracked_reversal_count: u32,
     last_shot_at: Option<Instant>,
     rapid_fire_streak: u32,
     /// Leaky-bucket sustained shot budget preventing 2/3-shot burst-reset rapid-fire bypasses.
@@ -326,6 +356,11 @@ impl Default for PlayerTrack {
             climb_budget_m: ON_FOOT_CLIMB_BUDGET_M,
             sustained_descent_s: 0.0,
             sustained_descent_m: 0.0,
+            untracked_win_pos: None,
+            untracked_win_at: None,
+            untracked_win_horiz_path_m: 0.0,
+            untracked_prev_horiz_dir: None,
+            untracked_reversal_count: 0,
             last_shot_at: None,
             rapid_fire_streak: 0,
             fire_rate_tokens: FIRE_RATE_BURST_CAPACITY,
@@ -395,6 +430,13 @@ impl AntiCheatEngine {
         track.last_sample_at = Some(now);
         track.burst_budget_m = None;
         track.climb_budget_m = ON_FOOT_CLIMB_BUDGET_M;
+        track.sustained_descent_s = 0.0;
+        track.sustained_descent_m = 0.0;
+        track.untracked_win_pos = None;
+        track.untracked_win_at = None;
+        track.untracked_win_horiz_path_m = 0.0;
+        track.untracked_prev_horiz_dir = None;
+        track.untracked_reversal_count = 0;
         track.catchup = None;
         track.snapback_anchor = None;
         track.teleport_grace_until = Some(now + duration);
@@ -419,9 +461,26 @@ impl AntiCheatEngine {
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
         track.climb_budget_m = ON_FOOT_CLIMB_BUDGET_M;
+        track.sustained_descent_s = 0.0;
+        track.sustained_descent_m = 0.0;
+        track.untracked_win_pos = None;
+        track.untracked_win_at = None;
+        track.untracked_win_horiz_path_m = 0.0;
+        track.untracked_prev_horiz_dir = None;
+        track.untracked_reversal_count = 0;
         track.catchup = None;
         track.snapback_anchor = Some((snap_pos, now + duration.max(SNAPBACK_WINDOW)));
         track.snapback_noncompliant = false;
+    }
+
+    /// Marks the active snapback window non-compliant when an upstream `ClientGuard` drops an
+    /// off-target packet during `PendingSnapBack`, preserving `snapbacks_ignored` kick progression.
+    pub fn mark_snapback_noncompliant(&mut self, player_id: PlayerId, now: Instant) {
+        if let Some(track) = self.players.get_mut(&player_id)
+            && track.snapback_anchor.is_some_and(|(_, until)| now < until)
+        {
+            track.snapback_noncompliant = true;
+        }
     }
 
     /// Grants a ragdoll/knockback grace window so explosion launches or falls never trigger false positives.
@@ -602,6 +661,11 @@ impl AntiCheatEngine {
             track.catchup = None;
             track.sustained_descent_s = 0.0;
             track.sustained_descent_m = 0.0;
+            track.untracked_win_pos = None;
+            track.untracked_win_at = None;
+            track.untracked_win_horiz_path_m = 0.0;
+            track.untracked_prev_horiz_dir = None;
+            track.untracked_reversal_count = 0;
             return Ok(());
         }
 
@@ -646,16 +710,102 @@ impl AntiCheatEngine {
         };
         let env = mode.envelope();
 
+        // Rolling ~1.0 s net-horizontal slope, path-tortuosity, and velocity-reversal guards for
+        // `UntrackedPassenger` (`SEC-CRIT-02-R2`): prevents zig-zag/helical in-place climbs and
+        // instant high-speed direction reversals while keeping smooth road transit at 0 FP.
+        let step_horiz_m = dx.hypot(dy) as f32;
+        let step_horiz_mps = step_horiz_m / dt_s;
+        let mut next_win_pos = track.untracked_win_pos;
+        let mut next_win_at = track.untracked_win_at;
+        let mut next_win_path_m = track.untracked_win_horiz_path_m;
+        let mut next_prev_dir = track.untracked_prev_horiz_dir;
+        let mut next_reversals = track.untracked_reversal_count;
+        let mut untracked_effective_horiz_mps = 0.0f32;
+        let mut untracked_anomaly_finding: Option<AntiCheatFinding> = None;
+
+        if mode == MovementMode::UntrackedPassenger {
+            let (win_pos, win_at) = match (next_win_pos, next_win_at) {
+                (Some(p), Some(t)) => (p, t),
+                _ => {
+                    next_win_pos = Some(prev_pos);
+                    next_win_at = Some(prev_at);
+                    next_win_path_m = 0.0;
+                    next_reversals = 0;
+                    (prev_pos, prev_at)
+                }
+            };
+            next_win_path_m += step_horiz_m;
+            let win_dt = now.saturating_duration_since(win_at).as_secs_f32();
+            let net_horiz_m = (f64::from(pos[0]) - f64::from(win_pos[0]))
+                .hypot(f64::from(pos[1]) - f64::from(win_pos[1])) as f32;
+            let net_dz = pos[2] - win_pos[2];
+
+            // Only allow horizontal speed to raise the road-slope climb allowance when backed by
+            // sustained net horizontal displacement across at least 0.25 s.
+            if win_dt >= 0.25 {
+                let net_horiz_mps = net_horiz_m / win_dt;
+                untracked_effective_horiz_mps = step_horiz_mps.min(net_horiz_mps);
+            }
+
+            if step_horiz_mps > 16.0 && step_horiz_m > 0.1 {
+                let dir = [(dx as f32) / step_horiz_m, (dy as f32) / step_horiz_m];
+                if let Some(prev_d) = next_prev_dir
+                    && (prev_d[0] * dir[0] + prev_d[1] * dir[1]) < -0.25
+                {
+                    next_reversals = next_reversals.saturating_add(1);
+                }
+                next_prev_dir = Some(dir);
+            }
+
+            if (next_win_path_m > net_horiz_m * 2.0 + 6.0 && net_dz > 3.0)
+                || (win_dt >= 0.30 && next_win_path_m > net_horiz_m * 2.2 + 12.0)
+            {
+                untracked_anomaly_finding = Some(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::MovementSpeed,
+                    action: self.policy.action_for(AntiCheatRule::MovementSpeed),
+                    detail: format!(
+                        "untracked passenger tortuous path (path={next_win_path_m:.1}m, net={net_horiz_m:.1}m, dz={net_dz:.1}m)"
+                    ),
+                    snapback_pos: Some(prev_pos),
+                });
+            } else if next_reversals >= 2 {
+                untracked_anomaly_finding = Some(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::MovementSpeed,
+                    action: self.policy.action_for(AntiCheatRule::MovementSpeed),
+                    detail: format!(
+                        "untracked passenger high-speed direction reversal ({step_horiz_mps:.1}m/s, reversals={next_reversals})"
+                    ),
+                    snapback_pos: Some(prev_pos),
+                });
+            }
+
+            if win_dt >= 1.0 {
+                next_win_pos = Some(pos);
+                next_win_at = Some(now);
+                next_win_path_m = 0.0;
+                next_reversals = 0;
+            }
+        } else {
+            next_win_pos = None;
+            next_win_at = None;
+            next_win_path_m = 0.0;
+            next_prev_dir = None;
+            next_reversals = 0;
+        }
+
         // Sustained upward climb check (applies to OnFoot AND UntrackedPassenger, and NEVER resets
         // to full on a single dip tick or Parachute transition, closing 24-tick+dip flyhack bypasses).
         let mut next_climb_budget = track.climb_budget_m;
-        let climb_finding = if matches!(
+        let climb_finding = if let Some(af) = untracked_anomaly_finding {
+            Some(af)
+        } else if matches!(
             mode,
             MovementMode::OnFoot | MovementMode::Parachute | MovementMode::UntrackedPassenger
         ) {
             let max_climb_mps = if mode == MovementMode::UntrackedPassenger {
-                let horiz_mps = ((dx * dx + dy * dy).sqrt() as f32) / dt_s;
-                (horiz_mps * UNTRACKED_PASSENGER_SLOPE_RATIO).clamp(
+                (untracked_effective_horiz_mps * UNTRACKED_PASSENGER_SLOPE_RATIO).clamp(
                     MIN_UNTRACKED_PASSENGER_CLIMB_MPS,
                     MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS,
                 )
@@ -792,6 +942,11 @@ impl AntiCheatEngine {
         track.climb_budget_m = next_climb_budget;
         track.sustained_descent_s = next_descent_s;
         track.sustained_descent_m = next_descent_m;
+        track.untracked_win_pos = next_win_pos;
+        track.untracked_win_at = next_win_at;
+        track.untracked_win_horiz_path_m = next_win_path_m;
+        track.untracked_prev_horiz_dir = next_prev_dir;
+        track.untracked_reversal_count = next_reversals;
         track.last_pos = Some(pos);
         track.last_vel_mps = (dist_m / dt_s).min(env.max_speed_mps);
         track.last_sample_at = Some(now);
