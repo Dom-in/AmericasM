@@ -2806,6 +2806,8 @@ impl Server {
         };
         let pcap_recorder = ServerPcapRecorder::new(2048, config.tick_rate_hz);
         let (clip_written_tx, clip_written_rx) = mpsc::channel::<String>();
+        // `config` moves into the struct below, so its PvP switch is read first.
+        let enable_pvp = config.enable_pvp;
 
         let mut server = Self {
             config,
@@ -2828,7 +2830,7 @@ impl Server {
             sp_switches,
             traffic_density: 100,
             ped_density: 100,
-            pvp_friendly_fire: true,
+            pvp_friendly_fire: enable_pvp,
             weather_name: "CLEAR".to_owned(),
             character_store,
             economy,
