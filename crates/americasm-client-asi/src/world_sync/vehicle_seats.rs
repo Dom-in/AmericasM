@@ -69,7 +69,9 @@ impl LocalSeatYield {
         now: Instant,
     ) -> Self {
         match previous {
-            Some(y) if y.veh == veh && y.seat == seat => y,
+            // A successful exit can be followed by a late native reattachment.
+            // Re-arm only if a fresh observation still finds the same conflict.
+            Some(y) if y.veh == veh && y.seat == seat && (!y.gave_up || now < y.next_at) => y,
             _ => Self {
                 veh,
                 seat,
@@ -101,8 +103,20 @@ impl LocalSeatYield {
         self.next_at = now + SEAT_YIELD_RETRY;
     }
 
+    pub(crate) fn record_exit(&mut self, outcome: UnseatOutcome, now: Instant) {
+        if matches!(outcome, UnseatOutcome::OnFoot | UnseatOutcome::Unseated) {
+            self.mark_gave_up();
+            self.schedule_retry(now);
+        } else {
+            // Keep the seat suppressed. Give the engine time to finish a pending
+            // transition before checking for newly free seats or retrying the exit.
+            self.attempt = 0;
+            self.next_at = now + Duration::from_secs(2);
+        }
+    }
+
     #[inline]
-    pub(crate) fn mark_gave_up(&mut self) {
+    fn mark_gave_up(&mut self) {
         self.gave_up = true;
     }
 }
@@ -765,6 +779,41 @@ mod tests {
         assert_eq!(snap.local_seat_for(pass_h), 1);
         let occ = snap.occupied_for_yield();
         assert!(occ[0] && occ[1] && !occ[2] && !occ[3]);
+    }
+
+    #[test]
+    fn local_seat_yield_recovers_when_an_exit_did_not_clear_the_same_seat() {
+        let start = Instant::now();
+        let vehicle = 0x30_0000;
+        let mut y = LocalSeatYield::for_conflict(None, vehicle, 0, start);
+        y.mark_gave_up();
+        // Engine still reports this exact seat and the remote driver still owns it.
+        let later = start + Duration::from_secs(3);
+        let same = LocalSeatYield::for_conflict(Some(y), vehicle, 0, later);
+        assert!(same.is_due(later + SEAT_YIELD_AFTER), "wedged while yielding");
+    }
+
+    #[test]
+    fn local_seat_yield_failed_exit_waits_and_checks_for_a_newly_free_seat() {
+        let start = Instant::now();
+        for outcome in [
+            UnseatOutcome::StillSeated,
+            UnseatOutcome::Unknown,
+            UnseatOutcome::Unavailable,
+            UnseatOutcome::VehicleGone,
+        ] {
+            let mut y = LocalSeatYield::for_conflict(None, 0x30_0000, 0, start);
+            y.attempt = SEAT_YIELD_MAX_ATTEMPTS;
+            y.record_exit(outcome, start);
+            assert!(!y.gave_up);
+            assert!(!y.is_due(start + SEAT_YIELD_RETRY));
+            assert!(y.is_due(start + Duration::from_secs(2)));
+            assert!(y.can_try_more());
+        }
+        let mut y = LocalSeatYield::for_conflict(None, 0x30_0000, 0, start);
+        y.record_exit(UnseatOutcome::Unseated, start);
+        assert!(y.gave_up);
+        assert!(!y.is_due(start + Duration::from_secs(3)));
     }
 
     #[test]

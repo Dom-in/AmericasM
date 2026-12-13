@@ -5648,7 +5648,7 @@ fn run_script_tick_inner(paused: bool) {
                         outcome.as_str()
                     ),
                 );
-                y.mark_gave_up();
+                y.record_exit(outcome, now);
             }
         }
         rt.seat_yield = Some(y);
