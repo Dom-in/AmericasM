@@ -230,7 +230,10 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
         specs.push(HostSpec {
             name: first_or(take("name"), &default_name),
             exe_names,
-            env_prefix: given_prefix.as_deref().unwrap_or("LARP").to_ascii_uppercase(),
+            env_prefix: given_prefix
+                .as_deref()
+                .unwrap_or("LARP")
+                .to_ascii_uppercase(),
             mods_dirs: or_default(given_dirs, r"{root}\mods"),
             mod_files: if mod_files.is_empty() {
                 vec![ASI_FILENAME.to_owned()]
@@ -429,7 +432,11 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
                 .zip(c.iter().rev())
                 .take_while(|(a, b)| a == b)
                 .count();
-            if common < 3 {
+            // Kestrel Next uses KN_ for both paths. Keep the three-character
+            // minimum for other suffixes shared by unrelated variable names.
+            if common < 3
+                && !(common == 2 && d.ends_with(b"KN") && find(bytes, b"KN_NO_MODS").is_some())
+            {
                 continue;
             }
             let prefix = &d[d.len() - common..];
@@ -467,7 +474,7 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
             start -= 1;
         }
         let run = &bytes[start..at];
-        if run.len() >= 3 && !out.contains(&run) && out.len() < 32 {
+        if (run.len() >= 3 || run == b"KN") && !out.contains(&run) && out.len() < 32 {
             out.push(run);
         }
         from = at + suffix.len();
@@ -506,19 +513,37 @@ const CONSOLE_FLAG_MARKER: &[u8] = b"--console series-s";
 /// title sees (Series X or Series S: device type and memory) from this flag, else from its own
 /// settings menu; it reads no variable for it. A fork without the flag is left alone.
 pub fn accepts_console_flag(exe: &Path) -> bool {
-    read_capped(exe, MAX_SCAN_BYTES).is_some_and(|bytes| {
-        find(&bytes, CONSOLE_FLAG_MARKER).is_some()
-            // VODKA's program has the flag too, but its command line comes from clap, so the
-            // text `--console series-s` is not in the file, only the values `series-x` and
-            // `series-s`. They are trusted only in the program called `vodka.exe`: another fork
-            // that merely holds those words is not sent a flag it may reject.
-            || (exe
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
-                && find(&bytes, b"console").is_some()
-                && find(&bytes, b"series-s").is_some()
-                && find(&bytes, b"series-x").is_some())
-    })
+    run_flags(exe).console
+}
+
+#[derive(Default)]
+pub(crate) struct RunFlags {
+    pub console: bool,
+    pub stream_budget: bool,
+}
+
+/// Inspect once without running the host. clap can store the option name and
+/// each value separately. Require a known host or matching runtime markers.
+pub(crate) fn run_flags(exe: &Path) -> RunFlags {
+    let Some(bytes) = read_capped(exe, MAX_SCAN_BYTES) else {
+        return RunFlags::default();
+    };
+    let name = exe.file_name().unwrap_or_default();
+    let larp = name.eq_ignore_ascii_case("larp.exe") || name.eq_ignore_ascii_case("vodka.exe");
+    let contains = |needle: &[u8]| find(&bytes, needle).is_some();
+    let console = contains(CONSOLE_FLAG_MARKER)
+        || (contains(b"console")
+            && contains(b"series-s")
+            && contains(b"series-x")
+            && (larp
+                || name.eq_ignore_ascii_case("victory.exe")
+                || (contains(b"execute") && contains(b"_DATA_DIR") && contains(b"_CACHE_DIR"))));
+    // Older larp packages already accepted the saved budget. Victory and
+    // derivatives can reject the entire command when this flag is absent.
+    RunFlags {
+        console,
+        stream_budget: larp || contains(b"stream-budget"),
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -705,7 +730,7 @@ fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
 
 /// Scans the programs of `bin\` and of the folder itself and takes the one with the most host
 /// variables.
-fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
+pub(crate) fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(ProgramTraits, PathBuf)> = None;
     for path in programs_in(target_dir) {
         let Some(traits) =

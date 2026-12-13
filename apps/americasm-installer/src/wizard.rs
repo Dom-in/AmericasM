@@ -1009,7 +1009,8 @@ fn build_game_launch_spec_for_console(
     ];
     // larp reads the console only from its command line (or its own settings menu), so the
     // Series S switch has to travel here; Series X is the default when it is off.
-    if crate::host::accepts_console_flag(&larp_exe) {
+    let flags = crate::host::run_flags(&larp_exe);
+    if flags.console {
         args.push("--console".to_owned());
         args.push(
             if series_s_mode {
@@ -1020,7 +1021,7 @@ fn build_game_launch_spec_for_console(
             .to_owned(),
         );
     }
-    if stream_budget != "default" {
+    if stream_budget != "default" && flags.stream_budget {
         args.push("--stream-budget".to_owned());
         args.push(stream_budget);
     }
