@@ -13447,6 +13447,37 @@ mod layout_tests {
         assert!(!retry.blocked(PedSeatState::OnFoot, Some((0x100000, 1)), &vehicles));
     }
 
+    fn waiting_avatar(now: Instant, pending: SeatTry) -> RemoteAvatar {
+        RemoteAvatar {
+            ped_ptr: 0x300000,
+            handle: 2,
+            vtable: 0,
+            ped_model: 0,
+            outfit: 0,
+            last_pos: [0.; 3],
+            last_heading: 0.,
+            last_portal_pos: [0.; 3],
+            last_net_pos: [0.; 3],
+            loco: crate::locomotion::RemotePedLocoState::with_initial_heading(0.),
+            height: PedHeightFollow::default(),
+            missing_comps: 0,
+            anim_graph_loco: AnimGraphLocoState::new(),
+            spawned_at: now,
+            ticks_since_spawn: 0,
+            last_update: now,
+            ai_configured: true,
+            equipped_weapon: 0,
+            item_try: None,
+            weapon_comps: false,
+            seated_veh: None,
+            seat_try: Some(pending),
+            exit_retry: None,
+            face_talking: false,
+            face_at: None,
+            downed: false,
+        }
+    }
+
     #[test]
     fn local_seat_warp_wakes_a_waiting_driver_only_with_a_fresh_seat_sample() {
         let now = Instant::now();
@@ -13455,37 +13486,7 @@ mod layout_tests {
         let mut world = StandaloneWorldSync::new();
         let mut pending = SeatTry::new((NetEntityId(7), 0, car), now);
         pending.refused(now);
-        world.avatars.insert(
-            driver,
-            RemoteAvatar {
-                ped_ptr: 0x300000,
-                handle: 2,
-                vtable: 0,
-                ped_model: 0,
-                outfit: 0,
-                last_pos: [0.; 3],
-                last_heading: 0.,
-                last_portal_pos: [0.; 3],
-                last_net_pos: [0.; 3],
-                loco: crate::locomotion::RemotePedLocoState::with_initial_heading(0.),
-                height: PedHeightFollow::default(),
-                missing_comps: 0,
-                anim_graph_loco: AnimGraphLocoState::new(),
-                spawned_at: now,
-                ticks_since_spawn: 0,
-                last_update: now,
-                ai_configured: true,
-                equipped_weapon: 0,
-                item_try: None,
-                weapon_comps: false,
-                seated_veh: None,
-                seat_try: Some(pending),
-                exit_retry: None,
-                face_talking: false,
-                face_at: None,
-                downed: false,
-            },
-        );
+        world.avatars.insert(driver, waiting_avatar(now, pending));
         // We read the local player on foot, then queued their entry before remote sync.
         world.note_local_seat_warp(0x200000, car, now);
         // The world step expires old jobs before processing remote players.
