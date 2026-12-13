@@ -7,7 +7,7 @@ local auditLog = {}        -- ring buffer of recent staff actions
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
-    if not AdminIsFiniteNumber(n) then
+    if not AdminIsFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
     local pid = math.floor(n)
@@ -15,6 +15,14 @@ local function parsePlayerId(raw)
         return nil
     end
     return pid
+end
+
+local function parseCoordZ(raw)
+    local n = tonumber(raw)
+    if not AdminIsFiniteNumber(n) or n < -500.0 or n > 5000.0 then
+        return nil
+    end
+    return n
 end
 
 local function parseCoord(raw)
@@ -26,6 +34,39 @@ local function parseCoord(raw)
         return nil
     end
     return n
+end
+
+local GROUP_RANK = {
+    user = 10,
+    vip = 20,
+    police = 30,
+    ems = 30,
+    mod = 50,
+    admin = 80,
+    owner = 100,
+}
+
+local function groupRankOf(pid)
+    local ok, group = pcall(function()
+        return exports["americasm-permissions"]:GetGroup(pid)
+    end)
+    if not ok then
+        return nil
+    end
+    return GROUP_RANK[group]
+end
+
+local function canActOnTarget(src, tid)
+    if src == 0 or src == tid or exports["americasm-permissions"] == nil then
+        return true
+    end
+    local actor = parsePlayerId(src)
+    local actorRank = actor ~= nil and groupRankOf(actor) or nil
+    local targetRank = groupRankOf(tid)
+    if actorRank == nil or targetRank == nil or actorRank > targetRank then
+        return true
+    end
+    return false
 end
 
 local function requireAdminPermission(src, perm)
@@ -106,6 +147,10 @@ local function executeAdminAction(src, action, args)
         if targetPid == nil or targetPid == actorPid then
             return false, "invalid spectate target player id"
         end
+        if not canActOnTarget(actorPid, targetPid) then
+            appendAudit(actorPid, "denied:spectate", "rank target=#" .. tostring(targetPid))
+            return false, "target #" .. tostring(targetPid) .. " has an equal or higher rank"
+        end
         spectateTarget[actorPid] = targetPid
         SetStateBag("player:" .. tostring(actorPid), "admin:spectate", targetPid, true)
         TriggerClientEvent("cta:adminmenu:setSpectate", actorPid, targetPid)
@@ -119,9 +164,15 @@ local function executeAdminAction(src, action, args)
         end
         local x = parseCoord(args[1])
         local y = parseCoord(args[2])
-        local z = parseCoord(args[3])
+        local z = parseCoordZ(args[3])
         if x == nil or y == nil or z == nil then
-            return false, "usage: /tpwp <x> <y> <z> (finite coordinates within +/-16000)"
+            return false, "usage: /tpwp <x> <y> <z> (finite coordinates within +/-16000 XY, -500..5000 Z)"
+        end
+        if type(SetPlayerCoords) == "function" then
+            SetPlayerCoords(actorPid, x, y, z)
+        end
+        if type(SetPlayerCoords) == "function" then
+            pcall(SetPlayerCoords, actorPid, x, y, z, 0.0)
         end
         TriggerClientEvent("cta:adminmenu:teleport", actorPid, { x = x, y = y, z = z })
         appendAudit(actorPid, "tpwp", string.format("%.1f,%.1f,%.1f", x, y, z))
@@ -132,6 +183,10 @@ local function executeAdminAction(src, action, args)
         local targetPid = parsePlayerId(args[1]) or actorPid
         if targetPid == nil then
             return false, "usage: /heal [player_id]"
+        end
+        if actorPid ~= nil and targetPid ~= actorPid and not canActOnTarget(actorPid, targetPid) then
+            appendAudit(actorPid, "denied:heal", "rank target=#" .. tostring(targetPid))
+            return false, "target #" .. tostring(targetPid) .. " has an equal or higher rank"
         end
         if exports["americasm-death-respawn"] ~= nil then
             pcall(function()
@@ -161,22 +216,25 @@ local function executeAdminAction(src, action, args)
         if actorPid == nil then
             return false, "car requires an in-game player"
         end
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("adminmenu:car", actorPid, 2, 0.2) then
+            return false, "vehicle spawn rate limit active"
+        end
         local model = AdminSanitizeVehicleModel(args[1])
         if model == nil then
             return false, "usage: /car <model> (alphanumeric/underscore/dash, 2-48 chars)"
         end
-        local spawnedNetId = nil
-        if type(SpawnServerVehicle) == "function" and type(GetPlayerCoords) == "function" then
-            local px, py, pz = GetPlayerCoords(actorPid)
-            if px ~= nil then
-                local okSpawn, netId = pcall(SpawnServerVehicle, model, px + 2.5, py, pz, 0.0, {
-                    plate = "STAFF" .. tostring(actorPid % 1000),
-                    persist = false,
-                })
-                if okSpawn and type(netId) == "number" and netId > 0 then
-                    spawnedNetId = netId
-                end
-            end
+        local px, py, pz = GetPlayerCoords(actorPid)
+        if not AdminIsFiniteNumber(px) or not AdminIsFiniteNumber(py) or not AdminIsFiniteNumber(pz) then
+            return false, "Vehicle spawn failed. Wait for your character to enter the world."
+        end
+        local ok, spawnedNetId = pcall(SpawnServerVehicle, model, px + 2.5, py, pz, 0.0, {
+            plate = "STAFF" .. tostring(actorPid % 1000),
+            persist = false,
+            routing_bucket = GetPlayerRoutingBucket(actorPid),
+        })
+        if not ok or not AdminIsFiniteNumber(spawnedNetId) or spawnedNetId <= 0 then
+            appendAudit(actorPid, "car_failed", model)
+            return false, "Vehicle spawn failed. Please try again."
         end
         TriggerClientEvent("cta:adminmenu:spawnVehicle", actorPid, { model = model, net_id = spawnedNetId })
         appendAudit(actorPid, "car", model)
@@ -208,6 +266,9 @@ registerStaffCommand("car")
 RegisterNetEvent("cta:adminmenu:action", function(action, args)
     local pid = parsePlayerId(source)
     if pid == nil or type(action) ~= "string" then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("adminmenu:action", pid, 5, 1) then
         return
     end
     local ok, msg = executeAdminAction(pid, action, args)
@@ -252,6 +313,9 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.admin_menu_addon_enabled = AdminMenuConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:adminmenu:status", function(src)
+                if src and src > 0 and not lib.throttle("adminmenu:status", src, 6, 2) then
+                    return { ok = false, error = "rate limited" }
+                end
                 local allowed = requireAdminPermission(src, "admin.noclip")
                     or requireAdminPermission(src, "admin.heal")
                 if not allowed then

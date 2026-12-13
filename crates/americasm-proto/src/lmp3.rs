@@ -43,8 +43,12 @@ impl Lmp3Capabilities {
     /// ([`crate::combat_sync::EVENT_REMOTE_SHOT`]) and accepts the client's own health reports
     /// ([`crate::combat_sync::EVENT_VITALS`]).
     pub const COMBAT_SYNC: Self = Self(1 << 6);
+    /// Generation-fenced per-instance environments (F09) & instance-scoped shared variables (F10).
+    pub const INSTANCE_STATE: Self = Self(crate::instance_state::INSTANCE_STATE_CAP_BIT);
+    /// Server-clock-anchored synchronized cinematic & presentation events (F11).
+    pub const PRESENTATION_SYNC: Self = crate::presentation::CAP_PRESENTATION_SYNC;
 
-    /// Bitwise union of all capabilities known to this build.
+    /// Bitwise union of all capabilities known to this build (`0x1FF`).
     pub const ALL_KNOWN: Self = Self(
         Self::DELTA_BITPACK.0
             | Self::QUANTIZED_QUAT.0
@@ -52,17 +56,24 @@ impl Lmp3Capabilities {
             | Self::VOICE_DSP_META.0
             | Self::SCOPE_EVENTS.0
             | Self::ZSTD_FRAMES.0
-            | Self::COMBAT_SYNC.0,
+            | Self::COMBAT_SYNC.0
+            | Self::INSTANCE_STATE.0
+            | Self::PRESENTATION_SYNC.0,
     );
 
-    /// Capabilities this build actually acts on.
+    /// Capabilities this build actually acts on (`0x1D1`).
     ///
     /// 2.0.0 peers advertise [`Self::ALL_KNOWN`] in `__americasm:lmp3:hello` / `ack` although
-    /// only these two change behaviour. The other four bits are therefore burned: a later
+    /// only these five change behaviour. The other four bits are therefore burned: a later
     /// build that implements quantized quaternions, ownership epochs, voice DSP metadata or
     /// zstd frames must claim a **new** bit, or it will wrongly assume 2.0.0 peers support it.
-    pub const IMPLEMENTED: Self =
-        Self(Self::DELTA_BITPACK.0 | Self::SCOPE_EVENTS.0 | Self::COMBAT_SYNC.0);
+    pub const IMPLEMENTED: Self = Self(
+        Self::DELTA_BITPACK.0
+            | Self::SCOPE_EVENTS.0
+            | Self::COMBAT_SYNC.0
+            | Self::INSTANCE_STATE.0
+            | Self::PRESENTATION_SYNC.0,
+    );
 
     /// Constructs capabilities from raw bits, preserving unknown future bits for diagnostics.
     #[inline]
@@ -190,6 +201,8 @@ impl fmt::Display for Lmp3Capabilities {
             (Self::SCOPE_EVENTS, "SCOPE_EVENTS"),
             (Self::ZSTD_FRAMES, "ZSTD_FRAMES"),
             (Self::COMBAT_SYNC, "COMBAT_SYNC"),
+            (Self::INSTANCE_STATE, "INSTANCE_STATE"),
+            (Self::PRESENTATION_SYNC, "PRESENTATION_SYNC"),
         ];
         let mut first = true;
         for (flag, name) in known {

@@ -455,7 +455,12 @@ impl SpatialVoiceMixer {
         self.itd_lines.len().max(self.occlusion_filters.len())
     }
 
-    /// Clears all per-player state for a disconnected speaker.
+    /// Release preferences on a real disconnect, never on idle decoder eviction.
+    pub(crate) fn clear_player_override(&mut self, player_id: PlayerId) {
+        self.overrides.remove(&player_id);
+    }
+
+    /// Release transient spatial processing state.
     pub fn remove_player(&mut self, player_id: PlayerId) {
         self.itd_lines.remove(&player_id);
         self.occlusion_filters.remove(&player_id);
@@ -946,6 +951,13 @@ impl EnergyZcrVad {
 
     pub fn reset(&mut self) {
         self.hangover_left = 0;
+    }
+
+    /// How loud (RMS, 0 to 1) a frame must be to count as speech.
+    pub fn set_energy_threshold(&mut self, rms: f32) {
+        if rms.is_finite() {
+            self.energy_threshold = rms.clamp(0.0005, 1.0);
+        }
     }
 }
 

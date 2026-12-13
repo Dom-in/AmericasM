@@ -19,26 +19,17 @@ use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::thread;
 
-use americasm_installer::hub::{
-    catalog::confirms_selection,
-    refresh::{self, Update},
-};
 use americasm_installer::{
-    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry,
-    HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
-    WizardMode, WizardOutcome, WizardPage, WizardState,
-    auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
-    build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
-    export_redacted_crash_bundle, filter_hub_servers, friendly_error,
-    guard_installer_mp_write_path, inspect_install, is_portable_mode_enabled,
-    known_servers_path_for_target, launch_watch, load_hub_servers, load_saved_install_path,
-    perform_signed_github_update_with_progress, player_id_key_path,
-    prepare_isolated_launch_dirs_with_appdata, program,
-    read_appdata_launcher_config, read_installed_version, read_launcher_config, read_player_id,
-    record_hub_recent_connection, refresh_keeps_shortcut, resolve_active_appdata_for_target,
-    resolve_release_pubkey, restore_player_id, sanitize_direct_connect_addr, save_install_path,
-    set_hub_server_favorite, shortcut_belongs_to, uninstall, write_appdata_launcher_config,
-    write_launcher_config,
+    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, LauncherConfig,
+    PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, SignedInstallState, WizardAction,
+    WizardMode, WizardOutcome, WizardPage, WizardState, auto_detect_install_dirs,
+    build_game_launch_spec_with_appdata, build_shortcut_specs, cleanup_stale_old_files,
+    default_saved_path_file, friendly_error, inspect_install, inspect_signed_install_state,
+    launch_watch, load_saved_install_path, perform_signed_github_update_with_progress,
+    prepare_isolated_launch_dirs_with_appdata, program, read_appdata_launcher_config,
+    read_launcher_config, refresh_keeps_shortcut, resolve_active_appdata_for_target,
+    resolve_effective_launch_settings, resolve_release_pubkey, save_install_path,
+    shortcut_belongs_to, uninstall, write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -79,18 +70,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, EN_CHANGE,
-    EN_KILLFOCUS, EN_SETFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW, GetParent,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MSG,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    DrawIconEx, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW,
+    GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MSG,
     MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_SYSMENU, WS_TABSTOP,
 };
 
 // -----------------------------------------------------------------------------
@@ -122,6 +113,8 @@ const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
 
 #[path = "cover.rs"]
 mod cover;
+#[path = "launcher/mod.rs"]
+mod launcher;
 
 const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
 const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
@@ -138,16 +131,12 @@ const DT_PATH_ELLIPSIS: u32 = 0x0000_4000;
 const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const CF_UNICODETEXT_FORMAT: u32 = 13;
-const CS_DBLCLKS_STYLE: u32 = 0x0008;
 
 /// Windows' built-in icon font (Windows 10 and 11): crisp, anti-aliased glyphs at any DPI.
 const ICON_FONT_FACE: &str = "Segoe MDL2 Assets";
 const ICON_CHECK: &str = "\u{E73E}";
-const ICON_STAR: &str = "\u{E734}";
-const ICON_STAR_FILL: &str = "\u{E735}";
 const ICON_COMPLETED: &str = "\u{E930}";
 const ICON_ERROR: &str = "\u{E783}";
-const ICON_SEARCH: &str = "\u{E721}";
 
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const TIMER_SMOOTH_PROGRESS: usize = 1;
@@ -246,15 +235,15 @@ fn pick_folder_titled(owner: HWND, initial_dir: Option<&Path>, title: &str) -> O
 /// player cancels. The boxes belong to `owner` (the window that started the game), which stays
 /// disabled meanwhile, so nothing stacks up behind them.
 fn ask_for_game_folder(owner: HWND) -> Option<PathBuf> {
-    let mut text = "Setup could not find your game. Choose the folder that holds \
+    let mut text = "Setup could not find your game files. Choose the folder that holds \
                     game_scarlett_master.exe."
         .to_owned();
     loop {
-        show_info_box_owned(owner, "AmericasM needs your game folder", &text);
+        show_info_box_owned(owner, "AmericasM needs your game files folder", &text);
         let chosen = pick_folder_titled(
             owner,
             None,
-            "Select your game folder (it holds game_scarlett_master.exe)",
+            "Select your game files folder (holds game_scarlett_master.exe)",
         )?;
         if americasm_installer::game_dir::is_game_dir(&chosen) {
             return Some(chosen);
@@ -478,7 +467,7 @@ fn running_program_window(exe: &Path) -> Option<HWND> {
 
 /// Shows `hwnd` (restored if minimised) in front of other windows.
 fn bring_to_front(hwnd: HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE};
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -497,16 +486,15 @@ pub struct LaunchedGame {
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` forwarded from a validated
-/// `americasm://connect/` deep link (never touches SP `data\`).
+/// `americasm://connect/` deep link (never touches SP `data\`), resolving effective settings
+/// consistently across Play, Quick Play, and deep links.
 pub fn spawn_game_silent_with_server(
     owner: HWND,
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
 ) -> Result<LaunchedGame> {
-    let series_s = read_launcher_config(target_dir)
-        .map(|c| c.series_s_mode)
-        .unwrap_or(false);
-    spawn_game_silent_with_options(owner, target_dir, connect_target, series_s)
+    let settings = resolve_effective_launch_settings(target_dir, connect_target.is_some());
+    spawn_game_silent_with_options(owner, target_dir, connect_target, settings.series_s_mode)
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` and optional Series S Mode
@@ -537,15 +525,16 @@ pub fn set_launch_pubkey_override(pubkey: Option<&str>) {
     }
 }
 
-/// Before a launch: the files the game will load must match the installed release signatures
-/// (`verify_installed_release`). A mismatch refuses the launch and points to Repair, unless the
-/// developer switch `AMERICASM_ALLOW_UNVERIFIED_LAUNCH=1` is set.
+/// Before a launch: any interrupted update must cleanly recover first, then the files the game
+/// will load must match the installed release signatures (`verify_installed_release`). Unresolved
+/// update recovery or a signature mismatch refuses the launch without destroying recovery state,
+/// unless the developer switch `AMERICASM_ALLOW_UNVERIFIED_LAUNCH=1` is set (which skips only
+/// signature verification, never an unresolved update transaction).
 fn check_installed_files_before_launch(target_dir: &Path) -> Result<()> {
+    americasm_installer::ensure_update_recovered_for(target_dir, "launch")?;
     if americasm_installer::unverified_launch_allowed() {
         return Ok(());
     }
-    // An update cut short is finished or undone first; if that fails, the check below refuses.
-    let _ = americasm_installer::recover_interrupted_update(target_dir);
     let pubkey = resolve_release_pubkey(LAUNCH_PUBKEY_OVERRIDE.get().map(String::as_str))
         .context("invalid Ed25519 release public key")?;
     americasm_installer::verify_installed_release(target_dir, &pubkey).map_err(|e| {
@@ -570,10 +559,54 @@ pub fn spawn_game_silent_with_appdata(
         americasm_installer::host::check_host_runtimes(&host)?;
     }
     // A host that ships no `configure.cmd` (VODKA) leaves `game-dir.txt` to us: find the game
-    // folder, or ask for it once. A file that exists is never rewritten.
-    americasm_installer::game_dir::heal_game_dir_file(target_dir, || ask_for_game_folder(owner))
-        .context("record the game folder")?;
-    let spec = build_game_launch_spec_with_appdata(
+    // folder, or offer an explicit repair choice when an existing `game-dir.txt` is unusable
+    // (preserving the original until the replacement verifies). Never discard Unusable/Cancelled.
+    match americasm_installer::game_dir::resolve_game_dir_for_launch(
+        target_dir,
+        || ask_for_game_folder(owner),
+        |host_name, file_path, recorded| {
+            let current = recorded.unwrap_or("<empty or unreadable>");
+            let prompt = format!(
+                "{host_name} cannot start because '{}' points to an unusable game folder:\n\n{current}\n\nChoose the folder that holds game_scarlett_master.exe to repair it? Your original file will be kept as a backup first.",
+                file_path.display()
+            );
+            if ask_yes_no(owner, "Repair game folder setting", &prompt) {
+                ask_for_game_folder(owner)
+            } else {
+                None
+            }
+        },
+    )
+    .context("prepare game-dir.txt for launch")?
+    {
+        americasm_installer::game_dir::GameDirLaunchCheck::Ready
+        | americasm_installer::game_dir::GameDirLaunchCheck::Healed(_)
+        | americasm_installer::game_dir::GameDirLaunchCheck::Repaired { .. } => {}
+        americasm_installer::game_dir::GameDirLaunchCheck::NeedsRepair {
+            host_name,
+            file_path,
+            recorded_value,
+        } => {
+            let detail = recorded_value
+                .as_deref()
+                .map(|v| format!(" (currently '{v}')"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "{host_name} cannot start because '{}' is unusable{detail}; the existing file was left intact",
+                file_path.display()
+            );
+        }
+        americasm_installer::game_dir::GameDirLaunchCheck::Cancelled {
+            host_name,
+            file_path,
+        } => {
+            anyhow::bail!(
+                "{host_name} needs '{}' pointing to your game folder before launching",
+                file_path.display()
+            );
+        }
+    }
+    let mut spec = build_game_launch_spec_with_appdata(
         target_dir,
         connect_target,
         series_s_mode,
@@ -587,13 +620,31 @@ pub fn spawn_game_silent_with_appdata(
     }
     prepare_isolated_launch_dirs_with_appdata(target_dir, appdata_layout)
         .context("prepare isolated data-mp directories")?;
+    // The host's own picture settings (upscaler, frame generation, ...) come along (#38).
+    let host_settings = match (
+        americasm_installer::host::detect_host(target_dir),
+        spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
+    ) {
+        (Some(host), Some(mp_data)) => Some(americasm_installer::host_settings::apply(
+            target_dir,
+            &host,
+            &mp_data,
+            std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
+            &mut spec.env,
+        )),
+        _ => None,
+    };
 
-    let log_out = OpenOptions::new()
+    let mut log_out = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&spec.log_file)
         .with_context(|| format!("open launch log '{}'", spec.log_file.display()))?;
+    if let Some(line) = host_settings {
+        use std::io::Write as _;
+        let _ = writeln!(log_out, "[americasm-launcher] {line}");
+    }
     let log_err = log_out.try_clone().context("clone launch log handle")?;
 
     let mut cmd = Command::new(&spec.larp_exe);
@@ -1280,11 +1331,25 @@ fn ask_yes_no(owner: HWND, title: &str, text: &str) -> bool {
     }
 }
 
-/// Starts this program again on its Setup window.
-fn open_setup_window() -> bool {
-    std::env::current_exe()
-        .ok()
-        .is_some_and(|exe| Command::new(exe).arg("--setup").spawn().is_ok())
+/// Starts this program again on its Setup window, optionally pre-selecting `target`.
+fn open_setup_window(target: Option<&Path>) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--setup");
+    if let Some(dir) = target {
+        cmd.arg("--target").arg(dir);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            unsafe {
+                AllowSetForegroundWindow(child.id());
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1630,32 +1695,33 @@ impl WizardWindowState {
                         .filter(|spec| create_windows_shortcut(spec).is_ok())
                         .count();
 
-                    let (version, blake3_short, already_up_to_date) = match maybe_report {
+                    let outcome = match maybe_report {
                         Some(rep) => {
                             let short = rep.asi_blake3_hex.chars().take(16).collect();
-                            (rep.installed_version, short, false)
+                            send(WizardWorkerEvent::Progress(
+                                100,
+                                format!("AmericasM {} is ready.", rep.installed_version),
+                            ));
+                            WizardOutcome::Installed {
+                                version: rep.installed_version,
+                                blake3_short: short,
+                                already_up_to_date: false,
+                                shortcuts_created: created,
+                            }
                         }
                         None => {
-                            let ver = read_installed_version(&target_dir);
-                            let short = inspect_install(&target_dir, None)
-                                .ok()
-                                .and_then(|s| s.blake3_hex)
-                                .map(|h| h.chars().take(16).collect())
-                                .unwrap_or_else(|| "verified".to_owned());
-                            (ver, short, true)
+                            let outcome =
+                                resolve_wizard_up_to_date_outcome(&target_dir, &pubkey, created);
+                            if let WizardOutcome::Installed { ref version, .. } = outcome {
+                                send(WizardWorkerEvent::Progress(
+                                    100,
+                                    format!("AmericasM {version} is ready."),
+                                ));
+                            }
+                            outcome
                         }
                     };
-
-                    send(WizardWorkerEvent::Progress(
-                        100,
-                        format!("AmericasM {version} is ready."),
-                    ));
-                    send(WizardWorkerEvent::Done(WizardOutcome::Installed {
-                        version,
-                        blake3_short,
-                        already_up_to_date,
-                        shortcuts_created: created,
-                    }));
+                    send(WizardWorkerEvent::Done(outcome));
                 }
                 Err(err) => {
                     send(WizardWorkerEvent::Done(WizardOutcome::Failed {
@@ -3167,6 +3233,7 @@ fn run_wizard_window(
             SendMessageW(hwnd, WM_SETICON, 0, icon_small as LPARAM);
         }
         ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
 
         run_window_loop(hwnd, null_mut());
 
@@ -3446,11 +3513,15 @@ unsafe extern "system" fn wizard_wndproc(
 // Launcher splash: update check, then a silent game start with visible progress and errors
 // -----------------------------------------------------------------------------
 
-/// Follows `game` until its first frame: sends its start step every time it changes, then
-/// `Launched` (the game is open, or there is no word from it to wait for) or `GameClosed` (it
-/// exited first).
-fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
-    use launch_watch::{BootStep, NO_REPORT_GIVE_UP, WATCH_LIMIT};
+/// Follows `game` until its first frame: sends its start step every time it changes, commits
+/// `pending_recent` ONLY on confirmed `Open`/`Joined`, and reports `BootStatusUnknown` instead of
+/// a misleading `Launched` if startup times out or cannot be confirmed.
+fn watch_game_start(
+    mut game: LaunchedGame,
+    mut pending_recent: Option<launch_watch::PendingRecentConnection>,
+    send: &dyn Fn(SplashWorkerEvent),
+) {
+    use launch_watch::{BootStep, LaunchLifecycleStage, NO_REPORT_GIVE_UP, WATCH_LIMIT};
     use std::time::{Duration, Instant};
 
     let begun = Instant::now();
@@ -3462,6 +3533,11 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
             .as_deref()
             .and_then(|dir| launch_watch::read_boot_step(dir, game.started))
     };
+    let read_stage = |game: &LaunchedGame| {
+        game.data_dir
+            .as_deref()
+            .and_then(|dir| launch_watch::read_launch_stage(dir, game.started))
+    };
     loop {
         if let Some(now) = read_step(&game)
             && now > step
@@ -3469,7 +3545,12 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
             step = now;
             step_since = Instant::now();
         }
-        if step == BootStep::Open {
+        if let Some(stage) = read_stage(&game)
+            && stage.confirms_launch_history()
+        {
+            if let Some(ref mut pending) = pending_recent {
+                pending.observe_stage(stage);
+            }
             send(SplashWorkerEvent::Watching(
                 BootStep::Open.percent(),
                 launch_watch::describe(BootStep::Open, Duration::ZERO).0,
@@ -3482,7 +3563,12 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
         match game.child.try_wait() {
             Ok(Some(status)) => {
                 // The last report can land just before the exit.
-                if read_step(&game) == Some(BootStep::Open) {
+                if let Some(stage) = read_stage(&game)
+                    && stage.confirms_launch_history()
+                {
+                    if let Some(ref mut pending) = pending_recent {
+                        pending.observe_stage(stage);
+                    }
                     send(SplashWorkerEvent::Launched);
                     return;
                 }
@@ -3496,13 +3582,18 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
             }
             Ok(None) => {}
             Err(_) => {
-                send(SplashWorkerEvent::Launched);
+                send(SplashWorkerEvent::BootStatusUnknown(
+                    launch_watch::unknown_boot_status_report(step, begun.elapsed()),
+                ));
                 return;
             }
         }
         let elapsed = begun.elapsed();
         if (step == BootStep::Starting && elapsed >= NO_REPORT_GIVE_UP) || elapsed >= WATCH_LIMIT {
-            send(SplashWorkerEvent::Launched);
+            let _ = LaunchLifecycleStage::UnknownBootStatus;
+            send(SplashWorkerEvent::BootStatusUnknown(
+                launch_watch::unknown_boot_status_report(step, elapsed),
+            ));
             return;
         }
         let (text, note) = launch_watch::describe(step, step_since.elapsed());
@@ -3525,6 +3616,10 @@ enum SplashWorkerEvent {
     Failed(String),
     /// The game exited before its first frame ([`launch_watch::exit_report`]).
     GameClosed(String),
+    /// The game was already running and was brought to the front (actionable, not a new join).
+    AlreadyRunning,
+    /// Boot confirmation timed out or could not be observed (actionable, not misleading green).
+    BootStatusUnknown(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3533,6 +3628,11 @@ enum SplashControl {
     OpenSetup,
     Close,
     CopyDetails,
+}
+
+struct PendingSplashWatch {
+    game: Option<LaunchedGame>,
+    pending_recent: Option<launch_watch::PendingRecentConnection>,
 }
 
 struct SplashState {
@@ -3551,8 +3651,8 @@ struct SplashState {
     note: Option<&'static str>,
     /// The game runs and the window follows its start.
     watching: bool,
-    /// A game Quick Play already started: the window only follows it.
-    pending_watch: Option<LaunchedGame>,
+    /// Optional pre-spawned game and/or deferred recent-server commit passed from Quick Play.
+    pending_watch: Option<PendingSplashWatch>,
     error_message: Option<String>,
     /// The error is a game that closed while starting.
     game_closed: bool,
@@ -3615,7 +3715,20 @@ impl SplashState {
         let pubkey_override = self.pubkey_override.clone();
         let connect_target = self.connect_target.clone();
         let check_updates = self.check_updates;
-        let pending_watch = self.pending_watch.take();
+        let (pending_game, pending_recent) = match self.pending_watch.take() {
+            Some(mut pw) => {
+                let game = pw.game.take();
+                let recent = pw.pending_recent.clone();
+                if pw.pending_recent.is_some() {
+                    self.pending_watch = Some(PendingSplashWatch {
+                        game: None,
+                        pending_recent: pw.pending_recent,
+                    });
+                }
+                (game, recent)
+            }
+            None => (None, None),
+        };
         thread::spawn(move || {
             let send = |ev: SplashWorkerEvent| {
                 let boxed = Box::into_raw(Box::new(ev));
@@ -3627,35 +3740,53 @@ impl SplashState {
                 }
             };
 
-            if let Some(game) = pending_watch {
-                watch_game_start(game, &send);
+            if let Some(game) = pending_game {
+                watch_game_start(game, pending_recent, &send);
                 return;
             }
 
+            if let Err(err) =
+                americasm_installer::ensure_update_recovered_for(&target_dir, "launch")
+            {
+                send(SplashWorkerEvent::Failed(err.to_string()));
+                return;
+            }
             let _ = cleanup_stale_old_files(&target_dir);
-            let cfg = read_launcher_config(&target_dir).unwrap_or_default();
-            let installed = inspect_install(&target_dir, None)
-                .map(|s| s.installed)
-                .unwrap_or(false);
+            let eff = resolve_effective_launch_settings(&target_dir, connect_target.is_some());
+            let pubkey_res = resolve_release_pubkey(pubkey_override.as_deref());
+            let signed_state = pubkey_res
+                .as_ref()
+                .ok()
+                .and_then(|pk| inspect_signed_install_state(&target_dir, pk).ok());
+            let installed_verified =
+                matches!(signed_state, Some(SignedInstallState::Current { .. }));
+            let installed_for_offline = installed_verified
+                || (americasm_installer::unverified_launch_allowed()
+                    && inspect_install(&target_dir, None)
+                        .map(|s| s.installed)
+                        .unwrap_or(false));
+            let needs_repair = matches!(signed_state, Some(SignedInstallState::Repairable { .. }));
             let mut updated = false;
-            if !installed || (check_updates && cfg.auto_update_on_launch) {
+            if !installed_for_offline || (check_updates && eff.auto_update_on_launch) {
                 send(SplashWorkerEvent::Progress(
                     12,
-                    if installed {
+                    if installed_verified {
                         "Checking for updates..."
+                    } else if needs_repair {
+                        "Repairing installed files..."
                     } else {
                         "Downloading AmericasM..."
                     }
                     .to_owned(),
                 ));
-                let res = resolve_release_pubkey(pubkey_override.as_deref())
+                let res = pubkey_res
                     .map_err(|e| (false, format!("Invalid Ed25519 release public key: {e}")))
                     .and_then(|pubkey| {
                         perform_signed_github_update_with_progress(
                             &target_dir,
                             &pubkey,
                             None,
-                            !installed,
+                            !installed_for_offline,
                             |pct, msg| {
                                 let mapped = 12 + ((u16::from(pct) * 70) / 100) as u8;
                                 send(SplashWorkerEvent::Progress(mapped, msg.to_owned()));
@@ -3670,7 +3801,14 @@ impl SplashState {
                     });
                 updated = matches!(res, Ok(true));
                 if let Err((applying, err)) = res {
-                    if installed && !applying {
+                    if target_dir
+                        .join(americasm_installer::UPDATE_JOURNAL_FILENAME)
+                        .exists()
+                    {
+                        send(SplashWorkerEvent::Failed(err));
+                        return;
+                    }
+                    if installed_for_offline && !applying {
                         // Offline or the download server is down: nothing was changed, and the
                         // installed version is checked again before it starts.
                         send(SplashWorkerEvent::Progress(
@@ -3678,7 +3816,7 @@ impl SplashState {
                             "Couldn't check for updates. Starting your installed version..."
                                 .to_owned(),
                         ));
-                    } else if installed {
+                    } else if installed_for_offline {
                         // The download was fine but installing it failed. The update undoes
                         // itself; the check before the start shows whether the installed
                         // version is whole again.
@@ -3716,14 +3854,9 @@ impl SplashState {
                 &target_dir,
                 connect_target.as_ref(),
             ) {
-                Ok(game) => watch_game_start(game, &send),
+                Ok(game) => watch_game_start(game, pending_recent, &send),
                 Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => {
-                    send(SplashWorkerEvent::Progress(
-                        100,
-                        "The game is already running. Switching to it...".to_owned(),
-                    ));
-                    thread::sleep(std::time::Duration::from_millis(1200));
-                    send(SplashWorkerEvent::Launched);
+                    send(SplashWorkerEvent::AlreadyRunning);
                 }
                 Err(err) => {
                     send(SplashWorkerEvent::Failed(format!("{err:#}")));
@@ -3736,7 +3869,7 @@ impl SplashState {
         match id {
             SplashControl::Retry => self.start_worker(),
             SplashControl::OpenSetup => {
-                if open_setup_window() {
+                if open_setup_window(Some(&self.target_dir)) {
                     unsafe { DestroyWindow(self.hwnd) };
                 }
             }
@@ -3969,13 +4102,17 @@ fn run_launch_splash(
     )
 }
 
-/// Follows a game that Quick Play started until its first frame, in the launcher window.
-fn run_game_watch_splash(
+/// Runs the unified launch preflight + watch splash for Quick Play (F06/F07).
+fn run_quick_play_launch_splash(
     target_dir: PathBuf,
     connect_target: Option<ConnectTarget>,
-    game: LaunchedGame,
+    pending_recent: Option<launch_watch::PendingRecentConnection>,
 ) -> Result<()> {
-    run_splash_window(Some(target_dir), None, connect_target, false, Some(game))
+    let pending_watch = pending_recent.map(|pr| PendingSplashWatch {
+        game: None,
+        pending_recent: Some(pr),
+    });
+    run_splash_window(Some(target_dir), None, connect_target, true, pending_watch)
 }
 
 fn run_splash_window(
@@ -3983,7 +4120,7 @@ fn run_splash_window(
     pubkey_override: Option<String>,
     connect_target: Option<ConnectTarget>,
     check_updates: bool,
-    pending_watch: Option<LaunchedGame>,
+    pending_watch: Option<PendingSplashWatch>,
 ) -> Result<()> {
     set_launch_pubkey_override(pubkey_override.as_deref());
     // A second Play (a double-click on the shortcut) shows the launcher that is already open
@@ -3991,7 +4128,7 @@ fn run_splash_window(
     let class = to_wide("AmericasMLaunchSplashWnd");
     let open =
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), null()) };
-    if !open.is_null() && pending_watch.is_none() {
+    if !open.is_null() && !pending_watch.as_ref().is_some_and(|pw| pw.game.is_some()) {
         bring_to_front(open);
         return Ok(());
     }
@@ -4000,7 +4137,7 @@ fn run_splash_window(
     let target_dir = match resolve_launch_target(target_override) {
         Ok(dir) => dir,
         Err(err) => {
-            if open_setup_window() {
+            if open_setup_window(None) {
                 return Ok(());
             }
             return Err(err);
@@ -4315,6 +4452,21 @@ unsafe extern "system" fn splash_wndproc(
                         st.error_message = Some(report);
                         st.invalidate();
                     }
+                    SplashWorkerEvent::AlreadyRunning => {
+                        st.watching = false;
+                        st.game_closed = false;
+                        st.error_message = Some(
+                            "AmericasM is already running and was brought to the front. Close the running game first, then press Try again to launch with your chosen server."
+                                .to_owned(),
+                        );
+                        st.invalidate();
+                    }
+                    SplashWorkerEvent::BootStatusUnknown(report) => {
+                        st.watching = false;
+                        st.game_closed = false;
+                        st.error_message = Some(report);
+                        st.invalidate();
+                    }
                 }
                 0
             }
@@ -4331,1668 +4483,153 @@ unsafe extern "system" fn splash_wndproc(
 // Quick Play: Internet, LAN, favorites, recent servers and direct connect
 // -----------------------------------------------------------------------------
 
-const WM_APP_HUB_PING: u32 = WM_APP + 2;
-const EDIT_HUB_SEARCH_ID: i32 = 2001;
-const EDIT_HUB_DIRECT_ID: i32 = 2002;
-const HUB_CLIENT_W: i32 = 720;
-const HUB_CLIENT_H: i32 = 548;
-const HUB_HEADER_H: i32 = 64;
-const HUB_FOOTER_H: i32 = 68;
-const HUB_PAD: i32 = 24;
-const HUB_ROW_H: i32 = 44;
-const HUB_VISIBLE_ROWS: usize = 5;
-const HUB_CHECKING_STATUS: &str = "Checking servers...";
-const HUB_NO_INSTALL_STATUS: &str = "AmericasM isn't installed yet. Run AmericasM Setup first.";
+#[cfg(test)]
+#[path = "wizard_paint_tests.rs"]
+mod wizard_paint_tests;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HubControlId {
-    TabAll,
-    TabInternet,
-    TabLan,
-    TabFavorites,
-    TabRecents,
-    BtnRefreshPing,
-    RowSelect(usize),
-    RowFavToggle(usize),
-    CheckSeriesS,
-    BtnConnectNow,
-    BtnLaunchBrowser,
-    BtnExportCrash,
-    BtnBackupId,
-    BtnRestoreId,
-    EditSearch,
-    EditDirect,
-}
-
-impl HubControlId {
-    fn shows_hand(self) -> bool {
-        !matches!(self, Self::EditSearch | Self::EditDirect)
-    }
-
-    fn is_edit(self) -> bool {
-        matches!(self, Self::EditSearch | Self::EditDirect)
-    }
-
-    fn in_tab_order(self) -> bool {
-        !matches!(self, Self::RowSelect(_) | Self::RowFavToggle(_))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct HubHitRegion {
-    id: HubControlId,
-    rect: RECT,
-}
-
-struct HubLayout {
-    tabs_y: i32,
-    search: RECT,
-    list: RECT,
-    addr_label_y: i32,
-    addr: RECT,
-    series: RECT,
-    status: RECT,
-    footer_top: i32,
-}
-
-struct HubWindowState {
-    hwnd: HWND,
-    search_edit: HWND,
-    direct_edit: HWND,
-    edit_bg_brush: HBRUSH,
-    icon_small: HICON,
-    dpi: u32,
-    fonts: FontSet,
-    target_dir: Option<PathBuf>,
-    known_servers_path: Option<PathBuf>,
-    all_entries: Vec<HubServerEntry>,
-    filtered_entries: Vec<HubServerEntry>,
-    selected_endpoint: Option<String>,
-    tab: HubTab,
-    search_query: String,
-    direct_addr: String,
-    series_s_mode: bool,
-    status_line: String,
-    status_is_error: bool,
-    hits: Vec<HubHitRegion>,
-    hovered: Option<HubControlId>,
-    pressed: Option<HubControlId>,
-    focus: Option<HubControlId>,
-    focus_visible: bool,
-    tracking_mouse: bool,
-    suppress_edit_change: bool,
-    scroll: usize,
-    updates: Option<std::sync::mpsc::Receiver<Update>>,
-    tab_counts: [usize; 5],
-    /// The game Quick Play started, followed in the launcher window once Quick Play closes.
-    launched: Option<(LaunchedGame, Option<ConnectTarget>)>,
-}
-
-impl HubWindowState {
-    fn s(&self, px: i32) -> i32 {
-        scale(px, self.dpi)
-    }
-
-    fn client_size(&self) -> (i32, i32) {
-        let mut rc = mk_rect(0, 0, 0, 0);
-        unsafe {
-            GetClientRect(self.hwnd, &raw mut rc);
-        }
-        (rc.right - rc.left, rc.bottom - rc.top)
-    }
-
-    fn layout(&self, w: i32, h: i32) -> HubLayout {
-        let pad = self.s(HUB_PAD);
-        let tabs_y = self.s(HUB_HEADER_H) + self.s(16);
-        let search_w = self.s(188);
-        let search = mk_rect(w - pad - search_w, tabs_y, search_w, self.s(34));
-        let list_top = tabs_y + self.s(34) + self.s(28);
-        let list = mk_rect(
-            pad,
-            list_top,
-            w - pad * 2,
-            self.s(HUB_ROW_H) * HUB_VISIBLE_ROWS as i32 + 2,
-        );
-        let addr_label_y = list.bottom + self.s(12);
-        let series_w = self.s(170);
-        let addr = mk_rect(
-            pad,
-            addr_label_y + self.s(20),
-            w - pad * 2 - series_w - self.s(12),
-            self.s(36),
-        );
-        let series = mk_rect(
-            addr.right + self.s(12),
-            addr.top,
-            series_w,
-            addr.bottom - addr.top,
-        );
-        let status = mk_rect(pad, addr.bottom + self.s(10), w - pad * 2, self.s(34));
-        HubLayout {
-            tabs_y,
-            search,
-            list,
-            addr_label_y,
-            addr,
-            series,
-            status,
-            footer_top: h - self.s(HUB_FOOTER_H),
-        }
-    }
-
-    fn layout_edits(&self) {
-        if self.hwnd.is_null() {
-            return;
-        }
-        let (w, h) = self.client_size();
-        let l = self.layout(w, h);
-        let eh = self.s(20);
-        unsafe {
-            if !self.search_edit.is_null() {
-                let x = l.search.left + self.s(34);
-                MoveWindow(
-                    self.search_edit,
-                    x,
-                    l.search.top + (l.search.bottom - l.search.top - eh) / 2,
-                    l.search.right - self.s(10) - x,
-                    eh,
-                    1,
-                );
-            }
-            if !self.direct_edit.is_null() {
-                let x = l.addr.left + self.s(12);
-                MoveWindow(
-                    self.direct_edit,
-                    x,
-                    l.addr.top + (l.addr.bottom - l.addr.top - eh) / 2,
-                    l.addr.right - self.s(10) - x,
-                    eh,
-                    1,
-                );
-            }
-        }
-    }
-
-    fn set_dpi(&mut self, dpi: u32) {
-        if dpi == self.dpi {
-            return;
-        }
-        self.dpi = dpi;
-        let old = std::mem::replace(&mut self.fonts, FontSet::create(dpi));
-        unsafe {
-            if !self.search_edit.is_null() {
-                SendMessageW(self.search_edit, WM_SETFONT, self.fonts.body as WPARAM, 1);
-            }
-            if !self.direct_edit.is_null() {
-                SendMessageW(self.direct_edit, WM_SETFONT, self.fonts.mono as WPARAM, 1);
-            }
-        }
-        drop(old);
-    }
-
-    fn refresh_filtered(&mut self) {
-        let next = filter_hub_servers(&self.all_entries, &self.search_query, self.tab);
-        // Keep a press through ordinary status changes, but never activate a different row.
-        fn endpoint(entry: &HubServerEntry) -> &str {
-            &entry.endpoint
-        }
-        if !self
-            .filtered_entries
-            .iter()
-            .map(endpoint)
-            .eq(next.iter().map(endpoint))
-        {
-            self.hits.retain(|hit| hit.id.in_tab_order());
-            if matches!(
-                self.pressed,
-                Some(HubControlId::RowSelect(_) | HubControlId::RowFavToggle(_))
-            ) {
-                self.pressed = None;
-            }
-        }
-        self.filtered_entries = next;
-        self.tab_counts = [self.all_entries.len(), 0, 0, 0, 0];
-        for row in &self.all_entries {
-            self.tab_counts[1] += usize::from(row.listed);
-            self.tab_counts[2] += usize::from(row.lan);
-            self.tab_counts[3] += usize::from(row.favorite);
-            self.tab_counts[4] += usize::from(row.last_connected_unix != 0);
-        }
-        let max_scroll = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS);
-        self.scroll = self.scroll.min(max_scroll);
-    }
-
-    fn invalidate(&self) {
-        if !self.hwnd.is_null() {
-            unsafe {
-                InvalidateRect(self.hwnd, null(), 0);
-            }
-        }
-    }
-
-    fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
-        self.status_line = text.into();
-        self.status_is_error = is_error;
-        self.invalidate();
-    }
-
-    fn set_direct_text(&mut self, text: &str) {
-        self.direct_addr = text.to_owned();
-        if !self.direct_edit.is_null() {
-            self.suppress_edit_change = true;
-            let w = to_wide(text);
-            unsafe {
-                SetWindowTextW(self.direct_edit, w.as_ptr());
-            }
-            self.suppress_edit_change = false;
-        }
-    }
-
-    fn refresh_servers(&mut self) {
-        if self.updates.is_some() || self.hwnd.is_null() {
-            return;
-        }
-        let window = self.hwnd as usize;
-        let result = refresh::start(self.all_entries.clone(), move || unsafe {
-            // The message carries no pointer. Only this window's channel owns results.
-            PostMessageW(window as HWND, WM_APP_HUB_PING, 0, 0);
-        });
-        match result {
-            Ok(receiver) => {
-                self.updates = Some(receiver);
-                if self.target_dir.is_some() {
-                    self.set_status(HUB_CHECKING_STATUS, false);
-                }
-            }
-            Err(_) => self.set_status(
-                "Could not start discovery. Direct Connect is available.",
-                true,
-            ),
-        }
-    }
-
-    fn apply_updates(&mut self) {
-        let Some(rx) = &self.updates else { return };
-        let mut changed = false;
-        let mut finished = false;
-        let mut issue = None;
-        for update in rx.try_iter() {
-            match &update {
-                Update::Discovered {
-                    directory_failed,
-                    lan_failed,
-                    ..
-                } => {
-                    issue = match (*directory_failed, *lan_failed) {
-                        (true, true) => {
-                            Some("Discovery unavailable. Use saved servers or Direct Connect.")
-                        }
-                        (true, false) => {
-                            Some("Internet list unavailable. LAN and Direct Connect still work.")
-                        }
-                        (false, true) => Some(
-                            "LAN discovery unavailable. Use the Internet list or Direct Connect.",
-                        ),
-                        _ => None,
-                    };
-                }
-                Update::Finished => finished = true,
-                Update::Status(_) => {}
-            }
-            update.apply(&mut self.all_entries);
-            changed = true;
-        }
-        if !changed {
-            return;
-        }
-        if finished {
-            self.updates = None;
-        }
-        if self.status_line == HUB_CHECKING_STATUS {
-            if let Some(message) = issue {
-                self.set_status(message, true);
-            } else if finished {
-                self.set_status("Server list refreshed. Pick a server to connect.", false);
-            }
-        }
-        self.refresh_filtered();
-        self.invalidate();
-    }
-
-    fn toggle_favorite(&mut self, idx: usize) {
-        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
-            return;
-        };
-        let new_fav = !entry.favorite;
-        let Some(ks_path) = &self.known_servers_path else {
-            self.set_status(
-                "No multiplayer profile is available to save favorites.",
-                true,
-            );
-            return;
-        };
-        if let Err(err) =
-                set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
-        {
-            self.set_status(format!("Couldn't save your favorite: {err}"), true);
-            return;
-        }
-        for e in &mut self.all_entries {
-            if e.endpoint.eq_ignore_ascii_case(&entry.endpoint) {
-                e.favorite = new_fav;
-                e.saved = true;
-            }
-        }
-        self.refresh_filtered();
-        let text = if new_fav {
-            format!("Added {} to favorites.", entry.display_name())
-        } else {
-            format!("Removed {} from favorites.", entry.display_name())
-        };
-        self.set_status(text, false);
-    }
-
-    fn selected_index(&self) -> Option<usize> {
-        let sel = self.selected_endpoint.as_deref()?;
-        self.filtered_entries
-            .iter()
-            .position(|e| e.endpoint.eq_ignore_ascii_case(sel))
-    }
-
-    fn ensure_visible(&mut self, idx: usize) {
-        if idx < self.scroll {
-            self.scroll = idx;
-        } else if idx >= self.scroll + HUB_VISIBLE_ROWS {
-            self.scroll = idx + 1 - HUB_VISIBLE_ROWS;
-        }
-    }
-
-    fn select_row(&mut self, idx: usize) {
-        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
-            return;
-        };
-        self.selected_endpoint = Some(entry.endpoint.clone());
-        self.set_direct_text(&entry.endpoint);
-        self.ensure_visible(idx);
-        self.set_status(
-            format!("Press Connect to join {}.", entry.display_name()),
-            false,
-        );
-    }
-
-    fn move_selection(&mut self, delta: i32) {
-        if self.filtered_entries.is_empty() {
-            return;
-        }
-        let last = self.filtered_entries.len() as i32 - 1;
-        let next = match self.selected_index() {
-            Some(i) => (i as i32 + delta).clamp(0, last),
-            None => 0,
-        };
-        self.select_row(next as usize);
-    }
-
-    fn scroll_by(&mut self, rows: i32) {
-        let max = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS) as i32;
-        let next = (self.scroll as i32 + rows).clamp(0, max) as usize;
-        if next != self.scroll {
-            self.scroll = next;
-            self.invalidate();
-        }
-    }
-
-    fn handle_connect_now(&mut self) {
-        let Some(target_dir) = self.target_dir.clone() else {
-            self.set_status(HUB_NO_INSTALL_STATUS, true);
-            return;
-        };
-        let raw = self.direct_addr.trim().to_owned();
-        if raw.is_empty() {
-            self.set_status(
-                "Enter a server address first, or pick a server from the list.",
-                true,
-            );
-            return;
-        }
-        let target = match sanitize_direct_connect_addr(&raw) {
-            Ok(t) => t,
-            Err(_) => {
-                self.set_status(
-                    "That address doesn't look right. Use host:port, for example play.example.com:30120.",
-                    true,
-                );
-                return;
-            }
-        };
-        let normalized_addr = target.to_server_addr();
-        self.set_direct_text(&normalized_addr);
-
-        if let Some(ref ks_path) = self.known_servers_path {
-            let existing_name = self
-                .all_entries
-                .iter()
-                .find(|e| e.endpoint.eq_ignore_ascii_case(&normalized_addr))
-                .map(|e| e.name.clone());
-            let _ =
-                record_hub_recent_connection(ks_path, &normalized_addr, existing_name.as_deref());
-        }
-
-        let appdata = resolve_active_appdata_for_target(&target_dir, true);
-        match spawn_game_silent_with_appdata(
-            self.hwnd,
-            &target_dir,
-            Some(&target),
-            self.series_s_mode,
-            appdata.as_ref(),
-        ) {
-            Ok(game) => unsafe {
-                self.launched = Some((game, Some(target)));
-                DestroyWindow(self.hwnd);
-            },
-            // The running game was brought to the front.
-            Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => unsafe {
-                DestroyWindow(self.hwnd);
-            },
-            Err(err) => {
-                let fe = friendly_error(&format!("{err:#}"));
-                self.set_status(format!("Couldn't start the game. {}", fe.hint), true);
-            }
-        }
-    }
-
-    fn handle_launch_browser(&mut self) {
-        let Some(target_dir) = self.target_dir.clone() else {
-            self.set_status(HUB_NO_INSTALL_STATUS, true);
-            return;
-        };
-        let appdata = resolve_active_appdata_for_target(&target_dir, true);
-        match spawn_game_silent_with_appdata(
-            self.hwnd,
-            &target_dir,
-            None,
-            self.series_s_mode,
-            appdata.as_ref(),
-        ) {
-            Ok(game) => unsafe {
-                self.launched = Some((game, None));
-                DestroyWindow(self.hwnd);
-            },
-            // The running game was brought to the front.
-            Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => unsafe {
-                DestroyWindow(self.hwnd);
-            },
-            Err(err) => {
-                let fe = friendly_error(&format!("{err:#}"));
-                self.set_status(format!("Couldn't start the game. {}", fe.hint), true);
-            }
-        }
-    }
-
-    fn handle_export_crash_bundle(&mut self) {
-        let Some(target_dir) = self.target_dir.clone() else {
-            self.set_status(HUB_NO_INSTALL_STATUS, true);
-            return;
-        };
-        let out_dir = known_desktop_dir().unwrap_or_else(|| target_dir.join("logs"));
-        match export_redacted_crash_bundle(&target_dir, &out_dir) {
-            Ok(report) => self.set_status(
-                format!(
-                    "Crash report saved to {} (personal details removed).",
-                    report.bundle_path.display()
-                ),
-                false,
-            ),
-            Err(err) => self.set_status(format!("Couldn't save the crash report: {err}"), true),
-        }
-    }
-
-    fn player_id_key(&self) -> Option<PathBuf> {
-        player_id_key_path(self.target_dir.as_deref())
-    }
-
-    fn handle_backup_player_id(&mut self) {
-        let Some(key) = self.player_id_key() else {
-            self.set_status("Couldn't find where this PC keeps its player ID.", true);
-            return;
-        };
-        let Some(out_dir) = known_desktop_dir() else {
-            self.set_status("Couldn't find your Desktop folder.", true);
-            return;
-        };
-        match backup_player_id(&key, &out_dir) {
-            Ok(file) => self.set_status(
-                format!(
-                    "Player ID saved to {}. Keep it private: whoever has it plays as you.",
-                    file.display()
-                ),
-                false,
-            ),
-            Err(err) => self.set_status(format!("Couldn't back up the player ID: {err}"), true),
-        }
-    }
-
-    fn handle_restore_player_id(&mut self) {
-        let Some(key) = self.player_id_key() else {
-            self.set_status("Couldn't find where this PC keeps its player ID.", true);
-            return;
-        };
-        let Some(src) = pick_file_modern(self.hwnd, "Choose your AmericasM player ID backup")
-        else {
-            return;
-        };
-        let Some(id) = read_player_id(&src) else {
-            self.set_status("That file is not an AmericasM player ID backup.", true);
-            return;
-        };
-        if read_player_id(&key).as_deref() == Some(id.as_str()) {
-            self.set_status("This PC already plays with that player ID.", false);
-            return;
-        }
-        let ask = format!(
-            "Play as the player in this backup?\n\n{}\n\nYour characters on each server follow this ID. The player ID this PC has now is kept next to it, not deleted.",
-            src.display()
-        );
-        if !ask_yes_no(self.hwnd, "Restore player ID", &ask) {
-            return;
-        }
-        match restore_player_id(&key, &src) {
-            Ok(done) => self.set_status(
-                format!(
-                    "Player ID restored. Join a server to get your characters back ({}).",
-                    &done.id[..done.id.len().min(12)]
-                ),
-                false,
-            ),
-            Err(err) => self.set_status(format!("Couldn't restore the player ID: {err}"), true),
-        }
-    }
-
-    fn handle_click(&mut self, id: HubControlId) {
-        match id {
-            HubControlId::TabAll
-            | HubControlId::TabInternet
-            | HubControlId::TabLan
-            | HubControlId::TabFavorites
-            | HubControlId::TabRecents => {
-                self.tab = match id {
-                    HubControlId::TabInternet => HubTab::Internet,
-                    HubControlId::TabLan => HubTab::Lan,
-                    HubControlId::TabFavorites => HubTab::Favorites,
-                    HubControlId::TabRecents => HubTab::Recents,
-                    _ => HubTab::All,
-                };
-                self.scroll = 0;
-                self.refresh_filtered();
-                self.invalidate();
-            }
-            HubControlId::BtnRefreshPing => self.refresh_servers(),
-            HubControlId::RowSelect(idx) => self.select_row(idx),
-            HubControlId::RowFavToggle(idx) => self.toggle_favorite(idx),
-            HubControlId::CheckSeriesS => {
-                self.series_s_mode = !self.series_s_mode;
-                if let Some(ref target_dir) = self.target_dir {
-                    if let Some(layout) = resolve_active_appdata_for_target(target_dir, true) {
-                        let mut cfg = read_appdata_launcher_config(&layout).unwrap_or_default();
-                        cfg.series_s_mode = self.series_s_mode;
-                        if cfg.target_runtime_dir.is_none() {
-                            cfg.target_runtime_dir = Some(target_dir.clone());
-                        }
-                        let _ = write_appdata_launcher_config(&layout, &cfg);
-                    } else {
-                        let mut cfg = read_launcher_config(target_dir).unwrap_or_default();
-                        cfg.series_s_mode = self.series_s_mode;
-                        let _ = write_launcher_config(target_dir, &cfg);
-                    }
-                }
-                self.invalidate();
-            }
-            HubControlId::BtnConnectNow => self.handle_connect_now(),
-            HubControlId::BtnLaunchBrowser => self.handle_launch_browser(),
-            HubControlId::BtnExportCrash => self.handle_export_crash_bundle(),
-            HubControlId::BtnBackupId => self.handle_backup_player_id(),
-            HubControlId::BtnRestoreId => self.handle_restore_player_id(),
-            HubControlId::EditSearch => unsafe {
-                SetFocus(self.search_edit);
-            },
-            HubControlId::EditDirect => unsafe {
-                SetFocus(self.direct_edit);
-                SendMessageW(self.direct_edit, EM_SETSEL, 0, -1);
-            },
-        }
-    }
-
-    fn hit_test(&self, x: i32, y: i32) -> Option<HubControlId> {
-        self.hits
-            .iter()
-            .rev()
-            .find(|h| pt_in_rect(&h.rect, x, y))
-            .map(|h| h.id)
-    }
-
-    fn move_focus(&mut self, backwards: bool) {
-        let mut order: Vec<HubControlId> = Vec::new();
-        for h in &self.hits {
-            if h.id.in_tab_order() && !order.contains(&h.id) {
-                order.push(h.id);
-            }
-        }
-        if order.is_empty() {
-            return;
-        }
-        let n = order.len();
-        let next = match self.focus.and_then(|f| order.iter().position(|x| *x == f)) {
-            Some(i) if backwards => (i + n - 1) % n,
-            Some(i) => (i + 1) % n,
-            None if backwards => n - 1,
-            None => 0,
-        };
-        let id = order[next];
-        self.focus = Some(id);
-        self.focus_visible = true;
-        unsafe {
-            match id {
-                HubControlId::EditSearch => {
-                    SetFocus(self.search_edit);
-                    SendMessageW(self.search_edit, EM_SETSEL, 0, -1);
-                }
-                HubControlId::EditDirect => {
-                    SetFocus(self.direct_edit);
-                    SendMessageW(self.direct_edit, EM_SETSEL, 0, -1);
-                }
-                _ => {
-                    SetFocus(self.hwnd);
-                }
-            }
-        }
-        self.invalidate();
-    }
-
-    fn is_focused(&self, id: HubControlId) -> bool {
-        self.focus_visible && self.focus == Some(id)
-    }
-
-    unsafe fn button(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        id: HubControlId,
-        r: RECT,
-        label: &str,
-        kind: BtnKind,
-    ) {
-        let st = BtnState {
-            hovered: self.hovered == Some(id),
-            pressed: self.pressed == Some(id),
-            focused: self.is_focused(id),
-            disabled: false,
-        };
-        unsafe { paint_button(hdc, &self.fonts, self.dpi, &r, label, kind, st) };
-        self.hits.push(HubHitRegion { id, rect: r });
-    }
-
-    unsafe fn edit_frame(
-        &self,
-        hdc: *mut core::ffi::c_void,
-        r: &RECT,
-        id: HubControlId,
-        edit: HWND,
-    ) {
-        let focused = !edit.is_null() && unsafe { GetFocus() } == edit;
-        let border = if focused {
-            COL_ACCENT_BLUE
-        } else if self.hovered == Some(id) {
-            COL_TEXT_MUTED
-        } else {
-            COL_BORDER
-        };
-        unsafe { draw_flat_box(hdc, r, COL_BG_INSET, border) };
-    }
-
-    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
-        self.hits.clear();
-        let l = self.layout(w, h);
-        let pad = self.s(HUB_PAD);
-        let header_h = self.s(HUB_HEADER_H);
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
-        unsafe {
-            fill_solid(hdc, &mk_rect(0, 0, w, h), COL_BG_CANVAS);
-
-            // Header
-            fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
-            draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
-            let refresh_label = if self.updates.is_some() {
-                "Refreshing..."
-            } else {
-                "Refresh"
-            };
-            let rbw = button_width(
-                hdc,
-                &self.fonts,
-                refresh_label,
-                BtnKind::Secondary,
-                self.dpi,
-            );
-            let refresh_r = mk_rect(w - pad - rbw, (header_h - self.s(34)) / 2, rbw, self.s(34));
-            let text_x = pad + self.s(40);
-            let text_w = refresh_r.left - text_x - self.s(12);
-            draw_text(
-                hdc,
-                self.fonts.title,
-                COL_TEXT_PRIMARY,
-                "Quick Play",
-                mk_rect(text_x, self.s(6), text_w, self.s(28)),
-                single,
-            );
-            let sub = match &self.target_dir {
-                Some(p) => format!("Game folder: {}", p.display()),
-                None => HUB_NO_INSTALL_STATUS.to_owned(),
-            };
-            draw_text(
-                hdc,
-                self.fonts.small,
-                COL_TEXT_MUTED,
-                &sub,
-                mk_rect(text_x, self.s(34), text_w, self.s(18)),
-                single | DT_PATH_ELLIPSIS,
-            );
-            self.button(
-                hdc,
-                HubControlId::BtnRefreshPing,
-                refresh_r,
-                refresh_label,
-                BtnKind::Secondary,
-            );
-
-            // Tabs
-            let tab_h = self.s(34);
-            draw_hline(
-                hdc,
-                pad,
-                l.search.left - self.s(16),
-                l.tabs_y + tab_h - 1,
-                COL_BORDER_SUBTLE,
-            );
-            let mut x = pad - self.s(7);
-            for (id, label, tab, ci) in [
-                (HubControlId::TabAll, "All", HubTab::All, 0usize),
-                (HubControlId::TabInternet, "Internet", HubTab::Internet, 1),
-                (HubControlId::TabLan, "LAN", HubTab::Lan, 2),
-                (
-                    HubControlId::TabFavorites,
-                    "Favorites",
-                    HubTab::Favorites,
-                    3,
-                ),
-                (HubControlId::TabRecents, "Recent", HubTab::Recents, 4),
-            ] {
-                let count = self.tab_counts[ci].to_string();
-                let lw = measure_text(hdc, self.fonts.body_bold, label);
-                let cwid = measure_text(hdc, self.fonts.small, &count);
-                let tw = self.s(7) + lw + self.s(6) + cwid + self.s(7);
-                let r = mk_rect(x, l.tabs_y, tw, tab_h);
-                let active = self.tab == tab;
-                let hovered = self.hovered == Some(id);
-                if hovered && !active {
-                    fill_solid(hdc, &mk_rect(r.left, r.top, tw, tab_h - 1), COL_BG_SURFACE);
-                }
-                draw_text(
-                    hdc,
-                    self.fonts.body_bold,
-                    if active || hovered {
-                        COL_TEXT_PRIMARY
-                    } else {
-                        COL_TEXT_SECONDARY
-                    },
-                    label,
-                    mk_rect(x + self.s(7), r.top, lw + 2, tab_h),
-                    single,
-                );
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    COL_TEXT_MUTED,
-                    &count,
-                    mk_rect(x + self.s(7) + lw + self.s(6), r.top, cwid + 2, tab_h),
-                    single,
-                );
-                if active {
-                    fill_solid(
-                        hdc,
-                        &mk_rect(
-                            x + self.s(7),
-                            r.bottom - self.s(2),
-                            tw - self.s(14),
-                            self.s(2),
-                        ),
-                        COL_ACCENT_PLAY,
-                    );
-                }
-                if self.is_focused(id) {
-                    draw_frame(hdc, &r, COL_ACCENT_BLUE, 1);
-                }
-                self.hits.push(HubHitRegion { id, rect: r });
-                x += tw + self.s(4);
-            }
-
-            // Search box
-            self.edit_frame(hdc, &l.search, HubControlId::EditSearch, self.search_edit);
-            draw_text(
-                hdc,
-                self.fonts.icon_small,
-                COL_TEXT_MUTED,
-                ICON_SEARCH,
-                mk_rect(
-                    l.search.left + self.s(10),
-                    l.search.top,
-                    self.s(18),
-                    l.search.bottom - l.search.top,
-                ),
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            self.hits.push(HubHitRegion {
-                id: HubControlId::EditSearch,
-                rect: l.search,
-            });
-
-            // Server list
-            draw_flat_box(hdc, &l.list, COL_BG_INSET, COL_BORDER);
-            let row_h = self.s(HUB_ROW_H);
-            let total = self.filtered_entries.len();
-            if total == 0 {
-                let query = self.search_query.trim();
-                let msg = if self.updates.is_some() && self.all_entries.is_empty() {
-                    "Looking for Internet and LAN servers...".to_owned()
-                } else if !query.is_empty() {
-                    format!("No servers match \"{query}\".")
-                } else {
-                    match self.tab {
-                        HubTab::Favorites => {
-                            "No favorites yet. Click the star next to a server to add it."
-                        }
-                        HubTab::Recents => "Servers you join will show up here.",
-                        HubTab::Internet => {
-                            "No Internet listings. Refresh or enter a server address."
-                        }
-                        HubTab::Lan => {
-                            "No LAN servers found. Check the game port or use Direct Connect."
-                        }
-                        HubTab::All => "Enter a server address below to connect.",
-                    }
-                    .to_owned()
-                };
-                draw_text(
-                    hdc,
-                    self.fonts.body,
-                    COL_TEXT_MUTED,
-                    &msg,
-                    inflate(&l.list, -self.s(16)),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            } else {
-                let scrollable = total > HUB_VISIBLE_ROWS;
-                let sb_w = if scrollable { self.s(12) } else { 0 };
-                let stat_w = self.s(84);
-                let ping_x = l.list.right - 1 - sb_w - self.s(14) - stat_w;
-                let players_x = ping_x - self.s(8) - stat_w;
-                let mode_x = players_x - self.s(134);
-                let server_x = l.list.left + 1 + self.s(8) + self.s(30) + self.s(8);
-                let name_w = mode_x - server_x - self.s(12);
-                let numeric = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-                for (title, left, width, flags) in [
-                    ("Server", server_x, name_w, single),
-                    ("Mode", mode_x, players_x - mode_x, single),
-                    ("Players", players_x, stat_w, numeric),
-                    ("Ping", ping_x, stat_w, numeric),
-                ] {
-                    draw_text(
-                        hdc,
-                        self.fonts.small,
-                        COL_TEXT_MUTED,
-                        title,
-                        mk_rect(left, l.list.top - self.s(25), width, self.s(22)),
-                        flags,
-                    );
-                }
-                let entries = &self.filtered_entries;
-                let end = (self.scroll + HUB_VISIBLE_ROWS).min(total);
-                for (vis, idx) in (self.scroll..end).enumerate() {
-                    let e = &entries[idx];
-                    let row = mk_rect(
-                        l.list.left + 1,
-                        l.list.top + 1 + (vis as i32) * row_h,
-                        (l.list.right - l.list.left) - 2 - sb_w,
-                        row_h,
-                    );
-                    let selected = self
-                        .selected_endpoint
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&e.endpoint));
-                    let row_hovered = matches!(
-                        self.hovered,
-                        Some(HubControlId::RowSelect(i) | HubControlId::RowFavToggle(i)) if i == idx
-                    );
-                    let bg = if selected {
-                        COL_BG_SURFACE_HOVER
-                    } else if row_hovered {
-                        COL_BG_SURFACE
-                    } else {
-                        COL_BG_INSET
-                    };
-                    fill_solid(hdc, &row, bg);
-                    if vis > 0 {
-                        draw_hline(hdc, row.left, row.right, row.top, COL_BORDER_SUBTLE);
-                    }
-                    if selected {
-                        fill_solid(
-                            hdc,
-                            &mk_rect(row.left, row.top, self.s(3), row_h),
-                            COL_ACCENT_PLAY,
-                        );
-                    }
-
-                    let star = mk_rect(row.left + self.s(8), row.top, self.s(30), row_h);
-                    let star_hovered = self.hovered == Some(HubControlId::RowFavToggle(idx));
-                    draw_text(
-                        hdc,
-                        self.fonts.icon,
-                        if e.favorite {
-                            COL_STATUS_WARN
-                        } else if star_hovered {
-                            COL_TEXT_SECONDARY
-                        } else {
-                            COL_TEXT_MUTED
-                        },
-                        if e.favorite {
-                            ICON_STAR_FILL
-                        } else {
-                            ICON_STAR
-                        },
-                        star,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-
-                    let ping_r = mk_rect(ping_x, row.top, stat_w, row_h);
-                    let players_r = mk_rect(players_x, row.top, stat_w, row_h);
-                    let mode_r = mk_rect(mode_x, row.top, players_x - mode_x - self.s(8), row_h);
-                    draw_text(
-                        hdc,
-                        self.fonts.body,
-                        COL_TEXT_SECONDARY,
-                        if e.gamemode.is_empty() {
-                            "—"
-                        } else {
-                            &e.gamemode
-                        },
-                        mode_r,
-                        single | DT_END_ELLIPSIS,
-                    );
-                    if e.name.trim().is_empty() {
-                        // No name saved yet: the address alone, on one line.
-                        draw_text(
-                            hdc,
-                            self.fonts.mono,
-                            COL_TEXT_PRIMARY,
-                            &e.endpoint,
-                            mk_rect(server_x, row.top, name_w, row_h),
-                            single | DT_END_ELLIPSIS,
-                        );
-                    } else {
-                        draw_text(
-                            hdc,
-                            self.fonts.body_bold,
-                            COL_TEXT_PRIMARY,
-                            e.display_name(),
-                            mk_rect(server_x, row.top + self.s(5), name_w, self.s(18)),
-                            single | DT_END_ELLIPSIS,
-                        );
-                        draw_text(
-                            hdc,
-                            self.fonts.mono,
-                            COL_TEXT_MUTED,
-                            &e.endpoint,
-                            mk_rect(server_x, row.top + self.s(23), name_w, self.s(16)),
-                            single | DT_END_ELLIPSIS,
-                        );
-                    }
-
-                    let (players, players_col) = match e.players {
-                        Some((cur, max)) => (format!("{cur}/{max}"), COL_TEXT_PRIMARY),
-                        None => ("—".to_owned(), COL_TEXT_MUTED),
-                    };
-                    draw_text(
-                        hdc,
-                        self.fonts.body_bold,
-                        players_col,
-                        &players,
-                        players_r,
-                        numeric,
-                    );
-                    let (ping, ping_col) = match (e.online, e.ping_ms) {
-                        (Some(true), Some(ms)) => (
-                            format!("{ms} ms"),
-                            if ms <= 60 {
-                                COL_STATUS_OK
-                            } else if ms <= 140 {
-                                COL_STATUS_WARN
-                            } else {
-                                COL_STATUS_DANGER
-                            },
-                        ),
-                        (Some(false), _) => ("No reply".to_owned(), COL_TEXT_MUTED),
-                        _ if e.listed => ("Listed".to_owned(), COL_TEXT_MUTED),
-                        _ => ("—".to_owned(), COL_TEXT_MUTED),
-                    };
-                    draw_text(hdc, self.fonts.body_bold, ping_col, &ping, ping_r, numeric);
-
-                    self.hits.push(HubHitRegion {
-                        id: HubControlId::RowSelect(idx),
-                        rect: row,
-                    });
-                    self.hits.push(HubHitRegion {
-                        id: HubControlId::RowFavToggle(idx),
-                        rect: star,
-                    });
-                }
-                if scrollable {
-                    let track = mk_rect(
-                        l.list.right - self.s(9),
-                        l.list.top + self.s(4),
-                        self.s(4),
-                        (l.list.bottom - l.list.top) - self.s(8),
-                    );
-                    fill_solid(hdc, &track, COL_BORDER_SUBTLE);
-                    let track_h = track.bottom - track.top;
-                    let thumb_h =
-                        ((track_h * HUB_VISIBLE_ROWS as i32) / total as i32).max(self.s(20));
-                    let max_scroll = (total - HUB_VISIBLE_ROWS) as i32;
-                    let thumb_y =
-                        track.top + ((track_h - thumb_h) * self.scroll as i32) / max_scroll.max(1);
-                    fill_solid(
-                        hdc,
-                        &mk_rect(track.left, thumb_y, self.s(4), thumb_h),
-                        COL_TEXT_MUTED,
-                    );
-                }
-            }
-
-            // Direct connect
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                "Direct connect",
-                mk_rect(pad, l.addr_label_y, self.s(300), self.s(14)),
-                DT_LEFT | DT_SINGLELINE,
-            );
-            self.edit_frame(hdc, &l.addr, HubControlId::EditDirect, self.direct_edit);
-            self.hits.push(HubHitRegion {
-                id: HubControlId::EditDirect,
-                rect: l.addr,
-            });
-
-            let series_hovered = self.hovered == Some(HubControlId::CheckSeriesS);
-            let cy = l.series.top + (l.series.bottom - l.series.top) / 2;
-            paint_checkbox(
-                hdc,
-                &self.fonts,
-                self.dpi,
-                l.series.left + self.s(6),
-                cy,
-                self.series_s_mode,
-                series_hovered,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_PRIMARY,
-                "Series S mode",
-                mk_rect(
-                    l.series.left + self.s(34),
-                    l.series.top,
-                    l.series.right - l.series.left - self.s(34),
-                    l.series.bottom - l.series.top,
-                ),
-                single,
-            );
-            if self.is_focused(HubControlId::CheckSeriesS) {
-                draw_frame(hdc, &l.series, COL_ACCENT_BLUE, 1);
-            }
-            self.hits.push(HubHitRegion {
-                id: HubControlId::CheckSeriesS,
-                rect: l.series,
-            });
-
-            if !self.status_line.is_empty() {
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    if self.status_is_error {
-                        COL_STATUS_DANGER
-                    } else {
-                        COL_TEXT_SECONDARY
-                    },
-                    &self.status_line,
-                    l.status,
-                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
-                );
-            }
-
-            // Footer
-            let foot_h = self.s(HUB_FOOTER_H);
-            fill_solid(hdc, &mk_rect(0, l.footer_top, w, foot_h), COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, l.footer_top, COL_BORDER);
-            let btn_h = self.s(36);
-            let by = l.footer_top + (foot_h - btn_h) / 2;
-            let mut right = w - pad;
-            for (id, label, kind) in [
-                (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
-                (
-                    HubControlId::BtnLaunchBrowser,
-                    "Open in-game browser",
-                    BtnKind::Secondary,
-                ),
-            ] {
-                let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
-                self.button(hdc, id, mk_rect(right - bw, by, bw, btn_h), label, kind);
-                right -= bw + self.s(10);
-            }
-            let mut left = pad - self.s(12);
-            for (id, label) in [
-                (HubControlId::BtnExportCrash, "Crash report"),
-                (HubControlId::BtnBackupId, "Back up player ID"),
-                (HubControlId::BtnRestoreId, "Restore player ID"),
-            ] {
-                let bw = button_width(hdc, &self.fonts, label, BtnKind::Ghost, self.dpi);
-                if left + bw > right {
-                    break;
-                }
-                self.button(hdc, id, mk_rect(left, by, bw, btn_h), label, BtnKind::Ghost);
-                left += bw;
-            }
-        }
-    }
-}
-
-/// Opens Quick Play: Internet and LAN servers with live ping, favorites, recent servers and direct connect.
+/// Opens the AmericasM launcher: Home, servers with live ping, favorites, recent servers,
+/// direct connect and settings.
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
-    let appdata_from_env = AppDataLayout::resolve();
-    let target_dir = target_override
-        .or_else(|| {
-            appdata_from_env
-                .as_ref()
-                .and_then(|layout| read_appdata_launcher_config(layout).ok())
-                .and_then(|c| c.target_runtime_dir)
-                .filter(|d| d.is_dir())
-        })
-        .or_else(|| {
-            default_saved_path_file()
-                .as_deref()
-                .and_then(load_saved_install_path)
-        })
-        .or_else(|| auto_detect_install_dirs().into_iter().next());
-
-    let active_appdata = match target_dir.as_deref() {
-        Some(d) => resolve_active_appdata_for_target(d, true),
-        None if !is_portable_mode_enabled() => appdata_from_env,
-        None => None,
-    };
-
-    let known_servers_path = if let Some(ref layout) = active_appdata {
-        let p = layout.known_servers_path();
-        guard_installer_mp_write_path(&p).ok().map(|()| p)
-    } else {
-        target_dir
-            .as_deref()
-            .and_then(|d| known_servers_path_for_target(d).ok())
-    };
-    let all_entries = known_servers_path
-        .as_deref()
-        .and_then(|p| load_hub_servers(p).ok())
-        .unwrap_or_default();
-    let series_s_mode = active_appdata
-        .as_ref()
-        .and_then(|layout| read_appdata_launcher_config(layout).ok())
-        .map(|c| c.series_s_mode)
-        .or_else(|| {
-            target_dir
-                .as_deref()
-                .and_then(|d| read_launcher_config(d).ok())
-                .map(|c| c.series_s_mode)
-        })
-        .unwrap_or(false);
-
-    unsafe {
-        let hinstance = GetModuleHandleW(null());
-        let class_name = to_wide("AmericasMQuickPlayHubWnd");
-        let icon_big = load_app_icon(hinstance, 32);
-        let icon_small = load_app_icon(hinstance, 16);
-        let cursor = LoadCursorW(null_mut(), IDC_ARROW);
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0x0003 | CS_DBLCLKS_STYLE,
-            lpfnWndProc: Some(hub_wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: icon_big,
-            hCursor: cursor,
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: class_name.as_ptr(),
-            hIconSm: icon_small,
-        };
-        RegisterClassExW(&raw const wc);
-
-        let dpi = GetDpiForSystem().max(96);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let (win_w, win_h) = outer_window_size(HUB_CLIENT_W, HUB_CLIENT_H, style, dpi);
-        let (x, y) = centered_origin(win_w, win_h);
-        let icon_header = load_app_icon(hinstance, scale(28, dpi));
-
-        let initial_direct = all_entries
-            .first()
-            .map(|e| e.endpoint.clone())
-            .unwrap_or_default();
-        let initial_sel = all_entries.first().map(|e| e.endpoint.clone());
-        let initial_status = if target_dir.is_none() {
-            HUB_NO_INSTALL_STATUS
-        } else if all_entries.is_empty() {
-            "Enter a server address to connect, or open the in-game server browser."
-        } else {
-            "Pick a server and press Connect, or double-click it."
-        };
-        let status_is_error = target_dir.is_none();
-
-        let mut state = Box::new(HubWindowState {
-            hwnd: null_mut(),
-            search_edit: null_mut(),
-            direct_edit: null_mut(),
-            edit_bg_brush: CreateSolidBrush(COL_BG_INSET),
-            icon_small: if !icon_header.is_null() {
-                icon_header
-            } else {
-                icon_big
-            },
-            dpi,
-            fonts: FontSet::create(dpi),
-            target_dir,
-            known_servers_path,
-            all_entries,
-            filtered_entries: Vec::new(),
-            selected_endpoint: initial_sel,
-            tab: HubTab::All,
-            search_query: String::new(),
-            direct_addr: initial_direct,
-            series_s_mode,
-            status_line: initial_status.to_owned(),
-            status_is_error,
-            hits: Vec::new(),
-            hovered: None,
-            pressed: None,
-            focus: None,
-            focus_visible: false,
-            tracking_mouse: false,
-            suppress_edit_change: false,
-            scroll: 0,
-            updates: None,
-            tab_counts: [0; 5],
-            launched: None,
-        });
-        state.refresh_filtered();
-        let state_ptr = Box::into_raw(state);
-
-        let title = to_wide("AmericasM Quick Play");
-        let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            title.as_ptr(),
-            style,
-            x,
-            y,
-            win_w,
-            win_h,
-            null_mut(),
-            null_mut(),
-            hinstance,
-            state_ptr.cast(),
-        );
-        if hwnd.is_null() {
-            let final_state = Box::from_raw(state_ptr);
-            DeleteObject(final_state.edit_bg_brush);
-            anyhow::bail!("failed to create the AmericasM Quick Play window");
-        }
-
-        apply_dark_titlebar(hwnd);
-        if !icon_big.is_null() {
-            SendMessageW(hwnd, WM_SETICON, 1, icon_big as LPARAM);
-        }
-        if !icon_small.is_null() {
-            SendMessageW(hwnd, WM_SETICON, 0, icon_small as LPARAM);
-        }
-        ShowWindow(hwnd, SW_SHOW);
-
-        let search_edit = (*state_ptr).search_edit;
-        run_window_loop(hwnd, search_edit);
-
-        let mut final_state = Box::from_raw(state_ptr);
-        DeleteObject(final_state.edit_bg_brush);
-        // A started game: the launcher window shows how its start goes, like Play does.
-        if let (Some((game, connect_target)), Some(target_dir)) =
-            (final_state.launched.take(), final_state.target_dir.clone())
-        {
-            return run_game_watch_splash(target_dir, connect_target, game);
-        }
-        Ok(())
-    }
+    launcher::run(target_override)
 }
 
-unsafe extern "system" fn hub_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        if msg == WM_NCCREATE {
-            let cs =
-                &*(lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-            let ptr = cs.lpCreateParams as *mut HubWindowState;
-            if !ptr.is_null() {
-                (*ptr).hwnd = hwnd;
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HubWindowState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let st = &mut *ptr;
-
-        match msg {
-            WM_CREATE => {
-                let dpi = GetDpiForWindow(hwnd).max(96);
-                if dpi != st.dpi {
-                    st.set_dpi(dpi);
-                    fit_window_to_dpi(
-                        hwnd,
-                        HUB_CLIENT_W,
-                        HUB_CLIENT_H,
-                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                        dpi,
-                    );
-                }
-                let edit_cls = to_wide("EDIT");
-                let hinstance = GetModuleHandleW(null());
-                st.suppress_edit_change = true;
-                st.search_edit = CreateWindowExW(
-                    0,
-                    edit_cls.as_ptr(),
-                    to_wide("").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                    0,
-                    0,
-                    100,
-                    20,
-                    hwnd,
-                    EDIT_HUB_SEARCH_ID as isize as HMENU,
-                    hinstance,
-                    null(),
-                );
-                st.direct_edit = CreateWindowExW(
-                    0,
-                    edit_cls.as_ptr(),
-                    to_wide(&st.direct_addr).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                    0,
-                    0,
-                    100,
-                    20,
-                    hwnd,
-                    EDIT_HUB_DIRECT_ID as isize as HMENU,
-                    hinstance,
-                    null(),
-                );
-                st.suppress_edit_change = false;
-                if !st.search_edit.is_null() {
-                    SendMessageW(st.search_edit, WM_SETFONT, st.fonts.body as WPARAM, 1);
-                    let cue = to_wide("Search servers");
-                    SendMessageW(st.search_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
-                }
-                if !st.direct_edit.is_null() {
-                    SendMessageW(st.direct_edit, WM_SETFONT, st.fonts.mono as WPARAM, 1);
-                    let cue = to_wide("host:port, for example play.example.com:30120");
-                    SendMessageW(st.direct_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
-                }
-                st.layout_edits();
-                st.refresh_servers();
-                0
-            }
-            WM_DPICHANGED => {
-                st.set_dpi((((wparam >> 16) & 0xFFFF) as u32).max(96));
-                apply_suggested_rect(hwnd, lparam);
-                st.layout_edits();
-                st.invalidate();
-                0
-            }
-            WM_ERASEBKGND => 1,
-            WM_CTLCOLOREDIT => {
-                let hdc = wparam as *mut core::ffi::c_void;
-                SetTextColor(hdc, COL_TEXT_PRIMARY);
-                SetBkColor(hdc, COL_BG_INSET);
-                st.edit_bg_brush as LRESULT
-            }
-            WM_COMMAND => {
-                let ctrl_id = (wparam & 0xFFFF) as i32;
-                let notify = ((wparam >> 16) & 0xFFFF) as u32;
-                let from = lparam as HWND;
-                let which = if ctrl_id == EDIT_HUB_SEARCH_ID
-                    && from == st.search_edit
-                    && !from.is_null()
-                {
-                    Some(HubControlId::EditSearch)
-                } else if ctrl_id == EDIT_HUB_DIRECT_ID && from == st.direct_edit && !from.is_null()
-                {
-                    Some(HubControlId::EditDirect)
-                } else {
-                    None
-                };
-                if let Some(which) = which {
-                    match notify {
-                        EN_CHANGE if !st.suppress_edit_change => {
-                            let len = GetWindowTextLengthW(from);
-                            let mut buf = vec![0u16; (len.max(0) as usize) + 1];
-                            let copied = GetWindowTextW(from, buf.as_mut_ptr(), buf.len() as i32);
-                            let text = String::from_utf16_lossy(&buf[..copied.max(0) as usize]);
-                            if which == HubControlId::EditSearch {
-                                st.search_query = text;
-                                st.scroll = 0;
-                                st.refresh_filtered();
-                                st.invalidate();
-                            } else {
-                                // Typing another address deselects the list row it no longer
-                                // matches.
-                                if st
-                                    .selected_endpoint
-                                    .as_deref()
-                                    .is_some_and(|s| !s.eq_ignore_ascii_case(text.trim()))
-                                {
-                                    st.selected_endpoint = None;
-                                    st.invalidate();
-                                }
-                                st.direct_addr = text;
-                            }
-                        }
-                        EN_SETFOCUS => {
-                            st.focus = Some(which);
-                            st.invalidate();
-                        }
-                        EN_KILLFOCUS => st.invalidate(),
-                        _ => {}
-                    }
-                }
-                0
-            }
-            WM_MOUSEMOVE => {
-                if !st.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&raw mut tme);
-                    st.tracking_mouse = true;
-                }
-                let (x, y) = lparam_point(lparam);
-                let hit = st.hit_test(x, y);
-                if hit != st.hovered {
-                    st.hovered = hit;
-                    st.invalidate();
-                }
-                0
-            }
-            WM_MOUSELEAVE => {
-                st.tracking_mouse = false;
-                if st.hovered.is_some() {
-                    st.hovered = None;
-                    st.invalidate();
-                }
-                0
-            }
-            WM_MOUSEWHEEL => {
-                let delta = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16);
-                let notches = (delta.abs() / 120).max(1);
-                st.scroll_by(if delta > 0 { -notches } else { notches });
-                0
-            }
-            WM_SETCURSOR => {
-                if (lparam & 0xFFFF) as u32 == HTCLIENT
-                    && st.hovered.is_some_and(HubControlId::shows_hand)
-                {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    return 1;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = lparam_point(lparam);
-                st.focus_visible = false;
-                let hit = st.hit_test(x, y);
-                if !hit.is_some_and(HubControlId::is_edit) {
-                    SetFocus(hwnd);
-                }
-                st.pressed = hit;
-                if hit.is_some() {
-                    SetCapture(hwnd);
-                }
-                st.invalidate();
-                0
-            }
-            WM_LBUTTONDBLCLK => {
-                let (x, y) = lparam_point(lparam);
-                match st.hit_test(x, y) {
-                    Some(HubControlId::RowSelect(idx)) => {
-                        if confirms_selection(
-                            &st.filtered_entries,
-                            idx,
-                            st.selected_endpoint.as_deref(),
-                        ) {
-                            st.select_row(idx);
-                            st.handle_connect_now();
-                        } else {
-                            st.select_row(idx);
-                        }
-                    }
-                    Some(id) => {
-                        // Any other control: a fast second click counts as a normal click.
-                        st.pressed = Some(id);
-                        SetCapture(hwnd);
-                        st.invalidate();
-                    }
-                    None => {}
-                }
-                0
-            }
-            WM_LBUTTONUP => {
-                let (x, y) = lparam_point(lparam);
-                let prev = st.pressed.take();
-                ReleaseCapture();
-                if let Some(id) = prev
-                    && st.hit_test(x, y) == Some(id)
-                {
-                    st.focus = Some(id);
-                    st.handle_click(id);
-                } else {
-                    st.invalidate();
-                }
-                0
-            }
-            WM_KEYDOWN => {
-                match wparam as u16 {
-                    VK_ESCAPE => {
-                        DestroyWindow(hwnd);
-                    }
-                    VK_RETURN => match st.focus {
-                        Some(id) if st.focus_visible && !id.is_edit() => st.handle_click(id),
-                        _ => st.handle_connect_now(),
-                    },
-                    VK_SPACE => {
-                        if let Some(id) = st.focus
-                            && st.focus_visible
-                            && !id.is_edit()
-                        {
-                            st.handle_click(id);
-                        }
-                    }
-                    VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
-                    VK_UP => st.move_selection(-1),
-                    VK_DOWN => st.move_selection(1),
-                    _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
-                }
-                0
-            }
-            WM_CHAR => 0,
-            WM_APP_HUB_PING => {
-                st.apply_updates();
-                0
-            }
-            WM_PAINT => {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &raw mut ps);
-                let mut rc = mk_rect(0, 0, 0, 0);
-                GetClientRect(hwnd, &raw mut rc);
-                let cw = (rc.right - rc.left).max(1);
-                let ch = (rc.bottom - rc.top).max(1);
-                let mem_dc = CreateCompatibleDC(hdc);
-                let bmp = CreateCompatibleBitmap(hdc, cw, ch);
-                let old_bmp = SelectObject(mem_dc, bmp);
-
-                st.paint(mem_dc, cw, ch);
-
-                BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
-                SelectObject(mem_dc, old_bmp);
-                DeleteObject(bmp);
-                DeleteDC(mem_dc);
-                EndPaint(hwnd, &raw const ps);
-                0
-            }
-            WM_CLOSE => {
-                DestroyWindow(hwnd);
-                0
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+/// Builds the wizard completion outcome when the updater reports no newer version was needed.
+/// Uses the full signed installed-state check so a missing/damaged file is never shown as
+/// "verified".
+fn resolve_wizard_up_to_date_outcome(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    shortcuts_created: usize,
+) -> WizardOutcome {
+    match inspect_signed_install_state(target_dir, expected_pubkey_hex) {
+        Ok(SignedInstallState::Current {
+            version,
+            asi_blake3_hex,
+        }) => WizardOutcome::Installed {
+            version,
+            blake3_short: asi_blake3_hex.chars().take(16).collect(),
+            already_up_to_date: true,
+            shortcuts_created,
+        },
+        Ok(SignedInstallState::Repairable { reason, .. })
+        | Ok(SignedInstallState::Unknown { reason }) => WizardOutcome::Failed {
+            message: format!(
+                "Installed AmericasM files failed verification: {reason}. Choose Repair to download a fresh copy."
+            ),
+        },
+        Err(err) => WizardOutcome::Failed {
+            message: format!("{err}"),
+        },
     }
 }
 
 #[cfg(test)]
-#[path = "hub/paint_tests.rs"]
-mod hub_paint_tests;
+mod gui_setup_tests {
+    use super::*;
+    use americasm_installer::{
+        ASI_FILENAME, MODS_SUBDIR, SIGNATURES_TOML_FILENAME, StagedUpdatePayload,
+        apply_verified_staged_update,
+    };
+    use americasm_proto::{PlayerIdentity, encode_ed25519_pubkey_hex, sign_asi_bytes};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_gui_setup_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn f02_wizard_up_to_date_never_shows_verified_for_missing_or_damaged_asi() {
+        let target = temp_dir("f02_gui");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let asi = b"MZ-VALID-GUI-TEST-ASI";
+        let toml = b"[signatures]\nversion = \"1.5.2\"\n";
+        let payload = StagedUpdatePayload {
+            version: "1.5.2".to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: sign_asi_bytes(asi, ASI_FILENAME, "1.5.2", &signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: Some((
+                toml.to_vec(),
+                sign_asi_bytes(toml, SIGNATURES_TOML_FILENAME, "1.5.2", &signer)
+                    .unwrap()
+                    .to_json(),
+            )),
+            setup_exe: None,
+            load_proxy: None,
+        };
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        // Remove ASI while keeping valid sidecar: must fail, never return "verified".
+        std::fs::remove_file(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap();
+        let missing = resolve_wizard_up_to_date_outcome(&target, &pubkey_hex, 0);
+        assert!(
+            matches!(missing, WizardOutcome::Failed { ref message } if message.contains(ASI_FILENAME)),
+            "missing ASI must fail with artifact name, never show 'verified'; got {missing:?}"
+        );
+
+        // Corrupt ASI while keeping valid sidecar: must fail, never report Installed.
+        std::fs::write(target.join(MODS_SUBDIR).join(ASI_FILENAME), b"TAMPERED").unwrap();
+        let damaged = resolve_wizard_up_to_date_outcome(&target, &pubkey_hex, 0);
+        assert!(
+            matches!(damaged, WizardOutcome::Failed { ref message } if message.contains(ASI_FILENAME)),
+            "damaged ASI must fail with artifact name; got {damaged:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f03_launch_check_surfaces_recovery_error_and_preserves_journal() {
+        let target = temp_dir("f03_launch_corrupt_journal");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let asi = b"MZ-VALID-LAUNCH-ASI";
+        let toml = b"[signatures]\nversion = \"1.5.2\"\n";
+        let payload = StagedUpdatePayload {
+            version: "1.5.2".to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: sign_asi_bytes(asi, ASI_FILENAME, "1.5.2", &signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: Some((
+                toml.to_vec(),
+                sign_asi_bytes(toml, SIGNATURES_TOML_FILENAME, "1.5.2", &signer)
+                    .unwrap()
+                    .to_json(),
+            )),
+            setup_exe: None,
+            load_proxy: None,
+        };
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        let journal_path = target.join(americasm_installer::UPDATE_JOURNAL_FILENAME);
+        std::fs::write(&journal_path, b"NOT-A-VALID-JOURNAL\n").unwrap();
+
+        let err = check_installed_files_before_launch(&target)
+            .expect_err("launch check must fail when journal is damaged");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("damaged") && msg.contains("preserved"),
+            "launch check must surface the specific recovery failure and preservation notice, not swallow recovery error; got: {msg}"
+        );
+        assert!(
+            journal_path.is_file(),
+            "launch check must preserve journal on recovery failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&target);
+    }
+}

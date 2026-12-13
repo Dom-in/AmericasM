@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame};
 
+use crate::player_blocks::ServerBlockRegistry;
 use crate::security::TokenBucket;
 
 /// Default sustained voice bandwidth cap per speaker (16 KB/s ≈ 128 kbps — generous for
@@ -24,11 +25,69 @@ pub enum VoiceDropReason {
     PositionUnknown,
 }
 
+/// Distinguishes a transient per-session mute from an identity-scoped operator sanction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MuteKind {
+    /// Bound to the currently connected session; cleared on disconnect or numeric ID reuse.
+    Session,
+    /// Bound to a stable player identity; survives reconnects until expiry or explicit lift.
+    OperatorSanction,
+}
+
+/// Explicit lifetime for a server-enforced voice mute or operator sanction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MuteLifetime {
+    /// Active until explicitly lifted (or until disconnect for [`MuteKind::Session`]).
+    Permanent,
+    /// Automatically expires once `now >= expires_at`.
+    Until(Instant),
+}
+
+/// Active mute metadata reported by [`VoiceRouter::active_mute_at`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveMute {
+    pub kind: MuteKind,
+    pub lifetime: MuteLifetime,
+    pub reason: String,
+}
+
+impl MuteLifetime {
+    fn is_active_at(self, now: Instant) -> bool {
+        match self {
+            MuteLifetime::Permanent => true,
+            MuteLifetime::Until(expires_at) => now < expires_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlayerSession {
+    identity_id: String,
+    session_gen: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SessionMute {
+    session_gen: u64,
+    lifetime: MuteLifetime,
+}
+
+#[derive(Clone, Debug)]
+struct OperatorSanction {
+    lifetime: MuteLifetime,
+    reason: String,
+}
+
 /// Routes encrypted [`VoiceFrame`]s strictly to listeners within 3D proximity (`Whisper` 3 m /
-/// `Normal` 12 m / `Shout` 30 m) or tuned to the matching `radio_freq`, enforcing per-player
-/// mute and byte-rate limits.
+/// `Normal` 12 m / `Shout` 30 m) or tuned to the matching `radio_freq`, enforcing per-session
+/// mutes, identity-bound operator sanctions with explicit lifetimes, per-listener mutes, and
+/// per-player byte-rate limits.
 pub struct VoiceRouter {
-    muted: HashSet<PlayerId>,
+    sessions: HashMap<PlayerId, PlayerSession>,
+    next_session_gen: u64,
+    session_muted: HashMap<PlayerId, SessionMute>,
+    identity_sanctions: HashMap<String, OperatorSanction>,
+    listener_mutes: HashMap<PlayerId, HashSet<PlayerId>>,
     radio_freqs: HashMap<PlayerId, u32>,
     rate_buckets: HashMap<PlayerId, TokenBucket>,
     max_bytes_per_sec: f64,
@@ -44,7 +103,11 @@ impl Default for VoiceRouter {
 impl VoiceRouter {
     pub fn new(max_bytes_per_sec: f64, burst_bytes: f64) -> Self {
         Self {
-            muted: HashSet::new(),
+            sessions: HashMap::new(),
+            next_session_gen: 0,
+            session_muted: HashMap::new(),
+            identity_sanctions: HashMap::new(),
+            listener_mutes: HashMap::new(),
             radio_freqs: HashMap::new(),
             rate_buckets: HashMap::new(),
             max_bytes_per_sec,
@@ -53,27 +116,157 @@ impl VoiceRouter {
     }
 
     pub fn clear(&mut self) {
-        self.muted.clear();
+        self.sessions.clear();
+        self.session_muted.clear();
+        self.identity_sanctions.clear();
+        self.listener_mutes.clear();
         self.radio_freqs.clear();
         self.rate_buckets.clear();
     }
 
-    pub fn remove_player(&mut self, id: PlayerId) {
-        self.muted.remove(&id);
+    fn clear_session_state(&mut self, id: PlayerId) {
+        self.session_muted.remove(&id);
         self.radio_freqs.remove(&id);
         self.rate_buckets.remove(&id);
+        self.listener_mutes.remove(&id);
+        self.listener_mutes.retain(|_, muted_speakers| {
+            muted_speakers.remove(&id);
+            !muted_speakers.is_empty()
+        });
     }
 
+    /// Registers a connected player's numeric `PlayerId` with its stable `identity_id`.
+    /// Clears any stale session-scoped mute, radio channel, rate bucket, and per-listener mutes
+    /// left behind by a previous occupant of `id` while preserving identity-bound operator
+    /// sanctions.
+    pub fn register_player(&mut self, id: PlayerId, identity_id: impl Into<String>) -> u64 {
+        self.clear_session_state(id);
+        self.next_session_gen = self.next_session_gen.wrapping_add(1).max(1);
+        let session_gen = self.next_session_gen;
+        self.sessions.insert(
+            id,
+            PlayerSession {
+                identity_id: identity_id.into(),
+                session_gen,
+            },
+        );
+        session_gen
+    }
+
+    /// Removes a disconnected player's session state while keeping identity-bound operator
+    /// sanctions intact for future reconnects until expiry or explicit lift.
+    pub fn remove_player(&mut self, id: PlayerId) {
+        self.sessions.remove(&id);
+        self.clear_session_state(id);
+    }
+
+    /// Sets or clears a transient session mute for `id`. Does not clear an active operator
+    /// sanction; use [`Self::clear_identity_sanction`] to lift a sanction.
     pub fn set_muted(&mut self, id: PlayerId, muted: bool) {
         if muted {
-            self.muted.insert(id);
+            self.set_session_mute(id, None);
         } else {
-            self.muted.remove(&id);
+            self.session_muted.remove(&id);
         }
     }
 
+    /// Sets a session-scoped mute for `id` with an optional explicit expiration time.
+    pub fn set_session_mute(&mut self, id: PlayerId, expires_at: Option<Instant>) {
+        let session_gen = self.sessions.get(&id).map_or(0, |s| s.session_gen);
+        let lifetime = expires_at.map_or(MuteLifetime::Permanent, MuteLifetime::Until);
+        self.session_muted.insert(
+            id,
+            SessionMute {
+                session_gen,
+                lifetime,
+            },
+        );
+    }
+
+    /// Applies an identity-bound operator sanction with an explicit lifetime and reason.
+    pub fn set_identity_sanction(
+        &mut self,
+        identity_id: impl Into<String>,
+        lifetime: MuteLifetime,
+        reason: impl Into<String>,
+    ) {
+        self.identity_sanctions.insert(
+            identity_id.into(),
+            OperatorSanction {
+                lifetime,
+                reason: reason.into(),
+            },
+        );
+    }
+
+    /// Explicitly lifts an identity-bound operator sanction.
+    pub fn clear_identity_sanction(&mut self, identity_id: &str) -> bool {
+        self.identity_sanctions.remove(identity_id).is_some()
+    }
+
+    /// Returns the active mute (operator sanction taking precedence over session mute) at `now`.
+    pub fn active_mute_at(&self, id: PlayerId, now: Instant) -> Option<ActiveMute> {
+        if let Some(session) = self.sessions.get(&id)
+            && let Some(sanction) = self.identity_sanctions.get(&session.identity_id)
+            && sanction.lifetime.is_active_at(now)
+        {
+            return Some(ActiveMute {
+                kind: MuteKind::OperatorSanction,
+                lifetime: sanction.lifetime,
+                reason: sanction.reason.clone(),
+            });
+        }
+        if let Some(sm) = self.session_muted.get(&id) {
+            let current_gen = self.sessions.get(&id).map_or(0, |s| s.session_gen);
+            if sm.session_gen == current_gen && sm.lifetime.is_active_at(now) {
+                return Some(ActiveMute {
+                    kind: MuteKind::Session,
+                    lifetime: sm.lifetime,
+                    reason: String::new(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn is_muted_at(&self, id: PlayerId, now: Instant) -> bool {
+        self.active_mute_at(id, now).is_some()
+    }
+
     pub fn is_muted(&self, id: PlayerId) -> bool {
-        self.muted.contains(&id)
+        self.is_muted_at(id, Instant::now())
+    }
+
+    /// Removes expired session mutes and operator sanctions as of `now`.
+    pub fn prune_expired_mutes(&mut self, now: Instant) {
+        self.session_muted
+            .retain(|_, sm| sm.lifetime.is_active_at(now));
+        self.identity_sanctions
+            .retain(|_, sanction| sanction.lifetime.is_active_at(now));
+    }
+
+    /// Records or clears a per-listener mute so `listener` never receives audio from `speaker`.
+    pub fn set_listener_mute(&mut self, listener: PlayerId, speaker: PlayerId, muted: bool) {
+        if listener == speaker {
+            return;
+        }
+        if muted {
+            self.listener_mutes
+                .entry(listener)
+                .or_default()
+                .insert(speaker);
+        } else if let Some(set) = self.listener_mutes.get_mut(&listener) {
+            set.remove(&speaker);
+            if set.is_empty() {
+                self.listener_mutes.remove(&listener);
+            }
+        }
+    }
+
+    pub fn is_listener_muting(&self, listener: PlayerId, speaker: PlayerId) -> bool {
+        self.listener_mutes
+            .get(&listener)
+            .is_some_and(|set| set.contains(&speaker))
     }
 
     /// Tunes a player to a radio frequency (`0` = radio off).
@@ -104,8 +297,16 @@ impl VoiceRouter {
         out: &mut Vec<PlayerId>,
     ) -> Result<(), VoiceDropReason> {
         out.clear();
-        if self.muted.contains(&speaker_id) {
+        if self.is_muted_at(speaker_id, now) {
             return Err(VoiceDropReason::Muted);
+        }
+        // Lazily drop an expired session mute for this speaker once past its lifetime.
+        if self
+            .session_muted
+            .get(&speaker_id)
+            .is_some_and(|sm| !sm.lifetime.is_active_at(now))
+        {
+            self.session_muted.remove(&speaker_id);
         }
         if frame.data.len() > MAX_VOICE_PAYLOAD_BYTES {
             return Err(VoiceDropReason::PayloadTooLarge);
@@ -127,7 +328,10 @@ impl VoiceRouter {
                 return Ok(());
             }
             for &(lid, _, _) in listeners {
-                if lid != speaker_id && self.radio_freq(lid) == frame.radio_freq {
+                if lid != speaker_id
+                    && self.radio_freq(lid) == frame.radio_freq
+                    && !self.is_listener_muting(lid, speaker_id)
+                {
                     out.push(lid);
                 }
             }
@@ -141,7 +345,10 @@ impl VoiceRouter {
         let max_dist = frame.range.max_distance_m();
         let max_dist_sq = max_dist * max_dist;
         for &(lid, lpos_opt, l_bucket) in listeners {
-            if lid == speaker_id || l_bucket != speaker_bucket {
+            if lid == speaker_id
+                || l_bucket != speaker_bucket
+                || self.is_listener_muting(lid, speaker_id)
+            {
                 continue;
             }
             let Some(lpos) = lpos_opt else {
@@ -156,6 +363,57 @@ impl VoiceRouter {
             }
         }
         Ok(())
+    }
+
+    /// Bucket-aware voice recipient routing with integrated F06 personal voice-block suppression
+    /// (`M2-F06-01..04`).
+    ///
+    /// Computes proximity or radio recipients into `out`, then filters out any listener who has
+    /// `speaker_id` voice-blocked in `blocks` in O(1) per recipient with zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_recipients_in_bucket_filtered_into(
+        &mut self,
+        speaker_id: PlayerId,
+        speaker_pos: Option<[f32; 3]>,
+        speaker_bucket: u32,
+        frame: &VoiceFrame,
+        listeners: &[(PlayerId, Option<[f32; 3]>, u32)],
+        now: Instant,
+        blocks: Option<&ServerBlockRegistry>,
+        out: &mut Vec<PlayerId>,
+    ) -> Result<(), VoiceDropReason> {
+        self.route_recipients_in_bucket_into(
+            speaker_id,
+            speaker_pos,
+            speaker_bucket,
+            frame,
+            listeners,
+            now,
+            out,
+        )?;
+        if let Some(registry) = blocks {
+            registry.filter_voice_recipients(speaker_id, out);
+        }
+        Ok(())
+    }
+
+    /// Computes authorized recipient `PlayerId`s for `frame` with optional F06 voice-block
+    /// suppression (all players assumed in default routing bucket `0`).
+    pub fn route_recipients_filtered(
+        &mut self,
+        speaker_id: PlayerId,
+        speaker_pos: Option<[f32; 3]>,
+        frame: &VoiceFrame,
+        listeners: &[(PlayerId, Option<[f32; 3]>)],
+        now: Instant,
+        blocks: Option<&ServerBlockRegistry>,
+    ) -> Result<Vec<PlayerId>, VoiceDropReason> {
+        let mut out = Vec::new();
+        self.route_recipients_into(speaker_id, speaker_pos, frame, listeners, now, &mut out)?;
+        if let Some(registry) = blocks {
+            registry.filter_voice_recipients(speaker_id, &mut out);
+        }
+        Ok(out)
     }
 
     /// Computes authorized recipient `PlayerId`s for `frame` into `out` (clearing `out` first)
@@ -268,6 +526,319 @@ mod tests {
         assert_eq!(
             router.route_recipients(PlayerId(1), Some([0.0; 3]), &big, &listeners, now),
             Err(VoiceDropReason::RateLimited)
+        );
+    }
+
+    #[test]
+    fn suppresses_blocked_listeners_on_proximity_and_radio_voice() {
+        use americasm_proto::{BlockChannels, PlayerIdentity, ServerBlockSecret};
+
+        let mut router = VoiceRouter::default();
+        let now = Instant::now();
+        let server_pk = [0x42u8; 32];
+        let secret = ServerBlockSecret::generate().expect("csprng secret");
+        let mut blocks = ServerBlockRegistry::new(&server_pk, secret);
+
+        let speaker = PlayerIdentity::generate().unwrap();
+        let blocked_voice = PlayerIdentity::generate().unwrap();
+        let blocked_text_only = PlayerIdentity::generate().unwrap();
+        let unblocked = PlayerIdentity::generate().unwrap();
+        let speaker_id = speaker.id().clone();
+        let blocked_voice_id = blocked_voice.id().clone();
+        let blocked_text_only_id = blocked_text_only.id().clone();
+        let unblocked_id = unblocked.id().clone();
+
+        let speaker_opaque = blocks
+            .on_player_joined(PlayerId(1), speaker_id, "Speaker")
+            .unwrap();
+        blocks
+            .on_player_joined(PlayerId(2), blocked_voice_id.clone(), "VoiceBlocker")
+            .unwrap();
+        blocks
+            .on_player_joined(PlayerId(3), blocked_text_only_id.clone(), "TextOnlyBlocker")
+            .unwrap();
+        blocks
+            .on_player_joined(PlayerId(4), unblocked_id, "Unblocked")
+            .unwrap();
+
+        blocks
+            .set_block_for_identity(
+                &blocked_voice_id,
+                speaker_opaque,
+                BlockChannels::VOICE,
+                "Speaker",
+                100,
+            )
+            .unwrap();
+        blocks
+            .set_block_for_identity(
+                &blocked_text_only_id,
+                speaker_opaque,
+                BlockChannels::TEXT,
+                "Speaker",
+                100,
+            )
+            .unwrap();
+
+        let listeners = [
+            (PlayerId(1), Some([0.0, 0.0, 0.0]), 0),
+            (PlayerId(2), Some([2.0, 0.0, 0.0]), 0),
+            (PlayerId(3), Some([3.0, 0.0, 0.0]), 0),
+            (PlayerId(4), Some([4.0, 0.0, 0.0]), 0),
+        ];
+        let prox = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![7; 64],
+        };
+        let mut out = Vec::new();
+        router
+            .route_recipients_in_bucket_filtered_into(
+                PlayerId(1),
+                Some([0.0; 3]),
+                0,
+                &prox,
+                &listeners,
+                now,
+                Some(&blocks),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, vec![PlayerId(3), PlayerId(4)]);
+
+        // Radio channel also suppresses voice-blocked listener (PlayerId(2)) even across buckets!
+        router.set_radio_freq(PlayerId(1), 911);
+        router.set_radio_freq(PlayerId(2), 911);
+        router.set_radio_freq(PlayerId(4), 911);
+        let radio = VoiceFrame {
+            radio_freq: 911,
+            ..prox
+        };
+        router
+            .route_recipients_in_bucket_filtered_into(
+                PlayerId(1),
+                Some([0.0; 3]),
+                0,
+                &radio,
+                &listeners,
+                now,
+                Some(&blocks),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, vec![PlayerId(4)]);
+    }
+
+    #[test]
+    fn v06_numeric_id_reuse_by_different_identity_does_not_inherit_session_mute() {
+        let mut router = VoiceRouter::new(10_000.0, 5_000.0);
+        let now = Instant::now();
+        let frame = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![7; 64],
+        };
+        let listeners = [
+            (PlayerId(1), Some([0.0, 0.0, 0.0])),
+            (PlayerId(2), Some([2.0, 0.0, 0.0])),
+        ];
+
+        router.register_player(PlayerId(1), "cta:alice");
+        router.register_player(PlayerId(2), "cta:listener");
+        router.set_muted(PlayerId(1), true);
+        assert_eq!(
+            router.route_recipients(PlayerId(1), Some([0.0; 3]), &frame, &listeners, now),
+            Err(VoiceDropReason::Muted)
+        );
+
+        // Numeric PlayerId(1) is reused by a different identity (e.g. rapid reconnect / slot reuse):
+        // must NEVER accidentally inherit Alice's session mute.
+        router.register_player(PlayerId(1), "cta:bob");
+        assert!(
+            !router.is_muted_at(PlayerId(1), now),
+            "different identity reusing numeric PlayerId(1) must not inherit previous session mute"
+        );
+        assert_eq!(
+            router.route_recipients(PlayerId(1), Some([0.0; 3]), &frame, &listeners, now),
+            Ok(vec![PlayerId(2)])
+        );
+    }
+
+    #[test]
+    fn v06_operator_sanction_survives_reconnect_and_expires_on_lifetime() {
+        use std::time::Duration;
+
+        let mut router = VoiceRouter::new(10_000.0, 5_000.0);
+        let t0 = Instant::now();
+        let expires = t0 + Duration::from_secs(60);
+        let frame_for = |speaker| VoiceFrame {
+            speaker_id: speaker,
+            seq: 1,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![7; 64],
+        };
+
+        router.register_player(PlayerId(1), "cta:troll");
+        router.register_player(PlayerId(2), "cta:listener");
+        router.set_identity_sanction("cta:troll", MuteLifetime::Until(expires), "mic spam");
+
+        // Troll is muted with OperatorSanction kind.
+        let active = router
+            .active_mute_at(PlayerId(1), t0 + Duration::from_secs(5))
+            .expect("operator sanction must mute registered troll");
+        assert_eq!(active.kind, MuteKind::OperatorSanction);
+        assert_eq!(active.lifetime, MuteLifetime::Until(expires));
+
+        // Troll disconnects; innocent Alice reuses PlayerId(1) -> Alice is NOT muted.
+        router.remove_player(PlayerId(1));
+        router.register_player(PlayerId(1), "cta:alice");
+        assert!(!router.is_muted_at(PlayerId(1), t0 + Duration::from_secs(10)));
+
+        // Troll reconnects under a new numeric PlayerId(7) -> STILL sanctioned!
+        router.register_player(PlayerId(7), "cta:troll");
+        let listeners = [
+            (PlayerId(7), Some([0.0, 0.0, 0.0])),
+            (PlayerId(2), Some([2.0, 0.0, 0.0])),
+        ];
+        assert_eq!(
+            router.route_recipients(
+                PlayerId(7),
+                Some([0.0; 3]),
+                &frame_for(PlayerId(7)),
+                &listeners,
+                t0 + Duration::from_secs(20),
+            ),
+            Err(VoiceDropReason::Muted)
+        );
+
+        // Session unmute (`set_muted(false)`) must NOT wipe an active operator sanction.
+        router.set_muted(PlayerId(7), false);
+        assert!(router.is_muted_at(PlayerId(7), t0 + Duration::from_secs(30)));
+
+        // Once the explicit sanction lifetime expires, Troll can speak again automatically.
+        assert_eq!(
+            router.route_recipients(
+                PlayerId(7),
+                Some([0.0; 3]),
+                &frame_for(PlayerId(7)),
+                &listeners,
+                expires + Duration::from_secs(1),
+            ),
+            Ok(vec![PlayerId(2)])
+        );
+    }
+
+    #[test]
+    fn v06_session_mute_with_explicit_lifetime_expires_automatically() {
+        use std::time::Duration;
+
+        let mut router = VoiceRouter::new(10_000.0, 5_000.0);
+        let t0 = Instant::now();
+        let expires = t0 + Duration::from_secs(10);
+        let frame = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![7; 64],
+        };
+        let listeners = [
+            (PlayerId(1), Some([0.0, 0.0, 0.0])),
+            (PlayerId(2), Some([2.0, 0.0, 0.0])),
+        ];
+
+        router.register_player(PlayerId(1), "cta:alice");
+        router.set_session_mute(PlayerId(1), Some(expires));
+        assert_eq!(
+            router.route_recipients(
+                PlayerId(1),
+                Some([0.0; 3]),
+                &frame,
+                &listeners,
+                t0 + Duration::from_secs(5),
+            ),
+            Err(VoiceDropReason::Muted)
+        );
+        assert_eq!(
+            router.route_recipients(
+                PlayerId(1),
+                Some([0.0; 3]),
+                &frame,
+                &listeners,
+                expires + Duration::from_secs(1),
+            ),
+            Ok(vec![PlayerId(2)])
+        );
+    }
+
+    #[test]
+    fn v06_per_listener_mute_blocks_audio_to_muting_listener_and_clears_on_id_reuse() {
+        let mut router = VoiceRouter::new(10_000.0, 5_000.0);
+        let now = Instant::now();
+        let prox_frame = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![7; 64],
+        };
+        let radio_frame = VoiceFrame {
+            radio_freq: 911,
+            ..prox_frame.clone()
+        };
+        let listeners = [
+            (PlayerId(1), Some([0.0, 0.0, 0.0])),
+            (PlayerId(2), Some([2.0, 0.0, 0.0])),
+            (PlayerId(3), Some([3.0, 0.0, 0.0])),
+        ];
+
+        router.register_player(PlayerId(1), "cta:speaker");
+        router.register_player(PlayerId(2), "cta:muting_listener");
+        router.register_player(PlayerId(3), "cta:other_listener");
+        router.set_radio_freq(PlayerId(1), 911);
+        router.set_radio_freq(PlayerId(2), 911);
+        router.set_radio_freq(PlayerId(3), 911);
+
+        // Listener 2 mutes Speaker 1 -> Speaker 1 reaches Listener 3 only (both proximity & radio).
+        router.set_listener_mute(PlayerId(2), PlayerId(1), true);
+        assert!(router.is_listener_muting(PlayerId(2), PlayerId(1)));
+        assert_eq!(
+            router.route_recipients(PlayerId(1), Some([0.0; 3]), &prox_frame, &listeners, now),
+            Ok(vec![PlayerId(3)])
+        );
+        assert_eq!(
+            router.route_recipients(PlayerId(1), Some([0.0; 3]), &radio_frame, &listeners, now),
+            Ok(vec![PlayerId(3)])
+        );
+
+        // Speaker 1 disconnects and a new identity reuses PlayerId(1) -> Listener 2's stale mute
+        // must NOT carry over to the new occupant!
+        router.remove_player(PlayerId(1));
+        router.register_player(PlayerId(1), "cta:new_player");
+        assert!(!router.is_listener_muting(PlayerId(2), PlayerId(1)));
+        assert_eq!(
+            router.route_recipients(PlayerId(1), Some([0.0; 3]), &prox_frame, &listeners, now),
+            Ok(vec![PlayerId(2), PlayerId(3)])
         );
     }
 }

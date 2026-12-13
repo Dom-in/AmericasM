@@ -1,0 +1,30 @@
+# Explicit custom resource pack override for deploy/docker/docker-compose.yml
+# Mounts a user-supplied host resource directory at /opt/americasm/custom-resources (read-only)
+# without ever masking the image's bundled /opt/americasm/resources pack.
+#
+# Usage:
+#   CUSTOM_RESOURCES_DIR=/path/to/my-resources docker compose \
+#     -f docker-compose.yml -f docker-compose.custom-resources.yml up -d
+
+services:
+  americasm-server:
+    command:
+      - "--config"
+      - "/data/server.toml"
+      - "--bind"
+      - "0.0.0.0:30120"
+      - "--name"
+      - "${SERVER_NAME:-AmericasM Dedicated Server}"
+      - "--max-players"
+      - "${MAX_PLAYERS:-64}"
+      - "--tick-rate"
+      - "${TICK_RATE:-25}"
+      - "--asset-http-bind"
+      - "0.0.0.0:${ASSET_PORT:-30122}"
+      - "--web-panel-bind"
+      - "0.0.0.0:${WEBPANEL_PORT:-40120}"
+      - "--resources-dir"
+      - "/opt/americasm/custom-resources"
+      - "--non-interactive"
+    volumes:
+      - "${CUSTOM_RESOURCES_DIR:?set CUSTOM_RESOURCES_DIR to a host directory containing your resource pack}:/opt/americasm/custom-resources:ro"

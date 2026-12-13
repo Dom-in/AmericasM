@@ -652,6 +652,8 @@ pub struct SaveFreeBootMachine {
     stream_focus_requested: bool,
     /// When `StreamWorld` first saw the session started.
     session_seen_at: Option<Instant>,
+    /// A session restart must earn the full settle delay again, even after Ready.
+    session_stable_since: Option<Instant>,
     /// When `StreamWorld` enabled world streaming.
     stream_enabled_at: Option<Instant>,
     last_stream_pump_at: Option<Instant>,
@@ -679,6 +681,7 @@ impl SaveFreeBootMachine {
             default_spawn_written: false,
             stream_focus_requested: false,
             session_seen_at: None,
+            session_stable_since: None,
             stream_enabled_at: None,
             last_stream_pump_at: None,
             dismiss_ticks: 0,
@@ -696,6 +699,62 @@ impl SaveFreeBootMachine {
 
     pub fn spawn_pos(&self) -> [f32; 3] {
         self.spawn_pos
+    }
+
+    /// Timestamp when the common session-settle gate first observed `is_session_started() == true`.
+    pub fn first_session_seen_at(&self) -> Option<Instant> {
+        self.session_seen_at
+    }
+
+    /// Timestamp when the common session-settle gate first invoked `enable_world_streaming()`.
+    pub fn first_stream_enabled_at(&self) -> Option<Instant> {
+        self.stream_enabled_at
+    }
+
+    /// Common AMD session-settle gate shared across every boot phase and post-`Ready` wakeups.
+    ///
+    /// Never calls `ops.enable_world_streaming()` until `ops.is_session_started()` has been true
+    /// for at least [`STREAM_ENABLE_SETTLE`], recording both the first observed session tick and
+    /// the first enable tick for diagnostics.
+    pub fn poll_world_streaming<O: BootEngineOps>(&mut self, ops: &mut O, now: Instant) -> bool {
+        self.try_enable_world_streaming(ops, now)
+    }
+
+    fn try_enable_world_streaming<O: BootEngineOps>(&mut self, ops: &mut O, now: Instant) -> bool {
+        if !ops.is_session_started() {
+            self.session_stable_since = None;
+            return false;
+        }
+        let first_seen = self.session_seen_at.is_none();
+        self.session_seen_at.get_or_insert(now);
+        let seen = *self.session_stable_since.get_or_insert(now);
+        if first_seen {
+            crate::diag_log::log(
+                "savefree_boot_session_seen",
+                &format!(
+                    "phase={} settle_ms={}",
+                    self.phase.as_str(),
+                    STREAM_ENABLE_SETTLE.as_millis()
+                ),
+            );
+        }
+        let since_seen = now.saturating_duration_since(seen);
+        if since_seen < STREAM_ENABLE_SETTLE {
+            return false;
+        }
+        let ok = ops.enable_world_streaming();
+        if self.stream_enabled_at.is_none() {
+            self.stream_enabled_at = Some(now);
+            crate::diag_log::log(
+                "savefree_boot_stream_enabled",
+                &format!(
+                    "phase={} after_session_ms={} ok={ok}",
+                    self.phase.as_str(),
+                    since_seen.as_millis()
+                ),
+            );
+        }
+        ok
     }
 
     /// Updates target spawn coordinates if the machine has not yet spawned/teleported the player.
@@ -742,6 +801,7 @@ impl SaveFreeBootMachine {
                 if session_started || local_ped != 0 {
                     self.stream_focus_requested = false;
                     self.session_seen_at = None;
+                    self.session_stable_since = None;
                     self.stream_enabled_at = None;
                     self.last_stream_pump_at = None;
                     self.transition(
@@ -753,16 +813,10 @@ impl SaveFreeBootMachine {
             }
             BootPhase::StreamWorld => {
                 // Enable RAGE9 world streaming (`fn_enable_world_streaming` -> `g_world_streaming_enabled = 1`)
-                // [`STREAM_ENABLE_SETTLE`] after `CGame::InitSession` finishes (`is_session_started()`),
-                // unlocking `CStreaming`, `CBoxStreamer` collision, `CPopulation`, and `CRenderPhaseGBuf`
-                // 3D geometry.
-                if ops.is_session_started() {
-                    let seen = *self.session_seen_at.get_or_insert(now);
-                    if now.saturating_duration_since(seen) >= STREAM_ENABLE_SETTLE {
-                        let _ = ops.enable_world_streaming();
-                        self.stream_enabled_at.get_or_insert(now);
-                    }
-                }
+                // strictly through the common [`STREAM_ENABLE_SETTLE`] gate after `CGame::InitSession`
+                // finishes (`is_session_started()`), unlocking `CStreaming`, `CBoxStreamer` collision,
+                // `CPopulation`, and `CRenderPhaseGBuf` 3D geometry.
+                let _ = self.try_enable_world_streaming(ops, now);
                 if !self.stream_focus_requested {
                     self.stream_focus_requested = true;
                     let _ = ops.set_focus_pos_and_vel(self.spawn_pos, [0.0; 3]);
@@ -790,11 +844,20 @@ impl SaveFreeBootMachine {
                     Some(t) => now.saturating_duration_since(t) >= STREAM_WORLD_TIMEOUT,
                     None => elapsed >= STREAM_WORLD_TIMEOUT + STREAM_ENABLE_SETTLE,
                 };
-                let done = match col_status {
-                    Some(true) => true,
-                    Some(false) => timed_out,
-                    // If collision query AOB is absent, advance cleanly after a single pump.
-                    None => true,
+                // Never let fast (`Some(true)`) or unknown (`None`) collision advance out of
+                // `StreamWorld` before a started session has cleared the settle gate.
+                let waiting_for_settle =
+                    self.session_seen_at.is_some() && self.stream_enabled_at.is_none();
+                let done = if waiting_for_settle {
+                    timed_out
+                } else {
+                    match col_status {
+                        Some(true) => true,
+                        Some(false) => timed_out,
+                        // If collision query AOB is absent, advance cleanly after a single pump
+                        // once any started session has satisfied the settle gate.
+                        None => true,
+                    }
                 };
                 if done {
                     self.transition(
@@ -808,6 +871,7 @@ impl SaveFreeBootMachine {
                 }
             }
             BootPhase::EnsureLocalPlayer => {
+                let _ = self.try_enable_world_streaming(ops, now);
                 let mut local_ped = ops.read_local_player();
                 let created = if local_ped == 0 {
                     local_ped = ops.create_local_player(self.spawn_pos, self.ped_model);
@@ -840,6 +904,7 @@ impl SaveFreeBootMachine {
                 );
             }
             BootPhase::DismissLoadingScreen => {
+                let _ = self.try_enable_world_streaming(ops, now);
                 let ctx = ops.loading_screen_context();
                 if ctx == 0 {
                     crate::diag_log::log(
@@ -885,7 +950,7 @@ impl SaveFreeBootMachine {
                 }
             }
             BootPhase::FadeIn => {
-                let _ = ops.enable_world_streaming();
+                let _ = self.try_enable_world_streaming(ops, now);
                 let l0 = ops.cam_fade_in_layer0(CAM_FADE_IN_DURATION_MS);
                 let l2 = ops.cam_fade_in_layer2(CAM_FADE_IN_DURATION_MS, CAM_FADE_BLACK_ARGB);
                 let render_unlocked = ops.unlock_world_render();
@@ -903,7 +968,9 @@ impl SaveFreeBootMachine {
                     &format!("total_ms={total_ms} cleared_pause={cleared_pause} render_unlocked={render_unlocked}"),
                 );
             }
-            BootPhase::Ready => {}
+            BootPhase::Ready => {
+                let _ = self.try_enable_world_streaming(ops, now);
+            }
         }
         self.phase
     }
@@ -1340,5 +1407,285 @@ impl BootEngineOps for EngineBootOps<'_> {
             }
         }
         cleared
+    }
+}
+
+#[cfg(test)]
+mod u04_session_settle_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct StubBootOps {
+        session_started: bool,
+        local_player: usize,
+        collision_loaded: Option<bool>,
+        loading_ctx: u32,
+        streaming_enabled_calls: Vec<usize>,
+        current_step: usize,
+    }
+
+    impl BootEngineOps for StubBootOps {
+        fn write_default_spawn_pos(&mut self, _pos: [f32; 3]) -> bool {
+            true
+        }
+        fn is_session_started(&self) -> bool {
+            self.session_started
+        }
+        fn read_local_player(&self) -> usize {
+            self.local_player
+        }
+        fn has_collision_loaded_around(&self, _pos: [f32; 3], _radius: f32) -> Option<bool> {
+            self.collision_loaded
+        }
+        fn create_local_player(&mut self, _pos: [f32; 3], _model_hash: u64) -> usize {
+            self.local_player = 0x2000_1000;
+            self.local_player
+        }
+        fn loading_screen_context(&self) -> u32 {
+            self.loading_ctx
+        }
+        fn set_focus_pos_and_vel(&mut self, _pos: [f32; 3], _vel: [f32; 3]) -> bool {
+            true
+        }
+        fn request_collision_at_coord(
+            &mut self,
+            _pos: [f32; 3],
+            _radius: f32,
+            _req_type: u32,
+            _immediate: bool,
+        ) -> bool {
+            true
+        }
+        fn load_all_requested_objects(&mut self) -> bool {
+            true
+        }
+        fn find_ground_z(&self, _x: f32, _y: f32) -> Option<f32> {
+            None
+        }
+        fn teleport_ped(&mut self, _ped: usize, _pos: [f32; 3]) -> bool {
+            true
+        }
+        fn unfreeze_physics(&mut self, _ped: usize) -> bool {
+            true
+        }
+        fn clear_focus(&mut self) -> bool {
+            true
+        }
+        fn loading_screen_shutdown_native(&mut self) -> bool {
+            true
+        }
+        fn loading_screen_shutdown_force(&mut self, _mode: u32) -> bool {
+            self.loading_ctx = 0;
+            true
+        }
+        fn cam_fade_in_layer0(&mut self, _duration_ms: u32) -> bool {
+            true
+        }
+        fn cam_fade_in_layer2(&mut self, _duration_ms: u32, _argb_color: u32) -> bool {
+            true
+        }
+        fn clear_stuck_pause_flags(&mut self) -> u32 {
+            0
+        }
+        fn enable_world_streaming(&mut self) -> bool {
+            self.streaming_enabled_calls.push(self.current_step);
+            true
+        }
+    }
+
+    #[test]
+    fn u04_fast_collision_cannot_bypass_session_settle_or_enable_in_fadein() {
+        let t0 = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, t0);
+        let mut ops = StubBootOps {
+            session_started: true,
+            local_player: 0x2000_1000,
+            collision_loaded: Some(true),
+            loading_ctx: 0,
+            ..StubBootOps::default()
+        };
+
+        // WaitSession -> StreamWorld
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::StreamWorld);
+
+        // First StreamWorld tick observes session at t0 + 16ms.
+        let t_seen = t0 + Duration::from_millis(16);
+        for ms in [16u64, 32, 64, 200, 500, 999] {
+            ops.current_step += 1;
+            let _ = bm.step(&mut ops, t_seen + Duration::from_millis(ms - 16));
+            assert!(
+                ops.streaming_enabled_calls.is_empty(),
+                "enable_world_streaming fired early at +{ms}ms with fast collision"
+            );
+        }
+
+        // At t_seen + STREAM_ENABLE_SETTLE, streaming enables and boot finishes cleanly.
+        let t_ok = t_seen + STREAM_ENABLE_SETTLE;
+        ops.current_step += 1;
+        let _ = bm.step(&mut ops, t_ok);
+        assert_eq!(ops.streaming_enabled_calls.len(), 1);
+    }
+
+    #[test]
+    fn u04_unknown_collision_cannot_bypass_session_settle() {
+        let t0 = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, t0);
+        let mut ops = StubBootOps {
+            session_started: true,
+            local_player: 0x2000_1000,
+            collision_loaded: None,
+            loading_ctx: 0,
+            ..StubBootOps::default()
+        };
+
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::StreamWorld);
+        let t_seen = t0 + Duration::from_millis(20);
+        for delta_ms in [0u64, 16, 250, 999] {
+            ops.current_step += 1;
+            let _ = bm.step(&mut ops, t_seen + Duration::from_millis(delta_ms));
+            assert!(
+                ops.streaming_enabled_calls.is_empty(),
+                "enable_world_streaming fired early at +{delta_ms}ms with unknown collision"
+            );
+        }
+
+        ops.current_step += 1;
+        let _ = bm.step(&mut ops, t_seen + STREAM_ENABLE_SETTLE);
+        assert_eq!(ops.streaming_enabled_calls.len(), 1);
+    }
+
+    #[test]
+    fn u04_late_session_start_after_ready_still_enforces_settle_gate() {
+        let t0 = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, t0);
+        let mut ops = StubBootOps {
+            session_started: false,
+            local_player: 0x2000_1000,
+            collision_loaded: Some(true),
+            loading_ctx: 0,
+            ..StubBootOps::default()
+        };
+
+        // Reach Ready while session_started == false (e.g. local_ped existed early).
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::StreamWorld);
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::EnsureLocalPlayer);
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::DismissLoadingScreen);
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::FadeIn);
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::Ready);
+        assert!(
+            ops.streaming_enabled_calls.is_empty(),
+            "FadeIn must not enable world streaming when session has not started"
+        );
+
+        // Session finally starts after Ready: must still wait STREAM_ENABLE_SETTLE.
+        let t_late = t0 + Duration::from_secs(2);
+        ops.session_started = true;
+        assert_eq!(bm.step(&mut ops, t_late), BootPhase::Ready);
+        assert!(ops.streaming_enabled_calls.is_empty());
+        assert_eq!(
+            bm.step(&mut ops, t_late + STREAM_ENABLE_SETTLE - Duration::from_millis(1)),
+            BootPhase::Ready
+        );
+        assert!(ops.streaming_enabled_calls.is_empty());
+
+        assert_eq!(bm.step(&mut ops, t_late + STREAM_ENABLE_SETTLE), BootPhase::Ready);
+        assert_eq!(ops.streaming_enabled_calls.len(), 1);
+    }
+
+    #[test]
+    fn ready_requires_a_continuous_session_after_a_restart() {
+        let start = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, start);
+        bm.phase = BootPhase::Ready;
+        let mut ops = StubBootOps {
+            session_started: true,
+            ..StubBootOps::default()
+        };
+        bm.poll_world_streaming(&mut ops, start);
+        ops.session_started = false;
+        bm.poll_world_streaming(&mut ops, start + STREAM_ENABLE_SETTLE / 2);
+        ops.session_started = true;
+        let resumed = start + STREAM_ENABLE_SETTLE;
+        bm.poll_world_streaming(&mut ops, resumed);
+        assert!(ops.streaming_enabled_calls.is_empty());
+        bm.poll_world_streaming(&mut ops, resumed + STREAM_ENABLE_SETTLE);
+        assert_eq!(ops.streaming_enabled_calls.len(), 1);
+    }
+
+    #[test]
+    fn u04_delayed_session_during_stream_world_waits_full_settle() {
+        let t0 = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, t0);
+        let mut ops = StubBootOps {
+            session_started: false,
+            local_player: 0x2000_1000,
+            collision_loaded: Some(false),
+            loading_ctx: 0,
+            ..StubBootOps::default()
+        };
+
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::StreamWorld);
+        assert_eq!(
+            bm.step(&mut ops, t0 + Duration::from_millis(200)),
+            BootPhase::StreamWorld
+        );
+        assert!(ops.streaming_enabled_calls.is_empty());
+
+        // Session starts at +400ms; collision becomes ready at +500ms.
+        let t_seen = t0 + Duration::from_millis(400);
+        ops.session_started = true;
+        assert_eq!(bm.step(&mut ops, t_seen), BootPhase::StreamWorld);
+        ops.collision_loaded = Some(true);
+        assert_eq!(
+            bm.step(&mut ops, t_seen + Duration::from_millis(100)),
+            BootPhase::StreamWorld
+        );
+        assert_eq!(
+            bm.step(&mut ops, t_seen + STREAM_ENABLE_SETTLE - Duration::from_millis(1)),
+            BootPhase::StreamWorld
+        );
+        assert!(ops.streaming_enabled_calls.is_empty());
+
+        // At t_seen + STREAM_ENABLE_SETTLE, streaming enables and collision_loaded=true lets StreamWorld finish.
+        assert_eq!(
+            bm.step(&mut ops, t_seen + STREAM_ENABLE_SETTLE),
+            BootPhase::EnsureLocalPlayer
+        );
+        assert_eq!(ops.streaming_enabled_calls.len(), 1);
+        assert_eq!(bm.first_session_seen_at(), Some(t_seen));
+        assert_eq!(
+            bm.first_stream_enabled_at(),
+            Some(t_seen + STREAM_ENABLE_SETTLE)
+        );
+    }
+
+    #[test]
+    fn u04_bounded_timeout_preserved_when_session_drops_mid_settle() {
+        let t0 = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, t0);
+        let mut ops = StubBootOps {
+            session_started: true,
+            local_player: 0x2000_1000,
+            collision_loaded: Some(true),
+            loading_ctx: 0,
+            ..StubBootOps::default()
+        };
+
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::StreamWorld);
+        assert_eq!(bm.step(&mut ops, t0 + Duration::from_millis(10)), BootPhase::StreamWorld);
+        assert!(bm.first_session_seen_at().is_some());
+        assert!(ops.streaming_enabled_calls.is_empty());
+
+        // Session stops reporting started before settle completes: streaming must stay off,
+        // yet StreamWorld must still exit cleanly at the bounded timeout.
+        ops.session_started = false;
+        let t_end = t0 + STREAM_WORLD_TIMEOUT + STREAM_ENABLE_SETTLE;
+        assert_eq!(
+            bm.step(&mut ops, t_end - Duration::from_millis(1)),
+            BootPhase::StreamWorld
+        );
+        assert_eq!(bm.step(&mut ops, t_end), BootPhase::EnsureLocalPlayer);
+        assert!(ops.streaming_enabled_calls.is_empty());
+        assert!(bm.first_stream_enabled_at().is_none());
     }
 }

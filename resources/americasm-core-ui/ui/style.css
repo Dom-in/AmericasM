@@ -43,6 +43,8 @@
   --status-danger: #D94444;
   --radius-sm: 4px;
   --radius-md: 6px;
+  --ui-text-scale: 1;
+  --ui-safe-inset: 0px;
 }
 
 * {
@@ -60,7 +62,7 @@ body {
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-text-scale));
   line-height: 1.4;
 }
 
@@ -297,6 +299,16 @@ body {
   background-color: var(--bg-surface-hover);
 }
 
+.btn-danger-flat {
+  background-color: var(--status-danger);
+  border-color: var(--status-danger);
+  color: var(--text-primary);
+}
+
+.btn-danger-flat:hover {
+  border-color: var(--text-primary);
+}
+
 .btn-block {
   width: 100%;
   padding: 10px;
@@ -331,7 +343,8 @@ body {
   position: fixed;
   top: 24px;
   left: 24px;
-  width: min(440px, 42vw);
+  width: min(440px, 42vw, calc(100vw - 48px));
+  max-width: calc(100vw - 48px);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -344,9 +357,25 @@ body {
   padding: 10px 12px;
   max-height: 220px;
   overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.chat-line {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.chat-body {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .chat-form {
@@ -495,4 +524,40 @@ body {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.chat-dock {
+  top: calc(24px + var(--ui-safe-inset));
+  left: calc(24px + var(--ui-safe-inset));
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+[data-high-contrast="true"] {
+  --border: #8FA8C8;
+  --text-secondary: #C2D0E3;
+  --text-muted: #AFC2D8;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border: #8FA8C8;
+    --text-secondary: #C2D0E3;
+    --text-muted: #AFC2D8;
+  }
+}
+
+[data-reduced-motion="true"] * {
+  transition: none !important;
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
 }

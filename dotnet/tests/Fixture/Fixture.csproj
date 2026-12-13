@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A C# resource the Rust tests (crates/americasm-script-cs) load. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../AmericasM.Runtime/AmericasM.Runtime.csproj" Private="false" />
+    <ProjectReference Include="../FixtureLib/FixtureLib.csproj" />
+  </ItemGroup>
+
+</Project>

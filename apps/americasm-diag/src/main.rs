@@ -30,9 +30,9 @@ enum Command {
         out: PathBuf,
     },
     /// Analyzes crash logs, flight-recorder JSONL sessions, audit logs, and SQLite WALs
-    /// and prints a Red-Flag Health Summary (exit 0 = healthy, exit 2 = red flags found).
+    /// and prints a health summary (exit 0 = healthy, 1 = input error, 2 = red flags or insufficient evidence).
     Analyze {
-        /// Runtime directory to inspect.
+        /// Runtime or profile root containing data-mp/ or logs/americasm.log.
         #[arg(long)]
         runtime_dir: PathBuf,
         /// Emit machine-readable JSON instead of plain-text summary.

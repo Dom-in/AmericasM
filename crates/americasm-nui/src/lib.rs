@@ -12,8 +12,9 @@ pub mod platform;
 pub mod proton_fallback;
 pub mod security;
 pub mod webview2;
+pub mod workbench;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,6 +177,8 @@ pub struct NuiManager {
     rp_policy: RpUiPolicyState,
     active_url: Option<String>,
     mounted_frames: BTreeMap<String, MountedNuiFrame>,
+    /// Mounted resource frames hidden under active F07 Streamer Privacy Mode.
+    hidden_frames: BTreeSet<String>,
     /// Keyed by (owning resource or `None` for host, callback name).
     callbacks: HashMap<(Option<String>, String), NuiCallbackFn>,
     outbound_messages: VecDeque<String>,
@@ -253,6 +256,7 @@ impl NuiManager {
             rp_policy: RpUiPolicyState::default(),
             active_url: None,
             mounted_frames: BTreeMap::new(),
+            hidden_frames: BTreeSet::new(),
             callbacks: HashMap::new(),
             outbound_messages: VecDeque::with_capacity(64),
             outbound_resource_messages: VecDeque::with_capacity(64),
@@ -299,12 +303,19 @@ impl NuiManager {
                 self.surface.parent_hwnd = parent_hwnd;
                 self.last_attach_detail = bridge.backend_description().to_owned();
                 for frame in self.mounted_frames() {
+                    let is_hidden = self.hidden_frames.contains(&frame.resource);
                     bridge.send(NuiHostCmd::MountFrame {
-                        resource: frame.resource,
+                        resource: frame.resource.clone(),
                         url: frame.url,
                         layer: frame.layer,
                         z_index: frame.z_index,
                     });
+                    if is_hidden {
+                        bridge.send(NuiHostCmd::SetFrameHidden {
+                            resource: frame.resource,
+                            hidden: true,
+                        });
+                    }
                 }
                 bridge.send(NuiHostCmd::SetFocus {
                     has_focus: self.focus.has_focus,
@@ -414,8 +425,54 @@ impl NuiManager {
                 layer: frame.layer,
                 z_index: frame.z_index,
             });
+            if self.hidden_frames.contains(&frame.resource) {
+                bridge.send(NuiHostCmd::SetFrameHidden {
+                    resource: frame.resource.clone(),
+                    hidden: true,
+                });
+            }
         }
         Ok(frame)
+    }
+
+    /// Hides or restores a resource's NUI frame (F07 Streamer Privacy Mode).
+    ///
+    /// Hiding a frame immediately releases any active NUI focus lease owned by that resource so a
+    /// hidden frame can never trap keyboard or mouse input. Returns `true` if visibility changed.
+    pub fn set_frame_hidden(&mut self, resource: &str, hidden: bool) -> bool {
+        let changed = if hidden {
+            self.hidden_frames.insert(resource.to_owned())
+        } else {
+            self.hidden_frames.remove(resource)
+        };
+        if !changed {
+            return false;
+        }
+        if hidden && self.focus_owner.as_deref() == Some(resource) {
+            self.focus.has_focus = false;
+            self.focus.has_cursor = false;
+            self.focus.keep_input = false;
+            self.focus.visible = !self.mounted_frames.is_empty();
+            self.focus_owner = None;
+            self.sync_focus_to_backend();
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::SetFrameHidden {
+                resource: resource.to_owned(),
+                hidden,
+            });
+        }
+        true
+    }
+
+    /// Returns `true` if `resource`'s NUI frame is currently hidden by privacy policy.
+    pub fn is_frame_hidden(&self, resource: &str) -> bool {
+        self.hidden_frames.contains(resource)
+    }
+
+    /// Returns the set of resource names whose NUI frames are currently hidden.
+    pub fn hidden_frames(&self) -> &BTreeSet<String> {
+        &self.hidden_frames
     }
 
     /// Triggers a cache-busted hot-reload of an already-mounted resource frame.
@@ -434,6 +491,7 @@ impl NuiManager {
 
     /// Unmounts a resource's `<iframe>` from `__host__.html`.
     pub fn unmount_frame(&mut self, resource: &str) -> bool {
+        self.hidden_frames.remove(resource);
         let removed = self.mounted_frames.remove(resource).is_some();
         if removed && let Some(bridge) = &self.bridge {
             bridge.send(NuiHostCmd::UnmountFrame {
@@ -473,6 +531,25 @@ impl NuiManager {
         let _ = self.unmount_frame(resource);
         self.callbacks
             .retain(|(owner, _), _| owner.as_deref() != Some(resource));
+        self.outbound_resource_messages
+            .retain(|(owner, _)| owner != resource);
+        // Explicitly cancel and resolve any pending inbound callbacks owned by this resource (U11).
+        let mut kept = VecDeque::with_capacity(self.inbound_queue.len());
+        while let Some(req) = self.inbound_queue.pop_front() {
+            if req.resource == resource {
+                if let Some(bridge) = &self.bridge {
+                    bridge.send(NuiHostCmd::CallbackReply {
+                        resource: req.resource,
+                        req_id: req.req_id,
+                        ok: false,
+                        payload_json: r#"{"error":"resource_stopped"}"#.to_owned(),
+                    });
+                }
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.inbound_queue = kept;
         if self.focus_owner.as_deref() == Some(resource) {
             self.focus.has_focus = false;
             self.focus.has_cursor = false;
@@ -544,7 +621,10 @@ impl NuiManager {
         has_cursor: bool,
         now: Instant,
     ) {
-        if (has_focus || has_cursor) && self.focus_lockout_until.is_some_and(|until| now < until) {
+        if (has_focus || has_cursor)
+            && (self.focus_lockout_until.is_some_and(|until| now < until)
+                || self.hidden_frames.contains(resource))
+        {
             return;
         }
         if has_focus || has_cursor {

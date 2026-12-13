@@ -25,7 +25,7 @@ use crate::opus::{
 };
 use crate::ring::SpscPcmRing;
 use crate::spatial::ListenerPose;
-use crate::wasapi::{AudioBackendMode, WasapiBackend, resample_mono_i16};
+use crate::wasapi::{AudioBackendMode, AudioStreamState, WasapiBackend, resample_mono_i16};
 
 /// Default capture ring buffer size (`8192` mono samples ~ 170 ms at 48 kHz).
 pub const DEFAULT_CAPTURE_RING_SAMPLES: usize = 8192;
@@ -39,10 +39,23 @@ const SPEAKER_EVICT_AFTER: Duration = Duration::from_secs(10);
 /// Maximum simultaneous remote speaker Opus decoders kept in memory (DoS cap).
 pub const MAX_CONCURRENT_SPEAKERS: usize = 32;
 
+/// Explicit microphone capture and transmit mode for [`LiveAudioEngine`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum VoiceTxMode {
+    /// Listen-only: never opens microphone capture and never transmits outgoing frames.
+    ReceiveOnly,
+    /// Push-to-Talk: requires the PTT key held for every transmitted frame; never falls back to VAD.
+    #[default]
+    PushToTalk,
+    /// Voice-Activated (Open Mic): opens capture and transmits on PTT OR Energy+ZCR VAD.
+    VoiceActivated,
+}
+
 /// Configuration for [`LiveAudioEngine`].
 #[derive(Clone, Debug)]
 pub struct LiveAudioConfig {
     pub backend_mode: AudioBackendMode,
+    pub tx_mode: VoiceTxMode,
     pub bitrate_bps: i32,
     pub use_inband_fec: bool,
     pub expected_loss_perc: i32,
@@ -57,6 +70,7 @@ impl Default for LiveAudioConfig {
     fn default() -> Self {
         Self {
             backend_mode: AudioBackendMode::AutoWasapi,
+            tx_mode: VoiceTxMode::PushToTalk,
             bitrate_bps: OPUS_DEFAULT_BITRATE_BPS,
             use_inband_fec: true,
             expected_loss_perc: OPUS_DEFAULT_EXPECTED_LOSS_PERC,
@@ -73,9 +87,14 @@ impl Default for LiveAudioConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveAudioStatus {
     pub capture_live: bool,
+    pub capture_requested: bool,
+    pub capture_state: AudioStreamState,
     pub playback_live: bool,
+    pub playback_state: AudioStreamState,
     pub headless: bool,
+    pub tx_mode: VoiceTxMode,
     pub ptt_active: bool,
+    pub tx_active: bool,
     pub range: VoiceRange,
     pub radio_freq: u32,
     pub active_speakers: usize,
@@ -111,6 +130,20 @@ impl RemoteSpeakerDecoder {
             last_radio_freq: 0,
         }
     }
+
+    fn retain_route(&mut self, radio: bool) -> bool {
+        self.jitter.retain_route(radio);
+        if let Some(first) = self.jitter.peek_front() {
+            if (self.last_radio_freq != 0) != radio {
+                self.last_codec_id = first.codec_id;
+                self.last_range = first.range;
+                self.last_radio_freq = first.radio_freq;
+            }
+            return true;
+        }
+        // An uninterrupted proximity stream may be between packets on retune.
+        !radio && self.last_radio_freq == 0
+    }
 }
 
 /// End-to-end live voice engine: WASAPI capture/playback + 48 kHz Opus (FEC/PLC) + 3D spatial mix.
@@ -121,8 +154,10 @@ pub struct LiveAudioEngine {
     tx_codec: OpusVoiceCodec,
     vad: VadGate,
     energy_vad: EnergyZcrVad,
+    tx_mode: VoiceTxMode,
     vad_enabled: bool,
     ptt_active: bool,
+    tx_active: bool,
     range: VoiceRange,
     radio_freq: u32,
     tx_seq: u32,
@@ -152,10 +187,12 @@ impl LiveAudioEngine {
     pub fn new(config: LiveAudioConfig) -> Self {
         let capture_ring = Arc::new(SpscPcmRing::new(config.capture_ring_samples));
         let playback_ring = Arc::new(SpscPcmRing::new(config.playback_ring_samples));
-        let backend = WasapiBackend::start(
+        let initial_capture_desired = config.tx_mode == VoiceTxMode::VoiceActivated;
+        let backend = WasapiBackend::start_with_capture_desired(
             config.backend_mode,
             Arc::clone(&capture_ring),
             Arc::clone(&playback_ring),
+            initial_capture_desired,
         );
         let tx_codec = OpusVoiceCodec::with_config(
             config.bitrate_bps,
@@ -163,7 +200,8 @@ impl LiveAudioEngine {
             config.expected_loss_perc,
             OPUS_DEFAULT_COMPLEXITY,
         );
-        let vad = VadGate::new(config.vad_threshold_db, config.vad_hangover_frames);
+        let mut vad = VadGate::new(config.vad_threshold_db, config.vad_hangover_frames);
+        vad.set_vad_enabled(false);
 
         Self {
             capture_ring,
@@ -172,8 +210,10 @@ impl LiveAudioEngine {
             tx_codec,
             vad,
             energy_vad: EnergyZcrVad::default(),
-            vad_enabled: false,
+            tx_mode: config.tx_mode,
+            vad_enabled: config.tx_mode == VoiceTxMode::VoiceActivated,
             ptt_active: false,
+            tx_active: false,
             range: VoiceRange::Normal,
             radio_freq: 0,
             tx_seq: 1,
@@ -205,9 +245,58 @@ impl LiveAudioEngine {
         })
     }
 
+    #[inline]
+    fn compute_capture_desired(&self) -> bool {
+        match self.tx_mode {
+            VoiceTxMode::ReceiveOnly => false,
+            VoiceTxMode::PushToTalk => self.ptt_active,
+            VoiceTxMode::VoiceActivated => true,
+        }
+    }
+
+    fn clear_capture_queue(&mut self) {
+        self.capture_ring.clear();
+        self.tx_pcm_scratch.fill(0);
+        self.tx_f32_scratch.clear();
+        self.tx_encoded_scratch.clear();
+        self.vad.reset();
+        self.energy_vad.reset();
+        self.tx_codec.reset();
+        self.tx_active = false;
+    }
+
+    /// Sets explicit transmit policy (`ReceiveOnly`, `PushToTalk`, or `VoiceActivated`).
+    pub fn set_tx_mode(&mut self, mode: VoiceTxMode) {
+        let prev = self.tx_mode;
+        self.tx_mode = mode;
+        self.vad_enabled = mode == VoiceTxMode::VoiceActivated;
+        self.vad
+            .set_push_to_talk(self.ptt_active && mode != VoiceTxMode::ReceiveOnly);
+        let desired = self.compute_capture_desired();
+        self.backend.set_capture_desired(desired);
+        if !desired || prev != mode {
+            self.clear_capture_queue();
+        }
+    }
+
+    /// Returns the active explicit transmit policy.
+    pub fn tx_mode(&self) -> VoiceTxMode {
+        self.tx_mode
+    }
+
     pub fn set_push_to_talk(&mut self, active: bool) {
+        let was_active = self.ptt_active;
         self.ptt_active = active;
-        self.vad.set_push_to_talk(active);
+        self.vad
+            .set_push_to_talk(active && self.tx_mode != VoiceTxMode::ReceiveOnly);
+        let desired = self.compute_capture_desired();
+        self.backend.set_capture_desired(desired);
+        if (was_active && !active)
+            || (!was_active && active && self.tx_mode == VoiceTxMode::PushToTalk)
+            || !desired
+        {
+            self.clear_capture_queue();
+        }
     }
 
     pub fn set_range(&mut self, range: VoiceRange) {
@@ -215,6 +304,19 @@ impl LiveAudioEngine {
     }
 
     pub fn set_radio_freq(&mut self, radio_freq: u32) {
+        if self.radio_freq == radio_freq {
+            return;
+        }
+        // Every queued radio frame belongs to the previous tuning. Drop
+        // those frames now, even if the listener retunes back before playout.
+        self.speakers.retain(|&pid, st| {
+            let keep = st.retain_route(false);
+            if !keep {
+                self.spatial_mixer.remove_player(pid);
+            }
+            keep
+        });
+        self.radio_dsp.reset();
         if self.radio_freq == 0 && radio_freq != 0 {
             self.radio_dsp.trigger_squelch_open();
         } else if self.radio_freq != 0 && radio_freq == 0 {
@@ -225,15 +327,19 @@ impl LiveAudioEngine {
 
     /// Enables or disables Energy+ZCR Voice Activity Detection (hands-free TX alongside PTT).
     pub fn set_vad_enabled(&mut self, enabled: bool) {
-        self.vad_enabled = enabled;
-        if !enabled {
+        if enabled {
+            self.set_tx_mode(VoiceTxMode::VoiceActivated);
+        } else if self.tx_mode == VoiceTxMode::VoiceActivated {
+            self.set_tx_mode(VoiceTxMode::PushToTalk);
+        } else {
+            self.vad_enabled = false;
             self.energy_vad.reset();
         }
     }
 
     /// Returns whether Energy+ZCR VAD is currently enabled.
     pub fn vad_enabled(&self) -> bool {
-        self.vad_enabled
+        self.tx_mode == VoiceTxMode::VoiceActivated
     }
 
     /// Sets per-player volume multiplier (`0.0..=2.0`) on the Voice v2 [`SpatialVoiceMixer`].
@@ -309,25 +415,54 @@ impl LiveAudioEngine {
         self.playback_ring.pop_or_silence(dst_stereo_48k)
     }
 
-    /// Consumes one 20 ms (`960`-sample) mono 48 kHz frame from the capture ring, applies PTT/VAD
-    /// gating, and encodes it with Opus (`CODEC_OPUS`, 48 kHz mono) into a [`VoiceFrame`].
+    /// Consumes one 20 ms (`960`-sample) mono 48 kHz frame from the capture ring, applies explicit
+    /// `VoiceTxMode` (ReceiveOnly / PushToTalk / VoiceActivated) gating, and encodes it with Opus
+    /// (`CODEC_OPUS`, 48 kHz mono) into a [`VoiceFrame`].
     pub fn poll_tx_frame(&mut self, local_id: PlayerId) -> Option<VoiceFrame> {
-        if !self.capture_ring.pop_exact(&mut self.tx_pcm_scratch) {
-            return None;
-        }
-        let should_tx = if self.vad_enabled {
-            self.tx_f32_scratch.clear();
-            self.tx_f32_scratch.extend(
-                self.tx_pcm_scratch
-                    .iter()
-                    .map(|&s| f32::from(s) * (1.0 / 32768.0)),
-            );
-            self.ptt_active || self.energy_vad.is_voice_active(&self.tx_f32_scratch)
-        } else {
-            self.vad.should_transmit(&self.tx_pcm_scratch)
-        };
-        if !should_tx {
-            return None;
+        match self.tx_mode {
+            VoiceTxMode::ReceiveOnly => {
+                if self.capture_ring.available() > 0 {
+                    self.capture_ring.clear();
+                }
+                self.tx_pcm_scratch.fill(0);
+                self.tx_active = false;
+                return None;
+            }
+            VoiceTxMode::PushToTalk if !self.ptt_active => {
+                // Hard PTT privacy gate: never consult any loudness VAD when key is up, and
+                // discard stale capture samples so they cannot leak on a future press.
+                if self.capture_ring.available() > 0 {
+                    self.capture_ring.clear();
+                }
+                self.tx_pcm_scratch.fill(0);
+                self.vad.reset();
+                self.tx_active = false;
+                return None;
+            }
+            VoiceTxMode::PushToTalk => {
+                if !self.capture_ring.pop_exact(&mut self.tx_pcm_scratch) {
+                    return None;
+                }
+            }
+            VoiceTxMode::VoiceActivated => {
+                if !self.capture_ring.pop_exact(&mut self.tx_pcm_scratch) {
+                    return None;
+                }
+                self.tx_f32_scratch.clear();
+                self.tx_f32_scratch.extend(
+                    self.tx_pcm_scratch
+                        .iter()
+                        .map(|&s| f32::from(s) * (1.0 / 32768.0)),
+                );
+                self.energy_vad
+                    .set_energy_threshold(crate::tuning::open_mic_level());
+                let should_tx =
+                    self.ptt_active || self.energy_vad.is_voice_active(&self.tx_f32_scratch);
+                if !should_tx {
+                    self.tx_active = false;
+                    return None;
+                }
+            }
         }
         self.tx_codec
             .encode_into(&self.tx_pcm_scratch, &mut self.tx_encoded_scratch)
@@ -335,11 +470,13 @@ impl LiveAudioEngine {
         if self.tx_encoded_scratch.is_empty()
             || self.tx_encoded_scratch.len() > MAX_VOICE_PAYLOAD_BYTES
         {
+            self.tx_active = false;
             return None;
         }
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1).max(1);
         self.tx_frames = self.tx_frames.saturating_add(1);
+        self.tx_active = true;
         Some(VoiceFrame {
             speaker_id: local_id,
             seq,
@@ -362,6 +499,10 @@ impl LiveAudioEngine {
                 continue;
             }
             self.rx_frames = self.rx_frames.saturating_add(1);
+            // Late radio frames must never fall through to proximity mixing.
+            if frame.radio_freq != 0 && frame.radio_freq != self.radio_freq {
+                continue;
+            }
             if !self.speakers.contains_key(&frame.speaker_id)
                 && self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
             {
@@ -548,11 +689,11 @@ impl LiveAudioEngine {
                     dst[1] += s * radio_gain;
                 }
                 mixed_any = true;
-            } else {
-                let spk_pos = speaker_positions
-                    .get(&pid)
-                    .copied()
-                    .unwrap_or(listener_pose.pos);
+            } else if radio_freq == 0 {
+                // Consume only this frame. Radio from the same peer needs no world pose.
+                let Some(&spk_pos) = speaker_positions.get(&pid) else {
+                    continue;
+                };
                 let params = self.spatial_mixer.mix_speaker_f32(
                     pid,
                     listener_pose,
@@ -586,9 +727,14 @@ impl LiveAudioEngine {
     pub fn status(&self) -> LiveAudioStatus {
         LiveAudioStatus {
             capture_live: self.backend.is_capture_live(),
+            capture_requested: self.backend.is_capture_desired(),
+            capture_state: self.backend.capture_state(),
             playback_live: self.backend.is_playback_live(),
+            playback_state: self.backend.playback_state(),
             headless: self.backend.is_headless(),
+            tx_mode: self.tx_mode,
             ptt_active: self.ptt_active,
+            tx_active: self.tx_active,
             range: self.range,
             radio_freq: self.radio_freq,
             active_speakers: self.speakers.len(),
@@ -601,6 +747,23 @@ impl LiveAudioEngine {
         }
     }
 
+    /// Discard audio owned by the departed peer. A world change keeps the same
+    /// identity and can still carry radio, but never the old proximity stream.
+    pub fn remove_speaker(&mut self, player_id: PlayerId, routing_change: bool) {
+        self.spatial_mixer.remove_player(player_id);
+        if routing_change {
+            if let Some(st) = self.speakers.get_mut(&player_id)
+                && st.retain_route(true)
+            {
+                return;
+            }
+        } else {
+            self.muted_speakers.remove(&player_id);
+            self.spatial_mixer.clear_player_override(player_id);
+        }
+        self.speakers.remove(&player_id);
+    }
+
     /// Resets transient speaker buffers and clears rings cleanly on disconnect.
     pub fn reset(&mut self) {
         for &pid in self.speakers.keys() {
@@ -609,17 +772,138 @@ impl LiveAudioEngine {
         self.speakers.clear();
         // Main thread is the consumer of `capture_ring` and producer of `playback_ring`:
         // signal `playback_ring.request_clear()` so the WASAPI render consumer drains safely.
-        self.capture_ring.clear();
+        self.clear_capture_queue();
         self.playback_ring.request_clear();
-        self.tx_codec.reset();
         self.radio_dsp.reset();
-        self.energy_vad.reset();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_speech(first: u32, radio_freq: u32) -> impl Iterator<Item = VoiceFrame> {
+        (first..first + 3).map(move |seq| VoiceFrame {
+            speaker_id: PlayerId(2),
+            seq,
+            codec_id: CODEC_PCM16,
+            sample_rate: VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        })
+    }
+
+    #[test]
+    fn missing_proximity_pose_skips_only_that_frame_in_a_mixed_queue() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([10., 20., 0.], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        let mut frames = synthetic_speech(1, 0).collect::<Vec<_>>();
+        frames[1].radio_freq = 42;
+        engine.ingest_rx_frames(frames, now);
+        let absent = HashMap::new();
+        assert!(!engine.step_rx_mix(listener, &absent, now));
+        assert_eq!(engine.playback_ring().available(), 0);
+        assert!(engine.step_rx_mix(listener, &absent, now));
+        let near = HashMap::from([(PlayerId(2), [11., 20., 0.])]);
+        assert!(engine.step_rx_mix(listener, &near, now));
+    }
+
+    #[test]
+    fn nonfinite_proximity_positions_produce_no_audio_or_mixer_state() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.ingest_rx_frames(synthetic_speech(1, 0), now);
+        for pos in [
+            [f32::NAN, 0., 0.],
+            [0., f32::INFINITY, 0.],
+            [0., 0., f32::NEG_INFINITY],
+        ] {
+            let positions = HashMap::from([(PlayerId(2), pos)]);
+            assert!(!engine.step_rx_mix(listener, &positions, now));
+            assert_eq!(engine.spatial_mixer.tracked_speakers(), 0);
+        }
+    }
+
+    #[test]
+    fn radio_retune_discards_queued_speech_even_after_tuning_back() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        for channel in [7, 0, 42] {
+            let mut engine = LiveAudioEngine::headless();
+            engine.set_radio_freq(42);
+            engine.ingest_rx_frames(synthetic_speech(1, 42), now);
+            engine.set_radio_freq(7);
+            engine.set_radio_freq(channel);
+            assert!(
+                !engine.step_rx_mix(listener, &HashMap::new(), now),
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn radio_retune_late_radio_is_never_proximity() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let near = HashMap::from([(PlayerId(2), [1., 0., 0.])]);
+        let far = HashMap::from([(PlayerId(2), [1000., 0., 0.])]);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        engine.set_radio_freq(7);
+        engine.ingest_rx_frames(synthetic_speech(1, 42), now);
+        assert!(!engine.step_rx_mix(listener, &near, now));
+        engine.ingest_rx_frames(synthetic_speech(4, 7), now);
+        assert!(engine.step_rx_mix(listener, &far, now));
+        engine.set_radio_freq(7);
+        assert!(engine.step_rx_mix(listener, &far, now));
+    }
+
+    #[test]
+    fn radio_retune_preserves_proximity_from_a_mixed_queue() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        for distance in [1., 1000.] {
+            let positions = HashMap::from([(PlayerId(2), [distance, 0., 0.])]);
+            let mut engine = LiveAudioEngine::headless();
+            engine.set_radio_freq(42);
+            engine.ingest_rx_frames(synthetic_speech(1, 42).chain(synthetic_speech(4, 0)), now);
+            engine.set_radio_freq(7);
+            assert_eq!(
+                engine.step_rx_mix(listener, &positions, now),
+                distance == 1.
+            );
+            assert_eq!(
+                engine.speakers[&PlayerId(2)]
+                    .jitter
+                    .peek_front()
+                    .unwrap()
+                    .seq,
+                5
+            );
+            assert_eq!(engine.status().rx_frames, 6);
+        }
+    }
+
+    #[test]
+    fn peer_departure_preserves_primed_radio_and_received_frame_count() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        let pid = PlayerId(2);
+        engine.ingest_rx_frames(synthetic_speech(1, 42), now);
+        assert!(engine.step_rx_mix(listener, &HashMap::new(), now));
+        engine.remove_speaker(pid, true);
+        assert_eq!(engine.status().rx_frames, 3);
+        assert!(engine.step_rx_mix(listener, &HashMap::new(), now));
+        engine.remove_speaker(pid, false);
+        assert!(!engine.step_rx_mix(listener, &HashMap::new(), now));
+    }
 
     #[test]
     fn speaker_map_bounded_to_max_concurrent_speakers() {
@@ -649,8 +933,9 @@ mod tests {
         let mut engine = LiveAudioEngine::headless();
         let base = Instant::now();
         let listener = ListenerPose::from_pos_heading([0.0; 3], 0.0);
-        let positions = HashMap::new();
+        let mut positions = HashMap::new();
         for i in 1u16..=120u16 {
+            positions.insert(PlayerId(i), [1., 0., 0.]);
             let now = base + Duration::from_millis(u64::from(i));
             let frames = (1u32..=3).map(|seq| VoiceFrame {
                 speaker_id: PlayerId(i),
@@ -689,7 +974,8 @@ mod tests {
             });
             engine.ingest_rx_frames(frames, now);
             let pose = ListenerPose::from_pos_heading([0.0; 3], 0.0);
-            assert!(engine.step_rx_mix(pose, &HashMap::new(), now));
+            let positions = HashMap::from([(PlayerId(1), [1., 0., 0.])]);
+            assert!(engine.step_rx_mix(pose, &positions, now));
             let mut out = vec![0i16; OPUS_FRAME_SAMPLES * 2];
             engine.pop_playback_pcm(&mut out);
             assert!(out.iter().any(|&s| s != 0));
@@ -697,5 +983,154 @@ mod tests {
         };
         assert_eq!(run(VOICE_SAMPLE_RATE_HZ), run(48_000));
         assert_eq!(run(VOICE_SAMPLE_RATE_HZ), run(u16::MAX));
+    }
+
+    #[test]
+    fn v01_ptt_key_up_never_transmits_loud_pcm_hangover_or_incoming_peer() {
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_push_to_talk(false);
+        engine.set_vad_enabled(false);
+
+        let now = Instant::now();
+        let peer = PlayerId(99);
+        let peer_pcm: Vec<u8> = (0..320i16)
+            .flat_map(|i| i.wrapping_mul(97).to_le_bytes())
+            .collect();
+        let incoming: Vec<VoiceFrame> = (1u32..=3)
+            .map(|seq| VoiceFrame {
+                speaker_id: peer,
+                seq,
+                codec_id: CODEC_PCM16,
+                sample_rate: VOICE_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: peer_pcm.clone(),
+            })
+            .collect();
+        engine.ingest_rx_frames(incoming, now);
+        let listener = ListenerPose::from_pos_heading([0.0; 3], 0.0);
+        let positions = HashMap::from([(peer, [2.0, 0.0, 0.0])]);
+        assert!(engine.step_rx_mix(listener, &positions, now));
+
+        let loud_pcm: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+            .map(|i| {
+                let t = (i as f32) / f32::from(OPUS_SAMPLE_RATE_HZ);
+                ((t * 440.0 * std::f32::consts::TAU).sin() * 24_000.0) as i16
+            })
+            .collect();
+        let silence = vec![0i16; OPUS_FRAME_SAMPLES];
+
+        // 1,000 key-up frames with loud PCM interleaved with hangover silence must emit 0 frames.
+        let mut leaked_frames = 0usize;
+        for frame_idx in 0..1_000usize {
+            let pcm = if frame_idx % 12 < 4 {
+                &loud_pcm
+            } else {
+                &silence
+            };
+            engine.push_capture_pcm(pcm);
+            while engine.poll_tx_frame(PlayerId(1)).is_some() {
+                leaked_frames += 1;
+            }
+        }
+        assert_eq!(
+            leaked_frames, 0,
+            "V01 privacy regression: PTT key-up leaked {leaked_frames} outgoing voice frames"
+        );
+        assert_eq!(engine.status().tx_frames, 0);
+
+        // Press PTT, queue 2 frames, transmit 1, release PTT -> queued capture must be zeroed.
+        engine.set_push_to_talk(true);
+        engine.push_capture_pcm(&loud_pcm);
+        engine.push_capture_pcm(&loud_pcm);
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_some());
+        assert_eq!(engine.capture_ring().available(), OPUS_FRAME_SAMPLES);
+        engine.set_push_to_talk(false);
+        assert_eq!(
+            engine.capture_ring().available(),
+            0,
+            "V01 privacy regression: queued capture samples survived PTT release"
+        );
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
+
+        // Re-pressing PTT must not transmit any pre-release stale audio.
+        engine.set_push_to_talk(true);
+        assert!(
+            engine.poll_tx_frame(PlayerId(1)).is_none(),
+            "V01 privacy regression: pre-release audio leaked on next PTT press"
+        );
+    }
+
+    #[test]
+    fn v01_explicit_tx_modes_capture_demand_and_lifecycle_indicators() {
+        let mut engine = LiveAudioEngine::headless();
+        let loud_pcm: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+            .map(|i| {
+                let t = (i as f32) / f32::from(OPUS_SAMPLE_RATE_HZ);
+                ((t * 440.0 * std::f32::consts::TAU).sin() * 20_000.0) as i16
+            })
+            .collect();
+        let silence = vec![0i16; OPUS_FRAME_SAMPLES];
+
+        // Default PushToTalk with key up: listening does NOT request capture and is not transmitting.
+        let st = engine.status();
+        assert_eq!(st.tx_mode, VoiceTxMode::PushToTalk);
+        assert!(!st.capture_requested);
+        assert!(!st.capture_live);
+        assert!(!st.tx_active);
+
+        // ReceiveOnly never requests capture and never transmits even if PTT is pressed.
+        engine.set_tx_mode(VoiceTxMode::ReceiveOnly);
+        engine.set_push_to_talk(true);
+        assert!(!engine.status().capture_requested);
+        engine.push_capture_pcm(&loud_pcm);
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
+        assert!(!engine.status().tx_active);
+        assert_eq!(engine.capture_ring().available(), 0);
+        // Disabling VAD while in ReceiveOnly keeps ReceiveOnly intact.
+        engine.set_vad_enabled(false);
+        assert_eq!(engine.tx_mode(), VoiceTxMode::ReceiveOnly);
+
+        // Switch to PushToTalk: releasing key clears capture demand and queued audio.
+        engine.set_push_to_talk(false);
+        engine.set_tx_mode(VoiceTxMode::PushToTalk);
+        assert!(!engine.status().capture_requested);
+        engine.set_push_to_talk(true);
+        assert!(engine.status().capture_requested);
+        engine.push_capture_pcm(&loud_pcm);
+        let f1 = engine.poll_tx_frame(PlayerId(1)).expect("PTT frame");
+        assert_eq!(f1.radio_freq, 0);
+        assert!(engine.status().tx_active);
+
+        // Retune mid-press, transmit on new channel, release, then reconnect (reset).
+        engine.set_radio_freq(77);
+        engine.push_capture_pcm(&loud_pcm);
+        let f2 = engine.poll_tx_frame(PlayerId(1)).expect("retuned PTT frame");
+        assert_eq!(f2.radio_freq, 77);
+        engine.set_push_to_talk(false);
+        assert!(!engine.status().capture_requested);
+        assert!(!engine.status().tx_active);
+        engine.reset();
+        assert_eq!(engine.capture_ring().available(), 0);
+
+        // VoiceActivated (explicit VAD): requests capture, suppresses silence, transmits speech.
+        engine.set_tx_mode(VoiceTxMode::VoiceActivated);
+        assert!(engine.vad_enabled());
+        assert!(engine.status().capture_requested);
+        engine.push_capture_pcm(&silence);
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
+        assert!(!engine.status().tx_active);
+        engine.push_capture_pcm(&loud_pcm);
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_some());
+        assert!(engine.status().tx_active);
+
+        // Switching back to PushToTalk immediately drops VAD hangover and capture demand.
+        engine.set_vad_enabled(false);
+        assert_eq!(engine.tx_mode(), VoiceTxMode::PushToTalk);
+        assert!(!engine.status().capture_requested);
+        assert!(!engine.status().tx_active);
+        engine.push_capture_pcm(&loud_pcm);
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
     }
 }

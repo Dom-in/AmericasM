@@ -14,7 +14,8 @@ use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 use crate::{
     AceEngine, ConVarScope, ConVarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge,
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpValue, OwnedHandle, OwnedKind,
-    ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue, validate_script_args,
+    PersistentTaskBridge, ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue,
+    validate_script_args,
 };
 
 /// Maximum buffered script log entries retained per tick in [`InMemoryHostApi`].
@@ -150,6 +151,27 @@ pub struct NuiFocusKeepInputUpdate {
     pub keep_input: bool,
 }
 
+/// The server's world clock and weather, as server scripts read them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldEnvView {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// Canonical weather preset name (`CLEAR`, `RAIN`, ...).
+    pub weather: String,
+    pub frozen: bool,
+}
+
+/// A change to the server's world clock and weather from a server script; `None` keeps a part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldEnvPatch {
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+    /// Weather preset name, upper case; the server checks it against its preset list.
+    pub weather: Option<String>,
+    pub frozen: Option<bool>,
+}
+
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalPlayerSnapshot {
@@ -183,8 +205,11 @@ pub struct ScriptBlip {
     pub resource: String,
     pub pos: [f32; 3],
     pub label: String,
+    /// The blip's style hash (`0` for the default style); see [`crate::blips`].
     pub sprite: u32,
     pub color: u32,
+    /// Colour, scale, range and what it follows, as the blip setters left them.
+    pub look: crate::blips::BlipLook,
 }
 
 /// Resource-owned declarative 3D ground/world marker registered via `RegisterWorldMarker`.
@@ -271,6 +296,17 @@ pub struct ScriptHudNotice {
     pub resource: String,
     pub text: String,
     pub is_help: bool,
+    /// `Notify`'s title (empty: none, and always for help prompts).
+    pub title: String,
+    pub kind: crate::NoticeKind,
+    pub duration_ms: u32,
+}
+
+impl ScriptHudNotice {
+    /// Compare a source line using the same UTF-8 limit as the script host.
+    pub fn matches_text(&self, source: &str) -> bool {
+        self.text == truncate_utf8(source.trim(), MAX_HUD_TEXT_BYTES)
+    }
 }
 
 /// Queued resource-based routing bucket mutation emitted by Lua server scripts.
@@ -402,6 +438,8 @@ pub enum ServerWorldOp {
         target_id: PlayerId,
         health: f32,
     },
+    /// Changes the world clock and weather for every player.
+    SetWorldEnv(WorldEnvPatch),
     GivePlayerWeapon {
         target_id: PlayerId,
         weapon_hash: u32,
@@ -531,11 +569,11 @@ impl CoalescedBagQueue {
     /// Replaces tracked committed replication flags from a full [`StateBagStore`] snapshot.
     pub fn reset_committed_from(&mut self, store: &StateBagStore) {
         self.committed_replicated.clear();
-        for delta in store.all_entries_snapshot() {
+        for (target, key, _, _, replicated) in store.iter_entries() {
             self.committed_replicated
-                .entry(delta.target)
+                .entry(target)
                 .or_default()
-                .insert(delta.key, delta.replicated);
+                .insert(key.to_owned(), replicated);
         }
     }
 
@@ -658,7 +696,12 @@ struct HostState {
     key_mappings: Vec<ScriptKeyMapping>,
     state_bags: StateBagStore,
     state_bags_synced_from_store: bool,
+    /// `(source, copy)` mutation epochs right after the last full copy in
+    /// [`InMemoryHostApi::sync_state_bags_from`]: while both still match, the copy is current.
+    synced_bag_epochs: Option<(u64, u64)>,
     dirty_bags: CoalescedBagQueue,
+    player_flag_owners: BTreeMap<&'static str, BTreeMap<PlayerId, String>>,
+    disposed_flag_writers: BTreeSet<String>,
     players: BTreeMap<PlayerId, [f32; 3]>,
     player_identifiers: BTreeMap<PlayerId, String>,
     player_federated_identities: BTreeMap<PlayerId, Vec<String>>,
@@ -671,6 +714,7 @@ struct HostState {
     next_entity_id: u32,
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
+    world_env: Option<WorldEnvView>,
     blips: BTreeMap<u32, ScriptBlip>,
     next_blip_id: u32,
     world_markers: BTreeMap<u32, ScriptWorldMarker>,
@@ -687,6 +731,7 @@ struct HostState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
+    persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
     kvp_find_handles: KvpFindHandleTable,
     convars: ConVarStore,
@@ -702,6 +747,12 @@ struct HostState {
     nui_keep_input_updates: Vec<NuiFocusKeepInputUpdate>,
     state_bag_watchers: BTreeMap<u64, String>,
     current_resource_name: Option<String>,
+    active_origin_player: Option<PlayerId>,
+    instance_env_ops: crate::instance_world_api::InstanceEnvOpQueue,
+    instance_var_ops: crate::instance_world_api::InstanceVarOpQueue,
+    instance_vars: BTreeMap<(u32, String), BagValue>,
+    presentation_bridge: Arc<crate::presentation_api::QueuedPresentationBridge>,
+    player_block_query: Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>>,
 }
 
 /// Thread-safe, pure-Rust [`ScriptHostApi`] implementation used by `americasm-server`,
@@ -725,7 +776,10 @@ impl InMemoryHostApi {
                 key_mappings: Vec::new(),
                 state_bags: StateBagStore::new(),
                 state_bags_synced_from_store: false,
+                synced_bag_epochs: None,
                 dirty_bags: CoalescedBagQueue::new(),
+                player_flag_owners: BTreeMap::new(),
+                disposed_flag_writers: BTreeSet::new(),
                 players: BTreeMap::new(),
                 player_identifiers: BTreeMap::new(),
                 player_federated_identities: BTreeMap::new(),
@@ -738,6 +792,7 @@ impl InMemoryHostApi {
                 next_entity_id: 1,
                 deferral_actions: Vec::new(),
                 local_player: None,
+                world_env: None,
                 blips: BTreeMap::new(),
                 next_blip_id: 1,
                 world_markers: BTreeMap::new(),
@@ -754,6 +809,7 @@ impl InMemoryHostApi {
                 db_bridge: None,
                 http_bridge: None,
                 economy_bridge: None,
+                persistent_task_bridge: None,
                 kvp_bridge: Arc::new(InMemoryKvpStore::default()),
                 kvp_find_handles: KvpFindHandleTable::new(),
                 convars: ConVarStore::new(),
@@ -769,6 +825,14 @@ impl InMemoryHostApi {
                 nui_keep_input_updates: Vec::new(),
                 state_bag_watchers: BTreeMap::new(),
                 current_resource_name: None,
+                active_origin_player: None,
+                instance_env_ops: crate::instance_world_api::InstanceEnvOpQueue::new(),
+                instance_var_ops: crate::instance_world_api::InstanceVarOpQueue::new(),
+                instance_vars: BTreeMap::new(),
+                presentation_bridge: Arc::new(
+                    crate::presentation_api::QueuedPresentationBridge::new(),
+                ),
+                player_block_query: None,
             }),
         }
     }
@@ -907,6 +971,84 @@ impl InMemoryHostApi {
         self.inner.lock().expect("host lock").economy_bridge = bridge;
     }
 
+    /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
+    pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .persistent_task_bridge = bridge;
+    }
+
+    /// Sets the active originating player for synchronous chat attribution (`M2-F06-01`),
+    /// returning the previous value so callers can restore nested contexts cleanly.
+    pub fn set_active_origin_player(&self, origin: Option<PlayerId>) -> Option<PlayerId> {
+        let mut inner = self.inner.lock().expect("host lock");
+        std::mem::replace(&mut inner.active_origin_player, origin)
+    }
+
+    /// Drains queued F09 instance environment mutations emitted by scripts during the tick.
+    pub fn drain_instance_env_ops(&self) -> Vec<crate::instance_world_api::QueuedInstanceEnvOp> {
+        let mut out = Vec::new();
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_env_ops
+            .drain_into(&mut out);
+        out
+    }
+
+    /// Drains queued F10 instance variable mutations emitted by scripts during the tick.
+    pub fn drain_instance_var_ops(&self) -> Vec<crate::instance_world_api::QueuedInstanceVarOp> {
+        let mut out = Vec::new();
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_var_ops
+            .drain_into(&mut out);
+        out
+    }
+
+    /// Updates the read-through F10 instance variable cache visible to `GetInstanceVar`.
+    pub fn sync_instance_var(&self, bucket: u32, key: &str, value: Option<BagValue>) {
+        let mut inner = self.inner.lock().expect("host lock");
+        match value {
+            Some(v) if !matches!(v, BagValue::Null) => {
+                inner.instance_vars.insert((bucket, key.to_owned()), v);
+            }
+            _ => {
+                inner.instance_vars.remove(&(bucket, key.to_owned()));
+            }
+        }
+    }
+
+    /// Clears all cached F10 instance variables for `bucket`.
+    pub fn clear_instance_vars_bucket(&self, bucket: u32) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_vars
+            .retain(|(b, _), _| *b != bucket);
+    }
+
+    /// Drains queued F11 presentation script operations for `PresentationScheduler`.
+    pub fn drain_presentation_ops(&self) -> Vec<crate::presentation_api::PresentationScriptOp> {
+        let bridge = self
+            .inner
+            .lock()
+            .expect("host lock")
+            .presentation_bridge
+            .clone();
+        bridge.drain_ops()
+    }
+
+    /// Attaches (or clears) a read-only F06 [`PlayerBlockQueryBridge`].
+    pub fn set_player_block_query(
+        &self,
+        bridge: Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>>,
+    ) {
+        self.inner.lock().expect("host lock").player_block_query = bridge;
+    }
+
     /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`] when `None`).
     pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn KvpBridge>>) {
         self.inner.lock().expect("host lock").kvp_bridge =
@@ -976,6 +1118,11 @@ impl InMemoryHostApi {
 
     pub fn set_player_snapshot(&self, players: BTreeMap<PlayerId, [f32; 3]>) {
         self.inner.lock().expect("host lock").players = players;
+    }
+
+    /// Replaces the world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
+    pub fn set_world_env_snapshot(&self, env: WorldEnvView) {
+        self.inner.lock().expect("host lock").world_env = Some(env);
     }
 
     /// Replaces the connected `PlayerId -> cta:<hex>` identity map exposed to server Lua `GetPlayerIdentifier`.
@@ -1141,19 +1288,69 @@ impl InMemoryHostApi {
         let HostState {
             state_bags,
             state_bags_synced_from_store,
+            synced_bag_epochs,
             dirty_bags,
             ..
         } = &mut *st;
-        state_bags.clear();
-        for delta in store.all_entries_snapshot() {
-            state_bags.apply_remote(&delta);
+        // Runs every server tick and every client script tick. The copy only changes through
+        // `StateBagStore` methods, so matching epochs on both sides mean the rebuild below
+        // would produce the same store and the same committed flags.
+        let source_epoch = store.mutation_epoch();
+        let current = *state_bags_synced_from_store
+            && *synced_bag_epochs == Some((source_epoch, state_bags.mutation_epoch()));
+        if !current {
+            state_bags.clear();
+            for delta in store.all_entries_snapshot() {
+                state_bags.apply_remote(&delta);
+            }
+            *state_bags_synced_from_store = true;
+            dirty_bags.reset_committed_from(state_bags);
+            *synced_bag_epochs = Some((source_epoch, state_bags.mutation_epoch()));
         }
-        *state_bags_synced_from_store = true;
-        dirty_bags.reset_committed_from(state_bags);
+        // Authoritative revives and disconnects need not go through a script.
+        for (&key, owners) in &mut st.player_flag_owners {
+            owners.retain(|pid, _| {
+                matches!(
+                    store.get(BagTarget::Player(*pid), key),
+                    Some(BagValue::Bool(true))
+                )
+            });
+        }
     }
 
     pub fn drain_outbound_events(&self) -> Vec<OutboundEvent> {
         std::mem::take(&mut self.inner.lock().expect("host lock").outbound_events)
+    }
+
+    /// Track which resource currently holds a temporary player flag. The last writer
+    /// takes responsibility even when the value is unchanged on the wire.
+    pub fn watch_player_flags(&self, keys: &[&'static str]) {
+        let mut st = self.inner.lock().expect("host lock");
+        for key in keys {
+            st.player_flag_owners.entry(key).or_default();
+        }
+    }
+
+    /// Call after draining writes. Quarantine can dispose the VM before its last
+    /// queued writes arrive, so decide which flags it left set only at this point.
+    pub fn drain_abandoned_player_flags(&self) -> Vec<(PlayerId, &'static str)> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.disposed_flag_writers.is_empty() {
+            return Vec::new();
+        }
+        let disposed = std::mem::take(&mut st.disposed_flag_writers);
+        let mut abandoned = Vec::new();
+        for (&key, owners) in &mut st.player_flag_owners {
+            owners.retain(|pid, owner| {
+                if disposed.contains(owner) {
+                    abandoned.push((*pid, key));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        abandoned
     }
 
     pub fn drain_dirty_state_bags(&self) -> Vec<(BagTarget, String, BagValue, bool)> {
@@ -1210,19 +1407,21 @@ impl ScriptHostApi for InMemoryHostApi {
         resource: &str,
         name: &str,
         target: EventTarget,
-        args: Vec<ScriptValue>,
+        mut args: Vec<ScriptValue>,
     ) -> Result<(), ScriptError> {
+        let mut inner = self.inner.lock().expect("host lock");
+        crate::player_blocks_api::ensure_chat_message_sender_arg(
+            name,
+            &mut args,
+            inner.active_origin_player,
+        );
         let _ = validate_script_args(&args)?;
-        self.inner
-            .lock()
-            .expect("host lock")
-            .outbound_events
-            .push(OutboundEvent::Client {
-                resource: resource.to_owned(),
-                name: name.to_owned(),
-                target,
-                args,
-            });
+        inner.outbound_events.push(OutboundEvent::Client {
+            resource: resource.to_owned(),
+            name: name.to_owned(),
+            target,
+            args,
+        });
         Ok(())
     }
 
@@ -1315,13 +1514,22 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn set_state_bag(
         &self,
-        _resource: &str,
+        resource: &str,
         target: BagTarget,
         key: &str,
         value: BagValue,
         replicated: bool,
     ) -> Result<(), ScriptError> {
         let mut st = self.inner.lock().expect("host lock");
+        if let BagTarget::Player(pid) = target
+            && let Some(owners) = st.player_flag_owners.get_mut(key)
+        {
+            if matches!(value, BagValue::Bool(true)) {
+                owners.insert(pid, resource.to_owned());
+            } else {
+                owners.remove(&pid);
+            }
+        }
         let HostState {
             state_bags,
             dirty_bags,
@@ -1349,6 +1557,22 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn local_player_snapshot(&self) -> Option<LocalPlayerSnapshot> {
         self.inner.lock().expect("host lock").local_player.clone()
+    }
+
+    fn world_env(&self) -> Option<WorldEnvView> {
+        self.inner.lock().expect("host lock").world_env.clone()
+    }
+
+    fn set_world_env(&self, _resource: &str, patch: WorldEnvPatch) -> Result<bool, ScriptError> {
+        if patch == WorldEnvPatch::default() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SetWorldEnv(patch));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn player_heading(&self, player_id: PlayerId) -> Option<f32> {
@@ -1407,6 +1631,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 label: clean_label,
                 sprite: 0,
                 color: 0,
+                look: Default::default(),
             },
         );
         st.ownership.register(resource, OwnedKind::Blip(id));
@@ -1460,6 +1685,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 label: clean_label,
                 sprite,
                 color,
+                look: Default::default(),
             },
         );
         let _ = st.ownership.remove_matching(
@@ -1734,6 +1960,21 @@ impl ScriptHostApi for InMemoryHostApi {
         }
     }
 
+    fn put_blip(&self, blip: ScriptBlip) -> bool {
+        if !blip.pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        match st.blips.get_mut(&blip.id) {
+            Some(cur) if cur.resource == blip.resource => {
+                let label = crate::blips::clean_blip_name(&blip.label);
+                *cur = ScriptBlip { label, ..blip };
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn show_notification(&self, resource: &str, text: &str) -> Result<(), ScriptError> {
         let clean = truncate_utf8(text.trim(), MAX_HUD_TEXT_BYTES);
         if clean.is_empty() {
@@ -1745,6 +1986,28 @@ impl ScriptHostApi for InMemoryHostApi {
                 resource: resource.to_owned(),
                 text: clean.to_owned(),
                 is_help: false,
+                title: String::new(),
+                kind: crate::NoticeKind::Info,
+                duration_ms: crate::notice::DEFAULT_NOTICE_MS,
+            });
+        }
+        Ok(())
+    }
+
+    fn show_notice(&self, resource: &str, notice: &crate::HudNotice) -> Result<(), ScriptError> {
+        let n = crate::HudNotice::new(&notice.title, &notice.body, notice.kind, notice.duration_ms);
+        if n.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.hud_notices.len() < 128 {
+            st.hud_notices.push(ScriptHudNotice {
+                resource: resource.to_owned(),
+                text: n.body,
+                is_help: false,
+                title: n.title,
+                kind: n.kind,
+                duration_ms: n.duration_ms,
             });
         }
         Ok(())
@@ -1761,6 +2024,9 @@ impl ScriptHostApi for InMemoryHostApi {
                 resource: resource.to_owned(),
                 text: clean.to_owned(),
                 is_help: true,
+                title: String::new(),
+                kind: crate::NoticeKind::Info,
+                duration_ms: crate::notice::DEFAULT_NOTICE_MS,
             });
         }
         Ok(())
@@ -2302,6 +2568,98 @@ impl ScriptHostApi for InMemoryHostApi {
         self.inner.lock().expect("host lock").economy_bridge.clone()
     }
 
+    fn persistent_task_bridge(&self) -> Option<Arc<dyn PersistentTaskBridge>> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .persistent_task_bridge
+            .clone()
+    }
+
+    fn push_instance_env_op(
+        &self,
+        resource: &str,
+        op: crate::instance_world_api::InstanceEnvOp,
+    ) -> Result<bool, ScriptError> {
+        let mut inner = self.inner.lock().expect("host lock");
+        let (api_version, caps) = inner
+            .resource_capabilities
+            .get(resource)
+            .cloned()
+            .unwrap_or((1, CapabilitiesManifest::default()));
+        let policy = inner.capability_policy.clone();
+        let res_arc: Arc<str> = Arc::from(resource);
+        inner
+            .instance_env_ops
+            .push_checked(&policy, &res_arc, api_version, &caps, op)
+    }
+
+    fn push_instance_var_op(
+        &self,
+        resource: &str,
+        op: crate::instance_world_api::InstanceVarOp,
+    ) -> Result<bool, ScriptError> {
+        let mut inner = self.inner.lock().expect("host lock");
+        let (api_version, caps) = inner
+            .resource_capabilities
+            .get(resource)
+            .cloned()
+            .unwrap_or((1, CapabilitiesManifest::default()));
+        let policy = inner.capability_policy.clone();
+        let res_arc: Arc<str> = Arc::from(resource);
+        let pushed =
+            inner
+                .instance_var_ops
+                .push_checked(&policy, &res_arc, api_version, &caps, op.clone())?;
+        if pushed {
+            match op {
+                crate::instance_world_api::InstanceVarOp::Set { bucket, key, value } => {
+                    if matches!(value, BagValue::Null) {
+                        inner.instance_vars.remove(&(bucket, key));
+                    } else {
+                        inner.instance_vars.insert((bucket, key), value);
+                    }
+                }
+                crate::instance_world_api::InstanceVarOp::Remove { bucket, key } => {
+                    inner.instance_vars.remove(&(bucket, key));
+                }
+                crate::instance_world_api::InstanceVarOp::ClearBucket { bucket } => {
+                    inner.instance_vars.retain(|(b, _), _| *b != bucket);
+                }
+            }
+        }
+        Ok(pushed)
+    }
+
+    fn get_instance_var(&self, bucket: u32, key: &str) -> Option<BagValue> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_vars
+            .get(&(bucket, key.to_owned()))
+            .cloned()
+    }
+
+    fn presentation_bridge(&self) -> Option<Arc<dyn crate::presentation_api::PresentationBridge>> {
+        Some(
+            self.inner
+                .lock()
+                .expect("host lock")
+                .presentation_bridge
+                .clone(),
+        )
+    }
+
+    fn player_block_query(
+        &self,
+    ) -> Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .player_block_query
+            .clone()
+    }
+
     fn push_deferral_action(&self, action: DeferralAction) {
         let mut st = self.inner.lock().expect("host lock");
         if st.deferral_actions.len() < 512 {
@@ -2417,11 +2775,24 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         Some(
             st.state_bags
-                .all_entries_snapshot()
-                .into_iter()
-                .map(|d| (d.target, d.key, d.value, d.replicated))
+                .iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
                 .collect(),
         )
+    }
+
+    fn synced_state_bags_epoch(&self) -> Option<u64> {
+        let st = self.inner.lock().expect("host lock");
+        if !st.state_bags_synced_from_store {
+            return None;
+        }
+        let copy_epoch = st.state_bags.mutation_epoch();
+        match st.synced_bag_epochs {
+            Some((source_epoch, synced_copy_epoch)) if synced_copy_epoch == copy_epoch => {
+                Some(source_epoch)
+            }
+            _ => Some(copy_epoch),
+        }
     }
 
     fn player_identifier(&self, player_id: PlayerId) -> Option<String> {
@@ -2761,6 +3132,9 @@ impl ScriptHostApi for InMemoryHostApi {
     fn dispose_resource(&self, resource: &str) -> DisposalReport {
         let mut st = self.inner.lock().expect("host lock");
         let report = st.ownership.dispose_resource(resource);
+        if !st.player_flag_owners.is_empty() {
+            st.disposed_flag_writers.insert(resource.to_owned());
+        }
         st.commands.retain(|_, c| c.resource != resource);
         st.key_mappings.retain(|k| k.resource != resource);
         st.settings_tab_ops.retain(|(r, _)| r != resource);
@@ -2770,6 +3144,8 @@ impl ScriptHostApi for InMemoryHostApi {
         st.server_callbacks.retain(|_, owner| owner != resource);
         st.nui_callbacks.retain(|_, owner| owner != resource);
         st.state_bag_watchers.retain(|_, owner| owner != resource);
+        st.instance_env_ops.purge_resource(resource);
+        st.instance_var_ops.purge_resource(resource);
         st.kvp_find_handles.clear_resource(resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);

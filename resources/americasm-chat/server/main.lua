@@ -2,47 +2,67 @@
 -- and explicit RP-lock rejection for /appearance.
 
 local function sendSystem(target, text)
-    TriggerClientEvent("cta:ui:chatMessage", target, "System", tostring(text))
+    -- Explicit 3rd arg `0` (`PlayerId::SERVER`) marks genuine server system notices so they
+    -- remain unblockable even when triggered synchronously inside a player command (`M2-F06-01`).
+    TriggerClientEvent("cta:ui:chatMessage", target, "System", tostring(text), 0)
 end
 
-local function broadcastChat(prefix, text)
-    TriggerClientEvent("cta:ui:chatMessage", -1, prefix, tostring(text))
+local function broadcastPlayerChat(src, prefix, text)
+    -- Always include authoritative numeric sender ID as 3rd arg so personal text blocks apply
+    -- reliably and spoofed character names ("Admin", "System") can never bypass F06 blocking.
+    TriggerClientEvent("cta:ui:chatMessage", -1, prefix, tostring(text), tonumber(src) or 0)
+end
+
+local function characterName(src)
+    if type(GetPlayerCharacterName) == "function" then
+        local name = GetPlayerCharacterName(src)
+        if name then return name end
+    end
+    return "Player #" .. tostring(src)
+end
+
+local function nearbyChat(src, args, kind, usage)
+    local msg = JoinArgs(args, 1)
+    if msg == "" then
+        sendSystem(src, usage)
+        return
+    end
+    if not lib.throttle("chat:broadcast", src, 5, 1) then
+        sendSystem(src, "[DENIED] Slow down.")
+        return
+    end
+    local name = characterName(src)
+    local text = kind == "me" and ("* " .. name .. " " .. msg) or ("** " .. msg .. " (( " .. name .. " ))")
+    local x, y, z = GetPlayerCoords(src)
+    if x == nil then
+        if src and src > 0 then
+            TriggerClientEvent("cta:ui:chatMessage", src, string.upper(kind), text, tonumber(src) or 0)
+        end
+        return
+    end
+    -- Do not give distant players the message or the sender's position.
+    local bucket = GetPlayerRoutingBucket(src)
+    local radius = ChatConfig.proximityRadius
+    for _, raw in ipairs(GetPlayers()) do
+        local pid = tonumber(raw)
+        if pid and GetPlayerRoutingBucket(pid) == bucket then
+            local px, py, pz = GetPlayerCoords(pid)
+            if px then
+                local dx, dy, dz = px - x, py - y, pz - z
+                if dx * dx + dy * dy + dz * dz <= radius * radius then
+                    TriggerClientEvent("cta:chat:proximity", pid, src, kind, text, x, y, z, radius)
+                end
+            end
+        end
+    end
 end
 
 RegisterCommand("me", function(src, args)
-    local msg = JoinArgs(args, 1)
-    if msg == "" then
-        sendSystem(src, "Usage: /me <action>")
-        return
-    end
-    if not lib.throttle("chat:broadcast", src, 5, 1) then
-        sendSystem(src, "[DENIED] Slow down.")
-        return
-    end
-    local x, y, z = GetPlayerCoords(src)
-    if x ~= nil then
-        TriggerClientEvent("cta:chat:proximity", -1, src, "me", "* Player #" .. tostring(src) .. " " .. msg, x, y, z, ChatConfig.proximityRadius)
-    elseif src and src > 0 then
-        TriggerClientEvent("cta:ui:chatMessage", src, "RP #" .. tostring(src), "* " .. msg)
-    end
+    nearbyChat(src, args, "me", "Usage: /me <action>")
 end, false)
 
 RegisterCommand("do", function(src, args)
-    local msg = JoinArgs(args, 1)
-    if msg == "" then
-        sendSystem(src, "Usage: /do <environment description>")
-        return
-    end
-    if not lib.throttle("chat:broadcast", src, 5, 1) then
-        sendSystem(src, "[DENIED] Slow down.")
-        return
-    end
-    local x, y, z = GetPlayerCoords(src)
-    if x ~= nil then
-        TriggerClientEvent("cta:chat:proximity", -1, src, "do", "** " .. msg .. " (( #" .. tostring(src) .. " ))", x, y, z, ChatConfig.proximityRadius)
-    elseif src and src > 0 then
-        TriggerClientEvent("cta:ui:chatMessage", src, "DO #" .. tostring(src), "** " .. msg)
-    end
+    nearbyChat(src, args, "do", "Usage: /do <environment description>")
 end, false)
 
 RegisterCommand("ooc", function(src, args)
@@ -55,7 +75,7 @@ RegisterCommand("ooc", function(src, args)
         sendSystem(src, "[DENIED] Slow down.")
         return
     end
-    broadcastChat("OOC #" .. tostring(src), msg)
+    broadcastPlayerChat(src, "OOC #" .. tostring(src), msg)
 end, false)
 
 RegisterCommand("players", function(src, args)
@@ -122,7 +142,7 @@ RegisterNetEvent("cta:chat:say", function(message)
     if msg == "" then
         return
     end
-    broadcastChat("Player #" .. tostring(src), msg)
+    broadcastPlayerChat(src, characterName(src), msg)
 end)
 
 exports("sendSystemMessage", function(target, message)

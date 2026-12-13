@@ -35,11 +35,12 @@ pub const STRICT_NUI_HOST_CSP: &str = "default-src 'none'; script-src https://am
 /// the virtual host; zero `unsafe-inline`, zero `unsafe-eval`, and frameable ONLY by the local
 /// `https://americasm-nui.local` host shell (`frame-ancestors https://americasm-nui.local`).
 ///
-/// This is NOT zero network access: CSP and `WebResourceRequested` do not cover WebRTC, so
-/// `RTCPeerConnection` ICE/STUN/TURN traffic can still reach any host. Closing that needs
-/// `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` passed through
-/// `ICoreWebView2EnvironmentOptions::put_AdditionalBrowserArguments`, which this crate does not
-/// bind (environment options are passed as null).
+/// WebRTC defense-in-depth (`SEC-MED-09`): CSP and `WebResourceRequested` alone do not govern
+/// ICE/STUN/TURN sockets, so [`crate::webview2`] unconditionally forces
+/// `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` in
+/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (overriding any weaker pre-existing flag) AND injects
+/// [`crate::webview2::WEBRTC_DISABLE_INIT_SCRIPT`] via `AddScriptToExecuteOnDocumentCreated` to
+/// freeze/disable `RTCPeerConnection` and friends before any resource JavaScript runs.
 pub const STRICT_NUI_FRAME_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors https://americasm-nui.local; object-src 'none'; sandbox allow-scripts allow-forms;";
 
 /// Backward-compatible alias for [`STRICT_NUI_FRAME_CSP`].
@@ -152,7 +153,7 @@ pub fn contains_xss_or_unsafe_script(text: &str) -> bool {
         "document.write(",
     ];
     FORBIDDEN.iter().any(|pat| lower.contains(pat))
-        || contains_dynamic_code_eval(&lower)
+        || contains_dynamic_code_eval(text, &lower)
         || contains_inline_event_handler(&lower)
         || contains_attr_assignment(&lower, "srcdoc")
 }
@@ -173,9 +174,12 @@ fn is_strict_virtual_host_url(after: &str) -> bool {
     }
 }
 
-/// Detects `eval(...)`, `new Function(...)`, and string-argument `setTimeout`/`setInterval`.
-fn contains_dynamic_code_eval(lower: &str) -> bool {
-    if contains_call_ident(lower, "eval") || contains_new_function(lower) {
+/// Detects `eval(...)`, `new Function(...)`, `Function(...)`, and string-argument `setTimeout`/`setInterval`.
+fn contains_dynamic_code_eval(content: &str, lower: &str) -> bool {
+    if contains_call_ident(lower, "eval")
+        || contains_new_function(lower)
+        || contains_call_ident(content, "Function")
+    {
         return true;
     }
     contains_string_timer_call(lower, "settimeout")
@@ -416,11 +420,17 @@ pub fn audit_nui_asset_csp_for(
     content: &str,
 ) -> Result<(), NuiError> {
     let lower = content.to_ascii_lowercase();
-    if contains_dynamic_code_eval(&lower) {
+    if contains_dynamic_code_eval(content, &lower) {
         return Err(NuiError::CspViolation {
             file: rel_path.to_owned(),
             reason: "dynamic code evaluation (eval / new Function / string timer) is forbidden"
                 .to_owned(),
+        });
+    }
+    if lower.contains("rtcpeerconnection") || lower.contains("webkitrtcpeerconnection") {
+        return Err(NuiError::CspViolation {
+            file: rel_path.to_owned(),
+            reason: "WebRTC RTCPeerConnection is forbidden by NUI privacy policy".to_owned(),
         });
     }
     // Reject external HTTP/HTTPS/WS/WSS origins (only exact https://americasm-nui.local is allowed).

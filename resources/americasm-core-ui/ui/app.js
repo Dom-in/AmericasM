@@ -6,6 +6,7 @@
   let nextReqId = 1;
   const state = {
     activeView: "none",
+    chatOwner: "native",
     characterLocked: false,
     activeShop: null, // { id, name, kind: "clothing" | "barber" }
     browserTab: "masterlist",
@@ -13,6 +14,9 @@
     favorites: new Set(),
     orbitDragging: false,
     orbitLastX: 0,
+    lastScoreboard: null,
+    hasBlockState: false,
+    blockStateByPid: new Map(),
   };
 
   function postNui(callbackName, payload) {
@@ -167,23 +171,85 @@
     }
   }
 
+  function normalizeChatText(raw) {
+    const cleaned = String(raw || "").replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+    if (!cleaned) {
+      return "";
+    }
+    let bytes = 0;
+    let out = "";
+    for (const ch of cleaned) {
+      const cp = ch.codePointAt(0);
+      const len = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (bytes + len > 256) {
+        break;
+      }
+      bytes += len;
+      out += ch;
+    }
+    return out;
+  }
+
+  function applyAccessibility(profile) {
+    if (!profile || typeof profile !== "object") {
+      return;
+    }
+    const root = document.documentElement;
+    const rawScale = Number(profile.textScale);
+    const scale = Number.isFinite(rawScale) ? Math.max(0.85, Math.min(1.5, rawScale)) : 1;
+    const rawInset = Number(profile.safeAreaInsetPx);
+    const inset = Number.isFinite(rawInset) ? Math.max(0, Math.min(64, Math.round(rawInset))) : 0;
+    root.style.setProperty("--ui-text-scale", String(scale));
+    root.style.setProperty("--ui-safe-inset", String(inset) + "px");
+    if (profile.highContrast) {
+      root.setAttribute("data-high-contrast", "true");
+    } else {
+      root.removeAttribute("data-high-contrast");
+    }
+    if (profile.reducedMotion) {
+      root.setAttribute("data-reduced-motion", "true");
+    } else {
+      root.removeAttribute("data-reduced-motion");
+    }
+  }
+
+  function applyChatOwner(owner) {
+    const isNui = owner === "nui";
+    state.chatOwner = isNui ? "nui" : "native";
+    const input = byId("chat-input");
+    if (input) {
+      input.disabled = !isNui;
+    }
+    if (!isNui && state.activeView === "view-chat") {
+      hideAllViews();
+      postNui("ui:close", {});
+    }
+  }
+
   function appendChatMessage(sender, text) {
     const box = byId("chat-messages");
+    const wasAtBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= 24;
     const line = document.createElement("div");
+    line.className = "chat-line";
     const who = document.createElement("strong");
+    who.className = "chat-sender";
     who.textContent = String(sender || "Server") + ": ";
     const body = document.createElement("span");
-    body.textContent = String(text || "");
+    body.className = "chat-body";
+    body.textContent = normalizeChatText(text);
     line.appendChild(who);
     line.appendChild(body);
     box.appendChild(line);
     while (box.childElementCount > 60) {
       box.removeChild(box.firstElementChild);
     }
-    box.scrollTop = box.scrollHeight;
+    if (wasAtBottom) {
+      box.scrollTop = box.scrollHeight;
+    }
   }
 
   function renderScoreboard(data) {
+    state.lastScoreboard = data;
     showView("view-scoreboard");
     byId("scoreboard-title").textContent = String(data.serverName || "AmericasM Server");
     const players = Array.isArray(data.players) ? data.players : [];
@@ -197,6 +263,39 @@
         td.textContent = String(val);
         tr.appendChild(td);
       }
+      const actionTd = document.createElement("td");
+      actionTd.className = "row-actions";
+      if (p.canBlock) {
+        const cached = state.blockStateByPid.get(Number(p.id));
+        const voiceBlocked = state.hasBlockState
+          ? Boolean(cached && cached.voice)
+          : Boolean(p.voiceBlocked);
+        const textBlocked = state.hasBlockState
+          ? Boolean(cached && cached.text)
+          : Boolean(p.textBlocked);
+        const voiceBtn = document.createElement("button");
+        voiceBtn.type = "button";
+        voiceBtn.className = voiceBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
+        voiceBtn.textContent = voiceBlocked ? "Unblock Voice" : "Block Voice";
+        voiceBtn.addEventListener("click", function () {
+          postNui("blocks:toggleVoice", { playerId: p.id });
+        });
+        const textBtn = document.createElement("button");
+        textBtn.type = "button";
+        textBtn.className = textBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
+        textBtn.textContent = textBlocked ? "Unblock Text" : "Block Text";
+        textBtn.addEventListener("click", function () {
+          postNui("blocks:toggleText", { playerId: p.id });
+        });
+        actionTd.appendChild(voiceBtn);
+        actionTd.appendChild(textBtn);
+      } else {
+        const selfTag = document.createElement("span");
+        selfTag.className = "muted";
+        selfTag.textContent = "You";
+        actionTd.appendChild(selfTag);
+      }
+      tr.appendChild(actionTd);
       tbody.appendChild(tr);
     }
   }
@@ -291,20 +390,38 @@
       }
     });
 
-    // Chat submit (blocks /appearance bypass client-side too!)
+    // Chat submit (single owner guard + normalized text + focus restore; blocks /appearance bypass too)
     byId("chat-form").addEventListener("submit", function (e) {
       e.preventDefault();
       const input = byId("chat-input");
-      const msg = (input.value || "").trim();
+      if (state.chatOwner !== "nui") {
+        hideAllViews();
+        postNui("ui:close", {});
+        return;
+      }
+      const msg = normalizeChatText(input.value || "");
       input.value = "";
       if (!msg) {
+        hideAllViews();
+        postNui("ui:close", {});
         return;
       }
       if (msg.toLowerCase().startsWith("/appearance")) {
         appendChatMessage("System", "Appearance is RP-locked. Visit a Clothing Store or Barber Shop.");
+        hideAllViews();
+        postNui("ui:close", {});
         return;
       }
+      hideAllViews();
       postNui("chat:send", { message: msg });
+    });
+
+    // Losing focus while chat is open closes the view and restores game input.
+    window.addEventListener("blur", function () {
+      if (state.activeView === "view-chat") {
+        hideAllViews();
+        postNui("ui:close", {});
+      }
     });
 
     // Creator live preview + permanent-lock confirmation modal
@@ -398,15 +515,48 @@
         showView("view-browser");
         renderServerBrowser();
         break;
+      case "ui:accessibility":
+        applyAccessibility(msg);
+        break;
+      case "chat:mode":
+        applyChatOwner(msg.owner);
+        break;
       case "chat:open":
+        if (msg.owner === "nui") {
+          applyChatOwner("nui");
+        }
+        if (state.chatOwner !== "nui") {
+          hideAllViews();
+          postNui("ui:close", {});
+          break;
+        }
         showView("view-chat");
         byId("chat-input").focus();
         break;
       case "chat:message":
-        appendChatMessage(msg.sender, msg.text);
+        if (state.chatOwner === "nui") {
+          appendChatMessage(msg.sender, msg.text);
+        }
         break;
       case "scoreboard:open":
         renderScoreboard(msg);
+        break;
+      case "blocks:state":
+        state.hasBlockState = true;
+        state.blockStateByPid = new Map();
+        if (Array.isArray(msg.entries)) {
+          for (const entry of msg.entries) {
+            if (entry && entry.onlinePlayerId != null) {
+              state.blockStateByPid.set(Number(entry.onlinePlayerId), {
+                voice: Boolean(entry.voice),
+                text: Boolean(entry.text),
+              });
+            }
+          }
+        }
+        if (state.activeView === "view-scoreboard" && state.lastScoreboard) {
+          renderScoreboard(state.lastScoreboard);
+        }
         break;
       case "character:openCreator":
         if (!state.characterLocked) {

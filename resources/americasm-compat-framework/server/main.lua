@@ -16,8 +16,69 @@ local MAX_AMOUNT = 1000000000
 local MAX_ITEM_COUNT = 1000000
 local DEFAULT_JOB = { name = "unemployed", label = "Unemployed", grade = 0, grade_name = "unemployed", grade_label = "Unemployed", onduty = false, salary = 0 }
 
+local MAX_OFFLINE_RECORDS = 512
+
 local players = {}   -- [src] = record
-local byIdentifier = {} -- identifier -> record (kept across reconnects for this server session)
+local lastDataReqAt = {} -- [src] = unixSeconds
+local byIdentifier = {} -- identifier -> record (bounded offline cache for reconnects)
+local offlineOrder = {} -- FIFO queue of { id = identifier, seq = seq }
+local offlineHead = 1
+local offlineTail = 0
+local offlineCount = 0
+local nextOfflineSeq = 0
+
+local function isDefaultRecord(rec)
+    if rec == nil then
+        return true
+    end
+    if rec.money == nil
+        or rec.money.cash ~= START_CASH
+        or rec.money.bank ~= START_BANK
+        or (rec.money.black_money or 0) ~= 0
+    then
+        return false
+    end
+    local job = rec.job
+    if job == nil
+        or job.name ~= DEFAULT_JOB.name
+        or job.label ~= DEFAULT_JOB.label
+        or job.grade ~= DEFAULT_JOB.grade
+        or job.grade_name ~= DEFAULT_JOB.grade_name
+        or job.grade_label ~= DEFAULT_JOB.grade_label
+        or job.onduty ~= DEFAULT_JOB.onduty
+        or job.salary ~= DEFAULT_JOB.salary
+    then
+        return false
+    end
+    if next(rec.items) ~= nil or next(rec.metadata) ~= nil then
+        return false
+    end
+    return true
+end
+
+local function enqueueOfflineRecord(rec)
+    nextOfflineSeq = nextOfflineSeq + 1
+    rec._offlineSeq = nextOfflineSeq
+    offlineTail = offlineTail + 1
+    offlineOrder[offlineTail] = { id = rec.identifier, seq = nextOfflineSeq }
+    offlineCount = offlineCount + 1
+    while offlineCount > MAX_OFFLINE_RECORDS and offlineHead <= offlineTail do
+        local entry = offlineOrder[offlineHead]
+        offlineOrder[offlineHead] = nil
+        offlineHead = offlineHead + 1
+        local candidate = entry and byIdentifier[entry.id]
+        if candidate ~= nil and candidate.source == nil and candidate._offlineSeq == entry.seq then
+            byIdentifier[entry.id] = nil
+            offlineCount = offlineCount - 1
+        end
+    end
+    if offlineHead > offlineTail then
+        offlineOrder = {}
+        offlineHead = 1
+        offlineTail = 0
+        offlineCount = 0
+    end
+end
 
 local function started(name)
     return type(GetResourceState) == "function" and GetResourceState(name) == "started"
@@ -69,19 +130,36 @@ local function copyJob(job)
     }
 end
 
-local function getRecord(src)
-    src = tonumber(src)
-    if src == nil then
+local function isFiniteNumber(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function parsePlayerId(raw)
+    local n = tonumber(raw)
+    if not isFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
-    return players[src]
+    local pid = math.floor(n)
+    if pid < 1 or pid > 65535 then
+        return nil
+    end
+    return pid
+end
+
+local function getRecord(src)
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return nil
+    end
+    return players[pid]
 end
 
 local function ensureRecord(src, name)
-    src = tonumber(src)
-    if src == nil or src <= 0 then
+    local pid = parsePlayerId(src)
+    if pid == nil then
         return nil
     end
+    src = pid
     local rec = players[src]
     if rec then
         return rec
@@ -97,6 +175,11 @@ local function ensureRecord(src, name)
             metadata = {},
         }
         byIdentifier[identifier] = rec
+    elseif rec._offlineSeq ~= nil then
+        rec._offlineSeq = nil
+        if offlineCount > 0 then
+            offlineCount = offlineCount - 1
+        end
     end
     rec.source = src
     rec.name = name or rec.name or ("Player " .. src)
@@ -171,8 +254,12 @@ end
 
 local function changeItem(rec, item, count, add)
     item = tostring(item or "")
-    count = math.floor(tonumber(count) or 1)
-    if item == "" or count <= 0 or count > MAX_ITEM_COUNT then
+    local raw = (count == nil) and 1 or tonumber(count)
+    if not isFiniteNumber(raw) or math.floor(raw) ~= raw then
+        return false
+    end
+    count = math.floor(raw)
+    if item == "" or #item > 64 or count <= 0 or count > MAX_ITEM_COUNT then
         return false
     end
     if started(INVENTORY) then
@@ -248,7 +335,10 @@ AddEventHandler("playerJoining", function(src, name)
 end)
 
 AddEventHandler("playerDropped", function(src, reason)
-    local id = tonumber(src) or tonumber(source)
+    local id = parsePlayerId(src) or parsePlayerId(source)
+    if id then
+        lastDataReqAt[id] = nil
+    end
     local rec = id and players[id]
     if rec then
         TriggerEvent("amfw:server:playerDropped", id, reason or "")
@@ -256,14 +346,24 @@ AddEventHandler("playerDropped", function(src, reason)
         TriggerEvent("QBCore:Server:OnPlayerUnload", id)
         rec.source = nil
         players[id] = nil
+        if isDefaultRecord(rec) then
+            byIdentifier[rec.identifier] = nil
+        else
+            enqueueOfflineRecord(rec)
+        end
     end
 end)
 
 RegisterNetEvent("amfw:server:requestPlayerData", function()
-    local src = tonumber(source)
+    local src = parsePlayerId(source)
     if src == nil then
         return
     end
+    local now = os.time()
+    if now - (lastDataReqAt[src] or 0) < 1 then
+        return
+    end
+    lastDataReqAt[src] = now
     local rec = players[src] or ensureRecord(src)
     if rec then
         pushToClient(rec, "loaded")
@@ -325,7 +425,11 @@ exports("SetJob", function(src, name, grade, label, gradeLabel)
         return false
     end
     local last = copyJob(rec.job)
-    grade = math.max(0, math.floor(tonumber(grade) or 0))
+    local rawGrade = tonumber(grade)
+    if not isFiniteNumber(rawGrade) then
+        rawGrade = 0
+    end
+    grade = math.max(0, math.min(1000, math.floor(rawGrade)))
     rec.job = {
         name = name,
         label = type(label) == "string" and label ~= "" and label or name,
@@ -407,10 +511,17 @@ exports("UseItem", function(src, item)
 end)
 
 exports("Notify", function(src, message, kind)
-    if tonumber(src) == nil then
+    local n = tonumber(src)
+    if not isFiniteNumber(n) or math.floor(n) ~= n then
         return false
     end
-    TriggerClientEvent("amfw:client:notify", tonumber(src), tostring(message or ""), tostring(kind or "inform"))
+    local target = math.floor(n)
+    if target ~= -1 and (target < 1 or target > 65535) then
+        return false
+    end
+    local cleanMsg = string.sub(string.gsub(tostring(message or ""), "[%c]", " "), 1, 256)
+    local cleanKind = string.sub(string.gsub(tostring(kind or "inform"), "[%c]", ""), 1, 32)
+    TriggerClientEvent("amfw:client:notify", target, cleanMsg, cleanKind)
     return true
 end)
 

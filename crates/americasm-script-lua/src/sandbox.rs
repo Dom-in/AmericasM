@@ -99,6 +99,14 @@ pub(crate) fn credit_native_io(started: Instant) {
     NATIVE_IO_US.with(|c| c.set(c.get().saturating_add(us)));
 }
 
+/// Credits the time since `started`, spent in trusted native code a resource called (its C#
+/// assemblies), so the CPU watchdogs armed on this thread count Lua alone. Unlike native I/O it
+/// is not capped: the watchdog cannot stop .NET code, only Lua.
+pub fn credit_trusted_native(started: Instant) {
+    let us = started.elapsed().as_micros() as u64;
+    NATIVE_IO_US.with(|c| c.set(c.get().saturating_add(us)));
+}
+
 /// Lock-free atomic watchdog shared between the VM owner and the `LUA_MASKCOUNT` hook.
 pub struct WatchdogState {
     epoch: Instant,

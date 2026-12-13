@@ -80,6 +80,17 @@ local function recordAdminAction(adminSrc, action, target, detail)
     print("[ADMIN #" .. tostring(adminSrc) .. "] " .. tostring(action) .. " target=" .. tostring(target) .. " detail=" .. tostring(detail))
 end
 
+local function sanitizeAdminText(raw, maxLen)
+    local s = string.gsub(tostring(raw or ""), "[%c]", " ")
+    s = string.gsub(s, "^%s+", "")
+    s = string.gsub(s, "%s+$", "")
+    local limit = maxLen or 200
+    if #s > limit then
+        s = string.sub(s, 1, limit)
+    end
+    return s
+end
+
 local function joinTail(args, startIndex)
     if type(args) ~= "table" then
         return ""
@@ -88,7 +99,7 @@ local function joinTail(args, startIndex)
     for i = startIndex, #args do
         parts[#parts + 1] = tostring(args[i])
     end
-    return table.concat(parts, " ")
+    return sanitizeAdminText(table.concat(parts, " "), 256)
 end
 
 -- /tp <player_id> <x> <y> <z>
@@ -100,8 +111,8 @@ RegisterCommand("tp", function(src, args)
     local x = tonumber(args and args[2])
     local y = tonumber(args and args[3])
     local z = tonumber(args and args[4])
-    if tid == nil or not isFiniteInRange(x, -50000.0, 50000.0) or not isFiniteInRange(y, -50000.0, 50000.0) or not isFiniteInRange(z, -2000.0, 10000.0) then
-        replyAdmin(src, "Usage: /tp <player_id> <x> <y> <z> (finite world coordinates)")
+    if tid == nil or not isFiniteInRange(x, -16000.0, 16000.0) or not isFiniteInRange(y, -16000.0, 16000.0) or not isFiniteInRange(z, -500.0, 5000.0) then
+        replyAdmin(src, "Usage: /tp <player_id> <x> <y> <z> (finite world coordinates within +/-16000 XY, -500..5000 Z)")
         return
     end
     if not canActOnTarget(src, tid) then
@@ -262,10 +273,10 @@ RegisterCommand("givecash", function(src, args)
         local econ = exports["americasm-economy"]
         if amt > 0 and type(econ.AddMoney) == "function" then
             local ok, res = pcall(econ.AddMoney, econ, tid, "cash", amt)
-            adjusted = ok and res == true
+            adjusted = ok and (res == true or (type(res) == "table" and res.ok == true))
         elseif amt < 0 and type(econ.RemoveMoney) == "function" then
             local ok, res = pcall(econ.RemoveMoney, econ, tid, "cash", -amt)
-            adjusted = ok and res == true
+            adjusted = ok and (res == true or (type(res) == "table" and res.ok == true))
         end
     end
     if not adjusted then
@@ -293,6 +304,9 @@ RegisterCommand("time", function(src, args)
     local m = math.floor(minute)
     GlobalState.world_hour = h
     GlobalState.world_minute = m
+    if type(SetWorldTime) == "function" then
+        SetWorldTime(h, m)
+    end
     TriggerClientEvent("admin:setTime", -1, h, m)
     recordAdminAction(src, "time", "world", string.format("%02d:%02d", h, m))
     replyAdmin(src, string.format("World clock set to %02d:%02d.", h, m))
@@ -309,6 +323,9 @@ RegisterCommand("weather", function(src, args)
         return
     end
     GlobalState.world_weather = weather
+    if type(SetWorldWeather) == "function" then
+        SetWorldWeather(weather)
+    end
     TriggerClientEvent("admin:setWeather", -1, weather)
     recordAdminAction(src, "weather", "world", weather)
     replyAdmin(src, "World weather set to " .. weather .. ".")

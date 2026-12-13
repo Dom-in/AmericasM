@@ -22,12 +22,16 @@ Open [the panel](http://127.0.0.1:30125) and sign in with the panel owner token.
 
 Create separate staff accounts under Admins. Each token must be unique and contain 16–256 visible ASCII characters. Use a randomly generated secret. The panel stores a digest and cannot show the token again. Changing or removing an account ends its existing panel sessions. Omitting `--accounts-file` makes managed accounts temporary.
 
-| Role | Additional access |
-| --- | --- |
-| Viewer | Status, players, recent history and resource state |
-| Moderator | Private warnings, kicks, bans, unbans and announcements |
-| Admin | Resource actions, logs, audit, access controls, restart policy and backups |
-| Superadmin | Console and staff accounts |
+| Role | Canonical capabilities | Access summary |
+| --- | --- | --- |
+| Viewer | `status.read` | Read-only status, players, recent history, resources, resmon, world, and supervision state |
+| Moderator | + `moderation.act` | Bans list, private warnings, kicks, bans, unbans, and announcements |
+| Admin | + `resources.manage`, `world.manage`, `access.manage`, `logs.read`, `supervision.manage`, `backup.create` | Resource start/stop/restart (including resmon), world policy/presets/switches/loading screen, whitelist, logs, audit, scheduled restarts, crash recovery supervision, and hot SQLite backups |
+| Superadmin | + `console.execute`, `admins.manage` | Raw server console, console-backed player controls (give money/freeze/bucket), bot controls, and staff account management |
+
+Both the panel UI and API routes enforce the same server-advertised `capabilities` list returned by `/api/login` and `/api/session`. Actions not present in a session's capabilities are hidden from the UI and return HTTP `403` from the API.
+
+When triggering a hot SQLite backup (`backup.create`), confirm the displayed backup receipt path exists on disk and passes restore readiness verification before destructive maintenance or upgrades.
 
 Players identifies the current session. A player may return under a different number. Check history by identity before acting. A warning receipt means the server queued the message. Check the recipient's chat to verify display. Ban durations are whole minutes. Permanent bans require an explicit choice in the panel.
 

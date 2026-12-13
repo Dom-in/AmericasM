@@ -4,8 +4,19 @@
 
 local lockedCharacters = {}   -- [ownerCtaId] = { fullName, model, createdAt }
 local grantedIdentities = {}  -- [ownerCtaId] = true
+local persistedIdentities = {} -- [ownerCtaId] = true once persisted to/loaded from SQLite
+local activeCtaByPid = {}     -- [playerId] = ownerCtaId (for playerDropped eviction)
 local activeSessions = {}     -- [playerId] = true
 local dbReady = false
+
+local function hasActivePidForCta(ctaId)
+    for _, activeCta in pairs(activeCtaByPid) do
+        if activeCta == ctaId then
+            return true
+        end
+    end
+    return false
+end
 
 local function isFiniteNumber(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -32,6 +43,7 @@ local function resolvePlayerIdentity(rawPlayerId)
     if type(ctaId) ~= "string" or ctaId == "" then
         return nil, nil
     end
+    activeCtaByPid[pid] = ctaId
     return pid, ctaId
 end
 
@@ -65,6 +77,7 @@ local function loadLockedFromDb(ctaId)
             createdAt = tonumber(rows[1].granted_at) or os.time(),
         }
         grantedIdentities[ctaId] = true
+        persistedIdentities[ctaId] = true
         return true
     end
     return false
@@ -72,13 +85,18 @@ end
 
 local function persistCreatorGrant(ctaId, fullName, model, createdAt)
     if not dbReady or type(ctaId) ~= "string" or ctaId == "" then
-        return
+        return false
     end
-    pcall(
+    local ok = pcall(
         DbExecute,
         "INSERT OR IGNORE INTO res_americasm_character_creator_grants (owner_cta_id, full_name, model, granted_at) VALUES (?, ?, ?, ?)",
         { ctaId, fullName, model, createdAt }
     )
+    if ok == true then
+        persistedIdentities[ctaId] = true
+        return true
+    end
+    return false
 end
 
 local function isLocked(playerId)
@@ -163,6 +181,28 @@ local function beginCreator(playerId)
         )
         return false, "character already RP-locked"
     end
+    -- Prevent mid-combat / pursuit self-isolation into the solo creator routing bucket (`SEC-MED-07`):
+    -- refuse if downed, injured/dead, or already re-invoking creator after exiting.
+    if type(GetPlayerHealth) == "function" then
+        local okHp, hp = pcall(GetPlayerHealth, pid)
+        if okHp and type(hp) == "number" and hp == hp and hp < 95.0 then
+            TriggerClientEvent("cta:creator:rejected", pid, "Cannot enter Character Creator while injured or incapacitated.")
+            return false, "player injured or incapacitated"
+        end
+    end
+    if exports["americasm-death-respawn"] ~= nil then
+        local okDown, downed = pcall(function()
+            return exports["americasm-death-respawn"]:IsDowned(pid)
+        end)
+        if okDown and downed == true then
+            TriggerClientEvent("cta:creator:rejected", pid, "Cannot enter Character Creator while incapacitated.")
+            return false, "player is incapacitated"
+        end
+    end
+    if activeSessions[pid] == "closed" then
+        TriggerClientEvent("cta:creator:rejected", pid, "Character Creator can only be entered once per session.")
+        return false, "creator session already used"
+    end
 
     activeSessions[pid] = true
     if CreatorConfig.isolateRoutingBucket and SetPlayerRoutingBucket then
@@ -201,7 +241,7 @@ local function finalizeCreation(pid, ctaId, fullName, modelStr)
         model = modelStr,
         createdAt = now,
     }
-    activeSessions[pid] = nil
+    activeSessions[pid] = "closed"
 
     -- The native create already leaves the private creator bucket; do it here only if the
     -- player is somehow still in it.
@@ -310,7 +350,20 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
+        local ctaId = activeCtaByPid[pid]
+        if ctaId == nil and type(GetPlayerIdentifier) == "function" then
+            local resolved = GetPlayerIdentifier(pid)
+            if type(resolved) == "string" and resolved ~= "" then
+                ctaId = resolved
+            end
+        end
         activeSessions[pid] = nil
+        activeCtaByPid[pid] = nil
+        if dbReady and ctaId ~= nil and persistedIdentities[ctaId] and not hasActivePidForCta(ctaId) then
+            lockedCharacters[ctaId] = nil
+            grantedIdentities[ctaId] = nil
+            persistedIdentities[ctaId] = nil
+        end
     end
 end)
 
@@ -355,7 +408,11 @@ AddEventHandler("onResourceStart", function(resName)
                 }
             end)
             lib.callback.register("americasm:creator:submit", function(src, firstName, lastName, pedModel)
-                local ok, msg = completeCreator(src, firstName, lastName, pedModel)
+                local pid = parsePlayerId(src)
+                if pid == nil or (type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("creator", pid, 3, 0.5)) then
+                    return { ok = false, message = "Slow down." }
+                end
+                local ok, msg = completeCreator(pid, firstName, lastName, pedModel)
                 return { ok = ok, message = msg }
             end)
         end

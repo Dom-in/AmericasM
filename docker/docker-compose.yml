@@ -1,6 +1,14 @@
 # AmericasM Linux Stack (non-root UID 10001)
+# Default starts the bundled resource pack at /var/lib/americasm/resources with persistent server_data volume
+# and a loopback-bound standalone americasm-webpanel on 127.0.0.1:30140.
+#
 # Required environment variables (pass via `.env` or shell, NEVER commit real tokens):
 #   CTA_ADMIN_API_TOKEN - Shared Bearer secret between americasm-server & americasm-webpanel
+#
+# Optional custom resource pack:
+#   To override with a host resource directory without masking /var/lib/americasm/resources, add a compose
+#   override that mounts `${CUSTOM_RESOURCES_DIR:?set CUSTOM_RESOURCES_DIR}:/var/lib/americasm/custom-resources:ro`
+#   and sets `--resources-dir /var/lib/americasm/custom-resources` on americasm-server.
 
 services:
   americasm-server:
@@ -11,6 +19,8 @@ services:
     user: "10001:10001"
     entrypoint: ["/usr/local/bin/americasm-server"]
     command:
+      - "--config"
+      - "/var/lib/americasm/data/server.toml"
       - "--bind"
       - "0.0.0.0:30120"
       - "--name"
@@ -27,6 +37,8 @@ services:
       RUST_LOG: "${RUST_LOG:-info}"
       # Read by americasm-server at startup; kept out of the process command line.
       CTA_ADMIN_API_TOKEN: "${CTA_ADMIN_API_TOKEN:?set CTA_ADMIN_API_TOKEN before starting}"
+      AMERICASM_ADMIN_ALLOWED_ORIGINS: "${AMERICASM_ADMIN_ALLOWED_ORIGINS:-}"
+      AMERICASM_ADMIN_TRUSTED_PROXIES: "${AMERICASM_ADMIN_TRUSTED_PROXIES:-}"
     ports:
       - "30120:30120/udp"
       - "30122:30122/tcp"
@@ -39,6 +51,8 @@ services:
       start_period: 15s
       retries: 3
     read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:

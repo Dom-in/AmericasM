@@ -52,6 +52,64 @@
     return name.length > 0 ? name : null;
   }
 
+  function makeAbortError(message) {
+    const msg = message || "The operation was aborted.";
+    if (typeof DOMException === "function") {
+      return new DOMException(msg, "AbortError");
+    }
+    const err = new Error(msg);
+    err.name = "AbortError";
+    return err;
+  }
+
+  function isRequestLike(input) {
+    return (
+      input !== null &&
+      typeof input === "object" &&
+      typeof input.url === "string" &&
+      typeof input.method === "string"
+    );
+  }
+
+  function extractRawUrl(input) {
+    if (typeof input === "string") {
+      return input;
+    }
+    if (input && typeof input === "object") {
+      if (typeof input.url === "string") {
+        return input.url;
+      }
+      if (typeof input.href === "string") {
+        return input.href;
+      }
+    }
+    return null;
+  }
+
+  function normalizeMethod(rawMethod) {
+    return String(rawMethod || "GET").trim().toUpperCase();
+  }
+
+  function validateMethodAndBody(method, hasBody) {
+    if (method === "GET" || method === "HEAD") {
+      if (hasBody) {
+        return new TypeError(
+          "NUI callback request with " + method + " method cannot have a body"
+        );
+      }
+      if (method === "HEAD") {
+        return new TypeError("NUI callback does not support HTTP method HEAD");
+      }
+      return null;
+    }
+    if (method !== "POST") {
+      return new TypeError(
+        "NUI callback does not support HTTP method '" + method + "' (expected POST or GET)"
+      );
+    }
+    return null;
+  }
+
   function parseBody(body) {
     if (body === undefined || body === null || body === "") {
       return {};
@@ -63,26 +121,155 @@
         return body;
       }
     }
+    if (typeof URLSearchParams === "function" && body instanceof URLSearchParams) {
+      const obj = {};
+      body.forEach(function (value, key) {
+        obj[key] = value;
+      });
+      return obj;
+    }
+    if (typeof FormData === "function" && body instanceof FormData) {
+      const obj = {};
+      body.forEach(function (value, key) {
+        obj[key] = typeof value === "string" ? value : String(value);
+      });
+      return obj;
+    }
+    if (typeof ArrayBuffer === "function" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+      if (typeof TextDecoder === "function") {
+        const text = new TextDecoder().decode(body);
+        return parseBody(text);
+      }
+      return {};
+    }
     return body;
   }
 
-  function postCallback(callback, payload) {
+  function resolveFetchBody(input, init, method) {
+    const hasInitBody = Boolean(init && init.body !== undefined && init.body !== null);
+    if (hasInitBody) {
+      const methodErr = validateMethodAndBody(method, true);
+      if (methodErr) {
+        return Promise.reject(methodErr);
+      }
+      if (
+        typeof ReadableStream === "function" &&
+        init.body instanceof ReadableStream
+      ) {
+        return Promise.reject(
+          new TypeError("NUI callback does not support streaming ReadableStream request bodies")
+        );
+      }
+      return Promise.resolve(parseBody(init.body));
+    }
+
+    if (isRequestLike(input)) {
+      const methodErr = validateMethodAndBody(method, false);
+      if (methodErr) {
+        return Promise.reject(methodErr);
+      }
+      if (method === "GET") {
+        return Promise.resolve({});
+      }
+      if (input.bodyUsed) {
+        return Promise.reject(new TypeError("NUI callback Request body has already been used"));
+      }
+      if (typeof input.clone === "function" && typeof input.text === "function") {
+        try {
+          return input
+            .clone()
+            .text()
+            .then(function (text) {
+              return parseBody(text);
+            });
+        } catch (_err) {
+          return input.text().then(function (text) {
+            return parseBody(text);
+          });
+        }
+      }
+      if (typeof input.text === "function") {
+        return input.text().then(function (text) {
+          return parseBody(text);
+        });
+      }
+      return Promise.resolve({});
+    }
+
+    const methodErr = validateMethodAndBody(method, false);
+    if (methodErr) {
+      return Promise.reject(methodErr);
+    }
+    return Promise.resolve({});
+  }
+
+  function cancelPending(reqId, err) {
+    const entry = pending.get(reqId);
+    if (!entry) {
+      return false;
+    }
+    pending.delete(reqId);
+    window.clearTimeout(entry.timer);
+    if (entry.cleanup) {
+      entry.cleanup();
+    }
+    if (err && typeof entry.reject === "function") {
+      entry.reject(err);
+    }
+    return true;
+  }
+
+  function postCallback(callback, payload, options) {
+    const opts = options || {};
+    const signal = opts.signal || null;
+    const timeoutMs =
+      typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : REPLY_TIMEOUT_MS;
+
+    if (signal && signal.aborted) {
+      return Promise.reject(makeAbortError("NUI callback '" + callback + "' aborted"));
+    }
+
     const reqId = nextReqId++;
+    if (typeof opts.onReqId === "function") {
+      opts.onReqId(reqId);
+    }
     const envelope = { callback: callback, reqId: reqId, payload: payload };
     return new Promise(function (resolve, reject) {
+      let onAbort = null;
+      const cleanup = function () {
+        if (signal && onAbort && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
       const timer = window.setTimeout(function () {
-        pending.delete(reqId);
-        reject(new Error("NUI callback '" + callback + "' timed out"));
-      }, REPLY_TIMEOUT_MS);
-      pending.set(reqId, { resolve: resolve, timer: timer });
+        const err = new Error("NUI callback '" + callback + "' timed out");
+        err.name = "TimeoutError";
+        cancelPending(reqId, err);
+      }, timeoutMs);
+
+      pending.set(reqId, {
+        resolve: resolve,
+        reject: reject,
+        timer: timer,
+        cleanup: cleanup,
+      });
+
+      if (signal && typeof signal.addEventListener === "function") {
+        onAbort = function () {
+          cancelPending(reqId, makeAbortError("NUI callback '" + callback + "' aborted"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
       if (window.parent && window.parent !== window) {
         window.parent.postMessage(envelope, HOST_ORIGIN);
       } else if (window.chrome && window.chrome.webview) {
         window.chrome.webview.postMessage(JSON.stringify(envelope));
       } else {
-        window.clearTimeout(timer);
-        pending.delete(reqId);
-        reject(new Error("no NUI host"));
+        cancelPending(reqId, new Error("no NUI host"));
       }
     });
   }
@@ -115,6 +302,9 @@
         if (entry) {
           pending.delete(Number(msg.reqId));
           window.clearTimeout(entry.timer);
+          if (entry.cleanup) {
+            entry.cleanup();
+          }
           entry.resolve(makeResponse(Boolean(msg.ok), msg.data));
         }
       }
@@ -124,47 +314,76 @@
 
   const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
   window.fetch = function (input, init) {
-    const url = typeof input === "string" ? input : input && input.url;
-    const callback = callbackFromUrl(url);
+    const rawUrl = extractRawUrl(input);
+    const callback = rawUrl !== null ? callbackFromUrl(rawUrl) : null;
     if (callback === null) {
       if (nativeFetch) {
         return nativeFetch(input, init);
       }
       return Promise.reject(new Error("fetch unavailable"));
     }
-    return postCallback(callback, parseBody(init && init.body));
+    const method = normalizeMethod(
+      (init && init.method) || (isRequestLike(input) && input.method) || "GET"
+    );
+    const signal = (init && init.signal) || (isRequestLike(input) && input.signal) || null;
+    if (signal && signal.aborted) {
+      return Promise.reject(makeAbortError("NUI callback '" + callback + "' aborted"));
+    }
+    return resolveFetchBody(input, init, method).then(function (payload) {
+      if (signal && signal.aborted) {
+        return Promise.reject(makeAbortError("NUI callback '" + callback + "' aborted"));
+      }
+      return postCallback(callback, payload, { signal: signal });
+    });
   };
 
   const NativeXhr = window.XMLHttpRequest;
   function BridgedXhr() {
     this._native = null;
     this._callback = null;
+    this._method = "GET";
+    this._reqId = null;
+    this._aborted = false;
+    this._timedOut = false;
     this.readyState = 0;
     this.status = 0;
+    this.timeout = 0;
     this.responseText = "";
     this.response = "";
     this.onreadystatechange = null;
     this.onload = null;
     this.onerror = null;
+    this.onabort = null;
+    this.ontimeout = null;
+    this.onloadend = null;
     this._listeners = {};
   }
-  BridgedXhr.prototype.open = function (method, url) {
+  BridgedXhr.prototype.open = function (method, url, asyncFlag) {
     this._callback = callbackFromUrl(url);
+    this._method = normalizeMethod(method);
+    this._reqId = null;
+    this._aborted = false;
+    this._timedOut = false;
     if (this._callback === null && NativeXhr) {
       this._native = new NativeXhr();
       const self = this;
-      ["onreadystatechange", "onload", "onerror"].forEach(function (key) {
-        self._native[key] = function (ev) {
-          self.readyState = self._native.readyState;
-          self.status = self._native.status;
-          self.responseText = self._native.responseText;
-          self.response = self._native.response;
-          if (typeof self[key] === "function") {
-            self[key](ev);
-          }
-        };
-      });
+      ["onreadystatechange", "onload", "onerror", "onabort", "ontimeout", "onloadend"].forEach(
+        function (key) {
+          self._native[key] = function (ev) {
+            self.readyState = self._native.readyState;
+            self.status = self._native.status;
+            self.responseText = self._native.responseText;
+            self.response = self._native.response;
+            if (typeof self[key] === "function") {
+              self[key](ev);
+            }
+          };
+        }
+      );
       return this._native.open.apply(this._native, arguments);
+    }
+    if (asyncFlag === false) {
+      throw new Error("Synchronous NUI callback XMLHttpRequest is not supported");
     }
     this.readyState = 1;
     return undefined;
@@ -197,7 +416,23 @@
   BridgedXhr.prototype.abort = function () {
     if (this._native) {
       this._native.abort();
+      return;
     }
+    if (this._aborted || this._timedOut) {
+      return;
+    }
+    this._aborted = true;
+    const activeId = this._reqId;
+    this._reqId = null;
+    if (activeId !== null) {
+      cancelPending(activeId, null);
+    }
+    this.readyState = 4;
+    this.status = 0;
+    this._emit("readystatechange");
+    this._emit("abort");
+    this._emit("loadend");
+    this.readyState = 0;
   };
   BridgedXhr.prototype._emit = function (type) {
     const handler = this["on" + type];
@@ -210,12 +445,39 @@
   };
   BridgedXhr.prototype.send = function (body) {
     if (this._native) {
+      if (this.timeout > 0) {
+        this._native.timeout = this.timeout;
+      }
       return this._native.send(body);
     }
     const self = this;
-    postCallback(this._callback, parseBody(body)).then(
+    const hasBody = body !== undefined && body !== null && body !== "";
+    const methodErr = validateMethodAndBody(this._method, hasBody);
+    if (methodErr) {
+      this.readyState = 4;
+      this.status = 0;
+      this._emit("readystatechange");
+      this._emit("error");
+      this._emit("loadend");
+      return undefined;
+    }
+    const payload = hasBody ? parseBody(body) : {};
+    const timeoutMs = this.timeout > 0 ? this.timeout : REPLY_TIMEOUT_MS;
+    postCallback(this._callback, payload, {
+      timeoutMs: timeoutMs,
+      onReqId: function (id) {
+        self._reqId = id;
+      },
+    }).then(
       function (resp) {
+        if (self._aborted || self._timedOut) {
+          return undefined;
+        }
         return resp.text().then(function (text) {
+          if (self._aborted || self._timedOut) {
+            return;
+          }
+          self._reqId = null;
           self.readyState = 4;
           self.status = resp.status;
           self.responseText = text;
@@ -225,11 +487,20 @@
           self._emit("loadend");
         });
       },
-      function () {
+      function (err) {
+        if (self._aborted) {
+          return;
+        }
+        self._reqId = null;
         self.readyState = 4;
         self.status = 0;
         self._emit("readystatechange");
-        self._emit("error");
+        if (err && err.name === "TimeoutError") {
+          self._timedOut = true;
+          self._emit("timeout");
+        } else {
+          self._emit("error");
+        }
         self._emit("loadend");
       }
     );

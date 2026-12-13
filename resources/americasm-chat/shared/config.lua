@@ -1,7 +1,7 @@
 -- Shared chat configuration, RP emotes catalog & message sanitization helpers.
 
 ChatConfig = {
-    maxLength = 240,
+    maxLength = 256, -- UTF-8 bytes, matching americasm_proto::MAX_STRING_LEN
     proximityRadius = 25.0,
     rpLockAppearanceMessage = "Character appearance is RP-locked after first login. Visit a Clothing Store or Barber Shop zone to change clothes or hair.",
     emotes = {
@@ -25,7 +25,15 @@ function SanitizeChatText(text)
     cleaned = string.gsub(cleaned, "^%s+", "")
     cleaned = string.gsub(cleaned, "%s+$", "")
     if #cleaned > ChatConfig.maxLength then
-        cleaned = string.sub(cleaned, 1, ChatConfig.maxLength)
+        -- Lua counts bytes. Start of the first excluded codepoint can fall
+        -- before maxLength when the limit would split a multibyte character.
+        -- Guard against invalid UTF-8 byte sequences with `pcall`.
+        local ok, firstExcluded = pcall(utf8.offset, cleaned, 0, ChatConfig.maxLength + 1)
+        if ok and type(firstExcluded) == "number" and firstExcluded > 1 then
+            cleaned = string.sub(cleaned, 1, firstExcluded - 1)
+        else
+            cleaned = string.sub(cleaned, 1, ChatConfig.maxLength)
+        end
     end
     return cleaned
 end

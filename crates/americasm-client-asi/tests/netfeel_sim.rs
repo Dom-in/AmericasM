@@ -7,6 +7,9 @@
 //!
 //! Run `cargo test -p americasm-client-asi --test netfeel_sim -- --nocapture` for the table.
 
+#[path = "netfeel_sim/runner_replay.rs"]
+mod runner_replay;
+
 use std::time::{Duration, Instant};
 
 use americasm::world_sync::VehicleInterpBuffer;
@@ -190,7 +193,18 @@ struct Scenario {
 
 /// Simulates one remote entity end to end and returns rendered `(t_ms, pos, yaw)` frames.
 fn run(sc: &Scenario, pipe: Pipeline, car: bool) -> Vec<(f64, [f64; 3], f64)> {
+    run_observed(sc, pipe, car, |_, _| {})
+}
+
+fn run_observed(
+    sc: &Scenario,
+    pipe: Pipeline,
+    car: bool,
+    mut on_arrival: impl FnMut(f64, &DownPkt),
+) -> Vec<(f64, [f64; 3], f64)> {
     let mut rng = Rng(sc.seed);
+    // A faster viewer must not consume the sender or network's random draws.
+    let mut viewer_rng = Rng(sc.seed ^ 0xd1b5_4a32_d192_ed03);
     let mut up: Pipe<UpPkt> = Pipe::new();
     let mut down: Pipe<DownPkt> = Pipe::new();
     let end_ms = 12_000.0;
@@ -305,11 +319,12 @@ fn run(sc: &Scenario, pipe: Pipeline, car: bool) -> Vec<(f64, [f64; 3], f64)> {
 
         // --- receiver render frame ---
         if t >= next_rframe {
-            next_rframe = t + (1000.0 / sc.receiver_fps) * (0.9 + 0.2 * rng.unit());
+            next_rframe = t + (1000.0 / sc.receiver_fps) * (0.9 + 0.2 * viewer_rng.unit());
             let local_ms = t as u64;
             let poll_gap_ms = last_poll_ms.map_or(0, |p| local_ms.saturating_sub(p));
             last_poll_ms = Some(local_ms);
-            for (rseq, (_arrive, pkt)) in (rp.last_seq + 1..).zip(down.recv_until(t)) {
+            for (rseq, (arrival, pkt)) in (rp.last_seq + 1..).zip(down.recv_until(t)) {
+                on_arrival(arrival, &pkt);
                 // Frame-quantized arrival: the game sees packets on its frame tick.
                 let off = local_ms as i64 - pkt.server_ms as i64;
                 ema_offset = Some(match ema_offset {
@@ -464,6 +479,33 @@ fn measure(frames: &[(f64, [f64; 3], f64)], car: bool) -> Metrics {
     m.mean_latency_ms = lat.iter().sum::<f64>() / lat.len().max(1) as f64;
     m.yaw_frozen_frames_pct = f64::from(frozen) / f64::from(turning_frames.max(1)) * 100.0;
     m
+}
+
+#[test]
+fn viewer_fps_does_not_change_the_relay_stream() {
+    let received = |receiver_fps| {
+        let sc = Scenario {
+            link: ROUGH,
+            sender_fps: 60.0,
+            receiver_fps,
+            seed: 0x9e37_79b9_7f4a_7c15,
+        };
+        let mut packets = Vec::new();
+        run_observed(&sc, Pipeline::Current, false, |arrival, packet| {
+            // Exclude the final frame: the slower viewer may still have packets in flight.
+            if arrival < 11_900.0 {
+                packets.push((arrival, packet.server_ms, packet.pos, packet.vel));
+            }
+        });
+        packets
+    };
+    let slow = received(30.0);
+    let fast = received(60.0);
+    assert!(!slow.is_empty());
+    assert_eq!(slow.len(), fast.len(), "delivered packet counts");
+    for (a, b) in slow.iter().zip(&fast) {
+        assert_eq!(a, b, "arrival time or payload changed with viewer FPS");
+    }
 }
 
 fn scenarios() -> Vec<Scenario> {

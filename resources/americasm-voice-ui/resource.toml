@@ -6,6 +6,9 @@ author = "AmericasM Core"
 description = "Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via State Bags and Flat Industrial NUI"
 dependencies = ["americasm-lib"]
 
+[capabilities]
+nui = true
+
 [imports]
 shared = ["@americasm-lib/init.lua"]
 
@@ -14,12 +17,26 @@ shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
 
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "public"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
 [exports]
 server = [
     { name = "GetPlayerVoiceState", params = ["src: integer"], returns = "table?", description = "Returns a player's server-authoritative voice range & radio frequency." },
     { name = "SetPlayerRange", params = ["src: integer", "rangeId: string"], returns = "table", description = "Sets a player's proximity voice range (whisper, normal, shout)." },
+    { name = "SetPlayerRangeLocked", params = ["src: integer", "locked: boolean", "rangeId: string?", "reason: string?"], returns = "table", description = "Locks or unlocks a player's proximity voice range by server policy." },
     { name = "SetPlayerRadio", params = ["src: integer", "freq: integer"], returns = "table", description = "Tunes a player to a radio channel (0 = off)." },
 ]
 client = [
-    { name = "GetVoiceHudState", params = [], returns = "table", description = "Returns local proximity range, radio frequency, and PTT talking state." },
+    { name = "GetVoiceHudState", params = [], returns = "table", description = "Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state." },
+    { name = "RequestVoiceRange", params = ["rangeId: string"], returns = "boolean", description = "Routes a voice range change through the single server-acknowledged request path." },
+    { name = "SetVoiceTxState", params = ["active: boolean"], returns = "boolean", description = "Updates the HUD TX indicator from actual transmitted audio rather than raw key state." },
 ]

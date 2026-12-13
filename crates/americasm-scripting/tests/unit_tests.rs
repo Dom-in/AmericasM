@@ -51,6 +51,82 @@ fn script_value_codec_roundtrip_and_bounds() {
 }
 
 #[test]
+fn disposed_player_flags_follow_the_last_writer_across_flushes() {
+    use americasm_proto::{PlayerId, StateBagStore};
+    let host = InMemoryHostApi::new();
+    host.watch_player_flags(&["held", "waiting"]);
+    let set = |res: &str, id, key: &str, value| {
+        host.set_state_bag(
+            res,
+            BagTarget::Player(PlayerId(id)),
+            key,
+            BagValue::Bool(value),
+            true,
+        )
+        .unwrap()
+    };
+    set("lost", 1, "held", true);
+    set("lost", 2, "held", true);
+    set("lost", 3, "waiting", true);
+    set("lost", 4, "other", true);
+    let mut store = StateBagStore::new();
+    for (target, key, value, rep) in host.drain_dirty_state_bags() {
+        store.apply_authoritative(target, key, value, rep);
+    }
+    host.sync_state_bags_from(&store);
+    set("healthy", 2, "held", true); // same value, different timer owner
+    set("lost", 3, "waiting", false);
+    host.dispose_resource("lost");
+    // A quarantined Lua VM is disposed before its final queued writes reach the host.
+    set("lost", 5, "waiting", true);
+    let mut abandoned = host.drain_abandoned_player_flags();
+    abandoned.sort();
+    assert_eq!(
+        abandoned,
+        vec![(PlayerId(1), "held"), (PlayerId(5), "waiting")]
+    );
+    assert!(host.drain_abandoned_player_flags().is_empty());
+    host.dispose_resource("healthy");
+    assert_eq!(
+        host.drain_abandoned_player_flags(),
+        vec![(PlayerId(2), "held")]
+    );
+}
+
+#[test]
+fn disposed_player_flags_forget_departed_players_and_cleared_values() {
+    use americasm_proto::{PlayerId, StateBagStore};
+    let host = InMemoryHostApi::new();
+    host.watch_player_flags(&["held"]);
+    for id in 1..=3 {
+        host.set_state_bag(
+            "lost",
+            BagTarget::Player(PlayerId(id)),
+            "held",
+            BagValue::Bool(true),
+            true,
+        )
+        .unwrap();
+    }
+    host.drain_dirty_state_bags();
+    let mut store = StateBagStore::new();
+    for id in 2..=3 {
+        store.apply_authoritative(
+            BagTarget::Player(PlayerId(id)),
+            "held",
+            BagValue::Bool(id == 3),
+            true,
+        );
+    }
+    host.sync_state_bags_from(&store);
+    host.dispose_resource("lost");
+    assert_eq!(
+        host.drain_abandoned_player_flags(),
+        vec![(PlayerId(3), "held")]
+    );
+}
+
+#[test]
 fn state_bag_writes_coalesce_and_deduplicate_per_tick() {
     let host = InMemoryHostApi::new();
     // 100 rapid writes to the same key within 1 tick collapse into ONE dirty entry!
@@ -833,4 +909,116 @@ fn v3_convars_scope_crlf_redaction_and_kvp_isolation() {
             "missing V3 API doc entry for {expected}"
         );
     }
+}
+
+#[test]
+fn unchanged_state_bag_sync_keeps_the_copy_and_any_change_on_either_side_rebuilds_it() {
+    use americasm_proto::StateBagStore;
+    let host = InMemoryHostApi::new();
+    let read = |host: &InMemoryHostApi| host.get_state_bag(BagTarget::Global, "a");
+    let mut store = StateBagStore::new();
+    store.apply_authoritative(BagTarget::Global, "a", BagValue::Int(1), true);
+    store.apply_authoritative(BagTarget::Global, "private", BagValue::Int(9), false);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(1)));
+    // A script write the server never applied is still replaced by the next sync, even though
+    // the authoritative store itself did not change.
+    host.set_state_bag("res", BagTarget::Global, "a", BagValue::Int(5), true)
+        .unwrap();
+    assert_eq!(host.drain_dirty_state_bags().len(), 1);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(1)));
+    // Nothing changed on either side: same contents.
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(1)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "private"),
+        Some(BagValue::Int(9))
+    );
+    // Changes and deletions in the authoritative store still arrive.
+    store.apply_authoritative(BagTarget::Global, "a", BagValue::Int(2), true);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(2)));
+    store.apply_authoritative(BagTarget::Global, "a", BagValue::Null, true);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), None);
+    // A different store with the same contents history is never mistaken for the old one.
+    let mut fresh = StateBagStore::new();
+    fresh.apply_authoritative(BagTarget::Global, "a", BagValue::Int(7), true);
+    host.sync_state_bags_from(&fresh);
+    assert_eq!(read(&host), Some(BagValue::Int(7)));
+}
+
+#[test]
+fn sec_crit_01_sql_alias_comma_join_and_core_tables_are_rejected() {
+    // Keyword aliases (both `AS <kw>` and bare `<kw>`) must NEVER pop `table_list_depths`
+    // and let a comma-joined core server or cross-resource table slip through.
+    let alias_bypasses = [
+        "SELECT * FROM res_evil__t AS offset, player_block_meta",
+        "SELECT * FROM res_evil__t offset, player_block_meta",
+        "SELECT * FROM res_evil__t AS offset, player_blocks",
+        "SELECT * FROM res_evil__t AS offset, resource_kvp",
+        "SELECT * FROM res_evil__t AS offset, ace_rules",
+        "SELECT * FROM res_evil__t AS where, world_vehicles",
+        "SELECT * FROM res_evil__t AS limit, world_props",
+        "SELECT * FROM res_evil__t AS group, server_meta",
+        "SELECT * FROM res_evil__t AS order, res_other__secrets",
+        "SELECT * FROM res_evil__t AS having, ace_principals",
+        "SELECT * FROM res_evil__t AS union, whitelist_applications",
+        "SELECT * FROM res_evil__t a, player_block_meta",
+        "SELECT * FROM res_evil__t a JOIN res_evil__u b ON a.id = b.id, player_block_meta",
+    ];
+    for sql in alias_bypasses {
+        assert!(
+            validate_resource_sql("evil", sql, 0, true).is_err(),
+            "SEC-CRIT-01 alias/comma-join bypass must be rejected: {sql}"
+        );
+    }
+
+    // Every core server SQLite table must be explicitly rejected even on direct access.
+    let core_tables = [
+        "player_block_meta",
+        "player_blocks",
+        "resource_kvp",
+        "resource_kv",
+        "ace_principals",
+        "ace_rules",
+        "world_vehicles",
+        "world_props",
+        "server_meta",
+        "staff_history",
+        "players",
+        "resource_config_values",
+        "resource_config_meta",
+        "resource_config_history",
+        "resource_config_snapshots",
+        "server_rules_config",
+        "server_rules_versions",
+        "server_rules_acceptances",
+        "persistent_scheduled_tasks",
+        "persistent_task_history",
+        "webhook_deliveries",
+        "webhook_attempt_history",
+        "whitelist_app_config",
+        "whitelist_applications",
+        "whitelist_app_notifications",
+    ];
+    for tbl in core_tables {
+        let q = format!("SELECT * FROM {tbl}");
+        assert!(
+            validate_resource_sql("evil", &q, 0, true).is_err(),
+            "SEC-CRIT-01 core server table must be rejected: {tbl}"
+        );
+    }
+
+    // Legitimate resource SQL with normal aliases & LIMIT/OFFSET must continue to pass!
+    assert!(
+        validate_resource_sql(
+            "shop",
+            "SELECT a.id FROM res_shop__items AS a JOIN res_shop__prices b ON a.id = b.id WHERE a.id = ? ORDER BY a.id LIMIT 10 OFFSET 5",
+            1,
+            true
+        )
+        .is_ok()
+    );
 }

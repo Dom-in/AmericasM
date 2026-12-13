@@ -33,6 +33,14 @@ pub struct KeyMapping {
     pub vk_code: u32,
 }
 
+/// Active collision where two or more actions (built-in or resource) share one virtual key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyConflict {
+    pub vk_code: u32,
+    pub key_name: String,
+    pub actions: Vec<KeyMapping>,
+}
+
 /// Persistent client keybind registry saved in `<data-mp>\keybinds.json`.
 #[derive(Clone, Debug)]
 pub struct KeybindRegistry {
@@ -59,6 +67,26 @@ impl KeybindRegistry {
             (ACTION_SCOREBOARD, "Hold Player Scoreboard", "Z"),
             (ACTION_CHAT, "Open In-Game Chat", "T"),
             (ACTION_PHOTO_MODE, "Toggle Photo Mode", "F6"),
+            (
+                crate::command_palette::ACTION_COMMAND_PALETTE,
+                "Open Command Palette",
+                crate::command_palette::DEFAULT_PALETTE_KEY,
+            ),
+            (
+                crate::notification_center::ACTION_NOTIFICATION_INBOX,
+                "Toggle Notification Inbox",
+                crate::notification_center::DEFAULT_NOTIFICATION_INBOX_KEY,
+            ),
+            (
+                crate::hud_layout::ACTION_HUD_EDITOR,
+                "Toggle HUD Layout Editor",
+                crate::hud_layout::DEFAULT_HUD_EDITOR_KEY,
+            ),
+            (
+                crate::streamer_mode::ACTION_STREAMER_MODE,
+                "Toggle Streamer Mode",
+                crate::streamer_mode::DEFAULT_STREAMER_MODE_KEY,
+            ),
         ];
         for (action, desc, key) in defaults {
             let _ = reg.register_key_mapping("core", action, desc, key);
@@ -187,6 +215,75 @@ impl KeybindRegistry {
             .find(|m| m.action != own.action && m.vk_code == own.vk_code)
     }
 
+    /// All other actions currently sharing the same virtual key as `action`.
+    pub fn conflicts_for_action(&self, action: &str) -> Vec<&KeyMapping> {
+        let Some(own) = self.get(action) else {
+            return Vec::new();
+        };
+        self.entries
+            .values()
+            .filter(|m| m.action != own.action && m.vk_code == own.vk_code)
+            .collect()
+    }
+
+    /// Detects all active key conflicts across built-in and resource bindings.
+    pub fn conflicts(&self) -> Vec<KeyConflict> {
+        let mut by_vk: BTreeMap<u32, Vec<KeyMapping>> = BTreeMap::new();
+        for m in self.entries.values() {
+            by_vk.entry(m.vk_code).or_default().push(m.clone());
+        }
+        by_vk
+            .into_iter()
+            .filter(|(_, actions)| actions.len() > 1)
+            .map(|(vk_code, actions)| KeyConflict {
+                vk_code,
+                key_name: key_name_for_vk(vk_code)
+                    .unwrap_or_else(|| actions[0].bound_key.clone()),
+                actions,
+            })
+            .collect()
+    }
+
+    /// All mappings currently bound to `vk` (built-in and resource owners).
+    pub fn owners_of_vk(&self, vk: u32) -> Vec<&KeyMapping> {
+        self.entries.values().filter(|m| m.vk_code == vk).collect()
+    }
+
+    /// Restores a single `action` back to its `default_key`, rejecting if another action currently
+    /// holds that key. Persists immediately when storage is configured.
+    pub fn restore_default(&mut self, action: &str) -> Result<KeyMapping, String> {
+        let norm_action = normalize_action_name(action)?;
+        let default_key = self
+            .entries
+            .get(&norm_action)
+            .ok_or_else(|| format!("unknown action '{norm_action}'"))?
+            .default_key
+            .clone();
+        self.rebind(&norm_action, &default_key)
+    }
+
+    /// Restores all registered key mappings back to their `default_key` (resolving swaps cleanly)
+    /// and persists to `<data-mp>\keybinds.json` when configured. Returns the number changed.
+    pub fn restore_defaults(&mut self) -> Result<usize, String> {
+        let mut changed = 0usize;
+        for entry in self.entries.values_mut() {
+            let Ok((canonical_key, vk)) = parse_bindable_key(&entry.default_key) else {
+                continue;
+            };
+            if entry.bound_key != canonical_key || entry.vk_code != vk {
+                entry.bound_key = canonical_key;
+                entry.vk_code = vk;
+                changed += 1;
+            }
+        }
+        if changed > 0
+            && let Err(err) = self.save()
+        {
+            return Err(format!("defaults restored in memory but failed to save: {err}"));
+        }
+        Ok(changed)
+    }
+
     /// Whether any action (a resource `RegisterKeyMapping` or a built-in) is bound to `vk`, so a
     /// fixed debug key can step aside for it.
     pub fn any_action_on_vk(&self, vk: u32) -> bool {
@@ -242,7 +339,8 @@ impl KeybindRegistry {
         fs::rename(&tmp, &path)
     }
 
-    /// Merges saved keybinds from JSON text, ignoring malformed or reserved entries cleanly.
+    /// Merges saved keybinds from JSON text, ignoring malformed or reserved entries cleanly while
+    /// preserving atomic key swaps (e.g. `chat <-> scoreboard`).
     fn apply_persisted_json(&mut self, raw: &str) {
         let Some(binds_idx) = raw.find("\"binds\"") else {
             return;
@@ -252,6 +350,8 @@ impl KeybindRegistry {
             return;
         };
         let body = &rest[open_brace + 1..];
+
+        let mut parsed: BTreeMap<String, KeyMapping> = BTreeMap::new();
         for line in body.lines() {
             let trimmed = line.trim();
             if !trimmed.starts_with('"') {
@@ -276,30 +376,51 @@ impl KeybindRegistry {
             let default_key =
                 extract_json_field(rhs, "default").unwrap_or_else(|| canonical_key.clone());
 
-            // Skip colliding persisted binds so defaults stay coherent.
-            let collides = self
-                .entries
+            // Skip intra-file duplicates claiming the same VK as an earlier persisted action.
+            if parsed
                 .iter()
-                .any(|(a, m)| a.as_str() != norm_action && m.vk_code == vk);
-            if collides {
+                .any(|(a, m)| a.as_str() != norm_action && m.vk_code == vk)
+            {
                 continue;
             }
+            parsed.insert(
+                norm_action.clone(),
+                KeyMapping {
+                    action: norm_action,
+                    resource: sanitize_label(&resource, 48),
+                    description: sanitize_label(&description, 96),
+                    default_key,
+                    bound_key: canonical_key,
+                    vk_code: vk,
+                },
+            );
+        }
 
+        // Unpersisted defaults keep their VKs; filter out persisted entries that collide with them
+        // (and cascade if dropping a persisted entry restores a default VK that another entry wants).
+        let mut accepted = parsed;
+        loop {
+            let mut fixed_vks: Vec<u32> = self
+                .entries
+                .iter()
+                .filter(|(a, _)| !accepted.contains_key(*a))
+                .map(|(_, m)| m.vk_code)
+                .collect();
+            fixed_vks.sort_unstable();
+            fixed_vks.dedup();
+            let before = accepted.len();
+            accepted.retain(|_, m| !fixed_vks.contains(&m.vk_code));
+            if accepted.len() == before {
+                break;
+            }
+        }
+
+        for (norm_action, incoming) in accepted {
             if let Some(existing) = self.entries.get_mut(&norm_action) {
-                existing.bound_key = canonical_key;
-                existing.vk_code = vk;
+                existing.bound_key = incoming.bound_key;
+                existing.vk_code = incoming.vk_code;
             } else if self.entries.len() < MAX_KEYBIND_ENTRIES {
-                self.entries.insert(
-                    norm_action.clone(),
-                    KeyMapping {
-                        action: norm_action,
-                        resource: sanitize_label(&resource, 48),
-                        description: sanitize_label(&description, 96),
-                        default_key,
-                        bound_key: canonical_key,
-                        vk_code: vk,
-                    },
-                );
+                self.entries.insert(norm_action, incoming);
             }
         }
     }
@@ -395,6 +516,15 @@ pub fn parse_bindable_key(raw: &str) -> Result<(String, u32), String> {
         _ => return Err(format!("unsupported key name '{key}'")),
     };
     Ok((mapped.0.to_owned(), mapped.1))
+}
+
+/// Returns `true` if `vk` produces printable/text-entry characters (letters, digits, space,
+/// tilde/grave, or numpad digits) and must not hijack text input in chat, console, Creator, or NUI.
+pub const fn is_text_entry_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69 | 0xC0
+    )
 }
 
 /// The canonical names of the named (non letter, non digit) bindable keys.
@@ -585,5 +715,65 @@ mod tests {
             .expect("F6 is shared");
         assert_eq!(other.action, "open_job_menu");
         assert!(reg.other_action_on_same_key("no_such_action").is_none());
+    }
+
+    #[test]
+    fn u14_swapped_persisted_binds_survive_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_keybinds_u14_swap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut reg = KeybindRegistry::load_or_default(&dir);
+        // Swap chat (T) <-> scoreboard (Z) via a temporary key.
+        reg.rebind(ACTION_CHAT, "V").expect("chat -> V");
+        reg.rebind(ACTION_SCOREBOARD, "T").expect("scoreboard -> T");
+        reg.rebind(ACTION_CHAT, "Z").expect("chat -> Z");
+
+        let reloaded = KeybindRegistry::load_or_default(&dir);
+        assert_eq!(
+            reloaded.vk_for_action(ACTION_CHAT),
+            Some(u32::from(b'Z')),
+            "swapped chat bind must survive reload"
+        );
+        assert_eq!(
+            reloaded.vk_for_action(ACTION_SCOREBOARD),
+            Some(u32::from(b'T')),
+            "swapped scoreboard bind must survive reload"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn u14_conflict_detection_owners_text_entry_guard_and_restore_defaults() {
+        let mut reg = KeybindRegistry::new();
+        assert!(reg.conflicts().is_empty());
+        assert!(is_text_entry_vk(u32::from(b'K')));
+        assert!(is_text_entry_vk(0x20)); // SPACE
+        assert!(is_text_entry_vk(0xC0)); // TILDE
+        assert!(!is_text_entry_vk(0x77)); // F8
+        assert!(!is_text_entry_vk(0x2D)); // INSERT
+
+        // Register a resource mapping colliding with built-in photo_mode (F6).
+        reg.register_key_mapping("job-menu", "open_job_menu", "Job menu", "F6")
+            .unwrap();
+        let conflicts = reg.conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key_name, "F6");
+        assert_eq!(conflicts[0].actions.len(), 2);
+        assert_eq!(reg.conflicts_for_action(ACTION_PHOTO_MODE).len(), 1);
+        assert_eq!(reg.owners_of_vk(0x75).len(), 2);
+
+        // Swap chat (T) <-> scoreboard (Z), then restore_defaults resolves the swap cleanly.
+        reg.rebind(ACTION_CHAT, "V").unwrap();
+        reg.rebind(ACTION_SCOREBOARD, "T").unwrap();
+        reg.rebind(ACTION_CHAT, "Z").unwrap();
+        let restored = reg.restore_defaults().unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(reg.vk_for_action(ACTION_CHAT), Some(u32::from(b'T')));
+        assert_eq!(reg.vk_for_action(ACTION_SCOREBOARD), Some(u32::from(b'Z')));
     }
 }

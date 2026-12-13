@@ -8,15 +8,22 @@
 #![forbid(unsafe_code)]
 
 pub mod ace;
+pub mod blips;
 pub mod convar;
 pub mod convars;
 pub mod db;
 pub mod docs;
 pub mod host;
+pub mod instance_world_api;
 pub mod kvp;
 pub mod mysql_compat;
+pub mod notice;
 pub mod ownership;
+pub mod persistent_scheduler;
+pub mod player_blocks_api;
+pub mod presentation_api;
 pub mod settings_tabs;
+pub mod typed_events_runtime;
 pub mod value;
 
 use std::sync::{Arc, Mutex};
@@ -51,7 +58,7 @@ pub use host::{
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, normalize_control_name,
+    SpawnWorldPropOpts, WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -60,7 +67,38 @@ pub use kvp::{
     MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
     validate_kvp_value,
 };
+pub use notice::{EVENT_NOTIFY, HudNotice, NoticeKind};
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
+pub use persistent_scheduler::{
+    CleanupReport, DEFAULT_EXECUTION_TIMEOUT_MS, DEFAULT_MAX_CONSECUTIVE_OCCURRENCE_FAILURES,
+    DEFAULT_MISFIRE_GRACE_MS, DEFAULT_ORPHAN_GRACE_MS, DEFAULT_RETRY_BASE_BACKOFF_MS,
+    DEFAULT_RETRY_MAX_BACKOFF_MS, DELIVERY_SEMANTICS, DueJobDispatch, ExecutionOutcome,
+    JobExecutionRecord, JobInspectionView, JobKey, JobState, MAX_CATCH_UP_RUNS,
+    MAX_DUE_DISPATCHES_PER_TICK, MAX_ERROR_LEN, MAX_HANDLER_EVENT_LEN, MAX_HISTORY_ENTRIES,
+    MAX_JOB_NAME_LEN, MAX_JOB_PAYLOAD_BYTES, MAX_JOB_RETRIES, MAX_JOBS_PER_RESOURCE,
+    MAX_RECURRING_INTERVAL_MS, MAX_RETRY_BACKOFF_MS, MAX_TOTAL_PERSISTENT_JOBS,
+    MIN_EXECUTION_TIMEOUT_MS, MIN_RECURRING_INTERVAL_MS, MIN_RETRY_BACKOFF_MS,
+    MissedExecutionPolicy, OrphanCleanupPolicy, PersistentJob, PersistentScheduler,
+    PersistentTaskBridge, RecoveryReport, RetryPolicy, ScheduleJobRequest,
+    SchedulerInspectionSnapshot, SchedulerMetrics, SchedulerPersistenceOp, TaskSchedule,
+    UpsertMode, current_utc_ms, parse_schedule_job_request, validate_handler_event_name,
+    validate_job_name,
+};
+pub use player_blocks_api::{
+    PLAYER_BLOCKS_API_DOCS, PlayerBlockQueryBridge, ensure_chat_message_sender_arg,
+    resolve_outbound_script_chat_origin,
+};
+pub use presentation_api::{
+    MAX_PRESENTATION_OPS_PER_TICK, PRESENTATION_API_DOCS, PresentationBridge, PresentationScriptOp,
+    QueuedPresentationBridge, ScriptPresentationTarget,
+};
+pub use typed_events_runtime::{
+    FieldViolation, MAX_REPORTED_VIOLATIONS, TYPED_EVENT_ENVELOPE_ARGS_KEY,
+    TYPED_EVENT_ENVELOPE_FIELDS_KEY, TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventMetrics,
+    TypedEventRegistry, TypedEventValidationError, ValidatedTypedEvent, ValidationErrorCode,
+    encode_typed_event_envelope, encode_typed_event_positional_envelope, generate_js_bindings,
+    generate_lua_bindings, generate_typescript_bindings, validate_typed_event_args,
+};
 pub use value::{
     BAG_STRUCTURED_MAGIC, MAX_EVENT_ARGS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptValue,
     decode_script_args, decode_script_value, encode_script_args, encode_script_value,
@@ -269,6 +307,16 @@ pub trait ScriptHostApi: Send + Sync {
         None
     }
 
+    /// The server's world clock and weather (server-side runtime).
+    fn world_env(&self) -> Option<WorldEnvView> {
+        None
+    }
+
+    /// Changes the server's world clock and weather for every player (server-side runtime).
+    fn set_world_env(&self, _resource: &str, _patch: WorldEnvPatch) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Returns a player's heading in radians, if known.
     fn player_heading(&self, _player_id: PlayerId) -> Option<f32> {
         None
@@ -421,9 +469,22 @@ pub trait ScriptHostApi: Send + Sync {
         false
     }
 
+    /// Replaces a resource-owned blip with `blip` (same id and resource): its place, name, style
+    /// and look, as the blip setters (`SetBlipSprite`, `SetBlipColour`, ...) leave it. Returns
+    /// `true` if the blip exists and belongs to `blip.resource`.
+    fn put_blip(&self, _blip: ScriptBlip) -> bool {
+        false
+    }
+
     /// Queues a bounded client HUD toast notification (`<= MAX_HUD_TEXT_BYTES`).
     fn show_notification(&self, _resource: &str, _text: &str) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    /// Queues a client notice with a title, type and time (`Notify`); a host that shows only
+    /// plain toasts shows its body.
+    fn show_notice(&self, resource: &str, notice: &HudNotice) -> Result<(), ScriptError> {
+        self.show_notification(resource, &notice.body)
     }
 
     /// Queues a bounded client HUD help prompt (`<= MAX_HUD_TEXT_BYTES`).
@@ -685,6 +746,121 @@ pub trait ScriptHostApi: Send + Sync {
         None
     }
 
+    /// Optional host-supplied restart-safe persistent task scheduler bridge (F13, server-only).
+    fn persistent_task_bridge(&self) -> Option<Arc<dyn PersistentTaskBridge>> {
+        None
+    }
+
+    /// Queues a capability-checked per-instance environment mutation (F09).
+    fn push_instance_env_op(
+        &self,
+        _resource: &str,
+        _op: instance_world_api::InstanceEnvOp,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Queues a capability-checked per-instance variable mutation (F10).
+    fn push_instance_var_op(
+        &self,
+        _resource: &str,
+        _op: instance_world_api::InstanceVarOp,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Reads a cached per-instance variable `(bucket, key)` (F10).
+    fn get_instance_var(&self, _bucket: u32, _key: &str) -> Option<BagValue> {
+        None
+    }
+
+    /// Optional host-supplied F11 synchronized presentation scheduler bridge.
+    fn presentation_bridge(&self) -> Option<Arc<dyn PresentationBridge>> {
+        None
+    }
+
+    /// Optional host-supplied read-only F06 player-blocking query bridge.
+    fn player_block_query(&self) -> Option<Arc<dyn PlayerBlockQueryBridge>> {
+        None
+    }
+
+    /// Schedules a named restart-safe persistent task strictly owned by `resource` (F13).
+    fn schedule_persistent_task(
+        &self,
+        resource: &str,
+        mut req: ScheduleJobRequest,
+    ) -> Result<PersistentJob, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        req.owner_resource = resource.to_owned();
+        bridge.schedule_job(req)
+    }
+
+    /// Acknowledges (`ok == true`) or negatively acknowledges (`ok == false`) an active persistent
+    /// task dispatch owned by `resource` (F13).
+    fn ack_persistent_task(
+        &self,
+        resource: &str,
+        dispatch_id: u64,
+        ok: bool,
+        error_msg: Option<&str>,
+    ) -> Result<bool, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.ack_job(resource, dispatch_id, ok, error_msg)
+    }
+
+    /// Cancels a named persistent task owned by `resource` (F13).
+    fn cancel_persistent_task(
+        &self,
+        resource: &str,
+        job_name: &str,
+        reason: &str,
+    ) -> Result<bool, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.cancel_job(resource, job_name, reason)
+    }
+
+    /// Reads status metadata for a named persistent task owned by `resource` (F13).
+    fn get_persistent_task(
+        &self,
+        resource: &str,
+        job_name: &str,
+    ) -> Result<Option<JobInspectionView>, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.get_job(resource, job_name)
+    }
+
+    /// Lists all persistent tasks owned by `resource` (F13).
+    fn list_persistent_tasks(&self, resource: &str) -> Result<Vec<JobInspectionView>, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.list_jobs(resource)
+    }
+
+    /// Purges all persistent tasks owned by `resource` (used during transactional startup rollback).
+    fn purge_persistent_tasks_for_resource(&self, resource: &str) -> usize {
+        self.persistent_task_bridge()
+            .map_or(0, |b| b.purge_resource_jobs(resource))
+    }
+
     /// Enqueues a `playerConnecting` deferral lifecycle action (`defer`/`update`/`done`).
     fn push_deferral_action(&self, _action: DeferralAction) {}
 
@@ -713,6 +889,13 @@ pub trait ScriptHostApi: Send + Sync {
     /// synchronized from a canonical [`americasm_proto::StateBagStore`], allowing runtimes to prune
     /// deleted keys while preserving server-private (`replicated == false`) entries.
     fn synced_state_bags_snapshot(&self) -> Option<Vec<(BagTarget, String, BagValue, bool)>> {
+        None
+    }
+
+    /// Monotonic mutation epoch of the host's synced State Bag snapshot, or `None` if unsynced
+    /// or unsupported by the host implementation (`SYNC-QA-02`). Runtimes whose cache already
+    /// matches this epoch skip `synced_state_bags_snapshot()` completely.
+    fn synced_state_bags_epoch(&self) -> Option<u64> {
         None
     }
 

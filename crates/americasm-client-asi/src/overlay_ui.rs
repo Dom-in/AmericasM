@@ -29,6 +29,7 @@ use americasm_proto::ped_catalog::{
     PED_MODELS, PedGroup, PedModelInfo, is_creator_body, ped_model_info,
 };
 use americasm_proto::{ServerListing, ServerProfile, VoiceRange, normalize_server_endpoint};
+use americasm_scripting::{HudNotice, NoticeKind};
 
 /// Logical font family used by the standalone Design #2 overlay renderer.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -91,12 +92,19 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
+mod chat;
+pub mod hud_editor;
+pub mod notifications;
+pub mod palette;
+pub mod streamer;
+
 /// Maximum characters stored in Chat input.
 pub const MAX_CHAT_INPUT_LEN: usize = 180;
 /// Maximum characters stored in F8 console command input.
 pub const MAX_CONSOLE_INPUT_LEN: usize = 200;
 /// Maximum chat lines kept in the in-world HUD scrollback.
-const MAX_CHAT_HISTORY: usize = 12;
+pub(crate) const MAX_CHAT_HISTORY: usize = 12;
+pub(crate) const MAX_TOASTS: usize = 5;
 /// Maximum log lines retained in the F8 drop-down console.
 const MAX_CONSOLE_LOGS: usize = 256;
 /// Maximum command history entries retained in the F8 drop-down console.
@@ -900,6 +908,8 @@ pub enum HitAction {
     /// Browser row: the model at this position of `PED_MODELS`.
     CreatorBrowsePick(u16),
     CreatorBrowseFocusSearch,
+    Notification(notifications::NotificationHitAction),
+    Streamer(streamer::StreamerHitAction),
 }
 
 /// High-level action emitted by UI interactions for [`crate::runtime`] to execute.
@@ -978,6 +988,12 @@ pub enum OverlayCommand {
     VoiceSetVad(Option<bool>),
     /// Play a short 440 Hz stereo audio test burst (`F8 voice_test`).
     VoiceTest,
+    /// F06 player blocking console command (`block <pid|name> [voice|text|both]`,
+    /// `unblock <pid|name|blk:...>`, `blocks [clear]`).
+    PlayerBlockConsole {
+        cmd: String,
+        args: String,
+    },
 }
 
 /// Live camera projection state sampled from `grcViewport` for native-framerate 3D overlays.
@@ -1076,6 +1092,13 @@ pub struct InWorldHudSnapshot {
     pub local_health: Option<f32>,
     /// The local player's own armor (`0..=100`); `None` or `0` draws no armor bar.
     pub local_armor: Option<f32>,
+    /// Currently held firearm display name for top-right Weapon & Ammo HUD (`HUD-AMMO-01`).
+    /// `None` when unarmed, holding melee/gadget, or ungranted archetype weapon.
+    pub held_weapon_name: Option<String>,
+    /// Live rounds remaining in the equipped `CWeapon*` clip (`HUD-AMMO-01`).
+    pub held_weapon_clip: Option<i32>,
+    /// Optional reserve rounds remaining outside the active clip (`HUD-AMMO-01`).
+    pub held_weapon_reserve: Option<i32>,
     pub peers: Vec<(u16, String)>,
     pub camera: Option<CameraProjectionSnapshot>,
     pub world_markers: Vec<WorldMarkerRender>,
@@ -1758,11 +1781,7 @@ impl OverlayCanvas {
         let phys_clip_right = self
             .to_phys(x.saturating_add(max_w))
             .min(self.phys_width as i32);
-        let phys_px = if (self.dpi_scale - 1.0).abs() < 0.001 {
-            px_size
-        } else {
-            ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
-        };
+        let phys_px = self.physical_font_size(px_size);
         let mut cache = glyph_cache_for_run();
         let mut cx = phys_x;
         for ch in text.chars() {
@@ -1775,6 +1794,14 @@ impl OverlayCanvas {
                 self.blit_glyph_alpha(cx, phys_y, avail_w, &glyph, color);
             }
             cx = cx.saturating_add(glyph.advance.max(1));
+        }
+    }
+
+    fn physical_font_size(&self, px_size: u16) -> u16 {
+        if (self.dpi_scale - 1.0).abs() < 0.001 {
+            px_size
+        } else {
+            ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
         }
     }
 
@@ -1855,17 +1882,280 @@ impl OverlayCanvas {
 /// Shared background directory fetch state (masterlist HTTPS/HTTP + LAN UDP + Ping probes).
 #[derive(Default)]
 struct DirectoryFetchSlot {
+    generation: u64,
+    internet_listings: Vec<ServerListing>,
+    lan_listings: Vec<ServerListing>,
     listings: Vec<ServerListing>,
     pings_ms: HashMap<String, u32>,
     fetching: bool,
     last_error: Option<String>,
     stale: bool,
     revision: u64,
+    ping_cursor: usize,
+}
+
+fn canonical_endpoint_key(endpoint: &str) -> String {
+    normalize_server_endpoint(endpoint).to_ascii_lowercase()
+}
+
+fn merge_directory_sources(
+    internet: &[ServerListing],
+    lan: &[ServerListing],
+) -> Vec<ServerListing> {
+    let mut merged: Vec<ServerListing> = internet.to_vec();
+    for lan_srv in lan {
+        let lan_key = canonical_endpoint_key(&lan_srv.endpoint);
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|s| canonical_endpoint_key(&s.endpoint) == lan_key)
+        {
+            if !existing.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")) {
+                existing.tags.push("lan".to_owned());
+            }
+            existing.players = lan_srv.players;
+            existing.max_players = existing.max_players.max(lan_srv.max_players);
+        } else {
+            merged.push(lan_srv.clone());
+        }
+    }
+    merged
+}
+
+fn select_ping_probe_endpoints(
+    listings: &[ServerListing],
+    already_pinged: &HashSet<String>,
+    favorites: &HashSet<String>,
+    visible_endpoints: &[String],
+    cursor: &mut usize,
+    budget: usize,
+) -> Vec<String> {
+    if budget == 0 || listings.is_empty() {
+        return Vec::new();
+    }
+    let mut chosen = Vec::with_capacity(budget);
+    let mut seen: HashSet<String> = already_pinged.clone();
+
+    fn try_push(
+        chosen: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+        budget: usize,
+        ep: &str,
+    ) -> bool {
+        if chosen.len() >= budget {
+            return false;
+        }
+        let key = canonical_endpoint_key(ep);
+        if seen.insert(key) {
+            chosen.push(ep.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    // 1. Prioritize favorited rows first.
+    for srv in listings {
+        if chosen.len() >= budget {
+            return chosen;
+        }
+        if favorites.contains(&canonical_endpoint_key(&srv.endpoint)) {
+            let _ = try_push(&mut chosen, &mut seen, budget, &srv.endpoint);
+        }
+    }
+
+    // 2. Prioritize currently visible rows next.
+    for vis_key in visible_endpoints {
+        if chosen.len() >= budget {
+            return chosen;
+        }
+        if let Some(srv) = listings
+            .iter()
+            .find(|s| canonical_endpoint_key(&s.endpoint) == *vis_key)
+        {
+            let _ = try_push(&mut chosen, &mut seen, budget, &srv.endpoint);
+        }
+    }
+
+    // 3. Rotate through the remaining catalog so late-page entries are covered over refreshes.
+    let n = listings.len();
+    let start = *cursor % n;
+    let mut rotated = 0usize;
+    for offset in 0..n {
+        if chosen.len() >= budget {
+            break;
+        }
+        let srv = &listings[(start + offset) % n];
+        if try_push(&mut chosen, &mut seen, budget, &srv.endpoint) {
+            rotated += 1;
+        }
+    }
+    if rotated > 0 {
+        *cursor = (start + rotated) % n;
+    }
+    chosen
+}
+
+impl DirectoryFetchSlot {
+    fn begin_generation(&mut self) -> Option<u64> {
+        if self.fetching {
+            return None;
+        }
+        self.fetching = true;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    fn publish_lan(
+        &mut self,
+        generation: u64,
+        lan_entries: Vec<ServerListing>,
+        lan_pings: HashMap<String, u32>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.lan_listings = lan_entries;
+        self.pings_ms.extend(lan_pings);
+        self.listings = merge_directory_sources(&self.internet_listings, &self.lan_listings);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    fn publish_internet(
+        &mut self,
+        generation: u64,
+        internet: Result<(Vec<ServerListing>, bool), String>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        match internet {
+            Ok((list, stale)) => {
+                self.internet_listings = list;
+                self.stale = stale;
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.stale = !self.internet_listings.is_empty();
+                self.last_error = Some(err);
+            }
+        }
+        self.listings = merge_directory_sources(&self.internet_listings, &self.lan_listings);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    fn publish_pings(&mut self, generation: u64, pings: HashMap<String, u32>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if !pings.is_empty() {
+            self.pings_ms.extend(pings);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    fn finish_generation(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.fetching = false;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn fail_spawn(&mut self, generation: u64, err: String) {
+        if generation == self.generation {
+            self.fetching = false;
+            self.last_error = Some(err);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
+/// Shared UI accessibility profile across native DX12 overlay and HTML NUI surfaces (U20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiAccessibilityProfile {
+    /// Text scale multiplier (`0.85..=1.50`, default `1.0`).
+    pub text_scale: f32,
+    /// Safe-area margin inset in logical pixels (`0..=64`, default `0`).
+    pub safe_area_inset_px: i32,
+    /// High-contrast borders and muted text for readability.
+    pub high_contrast: bool,
+    /// Suppress non-essential UI animations/transitions.
+    pub reduced_motion: bool,
+}
+
+impl Default for UiAccessibilityProfile {
+    fn default() -> Self {
+        Self {
+            text_scale: 1.0,
+            safe_area_inset_px: 0,
+            high_contrast: false,
+            reduced_motion: false,
+        }
+    }
+}
+
+impl UiAccessibilityProfile {
+    pub fn normalized(self) -> Self {
+        let text_scale = if self.text_scale.is_finite() {
+            self.text_scale.clamp(0.85, 1.50)
+        } else {
+            1.0
+        };
+        Self {
+            text_scale,
+            safe_area_inset_px: self.safe_area_inset_px.clamp(0, 64),
+            high_contrast: self.high_contrast,
+            reduced_motion: self.reduced_motion,
+        }
+    }
+
+    pub fn scaled_px(self, base_px: u16) -> u16 {
+        let norm = self.normalized();
+        ((f32::from(base_px) * norm.text_scale).round() as u16).clamp(8, 128)
+    }
+
+    pub fn safe_rect(self, width: i32, height: i32) -> (i32, i32, i32, i32) {
+        let max_inset = ((width.min(height) - 1) / 2).max(0);
+        let inset = self.normalized().safe_area_inset_px.min(max_inset);
+        (
+            inset,
+            inset,
+            (width - inset).max(inset + 1),
+            (height - inset).max(inset + 1),
+        )
+    }
+
+    pub fn border_color(self) -> [u8; 4] {
+        if self.high_contrast {
+            [0x8F, 0xA8, 0xC8, 0xFF]
+        } else {
+            COL_BORDER
+        }
+    }
+
+    pub fn muted_text_color(self) -> [u8; 4] {
+        if self.high_contrast {
+            [0xC2, 0xD0, 0xE3, 0xFF]
+        } else {
+            COL_TEXT_MUTED
+        }
+    }
+
+    pub fn to_nui_json(self) -> String {
+        let norm = self.normalized();
+        format!(
+            r#"{{"type":"ui:accessibility","textScale":{:.2},"safeAreaInsetPx":{},"highContrast":{},"reducedMotion":{}}}"#,
+            norm.text_scale, norm.safe_area_inset_px, norm.high_contrast, norm.reduced_motion
+        )
+    }
 }
 
 /// Complete stateful UI controller for the standalone cross-fork Design #2 overlay.
 pub struct StandaloneOverlayUi {
     pub screen: OverlayScreen,
+    pub accessibility: UiAccessibilityProfile,
     pub browser_view: BrowserView,
     pub direct_connect_open: bool,
     pub tab: BrowserTab,
@@ -1902,6 +2192,7 @@ pub struct StandaloneOverlayUi {
     pub chat_input: String,
     pub chat_select_all: bool,
     pub chat_history: Vec<String>,
+    chat_layout: chat::ChatLayout,
     pub console_open: bool,
     pub console_input: String,
     pub console_select_all: bool,
@@ -1939,7 +2230,22 @@ pub struct StandaloneOverlayUi {
     /// The server's `[characters]` rules: game characters allowed, and groups it locks.
     pub creator_game_characters: bool,
     pub creator_locked_groups: Vec<PedGroup>,
-    pub toasts: Vec<(String, Instant)>,
+    /// Script notices on screen (`ShowNotification`, `Notify`, `NotifyPlayer`), oldest first.
+    pub toasts: Vec<(HudNotice, Instant)>,
+    pub notification_center: crate::notification_center::NotificationCenter,
+    pub notification_inbox_ui: notifications::NotificationInboxUiState,
+    pub streamer_mode: crate::streamer_mode::StreamerModeController,
+    pub streamer_ui: streamer::StreamerModeUiState,
+    pub hud_layout: crate::hud_layout::HudLayoutManager,
+    pub hud_editor: hud_editor::HudEditorOverlay,
+    pub command_catalog: crate::command_palette::CommandCatalog,
+    pub command_permissions: crate::command_palette::PermissionSnapshot,
+    pub completion_context: crate::command_palette::CompletionContext,
+    pub palette_state: crate::command_palette::CommandPaletteState,
+    pub palette_view: palette::PaletteOverlayView,
+    pub palette_hotkey: crate::command_palette::PaletteHotkeyConfig,
+    pub palette_storage_dir: Option<std::path::PathBuf>,
+    pub pending_palette_requests: Vec<crate::command_palette::ExecutionRequest>,
     pub help_text: Option<(String, Instant)>,
     pub hitmarker: Option<(bool, Instant)>,
     pub status_banner: Option<String>,
@@ -1961,6 +2267,7 @@ impl StandaloneOverlayUi {
     pub fn new(masterlist_url: impl Into<String>) -> Self {
         Self {
             screen: OverlayScreen::StartupBrowser,
+            accessibility: UiAccessibilityProfile::default(),
             browser_view: BrowserView::Home,
             direct_connect_open: false,
             tab: BrowserTab::All,
@@ -1994,6 +2301,7 @@ impl StandaloneOverlayUi {
             chat_input: String::new(),
             chat_select_all: false,
             chat_history: Vec::new(),
+            chat_layout: chat::ChatLayout::default(),
             console_open: false,
             console_input: String::new(),
             console_select_all: false,
@@ -2033,6 +2341,20 @@ impl StandaloneOverlayUi {
             creator_game_characters: true,
             creator_locked_groups: Vec::new(),
             toasts: Vec::new(),
+            notification_center: crate::notification_center::NotificationCenter::default(),
+            notification_inbox_ui: notifications::NotificationInboxUiState::new(),
+            streamer_mode: crate::streamer_mode::StreamerModeController::default(),
+            streamer_ui: streamer::StreamerModeUiState::new(),
+            hud_layout: crate::hud_layout::HudLayoutManager::new(),
+            hud_editor: hud_editor::HudEditorOverlay::new(),
+            command_catalog: crate::command_palette::CommandCatalog::with_builtins(),
+            command_permissions: crate::command_palette::PermissionSnapshot::default(),
+            completion_context: crate::command_palette::CompletionContext::default(),
+            palette_state: crate::command_palette::CommandPaletteState::new(),
+            palette_view: palette::PaletteOverlayView::new(),
+            palette_hotkey: crate::command_palette::PaletteHotkeyConfig::default(),
+            palette_storage_dir: None,
+            pending_palette_requests: Vec::new(),
             help_text: None,
             hitmarker: None,
             status_banner: None,
@@ -2052,7 +2374,8 @@ impl StandaloneOverlayUi {
     }
 
     /// Loads persisted Favorites & Recent Servers from `<data-mp>\known_servers.json`
-    /// (never touching Singleplayer `data\`).
+    /// (never touching Singleplayer `data\`) and binds F04 HUD layout & F01 Palette prefs storage
+    /// to `<data-mp>\`.
     pub fn configure_known_servers_path(&mut self, path: &Path) {
         let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
             return;
@@ -2060,6 +2383,37 @@ impl StandaloneOverlayUi {
         self.known_servers_path = Some(safe_path.clone());
         self.browser_store = ServerBrowserStore::load_or_empty(&safe_path);
         self.favorites = self.browser_store.favorite_endpoints();
+        if let Some(dir) = safe_path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            self.configure_ui_storage_dir(dir);
+        }
+    }
+
+    /// Configures `<data-mp>\` persistence for F04 HUD layouts (`hud_layouts.json`) and
+    /// F01 Command Palette preferences (`command_palette.json`).
+    pub fn configure_ui_storage_dir(&mut self, data_mp_dir: &Path) {
+        self.hud_layout.configure_storage_dir(data_mp_dir);
+        self.configure_palette_storage_dir(data_mp_dir);
+    }
+
+    /// Loads `<data-mp>\command_palette.json` and records the storage directory for future
+    /// pin/recent persistence.
+    pub fn configure_palette_storage_dir(&mut self, data_mp_dir: &Path) {
+        let probe = data_mp_dir.join(crate::command_palette::PALETTE_PREFS_FILENAME);
+        if crate::sp_isolation::guard_mp_write_path(&probe).is_err() {
+            return;
+        }
+        self.palette_storage_dir = Some(data_mp_dir.to_path_buf());
+        self.palette_state.prefs = crate::command_palette::PalettePrefs::load_from_dir(data_mp_dir);
+    }
+
+    /// Persists current F01 Command Palette pins & recents to `<data-mp>\command_palette.json`
+    /// when a storage directory has been configured.
+    pub fn save_palette_prefs(&self) {
+        if let Some(ref dir) = self.palette_storage_dir {
+            let _ = self.palette_state.prefs.save_to_dir(dir);
+        }
     }
 
     /// Clears a stale TOFU Ed25519 key pin for `endpoint` on explicit user confirmation
@@ -2106,15 +2460,133 @@ impl StandaloneOverlayUi {
         ) || self.chat_open
             || self.console_open
             || self.creator_open
+            || self.palette_state.is_open()
+            || self.notification_inbox_ui.open
+            || self.streamer_ui.panel_open
+            || self.hud_editor.is_open()
+    }
+
+    /// Opens, closes, or toggles the F04 HUD Layout Editor in-world, respecting pause and
+    /// Character Creator suppression rules.
+    pub fn set_hud_editor_open(&mut self, explicit: Option<bool>) -> bool {
+        match explicit {
+            Some(false) => {
+                self.hud_editor.close();
+                false
+            }
+            Some(true) => {
+                if self.hud_editor.is_open() {
+                    true
+                } else {
+                    self.toggle_hud_editor()
+                }
+            }
+            None => self.toggle_hud_editor(),
+        }
+    }
+
+    /// Toggles the F04 HUD Layout Editor in-world, respecting pause and Character Creator suppression.
+    pub fn toggle_hud_editor(&mut self) -> bool {
+        if self.hud_editor.is_open() {
+            self.hud_editor.close();
+            return false;
+        }
+        if self.screen != OverlayScreen::InWorld
+            || self.creator_open
+            || self.console_open
+            || self.chat_open
+            || self.palette_state.is_open()
+            || self.notification_inbox_ui.open
+            || crate::overlay_d3d12::is_game_paused()
+        {
+            return false;
+        }
+        self.hud_editor.open();
+        true
+    }
+
+    /// Toggles the F01 Universal Command Palette in-world and pins initial highlighted entry.
+    pub fn toggle_command_palette(&mut self) -> bool {
+        if self.palette_state.is_open() {
+            self.palette_state.close();
+            return false;
+        }
+        if self.screen != OverlayScreen::InWorld
+            || self.creator_open
+            || self.console_open
+            || self.chat_open
+            || crate::overlay_d3d12::is_game_paused()
+        {
+            return false;
+        }
+        self.palette_state.open();
+        self.palette_state
+            .pin_selected_match(&self.command_catalog, &self.command_permissions);
+        true
+    }
+
+    /// Processes keyboard/mouse/controller input for the open F01 Command Palette and dispatches
+    /// any executed action through live command re-validation.
+    pub fn handle_palette_input(
+        &mut self,
+        input: palette::PaletteOverlayInput,
+    ) -> (bool, Option<OverlayCommand>) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let prev_prefs = self.palette_state.prefs.clone();
+        let outcome = self.palette_view.handle_input(
+            &mut self.palette_state,
+            &self.command_catalog,
+            &self.command_permissions,
+            &self.completion_context,
+            input,
+            now_unix,
+        );
+        if self.palette_state.prefs != prev_prefs {
+            self.save_palette_prefs();
+        }
+        let cmd = outcome
+            .action
+            .and_then(|action| self.dispatch_palette_action(action));
+        (outcome.consumed, cmd)
+    }
+
+    /// Re-validates a [`crate::command_palette::PaletteAction`] against live resource generation
+    /// and authoritative permissions before emitting a real [`OverlayCommand`].
+    pub fn dispatch_palette_action(
+        &mut self,
+        action: crate::command_palette::PaletteAction,
+    ) -> Option<OverlayCommand> {
+        use crate::command_palette::{PaletteAction, ServerCommandAuthorizer};
+        match action {
+            PaletteAction::Overlay(cmd) => Some(cmd),
+            PaletteAction::ClientScript(req) | PaletteAction::ServerCommand(req) => {
+                if let Err(err) = ServerCommandAuthorizer::new(&self.command_catalog)
+                    .authorize_and_validate(&req, &self.command_permissions)
+                {
+                    self.palette_state.set_last_error(err.to_string());
+                    return None;
+                }
+                if self.pending_palette_requests.len() >= 64 {
+                    self.pending_palette_requests.remove(0);
+                }
+                self.pending_palette_requests.push(req.clone());
+                Some(OverlayCommand::SendChat(req.raw_line))
+            }
+        }
     }
 
     pub fn open_character_creator(&mut self, default_name: &str) {
         self.creator_open = true;
+        self.palette_state.close();
+        self.hud_editor.close();
         self.creator_error = None;
         if self.creator_name.trim().is_empty() {
             let trimmed = default_name.trim();
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Player") {
-                self.creator_name = trimmed.chars().take(28).collect();
+                self.creator_name.clear();
+                self.append_creator_name(trimmed.chars());
             }
         }
     }
@@ -2145,13 +2617,23 @@ impl StandaloneOverlayUi {
     }
 
     pub fn push_toast(&mut self, text: String) {
-        if text.trim().is_empty() {
+        self.push_notice(HudNotice::text(&text));
+    }
+
+    /// Shows a notice (the oldest goes when five are up).
+    pub fn push_notice(&mut self, notice: HudNotice) {
+        if notice.is_empty() {
             return;
         }
-        if self.toasts.len() >= 5 {
+        let now_ms = self.monotonic_ms();
+        let utc_secs = crate::notification_center::current_utc_secs();
+        let busy = self.creator_open || crate::overlay_d3d12::is_game_paused();
+        self.notification_center
+            .push_hud_notice(&notice, busy, now_ms, utc_secs);
+        if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
-        self.toasts.push((text, Instant::now()));
+        self.toasts.push((notice, Instant::now()));
     }
 
     pub fn set_help_text(&mut self, text: String) {
@@ -2394,6 +2876,12 @@ impl StandaloneOverlayUi {
                 Some(OverlayCommand::VoiceSetVad(mode))
             }
             "voice_test" => Some(OverlayCommand::VoiceTest),
+            "block" | "unblock" | "blocks" | "blocklist" => {
+                Some(OverlayCommand::PlayerBlockConsole {
+                    cmd: verb.to_ascii_lowercase(),
+                    args: rest.to_owned(),
+                })
+            }
             "diag" | "diagnostics" => {
                 self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
                 Some(OverlayCommand::ExportDiagnostics)
@@ -2444,7 +2932,7 @@ impl StandaloneOverlayUi {
             }
             "help" => {
                 self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | PHOTO | CAPTURE | GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | SAY <MSG> | CLEAR | QUIT",
+                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | PHOTO | CAPTURE | GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | BLOCK <PID|NAME> [VOICE|TEXT|BOTH] | UNBLOCK <PID|NAME|BLK:...> | BLOCKS [CLEAR] | SAY <MSG> | CLEAR | QUIT",
                 );
                 self.push_console_log(
                     "ANY OTHER LINE GOES TO RESOURCES AND THE SERVER AS /<LINE> (HELD WHILE JOINING)",
@@ -2466,46 +2954,47 @@ impl StandaloneOverlayUi {
     }
 
     /// Starts an asynchronous non-blocking fetch from `masterlist_url` (`/v1/servers`) + LAN UDP.
+    /// Publishes LAN and Internet results independently under a refresh generation and clears
+    /// `fetching` on worker-creation failure so retries are never wedged.
     pub fn trigger_directory_refresh(&mut self) {
-        let Ok(mut slot) = self.fetch_slot.lock() else {
-            return;
+        let generation = {
+            let Ok(mut slot) = self.fetch_slot.lock() else {
+                return;
+            };
+            let Some(next_gen) = slot.begin_generation() else {
+                return;
+            };
+            next_gen
         };
-        if slot.fetching {
-            return;
-        }
-        slot.fetching = true;
-        drop(slot);
 
         let url = self.masterlist_url.clone();
         let cache_path = self
             .known_servers_path
             .as_ref()
             .map(|p| p.with_file_name("masterlist_cache.txt"));
+        let mut fav_keys: HashSet<String> = self
+            .favorites
+            .iter()
+            .map(|ep| canonical_endpoint_key(ep))
+            .collect();
+        for saved in self.browser_store.favorites() {
+            fav_keys.insert(canonical_endpoint_key(&saved.endpoint));
+        }
+        let visible_keys: Vec<String> = self
+            .visible_servers()
+            .into_iter()
+            .skip(self.scroll_offset)
+            .take(16)
+            .map(|s| canonical_endpoint_key(&s.endpoint))
+            .collect();
         let slot_arc = Arc::clone(&self.fetch_slot);
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("americasm-browser-fetch".to_owned())
             .spawn(move || {
-                let mut combined = Vec::new();
-                let mut pings_ms: HashMap<String, u32> = HashMap::new();
-                let mut err_msg = None;
-                let mut masterlist_count = 0usize;
-                let mut stale = false;
-                let fetched = match &cache_path {
-                    Some(p) => fetch_masterlist_servers_cached(&url, Duration::from_secs(3), p)
-                        .map(|r| {
-                            stale = r.stale;
-                            r.servers
-                        }),
-                    None => fetch_masterlist_servers(&url, Duration::from_secs(3)),
-                };
-                match fetched {
-                    Ok(list) => {
-                        masterlist_count = list.len();
-                        combined.extend(list);
-                    }
-                    Err(e) => err_msg = Some(e.to_string()),
-                }
-                let mut lan_count = 0usize;
+                // 1. Run fast local LAN discovery first and publish immediately without waiting
+                //    for the Internet masterlist or serial UDP pings.
+                let mut lan_listings = Vec::new();
+                let mut lan_pings: HashMap<String, u32> = HashMap::new();
                 let mut lan = LanScanner::new();
                 let bcast = std::net::SocketAddr::from((
                     [255, 255, 255, 255],
@@ -2519,78 +3008,136 @@ impl StandaloneOverlayUi {
                     }
                     for entry in lan.entries() {
                         let ep = entry.addr.to_string();
-                        pings_ms.insert(
-                            normalize_server_endpoint(&ep).to_ascii_lowercase(),
-                            entry.rtt_ms,
-                        );
-                        if !combined
-                            .iter()
-                            .any(|s| s.endpoint.eq_ignore_ascii_case(&ep))
-                        {
-                            lan_count += 1;
-                            combined.push(ServerListing {
-                                server_id: format!("lan:{ep}"),
-                                name: format!("[LAN] {}", entry.name),
-                                endpoint: ep,
-                                profile: entry.profile,
-                                players: entry.players,
-                                max_players: entry.max_players,
-                                tags: vec!["lan".to_owned()],
-                                last_seen_unix: 0,
-                            });
-                        }
+                        lan_pings.insert(canonical_endpoint_key(&ep), entry.rtt_ms);
+                        lan_listings.push(ServerListing {
+                            server_id: format!("lan:{ep}"),
+                            name: format!("[LAN] {}", entry.name),
+                            endpoint: ep,
+                            profile: entry.profile,
+                            players: entry.players,
+                            max_players: entry.max_players,
+                            tags: vec!["lan".to_owned()],
+                            last_seen_unix: 0,
+                            ..ServerListing::default()
+                        });
                     }
                 }
-                // Probe UDP ping for up to 16 non-LAN servers with a short 220 ms timeout each.
-                for srv in combined.iter().take(16) {
-                    let key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
-                    if pings_ms.contains_key(&key) {
-                        continue;
-                    }
-                    if let Ok(res) = ping_server_udp(&srv.endpoint, Duration::from_millis(220)) {
-                        pings_ms.insert(key, res.rtt_ms);
-                    }
+                let lan_count = lan_listings.len();
+                if let Ok(mut slot) = slot_arc.lock() {
+                    let _ = slot.publish_lan(generation, lan_listings, lan_pings);
                 }
-                match &err_msg {
-                    Some(err) => crate::diag_log::log(
-                        "masterlist",
-                        &format!("url={url} status=err lan={lan_count} err={err}"),
-                    ),
-                    None => crate::diag_log::log(
-                        "masterlist",
-                        &format!("url={url} status=ok servers={masterlist_count} lan={lan_count}"),
-                    ),
+
+                // 2. Fetch Internet directory independently and merge into the same generation.
+                let mut stale = false;
+                let fetched = match &cache_path {
+                    Some(p) => fetch_masterlist_servers_cached(&url, Duration::from_secs(3), p)
+                        .map(|r| {
+                            stale = r.stale;
+                            r.servers
+                        }),
+                    None => fetch_masterlist_servers(&url, Duration::from_secs(3)),
+                };
+                let (internet_res, log_summary) = match fetched {
+                    Ok(list) => {
+                        let count = list.len();
+                        (
+                            Ok((list, stale)),
+                            format!("url={url} status=ok servers={count} lan={lan_count}"),
+                        )
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        (
+                            Err(msg.clone()),
+                            format!("url={url} status=err lan={lan_count} err={msg}"),
+                        )
+                    }
+                };
+                crate::diag_log::log("masterlist", &log_summary);
+
+                let probe_targets = if let Ok(mut slot) = slot_arc.lock() {
+                    let _ = slot.publish_internet(generation, internet_res);
+                    let already: HashSet<String> = slot.pings_ms.keys().cloned().collect();
+                    let mut cursor = slot.ping_cursor;
+                    let targets = select_ping_probe_endpoints(
+                        &slot.listings,
+                        &already,
+                        &fav_keys,
+                        &visible_keys,
+                        &mut cursor,
+                        16,
+                    );
+                    slot.ping_cursor = cursor;
+                    targets
+                } else {
+                    Vec::new()
+                };
+
+                // 3. Probe prioritized favorites/visible rows then rotating catalog entries.
+                let mut probed_pings: HashMap<String, u32> = HashMap::new();
+                for ep in probe_targets {
+                    if let Ok(res) = ping_server_udp(&ep, Duration::from_millis(220)) {
+                        probed_pings.insert(canonical_endpoint_key(&ep), res.rtt_ms);
+                    }
                 }
                 if let Ok(mut slot) = slot_arc.lock() {
-                    slot.listings = combined;
-                    slot.pings_ms = pings_ms;
-                    slot.last_error = err_msg;
-                    slot.stale = stale;
-                    slot.fetching = false;
-                    slot.revision = slot.revision.wrapping_add(1);
+                    let _ = slot.publish_pings(generation, probed_pings);
+                    slot.finish_generation(generation);
                 }
             });
+
+        if let Err(e) = spawn_res
+            && let Ok(mut slot) = self.fetch_slot.lock()
+        {
+            slot.fail_spawn(generation, format!("refresh worker failed: {e}"));
+        }
     }
 
-    /// Pulls any completed asynchronous directory fetch into `self.servers`.
+    /// Pulls any completed asynchronous directory fetch into `self.servers`, preserving the
+    /// user's currently selected row by canonical endpoint across source arrivals and reorders.
     pub fn poll_directory_results(&mut self) {
-        let Ok(slot) = self.fetch_slot.lock() else {
-            return;
-        };
-        if slot.revision != self.last_fetch_revision {
-            self.last_fetch_revision = slot.revision;
-            self.servers = slot.listings.clone();
-            self.server_pings = slot.pings_ms.clone();
-            if self.servers.is_empty() {
-                self.status_banner = slot
-                    .last_error
-                    .as_ref()
-                    .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
-            } else if slot.stale {
-                self.status_banner = Some("Offline \u{2013} cached list".to_owned());
-            } else {
-                self.status_banner = None;
+        let update = {
+            let Ok(slot) = self.fetch_slot.lock() else {
+                return;
+            };
+            if slot.revision == self.last_fetch_revision {
+                return;
             }
+            (
+                slot.revision,
+                slot.listings.clone(),
+                slot.pings_ms.clone(),
+                slot.last_error.clone(),
+                slot.stale,
+            )
+        };
+
+        let selected_endpoint = self.selected_row.and_then(|idx| {
+            self.visible_servers()
+                .get(idx)
+                .map(|s| canonical_endpoint_key(&s.endpoint))
+        });
+
+        let (revision, listings, pings_ms, last_error, stale) = update;
+        self.last_fetch_revision = revision;
+        self.servers = listings;
+        self.server_pings = pings_ms;
+
+        if let Some(ep_key) = selected_endpoint {
+            let visible = self.visible_servers();
+            self.selected_row = visible
+                .iter()
+                .position(|s| canonical_endpoint_key(&s.endpoint) == ep_key);
+        }
+
+        if self.servers.is_empty() {
+            self.status_banner = last_error
+                .as_ref()
+                .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
+        } else if stale {
+            self.status_banner = Some("Offline \u{2013} cached list".to_owned());
+        } else {
+            self.status_banner = None;
         }
     }
 
@@ -2598,10 +3145,21 @@ impl StandaloneOverlayUi {
     /// and the chat, scoreboard and Creator panels.
     pub fn clear_session_panels(&mut self) {
         self.chat_history.clear();
+        self.chat_layout = chat::ChatLayout::default();
+        self.chat_select_all = false;
+        self.toasts.clear();
+        self.notification_center.clear_server_notifications();
+        self.notification_inbox_ui.reset_for_session();
+        self.help_text = None;
         self.chat_input.clear();
         self.chat_open = false;
         self.scoreboard_open = false;
         self.creator_open = false;
+        self.palette_state.on_disconnect();
+        self.hud_editor.close();
+        self.hud_layout.set_active_server(None);
+        self.command_catalog.clear_session_commands();
+        self.pending_palette_requests.clear();
     }
 
     pub fn push_chat_line(&mut self, line: impl Into<String>) {
@@ -2613,6 +3171,7 @@ impl StandaloneOverlayUi {
             self.chat_history.remove(0);
         }
         self.chat_history.push(text);
+        self.chat_layout.invalidate();
     }
 
     pub fn visible_servers(&self) -> Vec<ServerListing> {
@@ -2640,6 +3199,7 @@ impl StandaloneOverlayUi {
                         max_players: saved.profile.default_max_players(),
                         tags: vec!["recent".to_owned()],
                         last_seen_unix: saved.last_connected_unix,
+                        ..ServerListing::default()
                     });
                 }
             }
@@ -2673,6 +3233,7 @@ impl StandaloneOverlayUi {
                         max_players: saved.profile.default_max_players(),
                         tags: vec!["favorite".to_owned()],
                         last_seen_unix: saved.last_connected_unix,
+                        ..ServerListing::default()
                     });
                 }
             }
@@ -2714,6 +3275,10 @@ impl StandaloneOverlayUi {
             // scoreboard and the Creator modal never carry over (the new server reopens the
             // Creator itself when this player has no character there).
             self.clear_session_panels();
+            if !self.loading_endpoint.is_empty() {
+                self.hud_layout
+                    .set_active_server(Some(&self.loading_endpoint));
+            }
             self.loading_stage = LoadingStage::Resolving;
             self.loading_started_at = Some(Instant::now());
             self.loading_stage_since = self.loading_started_at;
@@ -2830,9 +3395,7 @@ impl StandaloneOverlayUi {
     pub fn show_disconnect_card(&mut self, endpoint: String, server_name: String, reason: String) {
         self.screen = OverlayScreen::StartupBrowser;
         self.loading_started_at = None;
-        self.chat_open = false;
-        self.scoreboard_open = false;
-        self.creator_open = false;
+        self.clear_session_panels();
         self.status_banner = Some(reason.clone());
         let ep = if endpoint.trim().is_empty() {
             self.loading_endpoint.clone()
@@ -2865,6 +3428,18 @@ impl StandaloneOverlayUi {
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
     pub fn on_mouse_wheel(&mut self, delta: i32) {
+        if self.on_notification_inbox_wheel(delta) {
+            return;
+        }
+        if self.screen == OverlayScreen::InWorld && self.chat_open && !self.console_open {
+            let scroll = &mut self.chat_layout.scroll;
+            if delta > 0 {
+                *scroll = scroll.saturating_add(2);
+            } else if delta < 0 {
+                *scroll = scroll.saturating_sub(2);
+            }
+            return;
+        }
         if !self.console_open
             && self.screen == OverlayScreen::InWorld
             && self.creator_open
@@ -3205,6 +3780,14 @@ impl StandaloneOverlayUi {
                 ))
             }
             HitAction::CreatorSubmit => self.submit_character_creator(),
+            HitAction::Notification(act) => {
+                self.handle_notification_hit_action(act);
+                None
+            }
+            HitAction::Streamer(act) => {
+                self.handle_streamer_hit_action(act);
+                None
+            }
         }
     }
 
@@ -3562,10 +4145,42 @@ impl StandaloneOverlayUi {
         self.creator_locked_groups = locked;
     }
 
+    const MAX_CREATOR_NAME_CHARS: usize = 28;
+    const MAX_CREATOR_NAME_PART_BYTES: usize = 32;
+
+    fn creator_name_fits_budget(candidate: &str) -> bool {
+        if candidate.chars().count() > Self::MAX_CREATOR_NAME_CHARS {
+            return false;
+        }
+        let trimmed = candidate.trim();
+        match trimmed.split_once(char::is_whitespace) {
+            Some((first, last)) => {
+                first.trim().len() <= Self::MAX_CREATOR_NAME_PART_BYTES
+                    && last.trim().len() <= Self::MAX_CREATOR_NAME_PART_BYTES
+            }
+            None => trimmed.len() <= Self::MAX_CREATOR_NAME_PART_BYTES,
+        }
+    }
+
+    fn append_creator_name(&mut self, chars: impl Iterator<Item = char>) {
+        for ch in chars {
+            let prev_len = self.creator_name.len();
+            self.creator_name.push(ch);
+            if !Self::creator_name_fits_budget(&self.creator_name) {
+                self.creator_name.truncate(prev_len);
+                break;
+            }
+        }
+    }
+
     fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
         let name = self.creator_name.trim().to_owned();
-        if name.len() < 2 {
+        if name.chars().count() < 2 {
             self.creator_error = Some("Enter a character name (at least 2 characters).".to_owned());
+            return None;
+        }
+        if !Self::creator_name_fits_budget(&name) {
+            self.creator_error = Some("Character name is too long.".to_owned());
             return None;
         }
         self.creator_error = None;
@@ -3672,17 +4287,9 @@ impl StandaloneOverlayUi {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
             }
-            if self.creator_name.len() < 28 {
-                self.creator_name.push(ch);
-            }
+            self.append_creator_name(std::iter::once(ch));
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
-            if self.chat_select_all {
-                self.chat_input.clear();
-                self.chat_select_all = false;
-            }
-            if self.chat_input.len() < MAX_CHAT_INPUT_LEN {
-                self.chat_input.push(ch);
-            }
+            self.append_chat_text(std::iter::once(ch));
         }
     }
 
@@ -3743,23 +4350,9 @@ impl StandaloneOverlayUi {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
             }
-            for ch in sanitized.chars() {
-                if self.creator_name.len() >= 28 {
-                    break;
-                }
-                self.creator_name.push(ch);
-            }
+            self.append_creator_name(sanitized.chars());
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
-            if self.chat_select_all {
-                self.chat_input.clear();
-                self.chat_select_all = false;
-            }
-            for ch in sanitized.chars() {
-                if self.chat_input.len() >= MAX_CHAT_INPUT_LEN {
-                    break;
-                }
-                self.chat_input.push(ch);
-            }
+            self.append_chat_text(sanitized.chars());
         }
     }
 
@@ -3835,6 +4428,11 @@ impl StandaloneOverlayUi {
         }
     }
 
+    /// Applies a normalized shared accessibility profile (scalable text, safe area, contrast, reduced motion).
+    pub fn set_accessibility(&mut self, profile: UiAccessibilityProfile) {
+        self.accessibility = profile.normalized();
+    }
+
     /// Handles `Enter` to execute `F8` console command, submit Direct Connect, or send Chat.
     pub fn on_enter(&mut self) -> Option<OverlayCommand> {
         if self.console_open {
@@ -3843,6 +4441,13 @@ impl StandaloneOverlayUi {
             return self.execute_console_command(&cmd);
         }
         if self.screen == OverlayScreen::StartupBrowser {
+            if let Some(card) = self.disconnect_card.take() {
+                self.begin_loading(&card.endpoint, &card.server_name);
+                return Some(OverlayCommand::Connect {
+                    endpoint: card.endpoint,
+                    server_name: card.server_name,
+                });
+            }
             return self.submit_connect();
         }
         if self.screen == OverlayScreen::InWorld && self.creator_open {
@@ -3852,6 +4457,7 @@ impl StandaloneOverlayUi {
             let msg = self.chat_input.trim().to_owned();
             self.chat_input.clear();
             self.chat_open = false;
+            self.chat_layout.scroll = 0;
             self.chat_select_all = false;
             if !msg.is_empty() {
                 return Some(OverlayCommand::SendChat(msg));
@@ -3867,13 +4473,22 @@ impl StandaloneOverlayUi {
             self.console_select_all = false;
             return None;
         }
+        if self.streamer_ui.panel_open {
+            self.streamer_ui.panel_open = false;
+            return None;
+        }
         match self.screen {
             OverlayScreen::Loading => {
                 self.return_to_browser(Some("Connection cancelled.".to_owned()));
                 Some(OverlayCommand::CancelConnect)
             }
+            OverlayScreen::InWorld if self.notification_inbox_ui.open => {
+                self.notification_inbox_ui.open = false;
+                None
+            }
             OverlayScreen::InWorld if self.chat_open => {
                 self.chat_open = false;
+                self.chat_layout.scroll = 0;
                 self.chat_input.clear();
                 self.chat_select_all = false;
                 None
@@ -3884,6 +4499,10 @@ impl StandaloneOverlayUi {
                 None
             }
             OverlayScreen::StartupBrowser => {
+                if self.disconnect_card.is_some() {
+                    self.disconnect_card = None;
+                    return None;
+                }
                 self.direct_connect_open = false;
                 self.direct_connect_focused = false;
                 self.direct_connect_select_all = false;
@@ -3931,6 +4550,12 @@ impl StandaloneOverlayUi {
             OverlayScreen::Loading => 2,
             OverlayScreen::InWorld => 3,
         });
+        self.hash_streamer_state(&mut h);
+        let a11y = self.accessibility.normalized();
+        h.u16((a11y.text_scale * 100.0).round() as u16);
+        h.u32(a11y.safe_area_inset_px as u32);
+        h.bool(a11y.high_contrast);
+        h.bool(a11y.reduced_motion);
         h.bool(self.console_open);
         if self.console_open {
             h.str(&self.console_input);
@@ -4066,21 +4691,9 @@ impl StandaloneOverlayUi {
                 h.opt_str(self.status_banner.as_deref());
             }
             OverlayScreen::InWorld => {
-                h.str(&hud.connection_status);
-                h.str(&hud.server_name);
-                h.u16(hud.local_player_id);
-                h.bool(hud.encrypted);
-                h.usize(hud.player_count);
-                h.u16(hud.max_players);
-                h.u32(hud.rtt_ms);
-                h.u32(hud.packet_loss_pct.to_bits());
-                h.u16(hud.server_tick_hz);
-                h.u32(hud.active_remote_peds);
-                h.u32(hud.active_remote_vehicles);
-                h.u32(hud.active_remote_props);
-                h.str(&hud.local_nickname);
                 h.bool(hud.map_self_hover);
                 if hud.map_self_hover {
+                    h.str(&hud.local_nickname);
                     h.u32(self.cursor_x as u32);
                     h.u32(self.cursor_y as u32);
                 }
@@ -4097,26 +4710,52 @@ impl StandaloneOverlayUi {
                     hud.local_armor
                         .map_or(u32::MAX, |v| v.max(0.0).round() as u32),
                 );
-                h.u64(hud.lmp3_caps);
-                h.bool(hud.netdump_active);
+                h.opt_str(hud.held_weapon_name.as_deref());
+                h.opt_i64(hud.held_weapon_clip.map(i64::from));
+                h.opt_i64(hud.held_weapon_reserve.map(i64::from));
                 h.bool(self.resmon_hud_open);
                 h.bool(self.netgraph_open);
                 h.bool(self.devhud_open);
                 h.bool(self.scoreboard_open);
+                if self.netgraph_open {
+                    let loss = if hud.packet_loss_pct.is_finite() {
+                        hud.packet_loss_pct.clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    h.u32(hud.rtt_ms);
+                    h.u16((loss * 10.0).round() as u16);
+                    h.u16(hud.server_tick_hz);
+                    h.bool(hud.netdump_active);
+                    h.u64(hud.lmp3_caps);
+                }
+                if self.netgraph_open || self.devhud_open {
+                    h.u32(hud.active_remote_peds);
+                    h.u32(hud.active_remote_vehicles);
+                    h.u32(hud.active_remote_props);
+                }
+                if self.devhud_open {
+                    h.u64(hud.lmp3_caps);
+                }
+                if self.scoreboard_open {
+                    h.str(&hud.server_name);
+                    h.usize(hud.player_count);
+                    h.u16(hud.max_players);
+                    h.u32(hud.rtt_ms);
+                }
                 h.bool(self.chat_open);
                 if self.chat_open {
                     h.str(&self.chat_input);
                     h.bool(self.chat_select_all);
                 }
-                h.usize(self.chat_history.len());
-                if let Some(last) = self.chat_history.last() {
-                    h.str(last);
-                }
+                h.u64(self.chat_layout.revision);
+                h.usize(self.chat_layout.scroll);
                 h.bool(self.creator_open);
                 if self.creator_open {
                     h.str(&self.creator_name);
                     h.bool(self.creator_name_select_all);
                     h.usize(self.creator_preset_idx);
+                    h.u64(self.creator_appearance.ped_model);
                     h.bool(self.creator_face_zoom);
                     h.u32(u32::from(self.creator_appearance.hair_style));
                     h.u8(self.creator_appearance.hair_color);
@@ -4160,7 +4799,9 @@ impl StandaloneOverlayUi {
                     h.usize(self.creator_looks.len());
                     h.usize(self.creator_look_pos);
                     h.bool(self.creator_game_characters);
-                    h.usize(self.creator_locked_groups.len());
+                    for g in PedGroup::ALL {
+                        h.bool(self.creator_locked_groups.contains(&g));
+                    }
                     h.opt_hit_action(self.hovered_hit_action());
                 }
                 if self.netgraph_open || self.devhud_open {
@@ -4193,15 +4834,47 @@ impl StandaloneOverlayUi {
                         h.u32(e.warnings);
                     }
                 }
-                // Ephemeral HUD overlays (toasts, help text, hitmarker).
+                h.bool(self.hud_editor.is_open());
+                h.u64(self.hud_layout.revision());
+                if self.hud_editor.is_open() {
+                    let vp = crate::hud_layout::ViewportMetrics::from_physical(width, height);
+                    let editor_ctx = crate::hud_layout::HudContext {
+                        game_paused: crate::overlay_d3d12::is_game_paused(),
+                        creator_open: self.creator_open,
+                        chat_open: self.chat_open,
+                        scoreboard_open: self.scoreboard_open,
+                        editor_open: true,
+                        preview_mode: self.hud_editor.preview_mode(),
+                        idle: false,
+                    };
+                    h.u64(
+                        self.hud_editor
+                            .compute_fingerprint(vp, &self.hud_layout, hud, editor_ctx),
+                    );
+                }
+                h.bool(self.palette_state.is_open());
+                if self.palette_state.is_open() {
+                    h.u64(self.palette_view.compute_fingerprint(
+                        width,
+                        height,
+                        &self.palette_state,
+                        &self.command_catalog,
+                        &self.command_permissions,
+                    ));
+                }
+                // Ephemeral HUD overlays (toasts, help text, hitmarker) & F03 Notification Center.
                 let now = Instant::now();
+                let suppress_sensitive = self.should_suppress_sensitive_notifications();
+                self.hash_notification_state(&mut h, self.monotonic_ms(), suppress_sensitive);
                 h.usize(self.toasts.len());
                 // Each entry stores its creation time; hash "still on screen" with the same
                 // lifetimes `render_in_world_hud` uses so an expiry re-rasterizes and the
                 // toast / prompt / hitmarker actually disappears on an otherwise idle HUD.
-                for (msg, created) in &self.toasts {
-                    h.str(msg);
-                    h.bool(now.saturating_duration_since(*created) < TOAST_LIFETIME);
+                for (notice, created) in &self.toasts {
+                    h.str(&notice.title);
+                    h.str(&notice.body);
+                    h.str(notice.kind.word());
+                    h.bool(now.saturating_duration_since(*created) < toast_lifetime(notice));
                 }
                 if let Some((ref msg, created)) = self.help_text {
                     h.str(msg);
@@ -4287,16 +4960,18 @@ impl StandaloneOverlayUi {
         } else {
             &hud.connection_status
         };
-        let srv = if hud.server_name.is_empty() {
+        let srv_raw = if hud.server_name.is_empty() {
             "NONE"
         } else {
             &hud.server_name
         };
-        let id_str = if hud.identity_id.is_empty() {
+        let srv = self.display_server_name(srv_raw, &self.loading_endpoint);
+        let id_raw = if hud.identity_id.is_empty() {
             "NONE"
         } else {
             &hud.identity_id
         };
+        let id_str = self.display_personal_id(id_raw);
         let voice_str = if hud.voice_enabled {
             if hud.voice_ptt { "PTT-TX" } else { "READY" }
         } else {
@@ -4314,6 +4989,7 @@ impl StandaloneOverlayUi {
             OverlayScreen::Loading => self.render_loading_screen(canvas),
             OverlayScreen::InWorld => self.render_in_world_hud(canvas, hud),
         }
+        self.render_streamer_mode_overlay(canvas);
         if self.console_open {
             self.render_console_overlay(canvas);
         }
@@ -4360,11 +5036,12 @@ impl StandaloneOverlayUi {
             } else {
                 COL_TEXT_PRIMARY
             };
+            let shown_line = self.display_redacted_text(line);
             canvas.draw_text_clipped(
                 14,
                 log_area_y + (i as i32) * line_h,
                 (w - 28).max(0),
-                line,
+                &shown_line,
                 OverlayFont::Consolas,
                 14,
                 400,
@@ -4846,12 +5523,13 @@ impl StandaloneOverlayUi {
         );
         let caret_on = self.direct_connect_focused
             && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
+        let dc_shown = self.display_direct_connect(&self.direct_connect);
         let dc_display = if self.direct_connect.is_empty() && !self.direct_connect_focused {
             "play.americasm.tech or 127.0.0.1:30120".to_owned()
         } else if caret_on {
-            format!("{}|", self.direct_connect)
+            format!("{dc_shown}|")
         } else {
-            self.direct_connect.clone()
+            dc_shown
         };
         let dc_col = if self.direct_connect.is_empty() && !self.direct_connect_focused {
             COL_TEXT_MUTED
@@ -5241,17 +5919,19 @@ impl StandaloneOverlayUi {
             }
 
             // Bold server name + subtle endpoint subtitle.
-            let display_name = if srv.name.trim().is_empty() {
+            let raw_name = if srv.name.trim().is_empty() {
                 "Unnamed Server"
             } else {
                 &srv.name
             };
+            let display_name = self.display_server_name(raw_name, &srv.endpoint);
+            let display_endpoint = self.display_server_endpoint(&srv.endpoint);
             let name_max_w = (tag_right - (row_rect.x + 54) - 12).max(120);
             canvas.draw_text_clipped(
                 row_rect.x + 54,
                 row_rect.y + (row_h - 34) / 2,
                 name_max_w,
-                display_name,
+                &display_name,
                 OverlayFont::Outfit,
                 15,
                 600,
@@ -5261,7 +5941,7 @@ impl StandaloneOverlayUi {
                 row_rect.x + 54,
                 row_rect.y + (row_h - 34) / 2 + name_th + 2,
                 name_max_w,
-                &srv.endpoint,
+                &display_endpoint,
                 OverlayFont::Consolas,
                 11,
                 400,
@@ -5342,11 +6022,12 @@ impl StandaloneOverlayUi {
                 700,
                 COL_TEXT_CRISP,
             );
+            let card_name = self.display_server_name(&card.server_name, &card.endpoint);
             canvas.draw_text_clipped(
                 cx + 20,
                 cy + 58,
                 cw - 40,
-                &card.server_name,
+                &card_name,
                 OverlayFont::Outfit,
                 18,
                 600,
@@ -5374,11 +6055,12 @@ impl StandaloneOverlayUi {
                     COL_TEXT_MUTED,
                 );
             } else {
+                let card_reason = self.display_redacted_text(&card.reason);
                 canvas.draw_text_clipped(
                     cx + 20,
                     cy + 90,
                     cw - 40,
-                    &card.reason,
+                    &card_reason,
                     OverlayFont::Outfit,
                     14,
                     500,
@@ -5522,10 +6204,12 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
 
-        let display_title = active_theme
+        let raw_title = active_theme
             .filter(|t| !t.title.is_empty())
-            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str())
-            .to_owned();
+            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
+        let display_title = self
+            .display_server_name(raw_title, &self.loading_endpoint)
+            .into_owned();
         canvas.draw_text_clipped(
             cx + 24,
             cy + 40,
@@ -5591,11 +6275,12 @@ impl StandaloneOverlayUi {
         // What is happening right now, so a long step never looks stuck.
         let (line1, line2) = self.loading_detail_lines();
         if let Some((text, col)) = line1 {
+            let shown = self.display_redacted_text(&text);
             canvas.draw_text_clipped(
                 cx + 24,
                 bar_y + 17,
                 (card_w - 48).max(0),
-                &text,
+                &shown,
                 OverlayFont::Outfit,
                 14,
                 600,
@@ -5603,11 +6288,12 @@ impl StandaloneOverlayUi {
             );
         }
         if let Some((text, col)) = line2 {
+            let shown = self.display_redacted_text(&text);
             canvas.draw_text_clipped(
                 cx + 24,
                 bar_y + 38,
                 (card_w - 48).max(0),
-                &text,
+                &shown,
                 OverlayFont::Consolas,
                 12,
                 400,
@@ -5858,7 +6544,7 @@ impl StandaloneOverlayUi {
                 )),
                 (secs >= 12).then(|| {
                     (
-                        "The first join to a server can take up to a minute here.".to_owned(),
+                        "The first start can take a few minutes while graphics load.".to_owned(),
                         COL_TEXT_MUTED,
                     )
                 }),
@@ -6085,7 +6771,11 @@ impl StandaloneOverlayUi {
         let mut banner_y = 74;
         let mut toast_y = (h - 110).max(100);
 
-        for cmd in commands {
+        for raw_cmd in commands {
+            let Some(cmd_owned) = self.streamer_mode.redact_fallback_command(raw_cmd) else {
+                continue;
+            };
+            let cmd = &cmd_owned;
             match cmd {
                 FallbackRenderCommand::DrawBanner(banner) => {
                     let bw = 380.min((w - 40).max(200));
@@ -6381,13 +7071,14 @@ impl StandaloneOverlayUi {
         // be painted across the character: leave them out until the Creator closes. The same
         // goes for the game's pause menu, which covers the world they belong to.
         if !self.creator_open && !crate::overlay_d3d12::is_game_paused() {
-            render_world_3d_overlay(canvas, hud);
+            render_world_3d_overlay_with_privacy(canvas, hud, Some(&self.streamer_mode));
         }
 
         // 0a. The pause map's cursor rests on the player's own arrow: show their name beside it,
         // the way other players' names show over their heads.
         if hud.map_self_hover {
-            render_map_self_label(canvas, &hud.local_nickname, self.cursor_x, self.cursor_y);
+            let self_name = self.display_local_name(&hud.local_nickname);
+            render_map_self_label(canvas, &self_name, self.cursor_x, self.cursor_y);
         }
 
         // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
@@ -6463,240 +7154,364 @@ impl StandaloneOverlayUi {
         // Defaults in Settings): leave them out while it is open.
         let paused = crate::overlay_d3d12::is_game_paused();
 
+        // Keep F01 Palette online player completion context fresh when palette or slash-chat is active.
+        if self.palette_state.is_open() || (self.chat_open && self.chat_input.starts_with('/')) {
+            self.completion_context.players = hud
+                .peers
+                .iter()
+                .map(|(id, name)| crate::command_palette::PlayerSuggestion {
+                    id: *id,
+                    name: name.clone(),
+                })
+                .collect();
+        }
+
+        // Resolve F04 Movable HUD Widgets once per frame so all core widgets (weapon/ammo, voice,
+        // health/armor, chat, scoreboard) honor user moves, resizes, opacity, and visibility live.
+        let live_hud_ctx = crate::hud_layout::HudContext {
+            game_paused: paused,
+            creator_open: self.creator_open,
+            chat_open: self.chat_open,
+            scoreboard_open: self.scoreboard_open,
+            editor_open: false,
+            preview_mode: false,
+            idle: false,
+        };
+        let live_vp =
+            crate::hud_layout::ViewportMetrics::from_physical(canvas.phys_width, canvas.phys_height);
+        let mut resolved_hud = Vec::new();
+        self.hud_layout
+            .resolve_into(live_vp, live_hud_ctx, &mut resolved_hud);
+        let find_core_widget = |id: &str| -> Option<crate::hud_layout::ResolvedWidget> {
+            resolved_hud
+                .iter()
+                .find(|rw| self.hud_layout.spec_by_index(rw.spec_idx).id == id)
+                .copied()
+        };
+
+        // 1b. Top-Right Weapon & Ammo HUD (`HUD-AMMO-01`): visible during live gameplay whenever
+        //     holding an authorized firearm (hidden when unarmed, melee/gadget, paused, or in
+        //     Character Creator; visible in F07 Streamer Mode; respects F04 HUD layout/opacity).
+        if !paused
+            && !self.creator_open
+            && !self.hud_editor.is_open()
+            && let Some(ref weapon_name) = hud.held_weapon_name
+        {
+            if let Some(rw) = find_core_widget(crate::hud_layout::WIDGET_WEAPON_AMMO) {
+                if rw.visible && !rw.collapsed {
+                    let r = rw.rect;
+                    let surface = apply_hud_opacity(COL_BG_SURFACE, rw.opacity);
+                    let border = apply_hud_opacity(COL_BORDER, rw.opacity);
+                    canvas.fill_rect(r.x, r.y, r.w, r.h, surface);
+                    canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, border);
+                    draw_weapon_ammo_content(
+                        canvas,
+                        r,
+                        weapon_name,
+                        hud.held_weapon_clip,
+                        hud.held_weapon_reserve,
+                        rw.opacity,
+                    );
+                }
+            } else {
+                let r = crate::hud_layout::HudRect::new(w - 210 - 20, 20, 210, 48);
+                canvas.fill_rect(r.x, r.y, r.w, r.h, COL_BG_SURFACE);
+                canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, COL_BORDER);
+                draw_weapon_ammo_content(
+                    canvas,
+                    r,
+                    weapon_name,
+                    hud.held_weapon_clip,
+                    hud.held_weapon_reserve,
+                    1.0,
+                );
+            }
+        }
+
         // The character list also covers this corner in narrow windows.
         let show_status = !paused && !(self.creator_open && self.creator_browse_open);
 
-        // 2. Bottom-Right 3D Proximity Voice Indicator (`N` PTT), clear of the native bottom-left
-        //    street/zone name popups.
+        // 2. Proximity Voice Indicator (`N` PTT), positioned via F04 `core:voice` layout.
         if hud.voice_enabled && show_status {
-            let vw = 230;
-            let vh = 28;
-            let vx = w - vw - 20;
-            let vy = h - vh - 20;
-            canvas.fill_rect(vx, vy, vw, vh, COL_BG_SURFACE);
-            canvas.stroke_rect(vx, vy, vw, vh, 1, COL_BORDER);
-            let dot_col = if hud.voice_ptt {
-                COL_STATUS_ONLINE
-            } else {
-                COL_TEXT_MUTED
-            };
-            canvas.fill_rect(vx + 10, vy + 10, 8, 8, dot_col);
-            let range_str = match hud.voice_range {
-                VoiceRange::Whisper => "Whisper",
-                VoiceRange::Normal => "Normal",
-                VoiceRange::Shout => "Shout",
-            };
-            let label = if hud.voice_ptt {
-                format!("Voice: Talk ({range_str})")
-            } else {
-                format!("Voice [N]: {range_str}")
-            };
-            let (_, vth) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
-            canvas.draw_text_styled(
-                vx + 26,
-                vy + (vh - vth) / 2,
-                &label,
-                OverlayFont::SegoeUi,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-        }
-
-        // 2b. Bottom-Right own health (and armor) bar, above the voice indicator. Only the
-        //     local player's own: nobody sees another player's health.
-        if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && show_status) {
-            let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
-            let hw = 230;
-            let hh = if armor.is_some() { 30 } else { 22 };
-            let hx = w - hw - 20;
-            let hy = h - 20 - if hud.voice_enabled { 28 + 6 } else { 0 } - hh;
-            canvas.fill_rect(hx, hy, hw, hh, COL_BG_SURFACE);
-            canvas.stroke_rect(hx, hy, hw, hh, 1, COL_BORDER);
-            let value = format!("{:.0}", hp.max(0.0));
-            let (lw, lh) = OverlayCanvas::measure_text("HP", OverlayFont::SegoeUi, 12, 700);
-            canvas.draw_text_styled(
-                hx + 10,
-                hy + (22 - lh) / 2,
-                "HP",
-                OverlayFont::SegoeUi,
-                12,
-                700,
-                COL_TEXT_MUTED,
-            );
-            let (vw, _) = OverlayCanvas::measure_text(&value, OverlayFont::SegoeUi, 12, 700);
-            canvas.draw_text_styled(
-                hx + hw - 10 - vw,
-                hy + (22 - lh) / 2,
-                &value,
-                OverlayFont::SegoeUi,
-                12,
-                700,
-                COL_TEXT_PRIMARY,
-            );
-            let track_x = hx + 10 + lw + 8;
-            let track_w = (hw - (track_x - hx) - vw - 18).max(16);
-            let ratio = (hp / 100.0).clamp(0.0, 1.0);
-            let fill_w = ((track_w as f32) * ratio).round() as i32;
-            canvas.fill_rect(track_x, hy + 8, track_w, 6, COL_BG_ROW_ALT);
-            if fill_w > 0 {
+            let voice_layout = find_core_widget(crate::hud_layout::WIDGET_VOICE);
+            let draw_voice = voice_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            if draw_voice {
+                let (vx, vy, vw, vh, v_opacity) = if let Some(rw) = voice_layout {
+                    (rw.rect.x, rw.rect.y, rw.rect.w, rw.rect.h, rw.opacity)
+                } else {
+                    (w - 230 - 20, h - 28 - 20, 230, 28, 1.0)
+                };
+                canvas.fill_rect(vx, vy, vw, vh, apply_hud_opacity(COL_BG_SURFACE, v_opacity));
+                canvas.stroke_rect(vx, vy, vw, vh, 1, apply_hud_opacity(COL_BORDER, v_opacity));
+                let dot_col = if hud.voice_ptt {
+                    COL_STATUS_ONLINE
+                } else {
+                    COL_TEXT_MUTED
+                };
                 canvas.fill_rect(
-                    track_x,
-                    hy + 8,
-                    fill_w.min(track_w),
-                    6,
-                    health_bar_color(ratio),
+                    vx + 10,
+                    vy + ((vh - 8) / 2).max(2),
+                    8,
+                    8,
+                    apply_hud_opacity(dot_col, v_opacity),
                 );
-            }
-            if let Some(ap) = armor {
-                let afill = ((track_w as f32) * (ap / 100.0).clamp(0.0, 1.0)).round() as i32;
-                canvas.fill_rect(track_x, hy + 20, track_w, 4, COL_BG_ROW_ALT);
-                if afill > 0 {
-                    canvas.fill_rect(track_x, hy + 20, afill.min(track_w), 4, COL_ARMOR);
-                }
-            }
-        }
-
-        // 3. Top-Left Chat (`T`) history + input box. The history waits while the pause menu is
-        //    open (it covers the menu's title); an open chat box still shows.
-        if (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open {
-            let cx = 20;
-            let cy = 20;
-            let cw = 440;
-            let lines_h = (self.chat_history.len().min(6) as i32) * 20;
-            let ch = lines_h + if self.chat_open { 44 } else { 14 };
-            canvas.fill_rect(cx, cy, cw, ch, COL_BG_SURFACE);
-            canvas.stroke_rect(cx, cy, cw, ch, 1, COL_BORDER);
-            let start = self.chat_history.len().saturating_sub(6);
-            for (i, line) in self.chat_history[start..].iter().enumerate() {
+                let range_str = match hud.voice_range {
+                    VoiceRange::Whisper => "Whisper",
+                    VoiceRange::Normal => "Normal",
+                    VoiceRange::Shout => "Shout",
+                };
+                let label = if hud.voice_ptt {
+                    format!("Voice: Talk ({range_str})")
+                } else {
+                    format!("Voice [N]: {range_str}")
+                };
+                let (_, vth) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
                 canvas.draw_text_clipped(
-                    cx + 10,
-                    cy + 6 + (i as i32) * 20,
-                    cw - 20,
-                    line,
-                    OverlayFont::SegoeUi,
-                    15,
-                    400,
-                    COL_TEXT_PRIMARY,
-                );
-            }
-            if self.chat_open {
-                let iy = cy + lines_h + 8;
-                canvas.fill_rect(cx + 8, iy, cw - 16, 28, COL_BG_ROW_ALT);
-                canvas.stroke_rect(cx + 8, iy, cw - 16, 28, 1, COL_ACCENT_BLUE);
-                let prompt = format!("> {}_", self.chat_input);
-                let (_, pth) = OverlayCanvas::measure_text(&prompt, OverlayFont::SegoeUi, 15, 400);
-                canvas.draw_text_clipped(
-                    cx + 14,
-                    iy + (28 - pth) / 2,
-                    cw - 28,
-                    &prompt,
-                    OverlayFont::SegoeUi,
-                    15,
-                    400,
-                    COL_TEXT_PRIMARY,
-                );
-            }
-        }
-
-        // 4. Center Scoreboard (`Z` held).
-        if self.scoreboard_open {
-            let sw = 520;
-            let rows = hud.peers.len().min(16) as i32;
-            let sh = 90 + rows * 26;
-            let sx = (w - sw) / 2;
-            let sy = (h - sh) / 2;
-            canvas.fill_rect(sx, sy, sw, sh, COL_BG_SURFACE);
-            canvas.stroke_rect(sx, sy, sw, sh, 1, COL_BORDER);
-            let header = format!(
-                "{}   ({}/{})   {} ms",
-                hud.server_name, hud.player_count, hud.max_players, hud.rtt_ms
-            );
-            canvas.draw_text_clipped(
-                sx + 16,
-                sy + 14,
-                sw - 32,
-                &header,
-                OverlayFont::SegoeUi,
-                16,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-            canvas.fill_rect(sx, sy + 44, sw, 1, COL_BORDER);
-            canvas.draw_text_clipped(
-                sx + 16,
-                sy + 52,
-                sw - 32,
-                &format!("Local: {}", hud.local_nickname),
-                OverlayFont::SegoeUi,
-                15,
-                600,
-                COL_ACCENT_BLUE,
-            );
-            for (i, (pid, nick)) in hud.peers.iter().take(16).enumerate() {
-                let ry = sy + 80 + (i as i32) * 26;
-                if i % 2 == 1 {
-                    canvas.fill_rect(sx + 8, ry - 2, sw - 16, 24, COL_BG_ROW_ALT);
-                }
-                canvas.draw_text_clipped(
-                    sx + 16,
-                    ry + 2,
-                    sw - 32,
-                    &format!("#{pid}  {nick}"),
-                    OverlayFont::SegoeUi,
-                    15,
-                    400,
-                    COL_TEXT_PRIMARY,
-                );
-            }
-        }
-        // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
-        let now = Instant::now();
-        self.toasts
-            .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
-        let shown = if paused { 0 } else { 4 };
-        for (idx, (msg, _)) in self.toasts.iter().rev().take(shown).enumerate() {
-            let tw = 420;
-            let th = 30;
-            let tx = 20;
-            let ty = h - 88 - (idx as i32) * (th + 6);
-            canvas.fill_rect(tx, ty, tw, th, COL_BG_SURFACE);
-            canvas.fill_rect(tx, ty, 3, th, COL_ACCENT_BLUE);
-            canvas.stroke_rect(tx, ty, tw, th, 1, COL_BORDER);
-            canvas.draw_text_clipped(
-                tx + 12,
-                ty + 7,
-                tw - 20,
-                msg,
-                OverlayFont::SegoeUi,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-        }
-
-        // 6. Client Lua Help Prompt (`ShowHelpText`) top-center.
-        if let Some((ref help, created)) = self.help_text {
-            if now.saturating_duration_since(created) < HELP_TEXT_LIFETIME {
-                let hw = 460;
-                let hh = 32;
-                let hx = (w - hw) / 2;
-                let hy = 20;
-                canvas.fill_rect(hx, hy, hw, hh, COL_BG_SURFACE);
-                canvas.stroke_rect(hx, hy, hw, hh, 1, COL_ACCENT_BLUE);
-                canvas.draw_text_clipped(
-                    hx + 14,
-                    hy + 8,
-                    hw - 28,
-                    help,
+                    vx + 26,
+                    vy + (vh - vth) / 2,
+                    (vw - 32).max(16),
+                    &label,
                     OverlayFont::SegoeUi,
                     14,
                     600,
-                    COL_TEXT_PRIMARY,
+                    apply_hud_opacity(COL_TEXT_PRIMARY, v_opacity),
                 );
-            } else {
-                self.help_text = None;
             }
+        }
+
+        // 2b. Own health (and armor) bar, positioned via F04 `core:health_armor` layout.
+        //     Only the local player's own: nobody sees another player's health.
+        if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && show_status) {
+            let hp_layout = find_core_widget(crate::hud_layout::WIDGET_HEALTH_ARMOR);
+            let draw_hp = hp_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            if draw_hp {
+                let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
+                let min_hh = if armor.is_some() { 30 } else { 22 };
+                let (hx, hy, hw, hh, h_opacity) = if let Some(rw) = hp_layout {
+                    (rw.rect.x, rw.rect.y, rw.rect.w, rw.rect.h.max(min_hh), rw.opacity)
+                } else {
+                    let hw = 230;
+                    let hh = min_hh;
+                    (
+                        w - hw - 20,
+                        h - 20 - if hud.voice_enabled { 28 + 6 } else { 0 } - hh,
+                        hw,
+                        hh,
+                        1.0,
+                    )
+                };
+                canvas.fill_rect(hx, hy, hw, hh, apply_hud_opacity(COL_BG_SURFACE, h_opacity));
+                canvas.stroke_rect(hx, hy, hw, hh, 1, apply_hud_opacity(COL_BORDER, h_opacity));
+                let value = format!("{:.0}", hp.max(0.0));
+                let (lw, lh) = OverlayCanvas::measure_text("HP", OverlayFont::SegoeUi, 12, 700);
+                canvas.draw_text_styled(
+                    hx + 10,
+                    hy + (22 - lh) / 2,
+                    "HP",
+                    OverlayFont::SegoeUi,
+                    12,
+                    700,
+                    apply_hud_opacity(COL_TEXT_MUTED, h_opacity),
+                );
+                let (vw, _) = OverlayCanvas::measure_text(&value, OverlayFont::SegoeUi, 12, 700);
+                canvas.draw_text_styled(
+                    hx + hw - 10 - vw,
+                    hy + (22 - lh) / 2,
+                    &value,
+                    OverlayFont::SegoeUi,
+                    12,
+                    700,
+                    apply_hud_opacity(COL_TEXT_PRIMARY, h_opacity),
+                );
+                let track_x = hx + 10 + lw + 8;
+                let track_w = (hw - (track_x - hx) - vw - 18).max(16);
+                let ratio = (hp / 100.0).clamp(0.0, 1.0);
+                let fill_w = ((track_w as f32) * ratio).round() as i32;
+                canvas.fill_rect(
+                    track_x,
+                    hy + 8,
+                    track_w,
+                    6,
+                    apply_hud_opacity(COL_BG_ROW_ALT, h_opacity),
+                );
+                if fill_w > 0 {
+                    canvas.fill_rect(
+                        track_x,
+                        hy + 8,
+                        fill_w.min(track_w),
+                        6,
+                        apply_hud_opacity(health_bar_color(ratio), h_opacity),
+                    );
+                }
+                if let Some(ap) = armor {
+                    let afill = ((track_w as f32) * (ap / 100.0).clamp(0.0, 1.0)).round() as i32;
+                    canvas.fill_rect(
+                        track_x,
+                        hy + 20,
+                        track_w,
+                        4,
+                        apply_hud_opacity(COL_BG_ROW_ALT, h_opacity),
+                    );
+                    if afill > 0 {
+                        canvas.fill_rect(
+                            track_x,
+                            hy + 20,
+                            afill.min(track_w),
+                            4,
+                            apply_hud_opacity(COL_ARMOR, h_opacity),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Chat (`T`) history + input box, positioned via F04 `core:chat` layout.
+        //    The history waits while the pause menu is open; an open chat box still shows.
+        let chat_layout_rw = find_core_widget(crate::hud_layout::WIDGET_CHAT);
+        let sb_layout = find_core_widget(crate::hud_layout::WIDGET_SCOREBOARD);
+        let chat_allowed_by_layout =
+            self.chat_open || chat_layout_rw.is_none_or(|rw| rw.visible && !rw.collapsed);
+        let show_chat = chat_allowed_by_layout
+            && ((!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open);
+        let help_bottom = self.render_help(canvas, show_chat && w < 1400);
+        let chat_bottom = if show_chat {
+            let (cx, cy, cw, c_opacity) = if let Some(rw) = chat_layout_rw {
+                let y = if w < 1400 && rw.rect.y <= 24 {
+                    rw.rect.y.max(help_bottom)
+                } else {
+                    rw.rect.y
+                };
+                (rw.rect.x, y, rw.rect.w, rw.opacity)
+            } else {
+                (20, if w < 1400 { help_bottom } else { 20 }, 440, 1.0)
+            };
+            self.render_chat_at(canvas, cx, cy, cw, c_opacity)
+        } else {
+            0
+        };
+
+        // 4. Scoreboard (`Z` held), positioned via F04 `core:scoreboard` layout.
+        if self.scoreboard_open {
+            let draw_sb = sb_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            if draw_sb {
+                let rows = hud.peers.len().min(16) as i32;
+                let natural_sh = 90 + rows * 26;
+                let (sx, sy, sw, sh, sb_opacity) = if let Some(rw) = sb_layout {
+                    let sh = natural_sh.min((h - rw.rect.y - 20).max(90));
+                    (rw.rect.x, rw.rect.y, rw.rect.w, sh, rw.opacity)
+                } else {
+                    let sw = 520;
+                    let sh = natural_sh;
+                    ((w - sw) / 2, (h - sh) / 2, sw, sh, 1.0)
+                };
+                canvas.fill_rect(sx, sy, sw, sh, apply_hud_opacity(COL_BG_SURFACE, sb_opacity));
+                canvas.stroke_rect(sx, sy, sw, sh, 1, apply_hud_opacity(COL_BORDER, sb_opacity));
+                let sb_server = self.display_server_name(&hud.server_name, &self.loading_endpoint);
+                let header = format!(
+                    "{}   ({}/{})   {} ms",
+                    sb_server, hud.player_count, hud.max_players, hud.rtt_ms
+                );
+                canvas.draw_text_clipped(
+                    sx + 16,
+                    sy + 14,
+                    (sw - 32).max(16),
+                    &header,
+                    OverlayFont::SegoeUi,
+                    16,
+                    600,
+                    apply_hud_opacity(COL_TEXT_PRIMARY, sb_opacity),
+                );
+                canvas.fill_rect(
+                    sx,
+                    sy + 44,
+                    sw,
+                    1,
+                    apply_hud_opacity(COL_BORDER, sb_opacity),
+                );
+                let local_label = self.display_local_name(&hud.local_nickname);
+                canvas.draw_text_clipped(
+                    sx + 16,
+                    sy + 52,
+                    (sw - 32).max(16),
+                    &format!("Local: {local_label}"),
+                    OverlayFont::SegoeUi,
+                    15,
+                    600,
+                    apply_hud_opacity(COL_ACCENT_BLUE, sb_opacity),
+                );
+                let max_visible_rows = ((sh - 80).max(0) / 26) as usize;
+                for (i, (pid, nick)) in hud.peers.iter().take(16.min(max_visible_rows)).enumerate() {
+                    let ry = sy + 80 + (i as i32) * 26;
+                    if i % 2 == 1 {
+                        canvas.fill_rect(
+                            sx + 8,
+                            ry - 2,
+                            (sw - 16).max(8),
+                            24,
+                            apply_hud_opacity(COL_BG_ROW_ALT, sb_opacity),
+                        );
+                    }
+                    let shown_nick = self.display_player_name(nick);
+                    canvas.draw_text_clipped(
+                        sx + 16,
+                        ry + 2,
+                        (sw - 32).max(16),
+                        &format!("#{pid}  {shown_nick}"),
+                        OverlayFont::SegoeUi,
+                        15,
+                        400,
+                        apply_hud_opacity(COL_TEXT_PRIMARY, sb_opacity),
+                    );
+                }
+            }
+        }
+        // 5. Client Lua Toasts (`ShowNotification`) & F03 Notification Center inbox/toasts.
+        let now = Instant::now();
+        let now_ms = self.monotonic_ms();
+        let suppress_sensitive = self.should_suppress_sensitive_notifications();
+        self.render_notification_hud(canvas, paused, chat_bottom, now_ms, suppress_sensitive);
+        if self.notification_center.is_empty() {
+            self.render_toasts(canvas, paused, chat_bottom);
+        } else {
+            self.toasts
+                .retain(|(n, created)| now.saturating_duration_since(*created) < toast_lifetime(n));
+        }
+
+        // 5b. F04 Movable HUD Widgets (live resource widgets + interactive HUD Layout Editor).
+        // Suppresses editor and applies pause/Creator collapse policies cleanly.
+        let hud_ctx = crate::hud_layout::HudContext {
+            game_paused: paused,
+            creator_open: self.creator_open,
+            chat_open: self.chat_open,
+            scoreboard_open: self.scoreboard_open,
+            editor_open: self.hud_editor.is_open() && !paused && !self.creator_open,
+            preview_mode: self.hud_editor.preview_mode(),
+            idle: false,
+        };
+        if paused || self.creator_open {
+            if self.hud_editor.is_open() {
+                self.hud_editor.close();
+            }
+            self.hud_editor
+                .render_live_resource_widgets(canvas, &self.hud_layout, hud, hud_ctx);
+        } else if self.hud_editor.is_open() {
+            let _ = self
+                .hud_editor
+                .render_if_dirty(canvas, &self.hud_layout, hud, hud_ctx, true);
+        } else {
+            self.hud_editor
+                .render_live_resource_widgets(canvas, &self.hud_layout, hud, hud_ctx);
+        }
+
+        // 5c. F01 Universal Command Palette modal (suppressed while paused or in Creator).
+        if self.palette_state.is_open() && !paused && !self.creator_open {
+            self.palette_view.render(
+                canvas,
+                &self.palette_state,
+                &self.command_catalog,
+                &self.command_permissions,
+                &self.completion_context,
+            );
         }
 
         // 6b. Flat Industrial combat hitmarker flash (`180 ms`, crisp 2px crosshair ticks).
@@ -7865,6 +8680,43 @@ impl FnvHasher64 {
                 self.u32(u32::from(i));
             }
             Some(HitAction::CreatorBrowseFocusSearch) => self.u8(32),
+            Some(HitAction::Notification(act)) => {
+                self.u8(33);
+                match act {
+                    notifications::NotificationHitAction::ToggleInbox => self.u8(1),
+                    notifications::NotificationHitAction::CloseInbox => self.u8(2),
+                    notifications::NotificationHitAction::MarkAllRead => self.u8(3),
+                    notifications::NotificationHitAction::ClearInbox => self.u8(10),
+                    notifications::NotificationHitAction::SelectTab(t) => {
+                        self.u8(4);
+                        self.u8(t as u8);
+                    }
+                    notifications::NotificationHitAction::SelectEntry(id) => {
+                        self.u8(5);
+                        self.u64(id);
+                    }
+                    notifications::NotificationHitAction::ToggleEntryRead(id) => {
+                        self.u8(6);
+                        self.u64(id);
+                    }
+                    notifications::NotificationHitAction::DismissEntry(id) => {
+                        self.u8(7);
+                        self.u64(id);
+                    }
+                    notifications::NotificationHitAction::CycleResourceModeByIndex(i) => {
+                        self.u8(8);
+                        self.usize(i);
+                    }
+                    notifications::NotificationHitAction::CycleEntryResourceMode(id) => {
+                        self.u8(9);
+                        self.u64(id);
+                    }
+                }
+            }
+            Some(HitAction::Streamer(act)) => {
+                self.u8(34);
+                self.u8(act as u8);
+            }
         }
     }
 
@@ -8253,9 +9105,82 @@ fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// On-screen lifetimes of the ephemeral in-world HUD elements (shared by the dirty fingerprint
 /// and `render_in_world_hud` so both always agree on when an element expires).
-const TOAST_LIFETIME: Duration = Duration::from_secs(6);
+/// How long a notice stays: its own time (`Notify`'s `duration`).
+/// The game lays its HUD out on a 3840 x 2160 screen, scaled to the window and letter-boxed to
+/// 16:9. The top of its minimap there (bottom-left), and the gap kept above it.
+const MINIMAP_TOP_LAYOUT: f32 = 1760.0;
+const MINIMAP_GAP_LAYOUT: f32 = 24.0;
+
+/// Where the notice stack ends (its newest notice's bottom edge) on a `w` x `h` window: just
+/// above the game's minimap, which sits under the stack's left edge.
+pub(super) fn notice_stack_bottom(w: i32, h: i32) -> i32 {
+    let scale = (w as f32 / 3840.0).min(h as f32 / 2160.0);
+    let oy = (h as f32 - 2160.0 * scale) / 2.0;
+    let bottom = oy + (MINIMAP_TOP_LAYOUT - MINIMAP_GAP_LAYOUT) * scale;
+    (bottom as i32).clamp(60, (h - 58).max(60))
+}
+
+fn toast_lifetime(notice: &HudNotice) -> Duration {
+    Duration::from_millis(u64::from(notice.duration_ms))
+}
 const HELP_TEXT_LIFETIME: Duration = Duration::from_millis(2600);
 const HITMARKER_LIFETIME: Duration = Duration::from_millis(180);
+
+fn point_moved_past_deadband(
+    point: [f32; 3],
+    cam: &CameraProjectionSnapshot,
+    painted: &CameraProjectionSnapshot,
+    w: f32,
+    h: f32,
+) -> bool {
+    if cam.view_proj == painted.view_proj {
+        return false;
+    }
+    let project = |c: &CameraProjectionSnapshot| {
+        crate::overlay_d3d12::world_to_screen(point, &c.view_proj, w, h)
+    };
+    match (project(cam), project(painted)) {
+        (Some((x, y, _)), Some((u, v, _))) => (x - u) * (x - u) + (y - v) * (y - v) > 1.5 * 1.5,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// Shared visibility predicate used by `world_3d_overlay_in_range`, `hash_visible_world_3d`,
+/// and `render_world_3d_overlay` so fast refresh, dirty hashing, and drawing always agree.
+fn marker_is_visible_in_range(m: &WorldMarkerRender, cam: &CameraProjectionSnapshot) -> bool {
+    let visible = m.visible.clamp(0.0, 1.0);
+    if visible <= 0.02 {
+        return false;
+    }
+    let dist_pos = dist_3d(cam.cam_pos, m.pos);
+    if !dist_pos.is_finite() || dist_pos > m.draw_dist.clamp(1.0, 500.0) {
+        return false;
+    }
+    if m.kind != 1 {
+        let plane_z = m.ground.map_or(m.pos[2], |g| g.z);
+        let center = [m.pos[0], m.pos[1], plane_z];
+        let max_d = m.draw_dist.clamp(1.0, RING_MAX_DIST_M);
+        let dist = dist_3d(cam.cam_pos, center);
+        if !dist.is_finite() || dist >= max_d {
+            return false;
+        }
+    }
+    true
+}
+
+fn world_text_is_visible_in_range(wt: &WorldTextRender, cam: &CameraProjectionSnapshot) -> bool {
+    if wt.text.is_empty() {
+        return false;
+    }
+    let dist = dist_3d(cam.cam_pos, wt.pos);
+    dist.is_finite() && dist <= wt.max_dist.clamp(1.0, 250.0)
+}
+
+fn nametag_is_visible_in_range(tag: &NametagRender, cam: &CameraProjectionSnapshot) -> bool {
+    let dist = dist_3d(cam.cam_pos, tag.world_pos);
+    dist.is_finite() && dist <= NAMETAG_MAX_DIST
+}
 
 // Geometry is part of the dirty key. Reprojecting it with the last painted camera
 // recovers the previous screen positions without allocating a per-marker cache.
@@ -8270,16 +9195,7 @@ fn marker_moved(
     if cam.view_proj == painted.view_proj {
         return false;
     }
-    let moved = |point| {
-        let project = |c: &CameraProjectionSnapshot| {
-            crate::overlay_d3d12::world_to_screen(point, &c.view_proj, w, h)
-        };
-        match (project(cam), project(painted)) {
-            (Some((x, y, _)), Some((u, v, _))) => (x - u) * (x - u) + (y - v) * (y - v) > 1.5 * 1.5,
-            (None, None) => false,
-            _ => true,
-        }
-    };
+    let moved = |point| point_moved_past_deadband(point, cam, painted, w, h);
     let [x, y, z] = m.pos;
     let [rx, ry, rz] = m.scale.map(|r| r.clamp(0.15, 25.0));
     if m.kind == 1 {
@@ -8321,10 +9237,10 @@ fn hash_visible_world_3d(
 
     let mut has_marker = false;
     for m in &hud.world_markers {
-        let dist = dist_3d(cam.cam_pos, m.pos);
-        if !dist.is_finite() || dist > m.draw_dist.clamp(1.0, 500.0) {
+        if !marker_is_visible_in_range(m, &cam) {
             continue;
         }
+        let dist = dist_3d(cam.cam_pos, m.pos);
         // Rings reach up to 25 m from their centre, so only skip markers whose centre is both
         // farther than that and well outside the view.
         let centre_near_view =
@@ -8361,11 +9277,7 @@ fn hash_visible_world_3d(
     }
 
     for wt in &hud.world_texts {
-        if wt.text.is_empty() {
-            continue;
-        }
-        let dist = dist_3d(cam.cam_pos, wt.pos);
-        if !dist.is_finite() || dist > wt.max_dist.clamp(1.0, 250.0) {
+        if !world_text_is_visible_in_range(wt, &cam) {
             continue;
         }
         if let Some((sx, sy, _)) =
@@ -8373,15 +9285,20 @@ fn hash_visible_world_3d(
             && !(sx < -200.0 || sx > vp_w + 200.0 || sy < -64.0 || sy > vp_h + 64.0)
         {
             h.u32(wt.handle);
-            h.u32(sx.round() as i32 as u32);
-            h.u32(sy.round() as i32 as u32);
+            h.bool(
+                painted.is_some_and(|prev| {
+                    point_moved_past_deadband(wt.pos, &cam, prev, vp_w, vp_h)
+                }),
+            );
+            for v in wt.pos {
+                h.u32(v.to_bits());
+            }
             h.str(&wt.text);
         }
     }
 
     for tag in &hud.nametags {
-        let dist = dist_3d(cam.cam_pos, tag.world_pos);
-        if !dist.is_finite() || dist > NAMETAG_MAX_DIST {
+        if !nametag_is_visible_in_range(tag, &cam) {
             continue;
         }
         if let Some((sx, sy, _)) =
@@ -8389,8 +9306,12 @@ fn hash_visible_world_3d(
             && !(sx < -180.0 || sx > vp_w + 180.0 || sy < -80.0 || sy > vp_h + 80.0)
         {
             h.u16(tag.player_id);
-            h.u32(sx.round() as i32 as u32);
-            h.u32(sy.round() as i32 as u32);
+            h.bool(painted.is_some_and(|prev| {
+                point_moved_past_deadband(tag.world_pos, &cam, prev, vp_w, vp_h)
+            }));
+            for v in tag.world_pos {
+                h.u32(v.to_bits());
+            }
             h.str(&tag.name);
             h.bool(tag.downed);
             h.bool(tag.speaking);
@@ -8407,14 +9328,17 @@ pub fn world_3d_overlay_in_range(hud: &InWorldHudSnapshot) -> bool {
     let Some(cam) = hud.camera else {
         return false;
     };
-    !hud.nametags.is_empty()
+    hud.nametags
+        .iter()
+        .any(|t| nametag_is_visible_in_range(t, &cam))
         || hud
             .world_markers
             .iter()
-            .any(|m| dist_3d(cam.cam_pos, m.pos) <= m.draw_dist.clamp(1.0, 500.0))
-        || hud.world_texts.iter().any(|t| {
-            !t.text.is_empty() && dist_3d(cam.cam_pos, t.pos) <= t.max_dist.clamp(1.0, 250.0)
-        })
+            .any(|m| marker_is_visible_in_range(m, &cam))
+        || hud
+            .world_texts
+            .iter()
+            .any(|t| world_text_is_visible_in_range(t, &cam))
 }
 
 /// Ground rings are not drawn beyond this distance (no ring shows through a block of houses).
@@ -9077,6 +10001,14 @@ pub fn render_map_self_label(canvas: &mut OverlayCanvas, name: &str, x: i32, y: 
 }
 
 pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+    render_world_3d_overlay_with_privacy(canvas, hud, None);
+}
+
+pub fn render_world_3d_overlay_with_privacy(
+    canvas: &mut OverlayCanvas,
+    hud: &InWorldHudSnapshot,
+    streamer: Option<&crate::streamer_mode::StreamerModeController>,
+) {
     let vp_w = canvas.width as f32;
     let vp_h = canvas.height as f32;
 
@@ -9093,16 +10025,10 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
             .collect();
         // 1. 3D Ground Markers (rings on the ground, chevrons).
         for m in &hud.world_markers {
-            let max_d = m.draw_dist.clamp(1.0, 500.0);
-            let dist = dist_3d(cam.cam_pos, m.pos);
-            if !dist.is_finite() || dist > max_d {
+            if !marker_is_visible_in_range(m, &cam) {
                 continue;
             }
-            // Behind a wall: faded by the game thread's line probe.
             let visible = m.visible.clamp(0.0, 1.0);
-            if visible <= 0.02 {
-                continue;
-            }
             let rx = m.scale[0].clamp(0.15, 25.0);
             let rz = m.scale[2].clamp(0.15, 25.0);
             let alpha = (visible * 255.0).round() as u8;
@@ -9154,14 +10080,10 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
         // 2. Floating 3D World Prompts & `DrawText3D` (`#171A21` + `1px #2E3A4B`).
         let mut projected_texts: Vec<(f32, i32, i32, &str)> = Vec::new();
         for wt in &hud.world_texts {
-            if wt.text.is_empty() {
+            if !world_text_is_visible_in_range(wt, &cam) {
                 continue;
             }
-            let max_d = wt.max_dist.clamp(1.0, 250.0);
             let dist = dist_3d(cam.cam_pos, wt.pos);
-            if !dist.is_finite() || dist > max_d {
-                continue;
-            }
             if let Some((sx, sy, _)) =
                 crate::overlay_d3d12::world_to_screen(wt.pos, &cam.view_proj, vp_w, vp_h)
             {
@@ -9203,10 +10125,10 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
         // 3. Overhead Player Nametags (within 25 m: `Name (#ID)`, downed, voice; no health).
         let mut projected_tags: Vec<(f32, i32, i32, &NametagRender)> = Vec::new();
         for tag in &hud.nametags {
-            let dist = dist_3d(cam.cam_pos, tag.world_pos);
-            if !dist.is_finite() || dist > NAMETAG_MAX_DIST {
+            if !nametag_is_visible_in_range(tag, &cam) {
                 continue;
             }
+            let dist = dist_3d(cam.cam_pos, tag.world_pos);
             if let Some((sx, sy, _)) =
                 crate::overlay_d3d12::world_to_screen(tag.world_pos, &cam.view_proj, vp_w, vp_h)
             {
@@ -9218,7 +10140,11 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
         }
         projected_tags.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (_, sx, sy, tag) in projected_tags {
-            let label = format!("{} (#{})", tag.name, tag.player_id);
+            let shown_name = match streamer {
+                Some(s) => s.display_player_name(&tag.name),
+                None => std::borrow::Cow::Borrowed(tag.name.as_str()),
+            };
+            let label = format!("{shown_name} (#{})", tag.player_id);
             let (tw, th) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
             let voice_extra = if tag.speaking { 18 } else { 0 };
             let downed_extra = if tag.downed { 64 } else { 0 };
@@ -9373,6 +10299,9 @@ pub fn parse_gadget_arg(arg: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod chat_render_tests;
+
+#[cfg(test)]
 mod gadget_command_tests {
     use super::parse_gadget_arg;
 
@@ -9400,6 +10329,7 @@ mod browser_perf_tests {
             tags: vec!["rp".to_owned()],
             profile: ServerProfile::default(),
             last_seen_unix: 1_700_000_000,
+            ..ServerListing::default()
         }
     }
 
@@ -9658,6 +10588,7 @@ mod browser_perf_tests {
                 tags: vec!["roleplay".to_owned(), "onesync".to_owned()],
                 profile: ServerProfile::default(),
                 last_seen_unix: 1_700_000_000,
+                ..ServerListing::default()
             },
             ServerListing {
                 server_id: "srv-b".to_owned(),
@@ -9668,6 +10599,7 @@ mod browser_perf_tests {
                 tags: vec!["freeroam".to_owned(), "drift".to_owned()],
                 profile: ServerProfile::default(),
                 last_seen_unix: 1_700_000_000,
+                ..ServerListing::default()
             },
         ];
         ui.server_pings.insert("10.0.0.10:30120".to_owned(), 32);
@@ -9951,6 +10883,24 @@ mod browser_perf_tests {
     }
 
     #[test]
+    fn notices_stack_above_the_minimap() {
+        // The minimap's top edge: 81.5% of a 16:9 window.
+        for (w, h) in [(1920, 1080), (1280, 720), (3840, 2160)] {
+            let b = notice_stack_bottom(w, h);
+            let top = h as f32 * 1760.0 / 2160.0;
+            let gap = 40.0 * h as f32 / 2160.0;
+            assert!((b as f32) < top && (b as f32) > top - gap, "{w}x{h}: {b}");
+        }
+        // Letter-boxed (a taller window): the bars push the minimap down with the picture.
+        let b = notice_stack_bottom(1280, 1024);
+        let oy = (1024.0 - 720.0) / 2.0;
+        assert!(
+            (b as f32) < oy + 720.0 * 0.815 && (b as f32) > oy + 720.0 * 0.78,
+            "{b}"
+        );
+    }
+
+    #[test]
     fn expired_toast_help_text_and_hitmarker_dirty_the_fingerprint() {
         let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
         ui.enter_world();
@@ -9970,7 +10920,7 @@ mod browser_perf_tests {
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
 
         ui.help_text = Some(("Press E".to_owned(), Instant::now()));
-        ui.toasts.push(("Saved".to_owned(), Instant::now()));
+        ui.push_toast("Saved".to_owned());
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
         ui.help_text = Some(("Press E".to_owned(), long_ago));
@@ -10589,5 +11539,604 @@ mod ground_ring_tests {
         assert!(drawn.area() * 6 < canvas.full_rect().area(), "{drawn:?}");
         let px = pixel_at(&canvas, &cam, [1.5 - ring_band_width(1.5) * 0.5, 0.0, 0.0]);
         assert!(px[3] >= 200);
+    }
+}
+
+#[cfg(test)]
+mod u18_creator_tests {
+    use super::*;
+
+    #[test]
+    fn creator_fingerprint_invalidates_on_equal_size_lock_swap_and_nonpreset_model_change() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.screen = OverlayScreen::InWorld;
+        ui.creator_open = true;
+        let hud = InWorldHudSnapshot::default();
+
+        ui.set_creator_character_rules(true, vec![PedGroup::Police]);
+        let fp_police = ui.compute_ui_fingerprint(1280, 720, &hud);
+
+        ui.set_creator_character_rules(true, vec![PedGroup::Story]);
+        let fp_story = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_police, fp_story,
+            "swapping equal-size locked group sets must invalidate creator UI fingerprint"
+        );
+
+        ui.creator_preset_idx = 0;
+        ui.creator_appearance.ped_model = 0x1111_2222_3333_4444;
+        let fp_model_a = ui.compute_ui_fingerprint(1280, 720, &hud);
+
+        ui.creator_appearance.ped_model = 0x5555_6666_7777_8888;
+        let fp_model_b = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_model_a, fp_model_b,
+            "selecting two different non-preset ped models must invalidate creator UI fingerprint"
+        );
+    }
+
+    #[test]
+    fn creator_default_name_uses_the_same_budget_as_typed_input() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.open_character_creator(&"Å".repeat(20));
+        assert_eq!(ui.creator_name, "Å".repeat(16));
+    }
+
+    #[test]
+    fn creator_name_rejects_single_multibyte_char_and_enforces_post_append_utf8_budget() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.screen = OverlayScreen::InWorld;
+        ui.creator_open = true;
+
+        // Single multibyte character "Å" is 2 UTF-8 bytes but only 1 display character.
+        ui.on_text_char('Å');
+        assert!(
+            ui.submit_character_creator().is_none(),
+            "single character 'Å' must be rejected by >= 2 character rule"
+        );
+        assert!(ui.creator_error.is_some());
+
+        // "Åsa" is 3 characters (4 UTF-8 bytes) and must be accepted.
+        ui.on_text_char('s');
+        ui.on_text_char('a');
+        assert!(matches!(
+            ui.submit_character_creator(),
+            Some(OverlayCommand::CreateCharacter { ref name, .. }) if name == "Åsa"
+        ));
+
+        // 16 'Å' chars = 32 UTF-8 bytes (server MAX_NAME_LEN = 32 bytes per part).
+        // Typing or pasting a 17th 'Å' without a space would exceed 32 bytes and be rejected by server.
+        ui.creator_name.clear();
+        for _ in 0..17 {
+            ui.on_text_char('Å');
+        }
+        assert_eq!(ui.creator_name.chars().count(), 16);
+        assert_eq!(ui.creator_name.len(), 32);
+
+        // Same budget on paste: pasting 18 'Å's must stop at 16 (32 UTF-8 bytes).
+        ui.creator_name.clear();
+        ui.on_paste(&"Å".repeat(18));
+        assert_eq!(ui.creator_name.chars().count(), 16);
+        assert_eq!(ui.creator_name.len(), 32);
+
+        // 27 ASCII chars + 'Å' = 28 display chars (29 UTF-8 bytes <= 32): post-append candidate fits.
+        ui.creator_name.clear();
+        ui.on_paste(&"a".repeat(27));
+        ui.on_text_char('Å');
+        assert_eq!(ui.creator_name.chars().count(), 28);
+        assert_eq!(ui.creator_name.len(), 29);
+        // 29th display char must be rejected even though bytes < 32.
+        ui.on_text_char('z');
+        assert_eq!(ui.creator_name.chars().count(), 28);
+
+        // Two-part multibyte name: 14 'Å' (28 bytes) + ' ' + 13 'Å' (26 bytes) = 28 chars total.
+        ui.creator_name.clear();
+        let two_part = format!("{} {}", "Å".repeat(14), "Å".repeat(13));
+        ui.on_paste(&two_part);
+        assert_eq!(ui.creator_name, two_part);
+        assert!(ui.submit_character_creator().is_some());
+    }
+}
+
+#[cfg(test)]
+mod u08_overlay_invalidation_tests {
+    use super::*;
+
+    fn test_camera() -> CameraProjectionSnapshot {
+        CameraProjectionSnapshot {
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            cam_pos: [0.0, 0.0, 0.0],
+            cam_fwd: [0.0, 1.0, 0.0],
+        }
+    }
+
+    fn shift_cam_x_px(base: CameraProjectionSnapshot, px: f32, width: f32) -> CameraProjectionSnapshot {
+        let mut cam = base;
+        for col in &mut cam.view_proj {
+            col[0] += 2.0 * px / width * col[3];
+        }
+        cam
+    }
+
+    #[test]
+    fn behind_wall_ring_far_ring_and_far_nametag_do_not_trigger_in_range_or_camera_redraws() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(960, 540);
+        let base = test_camera();
+        let mut hud = InWorldHudSnapshot {
+            camera: Some(base),
+            world_markers: vec![
+                // Behind a wall (visible == 0.0)
+                WorldMarkerRender {
+                    handle: 1,
+                    kind: 0,
+                    pos: [0.0, 5.0, 0.0],
+                    scale: [1.5, 1.5, 1.0],
+                    color: [76, 163, 232, 255],
+                    draw_dist: 40.0,
+                    ground: None,
+                    visible: 0.0,
+                },
+                // Ground ring beyond RING_MAX_DIST_M (45m) even though draw_dist is 200m
+                WorldMarkerRender {
+                    handle: 2,
+                    kind: 0,
+                    pos: [0.0, 60.0, 0.0],
+                    scale: [1.5, 1.5, 1.0],
+                    color: [76, 163, 232, 255],
+                    draw_dist: 200.0,
+                    ground: None,
+                    visible: 1.0,
+                },
+            ],
+            nametags: vec![NametagRender {
+                player_id: 9,
+                name: "Distant".to_owned(),
+                world_pos: [0.0, 40.0, 1.0], // > NAMETAG_MAX_DIST (25m)
+                downed: false,
+                speaking: false,
+            }],
+            ..InWorldHudSnapshot::default()
+        };
+
+        assert!(
+            !world_3d_overlay_in_range(&hud),
+            "behind-wall ring, ring beyond 45m cap, and nametag beyond 25m must not be in range"
+        );
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.camera = Some(shift_cam_x_px(base, 5.0, 960.0));
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "camera movement with only invisible/out-of-cap 3D items must cause 0 redraws"
+        );
+    }
+
+    #[test]
+    fn hidden_volatile_hud_counters_do_not_invalidate_in_world_fingerprint() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let mut hud = InWorldHudSnapshot {
+            rtt_ms: 28,
+            packet_loss_pct: 0.01,
+            server_tick_hz: 60,
+            active_remote_peds: 2,
+            active_remote_vehicles: 1,
+            active_remote_props: 5,
+            ..InWorldHudSnapshot::default()
+        };
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Netgraph, devhud and scoreboard are all closed -> jittering telemetry must not redraw.
+        hud.rtt_ms = 49;
+        hud.packet_loss_pct = 0.04;
+        hud.server_tick_hz = 59;
+        hud.active_remote_peds = 8;
+        hud.active_remote_vehicles = 4;
+        hud.active_remote_props = 20;
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "volatile telemetry counters must not redraw when netgraph/devhud/scoreboard are closed"
+        );
+
+        // When netgraph is open, sub-0.1% packet loss noise still stays quantized, while 0.2% change redraws.
+        ui.netgraph_open = true;
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.packet_loss_pct = 0.044;
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "sub-tenth packet_loss_pct noise must not redraw netgraph"
+        );
+        hud.packet_loss_pct = 0.2;
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "displayed 0.1% packet_loss_pct change must redraw netgraph"
+        );
+    }
+
+    #[test]
+    fn nametag_and_world_text_respect_painted_camera_deadband_for_1px_vs_2px_move() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(960, 540);
+        let base = test_camera();
+        let mut hud = InWorldHudSnapshot {
+            camera: Some(base),
+            nametags: vec![NametagRender {
+                player_id: 3,
+                name: "Nearby".to_owned(),
+                world_pos: [0.0, 0.0, 0.5],
+                downed: false,
+                speaking: false,
+            }],
+            world_texts: vec![WorldTextRender {
+                handle: 4,
+                pos: [0.1, 0.0, 0.5],
+                text: "Press E".to_owned(),
+                max_dist: 15.0,
+            }],
+            ..InWorldHudSnapshot::default()
+        };
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // 1px sway is within 1.5px deadband -> zero redraw.
+        hud.camera = Some(shift_cam_x_px(base, 1.0, 960.0));
+        assert!(
+            !ui.render_if_dirty(&mut canvas, &hud, false),
+            "1px camera sway must stay within 1.5px deadband for nametag/world_text"
+        );
+
+        // 2px move exceeds 1.5px deadband -> redraws once.
+        hud.camera = Some(shift_cam_x_px(base, 2.0, 960.0));
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "2px camera move must redraw nametag/world_text"
+        );
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Label change redraws even with stationary camera.
+        hud.world_texts[0].text = "Press F".to_owned();
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+}
+
+#[cfg(test)]
+mod f09_f11_browser_refresh_tests {
+    use super::*;
+
+    fn make_listing(id: &str, name: &str, endpoint: &str, players: u16, tags: &[&str]) -> ServerListing {
+        ServerListing {
+            server_id: id.to_owned(),
+            name: name.to_owned(),
+            endpoint: endpoint.to_owned(),
+            profile: ServerProfile::High,
+            players,
+            max_players: 64,
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            last_seen_unix: 0,
+            ..ServerListing::default()
+        }
+    }
+
+    #[test]
+    fn poll_directory_results_preserves_selection_by_canonical_endpoint_across_reorders() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.tab = BrowserTab::All;
+        ui.servers = vec![
+            make_listing("a", "Alpha", "10.0.0.1:30120", 10, &[]),
+            make_listing("b", "Bravo", "10.0.0.2:30120", 20, &[]),
+        ];
+        // User selects Alpha (row 0 in sorted visible list: Bravo has 20 players -> row 0, Alpha -> row 1).
+        let before = ui.visible_servers();
+        let alpha_idx = before
+            .iter()
+            .position(|s| s.endpoint == "10.0.0.1:30120")
+            .expect("Alpha visible");
+        ui.selected_row = Some(alpha_idx);
+
+        // New results arrive with a third high-player server that shifts Alpha's row index.
+        {
+            let mut slot = ui.fetch_slot.lock().unwrap();
+            slot.listings = vec![
+                make_listing("c", "Charlie", "10.0.0.3:30120", 60, &[]),
+                make_listing("b", "Bravo", "10.0.0.2:30120", 20, &[]),
+                make_listing("a", "Alpha", "10.0.0.1", 10, &[]), // portless canonical form of 10.0.0.1:30120
+            ];
+            slot.revision = slot.revision.wrapping_add(1);
+        }
+        ui.poll_directory_results();
+
+        let after = ui.visible_servers();
+        let selected = ui
+            .selected_row
+            .and_then(|idx| after.get(idx))
+            .expect("selection preserved");
+        assert_eq!(
+            normalize_server_endpoint(&selected.endpoint),
+            "10.0.0.1:30120",
+            "selection must follow the same canonical endpoint when directory results reorder"
+        );
+    }
+
+    #[test]
+    fn lan_internet_merge_and_independent_generations_and_ping_rotation() {
+        let mut slot = DirectoryFetchSlot::default();
+
+        // Start gen 1, publish LAN immediately before Internet finishes.
+        let g1 = slot.begin_generation().expect("start gen 1");
+        assert!(slot.begin_generation().is_none(), "concurrent start blocked while fetching");
+
+        let lan_row = make_listing("lan:192.168.1.50:30120", "[LAN] Local RP", "192.168.1.50:30120", 7, &["lan"]);
+        assert!(slot.publish_lan(g1, vec![lan_row.clone()], HashMap::from([("192.168.1.50:30120".to_owned(), 2)])));
+        assert_eq!(slot.listings.len(), 1, "LAN row published without waiting for Internet");
+
+        // Internet arrives with duplicate canonical endpoint (portless) -> merges lan tag & fresh LAN count.
+        let inet_rows = vec![
+            make_listing("inet:1", "Local RP Official", "192.168.1.50", 5, &["rp"]),
+            make_listing("inet:2", "Far Server", "203.0.113.10:30120", 12, &["rp"]),
+        ];
+        assert!(slot.publish_internet(g1, Ok((inet_rows, false))));
+        assert_eq!(slot.listings.len(), 2, "duplicate LAN/Internet row must merge, not duplicate");
+        let merged = slot
+            .listings
+            .iter()
+            .find(|s| normalize_server_endpoint(&s.endpoint) == "192.168.1.50:30120")
+            .unwrap();
+        assert!(merged.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")));
+        assert!(merged.tags.iter().any(|t| t.eq_ignore_ascii_case("rp")));
+        assert_eq!(merged.players, 7, "fresher LAN player count merged");
+
+        // Stale generation update must be ignored.
+        assert!(!slot.publish_lan(g1.wrapping_sub(1), vec![], HashMap::new()));
+
+        // Worker spawn failure clears fetching and surfaces error so retry works.
+        slot.fail_spawn(g1, "os thread limit".to_owned());
+        assert!(!slot.fetching, "spawn failure must clear fetching");
+        assert!(slot.last_error.is_some());
+        assert!(slot.begin_generation().is_some(), "retry allowed after spawn failure");
+
+        // Ping probe priority & rotation across 512 servers: favorites + visible first, then rotate late entries.
+        let many: Vec<ServerListing> = (0..512)
+            .map(|i| make_listing(&format!("s{i}"), &format!("Srv {i}"), &format!("198.51.100.{}:{}", i % 250 + 1, 30120 + i), i as u16, &[]))
+            .collect();
+        let favs = HashSet::from([normalize_server_endpoint(&many[400].endpoint).to_ascii_lowercase()]);
+        let visible = vec![normalize_server_endpoint(&many[250].endpoint).to_ascii_lowercase()];
+        let mut cursor = 0usize;
+        let batch1 = select_ping_probe_endpoints(&many, &HashSet::new(), &favs, &visible, &mut cursor, 16);
+        assert_eq!(batch1.len(), 16);
+        assert_eq!(batch1[0], many[400].endpoint, "favorite prioritized first");
+        assert_eq!(batch1[1], many[250].endpoint, "visible row prioritized second");
+
+        let batch2 = select_ping_probe_endpoints(&many, &HashSet::new(), &HashSet::new(), &[], &mut cursor, 16);
+        assert_ne!(batch1[2], batch2[0], "non-favorite/non-visible rows must rotate across refreshes");
+    }
+}
+
+#[cfg(test)]
+mod u20_accessibility_tests {
+    use super::*;
+
+    #[test]
+    fn accessibility_profile_normalizes_safe_rect_and_emits_shared_nui_json() {
+        let clamped = UiAccessibilityProfile {
+            text_scale: 9.0,
+            safe_area_inset_px: 200,
+            high_contrast: true,
+            reduced_motion: true,
+        }
+        .normalized();
+        assert!((clamped.text_scale - 1.5).abs() < 0.001);
+        assert_eq!(clamped.safe_area_inset_px, 64);
+        assert_eq!(clamped.scaled_px(16), 24);
+        // Safe rect at 720p, 4K, ultrawide, and tiny viewports never inverts.
+        assert_eq!(clamped.safe_rect(1280, 720), (64, 64, 1216, 656));
+        assert_eq!(clamped.safe_rect(3840, 2160), (64, 64, 3776, 2096));
+        assert_eq!(clamped.safe_rect(3440, 1440), (64, 64, 3376, 1376));
+        let (l, t, r, b) = clamped.safe_rect(80, 80);
+        assert!(l < r && t < b, "tiny viewport safe rect must stay valid");
+
+        let json = clamped.to_nui_json();
+        assert!(json.contains("\"type\":\"ui:accessibility\""));
+        assert!(json.contains("\"textScale\":1.50"));
+        assert!(json.contains("\"safeAreaInsetPx\":64"));
+        assert!(json.contains("\"highContrast\":true"));
+        assert!(json.contains("\"reducedMotion\":true"));
+
+        let nan_safe = UiAccessibilityProfile {
+            text_scale: f32::NAN,
+            safe_area_inset_px: -10,
+            high_contrast: false,
+            reduced_motion: false,
+        }
+        .normalized();
+        assert!((nan_safe.text_scale - 1.0).abs() < 0.001);
+        assert_eq!(nan_safe.safe_area_inset_px, 0);
+    }
+
+    #[test]
+    fn accessibility_invalidates_fingerprint_and_disconnect_card_is_keyboard_accessible() {
+        let mut ui = StandaloneOverlayUi::new("");
+        let hud = InWorldHudSnapshot::default();
+        let fp_default = ui.compute_ui_fingerprint(1280, 720, &hud);
+        ui.set_accessibility(UiAccessibilityProfile {
+            text_scale: 1.25,
+            safe_area_inset_px: 24,
+            high_contrast: true,
+            reduced_motion: true,
+        });
+        let fp_a11y = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(fp_default, fp_a11y, "accessibility change must invalidate UI fingerprint");
+
+        // Error/disconnect card must support keyboard Enter (retry) and Escape (dismiss).
+        ui.show_disconnect_card(
+            "127.0.0.1:30120".to_owned(),
+            "Test Server".to_owned(),
+            "Connection timed out".to_owned(),
+        );
+        assert!(ui.disconnect_card.is_some());
+        let cmd = ui.on_enter();
+        assert!(matches!(
+            cmd,
+            Some(OverlayCommand::Connect { ref endpoint, .. }) if endpoint == "127.0.0.1:30120"
+        ));
+        assert!(ui.disconnect_card.is_none());
+
+        ui.show_disconnect_card(
+            "127.0.0.1:30120".to_owned(),
+            "Test Server".to_owned(),
+            "Connection timed out".to_owned(),
+        );
+        assert!(ui.disconnect_card.is_some());
+        ui.on_escape();
+        assert!(ui.disconnect_card.is_none(), "Escape must dismiss disconnect error card");
+
+        // Neutral loading stage copy has no location-specific default.
+        for stage in LoadingStage::ALL {
+            let lbl = stage.label().to_ascii_lowercase();
+            assert!(!lbl.contains("vice city") && !lbl.contains("leonida") && !lbl.contains("miami"));
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn apply_hud_opacity(mut col: [u8; 4], opacity: f32) -> [u8; 4] {
+    col[3] = ((f32::from(col[3]) * opacity.clamp(0.0, 1.0)).round() as i32).clamp(0, 255) as u8;
+    col
+}
+
+/// Renders the Flat Industrial top-right Weapon & Ammo card content inside `r` (`HUD-AMMO-01`).
+pub(crate) fn draw_weapon_ammo_content(
+    canvas: &mut OverlayCanvas,
+    r: crate::hud_layout::HudRect,
+    weapon_name: &str,
+    clip: Option<i32>,
+    reserve: Option<i32>,
+    opacity: f32,
+) {
+    let txt_primary = apply_hud_opacity(COL_TEXT_PRIMARY, opacity);
+    let txt_muted = apply_hud_opacity(COL_TEXT_MUTED, opacity);
+    let low_amber = apply_hud_opacity([245, 158, 11, 255], opacity);
+    let empty_red = apply_hud_opacity([239, 68, 68, 255], opacity);
+
+    // Top-left: uppercase weapon display name.
+    let label_y = r.y + 6;
+    canvas.draw_text_clipped(
+        r.x + 10,
+        label_y,
+        (r.w - 20).max(0),
+        weapon_name,
+        OverlayFont::SegoeUi,
+        12,
+        600,
+        txt_muted,
+    );
+
+    // Bottom row: bold clip count (turning amber <= 3, red at 0) + optional `/ reserve`.
+    let ammo_y = r.y + (r.h - 24).max(18);
+    let clip_str = clip.map_or_else(|| "--".to_owned(), |c| c.max(0).to_string());
+    let clip_col = match clip {
+        Some(0) => empty_red,
+        Some(1..=3) => low_amber,
+        _ => txt_primary,
+    };
+    let clip_w = OverlayCanvas::measure_text(&clip_str, OverlayFont::Consolas, 18, 700).0;
+    let reserve_str = reserve.map(|res| format!(" / {}", res.max(0)));
+    let reserve_w = reserve_str
+        .as_deref()
+        .map_or(0, |s| OverlayCanvas::measure_text(s, OverlayFont::Consolas, 13, 600).0);
+    let total_w = clip_w + reserve_w;
+    let start_x = (r.x + r.w - 12 - total_w).max(r.x + 10);
+
+    canvas.draw_text_styled(
+        start_x,
+        ammo_y,
+        &clip_str,
+        OverlayFont::Consolas,
+        18,
+        700,
+        clip_col,
+    );
+    if let Some(ref res_txt) = reserve_str {
+        canvas.draw_text_styled(
+            start_x + clip_w,
+            ammo_y + 4,
+            res_txt,
+            OverlayFont::Consolas,
+            13,
+            600,
+            txt_muted,
+        );
+    }
+}
+
+#[cfg(test)]
+mod hud_ammo_tests {
+    use super::*;
+
+    #[test]
+    fn hud_ammo_01_fingerprint_visibility_and_streamer_mode() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut hud = InWorldHudSnapshot {
+            connection_status: "connected".to_owned(),
+            ..InWorldHudSnapshot::default()
+        };
+
+        // Unarmed: no top-right weapon/ammo pixels drawn.
+        let mut canvas_unarmed = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas_unarmed, &hud);
+        let fp_unarmed = ui.compute_ui_fingerprint(1280, 720, &hud);
+
+        // Armed with Kalinga .50 (12 / 48): fingerprint changes and top-right card renders.
+        hud.held_weapon_name = Some("KALINGA .50".to_owned());
+        hud.held_weapon_clip = Some(12);
+        hud.held_weapon_reserve = Some(48);
+        let fp_armed = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_unarmed, fp_armed,
+            "HUD-AMMO-01: equipping firearm must invalidate UI fingerprint"
+        );
+
+        let mut canvas_armed = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas_armed, &hud);
+        let top_right_diff = (1020..1270)
+            .flat_map(|x| (80..145).map(move |y| (x, y)))
+            .any(|(x, y)| {
+                let idx = (y * 1280 + x) * 4;
+                canvas_armed.pixels[idx..idx + 4] != canvas_unarmed.pixels[idx..idx + 4]
+            });
+        assert!(
+            top_right_diff,
+            "HUD-AMMO-01: armed firearm must render Weapon & Ammo card in top-right region"
+        );
+
+        // Firing a round updates clip -> fingerprint changes immediately.
+        hud.held_weapon_clip = Some(11);
+        let fp_shot = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_armed, fp_shot,
+            "HUD-AMMO-01: clip count change must invalidate UI fingerprint"
+        );
+
+        // F07 Streamer Mode keeps Weapon & Ammo HUD visible (non-PII gameplay HUD).
+        ui.set_streamer_mode_enabled(true);
+        let mut canvas_stream = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas_stream, &hud);
+        let visible_in_streamer = (1020..1270)
+            .flat_map(|x| (80..145).map(move |y| (x, y)))
+            .any(|(x, y)| {
+                let idx = (y * 1280 + x) * 4;
+                canvas_stream.pixels[idx + 3] != 0
+            });
+        assert!(
+            visible_in_streamer,
+            "HUD-AMMO-01: Weapon & Ammo HUD must remain visible in F07 Streamer Mode"
+        );
     }
 }

@@ -28,6 +28,7 @@
   let nextReqId = 1;
   let open = false;
   let openedAt = 0;
+  let currentSeq = 0;
   let slices = []; // { g, entry, angle, index }
   let active = null; // a slice, "hub", or null
   let emptyHands = true;
@@ -133,7 +134,7 @@
     if (!target) {
       return false;
     }
-    postNui("pick", { id: target === "hub" ? "holster" : target.entry.id });
+    postNui("pick", { id: target === "hub" ? "holster" : target.entry.id, seq: currentSeq });
     // The game's own Tab release may arrive too: one pick per opening.
     open = false;
     return true;
@@ -209,6 +210,7 @@
   function show(msg) {
     open = true;
     openedAt = Date.now();
+    currentSeq = typeof msg.seq === "number" ? msg.seq : currentSeq + 1;
     emptyHands = msg.emptyHands === true;
     const back = byId("ww-backdrop");
     back.classList.remove("hidden");
@@ -222,6 +224,18 @@
     byId("ww-hub").classList.remove("active");
     setCentre(null, emptyHands ? "empty" : "put away");
     byId("ww-empty").classList.toggle("hidden", slices.length > 0);
+
+    const seq = currentSeq;
+    const ackRendered = function () {
+      if (open && currentSeq === seq) {
+        postNui("rendered", { seq: seq, ts: Date.now() });
+      }
+    };
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(ackRendered);
+    } else {
+      setTimeout(ackRendered, 0);
+    }
   }
 
   function hide() {
@@ -241,7 +255,7 @@
       pick(active);
     } else if (Date.now() - openedAt > TAP_MS) {
       open = false;
-      postNui("close", {});
+      postNui("close", { seq: currentSeq });
     }
   }
 
@@ -261,8 +275,14 @@
     if (msg.action === "open") {
       show(msg);
     } else if (msg.action === "close") {
+      if (typeof msg.seq === "number" && msg.seq < currentSeq) {
+        return;
+      }
       hide();
     } else if (msg.action === "release") {
+      if (typeof msg.seq === "number" && msg.seq !== currentSeq) {
+        return;
+      }
       released();
     }
   }
@@ -288,7 +308,8 @@
         return;
       }
       if (!pick(active)) {
-        postNui("close", {});
+        open = false;
+        postNui("close", { seq: currentSeq });
       }
     });
     document.addEventListener("keydown", function (ev) {
@@ -297,15 +318,19 @@
       }
       if (ev.key === "Tab") {
         ev.preventDefault();
-        // Holding Tab repeats keydown; a fresh press on an open wheel closes it.
+        // Holding Tab repeats keydown; a fresh press on an open wheel picks the pointed slice or closes it.
         if (!ev.repeat && Date.now() - openedAt > TAP_MS) {
-          postNui("close", {});
+          if (!pick(active)) {
+            open = false;
+            postNui("close", { seq: currentSeq });
+          }
         }
         return;
       }
       if (ev.key === "Escape" || ev.key === "Backspace") {
         ev.preventDefault();
-        postNui("close", {});
+        open = false;
+        postNui("close", { seq: currentSeq });
         return;
       }
       if (ev.key === "Enter") {
@@ -333,6 +358,7 @@
         released();
       }
     });
+    postNui("ready", { ts: Date.now() });
   }
 
   window.addEventListener("message", function (event) {

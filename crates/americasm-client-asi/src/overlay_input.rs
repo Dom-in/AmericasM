@@ -8,10 +8,15 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 
+use crate::command_palette::{ACTION_COMMAND_PALETTE, DEFAULT_PALETTE_VK};
+use crate::hud_layout::{ACTION_HUD_EDITOR, DEFAULT_HUD_EDITOR_VK, ViewportMetrics};
 use crate::keybinds::{
     ACTION_CHAT, ACTION_CONSOLE, ACTION_SCOREBOARD, ACTION_VOICE_PTT, KeybindRegistry,
 };
+use crate::notification_center::{ACTION_NOTIFICATION_INBOX, DEFAULT_NOTIFICATION_INBOX_VK};
+use crate::overlay_ui::palette::PaletteOverlayInput;
 use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
+use crate::streamer_mode::{ACTION_STREAMER_MODE, DEFAULT_STREAMER_MODE_VK};
 
 /// Maximum characters accepted from a single `Ctrl+V` clipboard paste.
 pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
@@ -55,8 +60,12 @@ pub const VK_N: u32 = 0x4E;
 pub const VK_T: u32 = 0x54;
 pub const VK_V: u32 = 0x56;
 pub const VK_Z: u32 = 0x5A;
+pub const VK_PGDN: u32 = 0x22;
+pub const VK_F1: u32 = 0x70;
+pub const VK_F3: u32 = 0x72;
 pub const VK_F4: u32 = 0x73;
 pub const VK_F8: u32 = 0x77;
+pub const VK_F12: u32 = 0x7B;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
 
@@ -65,6 +74,10 @@ static BOUND_VK_CONSOLE: AtomicU32 = AtomicU32::new(VK_F8);
 static BOUND_VK_CHAT: AtomicU32 = AtomicU32::new(VK_T);
 static BOUND_VK_SCOREBOARD: AtomicU32 = AtomicU32::new(VK_Z);
 static BOUND_VK_VOICE_PTT: AtomicU32 = AtomicU32::new(VK_N);
+static BOUND_VK_PALETTE: AtomicU32 = AtomicU32::new(DEFAULT_PALETTE_VK);
+static BOUND_VK_NOTIFICATION_INBOX: AtomicU32 = AtomicU32::new(DEFAULT_NOTIFICATION_INBOX_VK);
+static BOUND_VK_STREAMER_MODE: AtomicU32 = AtomicU32::new(DEFAULT_STREAMER_MODE_VK);
+static BOUND_VK_HUD_EDITOR: AtomicU32 = AtomicU32::new(DEFAULT_HUD_EDITOR_VK);
 
 /// Synchronizes lock-free WndProc hotkeys from the persistent [`KeybindRegistry`].
 pub fn sync_bound_vks(registry: &KeybindRegistry) {
@@ -82,6 +95,30 @@ pub fn sync_bound_vks(registry: &KeybindRegistry) {
     );
     BOUND_VK_VOICE_PTT.store(
         registry.vk_for_action(ACTION_VOICE_PTT).unwrap_or(VK_N),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_PALETTE.store(
+        registry
+            .vk_for_action(ACTION_COMMAND_PALETTE)
+            .unwrap_or(DEFAULT_PALETTE_VK),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_NOTIFICATION_INBOX.store(
+        registry
+            .vk_for_action(ACTION_NOTIFICATION_INBOX)
+            .unwrap_or(DEFAULT_NOTIFICATION_INBOX_VK),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_STREAMER_MODE.store(
+        registry
+            .vk_for_action(ACTION_STREAMER_MODE)
+            .unwrap_or(DEFAULT_STREAMER_MODE_VK),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_HUD_EDITOR.store(
+        registry
+            .vk_for_action(ACTION_HUD_EDITOR)
+            .unwrap_or(DEFAULT_HUD_EDITOR_VK),
         Ordering::Relaxed,
     );
 }
@@ -114,6 +151,7 @@ pub struct InputTracker {
     pub shift_held: bool,
     /// Suppresses the trailing `WM_CHAR('t')` emitted right after pressing `T` to open chat.
     pub skip_next_char: bool,
+    pending_high_surrogate: Option<u16>,
     /// Key whose press closed a text input (Enter sends chat, Escape cancels it). Its release
     /// is swallowed too, or the game sees a lone key-up and opens its map or pause menu.
     pub swallow_keyup_vk: Option<u32>,
@@ -125,6 +163,20 @@ impl InputTracker {
         self.ctrl_held = false;
         self.shift_held = false;
         self.skip_next_char = false;
+        self.pending_high_surrogate = None;
+    }
+
+    // Native WM_CHAR supplies UTF-16 units. The ToUnicode fallback already sends scalars.
+    fn decode_char(&mut self, wparam: usize) -> Option<char> {
+        let high = self.pending_high_surrogate.take();
+        match wparam {
+            0xD800..=0xDBFF => {
+                self.pending_high_surrogate = Some(wparam as u16);
+                None
+            }
+            0xDC00..=0xDFFF => char::decode_utf16([high?, wparam as u16]).next()?.ok(),
+            _ => char::from_u32(u32::try_from(wparam).ok()?),
+        }
     }
 }
 
@@ -263,6 +315,14 @@ where
         }
     };
     let capturing = ui.captures_input();
+    // Never carry half a character across edits, paste, focus loss or reopening chat.
+    if tracker.pending_high_surrogate.is_some()
+        && (!capturing
+            || tracker.ctrl_held
+            || !matches!(msg, WM_CHAR | WM_MOUSEMOVE | WM_INPUT | WM_SETCURSOR))
+    {
+        tracker.pending_high_surrogate = None;
+    }
     let nui_mouse_blocks_game = !capturing && nui.has_focus && nui.has_cursor && !nui.keep_input;
     let nui_key_blocks_game = !capturing && nui.has_focus && !nui.keep_input;
     match msg {
@@ -334,6 +394,26 @@ where
         }
         WM_MOUSEMOVE => {
             let (x, y) = map_mouse(lparam);
+            if ui.palette_state.is_open() && !ui.console_open {
+                let _ = ui.handle_palette_input(PaletteOverlayInput::MouseMove { x, y });
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            if ui.hud_editor.is_open() && !ui.console_open {
+                let vp = ViewportMetrics::from_physical(
+                    canvas_size.0.max(1280),
+                    canvas_size.1.max(720),
+                );
+                let _ = ui
+                    .hud_editor
+                    .on_mouse_move(x, y, false, &mut ui.hud_layout, vp);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             ui.on_mouse_move(x, y);
             InputDispatchResult {
                 consumed: capturing || nui_mouse_blocks_game,
@@ -348,13 +428,46 @@ where
                 };
             }
             let (x, y) = map_mouse(lparam);
+            if ui.palette_state.is_open() && !ui.console_open {
+                let ev = if msg == WM_LBUTTONDBLCLK {
+                    PaletteOverlayInput::MouseDoubleClick { x, y }
+                } else {
+                    PaletteOverlayInput::MouseClick { x, y }
+                };
+                let (consumed, command) = ui.handle_palette_input(ev);
+                return InputDispatchResult { consumed, command };
+            }
+            if ui.hud_editor.is_open() && !ui.console_open {
+                let vp = ViewportMetrics::from_physical(
+                    canvas_size.0.max(1280),
+                    canvas_size.1.max(720),
+                );
+                let _ = ui.hud_editor.on_mouse_down(x, y, &mut ui.hud_layout, vp);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             let command = ui.on_left_click(x, y, now);
             InputDispatchResult {
                 consumed: true,
                 command,
             }
         }
-        WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => InputDispatchResult {
+        WM_LBUTTONUP => {
+            if ui.hud_editor.is_open() && !ui.console_open {
+                let _ = ui.hud_editor.on_mouse_up(&mut ui.hud_layout);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            InputDispatchResult {
+                consumed: capturing || nui_mouse_blocks_game,
+                command: None,
+            }
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONUP => InputDispatchResult {
             consumed: capturing || nui_mouse_blocks_game,
             command: None,
         },
@@ -365,7 +478,13 @@ where
                     command: None,
                 };
             }
-            ui.on_mouse_wheel(unpack_wheel_delta(wparam));
+            let delta = unpack_wheel_delta(wparam);
+            if ui.palette_state.is_open() && !ui.console_open {
+                let (consumed, command) =
+                    ui.handle_palette_input(PaletteOverlayInput::MouseWheel { delta });
+                return InputDispatchResult { consumed, command };
+            }
+            ui.on_mouse_wheel(delta);
             InputDispatchResult {
                 consumed: true,
                 command: None,
@@ -385,12 +504,21 @@ where
                     command: None,
                 };
             }
-            // UNBLOCKABLE ESCAPE HATCH #1: F8 (or remapped console key) ALWAYS fires before WebView2 focus gating!
+            // UNBLOCKABLE ESCAPE HATCH #1: F8 ALWAYS fires before WebView2 focus gating.
+            // A remapped console key only fires during text entry or focused NUI if it is NOT a
+            // printable text-entry key, so binding console to a letter/digit never steals typing.
             let console_vk = BOUND_VK_CONSOLE.load(Ordering::Relaxed);
-            if vk == VK_F8 || vk == console_vk {
+            let console_shortcut_allowed = vk == VK_F8
+                || (vk == console_vk
+                    && (!crate::keybinds::is_text_entry_vk(console_vk)
+                        || (!capturing && !nui.has_focus)));
+            if console_shortcut_allowed {
+                let was_open = ui.console_open;
                 ui.toggle_console();
                 if !ui.console_open {
                     tracker.reset_modifiers();
+                } else if !was_open && crate::keybinds::is_text_entry_vk(vk) {
+                    tracker.skip_next_char = true;
                 }
                 return InputDispatchResult {
                     consumed: true,
@@ -410,6 +538,114 @@ where
                 return InputDispatchResult {
                     consumed: capturing || nui_key_blocks_game,
                     command: None,
+                };
+            }
+            // Single-owner F07 Streamer Mode toggle hotkey (default PGDN = 0x22) across all screens.
+            let text_input_focused = ui.console_open
+                || ui.chat_open
+                || ui.palette_state.is_open()
+                || ui.direct_connect_focused
+                || ui.search_focused
+                || ui.creator_open;
+            let streamer_vk = BOUND_VK_STREAMER_MODE.load(Ordering::Relaxed);
+            if !tracker.ctrl_held
+                && !tracker.shift_held
+                && ui.on_streamer_mode_key_with_bound(vk, streamer_vk, text_input_focused)
+            {
+                tracker.swallow_keyup_vk = Some(vk);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            let notif_vk = BOUND_VK_NOTIFICATION_INBOX.load(Ordering::Relaxed);
+            if ui.notification_inbox_ui.open && !ui.console_open {
+                if !tracker.ctrl_held && !tracker.shift_held && vk == notif_vk {
+                    ui.set_notification_inbox_open(false);
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if ui.on_notification_inbox_key(vk) {
+                    if !ui.notification_inbox_ui.open {
+                        tracker.swallow_keyup_vk = Some(vk);
+                    }
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            let hud_editor_vk = BOUND_VK_HUD_EDITOR.load(Ordering::Relaxed);
+            if ui.hud_editor.is_open() && !ui.console_open {
+                if !tracker.ctrl_held && !tracker.shift_held && vk == hud_editor_vk {
+                    ui.hud_editor.close();
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                let vp = ViewportMetrics::from_physical(
+                    canvas_size.0.max(1280),
+                    canvas_size.1.max(720),
+                );
+                let _ = ui
+                    .hud_editor
+                    .on_key_down(vk, tracker.shift_held, &mut ui.hud_layout, vp);
+                if !ui.hud_editor.is_open() {
+                    tracker.swallow_keyup_vk = Some(vk);
+                }
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            let palette_vk = BOUND_VK_PALETTE.load(Ordering::Relaxed);
+            if ui.palette_state.is_open() && !ui.console_open {
+                if ui.palette_hotkey.matches_toggle_key(
+                    vk,
+                    tracker.ctrl_held,
+                    tracker.shift_held,
+                    palette_vk,
+                ) {
+                    ui.palette_state.close();
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if tracker.ctrl_held && vk == VK_V {
+                    if let Some(raw) = clipboard_reader() {
+                        let clean = sanitize_clipboard_text(&raw, MAX_CLIPBOARD_PASTE_LEN);
+                        let _ = ui.handle_palette_input(PaletteOverlayInput::Paste(clean));
+                    }
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                let (_, command) = ui.handle_palette_input(PaletteOverlayInput::KeyDown {
+                    vk,
+                    ctrl: tracker.ctrl_held,
+                    shift: tracker.shift_held,
+                });
+                if !ui.palette_state.is_open() {
+                    if vk == VK_ESCAPE {
+                        tracker.reset_modifiers();
+                    }
+                    tracker.swallow_keyup_vk = Some(vk);
+                }
+                return InputDispatchResult {
+                    consumed: true,
+                    command,
                 };
             }
             if capturing {
@@ -487,6 +723,38 @@ where
 
             // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed), respecting `<data-mp>\keybinds.json`.
             if ui.screen == OverlayScreen::InWorld && !nui.game_paused {
+                if !tracker.ctrl_held
+                    && !tracker.shift_held
+                    && vk == hud_editor_vk
+                    && ui.toggle_hud_editor()
+                {
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if !tracker.ctrl_held && !tracker.shift_held && vk == notif_vk {
+                    ui.toggle_notification_inbox();
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if ui.palette_hotkey.matches_toggle_key(
+                    vk,
+                    tracker.ctrl_held,
+                    tracker.shift_held,
+                    palette_vk,
+                ) && ui.toggle_command_palette()
+                {
+                    tracker.skip_next_char = true;
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
                 let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
                 let scoreboard_vk = BOUND_VK_SCOREBOARD.load(Ordering::Relaxed);
                 let ptt_vk = BOUND_VK_VOICE_PTT.load(Ordering::Relaxed);
@@ -530,7 +798,11 @@ where
             // Always consume F8 / console keyup so closing the console never leaks to the host game,
             // and the release of the Enter/Escape that just closed a text input.
             let closed_input = tracker.swallow_keyup_vk.take_if(|v| *v == vk).is_some();
-            if vk == VK_F8 || vk == console_vk || closed_input {
+            let is_console_keyup = vk == VK_F8
+                || (vk == console_vk
+                    && (!crate::keybinds::is_text_entry_vk(console_vk)
+                        || (!capturing && !nui.has_focus)));
+            if is_console_keyup || closed_input {
                 return InputDispatchResult {
                     consumed: true,
                     command: None,
@@ -554,10 +826,18 @@ where
         WM_CHAR => {
             if tracker.skip_next_char {
                 tracker.skip_next_char = false;
-                let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
+                let opener_vk = if ui.console_open {
+                    BOUND_VK_CONSOLE.load(Ordering::Relaxed)
+                } else if ui.palette_state.is_open() {
+                    BOUND_VK_PALETTE.load(Ordering::Relaxed)
+                } else {
+                    BOUND_VK_CHAT.load(Ordering::Relaxed)
+                };
                 if let Some(ch) = char::from_u32(wparam as u32)
-                    && (0x30..=0x5A).contains(&chat_vk)
-                    && ch.to_ascii_uppercase() as u32 == chat_vk
+                    && (((0x30..=0x5A).contains(&opener_vk)
+                        && ch.to_ascii_uppercase() as u32 == opener_vk)
+                        || (opener_vk == 0x20 && ch == ' ')
+                        || ch == '\u{000B}')
                 {
                     return InputDispatchResult {
                         consumed: true,
@@ -572,10 +852,14 @@ where
                 };
             }
             if !tracker.ctrl_held
-                && let Some(ch) = char::from_u32(wparam as u32)
+                && let Some(ch) = tracker.decode_char(wparam)
                 && !ch.is_control()
             {
-                ui.on_text_char(ch);
+                if ui.palette_state.is_open() && !ui.console_open {
+                    let _ = ui.handle_palette_input(PaletteOverlayInput::TextChar(ch));
+                } else {
+                    ui.on_text_char(ch);
+                }
             }
             InputDispatchResult {
                 consumed: true,
@@ -1196,6 +1480,9 @@ unsafe extern "system" fn overlay_wndproc(
     if consumed {
         return 0;
     }
+    if msg == WM_MOUSEWHEEL {
+        crate::script_controls::on_wheel(unpack_wheel_delta(wparam));
+    }
     if orig != 0 {
         // SAFETY: forwarding unhandled message to the original window procedure.
         let proc_fn: unsafe extern "system" fn(*mut core::ffi::c_void, u32, usize, isize) -> isize =
@@ -1509,6 +1796,80 @@ mod qa_fix_tests {
         assert_eq!(ui.chat_input, "/");
     }
 
+    fn chat_after(messages: &[(u32, usize)]) -> StandaloneOverlayUi {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        ui.chat_open = true;
+        let mut tracker = InputTracker::default();
+        for &(msg, param) in messages {
+            process_window_message(&mut ui, &mut tracker, msg, param, 1, Instant::now(), || {
+                Some("paste".to_owned())
+            });
+        }
+        ui
+    }
+
+    #[test]
+    fn chat_sends_utf16_pairs_and_already_decoded_scalars() {
+        let mut ui = chat_after(&[
+            (WM_CHAR, 'Å' as usize),
+            (WM_CHAR, 0xD83D),
+            (WM_INPUT, 0),
+            (WM_CHAR, 0xDE00),
+            (WM_CHAR, '𐐀' as usize),
+            (WM_CHAR, 'B' as usize),
+        ]);
+        assert!(matches!(ui.on_enter(), Some(OverlayCommand::SendChat(s)) if s == "Å😀𐐀B"));
+    }
+
+    #[test]
+    fn chat_never_joins_surrogates_across_edits_or_focus_changes() {
+        let high = (WM_CHAR, 0xD83D);
+        let low = (WM_CHAR, 0xDE00);
+        for (action, expected) in [
+            ((WM_CHAR, 'x' as usize), "x😀"),
+            ((WM_CHAR, '𐐀' as usize), "𐐀😀"),
+            ((WM_CHAR, 13), "😀"),
+            ((WM_KEYDOWN, VK_BACK as usize), "😀"),
+            ((WM_KILLFOCUS, 0), "😀"),
+        ] {
+            let ui = chat_after(&[low, high, action, low, (WM_CHAR, 0xD800), high, low]);
+            assert_eq!(ui.chat_input, expected);
+        }
+        let ui = chat_after(&[
+            high,
+            (WM_KEYDOWN, VK_ESCAPE as usize),
+            (WM_KEYDOWN, VK_T as usize),
+            low,
+            high,
+            (WM_KEYDOWN, VK_CONTROL as usize),
+            (WM_KEYDOWN, VK_V as usize),
+            (WM_KEYUP, VK_CONTROL as usize),
+            low,
+        ]);
+        assert_eq!(ui.chat_input, "paste");
+    }
+
+    #[test]
+    fn chat_accepts_a_surrogate_pair_only_if_all_four_bytes_fit() {
+        for extra in ["", "x"] {
+            let prefix = "Å".repeat(126) + extra;
+            let messages: Vec<_> = format!("{prefix}😀")
+                .encode_utf16()
+                .map(|unit| (WM_CHAR, usize::from(unit)))
+                .collect();
+            let ui = chat_after(&messages);
+            assert_eq!(
+                ui.chat_input,
+                if extra.is_empty() {
+                    prefix + "😀"
+                } else {
+                    prefix
+                }
+            );
+        }
+    }
+
     #[test]
     fn enter_that_sends_chat_swallows_its_key_up() {
         let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
@@ -1538,5 +1899,159 @@ mod qa_fix_tests {
         assert!(send(&mut ui, WM_KEYUP, VK_RETURN as usize).consumed);
         // Later Enter releases reach the game again.
         assert!(!send(&mut ui, WM_KEYUP, VK_RETURN as usize).consumed);
+    }
+
+    #[test]
+    fn u14_console_bound_to_text_key_does_not_steal_chat_or_nui_text_entry() {
+        struct RestoreConsoleVk;
+        impl Drop for RestoreConsoleVk {
+            fn drop(&mut self) {
+                BOUND_VK_CONSOLE.store(VK_F8, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreConsoleVk;
+        const VK_K: u32 = b'K' as u32;
+        BOUND_VK_CONSOLE.store(VK_K, Ordering::Relaxed);
+
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+
+        // 1. Open chat and type "ok": 'K' must NOT open the console or steal the character.
+        ui.chat_open = true;
+        for &(msg, wp) in &[
+            (WM_KEYDOWN, b'O' as usize),
+            (WM_CHAR, 'o' as usize),
+            (WM_KEYDOWN, VK_K as usize),
+            (WM_CHAR, 'k' as usize),
+            (WM_KEYUP, VK_K as usize),
+        ] {
+            let _ = process_window_message_with_nui(
+                &mut ui,
+                &mut tracker,
+                NuiInputGate::default(),
+                msg,
+                wp,
+                1,
+                None,
+                (1920, 1080),
+                now,
+                || None,
+            );
+        }
+        assert!(
+            !ui.console_open,
+            "text-entry key bound to console must not toggle console while typing in chat"
+        );
+        assert_eq!(ui.chat_input, "ok", "chat must receive 'k' without stealing");
+
+        // 2. Focused NUI (e.g. NUI text input): 'K' must NOT toggle console, while F8 still does.
+        ui.chat_open = false;
+        let nui = NuiInputGate {
+            has_focus: true,
+            has_cursor: true,
+            keep_input: false,
+            game_paused: false,
+        };
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            nui,
+            WM_KEYDOWN,
+            VK_K as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(
+            !ui.console_open,
+            "text-entry key bound to console must not steal focus from NUI"
+        );
+        // Unblockable F8 escape hatch still works even when NUI has focus.
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            nui,
+            WM_KEYDOWN,
+            VK_F8 as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(ui.console_open, "F8 must remain unblockable in NUI");
+        // Close via F8.
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_F8 as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(!ui.console_open);
+
+        // 3. In-world (not in text entry): pressing 'K' opens console and suppresses its own WM_CHAR('k'),
+        // then typing 'k' inside the open console types 'k' instead of closing the console.
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_K as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(ui.console_open, "'K' should open console when not in text entry");
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            'k' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert_eq!(ui.console_input, "", "opener 'k' char must not leak into console input");
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_K as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            'k' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(ui.console_open, "typing 'k' inside console must not close console");
+        assert_eq!(ui.console_input, "k");
     }
 }

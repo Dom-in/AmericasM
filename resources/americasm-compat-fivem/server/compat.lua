@@ -307,6 +307,20 @@ function Compat.GetPlayerIdentifierByType(src, idType)
     return nil
 end
 
+--- `GetPlayerEndpoint(src)`: the player's address, from its `ip:` identifier. Nil unless the
+--- server sets `script_player_ips = true`.
+function Compat.GetPlayerEndpoint(src)
+    local pid = toPlayerId(src)
+    if pid == nil or type(GetPlayerIdentifierByType) ~= "function" then
+        return nil
+    end
+    local ip = GetPlayerIdentifierByType(pid, "ip")
+    if type(ip) ~= "string" then
+        return nil
+    end
+    return (ip:gsub("^ip:", ""))
+end
+
 function Compat.GetNumPlayerIdentifiers(src)
     local pid = toPlayerId(src)
     if pid == nil or type(GetPlayerIdentifiers) ~= "function" then
@@ -673,17 +687,35 @@ function Compat.HandleClientAppearance(src, patch)
 end
 
 -- Only the compat resource itself listens, so resources that import this file do not apply a
--- request twice.
+-- request twice. Throttle per-player writes to prevent SQLite spam (`SEC-LOW-01`).
 if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "americasm-compat-fivem"
     and type(RegisterNetEvent) == "function" and type(AddEventHandler) == "function" then
+    local lastAppearanceAt = {}
     RegisterNetEvent(Compat.APPEARANCE_EVENT)
     AddEventHandler(Compat.APPEARANCE_EVENT, function(patch)
-        Compat.HandleClientAppearance(source, patch)
+        local pid = toPlayerId(source)
+        if pid == nil then
+            return
+        end
+        if type(lib) == "table" and type(lib.throttle) == "function" then
+            if not lib.throttle("compat:appearance", pid, 3, 0.5) then
+                return
+            end
+        elseif type(os) == "table" and type(os.clock) == "function" then
+            local now = os.clock()
+            local prev = lastAppearanceAt[pid]
+            if prev ~= nil and (now - prev) < 1.0 then
+                return
+            end
+            lastAppearanceAt[pid] = now
+        end
+        Compat.HandleClientAppearance(pid, patch)
     end)
     AddEventHandler("playerDropped", function()
         local pid = toPlayerId(source)
         if pid ~= nil then
             refusedLookWarned[pid] = nil
+            lastAppearanceAt[pid] = nil
         end
     end)
 end
@@ -793,7 +825,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntityRoutingBucket", Compat.GetEntityRoutingBucket },
         { "ExecuteCommand", Compat.ExecuteCommand },
         { "GetPlayerPing", function() return 0 end },
-        { "GetPlayerEndpoint", Compat.UnsupportedStub("GetPlayerEndpoint", nil, "player IPs are not exposed to scripts") },
+        { "GetPlayerEndpoint", Compat.GetPlayerEndpoint },
         { "GetPlayerToken", Compat.UnsupportedStub("GetPlayerToken", nil) },
         { "GetNumPlayerTokens", function() return 0 end },
         { "SetRoutingBucketPopulationEnabled", Compat.UnsupportedStub("SetRoutingBucketPopulationEnabled", nil, "population is set per server in server.toml [world]") },

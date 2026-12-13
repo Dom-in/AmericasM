@@ -837,21 +837,89 @@ pub fn run_self_test(cfg: ReplayConfig) -> Result<ReplayReport, PcapError> {
     })
 }
 
+/// Estimates p95 one-way arrival jitter in milliseconds across per-slot tracks.
+///
+/// For each track, computes signed transit offsets `arrival_us - send_us` (immune to arbitrary
+/// constant clock offsets between sender and recorder), subtracts the track's minimum transit
+/// time to isolate delay variation, and returns the p95 across all samples rounded to ms.
+fn estimate_jitter_ms(
+    tracks: &std::collections::BTreeMap<u16, Vec<(u64, TransformSample)>>,
+    raw_tracks: &std::collections::BTreeMap<u16, Vec<(u64, u32)>>,
+    tick_rate_hz: u16,
+) -> u32 {
+    let mut delay_vars_us: Vec<u64> = Vec::new();
+    for entries in tracks.values() {
+        if entries.len() < 2 {
+            continue;
+        }
+        let transits: Vec<i128> = entries
+            .iter()
+            .map(|(arrival_us, s)| i128::from(*arrival_us) - i128::from(s.server_time_us))
+            .collect();
+        if let Some(min_transit) = transits.iter().copied().min() {
+            for t in transits {
+                let var = (t - min_transit).max(0);
+                delay_vars_us.push(u64::try_from(var).unwrap_or(u64::MAX));
+            }
+        }
+    }
+    if delay_vars_us.is_empty() && tick_rate_hz > 0 {
+        let tick_us = 1_000_000i128 / i128::from(tick_rate_hz);
+        for entries in raw_tracks.values() {
+            if entries.len() < 2 {
+                continue;
+            }
+            let base_tick = entries[0].1;
+            let transits: Vec<i128> = entries
+                .iter()
+                .map(|(arrival_us, tick)| {
+                    let rel_tick = tick.wrapping_sub(base_tick) as i32;
+                    i128::from(*arrival_us) - i128::from(rel_tick) * tick_us
+                })
+                .collect();
+            if let Some(min_transit) = transits.iter().copied().min() {
+                for t in transits {
+                    let var = (t - min_transit).max(0);
+                    delay_vars_us.push(u64::try_from(var).unwrap_or(u64::MAX));
+                }
+            }
+        }
+    }
+    if delay_vars_us.is_empty() {
+        return 0;
+    }
+    delay_vars_us.sort_unstable();
+    let idx = ((delay_vars_us.len() - 1) * 95) / 100;
+    let p95_us = delay_vars_us[idx];
+    u32::try_from(p95_us.saturating_add(500) / 1000).unwrap_or(u32::MAX)
+}
+
 /// Offline replay analyzer for an existing `.ampcap` capture file.
 ///
-/// Reconstructs per-slot transform continuity, detects dropped tick gaps, and measures
-/// Hermite/SLERP prediction residuals across consecutive captured samples.
+/// Reconstructs per-slot transform continuity, detects dropped tick gaps, estimates p95 arrival
+/// jitter, and measures Hermite/SLERP prediction residuals across consecutive captured samples.
 pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
     // A server capture holds every player's frames interleaved: replay each player's track on
     // its own, or neighbouring samples from different players look like 40 m teleports.
-    let mut tracks: std::collections::BTreeMap<u16, Vec<TransformSample>> =
+    let mut tracks: std::collections::BTreeMap<u16, Vec<(u64, TransformSample)>> =
+        std::collections::BTreeMap::new();
+    let mut raw_tracks: std::collections::BTreeMap<u16, Vec<(u64, u32)>> =
         std::collections::BTreeMap::new();
     for rec in &file.records {
+        raw_tracks
+            .entry(rec.anon_slot_id)
+            .or_default()
+            .push((rec.timestamp_us, rec.tick));
         if (rec.flags & PCAP_FLAG_TRANSFORM_SAMPLE) != 0 {
             let s = TransformSample::decode(rec.tick, &rec.payload)?;
-            tracks.entry(rec.anon_slot_id).or_default().push(s);
+            tracks
+                .entry(rec.anon_slot_id)
+                .or_default()
+                .push((rec.timestamp_us, s));
         }
     }
+
+    let jitter_ms = estimate_jitter_ms(&tracks, &raw_tracks, file.tick_rate_hz);
 
     let mut pos_errors = Vec::new();
     let mut max_pos_err = 0.0f32;
@@ -860,28 +928,28 @@ pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
     let mut total_sent = 0u64;
     let mut unmeasured_tracks = 0usize;
 
-    for samples in tracks.values_mut() {
-        samples.sort_by_key(|s| s.server_time_us);
-        samples.dedup_by_key(|s| s.server_time_us);
-        delivered = delivered.saturating_add(samples.len() as u32);
+    for entries in tracks.values_mut() {
+        entries.sort_by_key(|(_, s)| s.server_time_us);
+        entries.dedup_by_key(|(_, s)| s.server_time_us);
+        delivered = delivered.saturating_add(entries.len() as u32);
         // Wrap-aware tick span from the first to the last sample in time order (u64 so the
         // +1 can never overflow); a backwards jump falls back to the sample count.
-        let span = match (samples.first(), samples.last()) {
-            (Some(first), Some(last)) => {
+        let span = match (entries.first(), entries.last()) {
+            (Some((_, first)), Some((_, last))) => {
                 let d = last.tick.wrapping_sub(first.tick) as i32;
                 if d >= 0 { d as u64 + 1 } else { 0 }
             }
             _ => 0,
         };
-        total_sent += span.max(samples.len() as u64);
-        if samples.len() < 3 {
+        total_sent += span.max(entries.len() as u64);
+        if entries.len() < 3 {
             unmeasured_tracks += 1;
         }
         // Leave-one-out interpolation check across interior samples of this player.
-        for win in samples.windows(3) {
-            let s0 = &win[0];
-            let mid = &win[1];
-            let s2 = &win[2];
+        for win in entries.windows(3) {
+            let s0 = &win[0].1;
+            let mid = &win[1].1;
+            let s2 = &win[2].1;
             let span_us = s2.server_time_us.saturating_sub(s0.server_time_us).max(1);
             let dt_secs = span_us as f32 / 1_000_000.0;
             let alpha =
@@ -926,7 +994,7 @@ pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
         delivered,
         dropped_frames,
         drop_rate_pct,
-        jitter_ms: 0,
+        jitter_ms,
         max_pos_error_m: max_pos_err,
         p95_pos_error_m: p95_pos_err,
         max_ang_error_rad: max_ang_err,
@@ -1061,5 +1129,84 @@ mod tests {
         assert_eq!(spread.total_sent, 2);
         let long = analyze_ampcap(&capture_of(&[(0, 0), (33_333, 0x7FFF_FFFF)])).unwrap();
         assert_eq!(long.total_sent, 0x8000_0000);
+    }
+
+    #[test]
+    fn analyze_ampcap_computes_real_jitter_and_ignores_constant_latency() {
+        // Regression for M3-PCAP-01: analyze_ampcap previously hardcoded `jitter_ms: 0`.
+        let tick_us = 33_333u64;
+
+        // 1. Constant 45 ms one-way latency (zero delay variation) -> 0 ms jitter.
+        let mut const_records = Vec::new();
+        for tick in 0..20u32 {
+            let server_time_us = u64::from(tick) * tick_us;
+            let (pos, vel, quat) = ground_truth_at(server_time_us);
+            let sample = TransformSample {
+                server_time_us,
+                tick,
+                pos,
+                vel,
+                quat,
+            };
+            const_records.push(PcapRecord {
+                timestamp_us: server_time_us + 45_000,
+                tick,
+                anon_slot_id: 1,
+                direction: PcapDirection::ServerToClient,
+                flags: PCAP_FLAG_TRANSFORM_SAMPLE,
+                payload: sample.encode().unwrap().to_vec(),
+            });
+        }
+        let const_report = analyze_ampcap(&PcapFile {
+            version: AMPCAP_VERSION,
+            tick_rate_hz: 30,
+            start_mono_us: 45_000,
+            records: const_records,
+        })
+        .unwrap();
+        assert_eq!(const_report.jitter_ms, 0);
+
+        // 2. Deterministic 0..150 ms jitter (same pattern as run_self_test) -> real p95 jitter.
+        let mut rng = DetRng::new(0xA3E1_C45E_0000_0042);
+        let mut jitter_records = Vec::new();
+        for tick in 0..100u32 {
+            let server_time_us = u64::from(tick) * tick_us;
+            let jitter_us = (rng.next_f32() * 150_000.0) as u64;
+            let arrival_us = server_time_us + 30_000 + jitter_us;
+            let (pos, vel, quat) = ground_truth_at(server_time_us);
+            let sample = TransformSample {
+                server_time_us,
+                tick,
+                pos,
+                vel,
+                quat,
+            };
+            jitter_records.push(PcapRecord {
+                timestamp_us: arrival_us,
+                tick,
+                anon_slot_id: 1,
+                direction: PcapDirection::ServerToClient,
+                flags: PCAP_FLAG_TRANSFORM_SAMPLE,
+                payload: sample.encode().unwrap().to_vec(),
+            });
+        }
+        jitter_records.sort_by_key(|r| r.timestamp_us);
+        let jitter_report = analyze_ampcap(&PcapFile {
+            version: AMPCAP_VERSION,
+            tick_rate_hz: 30,
+            start_mono_us: jitter_records[0].timestamp_us,
+            records: jitter_records,
+        })
+        .unwrap();
+        assert!(
+            (120..=155).contains(&jitter_report.jitter_ms),
+            "expected p95 jitter in 120..=155 ms for 150 ms uniform jitter, got {} ms",
+            jitter_report.jitter_ms
+        );
+        assert!(
+            jitter_report
+                .to_json()
+                .contains(&format!("\"jitter_ms\":{}", jitter_report.jitter_ms))
+        );
     }
 }

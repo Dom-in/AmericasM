@@ -28,6 +28,18 @@ const ROW_H: f32 = 96.0;
 
 /// Entries the menu shows by default (`AMERICASM_PAUSE_MOUSE_ROWS` changes it).
 pub const DEFAULT_ROWS: usize = 6;
+/// Entries the trimmed menu shows (Map, Settings; see [`crate::pause_trim`]).
+pub const TRIMMED_ROWS: usize = 2;
+
+/// The entries the menu shows: the count set by `AMERICASM_PAUSE_MOUSE_ROWS` (`set`, 0 when
+/// none), else 2 while the menu is trimmed, else [`DEFAULT_ROWS`].
+pub fn menu_rows(set: usize, trimmed: bool) -> usize {
+    match set {
+        0 if trimmed => TRIMMED_ROWS,
+        0 => DEFAULT_ROWS,
+        n => n,
+    }
+}
 
 /// A pad button the player held counts as pressed again only after this long unseen (ms). One
 /// frame can read several devices (larp's keyboard pad, a real pad), so a held button is seen
@@ -102,12 +114,18 @@ pub struct PauseMouse {
     pause_up: bool,
     /// The first screen was up at the last reading.
     first_up: bool,
+    /// Whether the pause menu owned the mouse on the previous reading.
+    mouse_owned: bool,
     /// Where the selection is.
     sel: usize,
     /// The row under the pointer at the last reading.
     hover: Option<usize>,
     prev_left: bool,
     prev_right: bool,
+    /// Targeted row reserved by a left click while synthetic navigation taps were still pending.
+    pending_pick: Option<usize>,
+    /// Right-click Back reserved while synthetic navigation taps were still pending.
+    pending_back: bool,
     /// When up and down were last seen held, in ms.
     up_seen: Option<u64>,
     down_seen: Option<u64>,
@@ -143,7 +161,10 @@ impl PauseMouse {
         let opened = first && !self.first_up;
         self.first_up = first;
         if !first {
+            self.mouse_owned = false;
             self.hover = None;
+            self.pending_pick = None;
+            self.pending_back = false;
             self.up_seen = None;
             self.down_seen = None;
             return None;
@@ -158,24 +179,45 @@ impl PauseMouse {
             self.sel = (self.sel + 1) % rows;
         }
 
-        let m = mouse?;
+        let Some(m) = mouse else {
+            self.mouse_owned = false;
+            self.hover = None;
+            self.pending_pick = None;
+            self.pending_back = false;
+            return None;
+        };
+        let gained_owner = opened || !self.mouse_owned;
+        self.mouse_owned = true;
         let (left_down, right_down) = (m.left && !self.prev_left, m.right && !self.prev_right);
         self.prev_left = m.left;
         self.prev_right = m.right;
         let row = to_layout(m.x, m.y, m.w, m.h).and_then(|(lx, ly)| row_at(lx, ly, rows));
-        if opened {
-            // A button held as the menu opened is not a click on it, and where the pointer
-            // already rests is not a move onto an entry.
+        if gained_owner {
+            // A button held as the menu opened or regained mouse ownership is not a click on it,
+            // and where the pointer already rests is not a move onto an entry.
             self.hover = row;
+            self.pending_pick = None;
+            self.pending_back = false;
             return None;
         }
         if !idle {
+            // Reserve a click for the targeted row (or right-click back) until pending taps finish.
+            if right_down {
+                self.pending_back = true;
+                self.pending_pick = None;
+            } else if left_down && let Some(r) = row {
+                self.pending_pick = Some(r);
+                self.pending_back = false;
+            }
             return None;
         }
-        if right_down {
+        if right_down || std::mem::take(&mut self.pending_back) {
+            self.pending_pick = None;
             return Some(Act::Back);
         }
-        if left_down && let Some(r) = row {
+        let reserved = self.pending_pick.take().filter(|&r| r < rows);
+        let pick_row = if left_down { row.or(reserved) } else { reserved };
+        if let Some(r) = pick_row {
             let taps = moves(self.sel, r, true);
             self.sel = r;
             self.hover = Some(r);
@@ -240,6 +282,52 @@ mod tests {
         let (lx, _) = to_layout(240.0, 0.0, 2400.0, 1080.0).unwrap();
         assert_eq!(lx, 0.0);
         assert_eq!(to_layout(1.0, 1.0, 0.0, 1080.0), None);
+    }
+
+    #[test]
+    fn the_trimmed_menu_has_two_rows_unless_set() {
+        assert_eq!(menu_rows(0, false), DEFAULT_ROWS);
+        assert_eq!(menu_rows(0, true), 2);
+        assert_eq!(menu_rows(4, true), 4);
+        assert_eq!(menu_rows(3, false), 3);
+    }
+
+    #[test]
+    fn two_rows_wrap_round() {
+        let mut m = PauseMouse::default();
+        m.step(true, true, 2, BTN_DOWN, 0, None, true);
+        assert_eq!(m.selected(), 1);
+        m.step(true, true, 2, BTN_DOWN, 100, None, true);
+        assert_eq!(m.selected(), 0);
+        m.step(true, true, 2, BTN_UP, 200, None, true);
+        assert_eq!(m.selected(), 1);
+        // The pointer below Settings is on no entry.
+        let a = m.step(
+            true,
+            true,
+            2,
+            0,
+            300,
+            at(200.0, row_y(2), false, false),
+            true,
+        );
+        assert_eq!(a, None);
+        let a = m.step(
+            true,
+            true,
+            2,
+            0,
+            316,
+            at(200.0, row_y(0), true, false),
+            true,
+        );
+        assert_eq!(
+            a,
+            Some(Act::Pick {
+                row: 0,
+                taps: vec![BTN_UP, BTN_A]
+            })
+        );
     }
 
     #[test]
@@ -374,5 +462,106 @@ mod tests {
             None
         );
         assert_eq!(m.selected(), 0);
+    }
+
+    #[test]
+    fn u13_click_during_pending_hover_is_reserved_for_targeted_row() {
+        let mut m = PauseMouse::default();
+        // Menu opens with pointer off-row.
+        assert_eq!(
+            m.step(true, true, 6, 0, 0, at(200.0, 300.0, false, false), true),
+            None
+        );
+        // Hover onto row 3 queues 3 DOWN taps.
+        assert_eq!(
+            m.step(true, true, 6, 0, 16, at(200.0, row_y(3), false, false), true),
+            Some(Act::Hover {
+                row: 3,
+                taps: vec![BTN_DOWN; 3],
+            })
+        );
+        // Immediately click row 3 while hover taps are still pending (`idle = false`).
+        assert_eq!(
+            m.step(true, true, 6, 0, 32, at(200.0, row_y(3), true, false), false),
+            None
+        );
+        // Mouse released and drifts off-row before the hover taps finish.
+        assert_eq!(
+            m.step(true, true, 6, 0, 48, at(200.0, 300.0, false, false), false),
+            None
+        );
+        // Once taps finish (`idle = true`), the reserved click on row 3 must fire.
+        assert_eq!(
+            m.step(true, true, 6, 0, 500, at(200.0, 300.0, false, false), true),
+            Some(Act::Pick {
+                row: 3,
+                taps: vec![BTN_A],
+            })
+        );
+        assert_eq!(m.selected(), 3);
+    }
+
+    #[test]
+    fn u13_owner_loss_clears_reserved_click_and_ignores_held_button_on_return() {
+        let mut m = PauseMouse::default();
+        m.step(true, true, 6, 0, 0, at(200.0, 300.0, false, false), true);
+        m.step(true, true, 6, 0, 16, at(200.0, row_y(2), false, false), true);
+        // Click row 2 while pending.
+        assert_eq!(
+            m.step(true, true, 6, 0, 32, at(200.0, row_y(2), true, false), false),
+            None
+        );
+        // Overlay / NUI / Alt-Tab takes ownership (`mouse = None`).
+        assert_eq!(m.step(true, true, 6, 0, 48, None, true), None);
+        // Mouse returns with left button still held: must NOT fire the stale click or a new pick.
+        assert_eq!(
+            m.step(true, true, 6, 0, 64, at(200.0, row_y(2), true, false), true),
+            None
+        );
+
+        // Even when left was up before owner loss, returning with left already held must not click.
+        assert_eq!(
+            m.step(true, true, 6, 0, 80, at(200.0, row_y(2), false, false), true),
+            None
+        );
+        assert_eq!(m.step(true, true, 6, 0, 96, None, true), None);
+        assert_eq!(
+            m.step(true, true, 6, 0, 112, at(200.0, row_y(1), true, false), true),
+            None
+        );
+    }
+
+    #[test]
+    fn u13_reserved_click_targets_different_row_and_right_click_back() {
+        let mut m = PauseMouse::default();
+        m.step(true, true, 6, 0, 0, at(200.0, 300.0, false, false), true);
+        // Hover row 3 -> queues 3 DOWN taps (`sel` is now 3).
+        assert!(matches!(
+            m.step(true, true, 6, 0, 16, at(200.0, row_y(3), false, false), true),
+            Some(Act::Hover { row: 3, .. })
+        ));
+        // Click row 1 while pending (`idle = false`), then release.
+        assert_eq!(
+            m.step(true, true, 6, 0, 32, at(200.0, row_y(1), true, false), false),
+            None
+        );
+        // Once idle, must move UP 2 from row 3 to row 1 and press A.
+        assert_eq!(
+            m.step(true, true, 6, 0, 500, at(200.0, row_y(1), false, false), true),
+            Some(Act::Pick {
+                row: 1,
+                taps: vec![BTN_UP, BTN_UP, BTN_A],
+            })
+        );
+        assert_eq!(m.selected(), 1);
+        // Right-click while pending reserves Back.
+        assert_eq!(
+            m.step(true, true, 6, 0, 520, at(200.0, row_y(1), false, true), false),
+            None
+        );
+        assert_eq!(
+            m.step(true, true, 6, 0, 700, at(200.0, row_y(1), false, false), true),
+            Some(Act::Back)
+        );
     }
 }

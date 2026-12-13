@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_hook::{EntryDetour, HookRegs};
 use americasm_nui::{
-    FallbackRenderMode, NotificationSeverity, ProtonFallbackBridge, detect_host_runtime_env,
+    FallbackRenderMode, ProtonFallbackBridge, detect_host_runtime_env,
 };
 
 use crate::discovery::{ResolvedWorld3dSync, is_readable_range};
@@ -54,8 +54,11 @@ float4 PSMain(VsOut i) : SV_Target {
 "#;
 
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_FRAME_RENDERED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CAPTURES_INPUT: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CREATOR_OPEN: AtomicBool = AtomicBool::new(false);
+static STREAMER_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
+static STREAMER_HIDE_UNCLASSIFIED_NUI: AtomicBool = AtomicBool::new(true);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
@@ -274,6 +277,11 @@ pub fn is_gameplay_input_suppressed() -> bool {
 fn sync_overlay_ui_flags(ui: &StandaloneOverlayUi) {
     OVERLAY_CAPTURES_INPUT.store(ui.captures_input(), Ordering::Release);
     OVERLAY_CREATOR_OPEN.store(ui.creator_open, Ordering::Release);
+    STREAMER_MODE_ENABLED.store(ui.streamer_mode.is_enabled(), Ordering::Release);
+    STREAMER_HIDE_UNCLASSIFIED_NUI.store(
+        ui.streamer_mode.config().hide_unclassified_nui,
+        Ordering::Release,
+    );
 }
 
 /// Returns `true` when the standalone D3D12 overlay itself is capturing mouse/keyboard input
@@ -353,6 +361,33 @@ pub fn is_overlay_active() -> bool {
     OVERLAY_HOOKS_INSTALLED.load(Ordering::Acquire)
 }
 
+/// Returns `true` only after the D3D12 overlay compositor has actually submitted at least one
+/// overlay frame to the live swapchain (`ExecuteCommandLists` ran on the resolved present queue).
+///
+/// Unlike [`is_overlay_active`] (which flips `true` as soon as DXGI/D3D12 detours are installed),
+/// this remains `false` if the host presents through an unhooked path or queue resolution is still
+/// waiting, preventing callers such as Character Creator gating from freezing the player behind an
+/// unrendered overlay (`M3-35-01`).
+pub fn has_rendered_overlay_frame() -> bool {
+    OVERLAY_FRAME_RENDERED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when standalone D3D12 overlay hooks are installed AND at least one composited
+/// overlay frame has been submitted to the live swapchain.
+pub fn is_overlay_rendering_ready() -> bool {
+    is_overlay_active() && has_rendered_overlay_frame()
+}
+
+#[inline]
+fn mark_overlay_frame_rendered() {
+    OVERLAY_FRAME_RENDERED.store(true, Ordering::Release);
+}
+
+#[inline]
+fn clear_overlay_frame_rendered() {
+    OVERLAY_FRAME_RENDERED.store(false, Ordering::Release);
+}
+
 /// Evaluates whether the standalone overlay is permitted to activate (requires MP enabled AND
 /// host built-in UI NOT active AND not detaching).
 pub fn should_activate_overlay(mp_enabled: bool, host_ui_active: bool, detaching: bool) -> bool {
@@ -362,13 +397,272 @@ pub fn should_activate_overlay(mp_enabled: bool, host_ui_active: bool, detaching
 struct SharedOverlayState {
     ui: StandaloneOverlayUi,
     input: InputTracker,
-    canvas: OverlayCanvas,
-    hud: InWorldHudSnapshot,
     pending_commands: Vec<OverlayCommand>,
     proton_bridge: ProtonFallbackBridge,
 }
 
+const MAX_PENDING_SCRIPT_COMMANDS: usize = 128;
+
+// Dedicated uncontended privacy-class map (never locked by D3D12 `Present()`), so
+// `should_hide_nui_resource` never fails open under overlay lock contention.
+static NUI_PRIVACY_CLASSES: OnceLock<
+    Mutex<std::collections::BTreeMap<String, americasm_resources::manifest::NuiPrivacyClass>>,
+> = OnceLock::new();
+
+fn nui_privacy_map() -> std::sync::MutexGuard<
+    'static,
+    std::collections::BTreeMap<String, americasm_resources::manifest::NuiPrivacyClass>,
+> {
+    NUI_PRIVACY_CLASSES
+        .get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+enum PendingUiBridgeCmd {
+    ToggleCommandPalette,
+    SyncPaletteResourceCommands {
+        resource: String,
+        commands: Vec<americasm_scripting::ScriptCommand>,
+    },
+    StopPaletteResource(String),
+    ApplyPaletteMetadata {
+        resource: String,
+        command: String,
+        patch: crate::command_palette::CommandMetadataPatch,
+    },
+    SetHudEditorOpen(Option<bool>),
+    RegisterManifestHudWidgets {
+        resource: String,
+        widgets: Vec<americasm_resources::manifest::HudWidgetManifest>,
+    },
+    RegisterDynamicHudWidget(crate::hud_layout::HudWidgetSpec),
+    UnregisterDynamicHudWidget(String),
+    UnregisterResourceHudWidgets(String),
+}
+
+// Producers never wait for the renderer. Only the consumer locks both
+// mutexes, always taking the overlay first. Keep the same bounds as the HUD.
+struct PendingMessages {
+    chat: std::collections::VecDeque<String>,
+    toasts: std::collections::VecDeque<americasm_scripting::HudNotice>,
+    inbox_notices: std::collections::VecDeque<americasm_scripting::HudNotice>,
+    notification_commands:
+        std::collections::VecDeque<crate::notification_center::ScriptNotificationCommand>,
+    streamer_commands: std::collections::VecDeque<crate::streamer_mode::StreamerScriptCommand>,
+    nui_privacy_updates:
+        std::collections::VecDeque<(String, americasm_resources::manifest::NuiPrivacyClass)>,
+    ui_bridge_cmds: std::collections::VecDeque<PendingUiBridgeCmd>,
+}
+
+static PENDING_MESSAGES: Mutex<PendingMessages> = Mutex::new(PendingMessages {
+    chat: std::collections::VecDeque::new(),
+    toasts: std::collections::VecDeque::new(),
+    inbox_notices: std::collections::VecDeque::new(),
+    notification_commands: std::collections::VecDeque::new(),
+    streamer_commands: std::collections::VecDeque::new(),
+    nui_privacy_updates: std::collections::VecDeque::new(),
+    ui_bridge_cmds: std::collections::VecDeque::new(),
+});
+
+fn pending_messages() -> std::sync::MutexGuard<'static, PendingMessages> {
+    PENDING_MESSAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl SharedOverlayState {
+    fn drain_messages(&mut self) {
+        let mut pending = pending_messages();
+        // Both platforms already draw these in the native HUD. Feeding them
+        // into the Proton command list too would render another copy.
+        for line in pending.chat.drain(..) {
+            self.ui.push_chat_line(line);
+        }
+        for notice in pending.toasts.drain(..) {
+            if self.proton_bridge.is_proton_dx12_fallback() {
+                let severity = match notice.kind {
+                    americasm_scripting::NoticeKind::Info => {
+                        americasm_nui::NotificationSeverity::Info
+                    }
+                    americasm_scripting::NoticeKind::Success => {
+                        americasm_nui::NotificationSeverity::Success
+                    }
+                    americasm_scripting::NoticeKind::Warning => {
+                        americasm_nui::NotificationSeverity::Warning
+                    }
+                    americasm_scripting::NoticeKind::Error => {
+                        americasm_nui::NotificationSeverity::Error
+                    }
+                };
+                let title = if notice.title.is_empty() {
+                    "Notification"
+                } else {
+                    notice.title.as_str()
+                };
+                self.proton_bridge.push_toast(
+                    severity,
+                    title,
+                    &notice.body,
+                    now_unix_ms(),
+                    u64::from(notice.duration_ms),
+                );
+            }
+            self.ui.push_notice(notice);
+        }
+        for notice in pending.inbox_notices.drain(..) {
+            let now_ms = self.ui.monotonic_ms();
+            let utc_secs = crate::notification_center::current_utc_secs();
+            let busy = self.ui.creator_open || is_game_paused();
+            self.ui
+                .notification_center
+                .push_hud_notice_inbox_only(&notice, busy, now_ms, utc_secs);
+        }
+        let mut flags_dirty = false;
+        for (resource, class) in pending.nui_privacy_updates.drain(..) {
+            self.ui
+                .streamer_mode
+                .register_nui_resource_privacy(&resource, class);
+            flags_dirty = true;
+        }
+        for cmd in pending.notification_commands.drain(..) {
+            let now_ms = self.ui.monotonic_ms();
+            let utc = crate::notification_center::current_utc_secs();
+            match self
+                .ui
+                .notification_center
+                .apply_script_command(cmd, now_ms, utc)
+            {
+                crate::notification_center::ScriptCommandResult::InboxOpen(open) => {
+                    self.ui.set_notification_inbox_open(open);
+                }
+                crate::notification_center::ScriptCommandResult::ToggleInbox => {
+                    self.ui.toggle_notification_inbox();
+                }
+                _ => {}
+            }
+            flags_dirty = true;
+        }
+        for cmd in pending.streamer_commands.drain(..) {
+            self.ui.streamer_mode.apply_script_command(cmd);
+            if !self.ui.streamer_mode.is_enabled() {
+                self.ui.streamer_ui.panel_open = false;
+            }
+            flags_dirty = true;
+        }
+        for cmd in pending.ui_bridge_cmds.drain(..) {
+            match cmd {
+                PendingUiBridgeCmd::ToggleCommandPalette => {
+                    self.ui.toggle_command_palette();
+                    flags_dirty = true;
+                }
+                PendingUiBridgeCmd::SyncPaletteResourceCommands { resource, commands } => {
+                    let generation = self
+                        .ui
+                        .command_catalog
+                        .resource_generation(&resource)
+                        .unwrap_or_else(|| self.ui.command_catalog.begin_resource_start(&resource));
+                    self.ui.command_catalog.sync_script_commands(
+                        &resource,
+                        generation,
+                        crate::command_palette::CommandScope::Client,
+                        &commands,
+                    );
+                    if !self
+                        .ui
+                        .completion_context
+                        .resources
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(&resource))
+                    {
+                        self.ui.completion_context.resources.push(resource);
+                    }
+                }
+                PendingUiBridgeCmd::StopPaletteResource(resource) => {
+                    self.ui.command_catalog.on_resource_stop(&resource);
+                    self.ui
+                        .completion_context
+                        .resources
+                        .retain(|r| !r.eq_ignore_ascii_case(&resource));
+                }
+                PendingUiBridgeCmd::ApplyPaletteMetadata {
+                    resource,
+                    command,
+                    patch,
+                } => {
+                    if let Some(generation) = self.ui.command_catalog.resource_generation(&resource) {
+                        let _ = self
+                            .ui
+                            .command_catalog
+                            .apply_metadata(&resource, &command, generation, patch);
+                    }
+                }
+                PendingUiBridgeCmd::SetHudEditorOpen(explicit) => {
+                    self.ui.set_hud_editor_open(explicit);
+                    flags_dirty = true;
+                }
+                PendingUiBridgeCmd::RegisterManifestHudWidgets { resource, widgets } => {
+                    let _ = self
+                        .ui
+                        .hud_layout
+                        .register_manifest_widgets(&resource, &widgets);
+                }
+                PendingUiBridgeCmd::RegisterDynamicHudWidget(spec) => {
+                    let _ = self.ui.hud_layout.register_widget(spec);
+                }
+                PendingUiBridgeCmd::UnregisterDynamicHudWidget(id) => {
+                    let _ = self.ui.hud_layout.unregister_widget(&id);
+                }
+                PendingUiBridgeCmd::UnregisterResourceHudWidgets(resource) => {
+                    let _ = self.ui.hud_layout.unregister_resource_widgets(&resource);
+                }
+            }
+        }
+        if flags_dirty {
+            sync_overlay_ui_flags(&self.ui);
+        }
+    }
+}
+
 static OVERLAY_STATE: OnceLock<Mutex<SharedOverlayState>> = OnceLock::new();
+
+/// Immutable, revisioned HUD snapshot store (U07): producers publish `Arc<InWorldHudSnapshot>`
+/// without blocking on UI rasterization, and the Present thread borrows or cheaply shares it.
+static HUD_SNAPSHOT: OnceLock<Mutex<std::sync::Arc<InWorldHudSnapshot>>> = OnceLock::new();
+static HUD_SNAPSHOT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Packed `(logical_width << 32) | logical_height` updated by the Present thread's canvas.
+static CANVAS_LOGICAL_SIZE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new((1280u64 << 32) | 720u64);
+
+fn hud_snapshot_lock() -> &'static Mutex<std::sync::Arc<InWorldHudSnapshot>> {
+    HUD_SNAPSHOT.get_or_init(|| Mutex::new(std::sync::Arc::new(InWorldHudSnapshot::default())))
+}
+
+fn publish_hud_snapshot(snapshot: InWorldHudSnapshot) -> u64 {
+    let arc = std::sync::Arc::new(snapshot);
+    let mut guard = hud_snapshot_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = arc;
+    HUD_SNAPSHOT_REV.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+fn latest_hud_snapshot() -> std::sync::Arc<InWorldHudSnapshot> {
+    let guard = hud_snapshot_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(&guard)
+}
+
+fn store_canvas_logical_size(width: u32, height: u32) {
+    let packed = (u64::from(width) << 32) | u64::from(height);
+    CANVAS_LOGICAL_SIZE.store(packed, Ordering::Release);
+}
+
+fn load_canvas_logical_size() -> (u32, u32) {
+    let packed = CANVAS_LOGICAL_SIZE.load(Ordering::Acquire);
+    ((packed >> 32) as u32, packed as u32)
+}
 
 fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
     OVERLAY_STATE.get_or_init(|| {
@@ -379,8 +673,6 @@ fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
         Mutex::new(SharedOverlayState {
             ui,
             input: InputTracker::default(),
-            canvas: OverlayCanvas::new(1280, 720),
-            hud: InWorldHudSnapshot::default(),
             pending_commands: Vec::new(),
             proton_bridge: bridge,
         })
@@ -398,23 +690,29 @@ fn now_unix_ms() -> u64 {
 /// render automatically through the native DX12 overlay.
 pub fn sync_proton_fallback_webview2(webview2_available: bool) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
-        let host_env = detect_host_runtime_env();
-        let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
-        if st.proton_bridge.mode() != desired {
-            st.proton_bridge = ProtonFallbackBridge::new(host_env, webview2_available);
-            if st.proton_bridge.is_proton_dx12_fallback() {
-                st.proton_bridge.set_banner(
-                    "proton_mode",
-                    "Proton Native DX12 NUI Fallback",
-                    "WebView2 absent — rendering NUI overlays via DX12",
-                    0x2F80_EDFF,
-                );
-            }
-            crate::diag_log::log(
-                "nui_proton_fallback",
-                &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+        update_webview_mode(&mut st.proton_bridge, webview2_available);
+    }
+}
+
+fn update_webview_mode(bridge: &mut ProtonFallbackBridge, webview2_available: bool) {
+    // The host is fixed at overlay creation. Re-probing ntdll here would
+    // enter the Windows loader on the script thread with the overlay locked.
+    let host_env = bridge.host_env();
+    let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
+    if bridge.mode() != desired {
+        *bridge = ProtonFallbackBridge::new(host_env, webview2_available);
+        if bridge.is_proton_dx12_fallback() {
+            bridge.set_banner(
+                "proton_mode",
+                "Proton Native DX12 NUI Fallback",
+                "WebView2 absent — rendering NUI overlays via DX12",
+                0x2F80_EDFF,
             );
         }
+        crate::diag_log::log(
+            "nui_proton_fallback",
+            &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+        );
     }
 }
 
@@ -431,21 +729,24 @@ pub fn proton_fallback_mode() -> FallbackRenderMode {
 /// native DX12 [`ProtonFallbackBridge::build_render_commands`] when `ProtonNativeDx12Fallback`
 /// is active.
 pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
+    snapshot.fps = MEASURED_FPS.load(Ordering::Relaxed);
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
         if st.proton_bridge.is_proton_dx12_fallback()
             && snapshot.proton_fallback_commands.is_empty()
         {
             snapshot.proton_fallback_commands =
                 st.proton_bridge.build_render_commands(now_unix_ms());
         }
-        st.hud = snapshot;
     }
+    let _ = publish_hud_snapshot(snapshot);
 }
 
 /// Transitions the standalone overlay into Loading state for `endpoint` / `server_name`
 /// (used by Quick-Play Hub / `AMERICASM_SERVER` auto-connect and programmatic connects).
 pub fn notify_begin_loading(endpoint: &str, server_name: &str) {
     if let Ok(mut st) = overlay_state_lock().lock() {
+        st.drain_messages();
         st.ui.begin_loading(endpoint, server_name);
         sync_overlay_ui_flags(&st.ui);
     }
@@ -503,6 +804,7 @@ pub fn notify_entered_world() {
 pub fn notify_disconnected(reason: Option<String>) {
     crate::process_audio::set_muted(true);
     if let Ok(mut st) = overlay_state_lock().lock() {
+        st.drain_messages();
         st.ui.return_to_browser(reason);
         sync_overlay_ui_flags(&st.ui);
     }
@@ -510,8 +812,23 @@ pub fn notify_disconnected(reason: Option<String>) {
 
 /// Shows the Flat Industrial **Reconnect / Back to Browser** card after an unexpected disconnect or server restart.
 pub fn notify_unexpected_disconnect(endpoint: String, server_name: String, reason: String) {
-    crate::process_audio::set_muted(true);
+    notify_unexpected_disconnect_with_audio(endpoint, server_name, reason, true);
+}
+
+/// Shows the Flat Industrial **Reconnect / Back to Browser** card, muting process audio only when
+/// `mute_audio` is `true` (so failed initial connects from the Startup Server Browser never mute
+/// Windows Volume Mixer before any world session has started — Issue #49 / SND-03).
+pub fn notify_unexpected_disconnect_with_audio(
+    endpoint: String,
+    server_name: String,
+    reason: String,
+    mute_audio: bool,
+) {
+    if mute_audio {
+        crate::process_audio::set_muted(true);
+    }
     if let Ok(mut st) = overlay_state_lock().lock() {
+        st.drain_messages();
         st.ui.show_disconnect_card(endpoint, server_name, reason);
         sync_overlay_ui_flags(&st.ui);
     }
@@ -524,6 +841,123 @@ pub fn configure_known_servers_path(path: &Path) {
     }
 }
 
+/// Configures `<data-mp>\` persistence for F04 HUD layouts (`hud_layouts.json`) and
+/// F01 Command Palette preferences (`command_palette.json`).
+pub fn configure_ui_storage_dir(data_mp_dir: &Path) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.configure_ui_storage_dir(data_mp_dir);
+    }
+}
+
+/// Binds F04 HUD layout profiles to the currently connected server key (or `None` on disconnect).
+pub fn set_active_server_key(server_key: Option<&str>) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.hud_layout.set_active_server(server_key);
+    }
+}
+
+fn enqueue_ui_bridge_cmd(cmd: PendingUiBridgeCmd) {
+    {
+        let mut queue = pending_messages();
+        if queue.ui_bridge_cmds.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.ui_bridge_cmds.pop_front();
+        }
+        queue.ui_bridge_cmds.push_back(cmd);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Toggles the native F01 Command Palette (e.g. from `/palette` or `am:palette:toggle`).
+pub fn toggle_command_palette() {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::ToggleCommandPalette);
+}
+
+/// Syncs client Lua `RegisterCommand` entries for `resource` into the live F01 Command Palette.
+pub fn sync_palette_resource_commands(
+    resource: &str,
+    commands: Vec<americasm_scripting::ScriptCommand>,
+) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::SyncPaletteResourceCommands {
+        resource: resource.to_owned(),
+        commands,
+    });
+}
+
+/// Removes stopped/restarted `resource`'s commands from the live F01 Command Palette and advances
+/// its generation so pinned stale selections fail closed.
+pub fn on_palette_resource_stopped(resource: &str) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::StopPaletteResource(resource.to_owned()));
+}
+
+/// Applies F01 `RegisterCommandMetadata` enrichment to an active resource command.
+pub fn apply_palette_command_metadata(
+    resource: &str,
+    command: &str,
+    patch: crate::command_palette::CommandMetadataPatch,
+) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::ApplyPaletteMetadata {
+        resource: resource.to_owned(),
+        command: command.to_owned(),
+        patch,
+    });
+}
+
+/// Opens, closes, or toggles the native F04 HUD Layout Editor (e.g. from `/hudedit`).
+pub fn set_hud_editor_open(explicit: Option<bool>) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::SetHudEditorOpen(explicit));
+}
+
+/// Returns `true` when the native F04 HUD Layout Editor is currently open.
+pub fn is_hud_editor_open() -> bool {
+    overlay_state_lock()
+        .lock()
+        .is_ok_and(|st| st.ui.hud_editor.is_open())
+}
+
+/// Returns a cloned snapshot of a live F01 Command Palette entry, if registered.
+pub fn palette_command_entry(
+    resource: &str,
+    command: &str,
+) -> Option<crate::command_palette::CommandEntry> {
+    overlay_state_lock()
+        .lock()
+        .ok()
+        .and_then(|st| st.ui.command_catalog.get(resource, command).cloned())
+}
+
+/// Registers manifest `[hud].widgets` declarations owned by `resource` into live F04 `hud_layout`.
+pub fn register_manifest_hud_widgets(
+    resource: &str,
+    widgets: &[americasm_resources::manifest::HudWidgetManifest],
+) {
+    if widgets.is_empty() {
+        return;
+    }
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::RegisterManifestHudWidgets {
+        resource: resource.to_owned(),
+        widgets: widgets.to_vec(),
+    });
+}
+
+/// Registers a dynamic Lua `RegisterHudWidget` spec into live F04 `hud_layout`.
+pub fn register_dynamic_hud_widget(spec: crate::hud_layout::HudWidgetSpec) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::RegisterDynamicHudWidget(spec));
+}
+
+/// Unregisters a dynamic Lua HUD widget by id from live F04 `hud_layout`.
+pub fn unregister_dynamic_hud_widget(id: &str) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::UnregisterDynamicHudWidget(id.to_owned()));
+}
+
+/// Unregisters all HUD widgets owned by stopped `resource` from live F04 `hud_layout`.
+pub fn unregister_resource_hud_widgets(resource: &str) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::UnregisterResourceHudWidgets(
+        resource.to_owned(),
+    ));
+}
+
 /// Appends a line to the `F8` client console log buffer.
 pub fn push_console_log(line: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
@@ -533,15 +967,12 @@ pub fn push_console_log(line: String) {
 
 /// Appends a chat line received from the server into the standalone overlay chat box.
 pub fn push_incoming_chat(line: String) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
-        if st.proton_bridge.is_proton_dx12_fallback() {
-            let (sender, msg) = line
-                .split_once(':')
-                .map_or(("Server", line.as_str()), |(s, m)| (s.trim(), m.trim()));
-            st.proton_bridge
-                .push_chat(sender, "global", msg, now_unix_ms());
+    if !line.is_empty() {
+        let mut queue = pending_messages();
+        if queue.chat.len() >= crate::overlay_ui::MAX_CHAT_HISTORY {
+            queue.chat.pop_front();
         }
-        st.ui.push_chat_line(line);
+        queue.chat.push_back(line);
     }
 }
 
@@ -594,17 +1025,137 @@ pub fn set_creator_character_rules(
 
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
-        if st.proton_bridge.is_proton_dx12_fallback() {
-            st.proton_bridge.push_toast(
-                NotificationSeverity::Info,
-                "Notification",
-                &text,
-                now_unix_ms(),
-                5_000,
-            );
+    push_notice(americasm_scripting::HudNotice::text(&text));
+}
+
+/// Records a notice already displayed on the game's native feed ticker into the F03 Session
+/// Notification Inbox without showing a duplicate overlay toast.
+pub fn record_native_notice_in_inbox(notice: americasm_scripting::HudNotice) {
+    if notice.is_empty() {
+        return;
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.inbox_notices.len() >= crate::overlay_ui::MAX_TOASTS * 4 {
+            queue.inbox_notices.pop_front();
         }
-        st.ui.push_toast(text);
+        queue.inbox_notices.push_back(notice);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Pushes a script notice (`Notify`, `NotifyPlayer`, `ShowNotification`) to the in-world HUD
+/// (never dropped under D3D12 `Present()` lock contention).
+pub fn push_notice(notice: americasm_scripting::HudNotice) {
+    if notice.is_empty() {
+        return;
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.toasts.len() >= crate::overlay_ui::MAX_TOASTS {
+            queue.toasts.pop_front();
+        }
+        queue.toasts.push_back(notice);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Queues a validated F03 Notification Center scripting command for delivery to the overlay UI
+/// (never dropped under D3D12 `Present()` lock contention).
+pub fn apply_notification_command(cmd: crate::notification_center::ScriptNotificationCommand) {
+    {
+        let mut queue = pending_messages();
+        if queue.notification_commands.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.notification_commands.pop_front();
+        }
+        queue.notification_commands.push_back(cmd);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Queues a validated F07 Streamer Mode scripting command for delivery to the overlay UI
+/// (never dropped under D3D12 `Present()` lock contention; enabling takes effect fail-closed at once).
+pub fn apply_streamer_command(cmd: crate::streamer_mode::StreamerScriptCommand) {
+    if matches!(cmd, crate::streamer_mode::StreamerScriptCommand::SetEnabled(true)) {
+        STREAMER_MODE_ENABLED.store(true, Ordering::Release);
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.streamer_commands.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.streamer_commands.pop_front();
+        }
+        queue.streamer_commands.push_back(cmd);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Registers a resource's `[nui].privacy` class with the single-owner F07 Streamer Mode controller
+/// and the uncontended NUI privacy lookup table.
+pub fn register_nui_resource_privacy(
+    resource: &str,
+    class: americasm_resources::manifest::NuiPrivacyClass,
+) {
+    let key = resource.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    {
+        let mut map = nui_privacy_map();
+        if map.len() < crate::streamer_mode::MAX_SENSITIVE_UI_REGISTRATIONS
+            || map.contains_key(&key)
+        {
+            map.insert(key.clone(), class);
+        }
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.nui_privacy_updates.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.nui_privacy_updates.pop_front();
+        }
+        queue.nui_privacy_updates.push_back((key, class));
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Returns `true` if F07 Streamer Mode is currently active.
+///
+/// Lock-free atomic mirror so D3D12 `Present()` lock contention never fails open.
+pub fn is_streamer_mode_enabled() -> bool {
+    let _ = overlay_state_lock();
+    STREAMER_MODE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `resource`'s normal WebView2/NUI frame should be hidden under active
+/// F07 Streamer Mode (hiding `Sensitive` and, by default, `Unclassified` NUI frames).
+///
+/// Reads lock-free atomics and an uncontended privacy map so D3D12 `Present()` lock contention
+/// never fails open or exposes sensitive/unclassified NUI frames on stream.
+pub fn should_hide_nui_resource(resource: &str) -> bool {
+    let _ = overlay_state_lock();
+    if !STREAMER_MODE_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    let key = resource.trim().to_ascii_lowercase();
+    let class = nui_privacy_map()
+        .get(&key)
+        .copied()
+        .unwrap_or(americasm_resources::manifest::NuiPrivacyClass::Unclassified);
+    match class {
+        americasm_resources::manifest::NuiPrivacyClass::Safe => false,
+        americasm_resources::manifest::NuiPrivacyClass::Sensitive => true,
+        americasm_resources::manifest::NuiPrivacyClass::Unclassified => {
+            STREAMER_HIDE_UNCLASSIFIED_NUI.load(Ordering::Acquire)
+        }
     }
 }
 
@@ -697,7 +1248,7 @@ pub fn handle_live_wndproc_message(
         }
         return is_discrete_input && is_overlay_capturing_input();
     };
-    let canvas_size = (st.canvas.width, st.canvas.height);
+    let canvas_size = load_canvas_logical_size();
     let nui_gate = NuiInputGate {
         has_focus: NUI_HAS_FOCUS.load(Ordering::Acquire),
         has_cursor: NUI_HAS_CURSOR.load(Ordering::Acquire),
@@ -738,6 +1289,7 @@ pub fn handle_live_wndproc_message(
 
 struct OverlayHooks {
     _present: EntryDetour,
+    _present1: Option<EntryDetour>,
     _resize_buffers: EntryDetour,
     _execute_cmd_lists: EntryDetour,
 }
@@ -802,23 +1354,27 @@ mod d3d12_backend {
     };
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, IsWindow, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Interface, PCSTR, PCWSTR};
 
     use super::{
-        OVERLAY_HLSL, SharedOverlayState, ensure_wndproc_hooked, is_host_ui_active,
+        OVERLAY_HLSL, OverlayCanvas, ensure_wndproc_hooked, is_host_ui_active,
         overlay_state_lock, sync_cursor_visibility,
     };
 
-    const VTABLE_SWAPCHAIN_PRESENT: usize = 8;
+    pub(super) const VTABLE_SWAPCHAIN_PRESENT: usize = 8;
     const VTABLE_SWAPCHAIN_RESIZE_BUFFERS: usize = 13;
+    /// `IDXGISwapChain1::Present1` COM vtable slot (IUnknown 0..2, IDXGIObject 3..6,
+    /// IDXGIDeviceSubObject 7, IDXGISwapChain 8..17, IDXGISwapChain1 18..21, Present1 = 22).
+    pub(super) const VTABLE_SWAPCHAIN1_PRESENT1: usize = 22;
     const VTABLE_CMDQUEUE_EXECUTE: usize = 10;
 
     /// Resolved D3D12 / DXGI vtable method addresses obtained via temporary dummy swapchain.
     #[derive(Copy, Clone, Debug)]
     pub struct ResolvedD3d12Vtable {
         pub present: usize,
+        pub present1: Option<usize>,
         pub resize_buffers: usize,
         pub execute_command_lists: usize,
     }
@@ -875,12 +1431,19 @@ mod d3d12_backend {
                     .ok()?;
                 let sc: IDXGISwapChain = sc1.cast().ok()?;
 
+                let sc1_vtable = *(sc1.as_raw() as *const *const usize);
                 let sc_vtable = *(sc.as_raw() as *const *const usize);
                 let q_vtable = *(queue.as_raw() as *const *const usize);
                 if sc_vtable.is_null() || q_vtable.is_null() {
                     return None;
                 }
                 let present = *sc_vtable.add(VTABLE_SWAPCHAIN_PRESENT);
+                let present1 = if !sc1_vtable.is_null() {
+                    let addr = *sc1_vtable.add(VTABLE_SWAPCHAIN1_PRESENT1);
+                    (addr != 0 && addr != present).then_some(addr)
+                } else {
+                    None
+                };
                 let resize_buffers = *sc_vtable.add(VTABLE_SWAPCHAIN_RESIZE_BUFFERS);
                 let execute_command_lists = *q_vtable.add(VTABLE_CMDQUEUE_EXECUTE);
                 if present == 0 || resize_buffers == 0 || execute_command_lists == 0 {
@@ -888,6 +1451,7 @@ mod d3d12_backend {
                 }
                 Some(ResolvedD3d12Vtable {
                     present,
+                    present1,
                     resize_buffers,
                     execute_command_lists,
                 })
@@ -898,15 +1462,34 @@ mod d3d12_backend {
         }
     }
 
+    struct RetiredOverlayBatch {
+        _overlay_tex: Option<ID3D12Resource>,
+        upload_bufs: Vec<ID3D12Resource>,
+        upload_mapped: Vec<*mut u8>,
+        _srv_heap: Option<ID3D12DescriptorHeap>,
+    }
+
+    impl Drop for RetiredOverlayBatch {
+        fn drop(&mut self) {
+            for (up, mapped) in self.upload_bufs.iter().zip(self.upload_mapped.iter_mut()) {
+                if !mapped.is_null() {
+                    // SAFETY: `RetiredOverlayBatch` is only dropped after GPU fence completion
+                    // or confirmed device loss, so unmapping its upload buffers is safe.
+                    unsafe { up.Unmap(0, None) };
+                    *mapped = ptr::null_mut();
+                }
+            }
+        }
+    }
+
     struct GpuCompositor {
         device_raw: usize,
         device: ID3D12Device,
         cmd_allocs: Vec<ID3D12CommandAllocator>,
-        frame_fence_values: Vec<u64>,
+        slots: super::GpuSlotTracker<RetiredOverlayBatch>,
         last_inworld_upload_at: Option<std::time::Instant>,
         cmd_list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
-        fence_value: u64,
         fence_event: HANDLE,
         root_sig: ID3D12RootSignature,
         pso: ID3D12PipelineState,
@@ -922,9 +1505,6 @@ mod d3d12_backend {
         tex_height: u32,
         upload_row_pitch: u32,
         tex_in_srv_state: bool,
-        /// A command list was executed but its fence signal failed, so nothing tells us when
-        /// the GPU is done with it. No new work is submitted until a later signal covers it.
-        unsignaled_submit: bool,
     }
 
     // SAFETY: `GpuCompositor` is synchronized strictly behind `RENDERER` mutex.
@@ -932,21 +1512,25 @@ mod d3d12_backend {
 
     impl Drop for GpuCompositor {
         fn drop(&mut self) {
-            // SAFETY: wait for any in-flight GPU work before unmapping/releasing resources.
-            let idle = !self.unsignaled_submit
-                && (self.fence_value == 0
-                    || unsafe {
-                        wait_for_fence_value(&self.fence, self.fence_event, self.fence_value)
-                    });
+            // Shutdown path (handled separately from normal nonblocking Present): wait boundedly
+            // unless device loss is already confirmed.
+            let device_removed = unsafe { self.device.GetDeviceRemovedReason().is_err() };
+            let last_fence = self.slots.last_submitted_fence();
+            let idle = device_removed
+                || (!self.slots.unsignaled_submit()
+                    && (last_fence == 0
+                        || unsafe {
+                            wait_for_fence_value(&self.fence, self.fence_event, last_fence)
+                        }));
             if !idle {
-                // The GPU may still read our upload buffers and texture, and record from our
-                // allocators. Releasing them now is a use-after-free on the GPU; a one-off leak
-                // of a stalled compositor is the safe trade. Backbuffers are also owned by the
-                // swapchain, so dropping our references to them is fine.
+                // The GPU may still read our active or retired upload buffers/textures and record
+                // from our allocators. Releasing them now is a use-after-free on the GPU; a
+                // one-off leak of a stalled compositor is the safe trade.
                 crate::diag_log::log(
                     "overlay_gpu_drop",
                     "GPU did not finish our last frame: leaking overlay buffers instead of freeing them",
                 );
+                self.slots.forget_retired();
                 std::mem::forget(std::mem::take(&mut self.upload_bufs));
                 std::mem::forget(self.overlay_tex.take());
                 std::mem::forget(std::mem::take(&mut self.cmd_allocs));
@@ -962,6 +1546,7 @@ mod d3d12_backend {
                 // The event may still be signalled by the driver later: keep the handle open.
                 return;
             }
+            let _ = self.slots.reap_retired(u64::MAX, true);
             for (up, mapped) in self.upload_bufs.iter().zip(self.upload_mapped.iter_mut()) {
                 if !mapped.is_null() {
                     // SAFETY: matching Unmap for mapped per-backbuffer upload buffer before release.
@@ -983,7 +1568,6 @@ mod d3d12_backend {
         }
     }
 
-    #[derive(Default)]
     struct RendererSlot {
         /// DIRECT queues the game submitted on (device raw, queue) while the present queue is unknown.
         candidate_queues: Vec<(usize, ID3D12CommandQueue)>,
@@ -992,9 +1576,29 @@ mod d3d12_backend {
         unresolved_presents: u32,
         /// Device last seen removed (TDR), so the reason is logged once.
         lost_device_raw: usize,
+        /// Swapchain + window identity bound to the compositor (U05).
+        swapchain_binding: super::SwapchainBindingTracker,
+        /// Present-thread-owned software canvas so 4K CPU upload copies never hold `OVERLAY_STATE` (U07).
+        render_canvas: OverlayCanvas,
         compositor: Option<GpuCompositor>,
         fps_window_start: Option<std::time::Instant>,
         fps_frames: u32,
+    }
+
+    impl Default for RendererSlot {
+        fn default() -> Self {
+            Self {
+                candidate_queues: Vec::new(),
+                present_queue: None,
+                unresolved_presents: 0,
+                lost_device_raw: 0,
+                swapchain_binding: super::SwapchainBindingTracker::default(),
+                render_canvas: OverlayCanvas::new(1280, 720),
+                compositor: None,
+                fps_window_start: None,
+                fps_frames: 0,
+            }
+        }
     }
 
     // SAFETY: `RendererSlot` is synchronized strictly behind `RENDERER` mutex.
@@ -1006,16 +1610,86 @@ mod d3d12_backend {
     static PRESENT_QUEUE_KNOWN: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Most recent confirmed `D3D12_COMMAND_LIST_TYPE_DIRECT` queue that executed a command list
+    /// on any thread while the present queue is still being resolved. Used as a fallback when a
+    /// multi-queue host (e.g. `larp-amd` FSR3) calls `Present`/`Present1` from a dedicated present
+    /// thread that never submits command lists itself (`LAST_SUBMIT_QUEUE == 0`).
+    static LAST_GLOBAL_DIRECT_QUEUE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(super) enum PresentEntryKind {
+        Present,
+        Present1,
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    struct LastPresentFrame {
+        entry: PresentEntryKind,
+        swapchain_raw: usize,
+        bb_idx: u32,
+        stack_addr: usize,
+        at: std::time::Instant,
+    }
+
+    const PRESENT_DELEGATION_WINDOW: std::time::Duration = std::time::Duration::from_millis(5);
+
     thread_local! {
         /// Last queue this thread submitted on. Fallback only: games usually submit the frame's
         /// final work on the present queue from the presenting thread.
         static LAST_SUBMIT_QUEUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Re-entrancy guard preventing nested compositing while `on_present_entry` is running.
+        static IN_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Tracks the most recent outer `Present`/`Present1` entry on this thread so pre-entry
+        /// `EntryDetour` hooks do not double-composite when `Present` delegates to `Present1`
+        /// (or vice versa) on the same swapchain and backbuffer before the flip completes.
+        static LAST_PRESENT_FRAME: std::cell::Cell<Option<LastPresentFrame>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) struct PresentReentrancyGuard;
+
+    impl Drop for PresentReentrancyGuard {
+        fn drop(&mut self) {
+            IN_PRESENT.with(|c| c.set(false));
+        }
+    }
+
+    pub(super) fn try_enter_present_guard() -> Option<PresentReentrancyGuard> {
+        IN_PRESENT.with(|c| {
+            if c.get() {
+                None
+            } else {
+                c.set(true);
+                Some(PresentReentrancyGuard)
+            }
+        })
+    }
+
+    pub(super) fn is_delegated_present_call(
+        prev: Option<(PresentEntryKind, usize, u32, usize, std::time::Instant)>,
+        entry: PresentEntryKind,
+        swapchain_raw: usize,
+        bb_idx: u32,
+        stack_addr: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some((prev_entry, prev_sc, prev_bb, prev_stack, prev_at)) = prev else {
+            return false;
+        };
+        prev_entry != entry
+            && prev_sc == swapchain_raw
+            && prev_bb == bb_idx
+            && stack_addr <= prev_stack
+            && now.saturating_duration_since(prev_at) < PRESENT_DELEGATION_WINDOW
     }
 
     /// Bytes of the DXGI swapchain object searched for the D3D12 queue it presents on. DXGI
-    /// keeps that pointer inside the object (0x140 on Windows 11 26300, other builds use other
-    /// offsets) and no API returns it: `GetDevice` refuses `ID3D12CommandQueue`.
-    const SWAPCHAIN_QUEUE_SCAN_BYTES: usize = 0x300;
+    /// keeps that pointer inside the object (0x140 on Windows 11 26300, deeper offsets on
+    /// wrapped/frame-gen swapchains like FSR3) and no API returns it: `GetDevice` refuses
+    /// `ID3D12CommandQueue`.
+    pub(super) const SWAPCHAIN_QUEUE_SCAN_BYTES: usize = 0x600;
+    const SWAPCHAIN_QUEUE_SCAN_MIN_BYTES: usize = 0x300;
     /// Distinct DIRECT queues remembered while looking for the present queue.
     const MAX_CANDIDATE_QUEUES: usize = 8;
     /// Presents to wait for a swapchain match before falling back to a heuristic.
@@ -1033,26 +1707,60 @@ mod d3d12_backend {
         slot.candidate_queues.clear();
         slot.unresolved_presents = 0;
         PRESENT_QUEUE_KNOWN.store(false, std::sync::atomic::Ordering::Release);
+        LAST_GLOBAL_DIRECT_QUEUE.store(0, std::sync::atomic::Ordering::Release);
     }
 
     pub fn shutdown_gpu_resources() {
+        super::clear_overlay_frame_rendered();
         if let Ok(mut slot) = renderer_lock().lock() {
             slot.compositor = None;
+            slot.swapchain_binding.clear();
             forget_present_queue(&mut slot);
         }
     }
 
     /// True when the DXGI swapchain object at `swapchain_raw` holds the pointer `queue_raw`.
     unsafe fn swapchain_holds_queue(swapchain_raw: usize, queue_raw: usize) -> bool {
-        if queue_raw == 0
-            || !crate::discovery::is_readable_range(swapchain_raw, SWAPCHAIN_QUEUE_SCAN_BYTES)
-        {
+        if queue_raw == 0 || swapchain_raw == 0 {
             return false;
         }
+        let scan_bytes =
+            if crate::discovery::is_readable_range(swapchain_raw, SWAPCHAIN_QUEUE_SCAN_BYTES) {
+                SWAPCHAIN_QUEUE_SCAN_BYTES
+            } else if crate::discovery::is_readable_range(
+                swapchain_raw,
+                SWAPCHAIN_QUEUE_SCAN_MIN_BYTES,
+            ) {
+                SWAPCHAIN_QUEUE_SCAN_MIN_BYTES
+            } else {
+                return false;
+            };
         let words = swapchain_raw as *const usize;
-        // SAFETY: the whole scanned range was just checked committed and readable.
-        (0..SWAPCHAIN_QUEUE_SCAN_BYTES / 8)
+        // SAFETY: the whole `scan_bytes` range was just checked committed and readable.
+        (0..scan_bytes / std::mem::size_of::<usize>())
             .any(|i| unsafe { ptr::read_volatile(words.add(i)) } == queue_raw)
+    }
+
+    /// Pure fallback queue selection once `PRESENT_QUEUE_FALLBACK_AFTER` frames pass without a
+    /// direct swapchain-object pointer match.
+    pub(super) fn select_fallback_present_queue(
+        candidates: &[usize],
+        thread_last: usize,
+        global_last: usize,
+    ) -> Option<(usize, &'static str)> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return Some((candidates[0], "only_direct_queue"));
+        }
+        if thread_last != 0 && candidates.contains(&thread_last) {
+            return Some((thread_last, "presenting_thread"));
+        }
+        if global_last != 0 && candidates.contains(&global_last) {
+            return Some((global_last, "last_global_direct_queue"));
+        }
+        None
     }
 
     /// Finds the queue `swapchain_raw` presents on among the DIRECT queues the game submitted
@@ -1094,15 +1802,17 @@ mod d3d12_backend {
             if slot.unresolved_presents < PRESENT_QUEUE_FALLBACK_AFTER {
                 return None;
             }
-            if candidates.len() == 1 {
-                method = "only_direct_queue";
-                found = candidates.first().cloned();
-            } else {
-                method = "presenting_thread";
-                let last = LAST_SUBMIT_QUEUE.with(std::cell::Cell::get);
+            let candidate_raws: Vec<usize> =
+                candidates.iter().map(|q| q.as_raw() as usize).collect();
+            let thread_last = LAST_SUBMIT_QUEUE.with(std::cell::Cell::get);
+            let global_last = LAST_GLOBAL_DIRECT_QUEUE.load(std::sync::atomic::Ordering::Acquire);
+            if let Some((picked_raw, picked_method)) =
+                select_fallback_present_queue(&candidate_raws, thread_last, global_last)
+            {
+                method = picked_method;
                 found = candidates
                     .iter()
-                    .find(|q| q.as_raw() as usize == last)
+                    .find(|q| q.as_raw() as usize == picked_raw)
                     .cloned();
             }
             if found.is_none() {
@@ -1148,13 +1858,20 @@ mod d3d12_backend {
         let Ok(mut slot) = renderer_lock().try_lock() else {
             return;
         };
-        if slot.present_queue.is_some()
-            || slot.candidate_queues.len() >= MAX_CANDIDATE_QUEUES
-            || slot
-                .candidate_queues
-                .iter()
-                .any(|(_, q)| q.as_raw() as usize == queue_raw)
+        if slot.present_queue.is_some() {
+            return;
+        }
+        if slot
+            .candidate_queues
+            .iter()
+            .any(|(_, q)| q.as_raw() as usize == queue_raw)
         {
+            // Already confirmed as a DIRECT queue: keep the global fallback pointing at the most
+            // recently active DIRECT queue for dedicated-present-thread hosts (M3-35-01).
+            LAST_GLOBAL_DIRECT_QUEUE.store(queue_raw, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if slot.candidate_queues.len() >= MAX_CANDIDATE_QUEUES {
             return;
         }
         // SAFETY: `queue_raw` is the live `this` pointer (`ID3D12CommandQueue*`) from `ExecuteCommandLists`.
@@ -1175,64 +1892,98 @@ mod d3d12_backend {
             };
             slot.candidate_queues
                 .push((dev.as_raw() as usize, q_ref.clone()));
+            LAST_GLOBAL_DIRECT_QUEUE.store(queue_raw, std::sync::atomic::Ordering::Release);
         }
     }
 
-    pub fn on_resize_buffers() {
-        if let Ok(mut slot) = renderer_lock().lock()
-            && let Some(ref mut comp) = slot.compositor
-        {
-            // SAFETY: drain in-flight overlay command lists before releasing swapchain backbuffers.
-            let idle = !comp.unsignaled_submit
-                && unsafe { wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value) };
-            if !idle {
-                // `ResizeBuffers` needs every backbuffer reference gone, so they are released
-                // anyway: the swapchain owns them and the game drains its queue (which is also our
-                // queue) before resizing. Our upload buffers stay alive with the compositor.
-                crate::diag_log::log(
-                    "overlay_gpu_resize",
-                    "GPU had not finished our last frame when the swapchain resized",
-                );
+    pub fn on_resize_buffers(swapchain_raw: usize) {
+        if let Ok(mut slot) = renderer_lock().lock() {
+            // Ignore unrelated secondary swapchain resizes (U05).
+            if swapchain_raw != 0 && !slot.swapchain_binding.should_handle_resize(swapchain_raw) {
+                return;
             }
-            comp.backbuffers.clear();
-            comp.frame_fence_values.fill(0);
-            comp.last_inworld_upload_at = None;
+            if let Some(ref mut comp) = slot.compositor {
+                // Nonblocking resize check: backbuffers must always be released for `ResizeBuffers`,
+                // while any in-flight command allocators / upload buffers keep their fence tracking
+                // until GPU completion or confirmed device loss (never zeroed early!).
+                let device_removed = unsafe { comp.device.GetDeviceRemovedReason().is_err() };
+                let completed = unsafe { comp.fence.GetCompletedValue() };
+                let idle = comp.slots.on_resize(completed, device_removed);
+                if !idle {
+                    crate::diag_log::log(
+                        "overlay_gpu_resize",
+                        "GPU still in flight on swapchain resize: preserving slot fences and retiring old uploads until completion",
+                    );
+                }
+                comp.backbuffers.clear();
+                comp.last_inworld_upload_at = None;
+            }
         }
     }
 
-    pub fn on_present(swapchain_raw: usize) {
+    pub(super) fn on_present_entry(
+        swapchain_raw: usize,
+        entry: PresentEntryKind,
+        stack_addr: usize,
+    ) -> bool {
+        let Some(_reentrancy) = try_enter_present_guard() else {
+            return false;
+        };
         if swapchain_raw == 0 || is_host_ui_active() || crate::runtime::is_detaching() {
-            return;
+            return true;
         }
         let Ok(mut slot) = renderer_lock().try_lock() else {
-            return;
+            return true;
         };
-        // SAFETY: `swapchain_raw` is the live `this` pointer (`IDXGISwapChain*`) from `Present`.
+        // SAFETY: `swapchain_raw` is the live `this` pointer (`IDXGISwapChain*`/`IDXGISwapChain1*`)
+        // from `Present` or `Present1` (single-inheritance COM layout at offset 0).
         unsafe {
             let raw_ptr = swapchain_raw as *mut c_void;
             let Some(sc_base) = IDXGISwapChain::from_raw_borrowed(&raw_ptr) else {
-                return;
+                return true;
             };
             let Ok(sc3): Result<IDXGISwapChain3, _> = sc_base.cast() else {
-                return;
+                return true;
             };
             let Ok(desc) = sc3.GetDesc1() else {
-                return;
+                return true;
             };
             if desc.Width == 0 || desc.Height == 0 {
-                return;
+                return true;
             }
+            let bb_idx_u32 = sc3.GetCurrentBackBufferIndex();
+            let now_present = std::time::Instant::now();
+            let prev_frame = LAST_PRESENT_FRAME.with(std::cell::Cell::get);
+            if is_delegated_present_call(
+                prev_frame.map(|f| (f.entry, f.swapchain_raw, f.bb_idx, f.stack_addr, f.at)),
+                entry,
+                swapchain_raw,
+                bb_idx_u32,
+                stack_addr,
+                now_present,
+            ) {
+                LAST_PRESENT_FRAME.with(|c| c.set(None));
+                return false;
+            }
+            LAST_PRESENT_FRAME.with(|c| {
+                c.set(Some(LastPresentFrame {
+                    entry,
+                    swapchain_raw,
+                    bb_idx: bb_idx_u32,
+                    stack_addr,
+                    at: now_present,
+                }))
+            });
             let Ok(full_desc) = sc3.GetDesc() else {
-                return;
+                return true;
             };
             let hwnd_val = full_desc.OutputWindow.0 as isize;
-            if hwnd_val != 0 {
-                super::CAPTURED_GAME_HWND.store(hwnd_val, std::sync::atomic::Ordering::Release);
-                let _ = ensure_wndproc_hooked(hwnd_val);
+            if hwnd_val == 0 {
+                return true;
             }
 
             let Ok(device): Result<ID3D12Device, _> = sc3.GetDevice() else {
-                return;
+                return true;
             };
             let dev_raw = device.as_raw() as usize;
             // After a GPU reset (TDR) the device is gone: record why once and stop drawing.
@@ -1244,12 +1995,40 @@ mod d3d12_backend {
                         &format!("reason=0x{:08X} overlay=stopped", e.code().0 as u32),
                     );
                 }
+                super::clear_overlay_frame_rendered();
+                super::MEASURED_FPS.store(0, std::sync::atomic::Ordering::Relaxed);
                 slot.compositor = None;
+                slot.swapchain_binding.clear();
                 forget_present_queue(&mut slot);
-                return;
+                return true;
             }
+
+            // Bind compositor strictly to the game's swapchain and window (U05).
+            // Secondary equal-format swapchains on other live windows are ignored completely;
+            // recreating the main swapchain on the same window invalidates retained resources.
+            let chain_id = super::SwapchainIdentity {
+                swapchain_raw,
+                hwnd: hwnd_val,
+                device_raw: dev_raw,
+                rtv_format: desc.Format.0 as u32,
+                buffer_count: desc.BufferCount,
+            };
+            let chain_action = slot
+                .swapchain_binding
+                .on_present(chain_id, |prev_hwnd| {
+                    IsWindow(Some(windows::Win32::Foundation::HWND(
+                        prev_hwnd as *mut c_void,
+                    )))
+                    .as_bool()
+                });
+            if chain_action == super::PresentChainAction::IgnoreSecondary {
+                return true;
+            }
+            super::CAPTURED_GAME_HWND.store(hwnd_val, std::sync::atomic::Ordering::Release);
+            let _ = ensure_wndproc_hooked(hwnd_val);
+
             let Some(queue) = resolve_present_queue(&mut slot, swapchain_raw, dev_raw) else {
-                return;
+                return true;
             };
 
             // Measure smoothed D3D12 Present() FPS for `F8 netgraph`.
@@ -1272,21 +2051,27 @@ mod d3d12_backend {
 
             // Ensure compositor, backbuffer RTVs, and overlay texture are initialized first so we
             // know whether an initial GPU upload is required before checking the UI fingerprint.
-            let need_init = slot
-                .compositor
-                .as_ref()
-                .is_none_or(|c| c.device_raw != dev_raw || c.rtv_format != desc.Format);
+            let need_init = chain_action == super::PresentChainAction::RebuildCompositor
+                || slot
+                    .compositor
+                    .as_ref()
+                    .is_none_or(|c| c.device_raw != dev_raw || c.rtv_format != desc.Format);
             if need_init {
                 slot.compositor =
                     create_compositor(&device, dev_raw, desc.Format, desc.BufferCount);
             }
-            let Some(ref mut comp) = slot.compositor else {
-                return;
+            let RendererSlot {
+                compositor,
+                render_canvas,
+                ..
+            } = &mut *slot;
+            let Some(ref mut comp) = *compositor else {
+                return true;
             };
             if comp.backbuffers.len() != desc.BufferCount as usize
                 && !rebuild_backbuffer_rtvs(comp, &sc3, desc.BufferCount)
             {
-                return;
+                return true;
             }
             let upload_slots = comp.cmd_allocs.len().max(2);
             if (comp.tex_width != desc.Width
@@ -1295,41 +2080,54 @@ mod d3d12_backend {
                 || comp.upload_bufs.len() < upload_slots)
                 && !rebuild_overlay_texture(comp, desc.Width, desc.Height, upload_slots)
             {
-                return;
+                return true;
             }
 
-            let bb_idx = sc3.GetCurrentBackBufferIndex() as usize;
+            let bb_idx = bb_idx_u32 as usize;
             if bb_idx >= comp.backbuffers.len()
                 || bb_idx >= comp.cmd_allocs.len()
-                || bb_idx >= comp.frame_fence_values.len()
+                || comp.slots.slot_fence(bb_idx).is_none()
                 || bb_idx >= comp.upload_bufs.len()
                 || bb_idx >= comp.upload_mapped.len()
             {
-                return;
+                return true;
             }
             let upload_ptr = comp.upload_mapped[bb_idx];
             if upload_ptr.is_null() {
-                return;
+                return true;
             }
 
-            // Wait ONLY if this specific backbuffer slot (2-3 frames old) is still in flight on GPU.
-            // Because each backbuffer owns its own upload buffer, we NEVER stall on the previous frame!
-            if comp.unsignaled_submit {
-                // An earlier frame's signal failed. A new signal on the same queue comes after
-                // that frame, so once it is in, every slot may wait on it; until then, submit
-                // nothing that could reuse memory the GPU still reads.
-                comp.fence_value = comp.fence_value.wrapping_add(1).max(1);
-                if queue.Signal(&comp.fence, comp.fence_value).is_err() {
-                    return;
+            // Nonblocking per-backbuffer slot check (U06): NEVER stall `Present()` on a 5-second
+            // fence wait! Reap retired uploads whose fences have completed, recover any failed
+            // prior signal, and immediately skip occupied slots until the GPU finishes them.
+            let completed_fence = comp.fence.GetCompletedValue();
+            match comp
+                .slots
+                .poll_slot_nonblocking(bb_idx, completed_fence, false)
+            {
+                super::SlotPollDecision::Ready => {}
+                super::SlotPollDecision::NeedsSignalRecovery => {
+                    let recovery_fence = comp.slots.next_fence_value();
+                    if queue.Signal(&comp.fence, recovery_fence).is_err() {
+                        return true;
+                    }
+                    comp.slots.record_signal_recovered(recovery_fence);
+                    crate::diag_log::log(
+                        "overlay_gpu_signal",
+                        "recovered after a failed fence signal",
+                    );
+                    if comp.slots.poll_slot_nonblocking(
+                        bb_idx,
+                        comp.fence.GetCompletedValue(),
+                        false,
+                    ) != super::SlotPollDecision::Ready
+                    {
+                        return true;
+                    }
                 }
-                comp.frame_fence_values.fill(comp.fence_value);
-                comp.unsignaled_submit = false;
-                crate::diag_log::log("overlay_gpu_signal", "recovered after a failed fence signal");
-            }
-            let pending_fence = comp.frame_fence_values[bb_idx];
-            if !wait_for_fence_value(&comp.fence, comp.fence_event, pending_fence) {
-                // Still on the GPU: skip this frame rather than reuse its upload/allocator.
-                return;
+                super::SlotPollDecision::BusySkip | super::SlotPollDecision::InvalidSlot => {
+                    return true;
+                }
             }
 
             let need_initial_upload = !comp.tex_in_srv_state;
@@ -1338,116 +2136,120 @@ mod d3d12_backend {
                 .and_then(|m| m.try_lock().ok().and_then(|g| *g))
                 .and_then(|(base, w3d)| super::read_live_camera_snapshot(base, &w3d, true));
 
-            // Render Design #2 software canvas ONLY when the UI dirty-fingerprint changed
-            // (or on initial/post-resize upload), skipping BOTH CPU rasterization AND the
-            // GPU upload completely on idle frames. A changed frame copies and uploads only the
-            // rectangle that changed, and the GPU blends only the rectangle that holds pixels.
-            let (width, height, want_cursor, upload_rect, content_rect) = {
+            // Acquire the latest immutable HUD snapshot (O(1) Arc clone) and resize the
+            // Present-thread-owned canvas BEFORE taking `overlay_state_lock()` (U07).
+            let hud_arc = super::latest_hud_snapshot();
+            let measured_fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
+            let full_upload = overlay_full_upload_fallback();
+            let prev_phys = (render_canvas.phys_width, render_canvas.phys_height);
+            render_canvas.resize_physical(desc.Width, desc.Height);
+            if prev_phys != (render_canvas.phys_width, render_canvas.phys_height) {
+                super::store_canvas_logical_size(render_canvas.width, render_canvas.height);
+                crate::diag_log::log(
+                    "swapchain_ready",
+                    &format!(
+                        "physical={}x{} logical={}x{} dpi_scale={:.2}",
+                        render_canvas.phys_width,
+                        render_canvas.phys_height,
+                        render_canvas.width,
+                        render_canvas.height,
+                        render_canvas.dpi_scale
+                    ),
+                );
+            }
+            render_canvas.set_always_full_clear(full_upload);
+            if need_initial_upload {
+                // A new texture holds nothing yet: its first upload carries the whole canvas.
+                render_canvas.mark_all_pending();
+            }
+
+            // Render Design #2 software canvas ONLY when eligible and the UI dirty-fingerprint
+            // changed; check eligibility BEFORE cloning any HUD text/arrays, and keep CPU-to-GPU
+            // upload copies completely OUTSIDE `overlay_state_lock()` (U07).
+            let (want_cursor, is_inworld) = {
                 let Ok(mut st) = overlay_state_lock().try_lock() else {
-                    return;
+                    return true;
                 };
+                st.drain_messages();
                 st.ui.poll_directory_results();
-                let mut hud = st.hud.clone();
-                hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
-                if let Some(cam) = live_cam {
-                    hud.camera = Some(cam);
-                }
-                let SharedOverlayState { ui, canvas, .. } = &mut *st;
-                let prev_phys = (canvas.phys_width, canvas.phys_height);
-                canvas.resize_physical(desc.Width, desc.Height);
-                if prev_phys != (canvas.phys_width, canvas.phys_height) {
-                    crate::diag_log::log(
-                        "swapchain_ready",
-                        &format!(
-                            "physical={}x{} logical={}x{} dpi_scale={:.2}",
-                            canvas.phys_width,
-                            canvas.phys_height,
-                            canvas.width,
-                            canvas.height,
-                            canvas.dpi_scale
-                        ),
-                    );
-                }
-                // Cap passive InWorld HUD 4K re-rasterization to 20 Hz (50 ms) while keeping all
-                // interactive screens (Browser, Loading, Creator, Chat, F8, Scoreboard) and any
-                // world-anchored marker / prompt / nametag in range at full native framerate.
+                let ui = &mut st.ui;
                 let passive_inworld_throttled = !need_initial_upload
                     && ui.screen == crate::overlay_ui::OverlayScreen::InWorld
                     && !ui.captures_input()
                     && !ui.scoreboard_open
-                    && !crate::overlay_ui::world_3d_overlay_in_range(&hud)
+                    && !crate::overlay_ui::world_3d_overlay_in_range(&hud_arc)
                     && comp
                         .last_inworld_upload_at
                         .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50));
-                let full_upload = overlay_full_upload_fallback();
-                canvas.set_always_full_clear(full_upload);
-                if need_initial_upload {
-                    // A new texture holds nothing yet: its first upload carries the whole canvas.
-                    canvas.mark_all_pending();
-                }
-                let dirty = if passive_inworld_throttled {
-                    false
-                } else {
+                let dirty = if let Some(render_hud) = super::select_render_hud(
+                    &hud_arc,
+                    measured_fps,
+                    live_cam,
+                    passive_inworld_throttled,
+                ) {
                     let raster_started = std::time::Instant::now();
-                    let rendered = ui.render_if_dirty(canvas, &hud, need_initial_upload);
+                    let rendered =
+                        ui.render_if_dirty(render_canvas, render_hud.as_ref(), need_initial_upload);
                     if rendered {
                         crate::perf_stats::record_overlay_raster(raster_started.elapsed());
                     }
                     rendered
+                } else {
+                    false
                 };
                 if dirty && full_upload {
-                    canvas.mark_all_pending();
-                }
-                let mut uploaded = None;
-                let pending = canvas.pending_upload_rects();
-                if let Some(bounds) = pending.bounds() {
-                    let w = canvas.phys_width as usize;
-                    let h = canvas.phys_height as usize;
-                    let src_stride = w * 4;
-                    let dst_stride = comp.upload_row_pitch as usize;
-                    // The copy footprint must fit the texture and upload buffer exactly, or the
-                    // GPU reads/writes out of bounds.
-                    if canvas.pixels.len() >= w * h * 4
-                        && dst_stride >= src_stride
-                        && canvas.phys_width == comp.tex_width
-                        && canvas.phys_height == comp.tex_height
-                        && bounds.x1 as usize <= w
-                        && bounds.y1 as usize <= h
-                    {
-                        // Only the changed boxes, at the same place in the buffer, so the GPU
-                        // copies below can take each box out of the full footprint.
-                        for r in pending.as_slice() {
-                            let col_off = r.x0 as usize * 4;
-                            let span = r.width() as usize * 4;
-                            for row in r.y0 as usize..r.y1 as usize {
-                                ptr::copy_nonoverlapping(
-                                    canvas.pixels.as_ptr().add(row * src_stride + col_off),
-                                    upload_ptr.add(row * dst_stride + col_off),
-                                    span,
-                                );
-                            }
-                        }
-                        canvas.ack_upload();
-                        crate::perf_stats::record_overlay_upload(pending.area() * 4);
-                        uploaded = Some(pending);
-                        if ui.screen == crate::overlay_ui::OverlayScreen::InWorld {
-                            comp.last_inworld_upload_at = Some(std::time::Instant::now());
-                        }
-                    }
+                    render_canvas.mark_all_pending();
                 }
                 super::sync_overlay_ui_flags(ui);
-                let content = if full_upload {
-                    crate::overlay_ui::RectSet::single(canvas.full_rect())
-                } else {
-                    canvas.content_rects()
-                };
                 (
-                    canvas.phys_width,
-                    canvas.phys_height,
                     ui.captures_input(),
-                    uploaded,
-                    content,
+                    ui.screen == crate::overlay_ui::OverlayScreen::InWorld,
                 )
+            };
+
+            // CPU-to-upload-buffer copy runs strictly OUTSIDE `overlay_state_lock()` (U07).
+            let mut upload_rect = None;
+            let pending = render_canvas.pending_upload_rects();
+            if let Some(bounds) = pending.bounds() {
+                let w = render_canvas.phys_width as usize;
+                let h = render_canvas.phys_height as usize;
+                let src_stride = w * 4;
+                let dst_stride = comp.upload_row_pitch as usize;
+                // The copy footprint must fit the texture and upload buffer exactly, or the
+                // GPU reads/writes out of bounds.
+                if render_canvas.pixels.len() >= w * h * 4
+                    && dst_stride >= src_stride
+                    && render_canvas.phys_width == comp.tex_width
+                    && render_canvas.phys_height == comp.tex_height
+                    && bounds.x1 as usize <= w
+                    && bounds.y1 as usize <= h
+                {
+                    // Only the changed boxes, at the same place in the buffer, so the GPU
+                    // copies below can take each box out of the full footprint.
+                    for r in pending.as_slice() {
+                        let col_off = r.x0 as usize * 4;
+                        let span = r.width() as usize * 4;
+                        for row in r.y0 as usize..r.y1 as usize {
+                            ptr::copy_nonoverlapping(
+                                render_canvas.pixels.as_ptr().add(row * src_stride + col_off),
+                                upload_ptr.add(row * dst_stride + col_off),
+                                span,
+                            );
+                        }
+                    }
+                    render_canvas.ack_upload();
+                    crate::perf_stats::record_overlay_upload(pending.area() * 4);
+                    upload_rect = Some(pending);
+                    if is_inworld {
+                        comp.last_inworld_upload_at = Some(std::time::Instant::now());
+                    }
+                }
+            }
+            let (width, height) = (render_canvas.phys_width, render_canvas.phys_height);
+            let content_rect = if full_upload {
+                crate::overlay_ui::RectSet::single(render_canvas.full_rect())
+            } else {
+                render_canvas.content_rects()
             };
             sync_cursor_visibility(
                 want_cursor
@@ -1457,7 +2259,7 @@ mod d3d12_backend {
             let do_gpu_upload = upload_rect.is_some();
             if !do_gpu_upload && !comp.tex_in_srv_state {
                 // Nothing uploaded yet: the texture holds no pixels and is not in a readable state.
-                return;
+                return true;
             }
             // Clip the blend to the boxes the canvas holds (and to the swapchain).
             let draw_rects = content_rect.clipped(desc.Width, desc.Height);
@@ -1465,22 +2267,22 @@ mod d3d12_backend {
             if !do_gpu_upload && draw_rects.is_empty() && qa_capture_req.is_none() {
                 // A fully transparent overlay with nothing new: no GPU work at all this frame.
                 crate::perf_stats::record_overlay_idle_frame();
-                return;
+                return true;
             }
             crate::perf_stats::record_overlay_blend(draw_rects.area());
 
             let bb = &comp.backbuffers[bb_idx];
             let cmd_alloc = &comp.cmd_allocs[bb_idx];
             let Some(ref tex) = comp.overlay_tex else {
-                return;
+                return true;
             };
             let upload = &comp.upload_bufs[bb_idx];
 
             if cmd_alloc.Reset().is_err() {
-                return;
+                return true;
             }
             if comp.cmd_list.Reset(cmd_alloc, Some(&comp.pso)).is_err() {
-                return;
+                return true;
             }
 
             // The backbuffer is only touched when something is blended or captured.
@@ -1686,34 +2488,33 @@ mod d3d12_backend {
                 record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
             }
             if comp.cmd_list.Close().is_err() {
-                return;
+                return true;
             }
 
             let list_base: ID3D12CommandList = comp.cmd_list.clone().into();
             queue.ExecuteCommandLists(&[Some(list_base)]);
-            // Crash-loop guard: first composited frame (lock-free; the file write is deferred).
+            // Honest rendered-frame readiness signal (M3-35-01) + crash-loop guard (lock-free).
+            super::mark_overlay_frame_rendered();
             crate::boot_guard::note_first_overlay_frame();
 
             // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
-            comp.fence_value = comp.fence_value.wrapping_add(1);
-            if comp.fence_value == 0 {
-                comp.fence_value = 1;
-            }
-            if queue.Signal(&comp.fence, comp.fence_value).is_err() {
-                comp.unsignaled_submit = true;
+            let fence_val = comp.slots.next_fence_value();
+            if queue.Signal(&comp.fence, fence_val).is_err() {
+                comp.slots.record_submit_signal_failed();
                 crate::diag_log::log(
                     "overlay_gpu_signal",
                     "fence signal failed after submit: holding new overlay work",
                 );
             } else {
-                comp.frame_fence_values[bb_idx] = comp.fence_value;
+                comp.slots.record_submit_signaled(bb_idx, fence_val);
                 if let Some((rb, rw, rh, pitch, fmt, out_path)) = qa_readback
-                    && wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value)
+                    && wait_for_fence_value(&comp.fence, comp.fence_event, fence_val)
                 {
                     save_readback_bmp(&rb, rw, rh, pitch, fmt, &out_path);
                 }
             }
         }
+        true
     }
 
     /// `AMERICASM_OVERLAY_FULL_UPLOAD=1`: re-upload and blend the whole canvas on every change,
@@ -2156,11 +2957,10 @@ mod d3d12_backend {
             device_raw,
             device: device.clone(),
             cmd_allocs,
-            frame_fence_values: vec![0; alloc_count],
+            slots: super::GpuSlotTracker::new(alloc_count),
             last_inworld_upload_at: None,
             cmd_list,
             fence,
-            fence_value: 0,
             fence_event,
             root_sig,
             pso,
@@ -2176,7 +2976,6 @@ mod d3d12_backend {
             tex_height: 0,
             upload_row_pitch: 0,
             tex_in_srv_state: false,
-            unsignaled_submit: false,
         })
     }
 
@@ -2195,8 +2994,8 @@ mod d3d12_backend {
                 return false;
             };
             comp.cmd_allocs.push(alloc);
-            comp.frame_fence_values.push(0);
         }
+        comp.slots.ensure_slots(comp.cmd_allocs.len());
         // The heap was sized for the swapchain seen at creation; grow it before writing past it
         // (d3d12-01). RTV heaps are CPU-only, so dropping the old one is safe once recorded.
         if unsafe { comp.rtv_heap.GetDesc() }.NumDescriptors < buffer_count {
@@ -2235,22 +3034,39 @@ mod d3d12_backend {
         height: u32,
         upload_slots: usize,
     ) -> bool {
-        if comp.fence_value != 0 {
-            // SAFETY: ensure GPU is no longer reading the previous overlay texture or upload buffers.
-            if !unsafe { wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value) } {
-                return false;
-            }
-            comp.frame_fence_values.fill(0);
+        // Retire any in-flight overlay texture, upload buffers, and SRV heap nonblockingly until
+        // GPU completion or confirmed device loss — never stall `Present()` for 5 seconds and
+        // never drop/unmap resources the GPU may still be reading.
+        let device_removed = unsafe { comp.device.GetDeviceRemovedReason().is_err() };
+        let completed = unsafe { comp.fence.GetCompletedValue() };
+        let _ = comp.slots.reap_retired(completed, device_removed);
+        let in_flight = !device_removed && comp.slots.has_in_flight_work(completed);
+        let has_prev = comp.overlay_tex.is_some() || !comp.upload_bufs.is_empty();
+        if has_prev {
+            let prev_srv = if in_flight {
+                let Ok(new_srv_heap): Result<ID3D12DescriptorHeap, _> = (unsafe {
+                    comp.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                }) else {
+                    return false;
+                };
+                Some(std::mem::replace(&mut comp.srv_heap, new_srv_heap))
+            } else {
+                None
+            };
+            let retired_batch = RetiredOverlayBatch {
+                _overlay_tex: comp.overlay_tex.take(),
+                upload_bufs: std::mem::take(&mut comp.upload_bufs),
+                upload_mapped: std::mem::take(&mut comp.upload_mapped),
+                _srv_heap: prev_srv,
+            };
+            comp.slots
+                .retire_resources(retired_batch, completed, device_removed);
         }
-        for (up, mapped) in comp.upload_bufs.iter().zip(comp.upload_mapped.iter_mut()) {
-            if !mapped.is_null() {
-                unsafe { up.Unmap(0, None) };
-                *mapped = ptr::null_mut();
-            }
-        }
-        comp.overlay_tex = None;
-        comp.upload_bufs.clear();
-        comp.upload_mapped.clear();
         comp.tex_in_srv_state = false;
         comp.last_inworld_upload_at = None;
 
@@ -2547,16 +3363,41 @@ fn on_present_detour(regs: &mut HookRegs, _user: usize) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let entered = Instant::now();
-        d3d12_backend::on_present(regs.rcx as usize);
-        crate::perf_stats::record_present_hook(entered, entered.elapsed());
+        let stack_addr = (regs as *const HookRegs) as usize;
+        if d3d12_backend::on_present_entry(
+            regs.rcx as usize,
+            d3d12_backend::PresentEntryKind::Present,
+            stack_addr,
+        ) {
+            crate::perf_stats::record_present_hook(entered, entered.elapsed());
+        }
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let _ = regs;
 }
 
-fn on_resize_buffers_detour(_regs: &mut HookRegs, _user: usize) {
+fn on_present1_detour(regs: &mut HookRegs, _user: usize) {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    d3d12_backend::on_resize_buffers();
+    {
+        let entered = Instant::now();
+        let stack_addr = (regs as *const HookRegs) as usize;
+        if d3d12_backend::on_present_entry(
+            regs.rcx as usize,
+            d3d12_backend::PresentEntryKind::Present1,
+            stack_addr,
+        ) {
+            crate::perf_stats::record_present_hook(entered, entered.elapsed());
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = regs;
+}
+
+fn on_resize_buffers_detour(regs: &mut HookRegs, _user: usize) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    d3d12_backend::on_resize_buffers(regs.rcx as usize);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = regs;
 }
 
 fn on_execute_cmd_lists_detour(regs: &mut HookRegs, _user: usize) {
@@ -2589,11 +3430,20 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         let Some(vt) = d3d12_backend::resolve_vtable_targets() else {
             return false;
         };
-        // SAFETY: `vt` addresses were resolved from live OS `IDXGISwapChain`/`ID3D12CommandQueue` vtables.
+        // SAFETY: `vt` addresses were resolved from live OS `IDXGISwapChain`/`IDXGISwapChain1`/`ID3D12CommandQueue` vtables.
         let Ok(present) = (unsafe {
             EntryDetour::install_safe(vt.present, "asi::dxgi_present", on_present_detour, 0)
         }) else {
             return false;
+        };
+        let (present1, present1_log) = match vt.present1 {
+            Some(addr) => match unsafe {
+                EntryDetour::install_safe(addr, "asi::dxgi_present1", on_present1_detour, 0)
+            } {
+                Ok(detour) => (Some(detour), format!("0x{addr:x}")),
+                Err(_) => (None, format!("failed(0x{addr:x})")),
+            },
+            None => (None, "aliased_or_unavailable".to_owned()),
         };
         let Ok(resize_buffers) = (unsafe {
             EntryDetour::install_safe(
@@ -2615,8 +3465,10 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         }) else {
             return false;
         };
+        clear_overlay_frame_rendered();
         *guard = Some(OverlayHooks {
             _present: present,
+            _present1: present1,
             _resize_buffers: resize_buffers,
             _execute_cmd_lists: execute_cmd_lists,
         });
@@ -2624,8 +3476,8 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         crate::diag_log::log(
             "overlay_init",
             &format!(
-                "d3d12_hooks=installed present=0x{:x} resize=0x{:x} exec=0x{:x}",
-                vt.present, vt.resize_buffers, vt.execute_command_lists
+                "d3d12_hooks=installed present=0x{:x} present1={} resize=0x{:x} exec=0x{:x}",
+                vt.present, present1_log, vt.resize_buffers, vt.execute_command_lists
             ),
         );
         if let Ok(mut st) = overlay_state_lock().lock() {
@@ -2638,6 +3490,7 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         let _ = (
             &mut *guard,
             on_present_detour,
+            on_present1_detour,
             on_resize_buffers_detour,
             on_execute_cmd_lists_detour,
         );
@@ -2645,10 +3498,11 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
     }
 }
 
-/// Unhooks D3D12 Present/ResizeBuffers/ExecuteCommandLists, releases GPU COM resources, and
-/// restores the original Win32 `WndProc` cleanly on detach/shutdown.
+/// Unhooks D3D12 Present/Present1/ResizeBuffers/ExecuteCommandLists, releases GPU COM resources,
+/// and restores the original Win32 `WndProc` cleanly on detach/shutdown.
 pub fn uninstall_overlay_hooks() {
     OVERLAY_HOOKS_INSTALLED.store(false, Ordering::Release);
+    clear_overlay_frame_rendered();
     uninstall_wndproc_hook();
     if let Some(cell) = HOOKS.get()
         && let Ok(mut guard) = cell.lock()
@@ -2672,6 +3526,162 @@ mod d3d12_regression_tests {
     fn overlay_draws_on_the_queue_the_swapchain_presents_on() {
         d3d12_backend::assert_swapchain_scan_finds_present_queue();
     }
+
+    #[test]
+    fn m3_35_01_present1_vtable_slot_reentrancy_and_delegation_dedup() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(d3d12_backend::VTABLE_SWAPCHAIN_PRESENT, 8);
+        assert_eq!(d3d12_backend::VTABLE_SWAPCHAIN1_PRESENT1, 22);
+        assert_eq!(d3d12_backend::SWAPCHAIN_QUEUE_SCAN_BYTES, 0x600);
+
+        // Synchronous re-entrancy guard blocks nested calls and releases cleanly on Drop.
+        {
+            let guard = d3d12_backend::try_enter_present_guard();
+            assert!(guard.is_some(), "outer present entry must acquire guard");
+            assert!(
+                d3d12_backend::try_enter_present_guard().is_none(),
+                "nested present entry must be suppressed"
+            );
+        }
+        assert!(
+            d3d12_backend::try_enter_present_guard().is_some(),
+            "re-entrancy guard must release on Drop"
+        );
+
+        // Pre-entry EntryDetour delegation deduplication (`Present` <-> `Present1`).
+        let t0 = Instant::now();
+        let sc = 0x1234_5678usize;
+        let prev = Some((d3d12_backend::PresentEntryKind::Present, sc, 0, 0x7FF0_1000, t0));
+        assert!(
+            d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "Present -> Present1 on same swapchain/backbuffer/deeper stack must deduplicate"
+        );
+        assert!(
+            d3d12_backend::is_delegated_present_call(
+                Some((
+                    d3d12_backend::PresentEntryKind::Present1,
+                    sc,
+                    1,
+                    0x7FF0_1000,
+                    t0,
+                )),
+                d3d12_backend::PresentEntryKind::Present,
+                sc,
+                1,
+                0x7FF0_1000, // tail-call equal stack pointer
+                t0 + Duration::from_micros(10),
+            ),
+            "Present1 -> Present tail-call delegation must deduplicate"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present,
+                sc,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "same entry kind must not be treated as cross-entry delegation"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                1,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "advanced backbuffer index (next frame) must not be suppressed"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc + 0x100,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "different swapchain must not be suppressed"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                0,
+                0x7FF0_1080,
+                t0 + Duration::from_micros(40),
+            ),
+            "unwound higher stack address is not a nested delegation"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_millis(10),
+            ),
+            "expired delegation window must not suppress later frames"
+        );
+
+        // Live OS DXGI vtable check when a D3D12 adapter is available on this host.
+        if let Some(vt) = d3d12_backend::resolve_vtable_targets() {
+            assert_ne!(vt.present, 0);
+            assert_ne!(vt.resize_buffers, 0);
+            assert_ne!(vt.execute_command_lists, 0);
+            if let Some(p1) = vt.present1 {
+                assert_ne!(p1, 0);
+                assert_ne!(p1, vt.present);
+            }
+        }
+    }
+
+    #[test]
+    fn m3_35_01_multi_queue_dedicated_present_thread_resolves_via_global_direct_queue() {
+        let q1 = 0x1000_0001usize;
+        let q2 = 0x2000_0002usize;
+
+        assert_eq!(d3d12_backend::select_fallback_present_queue(&[], q1, q2), None);
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1], 0, 0),
+            Some((q1, "only_direct_queue"))
+        );
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], q1, q2),
+            Some((q1, "presenting_thread")),
+            "presenting thread queue takes precedence over global queue when available"
+        );
+        // Dedicated present thread (e.g. larp-amd FSR3): thread_last == 0, >=2 DIRECT queues.
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], 0, q2),
+            Some((q2, "last_global_direct_queue")),
+            "multi-queue dedicated present thread must fall back to last confirmed DIRECT queue"
+        );
+        // Presenting thread last submitted on a non-DIRECT (COPY/COMPUTE) queue.
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], 0xDEAD_BEEF, q1),
+            Some((q1, "last_global_direct_queue")),
+            "non-DIRECT submit on presenting thread must fall back to last confirmed DIRECT queue"
+        );
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], 0, 0xDEAD_BEEF),
+            None,
+            "unknown global queue not in device DIRECT candidates must not be selected"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2685,7 +3695,57 @@ mod nui_emergency_release_tests {
     use crate::overlay_ui::OverlayCommand;
 
     #[test]
+    fn repeated_frame_updates_keep_the_selected_host_when_webview_changes() {
+        use americasm_nui::{FallbackRenderMode, HostRuntimeEnv, ProtonFallbackBridge};
+        // An environment re-probe here would choose the process hosting
+        // the tests instead of the host selected at overlay initialisation.
+        let other = match super::detect_host_runtime_env() {
+            HostRuntimeEnv::NativeWindows => HostRuntimeEnv::ProtonSteamDeck,
+            _ => HostRuntimeEnv::NativeWindows,
+        };
+        let mut bridge = ProtonFallbackBridge::new(other, false);
+        super::update_webview_mode(&mut bridge, true);
+        assert_eq!(bridge.mode(), FallbackRenderMode::WebView2DirectComposition);
+        assert_eq!(bridge.host_env(), other);
+        super::update_webview_mode(&mut bridge, false);
+        assert_eq!(bridge.host_env(), other);
+        assert_eq!(
+            bridge.mode(),
+            americasm_nui::select_fallback_render_mode(other, false)
+        );
+    }
+
+    static OVERLAY_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn chat_and_toast_survive_a_busy_present_thread_once() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let held = overlay_state_lock().lock().expect("overlay lock");
+        super::push_incoming_chat("test chat during rasterization".into());
+        super::push_toast("test toast during rasterization".into());
+        drop(held);
+        for _ in 0..2 {
+            super::update_hud_snapshot(Default::default());
+        }
+        let mut st = overlay_state_lock().lock().expect("overlay lock");
+        let before = (st.ui.chat_history.len(), st.ui.toasts.len());
+        st.ui
+            .chat_history
+            .retain(|line| line != "test chat during rasterization");
+        st.ui
+            .toasts
+            .retain(|(notice, _)| notice.body != "test toast during rasterization");
+        let delivered = (
+            before.0 - st.ui.chat_history.len(),
+            before.1 - st.ui.toasts.len(),
+        );
+        drop(st);
+        assert_eq!(delivered, (1, 1));
+    }
+
+    #[test]
     fn nui_05_shift_esc_survives_overlay_lock_contention() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_nui_focus_state(true, true, false);
         // Simulate the Present thread rasterizing while Shift+Esc arrives.
         let held = overlay_state_lock().lock().expect("overlay lock");
@@ -2700,6 +3760,7 @@ mod nui_emergency_release_tests {
 
     #[test]
     fn creator_open_and_input_capture_flags_never_flap_under_present_lock_contention() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         super::notify_entered_world();
         super::notify_character_required("TestChar");
         assert!(super::is_creator_open());
@@ -2719,5 +3780,654 @@ mod nui_emergency_release_tests {
 
         super::notify_character_ready();
         assert!(!super::is_creator_open());
+    }
+
+    #[test]
+    fn f03_f07_streamer_privacy_never_fails_open_and_commands_survive_present_lock_contention() {
+        use crate::notification_center::{NotificationRequest, ScriptNotificationCommand};
+        use crate::streamer_mode::{SensitiveUiKind, StreamerScriptCommand};
+        use americasm_resources::manifest::NuiPrivacyClass;
+
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        super::notify_entered_world();
+
+        // Register Safe, Unclassified, and Sensitive NUI resources.
+        super::register_nui_resource_privacy("hud-speedo-locktest", NuiPrivacyClass::Safe);
+        super::register_nui_resource_privacy("legacy-phone-locktest", NuiPrivacyClass::Unclassified);
+        super::register_nui_resource_privacy("bank-panel-locktest", NuiPrivacyClass::Sensitive);
+
+        // Hold `overlay_state_lock()` like D3D12 `Present()` rasterizing a dirty frame!
+        let held = overlay_state_lock().lock().expect("overlay lock");
+
+        // 1. Enable Streamer Mode + register sensitive UI + push F03 notice WHILE lock is held.
+        super::apply_streamer_command(StreamerScriptCommand::SetEnabled(true));
+        super::apply_streamer_command(StreamerScriptCommand::RegisterSensitiveUi {
+            resource: "bank-panel-locktest".to_owned(),
+            element_id: "account-number".to_owned(),
+            kind: SensitiveUiKind::PersonalIdentifier,
+            fallback_label: "Hidden Account".to_owned(),
+        });
+        super::apply_notification_command(ScriptNotificationCommand::Push(NotificationRequest {
+            resource: "jobs-locktest".to_owned(),
+            title: "Dispatch".to_owned(),
+            body: "Contention-safe notification delivery".to_owned(),
+            category: crate::notification_center::NotificationCategory::default(),
+            channel_hint: None,
+            priority: crate::notification_center::NotificationPriority::Normal,
+            scope: crate::notification_center::NotificationScope::ServerSession,
+            sensitive: false,
+            group_key: None,
+            duration_ms: None,
+            missed_while_busy: false,
+        }));
+
+        // 2. While `overlay_state_lock()` is STILL held, privacy MUST NOT fail open!
+        assert!(
+            super::is_streamer_mode_enabled(),
+            "is_streamer_mode_enabled must stay true under Present lock contention"
+        );
+        assert!(
+            !super::should_hide_nui_resource("hud-speedo-locktest"),
+            "Safe NUI remains visible under contention"
+        );
+        assert!(
+            super::should_hide_nui_resource("legacy-phone-locktest"),
+            "Unclassified NUI must stay hidden (fail-closed) under Present lock contention"
+        );
+        assert!(
+            super::should_hide_nui_resource("bank-panel-locktest"),
+            "Sensitive NUI must stay hidden (fail-closed) under Present lock contention"
+        );
+        assert!(
+            super::should_hide_nui_resource("unknown-res-locktest"),
+            "Unknown NUI must stay hidden (fail-closed) under Present lock contention"
+        );
+        drop(held);
+
+        // 3. Next HUD update drains queued F03 + F07 commands without dropping any!
+        super::update_hud_snapshot(Default::default());
+        {
+            let st = overlay_state_lock().lock().expect("overlay lock");
+            assert!(st.ui.streamer_mode.is_enabled());
+            assert!(
+                st.ui.streamer_mode.sensitive_ui_count() >= 1,
+                "queued RegisterSensitiveUi command must survive Present lock contention"
+            );
+            assert!(
+                st.ui
+                    .notification_center
+                    .entries()
+                    .iter()
+                    .any(|e| e.body == "Contention-safe notification delivery"),
+                "queued F03 notification command must survive Present lock contention"
+            );
+        }
+
+        // 4. Turning Streamer Mode off restores normal visibility cleanly (clean up global state).
+        super::apply_streamer_command(StreamerScriptCommand::SetEnabled(false));
+        assert!(!super::is_streamer_mode_enabled());
+        assert!(!super::should_hide_nui_resource("legacy-phone-locktest"));
+        assert!(!super::should_hide_nui_resource("bank-panel-locktest"));
+    }
+
+    #[test]
+    fn m3_35_01_rendered_frame_readiness_stays_false_until_composited_and_resets_on_uninstall() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_hooks = super::OVERLAY_HOOKS_INSTALLED.load(Ordering::Acquire);
+        let prev_rendered = super::OVERLAY_FRAME_RENDERED.load(Ordering::Acquire);
+
+        // Hooks installed alone MUST NOT claim an overlay frame has rendered (Issue #35 root cause).
+        super::clear_overlay_frame_rendered();
+        super::OVERLAY_HOOKS_INSTALLED.store(true, Ordering::Release);
+        assert!(super::is_overlay_active());
+        assert!(!super::has_rendered_overlay_frame());
+        assert!(!super::is_overlay_rendering_ready());
+
+        // First real composited frame flips readiness true.
+        super::mark_overlay_frame_rendered();
+        assert!(super::has_rendered_overlay_frame());
+        assert!(super::is_overlay_rendering_ready());
+
+        // Teardown resets both hook state and rendered-frame readiness cleanly.
+        super::uninstall_overlay_hooks();
+        assert!(!super::is_overlay_active());
+        assert!(!super::has_rendered_overlay_frame());
+        assert!(!super::is_overlay_rendering_ready());
+
+        super::OVERLAY_HOOKS_INSTALLED.store(prev_hooks, Ordering::Release);
+        super::OVERLAY_FRAME_RENDERED.store(prev_rendered, Ordering::Release);
+    }
+}
+
+/// Pure, deterministic GPU frame-slot and retired-resource lifecycle tracker (U06).
+///
+/// Decoupled from Win32/COM handles so nonblocking Present slot skips, failed fence signals,
+/// resize-under-load slot preservation, retired upload/texture/allocator lifetime, and confirmed
+/// device-loss reclamation are thoroughly unit-tested without a live GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotPollDecision {
+    /// Slot's previous GPU work has completed; safe to reset allocator & overwrite upload buffer.
+    Ready,
+    /// Slot is still in flight on the GPU; skip this Present nonblockingly (zero blocking wait).
+    BusySkip,
+    /// A prior submission failed `queue.Signal`; recover by signaling a new fence first.
+    NeedsSignalRecovery,
+    /// Slot index out of range.
+    InvalidSlot,
+}
+
+struct GpuSlotTracker<T> {
+    slot_fences: Vec<u64>,
+    last_submitted_fence: u64,
+    unsignaled_submit: bool,
+    retired: Vec<(Option<u64>, T)>,
+    skipped_busy_frames: u64,
+}
+
+impl<T> GpuSlotTracker<T> {
+    fn new(slot_count: usize) -> Self {
+        Self {
+            slot_fences: vec![0; slot_count],
+            last_submitted_fence: 0,
+            unsignaled_submit: false,
+            retired: Vec::new(),
+            skipped_busy_frames: 0,
+        }
+    }
+
+    fn ensure_slots(&mut self, slot_count: usize) {
+        if self.slot_fences.len() < slot_count {
+            self.slot_fences.resize(slot_count, 0);
+        }
+    }
+
+    fn slot_fence(&self, slot_idx: usize) -> Option<u64> {
+        self.slot_fences.get(slot_idx).copied()
+    }
+
+    fn last_submitted_fence(&self) -> u64 {
+        self.last_submitted_fence
+    }
+
+    fn unsignaled_submit(&self) -> bool {
+        self.unsignaled_submit
+    }
+
+    #[cfg(test)]
+    fn retired_len(&self) -> usize {
+        self.retired.len()
+    }
+
+    #[cfg(test)]
+    fn skipped_busy_frames(&self) -> u64 {
+        self.skipped_busy_frames
+    }
+
+    fn next_fence_value(&mut self) -> u64 {
+        let next = self.last_submitted_fence.wrapping_add(1);
+        if next == 0 { 1 } else { next }
+    }
+
+    fn record_submit_signaled(&mut self, slot_idx: usize, fence_val: u64) {
+        self.last_submitted_fence = fence_val;
+        if let Some(slot) = self.slot_fences.get_mut(slot_idx) {
+            *slot = fence_val;
+        }
+    }
+
+    fn record_submit_signal_failed(&mut self) {
+        self.unsignaled_submit = true;
+    }
+
+    fn record_signal_recovered(&mut self, recovery_fence: u64) {
+        self.last_submitted_fence = recovery_fence;
+        self.slot_fences.fill(recovery_fence);
+        for (fence_opt, _) in &mut self.retired {
+            if fence_opt.is_none() {
+                *fence_opt = Some(recovery_fence);
+            }
+        }
+        self.unsignaled_submit = false;
+    }
+
+    fn reap_retired(&mut self, completed_fence: u64, device_removed: bool) -> usize {
+        let before = self.retired.len();
+        if device_removed || completed_fence == u64::MAX {
+            self.retired.clear();
+            self.slot_fences.fill(0);
+            self.unsignaled_submit = false;
+            return before;
+        }
+        self.retired
+            .retain(|(fence_opt, _)| fence_opt.is_none_or(|f| completed_fence < f));
+        before.saturating_sub(self.retired.len())
+    }
+
+    fn forget_retired(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.retired));
+    }
+
+    fn poll_slot_nonblocking(
+        &mut self,
+        slot_idx: usize,
+        completed_fence: u64,
+        device_removed: bool,
+    ) -> SlotPollDecision {
+        let _ = self.reap_retired(completed_fence, device_removed);
+        if self.unsignaled_submit {
+            return SlotPollDecision::NeedsSignalRecovery;
+        }
+        let Some(&pending) = self.slot_fences.get(slot_idx) else {
+            return SlotPollDecision::InvalidSlot;
+        };
+        if completed_fence < pending {
+            self.skipped_busy_frames = self.skipped_busy_frames.saturating_add(1);
+            return SlotPollDecision::BusySkip;
+        }
+        SlotPollDecision::Ready
+    }
+
+    fn on_resize(&mut self, completed_fence: u64, device_removed: bool) -> bool {
+        let _ = self.reap_retired(completed_fence, device_removed);
+        let idle = device_removed
+            || completed_fence == u64::MAX
+            || (!self.unsignaled_submit && completed_fence >= self.last_submitted_fence);
+        if idle {
+            self.slot_fences.fill(0);
+        }
+        idle
+    }
+
+    fn retire_resources(&mut self, res: T, completed_fence: u64, device_removed: bool) {
+        let _ = self.reap_retired(completed_fence, device_removed);
+        let idle = device_removed
+            || completed_fence == u64::MAX
+            || (!self.unsignaled_submit && completed_fence >= self.last_submitted_fence);
+        if idle {
+            drop(res);
+        } else if self.unsignaled_submit {
+            self.retired.push((None, res));
+        } else {
+            self.retired.push((Some(self.last_submitted_fence), res));
+        }
+    }
+
+    fn has_in_flight_work(&self, completed_fence: u64) -> bool {
+        self.unsignaled_submit || completed_fence < self.last_submitted_fence || !self.retired.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod u06_gpu_slot_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{GpuSlotTracker, SlotPollDecision};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn u06_failed_resize_drain_must_not_clear_in_flight_slot_fences() {
+        let mut tracker: GpuSlotTracker<()> = GpuSlotTracker::new(3);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+        let f2 = tracker.next_fence_value();
+        tracker.record_submit_signaled(1, f2);
+
+        // GPU has not completed f1 or f2 when ResizeBuffers fires.
+        let idle = tracker.on_resize(0, false);
+        assert!(!idle);
+        // Slot 0 and 1 MUST stay protected (nonblocking skip) until GPU completes their fences!
+        assert_eq!(tracker.slot_fence(0), Some(f1));
+        assert_eq!(tracker.slot_fence(1), Some(f2));
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, 0, false),
+            SlotPollDecision::BusySkip
+        );
+        assert_eq!(tracker.skipped_busy_frames(), 1);
+        // Once GPU reaches f1, slot 0 becomes ready while slot 1 stays busy.
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f1, false),
+            SlotPollDecision::Ready
+        );
+        assert_eq!(
+            tracker.poll_slot_nonblocking(1, f1, false),
+            SlotPollDecision::BusySkip
+        );
+    }
+
+    #[test]
+    fn u06_retired_uploads_and_textures_wait_until_gpu_completion_or_device_loss() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut tracker = GpuSlotTracker::new(2);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+
+        // Resize while GPU is still at fence 0: old upload/texture batch MUST stay alive!
+        tracker.retire_resources(DropCounter(Arc::clone(&drops)), 0, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "must not drop while GPU still reading");
+        assert_eq!(tracker.retired_len(), 1);
+
+        // Still at fence 0: stays retired.
+        assert_eq!(tracker.reap_retired(0, false), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // GPU completes f1: retired batch is now safely reclaimed!
+        assert_eq!(tracker.reap_retired(f1, false), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.retired_len(), 0);
+    }
+
+    #[test]
+    fn u06_failed_signal_keeps_retired_resources_alive_until_recovery_fence_completes() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut tracker = GpuSlotTracker::new(2);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+        // Next frame executed on GPU, but queue.Signal failed!
+        tracker.record_submit_signal_failed();
+
+        // Resize happens while unsignaled submit is pending.
+        assert!(!tracker.on_resize(f1, false));
+        tracker.retire_resources(DropCounter(Arc::clone(&drops)), f1, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f1, false),
+            SlotPollDecision::NeedsSignalRecovery
+        );
+
+        // Recovery signals f2: retired batch becomes bound to f2 and STILL cannot drop at f1!
+        let f2 = tracker.next_fence_value();
+        tracker.record_signal_recovered(f2);
+        assert_eq!(tracker.reap_retired(f1, false), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f1, false),
+            SlotPollDecision::BusySkip
+        );
+
+        // Once GPU reaches f2, retired batch is reclaimed and slot 0 is ready!
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f2, false),
+            SlotPollDecision::Ready
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn u06_confirmed_device_loss_reclaims_retired_resources_immediately() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut tracker = GpuSlotTracker::new(2);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+        tracker.record_submit_signal_failed();
+        tracker.retire_resources(DropCounter(Arc::clone(&drops)), 0, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Confirmed device loss (TDR / DXGI_ERROR_DEVICE_REMOVED) frees retired resources.
+        assert_eq!(tracker.reap_retired(0, true), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!tracker.unsignaled_submit());
+    }
+}
+
+/// Swapchain + window identity used to bind the compositor to the actual game chain (U05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SwapchainIdentity {
+    swapchain_raw: usize,
+    hwnd: isize,
+    device_raw: usize,
+    rtv_format: u32,
+    buffer_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentChainAction {
+    /// Same bound swapchain and compatible format/device/buffer count.
+    KeepCompositor,
+    /// Initial bind, format/buffer-count change, or main chain replacement -> rebuild compositor.
+    RebuildCompositor,
+    /// Unrelated secondary swapchain on another live window -> ignore completely.
+    IgnoreSecondary,
+}
+
+#[derive(Default)]
+struct SwapchainBindingTracker {
+    bound: Option<SwapchainIdentity>,
+}
+
+impl SwapchainBindingTracker {
+    #[cfg(test)]
+    fn bound(&self) -> Option<SwapchainIdentity> {
+        self.bound
+    }
+
+    fn clear(&mut self) {
+        self.bound = None;
+    }
+
+    fn on_present(
+        &mut self,
+        id: SwapchainIdentity,
+        bound_hwnd_still_valid: impl FnOnce(isize) -> bool,
+    ) -> PresentChainAction {
+        if id.swapchain_raw == 0 || id.hwnd == 0 {
+            return PresentChainAction::IgnoreSecondary;
+        }
+        match self.bound {
+            None => {
+                self.bound = Some(id);
+                PresentChainAction::RebuildCompositor
+            }
+            Some(prev) if prev.swapchain_raw == id.swapchain_raw && prev.hwnd == id.hwnd => {
+                if prev == id {
+                    PresentChainAction::KeepCompositor
+                } else {
+                    self.bound = Some(id);
+                    PresentChainAction::RebuildCompositor
+                }
+            }
+            Some(prev) if prev.hwnd == id.hwnd => {
+                // Main swapchain replaced on the same game window: rebind & rebuild compositor.
+                self.bound = Some(id);
+                PresentChainAction::RebuildCompositor
+            }
+            Some(prev) => {
+                if bound_hwnd_still_valid(prev.hwnd) {
+                    PresentChainAction::IgnoreSecondary
+                } else {
+                    self.bound = Some(id);
+                    PresentChainAction::RebuildCompositor
+                }
+            }
+        }
+    }
+
+    fn should_handle_resize(&self, swapchain_raw: usize) -> bool {
+        self.bound
+            .is_some_and(|b| b.swapchain_raw == swapchain_raw)
+    }
+}
+
+/// Immutable, revisioned HUD snapshot selector (U07).
+enum RenderHudRef<'a> {
+    Borrowed(&'a InWorldHudSnapshot),
+    Owned(Box<InWorldHudSnapshot>),
+}
+
+impl RenderHudRef<'_> {
+    fn as_ref(&self) -> &InWorldHudSnapshot {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+}
+
+fn select_render_hud<'a>(
+    snapshot: &'a InWorldHudSnapshot,
+    measured_fps: u32,
+    live_cam: Option<CameraProjectionSnapshot>,
+    passive_throttled: bool,
+) -> Option<RenderHudRef<'a>> {
+    if passive_throttled {
+        return None;
+    }
+    if snapshot.fps == measured_fps && live_cam.is_none() {
+        return Some(RenderHudRef::Borrowed(snapshot));
+    }
+    let mut owned = snapshot.clone();
+    owned.fps = measured_fps;
+    if let Some(cam) = live_cam {
+        owned.camera = Some(cam);
+    }
+    Some(RenderHudRef::Owned(Box::new(owned)))
+}
+
+#[cfg(test)]
+mod u05_u07_tests {
+    use super::{
+        InWorldHudSnapshot, PresentChainAction, SwapchainBindingTracker, SwapchainIdentity,
+        overlay_state_lock, select_render_hud, update_hud_snapshot,
+    };
+
+    #[test]
+    fn u05_secondary_equal_format_swapchain_is_ignored_while_main_window_live() {
+        let mut tracker = SwapchainBindingTracker::default();
+        let main_chain = SwapchainIdentity {
+            swapchain_raw: 0x1000,
+            hwnd: 0xA001,
+            device_raw: 0xDEAD,
+            rtv_format: 28,
+            buffer_count: 3,
+        };
+        assert_eq!(
+            tracker.on_present(main_chain, |_| true),
+            PresentChainAction::RebuildCompositor
+        );
+        assert_eq!(tracker.bound(), Some(main_chain));
+
+        // Secondary equal-device, equal-format, equal-buffer-count swapchain on another window.
+        let secondary = SwapchainIdentity {
+            swapchain_raw: 0x2000,
+            hwnd: 0xB002,
+            device_raw: 0xDEAD,
+            rtv_format: 28,
+            buffer_count: 3,
+        };
+        assert_eq!(
+            tracker.on_present(secondary, |h| h == 0xA001),
+            PresentChainAction::IgnoreSecondary
+        );
+        assert_eq!(tracker.bound(), Some(main_chain));
+        assert!(!tracker.should_handle_resize(secondary.swapchain_raw));
+        assert!(tracker.should_handle_resize(main_chain.swapchain_raw));
+    }
+
+    #[test]
+    fn u05_recreating_main_swapchain_on_same_window_rebuilds_compositor() {
+        let mut tracker = SwapchainBindingTracker::default();
+        let main1 = SwapchainIdentity {
+            swapchain_raw: 0x1000,
+            hwnd: 0xA001,
+            device_raw: 0xDEAD,
+            rtv_format: 28,
+            buffer_count: 3,
+        };
+        assert_eq!(
+            tracker.on_present(main1, |_| true),
+            PresentChainAction::RebuildCompositor
+        );
+        assert_eq!(
+            tracker.on_present(main1, |_| true),
+            PresentChainAction::KeepCompositor
+        );
+
+        // Recreated main swapchain on the SAME HWND with identical device/format/buffer count!
+        let main2 = SwapchainIdentity {
+            swapchain_raw: 0x3000,
+            ..main1
+        };
+        assert_eq!(
+            tracker.on_present(main2, |_| true),
+            PresentChainAction::RebuildCompositor
+        );
+        assert_eq!(tracker.bound(), Some(main2));
+        assert!(!tracker.should_handle_resize(main1.swapchain_raw));
+        assert!(tracker.should_handle_resize(main2.swapchain_raw));
+    }
+
+    #[test]
+    fn u05_dead_main_window_allows_rebinding_to_new_game_window() {
+        let mut tracker = SwapchainBindingTracker::default();
+        let old = SwapchainIdentity {
+            swapchain_raw: 0x1000,
+            hwnd: 0xA001,
+            device_raw: 0xDEAD,
+            rtv_format: 28,
+            buffer_count: 3,
+        };
+        assert_eq!(
+            tracker.on_present(old, |_| true),
+            PresentChainAction::RebuildCompositor
+        );
+        let replacement = SwapchainIdentity {
+            swapchain_raw: 0x4000,
+            hwnd: 0xC003,
+            device_raw: 0xDEAD,
+            rtv_format: 28,
+            buffer_count: 3,
+        };
+        // Previous HWND is no longer valid -> rebind to the new window's chain.
+        assert_eq!(
+            tracker.on_present(replacement, |_| false),
+            PresentChainAction::RebuildCompositor
+        );
+        assert_eq!(tracker.bound(), Some(replacement));
+    }
+
+    #[test]
+    fn u07_passive_throttled_and_static_frames_avoid_cloning_hud_snapshot() {
+        let snap = InWorldHudSnapshot {
+            fps: 60,
+            server_name: "Leonida RP".to_owned(),
+            ..Default::default()
+        };
+
+        // Throttled passive frame must skip before copying anything.
+        assert!(select_render_hud(&snap, 60, None, true).is_none());
+
+        // Static unthrottled frame with unchanged fps & no live_cam must borrow with zero clone!
+        let selected = select_render_hud(&snap, 60, None, false).expect("render hud");
+        assert!(
+            selected.is_borrowed(),
+            "static HUD snapshot should be borrowed without deep cloning"
+        );
+        assert_eq!(selected.as_ref().server_name, "Leonida RP");
+    }
+
+    #[test]
+    fn u07_hud_snapshot_publish_survives_overlay_state_lock_contention() {
+        let held = overlay_state_lock().lock().expect("overlay lock");
+        let snap = InWorldHudSnapshot {
+            server_name: "u07-contention-test".to_owned(),
+            rtt_ms: 42,
+            ..Default::default()
+        };
+        update_hud_snapshot(snap);
+        let published = super::latest_hud_snapshot();
+        drop(held);
+        assert_eq!(published.server_name, "u07-contention-test");
+        assert_eq!(published.rtt_ms, 42);
     }
 }

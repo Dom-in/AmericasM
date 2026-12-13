@@ -221,6 +221,28 @@ pub fn upstream_http_request(
     )
 }
 
+/// Performs a bounded pure-Rust HTTP/1.1 request to an upstream service with custom headers.
+pub fn upstream_http_request_with_headers(
+    base_url: &str,
+    default_port: u16,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> io::Result<(u16, String)> {
+    upstream_http_request_with_headers_and_timeout(
+        base_url,
+        default_port,
+        method,
+        path,
+        bearer_token,
+        extra_headers,
+        body,
+        UPSTREAM_TIMEOUT,
+    )
+}
+
 /// Performs a bounded pure-Rust HTTP/1.1 request with an explicit connect/read/write timeout.
 pub fn upstream_http_request_with_timeout(
     base_url: &str,
@@ -228,6 +250,30 @@ pub fn upstream_http_request_with_timeout(
     method: &str,
     path: &str,
     bearer_token: Option<&str>,
+    body: Option<&str>,
+    timeout: Duration,
+) -> io::Result<(u16, String)> {
+    upstream_http_request_with_headers_and_timeout(
+        base_url,
+        default_port,
+        method,
+        path,
+        bearer_token,
+        &[],
+        body,
+        timeout,
+    )
+}
+
+/// Performs a bounded pure-Rust HTTP/1.1 request with custom headers and an explicit timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn upstream_http_request_with_headers_and_timeout(
+    base_url: &str,
+    default_port: u16,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: Option<&str>,
     timeout: Duration,
 ) -> io::Result<(u16, String)> {
@@ -251,6 +297,15 @@ pub fn upstream_http_request_with_timeout(
         && !tok.is_empty()
     {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        if !k.is_empty()
+            && !v.is_empty()
+            && !k.chars().any(|c| c.is_control() || c == ':')
+            && !v.chars().any(|c| c.is_control())
+        {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
     }
     if !body_bytes.is_empty() {
         req.push_str(&format!(
@@ -394,6 +449,11 @@ fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// Returns whether a top-level JSON object property `key` is present (regardless of value type).
+pub(crate) fn has_json_field(json: &str, key: &str) -> bool {
+    find_json_field_value(json, key).is_some()
 }
 
 /// Extracts a JSON string property value from a top-level JSON object.

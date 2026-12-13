@@ -102,11 +102,8 @@ local function registerShopWorldMarkers()
     end
 end
 
-RegisterKeyMapping("+cta_shop_interact", "Interact With Nearby Shop", "keyboard", "E")
-
-RegisterCommand("+cta_shop_interact", function(_src, _args)
-    TriggerServerEvent("cta:shops:open")
-end, false)
+-- Shop interaction uses `lib.target.addSphereZone` (+ `/shop`) via `+cta_lib_interact` ("E"),
+-- avoiding a duplicate global "E" keybind collision with Garages and Job Centers.
 
 RegisterNetEvent("cta:ui:shopZoneChanged", function(zoneId, zoneKind)
     if zoneId and zoneId ~= "" then

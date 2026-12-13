@@ -7,10 +7,12 @@
 //! absolute path). [`discover_game_dir`] tries, first match wins:
 //!
 //! 1. a `game-dir.txt` that already names a game folder;
-//! 2. VODKA's launcher config (`paths.gameDir` in `launcher-config.json`): in the install
+//! 2. the install folder itself when it is a single-folder host layout holding
+//!    [`GAME_EXE_FILENAME`] (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`);
+//! 3. VODKA's launcher config (`paths.gameDir` in `launcher-config.json`): in the install
 //!    folder, beside the host program (portable), then `%APPDATA%\app.skuza.vodka\`. It is the
 //!    player's current choice, so it comes before the variables;
-//! 3. `LARP_GAME_DIR`, then `<host prefix>_GAME_DIR` when the prefix differs (VODKA only uses
+//! 4. `LARP_GAME_DIR`, then `<host prefix>_GAME_DIR` when the prefix differs (VODKA only uses
 //!    them to seed a first run).
 //!
 //! The file is only ever **created**: one that exists is left alone, valid or not. A file that
@@ -81,7 +83,7 @@ pub fn is_game_dir(dir: &Path) -> bool {
 }
 
 /// Reads a small regular file as UTF-8 (`None` when missing, too large or not text).
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -112,13 +114,38 @@ pub fn inspect_game_dir_file(install_dir: &Path) -> GameDirFile {
 }
 
 /// Reads `paths.gameDir` from the text of VODKA's `launcher-config.json`.
-///
-/// Walks the text once down to the `gameDir` key of the top-level `paths` object. Strings are
-/// stepped over without decoding (an escape this code does not know, in a value it does not
-/// need, must not stop the walk); only the `gameDir` value is decoded, including Unicode
-/// escapes. Anything that is not that shape, or nests deeper than
-/// [`MAX_JSON_DEPTH`], gives `None`.
 pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
+    parse_vodka_field(json, "paths", "gameDir")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// A decoded JSON scalar value from VODKA's `launcher-config.json`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VodkaValue {
+    /// A JSON string literal, unescaped.
+    Str(String),
+    /// A non-string JSON scalar token (`true`, `false`, `null`, or a number).
+    Raw(String),
+}
+
+/// Reads `<section>.<key>` from the text of VODKA's `launcher-config.json`: a string decoded, or
+/// the text of any other scalar (`true`, `12`, `null`). `None` when it is missing, or an object or
+/// an array.
+///
+/// Walks the text once down to `key` in the top-level `section` object. Strings are stepped over
+/// without decoding (an escape this code does not know, in a value it does not need, must not
+/// stop the walk); only the value asked for is decoded, including Unicode escapes. Anything that
+/// is not that shape, or nests deeper than [`MAX_JSON_DEPTH`], gives `None`.
+pub fn parse_vodka_field(json: &str, section: &str, field: &str) -> Option<String> {
+    match parse_vodka_value(json, section, field)? {
+        VodkaValue::Str(s) | VodkaValue::Raw(s) => Some(s),
+    }
+}
+
+/// Same as [`parse_vodka_field`], preserving whether the JSON value was a quoted string or a raw
+/// scalar (`true`, `false`, number, `null`).
+pub(crate) fn parse_vodka_value(json: &str, section: &str, field: &str) -> Option<VodkaValue> {
     let b = json.as_bytes();
     let (mut i, mut depth, mut paths_depth, mut after_paths_key) = (0, 0usize, None, false);
     while i < b.len() {
@@ -127,20 +154,37 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
                 after_paths_key = false;
                 let mut end = i + 1;
                 while *b.get(end)? != b'"' {
-                    end += if b[end] == b'\\' { 2 } else { 1 };
+                    if b[end] == b'\\' {
+                        // Ensure the escaped byte exists and avoid landing mid-UTF-8 sequence.
+                        let next = *b.get(end + 1)?;
+                        if !next.is_ascii() {
+                            return None;
+                        }
+                        end += 2;
+                    } else {
+                        end += 1;
+                    }
                 }
-                let key = &json[i + 1..end];
+                let key = json.get(i + 1..end)?;
                 i = end + 1;
                 let mut k = i;
                 while b.get(k).is_some_and(u8::is_ascii_whitespace) {
                     k += 1;
                 }
                 if b.get(k) == Some(&b':') {
-                    if depth == 1 && key == "paths" {
+                    if depth == 1 && key == section {
                         after_paths_key = true;
-                    } else if paths_depth == Some(depth) && key == "gameDir" {
-                        let value = decode_json_string(json[k + 1..].trim_start())?;
-                        return (!value.is_empty()).then(|| PathBuf::from(value));
+                    } else if paths_depth == Some(depth) && key == field {
+                        let rest = json[k + 1..].trim_start();
+                        if rest.starts_with('"') {
+                            return decode_json_string(rest).map(VodkaValue::Str);
+                        }
+                        let end = rest
+                            .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+                            .unwrap_or(rest.len());
+                        let token = &rest[..end];
+                        return (!token.is_empty() && !token.starts_with(['{', '[']))
+                            .then(|| VodkaValue::Raw(token.to_owned()));
                     }
                 }
                 continue;
@@ -217,6 +261,11 @@ fn decode_json_string(s: &str) -> Option<String> {
 pub fn discover_game_dir(src: &GameDirSources<'_>) -> Option<PathBuf> {
     if let GameDirFile::Valid(dir) = inspect_game_dir_file(src.install_dir) {
         return Some(dir);
+    }
+    // Single-folder host layout (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`):
+    // auto-populate the game files folder from `install_dir` itself with zero extra prompt.
+    if src.install_dir.is_absolute() && is_game_dir(src.install_dir) {
+        return Some(src.install_dir.to_path_buf());
     }
     let accept = |dir: PathBuf| (dir.is_absolute() && is_game_dir(&dir)).then_some(dir);
     // VODKA's saved config is the player's current choice: it comes before the variable, which
@@ -364,6 +413,203 @@ pub(crate) fn heal_with(
     } else {
         GameDirHeal::AlreadySet
     })
+}
+
+/// Outcome of ensuring `<install_dir>\game-dir.txt` is playable before launch (F01).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GameDirLaunchCheck {
+    /// `game-dir.txt` is already valid (or no host requiring it is present).
+    Ready,
+    /// `game-dir.txt` was missing and has been created.
+    Healed(PathBuf),
+    /// An unusable `game-dir.txt` was repaired after preserving the original file as a backup.
+    Repaired {
+        new_dir: PathBuf,
+        previous_backup: PathBuf,
+    },
+    /// An existing `game-dir.txt` is invalid/unusable and was preserved because repair was declined.
+    NeedsRepair {
+        host_name: String,
+        file_path: PathBuf,
+        recorded_value: Option<String>,
+    },
+    /// `game-dir.txt` is missing and no valid game folder was discovered or chosen.
+    Cancelled {
+        host_name: String,
+        file_path: PathBuf,
+    },
+}
+
+/// Replaces an existing unusable `<install_dir>\game-dir.txt` with `new_game_dir`:
+/// verifies `new_game_dir` holds the game, stages and verifies the replacement first, preserves
+/// the previous file under a unique `game-dir.txt.before-repair-<unix>[-<n>]` backup, and
+/// atomically renames the verified replacement into place. Returns the backup path.
+pub fn repair_game_dir_file(
+    install_dir: &Path,
+    new_game_dir: &Path,
+) -> Result<PathBuf, InstallerError> {
+    if !is_game_dir(new_game_dir) {
+        return Err(InstallerError::Manifest(format!(
+            "'{}' does not contain {GAME_EXE_FILENAME}",
+            new_game_dir.display()
+        )));
+    }
+    crate::validate_target_dir(install_dir)?;
+    let text = file_text(new_game_dir)?;
+    let dest = install_dir.join(GAME_DIR_FILENAME);
+    crate::ensure_outside_sp_data(install_dir, &dest)?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    // 1. Stage and verify the replacement before touching the original file.
+    let stage = install_dir.join(format!(
+        "{GAME_DIR_FILENAME}.repair-stage.{}.{stamp}",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&stage);
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)?;
+        if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&stage);
+            return Err(err.into());
+        }
+    }
+    let verified = read_text(&stage)
+        .and_then(|t| t.trim_start_matches('\u{FEFF}').lines().next().map(str::trim).map(PathBuf::from))
+        .is_some_and(|d| is_game_dir(&d));
+    if !verified {
+        let _ = fs::remove_file(&stage);
+        return Err(InstallerError::Manifest(
+            "replacement game-dir.txt could not be verified after staging".to_owned(),
+        ));
+    }
+
+    // 2. Preserve the original file under a unique backup name before replacing it.
+    let orig_bytes = fs::read(&dest).inspect_err(|_| {
+        let _ = fs::remove_file(&stage);
+    })?;
+    let mut backup_path = None;
+    for n in 0..1000u32 {
+        let name = if n == 0 {
+            format!("{GAME_DIR_FILENAME}.before-repair-{stamp}")
+        } else {
+            format!("{GAME_DIR_FILENAME}.before-repair-{stamp}-{n}")
+        };
+        let cand = install_dir.join(name);
+        crate::ensure_outside_sp_data(install_dir, &cand)?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(&orig_bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&cand);
+                    let _ = fs::remove_file(&stage);
+                    return Err(err.into());
+                }
+                backup_path = Some(cand);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&stage);
+                return Err(e.into());
+            }
+        }
+    }
+    let backup = match backup_path {
+        Some(p) => p,
+        None => {
+            let _ = fs::remove_file(&stage);
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no free backup name to preserve existing game-dir.txt",
+            )));
+        }
+    };
+
+    // 3. Atomically swap the verified replacement into place.
+    if let Err(err) = fs::rename(&stage, &dest) {
+        let _ = fs::remove_file(&stage);
+        return Err(err.into());
+    }
+    Ok(backup)
+}
+
+/// Explicitly sets `<install_dir>\game-dir.txt` to `new_game_dir` in response to a user choice.
+/// Validates `new_game_dir` holds [`GAME_EXE_FILENAME`] and enforces SP-data isolation.
+/// Creates the file when missing (`Ok(None)`), leaves an already-matching file untouched
+/// (`Ok(None)`), or safely replaces an existing file after backing it up (`Ok(Some(backup))`) via
+/// [`repair_game_dir_file`].
+pub fn set_game_dir_file(
+    install_dir: &Path,
+    new_game_dir: &Path,
+) -> Result<Option<PathBuf>, InstallerError> {
+    if !is_game_dir(new_game_dir) {
+        return Err(InstallerError::Manifest(format!(
+            "'{}' does not contain {GAME_EXE_FILENAME}",
+            new_game_dir.display()
+        )));
+    }
+    crate::validate_target_dir(install_dir)?;
+    let dest = install_dir.join(GAME_DIR_FILENAME);
+    crate::ensure_outside_sp_data(install_dir, &dest)?;
+    if matches!(inspect_game_dir_file(install_dir), GameDirFile::Valid(ref existing) if existing == new_game_dir)
+    {
+        return Ok(None);
+    }
+    if create_game_dir_file(install_dir, new_game_dir)? {
+        return Ok(None);
+    }
+    repair_game_dir_file(install_dir, new_game_dir).map(Some)
+}
+
+/// Ensures `game-dir.txt` is playable before launch, surfacing an explicit repair flow when an
+/// existing file is invalid/unusable instead of silently discarding `GameDirHeal::Unusable`.
+pub fn resolve_game_dir_for_launch(
+    install_dir: &Path,
+    ask_missing: impl FnOnce() -> Option<PathBuf>,
+    confirm_repair: impl FnOnce(&str, &Path, Option<&str>) -> Option<PathBuf>,
+) -> Result<GameDirLaunchCheck, InstallerError> {
+    let Some(host) = crate::host::detect_host(install_dir) else {
+        return Ok(GameDirLaunchCheck::Ready);
+    };
+    let file_path = install_dir.join(GAME_DIR_FILENAME);
+    match heal_game_dir_file(install_dir, ask_missing)? {
+        GameDirHeal::AlreadySet => Ok(GameDirLaunchCheck::Ready),
+        GameDirHeal::Written(dir) => Ok(GameDirLaunchCheck::Healed(dir)),
+        GameDirHeal::NotFound => Ok(GameDirLaunchCheck::Cancelled {
+            host_name: host.name,
+            file_path,
+        }),
+        GameDirHeal::Unusable => {
+            let recorded_value = read_text(&file_path)
+                .and_then(|t| t.trim_start_matches('\u{FEFF}').lines().next().map(|l| l.trim().to_owned()))
+                .filter(|s| !s.is_empty());
+            match confirm_repair(&host.name, &file_path, recorded_value.as_deref()) {
+                Some(new_dir) => {
+                    let previous_backup = repair_game_dir_file(install_dir, &new_dir)?;
+                    Ok(GameDirLaunchCheck::Repaired {
+                        new_dir,
+                        previous_backup,
+                    })
+                }
+                None => Ok(GameDirLaunchCheck::NeedsRepair {
+                    host_name: host.name,
+                    file_path,
+                    recorded_value,
+                }),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -708,5 +954,189 @@ mod tests {
         let out = heal_game_dir_file(&install, || panic!("must not ask")).unwrap();
         assert_eq!(out, GameDirHeal::NotFound);
         assert!(!install.join(GAME_DIR_FILENAME).exists());
+    }
+
+    #[test]
+    fn parse_vodka_field_handles_scalars_nested_objects_bom_and_malformed_utf8_escapes() {
+        let json = "\u{feff}{\"launch\":{\"nested\":{\"resolution\":\"720p\"},\"resolution\":\"2560x1440\",\"ultrawide\":true,\"nullVal\":null,\"arr\":[1,2]}}";
+        assert_eq!(
+            parse_vodka_field(json, "launch", "resolution").as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            parse_vodka_field(json, "launch", "ultrawide").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            parse_vodka_field(json, "launch", "nullVal").as_deref(),
+            Some("null")
+        );
+        assert_eq!(parse_vodka_field(json, "launch", "nested"), None);
+        assert_eq!(parse_vodka_field(json, "launch", "arr"), None);
+        // Malformed backslash before a multi-byte UTF-8 character must return None, never panic.
+        assert_eq!(
+            parse_vodka_field("{\"launch\":{\"\\é\":\"x\",\"resolution\":\"1080p\"}}", "launch", "resolution"),
+            None
+        );
+    }
+
+    #[test]
+    fn f01_unusable_or_quoted_game_dir_offers_repair_and_preserves_original_until_verified() {
+        let root = temp_dir("f01_unusable");
+        let install = plain(&root, "vodka_install");
+        fs::create_dir_all(install.join("bin")).unwrap();
+        fs::write(install.join("bin").join("vodka.exe"), b"MZ").unwrap();
+        let valid_game = game(&root, "SaintsGame");
+        let not_a_game = plain(&root, "not_a_game");
+
+        // Quoted or broken existing game-dir.txt is Unusable.
+        let file_path = install.join(GAME_DIR_FILENAME);
+        let original_bytes = format!("\"{}\"\r\n", valid_game.display()).into_bytes();
+        fs::write(&file_path, &original_bytes).unwrap();
+
+        // 1. Declining repair MUST return NeedsRepair naming host + path, never Ready, and keep original bytes.
+        let declined = resolve_game_dir_for_launch(
+            &install,
+            || panic!("must not use missing-file picker for existing unusable file"),
+            |_host, _path, _recorded| None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                declined,
+                GameDirLaunchCheck::NeedsRepair { ref host_name, ref file_path, .. }
+                if host_name.eq_ignore_ascii_case("vodka") && file_path.ends_with(GAME_DIR_FILENAME)
+            ),
+            "declined repair of unusable game-dir.txt must return NeedsRepair, not Ready; got {declined:?}"
+        );
+        assert_eq!(fs::read(&file_path).unwrap(), original_bytes);
+
+        // 2. Providing an invalid replacement folder MUST fail and keep original file untouched.
+        let bad_replace = resolve_game_dir_for_launch(
+            &install,
+            || None,
+            |_host, _path, _recorded| Some(not_a_game.clone()),
+        );
+        assert!(bad_replace.is_err(), "invalid replacement folder must be rejected");
+        assert_eq!(fs::read(&file_path).unwrap(), original_bytes);
+
+        // 3. Providing a valid replacement folder preserves original in backup and writes verified replacement.
+        let repaired = resolve_game_dir_for_launch(
+            &install,
+            || None,
+            |_host, _path, _recorded| Some(valid_game.clone()),
+        )
+        .unwrap();
+        match repaired {
+            GameDirLaunchCheck::Repaired {
+                new_dir,
+                previous_backup,
+            } => {
+                assert_eq!(new_dir, valid_game);
+                assert_eq!(fs::read(&previous_backup).unwrap(), original_bytes);
+                assert_eq!(inspect_game_dir_file(&install), GameDirFile::Valid(valid_game));
+            }
+            other => panic!("expected Repaired, got {other:?}"),
+        }
+
+        // 4. Missing file when user cancels folder picker MUST return Cancelled, not Ready.
+        fs::remove_file(&file_path).unwrap();
+        let cancelled = resolve_game_dir_for_launch(&install, || None, |_, _, _| None).unwrap();
+        assert!(
+            matches!(cancelled, GameDirLaunchCheck::Cancelled { .. }),
+            "cancelled missing-file prompt must return Cancelled, not Ready; got {cancelled:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_game_dir_file_creates_updates_with_backup_and_rejects_invalid() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-set-game-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("vodka");
+        let game_a = root.join("game-a");
+        let game_b = root.join("game-b");
+        let invalid = root.join("not-a-game");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&game_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        fs::create_dir_all(&invalid).unwrap();
+        fs::write(game_a.join(GAME_EXE_FILENAME), b"mz").unwrap();
+        fs::write(game_b.join(GAME_EXE_FILENAME), b"mz").unwrap();
+
+        // Missing game_scarlett_master.exe is rejected without creating game-dir.txt.
+        assert!(set_game_dir_file(&install, &invalid).is_err());
+        assert_eq!(inspect_game_dir_file(&install), GameDirFile::Missing);
+
+        // First valid selection creates game-dir.txt cleanly (no backup needed).
+        assert_eq!(set_game_dir_file(&install, &game_a).unwrap(), None);
+        assert_eq!(
+            inspect_game_dir_file(&install),
+            GameDirFile::Valid(game_a.clone())
+        );
+
+        // Selecting the same valid folder again is a no-op (no spurious backup).
+        assert_eq!(set_game_dir_file(&install, &game_a).unwrap(), None);
+
+        // Switching to a second valid folder backs up the previous file and swaps cleanly.
+        let backup = set_game_dir_file(&install, &game_b)
+            .unwrap()
+            .expect("replacing existing game-dir.txt must preserve a backup");
+        assert!(backup.is_file());
+        assert_eq!(
+            inspect_game_dir_file(&install),
+            GameDirFile::Valid(game_b.clone())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue60_single_folder_host_layout_discovers_install_dir_and_preserves_guards() {
+        let root = temp_dir("issue60_single_folder");
+
+        // 1. OceanDrive single-folder host layout: victory.exe beside game_scarlett_master.exe + data\.
+        let ocean = game(&root, "OceanDrive");
+        fs::write(ocean.join("victory.exe"), b"MZ").unwrap();
+        fs::create_dir_all(ocean.join("data")).unwrap();
+        fs::write(ocean.join("data").join("save.dat"), b"sp-save").unwrap();
+        fs::create_dir_all(ocean.join("data").join("sub")).unwrap();
+        fs::create_dir_all(ocean.join("nested")).unwrap();
+
+        assert!(crate::validate_target_dir(&ocean).is_ok());
+        assert_eq!(discover_game_dir_in_system(&ocean), Some(ocean.clone()));
+        assert_eq!(
+            heal_game_dir_file(&ocean, || panic!("must auto-discover single-folder game dir"))
+                .unwrap(),
+            GameDirHeal::Written(ocean.clone())
+        );
+        assert_eq!(
+            inspect_game_dir_file(&ocean),
+            GameDirFile::Valid(ocean.clone())
+        );
+        assert_eq!(fs::read(ocean.join("data").join("save.dat")).unwrap(), b"sp-save");
+
+        // 2. SP data\, nested subfolders inside data\, and nested subfolders inside a game dir are STILL refused.
+        assert!(crate::validate_target_dir(&ocean.join("data")).is_err());
+        assert!(crate::validate_target_dir(&ocean.join("data").join("sub")).is_err());
+        assert!(crate::validate_target_dir(&ocean.join("nested")).is_err());
+
+        // 3. Plain game directory without any host runtime is STILL refused.
+        let plain_game = game(&root, "PlainGame");
+        assert!(crate::validate_target_dir(&plain_game).is_err());
+        assert_eq!(discover_game_dir_in_system(&plain_game), None);
+
+        // 4. Leonardo\game is unconditionally refused even if a host exe is present.
+        let leonardo = root.join("Leonardo").join("game");
+        fs::create_dir_all(&leonardo).unwrap();
+        fs::write(leonardo.join(GAME_EXE_FILENAME), b"MZ").unwrap();
+        fs::write(leonardo.join("victory.exe"), b"MZ").unwrap();
+        assert!(crate::validate_target_dir(&leonardo).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

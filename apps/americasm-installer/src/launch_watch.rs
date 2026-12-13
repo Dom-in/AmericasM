@@ -87,13 +87,30 @@ pub fn parse_boot_step(text: &str) -> Option<BootStep> {
     Some(step)
 }
 
+/// Maximum coarse filesystem timestamp lag relative to `SystemTime::now()` that still counts as
+/// belonging to the current launch.
+///
+/// On Windows NTFS, `LastWriteTime` tracks the coarse system timer tick (~15.6 ms) while
+/// `SystemTime::now()` uses the precise clock. A 50 ms tolerance covers that tick skew without
+/// accepting a `boot-state.txt` left behind by a previous session that exited 100 ms–2 s earlier
+/// (M3-INST-01). Note that `boot-state.txt` must not be deleted before launch because
+/// `americasm-client-asi`'s `boot_guard` reads the previous run's file to track crash streaks.
+pub const MTIME_CLOCK_TOLERANCE: Duration = Duration::from_millis(50);
+
+/// Returns `true` when `modified` predates `started` by more than [`MTIME_CLOCK_TOLERANCE`],
+/// indicating the file belongs to a previous launch rather than the current one (M3-INST-01).
+fn is_mtime_stale(modified: SystemTime, started: SystemTime) -> bool {
+    started
+        .duration_since(modified)
+        .is_ok_and(|age| age > MTIME_CLOCK_TOLERANCE)
+}
+
 /// The step of the start that began at `started`, from `<data_dir>\boot-state.txt`. A file
 /// older than the start belongs to an earlier one and gives `None`.
 pub fn read_boot_step(data_dir: &Path, started: SystemTime) -> Option<BootStep> {
     let path = data_dir.join(BOOT_STATE_FILENAME);
     let modified = fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    // File times can trail the clock a little on some file systems.
-    if modified + Duration::from_secs(2) < started {
+    if is_mtime_stale(modified, started) {
         return None;
     }
     let mut text = String::new();
@@ -191,6 +208,162 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Explicit launch lifecycle stages separating attempted, spawned, open, joined, disconnected,
+/// already-running, and unknown/timed-out boot status (F07/F15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchLifecycleStage {
+    Attempted,
+    Spawned,
+    Open,
+    Joined,
+    Disconnected,
+    AlreadyRunning,
+    UnknownBootStatus,
+}
+
+impl LaunchLifecycleStage {
+    /// Returns `true` only when a launch has received a positive confirmation from the running
+    /// client (`Open` or `Joined`) so recent-server history may be committed.
+    pub const fn confirms_launch_history(self) -> bool {
+        matches!(self, Self::Open | Self::Joined)
+    }
+}
+
+/// Parses `boot-state.txt` into an explicit [`LaunchLifecycleStage`], separating `Spawned`,
+/// `Open`, `Joined`, and `Disconnected`.
+pub fn parse_launch_stage(text: &str) -> Option<LaunchLifecycleStage> {
+    let mut stage = None;
+    let mut overlay_active = false;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "stage" => stage = Some(value.trim().to_owned()),
+            "overlay_active" => overlay_active = value.trim() == "1",
+            _ => {}
+        }
+    }
+    let parsed = match stage?.as_str() {
+        "attached" => LaunchLifecycleStage::Spawned,
+        "hooks_installed" if !overlay_active => LaunchLifecycleStage::Open,
+        "hooks_installed" => LaunchLifecycleStage::Spawned,
+        "overlay_first_present" => LaunchLifecycleStage::Open,
+        "connected" | "resources_done" | "in_world" => LaunchLifecycleStage::Joined,
+        "clean_exit" => LaunchLifecycleStage::Disconnected,
+        _ => return None,
+    };
+    Some(parsed)
+}
+
+/// Reads the explicit [`LaunchLifecycleStage`] of the launch that began at `started`.
+pub fn read_launch_stage(data_dir: &Path, started: SystemTime) -> Option<LaunchLifecycleStage> {
+    let path = data_dir.join(BOOT_STATE_FILENAME);
+    let modified = fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+    if is_mtime_stale(modified, started) {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    parse_launch_stage(&text)
+}
+
+/// Snapshot of join/boot timeline fields from `boot-state.txt` (F15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootTimelineSnapshot {
+    pub stage: LaunchLifecycleStage,
+    pub step: BootStep,
+    pub download_bytes: Option<u64>,
+    pub wait_reason: Option<String>,
+    pub last_activity_unix: Option<u64>,
+}
+
+/// Parses optional F15 timeline metadata (`download_bytes`, `wait_reason`, `last_activity_unix`)
+/// alongside the standard `stage` / `overlay_active` fields in `boot-state.txt`.
+pub fn parse_boot_timeline(text: &str) -> Option<BootTimelineSnapshot> {
+    let stage = parse_launch_stage(text)?;
+    let step = parse_boot_step(text)?;
+    let mut download_bytes = None;
+    let mut wait_reason = None;
+    let mut last_activity_unix = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let v = value.trim();
+        match key.trim() {
+            "download_bytes" => download_bytes = v.parse::<u64>().ok(),
+            "wait_reason" if !v.is_empty() => wait_reason = Some(v.to_owned()),
+            "last_activity_unix" => last_activity_unix = v.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some(BootTimelineSnapshot {
+        stage,
+        step,
+        download_bytes,
+        wait_reason,
+        last_activity_unix,
+    })
+}
+
+/// Actionable status message when startup monitoring times out or cannot confirm a first frame
+/// instead of silently reporting a green "Launched" state (F07).
+pub fn unknown_boot_status_report(step: BootStep, elapsed: Duration) -> String {
+    format!(
+        "Could not confirm that the game opened after {}s (last known step: {}). Check if the game window is open, or close it and try again.",
+        elapsed.as_secs(),
+        step.doing()
+    )
+}
+
+/// Tracks a pending recent-server connection so history is committed at most once and ONLY after
+/// a confirmed launch acknowledgement (`Open` or `Joined`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRecentConnection {
+    pub known_servers_path: std::path::PathBuf,
+    pub endpoint: String,
+    pub server_name: Option<String>,
+    pub committed: bool,
+}
+
+impl PendingRecentConnection {
+    pub fn new(
+        known_servers_path: std::path::PathBuf,
+        endpoint: String,
+        server_name: Option<String>,
+    ) -> Self {
+        Self {
+            known_servers_path,
+            endpoint,
+            server_name,
+            committed: false,
+        }
+    }
+
+    /// Commits the recent connection if `stage` confirms launch and it has not been committed yet.
+    pub fn observe_stage(&mut self, stage: LaunchLifecycleStage) -> bool {
+        if self.committed || !stage.confirms_launch_history() {
+            return false;
+        }
+        if crate::record_hub_recent_connection(
+            &self.known_servers_path,
+            &self.endpoint,
+            self.server_name.as_deref(),
+        )
+        .is_ok()
+        {
+            self.committed = true;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,15 +388,73 @@ mod tests {
     fn a_report_from_an_earlier_start_is_ignored() {
         let dir = std::env::temp_dir().join(format!("americasm_watch_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join(BOOT_STATE_FILENAME),
-            "stage=overlay_first_present\noverlay_active=1\n",
-        )
-        .unwrap();
+        let path = dir.join(BOOT_STATE_FILENAME);
+        fs::write(&path, "stage=overlay_first_present\noverlay_active=1\n").unwrap();
         let now = SystemTime::now();
         assert_eq!(read_boot_step(&dir, now), Some(BootStep::Open));
         assert_eq!(read_boot_step(&dir, now + Duration::from_secs(60)), None);
         assert_eq!(read_boot_step(&dir.join("missing"), now), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_boot_state_within_two_seconds_of_relaunch_is_ignored() {
+        // Regression for M3-INST-01: clicking Play again within 2 s of exiting/crashing must NOT
+        // treat the previous session's `boot-state.txt` (`stage=clean_exit` or
+        // `stage=overlay_first_present`) as `BootStep::Open` for the new launch.
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_watch_stale_2s_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(BOOT_STATE_FILENAME);
+        for (content, expected_stage) in [
+            (
+                "stage=clean_exit\noverlay_active=1\n",
+                LaunchLifecycleStage::Disconnected,
+            ),
+            (
+                "stage=overlay_first_present\noverlay_active=1\n",
+                LaunchLifecycleStage::Open,
+            ),
+        ] {
+            fs::write(&path, content).unwrap();
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            // Stale reports from 100 ms, 500 ms, 1 s, and 1.9 s before launch are all rejected
+            // by BOTH `read_boot_step` and `read_launch_stage` (M3-INST-01 / P1-1).
+            for lag_ms in [100u64, 500, 1000, 1900] {
+                let relaunched_at = modified + Duration::from_millis(lag_ms);
+                assert_eq!(
+                    read_boot_step(&dir, relaunched_at),
+                    None,
+                    "stale boot-state.txt written {lag_ms}ms before launch must be ignored by read_boot_step"
+                );
+                assert_eq!(
+                    read_launch_stage(&dir, relaunched_at),
+                    None,
+                    "stale boot-state.txt written {lag_ms}ms before launch must be ignored by read_launch_stage"
+                );
+            }
+            // Fresh reports written at or after launch (or within the coarse NTFS tick) are read.
+            assert_eq!(read_boot_step(&dir, modified), Some(BootStep::Open));
+            assert_eq!(read_launch_stage(&dir, modified), Some(expected_stage));
+            assert_eq!(
+                read_boot_step(&dir, modified + Duration::from_millis(15)),
+                Some(BootStep::Open)
+            );
+            assert_eq!(
+                read_launch_stage(&dir, modified + Duration::from_millis(15)),
+                Some(expected_stage)
+            );
+            assert_eq!(
+                read_boot_step(&dir, modified - Duration::from_millis(10)),
+                Some(BootStep::Open)
+            );
+            assert_eq!(
+                read_launch_stage(&dir, modified - Duration::from_millis(10)),
+                Some(expected_stage)
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -269,5 +500,92 @@ mod tests {
         assert_eq!(log_tail(&log, 10), "one\n2026  INFO two\nthree");
         assert_eq!(log_tail(&dir.join("missing.log"), 5), "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f07_lifecycle_stages_and_recent_history_commit_only_after_confirmed_open_or_joined() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_f07_recent_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_mp = dir.join("data-mp");
+        fs::create_dir_all(&data_mp).unwrap();
+        let ks_path = data_mp.join("known_servers.json");
+
+        // Stage separation: Open vs Joined vs Disconnected must be distinct.
+        assert_eq!(
+            parse_launch_stage("stage=overlay_first_present\noverlay_active=1\n"),
+            Some(LaunchLifecycleStage::Open)
+        );
+        assert_eq!(
+            parse_launch_stage("stage=connected\noverlay_active=1\n"),
+            Some(LaunchLifecycleStage::Joined)
+        );
+        assert_eq!(
+            parse_launch_stage("stage=in_world\noverlay_active=1\n"),
+            Some(LaunchLifecycleStage::Joined)
+        );
+        assert_eq!(
+            parse_launch_stage("stage=clean_exit\noverlay_active=1\n"),
+            Some(LaunchLifecycleStage::Disconnected)
+        );
+
+        // Attempted, Spawned, AlreadyRunning, UnknownBootStatus, Disconnected MUST NOT commit history.
+        let mut pending = PendingRecentConnection::new(
+            ks_path.clone(),
+            "play.example.com:30120".to_owned(),
+            Some("Example RP".to_owned()),
+        );
+        for non_confirm in [
+            LaunchLifecycleStage::Attempted,
+            LaunchLifecycleStage::Spawned,
+            LaunchLifecycleStage::AlreadyRunning,
+            LaunchLifecycleStage::UnknownBootStatus,
+            LaunchLifecycleStage::Disconnected,
+        ] {
+            assert!(
+                !pending.observe_stage(non_confirm),
+                "{non_confirm:?} must NOT commit recent connection"
+            );
+        }
+        assert!(
+            !ks_path.exists(),
+            "no recent entry should exist before confirmed open/join"
+        );
+
+        // First confirmed Open/Joined commits exactly once.
+        assert!(pending.observe_stage(LaunchLifecycleStage::Open));
+        assert!(!pending.observe_stage(LaunchLifecycleStage::Joined));
+        let saved = crate::load_hub_servers(&ks_path).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].endpoint, "play.example.com:30120");
+        assert!(saved[0].last_connected_unix > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f15_boot_timeline_parses_download_bytes_wait_reason_and_last_activity() {
+        let legacy = "stage=overlay_first_present\noverlay_active=1\n";
+        let snap_legacy = parse_boot_timeline(legacy).expect("legacy boot-state parses");
+        assert_eq!(snap_legacy.stage, LaunchLifecycleStage::Open);
+        assert_eq!(snap_legacy.step, BootStep::Open);
+        assert_eq!(snap_legacy.download_bytes, None);
+        assert_eq!(snap_legacy.wait_reason, None);
+
+        let extended = "stage=connected\noverlay_active=1\ndownload_bytes=4194304\nwait_reason=downloading resources\nlast_activity_unix=1760000000\n";
+        let snap = parse_boot_timeline(extended).expect("extended boot-state parses");
+        assert_eq!(snap.stage, LaunchLifecycleStage::Joined);
+        assert_eq!(snap.step, BootStep::Open);
+        assert_eq!(snap.download_bytes, Some(4_194_304));
+        assert_eq!(snap.wait_reason.as_deref(), Some("downloading resources"));
+        assert_eq!(snap.last_activity_unix, Some(1_760_000_000));
+
+        let unknown = unknown_boot_status_report(BootStep::OpeningWindow, Duration::from_secs(90));
+        assert!(unknown.contains("90s") && unknown.contains("opening its window"));
     }
 }

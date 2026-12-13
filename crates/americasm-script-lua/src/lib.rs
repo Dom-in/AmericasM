@@ -12,9 +12,13 @@
 
 #![forbid(unsafe_code)]
 
+mod blip_lua;
+pub mod controls;
+mod controls_lua;
 pub mod convert;
 pub mod sandbox;
 mod settings_tab_lua;
+mod world_env_lua;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,21 +40,24 @@ use americasm_proto::{
     BagTarget, BagValue, EventTarget, MAX_ACTION_COORD_ABS, NetEntityId, PlayerId,
     ShopAppearanceRequest, ShopKind, ShopZone,
 };
-use americasm_resources::ResourceBundle;
+use americasm_resources::{EventDirection, ResourceBundle, TypedEventsManifest};
 use americasm_scripting::mysql_compat::{self, MYSQL_SHARED_RESOURCE, MySqlParams, MySqlVerb};
 use americasm_scripting::settings_tabs;
 use americasm_scripting::{
     AceEngine, AppearancePatch, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest,
     CapabilityPolicy, ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge,
-    DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST,
-    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge,
-    KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES,
-    MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE,
-    OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics,
-    RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
-    ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
-    normalize_control_name, resource_db_table_prefix, validate_convar_key,
-    validate_economy_account_name, validate_resource_sql,
+    DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_NOTIFY, EVENT_RPC_REQUEST,
+    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, HudNotice, InMemoryKvpStore,
+    KvpBridge, KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
+    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS,
+    MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind, OutboundEvent, PersistentTaskBridge,
+    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptBlip,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, TYPED_EVENT_ENVELOPE_FIELDS_KEY,
+    TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventRegistry, encode_typed_event_envelope,
+    normalize_control_name, parse_schedule_job_request, resource_db_table_prefix,
+    validate_convar_key, validate_economy_account_name, validate_resource_sql,
+    validate_typed_event_args,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -173,6 +180,8 @@ enum BlipOp {
         resource: Arc<str>,
         id: u32,
     },
+    /// The blip as the setters left it (`blip_lua`).
+    Put(ScriptBlip),
 }
 
 enum MarkerOp {
@@ -284,6 +293,15 @@ pub trait ScreenEffectHost: Send + Sync {
     fn set_death_look_wanted(&self, wanted: bool);
 }
 
+/// A resource may inspect only its own accepted spawns. Motion ownership
+/// can migrate independently and never implies seat occupancy.
+struct ScriptVehicle {
+    resource: Arc<str>,
+    bucket: u32,
+    pos: [f32; 3],
+    seats: Vec<(i8, PlayerId)>,
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -296,13 +314,24 @@ struct BridgeState {
     player_buckets: HashMap<PlayerId, u32>,
     /// Current owner of each server-tracked entity (net ID -> player), for `NetworkGetEntityOwner`.
     entity_owners: HashMap<u32, PlayerId>,
+    spawned_vehicles: HashMap<NetEntityId, ScriptVehicle>,
+    seat_revisions: HashMap<Arc<str>, u64>,
     local_player: Option<LocalPlayerSnapshot>,
+    /// The server's world clock and weather (server side).
+    world_env: Option<americasm_scripting::WorldEnvView>,
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
     bag_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>>,
+    /// Source `StateBagStore::mutation_epoch()` matching `bag_cache`, or `None` once Lua writes
+    /// to `bag_cache` or an un-epoched sync replaces it.
+    bag_cache_epoch: Option<u64>,
+    /// Number of full `bag_cache` rebuilds executed (diagnostic/test counter for `SYNC-QA-02`).
+    bag_cache_rebuilds: u64,
     convars: ConVarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
+    /// Each blip as scripts set it, for the setters and getters (`blip_lua`).
+    blip_looks: BTreeMap<u32, ScriptBlip>,
     world_markers: BTreeMap<u32, Arc<str>>,
     next_marker_id: u32,
     world_texts: BTreeMap<u32, Arc<str>>,
@@ -313,6 +342,12 @@ struct BridgeState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
+    persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
+    presentation_bridge: Option<Arc<dyn americasm_scripting::PresentationBridge>>,
+    player_block_query: Option<Arc<dyn americasm_scripting::PlayerBlockQueryBridge>>,
+    instance_env_ops: Vec<(Arc<str>, americasm_scripting::instance_world_api::InstanceEnvOp)>,
+    instance_var_ops: Vec<(Arc<str>, americasm_scripting::instance_world_api::InstanceVarOp)>,
+    instance_vars_cache: BTreeMap<(u32, String), BagValue>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
@@ -338,7 +373,7 @@ struct BridgeState {
     marker_ops: Vec<MarkerOp>,
     world_text_ops: Vec<WorldTextOp>,
     client_world_ops: Vec<(Arc<str>, ClientWorldOp)>,
-    hud_notices: Vec<(Arc<str>, String, bool)>,
+    hud_notices: Vec<(Arc<str>, HudNotice, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
     world_ops: Vec<(Arc<str>, ServerWorldOp)>,
     deferral_actions: Vec<DeferralAction>,
@@ -364,13 +399,19 @@ impl Default for BridgeState {
             player_in_vehicle: HashSet::new(),
             player_buckets: HashMap::new(),
             entity_owners: HashMap::new(),
+            spawned_vehicles: HashMap::new(),
+            seat_revisions: HashMap::new(),
             local_player: None,
+            world_env: None,
             shop_zones: Arc::from([]),
             shop_zones_version: None,
             bag_cache: BTreeMap::new(),
+            bag_cache_epoch: None,
+            bag_cache_rebuilds: 0,
             convars: ConVarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
+            blip_looks: BTreeMap::new(),
             world_markers: BTreeMap::new(),
             next_marker_id: 1,
             world_texts: BTreeMap::new(),
@@ -381,6 +422,12 @@ impl Default for BridgeState {
             db_bridge: None,
             http_bridge: None,
             economy_bridge: None,
+            persistent_task_bridge: None,
+            presentation_bridge: None,
+            player_block_query: None,
+            instance_env_ops: Vec::new(),
+            instance_var_ops: Vec::new(),
+            instance_vars_cache: BTreeMap::new(),
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             screen_effects: None,
@@ -465,6 +512,7 @@ impl BridgeState {
             self.ace_engine = ace;
         }
         self.local_player = host.local_player_snapshot();
+        self.world_env = host.world_env();
         if let Some(local) = &self.local_player
             && local.player_id.is_valid()
         {
@@ -500,6 +548,15 @@ impl BridgeState {
         if let Some(econ) = host.economy_bridge() {
             self.economy_bridge = Some(econ);
         }
+        if let Some(tasks) = host.persistent_task_bridge() {
+            self.persistent_task_bridge = Some(tasks);
+        }
+        if let Some(pres) = host.presentation_bridge() {
+            self.presentation_bridge = Some(pres);
+        }
+        if let Some(pb) = host.player_block_query() {
+            self.player_block_query = Some(pb);
+        }
         self.next_blip_id = self.next_blip_id.max(host.next_blip_id_hint().max(1));
         self.next_marker_id = self
             .next_marker_id
@@ -508,54 +565,14 @@ impl BridgeState {
             .next_world_text_id
             .max(host.next_world_text_id_hint().max(1));
         self.next_entity_id = self.next_entity_id.max(host.next_entity_id_hint().max(1));
-        if let Some(snapshot) = host.synced_state_bags_snapshot() {
-            let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
-                BTreeMap::new();
-            if let Some(global_map) = self.bag_cache.get(&BagTarget::Global) {
-                for (k, v) in global_map {
-                    if k.starts_with("__cta_lp_") {
-                        next_cache
-                            .entry(BagTarget::Global)
-                            .or_default()
-                            .insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            for (target, key, val, rep) in snapshot {
-                if !matches!(val, BagValue::Null) {
-                    let changed = self
-                        .bag_cache
-                        .get(&target)
-                        .and_then(|m| m.get(&key))
-                        .is_none_or(|(old_v, _)| old_v != &val);
-                    if changed {
-                        self.record_bag_change(target, &key, val.clone(), rep);
-                    }
-                    next_cache
-                        .entry(target)
-                        .or_default()
-                        .insert(key, (val, rep));
-                }
-            }
-            // Detect deleted keys and notify watchers with BagValue::Null.
-            let mut removed_changes = Vec::new();
-            for (&target, old_map) in &self.bag_cache {
-                for (old_k, (_, old_rep)) in old_map {
-                    if old_k.starts_with("__cta_lp_") {
-                        continue;
-                    }
-                    let still_exists = next_cache
-                        .get(&target)
-                        .is_some_and(|m| m.contains_key(old_k));
-                    if !still_exists {
-                        removed_changes.push((target, old_k.clone(), *old_rep));
-                    }
-                }
-            }
-            self.bag_cache = next_cache;
-            for (target, k, rep) in removed_changes {
-                self.record_bag_change(target, &k, BagValue::Null, rep);
-            }
+        let host_bag_epoch = host.synced_state_bags_epoch();
+        let bag_cache_fresh =
+            host_bag_epoch.is_some() && self.bag_cache_epoch == host_bag_epoch;
+        if !bag_cache_fresh
+            && let Some(snapshot) = host.synced_state_bags_snapshot()
+        {
+            LuaScriptRuntime::apply_host_cache_full(self, snapshot);
+            self.bag_cache_epoch = host_bag_epoch;
         }
         for (key, val, scope) in host.convars_scoped_snapshot() {
             let _ = self.convars.set_scoped(&key, &val, scope);
@@ -638,6 +655,7 @@ impl BridgeState {
                 ));
             }
             if existed {
+                self.bag_cache_epoch = None;
                 self.record_bag_change(target, key, BagValue::Null, rep);
             }
             return;
@@ -661,6 +679,7 @@ impl BridgeState {
                 .insert(key.to_owned(), (val.clone(), rep));
         }
 
+        self.bag_cache_epoch = None;
         if value_changed {
             self.record_bag_change(target, key, val.clone(), rep);
         }
@@ -693,6 +712,8 @@ impl BridgeState {
             && self.client_world_ops.is_empty()
             && self.hud_notices.is_empty()
             && self.routing_bucket_ops.is_empty()
+            && self.instance_env_ops.is_empty()
+            && self.instance_var_ops.is_empty()
             && self.world_ops.is_empty()
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
@@ -740,6 +761,9 @@ impl BridgeState {
                 }
                 BlipOp::Remove { resource, id } => {
                     let _ = host.remove_blip(&resource, id);
+                }
+                BlipOp::Put(blip) => {
+                    let _ = host.put_blip(blip);
                 }
             }
         }
@@ -801,11 +825,16 @@ impl BridgeState {
                 }
             }
         }
-        for (res, text, is_help) in self.hud_notices.drain(..) {
+        for (res, notice, is_help) in self.hud_notices.drain(..) {
             if is_help {
-                host.show_help_text(&res, &text)?;
+                host.show_help_text(&res, &notice.body)?;
+            } else if notice.title.is_empty()
+                && notice.kind == NoticeKind::Info
+                && notice.duration_ms == americasm_scripting::notice::DEFAULT_NOTICE_MS
+            {
+                host.show_notification(&res, &notice.body)?;
             } else {
-                host.show_notification(&res, &text)?;
+                host.show_notice(&res, &notice)?;
             }
         }
         for (res, op) in self.routing_bucket_ops.drain(..) {
@@ -817,6 +846,12 @@ impl BridgeState {
                     host.set_entity_routing_bucket(&res, nid, bucket)?;
                 }
             }
+        }
+        for (res, op) in self.instance_env_ops.drain(..) {
+            let _ = host.push_instance_env_op(&res, op)?;
+        }
+        for (res, op) in self.instance_var_ops.drain(..) {
+            let _ = host.push_instance_var_op(&res, op)?;
         }
         for (res, op) in self.world_ops.drain(..) {
             match op {
@@ -838,6 +873,9 @@ impl BridgeState {
                 }
                 ServerWorldOp::SetPlayerHealth { target_id, health } => {
                     let _ = host.set_player_health(&res, target_id, health)?;
+                }
+                ServerWorldOp::SetWorldEnv(patch) => {
+                    let _ = host.set_world_env(&res, patch)?;
                 }
                 ServerWorldOp::GivePlayerWeapon {
                     target_id,
@@ -993,9 +1031,80 @@ impl BridgeState {
         }
         Ok(())
     }
+
+    /// Removes every resource-owned registration, handle, ACE grant, and queued host mutation
+    /// emitted by `name` (leaving diagnostic logs intact) so a failed load leaves zero side effects.
+    fn purge_resource_pending_ops(&mut self, name: &str) {
+        self.resource_caps.remove(name);
+        self.blips.retain(|_, owner| owner.as_ref() != name);
+        self.blip_looks.retain(|_, b| b.resource != name);
+        self.world_markers.retain(|_, owner| owner.as_ref() != name);
+        self.world_texts.retain(|_, owner| owner.as_ref() != name);
+        self.kvp_find_handles.clear_resource(name);
+        self.commands.retain(|(res, _, _)| res.as_ref() != name);
+        self.key_mappings
+            .retain(|(res, _, _, _, _)| res.as_ref() != name);
+        self.settings_tabs.retain(|(res, _), _| res.as_ref() != name);
+        self.settings_tab_ops.retain(|(res, _)| res.as_ref() != name);
+        self.bag_writes
+            .retain(|(res, _, _, _, _)| res.as_ref() != name);
+        self.convar_writes
+            .retain(|(res, _, _, _)| res.as_ref() != name);
+        self.blip_ops.retain(|op| match op {
+            BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+            BlipOp::Put(blip) => blip.resource != name,
+        });
+        self.marker_ops.retain(|op| match op {
+            MarkerOp::Add { resource, .. } | MarkerOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.world_text_ops.retain(|op| match op {
+            WorldTextOp::Add { resource, .. } | WorldTextOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.client_world_ops
+            .retain(|(res, _)| res.as_ref() != name);
+        self.hud_notices.retain(|(res, _, _)| res.as_ref() != name);
+        self.routing_bucket_ops
+            .retain(|(res, _)| res.as_ref() != name);
+        self.world_ops.retain(|(res, _)| res.as_ref() != name);
+        self.ace_ops.retain(|op| match op {
+            AceOp::AddAce { resource, .. }
+            | AceOp::RemoveAce { resource, .. }
+            | AceOp::AddPrincipal { resource, .. }
+            | AceOp::RemovePrincipal { resource, .. } => resource.as_ref() != name,
+        });
+        self.server_callback_regs
+            .retain(|(res, _)| res.as_ref() != name);
+        self.nui_callback_regs
+            .retain(|(res, _)| res.as_ref() != name);
+        self.nui_messages.retain(|(res, _)| res.as_ref() != name);
+        self.nui_focus_ops
+            .retain(|(res, _, _)| res.as_ref() != name);
+        self.nui_keep_input_ops
+            .retain(|(res, _)| res.as_ref() != name);
+        self.bag_watcher_ops.retain(|op| match op {
+            BagWatcherOp::Add { resource, .. } | BagWatcherOp::Remove { resource, .. } => {
+                resource.as_ref() != name
+            }
+        });
+        self.outbound_events.retain(|ev| match ev {
+            OutboundEvent::Server { resource, .. }
+            | OutboundEvent::Client { resource, .. }
+            | OutboundEvent::Local { resource, .. } => resource != name,
+        });
+        let _ = self.ace_engine.lock_recover().revoke_resource(name);
+    }
 }
 
 struct ResourceVm {
+    /// What the [`AssemblyLoader`] keeps for the resource's assemblies; first, so it goes before
+    /// the Lua state it uses.
+    assemblies: Option<Box<dyn std::any::Any + Send>>,
     name: String,
     lua: Lua,
     watchdog: Arc<WatchdogState>,
@@ -1108,8 +1217,25 @@ impl ResourceVm {
 type SharedVmMap = Arc<Mutex<BTreeMap<String, Arc<Mutex<ResourceVm>>>>>;
 
 /// Sandboxed Lua 5.4 multi-resource runtime implementing [`ScriptRuntime`].
+/// Runs the compiled .NET assemblies (`.dll`) a server resource lists among its scripts, over
+/// the resource's own Lua state: what they call is its Lua API. Set with
+/// [`LuaScriptRuntime::set_assembly_loader`]; without one, a resource listing assemblies does
+/// not start.
+pub trait AssemblyLoader: Send + Sync {
+    /// Loads `dlls` (in order) for `resource` confined to `root_dir`; what it returns is kept
+    /// until the resource stops.
+    fn load(
+        &self,
+        resource: &str,
+        root_dir: &std::path::Path,
+        lua: &Lua,
+        dlls: &[std::path::PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String>;
+}
+
 pub struct LuaScriptRuntime {
     side: ScriptSide,
+    assembly_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
     vms: SharedVmMap,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
@@ -1118,12 +1244,17 @@ pub struct LuaScriptRuntime {
     scratch_vms: Vec<Arc<Mutex<ResourceVm>>>,
     /// While set, an event dispatch reaches only this resource (see `settings_changed`).
     event_target: Option<String>,
+    /// Optional typed network event registry for F12 schema validation and typed dispatch.
+    typed_events: TypedEventRegistry,
+    /// FiveM-style control state behind client `IsControlPressed` and friends.
+    controls: controls_lua::SharedControls,
 }
 
 impl LuaScriptRuntime {
     pub fn new(side: ScriptSide, config: LuaSandboxConfig) -> Self {
         Self {
             side,
+            assembly_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
             quarantined: Mutex::new(HashMap::new()),
@@ -1131,7 +1262,37 @@ impl LuaScriptRuntime {
             export_call_depth: Arc::new(AtomicUsize::new(0)),
             scratch_vms: Vec::new(),
             event_target: None,
+            typed_events: TypedEventRegistry::new(),
+            controls: Default::default(),
         }
+    }
+
+    /// Returns the runtime typed network event schema registry (F12).
+    pub fn typed_events(&self) -> &TypedEventRegistry {
+        &self.typed_events
+    }
+
+    /// Dispatches a local event strictly to a single named resource (used by F13 persistent tasks).
+    pub fn dispatch_event_to_resource(
+        &mut self,
+        resource: &str,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(), ScriptError> {
+        self.event_target = Some(resource.to_owned());
+        let res = self.dispatch_event_cancellable_detailed(ev, host);
+        self.event_target = None;
+        let (_, errors) = res?;
+        match errors.into_iter().next() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Lets server resources list compiled assemblies (C#) as scripts, run by `loader`; `None`
+    /// (the default) refuses such resources.
+    pub fn set_assembly_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
+        self.assembly_loader = loader;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side `DbQuery` / `DbExecute`.
@@ -1166,6 +1327,11 @@ impl LuaScriptRuntime {
         self.bridge.lock_recover().economy_bridge = bridge;
     }
 
+    /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
+    pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
+        self.bridge.lock_recover().persistent_task_bridge = bridge;
+    }
+
     /// Stops and quarantines a runaway resource after a watchdog abort so it can no longer
     /// consume tick/event CPU until explicitly reloaded, while deterministically disposing
     /// all of its host handles and ephemeral registrations in the same tick.
@@ -1174,6 +1340,7 @@ impl LuaScriptRuntime {
         let final_metrics = removed
             .map(|arc| {
                 let mut vm = arc.lock().expect("vm lock");
+                drop(vm.assemblies.take());
                 // Stop GC before dropping a quarantined VM so unguarded finalizers can never hang (`SEC-04`).
                 vm.lua.gc_stop();
                 vm.metrics_snapshot()
@@ -1188,6 +1355,7 @@ impl LuaScriptRuntime {
         {
             let mut br = self.bridge.lock_recover();
             br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.blip_looks.retain(|_, b| b.resource != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
@@ -1201,6 +1369,7 @@ impl LuaScriptRuntime {
                 BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
                     resource.as_ref() != name
                 }
+                BlipOp::Put(blip) => blip.resource != name,
             });
             br.marker_ops.retain(|op| match op {
                 MarkerOp::Add { resource, .. } | MarkerOp::Remove { resource, .. } => {
@@ -1243,15 +1412,20 @@ impl LuaScriptRuntime {
         name: &str,
         host: &dyn ScriptHostApi,
     ) -> Result<DisposalReport, ScriptError> {
+        self.typed_events.unregister_resource(name);
         let removed = self.vms.lock_recover().remove(name);
         if let Some(vm_arc) = removed {
-            vm_arc.lock().expect("vm lock").lua.gc_stop();
+            let mut vm = vm_arc.lock().expect("vm lock");
+            // The resource's assemblies stop before its Lua state goes.
+            drop(vm.assemblies.take());
+            vm.lua.gc_stop();
         } else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         }
         {
             let mut br = self.bridge.lock_recover();
             br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.blip_looks.retain(|_, b| b.resource != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
@@ -1317,6 +1491,37 @@ impl LuaScriptRuntime {
         let mut br = self.bridge.lock_recover();
         br.player_count = players.len();
         br.player_positions = players;
+        Self::apply_host_cache_bags(&mut br, bags);
+        br.bag_cache_epoch = None;
+    }
+
+    /// Updates cached player positions every tick, but skips State Bag cache iteration and
+    /// allocation whenever `source_epoch` matches the last synced `StateBagStore::mutation_epoch()`
+    /// and no Lua script wrote to `bag_cache` since. Returns `true` if bags were refreshed.
+    pub fn sync_host_cache_if_changed<I>(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        source_epoch: u64,
+        bags: impl FnOnce() -> I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = (BagTarget, String, BagValue)>,
+    {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        if br.bag_cache_epoch == Some(source_epoch) {
+            return false;
+        }
+        Self::apply_host_cache_bags(&mut br, bags());
+        br.bag_cache_epoch = Some(source_epoch);
+        true
+    }
+
+    fn apply_host_cache_bags(
+        br: &mut BridgeState,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue)>,
+    ) {
         for (t, k, v) in bags {
             if matches!(v, BagValue::Null) {
                 let removed = br
@@ -1379,6 +1584,109 @@ impl LuaScriptRuntime {
             }
         }
         br.bag_cache.retain(|_, map| !map.is_empty());
+        br.bag_cache_epoch = None;
+    }
+
+    /// Replaces the entire Lua State Bag cache (both replicated and server-private entries) from
+    /// an authoritative full snapshot, pruning deleted keys and departed player targets while
+    /// preserving local-player `__cta_lp_*` global keys.
+    pub fn replace_host_cache_full(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        Self::apply_host_cache_full(&mut br, bags);
+        br.bag_cache_epoch = None;
+    }
+
+    /// Updates cached player positions every tick, but skips cloning and rebuilding the full
+    /// `bag_cache` whenever `source_epoch` matches the last synced `StateBagStore::mutation_epoch()`
+    /// and no Lua script modified `bag_cache` since. Returns `true` if bags were rebuilt.
+    pub fn replace_host_cache_full_if_changed<I>(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        source_epoch: u64,
+        bags: impl FnOnce() -> I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        if br.bag_cache_epoch == Some(source_epoch) {
+            return false;
+        }
+        Self::apply_host_cache_full(&mut br, bags());
+        br.bag_cache_epoch = Some(source_epoch);
+        true
+    }
+
+    fn apply_host_cache_full(
+        br: &mut BridgeState,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    ) {
+        let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
+            BTreeMap::new();
+        if let Some(global_map) = br.bag_cache.get(&BagTarget::Global) {
+            for (k, v) in global_map {
+                if k.starts_with("__cta_lp_") {
+                    next_cache
+                        .entry(BagTarget::Global)
+                        .or_default()
+                        .insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut changed_entries = Vec::new();
+        for (t, k, v, rep) in bags {
+            if !matches!(v, BagValue::Null) {
+                let changed = br
+                    .bag_cache
+                    .get(&t)
+                    .and_then(|m| m.get(&k))
+                    .is_none_or(|(old_v, _)| old_v != &v);
+                if changed {
+                    changed_entries.push((t, k.clone(), v.clone(), rep));
+                }
+                next_cache.entry(t).or_default().insert(k, (v, rep));
+            }
+        }
+        let mut removed_entries = Vec::new();
+        for (&target, old_map) in &br.bag_cache {
+            for (old_k, (_, old_rep)) in old_map {
+                if old_k.starts_with("__cta_lp_") {
+                    continue;
+                }
+                if !next_cache
+                    .get(&target)
+                    .is_some_and(|m| m.contains_key(old_k))
+                {
+                    removed_entries.push((target, old_k.clone(), *old_rep));
+                }
+            }
+        }
+        br.bag_cache = next_cache;
+        br.bag_cache_rebuilds = br.bag_cache_rebuilds.saturating_add(1);
+        for (t, k, v, rep) in changed_entries {
+            br.record_bag_change(t, &k, v, rep);
+        }
+        for (t, k, rep) in removed_entries {
+            br.record_bag_change(t, &k, BagValue::Null, rep);
+        }
+    }
+
+    /// Number of full `bag_cache` rebuilds executed since runtime creation.
+    pub fn bag_cache_rebuild_count(&self) -> u64 {
+        self.bridge.lock_recover().bag_cache_rebuilds
+    }
+
+    /// Number of distinct [`BagTarget`] entries currently held in `BridgeState::bag_cache`.
+    pub fn bag_cache_target_count(&self) -> usize {
+        self.bridge.lock_recover().bag_cache.len()
     }
 
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
@@ -1388,7 +1696,65 @@ impl LuaScriptRuntime {
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
     pub fn sync_routing_buckets(&self, buckets: HashMap<PlayerId, u32>) {
-        self.bridge.lock_recover().player_buckets = buckets;
+        let mut br = self.bridge.lock_recover();
+        // A player can change worlds before the car or its seat list updates.
+        if !br.spawned_vehicles.is_empty() && br.player_buckets != buckets {
+            for revision in br.seat_revisions.values_mut() {
+                *revision = revision.wrapping_add(1);
+            }
+        }
+        br.player_buckets = buckets;
+    }
+
+    /// Register only after the authority accepts a script spawn at its requested ID.
+    pub fn track_spawned_vehicle(
+        &self,
+        resource: &str,
+        id: NetEntityId,
+        pos: [f32; 3],
+        bucket: u32,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        let resource = Arc::<str>::from(resource);
+        let revision = br.seat_revisions.entry(Arc::clone(&resource)).or_default();
+        *revision = revision.wrapping_add(1);
+        br.spawned_vehicles.insert(
+            id,
+            ScriptVehicle {
+                resource,
+                bucket,
+                pos,
+                seats: Vec::new(),
+            },
+        );
+    }
+
+    /// Borrow live cars during snapshot refresh. Unchanged seat lists allocate nothing.
+    pub fn sync_spawned_vehicles<'a>(
+        &self,
+        mut lookup: impl FnMut(NetEntityId) -> Option<(&'a americasm_proto::VehicleState, u32)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        let BridgeState {
+            spawned_vehicles,
+            seat_revisions,
+            ..
+        } = &mut *br;
+        spawned_vehicles.retain(|&id, cached| {
+            let current = lookup(id);
+            if let Some((car, bucket)) = current {
+                cached.pos = car.pos;
+                if cached.bucket == bucket && cached.seats == car.seat_occupants {
+                    return true;
+                }
+                cached.bucket = bucket;
+                cached.seats.clone_from(&car.seat_occupants);
+            }
+            if let Some(revision) = seat_revisions.get_mut(&cached.resource) {
+                *revision = revision.wrapping_add(1);
+            }
+            current.is_some()
+        });
     }
 
     /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
@@ -1442,6 +1808,21 @@ impl LuaScriptRuntime {
             .filter(|k| !k.is_empty())
             .collect();
         br.control_input_suppressed = suppressed;
+    }
+
+    /// One game frame of input for client `IsControlPressed(group, control)` and friends.
+    pub fn feed_control_frame(&self, frame: &controls::ControlFrame) {
+        self.controls.lock_recover().feed(frame);
+    }
+
+    /// Keys and pad inputs of the controls the scripts disabled in their last tick.
+    pub fn control_block_masks(&self, now: std::time::Instant) -> controls::BlockMasks {
+        self.controls.lock_recover().block_masks(now)
+    }
+
+    /// Clears live control input and disabled-control state (e.g. on disconnect / unload).
+    pub fn reset_controls(&self) {
+        self.controls.lock_recover().reset();
     }
 
     /// Returns names of all currently loaded Lua resources.
@@ -1657,6 +2038,880 @@ impl LuaScriptRuntime {
         Ok(())
     }
 
+    /// Installs F12 typed network event helpers (`RegisterTypedNetEvent`,
+    /// `TriggerTypedServerEvent`, `TriggerTypedClientEvent`) and server-only F13 restart-safe
+    /// persistent scheduled task bindings (`SchedulePersistentTask`, `AckPersistentTask`,
+    /// `CancelPersistentTask`, `GetPersistentTask`, `ListPersistentTasks`).
+    fn install_typed_events_and_scheduler(
+        &self,
+        globals: &Table,
+        lua: &Lua,
+        res_arc: &Arc<str>,
+        local_handlers: &Arc<Mutex<LocalReg>>,
+        watchdog: &Arc<WatchdogState>,
+        manifest_events: Arc<TypedEventsManifest>,
+    ) -> Result<(), mlua::Error> {
+        let normalize_lua_table_to_map = |val: Value, ctx: &str| -> mlua::Result<BTreeMap<String, ScriptValue>> {
+            if matches!(val, Value::Nil) {
+                return Ok(BTreeMap::new());
+            }
+            match lua_to_script_value(val, 0)? {
+                ScriptValue::Map(map) => Ok(map),
+                ScriptValue::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
+                _ => Err(mlua::Error::RuntimeError(format!(
+                    "{ctx} must be a key-value table"
+                ))),
+            }
+        };
+
+        // F12: `RegisterTypedNetEvent(name, handler)` (network-only; never triggered by local TriggerEvent)
+        {
+            let regs = local_handlers.clone();
+            globals.set(
+                "RegisterTypedNetEvent",
+                lua.create_function(move |lua, (name, handler): (String, Function)| {
+                    if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot register reserved system event '{name}'"
+                        )));
+                    }
+                    let mut r = regs.lock_recover();
+                    if r.total_event_handlers >= MAX_EVENT_HANDLERS_PER_VM {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "maximum event handlers per resource ({MAX_EVENT_HANDLERS_PER_VM}) exceeded"
+                        )));
+                    }
+                    let key = lua.create_registry_value(handler)?;
+                    r.typed_net_events.entry(name).or_default().push(key);
+                    r.total_event_handlers += 1;
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // F12: `TriggerTypedServerEvent(name, payloadTable)`
+        {
+            let res = Arc::clone(res_arc);
+            let bridge = self.bridge.clone();
+            let manifest = Arc::clone(&manifest_events);
+            globals.set(
+                "TriggerTypedServerEvent",
+                lua.create_function(move |_, (name, payload): (String, Value)| {
+                    if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot emit reserved system event '{name}'"
+                        )));
+                    }
+                    let fields = normalize_lua_table_to_map(
+                        payload,
+                        &format!("TriggerTypedServerEvent('{name}') payload"),
+                    )?;
+                    let envelope = if let Some(spec) = manifest.get(&name) {
+                        let candidate = encode_typed_event_envelope(spec.version, fields);
+                        let validated = validate_typed_event_args(
+                            &res,
+                            spec,
+                            EventDirection::C2S,
+                            &[candidate],
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        validated.to_wire_envelope()
+                    } else if manifest.strict {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "strict typed-events resource '{res}' cannot emit undeclared c2s event '{name}'"
+                        )));
+                    } else {
+                        encode_typed_event_envelope(1, fields)
+                    };
+                    let mut br = bridge.lock_recover();
+                    if br.outbound_events.len() < MAX_PENDING_OPS {
+                        br.outbound_events.push(OutboundEvent::Server {
+                            resource: res.to_string(),
+                            name,
+                            args: vec![envelope],
+                        });
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // F12: `TriggerTypedClientEvent(name, target, payloadTable)`
+        {
+            let res = Arc::clone(res_arc);
+            let bridge = self.bridge.clone();
+            let manifest = Arc::clone(&manifest_events);
+            globals.set(
+                "TriggerTypedClientEvent",
+                lua.create_function(move |_, (name, target, payload): (String, i64, Value)| {
+                    if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot emit reserved system event '{name}'"
+                        )));
+                    }
+                    let ev_target = if target < 0 {
+                        EventTarget::Broadcast
+                    } else if target > 0 && target <= i64::from(u16::MAX) {
+                        EventTarget::Player(PlayerId(target as u16))
+                    } else {
+                        return Err(mlua::Error::RuntimeError(
+                            "TriggerTypedClientEvent target must be -1 (broadcast) or player id > 0"
+                                .to_owned(),
+                        ));
+                    };
+                    let fields = normalize_lua_table_to_map(
+                        payload,
+                        &format!("TriggerTypedClientEvent('{name}') payload"),
+                    )?;
+                    let envelope = if let Some(spec) = manifest.get(&name) {
+                        let candidate = encode_typed_event_envelope(spec.version, fields);
+                        let validated = validate_typed_event_args(
+                            &res,
+                            spec,
+                            EventDirection::S2C,
+                            &[candidate],
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        validated.to_wire_envelope()
+                    } else if manifest.strict {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "strict typed-events resource '{res}' cannot emit undeclared s2c event '{name}'"
+                        )));
+                    } else {
+                        encode_typed_event_envelope(1, fields)
+                    };
+                    let mut br = bridge.lock_recover();
+                    if br.outbound_events.len() < MAX_PENDING_OPS {
+                        br.outbound_events.push(OutboundEvent::Client {
+                            resource: res.to_string(),
+                            name,
+                            target: ev_target,
+                            args: vec![envelope],
+                        });
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // F13: Server-only restart-safe persistent scheduled task bindings.
+        if self.side == ScriptSide::Server {
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SchedulePersistentTask",
+                    lua.create_function(
+                        move |lua,
+                              (job_name, schedule_val, handler_export, payload_val, options_val): (
+                            String,
+                            Value,
+                            String,
+                            Option<Value>,
+                            Option<Value>,
+                        )| {
+                            wd.check_budget()?;
+                            let task_bridge = bridge
+                                .lock_recover()
+                                .persistent_task_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "persistent task scheduler bridge is not available on this server"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let schedule_sv = match lua_to_script_value(schedule_val, 0)? {
+                                ScriptValue::Array(arr) if arr.is_empty() => {
+                                    ScriptValue::Map(BTreeMap::new())
+                                }
+                                other => other,
+                            };
+                            let payload_sv = match payload_val {
+                                None | Some(Value::Nil) => ScriptValue::Null,
+                                Some(v) => lua_to_script_value(v, 0)?,
+                            };
+                            let options_sv = match options_val {
+                                None | Some(Value::Nil) => None,
+                                Some(v) => Some(match lua_to_script_value(v, 0)? {
+                                    ScriptValue::Array(arr) if arr.is_empty() => {
+                                        ScriptValue::Map(BTreeMap::new())
+                                    }
+                                    other => other,
+                                }),
+                            };
+                            let now_utc_ms = task_bridge.now_utc_ms();
+                            let req = parse_schedule_job_request(
+                                &res,
+                                &job_name,
+                                &schedule_sv,
+                                &handler_export,
+                                payload_sv,
+                                options_sv.as_ref(),
+                                now_utc_ms,
+                            )
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            let job = task_bridge
+                                .schedule_job(req)
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            wd.check_budget()?;
+                            script_to_lua_value(lua, &job.inspection_view().to_script_value())
+                        },
+                    )?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "AckPersistentTask",
+                    lua.create_function(
+                        move |_,
+                              (target, ok_opt, err_opt): (
+                            Value,
+                            Option<bool>,
+                            Option<String>,
+                        )| {
+                            wd.check_budget()?;
+                            let task_bridge = bridge
+                                .lock_recover()
+                                .persistent_task_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "persistent task scheduler bridge is not available on this server"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let dispatch_id = match target {
+                                Value::Integer(n) if n > 0 => n as u64,
+                                Value::Number(f) if f.is_finite() && f >= 1.0 && f.fract() == 0.0 => {
+                                    f as u64
+                                }
+                                Value::String(s) => {
+                                    let job_name = s.to_str()?;
+                                    match task_bridge
+                                        .get_job(&res, &job_name)
+                                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+                                    {
+                                        Some(view) => match view.active_dispatch_id {
+                                            Some(did) => did,
+                                            None => return Ok(false),
+                                        },
+                                        None => return Ok(false),
+                                    }
+                                }
+                                _ => {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "AckPersistentTask requires positive dispatch_id or job_name"
+                                            .to_owned(),
+                                    ));
+                                }
+                            };
+                            let ok = ok_opt.unwrap_or(true);
+                            let acked = task_bridge
+                                .ack_job(&res, dispatch_id, ok, err_opt.as_deref())
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            wd.check_budget()?;
+                            Ok(acked)
+                        },
+                    )?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "CancelPersistentTask",
+                    lua.create_function(
+                        move |_, (job_name, reason): (String, Option<String>)| {
+                            wd.check_budget()?;
+                            let task_bridge = bridge
+                                .lock_recover()
+                                .persistent_task_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "persistent task scheduler bridge is not available on this server"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let cancelled = task_bridge
+                                .cancel_job(
+                                    &res,
+                                    &job_name,
+                                    reason.as_deref().unwrap_or("cancelled by script"),
+                                )
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            wd.check_budget()?;
+                            Ok(cancelled)
+                        },
+                    )?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "GetPersistentTask",
+                    lua.create_function(move |lua, job_name: String| {
+                        wd.check_budget()?;
+                        let task_bridge = bridge
+                            .lock_recover()
+                            .persistent_task_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "persistent task scheduler bridge is not available on this server"
+                                        .to_owned(),
+                                )
+                            })?;
+                        let view = task_bridge
+                            .get_job(&res, &job_name)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        wd.check_budget()?;
+                        match view {
+                            Some(v) => script_to_lua_value(lua, &v.to_script_value()),
+                            None => Ok(Value::Nil),
+                        }
+                    })?,
+                )?;
+            }
+
+            {
+                let res = Arc::clone(res_arc);
+                let bridge = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ListPersistentTasks",
+                    lua.create_function(move |lua, ()| {
+                        wd.check_budget()?;
+                        let task_bridge = bridge
+                            .lock_recover()
+                            .persistent_task_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "persistent task scheduler bridge is not available on this server"
+                                        .to_owned(),
+                                )
+                            })?;
+                        let views = task_bridge
+                            .list_jobs(&res)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        wd.check_budget()?;
+                        let arr: Vec<ScriptValue> = views
+                            .iter()
+                            .map(americasm_scripting::JobInspectionView::to_script_value)
+                            .collect();
+                        script_to_lua_value(lua, &ScriptValue::Array(arr))
+                    })?,
+                )?;
+            }
+
+            // F09: Per-instance environment overrides (SetInstanceWeather/Time/Clock/Scale/Reset/Destroy).
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceWeather",
+                    lua.create_function(
+                        move |_, (bucket, weather, transition_secs): (u32, String, Option<f32>)| {
+                            wd.check_budget()?;
+                            let hash = americasm_proto::instance_state::canonical_weather_hash(&weather)
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(format!("unknown weather '{weather}'"))
+                                })?;
+                            let secs = transition_secs.unwrap_or(0.0).clamp(0.0, 3600.0);
+                            let mut g = br.lock_recover();
+                            if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                                g.instance_env_ops.push((
+                                    Arc::clone(&res),
+                                    americasm_scripting::instance_world_api::InstanceEnvOp::SetWeather {
+                                        bucket,
+                                        weather_hash: hash,
+                                        transition_secs: secs,
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceWeather",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearWeather { bucket },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceTime",
+                    lua.create_function(
+                        move |_, (bucket, hour, minute, second): (u32, u8, u8, Option<u8>)| {
+                            wd.check_budget()?;
+                            if hour > 23 || minute > 59 || second.unwrap_or(0) > 59 {
+                                return Err(mlua::Error::RuntimeError(
+                                    "invalid time (expected 0..23, 0..59, 0..59)".to_owned(),
+                                ));
+                            }
+                            let mut g = br.lock_recover();
+                            if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                                g.instance_env_ops.push((
+                                    Arc::clone(&res),
+                                    americasm_scripting::instance_world_api::InstanceEnvOp::SetTime {
+                                        bucket,
+                                        hour,
+                                        minute,
+                                        second: second.unwrap_or(0),
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceTime",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearTime { bucket },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceClockFrozen",
+                    lua.create_function(move |_, (bucket, frozen): (u32, bool)| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::SetFreezeClock {
+                                    bucket,
+                                    frozen,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceClockFrozen",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearFreezeClock {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceTimeScale",
+                    lua.create_function(move |_, (bucket, scale): (u32, f32)| {
+                        wd.check_budget()?;
+                        if !scale.is_finite() || !(0.0..=60.0).contains(&scale) {
+                            return Err(mlua::Error::RuntimeError(
+                                "time scale must be finite in 0.0..=60.0".to_owned(),
+                            ));
+                        }
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::SetTimeScale {
+                                    bucket,
+                                    scale,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ResetInstanceEnvironment",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ResetEnvironment {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "DestroyInstance",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::DestroyInstance {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+
+            // F10: Per-instance shared variables (GetInstanceVar/SetInstanceVar/RemoveInstanceVar/ClearInstanceVars).
+            {
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "GetInstanceVar",
+                    lua.create_function(move |lua, (bucket, key): (u32, String)| {
+                        wd.check_budget()?;
+                        let val = br
+                            .lock_recover()
+                            .instance_vars_cache
+                            .get(&(bucket, key))
+                            .cloned();
+                        match val {
+                            Some(v) => bag_to_lua_value(lua, &v),
+                            None => Ok(Value::Nil),
+                        }
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceVar",
+                    lua.create_function(move |_, (bucket, key, val): (u32, String, Value)| {
+                        wd.check_budget()?;
+                        let bv = lua_to_bag_value(val)?;
+                        let mut g = br.lock_recover();
+                        if matches!(bv, BagValue::Null) {
+                            g.instance_vars_cache.remove(&(bucket, key.clone()));
+                        } else {
+                            g.instance_vars_cache
+                                .insert((bucket, key.clone()), bv.clone());
+                        }
+                        if g.instance_var_ops.len() < MAX_PENDING_OPS {
+                            g.instance_var_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceVarOp::Set {
+                                    bucket,
+                                    key,
+                                    value: bv,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "RemoveInstanceVar",
+                    lua.create_function(move |_, (bucket, key): (u32, String)| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        g.instance_vars_cache.remove(&(bucket, key.clone()));
+                        if g.instance_var_ops.len() < MAX_PENDING_OPS {
+                            g.instance_var_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceVarOp::Remove {
+                                    bucket,
+                                    key,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceVars",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        g.instance_vars_cache.retain(|(b, _), _| *b != bucket);
+                        if g.instance_var_ops.len() < MAX_PENDING_OPS {
+                            g.instance_var_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceVarOp::ClearBucket {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+
+            // F11: Synchronized Presentation Events (Schedule/Pause/Resume/Seek/Cancel).
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SchedulePresentationEvent",
+                    lua.create_function(
+                        move |_,
+                              (cue_id, duration_ms, start_delay_ms, bucket): (
+                            String,
+                            u32,
+                            Option<u64>,
+                            Option<u32>,
+                        )| {
+                            wd.check_budget()?;
+                            let pbridge = br
+                                .lock_recover()
+                                .presentation_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "presentation bridge unavailable".to_owned(),
+                                    )
+                                })?;
+                            let target = match bucket {
+                                Some(b) => americasm_scripting::ScriptPresentationTarget::Bucket(b),
+                                None => americasm_scripting::ScriptPresentationTarget::All,
+                            };
+                            let id = pbridge
+                                .schedule_presentation(
+                                    &res,
+                                    start_delay_ms.unwrap_or(0),
+                                    duration_ms,
+                                    americasm_proto::PresentationKind::CinematicCue {
+                                        cue_tag: cue_id,
+                                        metadata: Vec::new(),
+                                    },
+                                    americasm_proto::LateArrivalPolicy::SeekToLive,
+                                    target,
+                                )
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            Ok(id)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "PausePresentationEvent",
+                    lua.create_function(move |_, event_id: u64| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .pause_presentation(&res, event_id)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ResumePresentationEvent",
+                    lua.create_function(move |_, (event_id, start_delay_ms): (u64, Option<u64>)| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .resume_presentation(&res, event_id, start_delay_ms.unwrap_or(0))
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SeekPresentationEvent",
+                    lua.create_function(move |_, (event_id, target_media_ms): (u64, u32)| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .seek_presentation(&res, event_id, target_media_ms)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "CancelPresentationEvent",
+                    lua.create_function(move |_, event_id: u64| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .cancel_presentation(&res, event_id)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+
+            // F06: Read-only player-blocking query helpers.
+            {
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "IsPlayerVoiceBlocked",
+                    lua.create_function(move |_, (listener, speaker): (u16, u16)| {
+                        wd.check_budget()?;
+                        let blocked = br
+                            .lock_recover()
+                            .player_block_query
+                            .as_ref()
+                            .is_some_and(|q| q.is_voice_blocked(PlayerId(listener), PlayerId(speaker)));
+                        Ok(blocked)
+                    })?,
+                )?;
+            }
+            {
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "IsPlayerTextBlocked",
+                    lua.create_function(move |_, (listener, sender): (u16, u16)| {
+                        wd.check_budget()?;
+                        let blocked = br
+                            .lock_recover()
+                            .player_block_query
+                            .as_ref()
+                            .is_some_and(|q| {
+                                q.is_text_blocked(
+                                    PlayerId(listener),
+                                    americasm_proto::MessageOrigin::Player(PlayerId(sender)),
+                                )
+                            });
+                        Ok(blocked)
+                    })?,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// The player changed a row of `resource`'s settings tab (`value`; `None`: picked a
     /// button): the tab keeps the value and only `resource` hears
     /// `americasm:settingChanged(tab, row, value)`. Returns the value as scripts see it, or
@@ -1717,6 +2972,7 @@ impl LuaScriptRuntime {
         lua: &Lua,
         local_handlers: Arc<Mutex<LocalReg>>,
         watchdog: &Arc<WatchdogState>,
+        manifest_events: Arc<TypedEventsManifest>,
     ) -> Result<(), mlua::Error> {
         let globals = lua.globals();
         let res_arc: Arc<str> = Arc::from(resource_name);
@@ -1959,6 +3215,21 @@ impl LuaScriptRuntime {
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
         }
+        // 8c. The world clock and weather (server only): `SetWorldTime`, `SetWorldWeather`,
+        //     `FreezeWorldTime`, `GetWorldTime`, `GetWorldWeather`.
+        if self.side == ScriptSide::Server {
+            self.install_world_env(&globals, lua, &res_arc)?;
+        }
+
+        // 8c. F12 typed network event helpers + server-only F13 persistent scheduled tasks.
+        self.install_typed_events_and_scheduler(
+            &globals,
+            lua,
+            &res_arc,
+            &local_handlers,
+            watchdog,
+            manifest_events,
+        )?;
 
         // 9. `OnTick(handler)` (hard-capped at `MAX_TICK_HANDLERS_PER_VM` per resource)
         {
@@ -2495,6 +3766,32 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerCharacterName",
+                lua.create_function(move |_, raw: u16| {
+                    let appearance = {
+                        let br = bridge.lock_recover();
+                        match br.get_bag(BagTarget::Player(PlayerId(raw)), "character:appearance") {
+                            Some(BagValue::Str(json)) => json.clone(),
+                            _ => return Ok(None),
+                        }
+                    };
+                    let Ok(ScriptValue::Map(fields)) = ScriptValue::from_json(&appearance) else {
+                        return Ok(None);
+                    };
+                    let part = |key: &str| match fields.get(key) {
+                        Some(ScriptValue::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    Ok(americasm_proto::sync::character_display_name(
+                        part("first"),
+                        part("last"),
+                    ))
+                })?,
+            )?;
+        }
         // `GetLocalPlayerServerId()` -> this client's server player id (nil before join).
         {
             let bridge = self.bridge.clone();
@@ -2808,75 +4105,8 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
-        {
-            let res = Arc::clone(&res_arc);
-            let bridge = self.bridge.clone();
-            globals.set(
-                "AddBlipForCoord",
-                lua.create_function(
-                    move |_,
-                          (x, y, z, label, sprite, color): (
-                        f64,
-                        f64,
-                        f64,
-                        Option<String>,
-                        Option<Value>,
-                        Option<Value>,
-                    )| {
-                        let pos = [x as f32, y as f32, z as f32];
-                        if !pos.iter().all(|v| v.is_finite()) {
-                            return Ok(0i64);
-                        }
-                        let sprite_u32 = sprite.and_then(parse_lua_hash_u32).unwrap_or(0);
-                        let color_u32 = color.and_then(parse_lua_hash_u32).unwrap_or(0);
-                        let mut br = bridge.lock_recover();
-                        let count = br.blips.values().filter(|owner| **owner == res).count();
-                        if count >= MAX_BLIPS_PER_RESOURCE {
-                            return Ok(0i64);
-                        }
-                        let id = br.next_blip_id.max(1);
-                        br.next_blip_id = id.wrapping_add(1).max(1);
-                        br.blips.insert(id, Arc::clone(&res));
-                        if br.blip_ops.len() < MAX_PENDING_OPS {
-                            br.blip_ops.push(BlipOp::Add {
-                                id,
-                                resource: Arc::clone(&res),
-                                pos,
-                                label: label.unwrap_or_default(),
-                                sprite: sprite_u32,
-                                color: color_u32,
-                            });
-                        }
-                        Ok(i64::from(id))
-                    },
-                )?,
-            )?;
-        }
-        {
-            let res = Arc::clone(&res_arc);
-            let bridge = self.bridge.clone();
-            globals.set(
-                "RemoveBlip",
-                lua.create_function(move |_, raw_id: i64| {
-                    let Ok(id) = u32::try_from(raw_id) else {
-                        return Ok(false);
-                    };
-                    let mut br = bridge.lock_recover();
-                    let owned = br.blips.get(&id).is_some_and(|owner| *owner == res);
-                    if !owned {
-                        return Ok(false);
-                    }
-                    br.blips.remove(&id);
-                    if br.blip_ops.len() < MAX_PENDING_OPS {
-                        br.blip_ops.push(BlipOp::Remove {
-                            resource: Arc::clone(&res),
-                            id,
-                        });
-                    }
-                    Ok(true)
-                })?,
-            )?;
-        }
+        // Map blips: `AddBlipForCoord`, `RemoveBlip` and the FiveM blip setters (`blip_lua`).
+        blip_lua::install(lua, &globals, &res_arc, &self.bridge)?;
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
@@ -2885,7 +4115,25 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, text: String| {
                     let mut br = bridge.lock_recover();
                     if br.hud_notices.len() < MAX_PENDING_OPS {
-                        br.hud_notices.push((Arc::clone(&res), text, false));
+                        br.hud_notices
+                            .push((Arc::clone(&res), HudNotice::text(&text), false));
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "Notify",
+                lua.create_function(move |_, v: Value| {
+                    let Some(notice) = lua_notice(&v) else {
+                        return Ok(());
+                    };
+                    let mut br = bridge.lock_recover();
+                    if br.hud_notices.len() < MAX_PENDING_OPS {
+                        br.hud_notices.push((Arc::clone(&res), notice, false));
                     }
                     Ok(())
                 })?,
@@ -2899,7 +4147,8 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, text: String| {
                     let mut br = bridge.lock_recover();
                     if br.hud_notices.len() < MAX_PENDING_OPS {
-                        br.hud_notices.push((Arc::clone(&res), text, true));
+                        br.hud_notices
+                            .push((Arc::clone(&res), HudNotice::text(&text), true));
                     }
                     Ok(())
                 })?,
@@ -2927,6 +4176,33 @@ impl LuaScriptRuntime {
         // 11b. Server-only bindings: routing bucket mutations (`SEC-25`), verified player identity
         //      (`SEC-05`), parameterized SQLite (`SEC-03`), webhooks, and server-authoritative economy.
         if self.side == ScriptSide::Server {
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "NotifyPlayer",
+                    lua.create_function(move |_, (target, v): (Value, Value)| {
+                        // -1 (or nothing) is every player, as TriggerClientEvent counts.
+                        let Some(target) = notice_target(&target) else {
+                            return Ok(false);
+                        };
+                        let Some(notice) = lua_notice(&v) else {
+                            return Ok(false);
+                        };
+                        let mut br = bridge.lock_recover();
+                        if br.outbound_events.len() >= MAX_PENDING_OPS {
+                            return Ok(false);
+                        }
+                        br.outbound_events.push(OutboundEvent::Client {
+                            resource: res.to_string(),
+                            name: EVENT_NOTIFY.to_owned(),
+                            target,
+                            args: notice.to_args(),
+                        });
+                        Ok(true)
+                    })?,
+                )?;
+            }
             {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
@@ -3015,14 +4291,25 @@ impl LuaScriptRuntime {
                 let bridge = self.bridge.clone();
                 globals.set(
                     "GetPlayerIdentifier",
-                    lua.create_function(move |lua, raw_pid: Value| {
-                        let Ok(pid) = parse_lua_player_id(raw_pid) else {
+                    lua.create_function(move |lua, (raw_pid, index): (Value, Option<Value>)| {
+                        let Some(pid) = identifier_player(raw_pid) else {
                             return Ok(Value::Nil);
                         };
-                        let id_opt = bridge.lock_recover().player_identifiers.get(&pid).cloned();
-                        match id_opt {
-                            Some(id) if !id.is_empty() => Ok(Value::String(lua.create_string(id)?)),
-                            _ => Ok(Value::Nil),
+                        // FiveM's `GetPlayerIdentifier(src, i)` counts from 0; without `i` it is
+                        // the first, the `cta:<hex>` identity.
+                        let index = match index {
+                            None | Some(Value::Nil) => 0,
+                            Some(v) => match lua_whole(&v) {
+                                Some(i) if i >= 0 => i as usize,
+                                _ => return Ok(Value::Nil),
+                            },
+                        };
+                        let id = identifiers_of(&bridge.lock_recover(), pid)
+                            .into_iter()
+                            .nth(index);
+                        match id {
+                            Some(id) => Ok(Value::String(lua.create_string(id)?)),
+                            None => Ok(Value::Nil),
                         }
                     })?,
                 )?;
@@ -3033,30 +4320,66 @@ impl LuaScriptRuntime {
                     "GetPlayerIdentifiers",
                     lua.create_function(move |lua, raw_pid: Value| {
                         let tbl = lua.create_table()?;
-                        let Ok(pid) = parse_lua_player_id(raw_pid) else {
+                        let Some(pid) = identifier_player(raw_pid) else {
                             return Ok(tbl);
                         };
-                        let ids: Vec<String> = {
-                            let br = bridge.lock_recover();
-                            let mut out = Vec::new();
-                            if let Some(primary) = br.player_identifiers.get(&pid)
-                                && !primary.is_empty()
-                            {
-                                out.push(primary.clone());
-                            }
-                            if let Some(extra) = br.player_federated_identities.get(&pid) {
-                                for tok in extra {
-                                    if !tok.is_empty() && !out.contains(tok) {
-                                        out.push(tok.clone());
-                                    }
-                                }
-                            }
-                            out
-                        };
+                        let ids = identifiers_of(&bridge.lock_recover(), pid);
                         for (idx, id) in ids.into_iter().enumerate() {
                             tbl.set(idx + 1, id)?;
                         }
                         Ok(tbl)
+                    })?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetNumPlayerIdentifiers",
+                    lua.create_function(move |_, raw_pid: Value| {
+                        let Some(pid) = identifier_player(raw_pid) else {
+                            return Ok(0i64);
+                        };
+                        Ok(identifiers_of(&bridge.lock_recover(), pid).len() as i64)
+                    })?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetPlayerIdentifierByType",
+                    lua.create_function(move |lua, (raw_pid, kind): (Value, Option<String>)| {
+                        let (Some(pid), Some(kind)) = (identifier_player(raw_pid), kind) else {
+                            return Ok(Value::Nil);
+                        };
+                        let kind = kind.trim().trim_end_matches(':').to_ascii_lowercase();
+                        if kind.is_empty() {
+                            return Ok(Value::Nil);
+                        }
+                        let ids = identifiers_of(&bridge.lock_recover(), pid);
+                        let of = |t: &str| {
+                            ids.iter()
+                                .find(|id| {
+                                    id.split_once(':')
+                                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(t))
+                                })
+                                .cloned()
+                        };
+                        // FiveM's `license`/`license2` (Rockstar licence) is, here, the player's
+                        // stable `cta:` identity under that name, as the compat resource gives it.
+                        let id = of(&kind).or_else(|| {
+                            matches!(kind.as_str(), "license" | "license2").then(|| {
+                                of("cta").map(|c| {
+                                    let rest = c
+                                        .split_once(':')
+                                        .map_or(c.as_str(), |(_, v)| v);
+                                    format!("{kind}:{rest}")
+                                })
+                            })?
+                        });
+                        match id {
+                            Some(id) => Ok(Value::String(lua.create_string(id)?)),
+                            None => Ok(Value::Nil),
+                        }
                     })?,
                 )?;
             }
@@ -3135,6 +4458,66 @@ impl LuaScriptRuntime {
                         let affected = affected.map_err(mlua::Error::RuntimeError)?;
                         wd.check_budget()?;
                         Ok(i64::try_from(affected).unwrap_or(i64::MAX))
+                    })?,
+                )?;
+            }
+            {
+                // Atomic multi-statement SQLite transaction confined to this resource's own
+                // `res_<sanitized>__*` namespace: either every statement commits or none does.
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "DbTransaction",
+                    lua.create_function(move |lua, list: Table| {
+                        const MAX_TRANSACTION_STATEMENTS: usize = 64;
+                        wd.check_budget()?;
+                        {
+                            let br = bridge.lock_recover();
+                            br.check_capability(&res, ResourceCapability::Db)?;
+                        }
+                        {
+                            let mut r = regs.lock_recover();
+                            if r.db_calls_remaining == 0 {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
+                                )));
+                            }
+                            r.db_calls_remaining -= 1;
+                        }
+                        let mut steps = Vec::new();
+                        for entry in list.sequence_values::<Table>() {
+                            let entry = entry?;
+                            if steps.len() >= MAX_TRANSACTION_STATEMENTS {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "DbTransaction holds at most {MAX_TRANSACTION_STATEMENTS} statements"
+                                )));
+                            }
+                            let sql: String = entry.raw_get(1)?;
+                            let bound = lua_table_to_db_params(entry.raw_get::<Option<Table>>(2)?)?;
+                            validate_resource_sql(&res, &sql, bound.len(), false)
+                                .map_err(mlua::Error::RuntimeError)?;
+                            steps.push((sql, bound, false));
+                        }
+                        if steps.is_empty() {
+                            return lua.create_table();
+                        }
+                        let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "database bridge is not available on this server".to_owned(),
+                            )
+                        })?;
+                        let io_started = std::time::Instant::now();
+                        let outcome = db.execute_transaction(&res, steps);
+                        crate::sandbox::credit_native_io(io_started);
+                        let results = outcome.map_err(mlua::Error::RuntimeError)?;
+                        wd.check_budget()?;
+                        let out = lua.create_table()?;
+                        for (idx, (affected, _rowid)) in results.into_iter().enumerate() {
+                            out.raw_set(idx + 1, i64::try_from(affected).unwrap_or(i64::MAX))?;
+                        }
+                        Ok(out)
                     })?,
                 )?;
             }
@@ -3712,6 +5095,38 @@ impl LuaScriptRuntime {
                 )?;
             }
             {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsPlayerAceDenied",
+                    lua.create_function(move |_, (raw_src, object): (Value, String)| {
+                        let pid = match raw_src {
+                            Value::Integer(0) => PlayerId::SERVER,
+                            Value::Number(0.0) => PlayerId::SERVER,
+                            other => match parse_lua_player_id(other) {
+                                Ok(p) => p,
+                                Err(_) => return Ok(false),
+                            },
+                        };
+                        if pid == PlayerId::SERVER {
+                            return Ok(false);
+                        }
+                        let (cta_id, ace_arc) = {
+                            let br = bridge.lock_recover();
+                            (
+                                br.player_identifiers.get(&pid).cloned(),
+                                br.ace_engine.clone(),
+                            )
+                        };
+                        let Some(id) = cta_id else {
+                            return Ok(false);
+                        };
+                        Ok(ace_arc
+                            .lock_recover()
+                            .is_identity_explicitly_denied(&id, &object))
+                    })?,
+                )?;
+            }
+            {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
                 globals.set(
@@ -3843,6 +5258,48 @@ impl LuaScriptRuntime {
                                 .push((Arc::clone(&res), trimmed.to_owned()));
                         }
                         Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetSpawnedVehicleState",
+                    lua.create_function(move |lua, id: u32| {
+                        let br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        let Some(car) = br.spawned_vehicles.get(&NetEntityId(id)) else {
+                            return Ok(None);
+                        };
+                        if car.resource != res {
+                            return Ok(None);
+                        }
+                        let state = lua.create_table_with_capacity(0, 3)?;
+                        let pos = lua.create_table_with_capacity(0, 3)?;
+                        pos.set("x", car.pos[0])?;
+                        pos.set("y", car.pos[1])?;
+                        pos.set("z", car.pos[2])?;
+                        state.set("pos", pos)?;
+                        state.set("bucket", car.bucket)?;
+                        let seats = lua.create_table_with_capacity(0, car.seats.len())?;
+                        for &(seat, pid) in &car.seats {
+                            seats.set(seat, pid.raw())?;
+                        }
+                        state.set("seats", seats)?;
+                        Ok(Some(state))
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetVehicleSeatRevision",
+                    lua.create_function(move |_, ()| {
+                        let br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        Ok(br.seat_revisions.get(&res).copied().unwrap_or_default())
                     })?,
                 )?;
             }
@@ -5056,6 +6513,7 @@ struct StateBagWatcher {
 #[derive(Default)]
 struct LocalReg {
     net_events: HashSet<String>,
+    typed_net_events: HashMap<String, Vec<RegistryKey>>,
     event_handlers: HashMap<String, Vec<RegistryKey>>,
     total_event_handlers: usize,
     command_handlers: HashMap<String, (RegistryKey, bool)>,
@@ -5642,6 +7100,80 @@ impl LuaScriptRuntime {
                 Err(err) => Ok((false, vec![err])),
             };
         }
+        // F12: Validate inbound typed network events before executing any Lua handler.
+        // - Client side: validates all inbound S2C typed events.
+        // - Server side: when invoked directly with a versioned typed envelope (standalone runtime),
+        //   validates C2S + ACE; when invoked via `ResourceManager::dispatch_client_net_event`,
+        //   validation already ran and positional args are passed directly.
+        let mut validated_positional: Option<Vec<ScriptValue>> = None;
+        let mut validated_named: Option<BTreeMap<String, ScriptValue>> = None;
+        if ev.source.is_some() {
+            if self.side == ScriptSide::Client {
+                match self.typed_events.validate_inbound_s2c(&ev.name, &ev.args) {
+                    Ok(Some(v)) => {
+                        validated_positional = Some(v.positional_args);
+                        validated_named = Some(v.named_fields);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        host.log(&err.resource, &err.to_string());
+                        return Ok((false, vec![err.to_script_error()]));
+                    }
+                }
+            } else if ev.args.len() == 1
+                && matches!(
+                    &ev.args[0],
+                    ScriptValue::Map(m) if m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
+                )
+            {
+                match self
+                    .typed_events
+                    .validate_inbound_c2s(&ev.name, &ev.args, |perm| {
+                        ev.source
+                            .is_some_and(|src| host.is_player_ace_allowed(src, perm))
+                    }) {
+                    Ok(Some(v)) => {
+                        validated_positional = Some(v.positional_args);
+                        validated_named = Some(v.named_fields);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        host.log(&err.resource, &err.to_string());
+                        return Ok((false, vec![err.to_script_error()]));
+                    }
+                }
+            }
+        }
+        let effective_args: &[ScriptValue] = validated_positional.as_deref().unwrap_or(&ev.args);
+        let typed_payload_sv: Option<ScriptValue> = if ev.source.is_some() {
+            if let Some(named) = validated_named {
+                Some(ScriptValue::Map(named))
+            } else if ev.args.len() == 1
+                && let ScriptValue::Map(m) = &ev.args[0]
+                && m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
+                && let Some(ScriptValue::Map(fields)) = m.get(TYPED_EVENT_ENVELOPE_FIELDS_KEY)
+            {
+                Some(ScriptValue::Map(fields.clone()))
+            } else if let Some((_, spec)) = self.typed_events.get(&ev.name) {
+                let mut fields = BTreeMap::new();
+                for (i, fspec) in spec.args.iter().enumerate() {
+                    if let Some(val) = effective_args.get(i)
+                        && !matches!(val, ScriptValue::Null)
+                    {
+                        fields.insert(fspec.name.clone(), val.clone());
+                    }
+                }
+                Some(ScriptValue::Map(fields))
+            } else if effective_args.len() == 1
+                && matches!(effective_args[0], ScriptValue::Map(_))
+            {
+                Some(effective_args[0].clone())
+            } else {
+                Some(ScriptValue::Map(BTreeMap::new()))
+            }
+        } else {
+            None
+        };
         {
             let mut br = self.bridge.lock_recover();
             br.sync_from_host(host);
@@ -5698,10 +7230,10 @@ impl LuaScriptRuntime {
                 One(Function),
                 Many(Vec<Function>),
             }
-            let funcs = {
+            let (funcs, typed_funcs) = {
                 let mut reg = vm.regs.lock_recover();
                 reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
-                if is_network && !reg.net_events.contains(&ev.name) {
+                let regular = if is_network && !reg.net_events.contains(&ev.name) {
                     EventFuncs::None
                 } else if let Some(keys) = reg.event_handlers.get(&ev.name) {
                     match keys.as_slice() {
@@ -5718,9 +7250,30 @@ impl LuaScriptRuntime {
                     }
                 } else {
                     EventFuncs::None
-                }
+                };
+                let typed = if is_network {
+                    if let Some(keys) = reg.typed_net_events.get(&ev.name) {
+                        match keys.as_slice() {
+                            [] => EventFuncs::None,
+                            [single] => match vm.lua.registry_value::<Function>(single) {
+                                Ok(f) => EventFuncs::One(f),
+                                Err(_) => EventFuncs::None,
+                            },
+                            many => EventFuncs::Many(
+                                many.iter()
+                                    .filter_map(|k| vm.lua.registry_value::<Function>(k).ok())
+                                    .collect(),
+                            ),
+                        }
+                    } else {
+                        EventFuncs::None
+                    }
+                } else {
+                    EventFuncs::None
+                };
+                (regular, typed)
             };
-            if matches!(funcs, EventFuncs::None) {
+            if matches!(funcs, EventFuncs::None) && matches!(typed_funcs, EventFuncs::None) {
                 continue;
             }
 
@@ -5745,12 +7298,12 @@ impl LuaScriptRuntime {
                     })?;
                     let _guard = vm.watchdog.arm(None);
                     func.call::<()>(mv)
-                } else if ev.args.is_empty() {
+                } else if effective_args.is_empty() {
                     let _guard = vm.watchdog.arm(None);
                     func.call::<()>(())
                 } else {
                     let mut mv = MultiValue::new();
-                    for arg in &ev.args {
+                    for arg in effective_args {
                         let lv = script_to_lua_value(&vm.lua, arg).map_err(|e| {
                             ScriptError::Runtime {
                                 resource: vm.name.clone(),
@@ -5779,7 +7332,44 @@ impl LuaScriptRuntime {
                 Ok(())
             };
 
-            let dispatch_res = match funcs {
+            let side = self.side;
+            let call_one_typed = |vm: &mut ResourceVm, func: Function| -> Result<(), ScriptError> {
+                let payload_val = typed_payload_sv
+                    .as_ref()
+                    .map(|sv| script_to_lua_value(&vm.lua, sv))
+                    .transpose()
+                    .map_err(|e| ScriptError::Runtime {
+                        resource: vm.name.clone(),
+                        message: e.to_string(),
+                    })?
+                    .unwrap_or(Value::Nil);
+                let mut mv = MultiValue::new();
+                mv.push_back(payload_val);
+                if side == ScriptSide::Server {
+                    mv.push_back(Value::Integer(source_int));
+                }
+                let res = {
+                    let _guard = vm.watchdog.arm(None);
+                    func.call::<()>(mv)
+                };
+                let elapsed = vm.watchdog.last_elapsed_us();
+                let warned = vm.watchdog.warned();
+                let tripped = vm.watchdog.tripped();
+                vm.record_sample(elapsed, warned, tripped);
+                if let Err(e) = res {
+                    if tripped {
+                        return Err(ScriptError::WatchdogTimeout {
+                            resource: vm.name.clone(),
+                            elapsed_us: elapsed,
+                            budget_us: vm.watchdog.hard_us(),
+                        });
+                    }
+                    return Err(map_lua_error(&vm.name, e));
+                }
+                Ok(())
+            };
+
+            let mut dispatch_res = match funcs {
                 EventFuncs::None => Ok(()),
                 EventFuncs::One(f) => call_one(&mut vm, f),
                 EventFuncs::Many(list) => {
@@ -5793,6 +7383,22 @@ impl LuaScriptRuntime {
                     r
                 }
             };
+            if dispatch_res.is_ok() {
+                dispatch_res = match typed_funcs {
+                    EventFuncs::None => Ok(()),
+                    EventFuncs::One(f) => call_one_typed(&mut vm, f),
+                    EventFuncs::Many(list) => {
+                        let mut r = Ok(());
+                        for f in list {
+                            if let Err(err) = call_one_typed(&mut vm, f) {
+                                r = Err(err);
+                                break;
+                            }
+                        }
+                        r
+                    }
+                };
+            }
             if let Err(err) = dispatch_res {
                 if matches!(err, ScriptError::WatchdogTimeout { .. }) {
                     to_quarantine.push(vm.name.clone());
@@ -5907,6 +7513,8 @@ impl ScriptRuntime for LuaScriptRuntime {
             ScriptSide::Server => res.load_server_script_sources()?,
             ScriptSide::Client => res.load_client_script_sources()?,
         };
+        self.typed_events
+            .register_resource(&name, &res.manifest.events)?;
 
         {
             let mut br = self.bridge.lock_recover();
@@ -5926,11 +7534,23 @@ impl ScriptRuntime for LuaScriptRuntime {
             db_calls_remaining: MAX_DB_CALLS_ON_LOAD,
             ..LocalReg::default()
         }));
-        self.install_bindings(&name, &lua, local_reg.clone(), &watchdog)
-            .map_err(|e| ScriptError::Runtime {
+        let manifest_events = Arc::new(res.manifest.events.clone());
+        if let Err(e) = self
+            .install_bindings(
+                &name,
+                &lua,
+                local_reg.clone(),
+                &watchdog,
+                manifest_events,
+            )
+            .and_then(|()| controls_lua::install(&lua, self.side, &self.controls))
+        {
+            self.typed_events.unregister_resource(&name);
+            return Err(ScriptError::Runtime {
                 resource: name.clone(),
                 message: e.to_string(),
-            })?;
+            });
+        }
 
         let load_budget = self
             .config
@@ -5955,6 +7575,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             let elapsed = watchdog.last_elapsed_us();
             if let Err(e) = exec_res {
                 let _ = self.bridge.lock_recover().flush_to_host(host);
+                self.typed_events.unregister_resource(&name);
                 if tripped {
                     self.quarantine_resource_with_host(&name, Some(host));
                     return Err(ScriptError::WatchdogTimeout {
@@ -5967,6 +7588,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let mut br = self.bridge.lock_recover();
                     br.resource_caps.remove(&name);
                     br.blips.retain(|_, owner| owner.as_ref() != name.as_str());
+                    br.blip_looks.retain(|_, b| b.resource != name.as_str());
                     br.world_markers
                         .retain(|_, owner| owner.as_ref() != name.as_str());
                     br.world_texts
@@ -5978,8 +7600,57 @@ impl ScriptRuntime for LuaScriptRuntime {
             }
         }
 
+        // Compiled assemblies (C#) run after the Lua scripts, over the same state.
+        let mut assemblies = None;
+        if self.side == ScriptSide::Server {
+            let dlls = res.server_assemblies()?;
+            if !dlls.is_empty() {
+                let loaded = match &self.assembly_loader {
+                    Some(loader) => {
+                        let _guard = watchdog.arm(Some(load_budget));
+                        loader.load(&name, &res.root_dir, &lua, &dlls)
+                    }
+                    None => Err(format!(
+                        "{} lists compiled assemblies (C#), which this server does not run",
+                        dlls.len()
+                    )),
+                };
+                match loaded {
+                    Ok(kept) => assemblies = Some(kept),
+                    Err(message) => {
+                        // Roll back every command, event, export, callback, ACE rule, and queued
+                        // side effect registered by `server/main.lua` before the `.dll` failed
+                        // (matching `5657575` transactional rollback; closes PR53-04).
+                        {
+                            let mut reg = local_reg.lock_recover();
+                            reg.net_events.clear();
+                            reg.event_handlers.clear();
+                            reg.total_event_handlers = 0;
+                            reg.command_handlers.clear();
+                            reg.exports.clear();
+                            reg.server_callbacks.clear();
+                            reg.nui_callbacks.clear();
+                            reg.tick_handlers.clear();
+                            reg.threads.clear();
+                        }
+                        {
+                            let mut br = self.bridge.lock_recover();
+                            br.purge_resource_pending_ops(&name);
+                            let _ = br.flush_to_host(host);
+                        }
+                        let _ = host.dispose_resource(&name);
+                        return Err(ScriptError::Runtime {
+                            resource: name,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+
         let memory_bytes = lua.used_memory();
         let vm = ResourceVm {
+            assemblies,
             name: name.clone(),
             lua,
             watchdog,
@@ -6005,14 +7676,21 @@ impl ScriptRuntime for LuaScriptRuntime {
     }
 
     fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError> {
+        self.typed_events.unregister_resource(name);
         let removed = self.vms.lock_recover().remove(name);
         let Some(vm_arc) = removed else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         };
-        // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
-        vm_arc.lock().expect("vm lock").lua.gc_stop();
+        {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            // The resource's assemblies stop before its Lua state goes.
+            drop(vm.assemblies.take());
+            // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
+            vm.lua.gc_stop();
+        }
         let mut br = self.bridge.lock_recover();
         br.blips.retain(|_, owner| owner.as_ref() != name);
+        br.blip_looks.retain(|_, b| b.resource != name);
         br.world_markers.retain(|_, owner| owner.as_ref() != name);
         br.world_texts.retain(|_, owner| owner.as_ref() != name);
         br.kvp_find_handles.clear_resource(name);
@@ -6060,6 +7738,9 @@ impl ScriptRuntime for LuaScriptRuntime {
     }
 
     fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
+        self.controls
+            .lock_recover()
+            .begin_tick(std::time::Instant::now());
         self.bridge.lock_recover().sync_from_host(host);
         let mut first_err: Option<ScriptError> = None;
         if let Err(err) = self.dispatch_state_bag_changes(host) {
@@ -6813,6 +8494,104 @@ fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Every identifier of a connected player, as `GetPlayerIdentifiers` lists them: the
+/// `cta:<hex>` identity first, then the server's others (verified `discord:`/`steam:`/...
+/// tokens, `ip:`), each once.
+fn identifiers_of(br: &BridgeState, pid: PlayerId) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(primary) = br.player_identifiers.get(&pid)
+        && !primary.is_empty()
+    {
+        out.push(primary.clone());
+    }
+    if let Some(extra) = br.player_federated_identities.get(&pid) {
+        for tok in extra {
+            if !tok.is_empty() && !out.contains(tok) {
+                out.push(tok.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A whole number from Lua: an integer, an integral float, or a string of one.
+fn lua_whole(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(n) => Some(*n),
+        Value::Number(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => {
+            Some(*f as i64)
+        }
+        Value::String(s) => s.to_str().ok()?.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The player an identifier native is asked about: FiveM scripts pass `source` as a number or
+/// as a string of one.
+fn identifier_player(v: Value) -> Option<PlayerId> {
+    let n = lua_whole(&v)?;
+    parse_lua_player_id(Value::Integer(n)).ok()
+}
+
+/// Who `NotifyPlayer` is for: a player id (a number or a string of one), or -1 / nil for every
+/// player, as `TriggerClientEvent` counts.
+fn notice_target(v: &Value) -> Option<EventTarget> {
+    let n = match v {
+        Value::Nil => return Some(EventTarget::Broadcast),
+        Value::Integer(n) => *n,
+        Value::Number(f) if f.is_finite() && f.fract() == 0.0 => *f as i64,
+        Value::String(s) => s.to_str().ok()?.trim().parse().ok()?,
+        _ => return None,
+    };
+    if n < 0 {
+        return Some(EventTarget::Broadcast);
+    }
+    u16::try_from(n)
+        .ok()
+        .filter(|&p| p > 0)
+        .map(|p| EventTarget::Player(PlayerId(p)))
+}
+
+/// A notice from `Notify` / `NotifyPlayer`: a text, or a table like ox_lib's
+/// `{ title = ..., description = ..., type = 'success', duration = 5000 }` (`text` / `message`
+/// for the body as other notify scripts name it). `None` when there is nothing to show.
+fn lua_notice(v: &Value) -> Option<HudNotice> {
+    let text = |v: Value| match v {
+        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+        Value::Integer(n) => Some(n.to_string()),
+        Value::Number(f) => Some(f.to_string()),
+        _ => None,
+    };
+    let notice = match v {
+        Value::Table(t) => {
+            let field = |k: &str| t.raw_get::<Value>(k).ok().and_then(text);
+            let body = field("description")
+                .or_else(|| field("text"))
+                .or_else(|| field("message"))
+                .unwrap_or_default();
+            let ms = t
+                .raw_get::<Value>("duration")
+                .ok()
+                .and_then(|d| match d {
+                    Value::Integer(n) => Some(n),
+                    Value::Number(f) if f.is_finite() => Some(f as i64),
+                    _ => None,
+                })
+                .map_or(americasm_scripting::notice::DEFAULT_NOTICE_MS, |d| {
+                    u32::try_from(d.max(0)).unwrap_or(u32::MAX)
+                });
+            HudNotice::new(
+                &field("title").unwrap_or_default(),
+                &body,
+                NoticeKind::from_word(&field("type").unwrap_or_default()),
+                ms,
+            )
+        }
+        other => HudNotice::text(&text(other.clone())?),
+    };
+    (!notice.is_empty()).then_some(notice)
+}
+
 fn parse_lua_player_id(v: Value) -> Result<PlayerId, String> {
     match v {
         Value::Integer(n) => u16::try_from(n)
@@ -7489,5 +9268,222 @@ mod watchdog_strike_tests {
         assert!(rt.bridge.is_poisoned());
         rt.set_db_bridge(None);
         rt.set_kvp_bridge(None);
+    }
+
+    #[test]
+    fn replace_host_cache_full_prunes_departed_targets_and_preserves_flags_and_lp() {
+        let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        {
+            let mut br = rt.bridge.lock_recover();
+            br.bag_cache.entry(BagTarget::Global).or_default().insert(
+                "__cta_lp_health".to_owned(),
+                (BagValue::Int(100), false),
+            );
+        }
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            rt.replace_host_cache_full(
+                HashMap::from([(pid, [0.0, 0.0, 30.0])]),
+                vec![
+                    (
+                        BagTarget::Global,
+                        "srv:secret".to_owned(),
+                        BagValue::Str("keep".to_owned()),
+                        false,
+                    ),
+                    (
+                        BagTarget::Player(pid),
+                        "economy:balance".to_owned(),
+                        BagValue::Int(250),
+                        true,
+                    ),
+                    (
+                        BagTarget::Player(pid),
+                        "srv:priv".to_owned(),
+                        BagValue::Bool(true),
+                        false,
+                    ),
+                ],
+            );
+            assert_eq!(rt.bag_cache_target_count(), 2);
+            // Departed player absent from next full snapshot must be completely pruned.
+            rt.replace_host_cache_full(
+                HashMap::new(),
+                vec![(
+                    BagTarget::Global,
+                    "srv:secret".to_owned(),
+                    BagValue::Str("keep".to_owned()),
+                    false,
+                )],
+            );
+            assert_eq!(rt.bag_cache_target_count(), 1);
+        }
+        let br = rt.bridge.lock_recover();
+        let global = br.bag_cache.get(&BagTarget::Global).unwrap();
+        assert_eq!(
+            global.get("__cta_lp_health"),
+            Some(&(BagValue::Int(100), false))
+        );
+        assert_eq!(
+            global.get("srv:secret"),
+            Some(&(BagValue::Str("keep".to_owned()), false))
+        );
+    }
+
+    #[test]
+    fn epoch_gated_host_cache_sync_skips_unchanged_and_rebuilds_on_any_mutation() {
+        let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let mut calls = 0usize;
+        assert!(rt.replace_host_cache_full_if_changed(
+            HashMap::from([(PlayerId(1), [1.0, 2.0, 3.0])]),
+            10,
+            || {
+                calls += 1;
+                vec![(
+                    BagTarget::Global,
+                    "world:weather".to_owned(),
+                    BagValue::Str("CLEAR".to_owned()),
+                    true,
+                )]
+            },
+        ));
+        assert_eq!(calls, 1);
+
+        // Same epoch: updates player positions without invoking the bag snapshot closure.
+        assert!(!rt.replace_host_cache_full_if_changed(
+            HashMap::from([(PlayerId(1), [9.0, 8.0, 7.0])]),
+            10,
+            || {
+                calls += 1;
+                Vec::new()
+            },
+        ));
+        assert_eq!(calls, 1);
+        assert_eq!(
+            rt.bridge.lock_recover().player_positions.get(&PlayerId(1)),
+            Some(&[9.0, 8.0, 7.0])
+        );
+
+        // Lua write invalidates the cached epoch, forcing a rebuild even on the same source epoch.
+        {
+            let mut br = rt.bridge.lock_recover();
+            br.write_bag(
+                &Arc::from("res"),
+                BagTarget::Global,
+                "world:weather",
+                BagValue::Str("RAIN".to_owned()),
+                true,
+            );
+        }
+        assert!(rt.replace_host_cache_full_if_changed(HashMap::new(), 10, || {
+            calls += 1;
+            vec![(
+                BagTarget::Global,
+                "world:weather".to_owned(),
+                BagValue::Str("CLEAR".to_owned()),
+                true,
+            )]
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Global, "world:weather"),
+            Some(&BagValue::Str("CLEAR".to_owned()))
+        );
+    }
+
+    #[test]
+    fn sync_qa_02_tick_loop_preserves_bag_cache_epoch_and_prunes_deleted_keys() {
+        use americasm_proto::StateBagStore;
+        use americasm_scripting::{InMemoryHostApi, ScriptRuntime};
+
+        let mut store = StateBagStore::new();
+        store.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("CLEAR".to_owned()),
+            true,
+        );
+        store.apply_authoritative(
+            BagTarget::Player(PlayerId(1)),
+            "player:temp",
+            BagValue::Int(42),
+            true,
+        );
+
+        let host = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let players = HashMap::from([(PlayerId(1), [1.0, 2.0, 3.0])]);
+
+        // Tick 1: initial population builds bag_cache exactly once; subsequent runtime.tick()
+        // MUST see the matching host epoch and skip rebuilding!
+        host.sync_state_bags_from(&store);
+        assert!(rt.replace_host_cache_full_if_changed(
+            players.clone(),
+            store.mutation_epoch(),
+            || store
+                .iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                .collect::<Vec<_>>(),
+        ));
+        rt.tick(40, &host).expect("tick 1");
+        assert_eq!(
+            rt.bag_cache_rebuild_count(),
+            1,
+            "SYNC-QA-02: sync_from_host inside tick() must hit matching epoch (0 extra rebuilds)"
+        );
+
+        // Ticks 2..=10 with unchanged bags: 0 rebuilds across both sync_snapshot and tick()!
+        for _ in 0..9 {
+            host.sync_state_bags_from(&store);
+            assert!(!rt.replace_host_cache_full_if_changed(
+                players.clone(),
+                store.mutation_epoch(),
+                || -> Vec<(BagTarget, String, BagValue, bool)> {
+                    panic!("bag snapshot closure must not run when epoch is unchanged")
+                },
+            ));
+            rt.tick(40, &host).expect("unchanged tick");
+        }
+        assert_eq!(rt.bag_cache_rebuild_count(), 1);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Player(PlayerId(1)), "player:temp"),
+            Some(&BagValue::Int(42))
+        );
+
+        // Delete a key from the authoritative store: next sync prunes it cleanly in 1 rebuild!
+        store.apply_authoritative(
+            BagTarget::Player(PlayerId(1)),
+            "player:temp",
+            BagValue::Null,
+            true,
+        );
+        host.sync_state_bags_from(&store);
+        assert!(rt.replace_host_cache_full_if_changed(
+            players.clone(),
+            store.mutation_epoch(),
+            || store
+                .iter_entries()
+                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                .collect::<Vec<_>>(),
+        ));
+        rt.tick(40, &host).expect("tick after delete");
+        assert_eq!(rt.bag_cache_rebuild_count(), 2);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Player(PlayerId(1)), "player:temp"),
+            None,
+            "SYNC-QA-02: deleted bag key must be pruned from bag_cache"
+        );
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Global, "world:weather"),
+            Some(&BagValue::Str("CLEAR".to_owned()))
+        );
     }
 }

@@ -15,7 +15,7 @@ end
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
-    if not isFiniteNumber(n) then
+    if not isFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
     local pid = math.floor(n)
@@ -23,6 +23,16 @@ local function parsePlayerId(raw)
         return nil
     end
     return pid
+end
+
+local function isPlayerAlive(pid)
+    if type(GetPlayerHealth) == "function" then
+        local hp = tonumber(GetPlayerHealth(pid))
+        if hp ~= nil and hp <= 0 then
+            return false
+        end
+    end
+    return GetStateBag("player:" .. tostring(pid), "player:downed") ~= true
 end
 
 local function hasAdminPermission(src, perm)
@@ -201,6 +211,10 @@ local function setPlayerJob(playerId, rawJobId)
         return false, "invalid player id or job id (unemployed, delivery, police, ems)"
     end
     local st = ensureJobState(pid)
+    if st.job == jobId then
+        syncJobState(pid)
+        return true, jobId
+    end
     if not saveJob(pid, jobId) then
         return false, "job could not be saved; try again"
     end
@@ -218,6 +232,9 @@ local function setOnDuty(playerId, desired)
         return false, "invalid player id"
     end
     local st = ensureJobState(pid)
+    if desired == true and not isPlayerAlive(pid) then
+        return false, "cannot go on duty while incapacitated"
+    end
     local def = JobsConfig.jobs[st.job]
     if def == nil or not def.canToggleDuty then
         st.onDuty = false
@@ -244,6 +261,9 @@ local function advanceCheckpoint(playerId)
         return false, "invalid player id"
     end
     local st = ensureJobState(pid)
+    if not isPlayerAlive(pid) then
+        return false, "cannot complete route checkpoint while incapacitated"
+    end
     local cp, cpIdx = currentCheckpointFor(st)
     if cp == nil then
         return false, "no active on-duty route checkpoint"
@@ -319,6 +339,9 @@ local function requestJobVehicle(playerId)
         return false, "invalid player id"
     end
     local st = ensureJobState(pid)
+    if not isPlayerAlive(pid) then
+        return false, "cannot request a job vehicle while incapacitated"
+    end
     local def = JobsConfig.jobs[st.job]
     if def == nil or not st.onDuty or def.vehicleModel == nil then
         return false, "you must be on duty in a job with an assigned vehicle"
@@ -339,9 +362,11 @@ local function requestJobVehicle(playerId)
     if type(SpawnServerVehicle) == "function" and type(GetPlayerCoords) == "function" then
         local px, py, pz = GetPlayerCoords(pid)
         if isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz) then
+            local bucket = type(GetPlayerRoutingBucket) == "function" and GetPlayerRoutingBucket(pid) or 0
             local okSpawn, netId = pcall(SpawnServerVehicle, def.vehicleModel, px + 3.0, py, pz, 0.0, {
                 plate = string.upper(string.sub(st.job, 1, 3)) .. tostring(pid % 1000),
                 persist = false,
+                routing_bucket = bucket,
             })
             if okSpawn and type(netId) == "number" and netId > 0 then
                 spawnedNetId = netId
@@ -467,6 +492,9 @@ end, false)
 RegisterNetEvent("cta:jobs:checkpointReached", function()
     local pid = parsePlayerId(source)
     if pid ~= nil then
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("jobs:checkpoint", pid, 4, 1) then
+            return
+        end
         advanceCheckpoint(pid)
     end
 end)
@@ -474,6 +502,9 @@ end)
 RegisterNetEvent("cta:jobs:requestVehicle", function()
     local pid = parsePlayerId(source)
     if pid ~= nil then
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("jobs:vehicle", pid, 3, 0.5) then
+            return
+        end
         requestJobVehicle(pid)
     end
 end)
@@ -520,7 +551,27 @@ exports("GetPlayerJob", function(src)
     }
 end)
 
+local function isTrustedJobExportCaller(exportName)
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if invoker == nil or invoker == GetCurrentResourceName() then
+        return true
+    end
+    local trusted = JobsConfig.trustedExportCallers
+    if type(trusted) == "table" then
+        for i = 1, #trusted do
+            if trusted[i] == invoker then
+                return true
+            end
+        end
+    end
+    print("[americasm-jobs-starter] refused " .. tostring(exportName) .. " from untrusted resource '" .. tostring(invoker) .. "'")
+    return false
+end
+
 exports("SetPlayerJob", function(src, jobId)
+    if not isTrustedJobExportCaller("SetPlayerJob") then
+        return { ok = false, job = nil, error = "untrusted caller" }
+    end
     local ok, res = setPlayerJob(src, jobId)
     return { ok = ok, job = ok and res or nil, error = (not ok) and res or nil }
 end)
@@ -588,10 +639,17 @@ AddEventHandler("onResourceStart", function(resName)
         initJobsDb()
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:jobs:select", function(src, jobId)
-                if not canSelfSelectJob(src, jobId) then
+                local pid = parsePlayerId(src)
+                if pid == nil then
+                    return { ok = false, job = nil, error = "invalid player id" }
+                end
+                if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("jobs:select", pid, 3, 0.5) then
+                    return { ok = false, job = nil, error = "Slow down." }
+                end
+                if not canSelfSelectJob(pid, jobId) then
                     return { ok = false, job = nil, error = "restricted job requires admin.jobs or job permission" }
                 end
-                local ok, res = setPlayerJob(src, jobId)
+                local ok, res = setPlayerJob(pid, jobId)
                 return { ok = ok, job = ok and res or nil, error = (not ok) and res or nil }
             end)
         end

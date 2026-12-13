@@ -130,6 +130,41 @@ pub fn builtin_specs() -> Vec<HostSpec> {
             r"{localappdata}\victory\mods",
             ASI_AS_DLL_FILENAME,
         ),
+        // Hyperport (mr-zetra/hyperport) is built on VODKA: it prefers `HYPERPORT_*` over
+        // `LARP_*` (so content detection on its `larp-*` crates would miss `HYPERPORT_DATA_DIR`),
+        // inherits VODKA's dedicated raw-mouse thread (`LARP_MOUSE_RAW_THREAD=0`), and loads
+        // `.asi` / `.dll` mods from `<exe_dir>\mods` and `HYPERPORT_MODS_DIR`.
+        HostSpec {
+            mods_dirs: vec![r"{exe_dir}\mods".to_owned(), r"{root}\mods".to_owned()],
+            extra_env: vec!["LARP_MOUSE_RAW_THREAD=0".to_owned()],
+            ..spec(
+                "hyperport",
+                "hyperport.exe",
+                "HYPERPORT",
+                r"{exe_dir}\mods",
+                ASI_FILENAME,
+            )
+        },
+        // Ravana (iamsandakelum/ravana) is a clean-room Windows runtime with its own CLI
+        // (`ravana run --plain --game-dir <dir>`) and `RAVANA_SAVES` save isolation rather than
+        // `<PREFIX>_DATA_DIR` / `<PREFIX>_CACHE_DIR`. It has no built-in mod loader.
+        HostSpec {
+            name: "ravana".to_owned(),
+            exe_names: vec!["ravana.exe".to_owned()],
+            env_prefix: "RAVANA".to_owned(),
+            mods_dirs: vec![r"{root}\mods".to_owned()],
+            mod_files: vec![ASI_FILENAME.to_owned()],
+            launch_args: vec![
+                "run".to_owned(),
+                "--plain".to_owned(),
+                "--game-dir".to_owned(),
+                "{game_dir}".to_owned(),
+            ],
+            data_env: vec!["RAVANA_SAVES".to_owned()],
+            extra_env: Vec::new(),
+            mod_loader_known: false,
+            isolation_known: true,
+        },
     ]
 }
 
@@ -216,16 +251,13 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
             .filter(|v| is_variable_name(v))
             .collect();
         let extra_env = parse_extra_env(take("extra_env"), &data_env);
-        let given_prefix = take("env_prefix");
+        let given_prefix = take("env_prefix").into_iter().next().filter(|prefix| {
+            prefix.starts_with(|c: char| c.is_ascii_alphabetic()) && is_variable_name(prefix)
+        });
         // Saves are known to be kept apart only when the profile names the variable.
-        let isolation_known = !given_prefix.is_empty() || !data_env.is_empty();
+        let isolation_known = given_prefix.is_some() || !data_env.is_empty();
         let given_dirs = take("mods_dir");
         let use_proxy = first_or(take("load"), "").eq_ignore_ascii_case("proxy");
-        let prefix: String = first_or(given_prefix, "LARP")
-            .to_ascii_uppercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
         let mod_files: Vec<String> = or_default(take("mod_file"), ASI_FILENAME)
             .into_iter()
             .filter(|f| is_plain_file_name(f))
@@ -233,11 +265,10 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
         specs.push(HostSpec {
             name: first_or(take("name"), &default_name),
             exe_names,
-            env_prefix: if prefix.is_empty() {
-                "LARP".to_owned()
-            } else {
-                prefix
-            },
+            env_prefix: given_prefix
+                .as_deref()
+                .unwrap_or("LARP")
+                .to_ascii_uppercase(),
             mods_dirs: or_default(given_dirs, r"{root}\mods"),
             mod_files: if mod_files.is_empty() {
                 vec![ASI_FILENAME.to_owned()]
@@ -436,16 +467,30 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
                 .zip(c.iter().rev())
                 .take_while(|(a, b)| a == b)
                 .count();
-            if common < 3 {
+            // Kestrel Next (`KN_`) and VI-AIO (`VI_`) use two-letter prefixes for both paths.
+            // Keep the three-character minimum for other suffixes unless at least one run is a
+            // standalone two-letter uppercase prefix confirmed by a left-bounded folder mod-loader
+            // variable (`<PREFIX>_NO_MODS`, `<PREFIX>_HOST_NAME`, `<PREFIX>_MODS_DIR`), so two
+            // longer prefixes sharing a two-letter tail (e.g. `GODFATHER` + `SHADER` -> `ER`)
+            // can never hijack save isolation.
+            let prefix = &d[d.len() - common..];
+            if common < 3
+                && !(common == 2
+                    && !(d.len() > 2 && c.len() > 2)
+                    && prefix.iter().all(|b| b.is_ascii_uppercase())
+                    && has_folder_mod_loader_marker(bytes, prefix))
+            {
                 continue;
             }
-            let prefix = &d[d.len() - common..];
             if best.is_some_and(|(_, p)| p == prefix) {
                 continue;
             }
             let mut name = prefix.to_vec();
             name.push(b'_');
-            let uses = count(bytes, &name);
+            let uses = count_left_bounded(bytes, &name);
+            if uses == 0 {
+                continue;
+            }
             if best.is_none_or(|(n, p)| uses > n || (uses == n && prefix.len() < p.len())) {
                 best = Some((uses, prefix));
             }
@@ -453,12 +498,49 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
     }
     let (variables, prefix) = best?;
     let env_prefix = String::from_utf8(prefix.to_vec()).ok()?;
-    let no_mods = format!("{env_prefix}_NO_MODS");
     Some(ProgramTraits {
-        folder_mod_loader: count(bytes, no_mods.as_bytes()) > 0,
+        folder_mod_loader: has_folder_mod_loader_marker(bytes, env_prefix.as_bytes()),
         env_prefix,
         variables,
     })
+}
+
+/// Whether `b` is part of an uppercase environment-variable identifier (`[A-Z0-9_]`), so a
+/// candidate prefix immediately preceded by `b` is actually the tail of a longer identifier.
+fn is_env_ident_byte(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+}
+
+/// Counts occurrences of `needle` in `haystack` whose preceding byte is not `[A-Z0-9_]`.
+fn count_left_bounded(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|&(i, w)| w == needle && (i == 0 || !is_env_ident_byte(haystack[i - 1])))
+        .count()
+}
+
+/// Whether `bytes` carries a folder-based mod loader variable for `prefix`:
+/// `<PREFIX>_NO_MODS` (larp and most forks), `<PREFIX>_HOST_NAME` (delphinium, VI-AIO, ReVIve,
+/// sixmoon), or `<PREFIX>_MODS_DIR` (VODKA, Hyperport). Two-letter prefixes require a left
+/// boundary so a suffix like `ER_NO_MODS` cannot match inside `GODFATHER_NO_MODS`, while
+/// longer resolved prefixes still match back-to-back `.rdata` string constants.
+fn has_folder_mod_loader_marker(bytes: &[u8], prefix: &[u8]) -> bool {
+    [b"_NO_MODS".as_slice(), b"_HOST_NAME", b"_MODS_DIR"]
+        .iter()
+        .any(|suffix| {
+            let mut needle = Vec::with_capacity(prefix.len() + suffix.len());
+            needle.extend_from_slice(prefix);
+            needle.extend_from_slice(suffix);
+            if prefix.len() == 2 {
+                count_left_bounded(bytes, &needle) > 0
+            } else {
+                find(bytes, &needle).is_some()
+            }
+        })
 }
 
 /// The runs of capitals and digits (at most 16) right before each `suffix`.
@@ -474,7 +556,11 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
             start -= 1;
         }
         let run = &bytes[start..at];
-        if run.len() >= 3 && !out.contains(&run) && out.len() < 32 {
+        if (run.len() >= 3
+            || (run.len() == 2 && run.iter().all(|b| b.is_ascii_uppercase())))
+            && !out.contains(&run)
+            && out.len() < 32
+        {
             out.push(run);
         }
         from = at + suffix.len();
@@ -486,12 +572,17 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
 /// (`D3D12SDKPath`); without it there is no D3D12 device and the window just closes.
 const VODKA_D3D12_CORE: [&str; 2] = ["D3D12", "D3D12Core.dll"];
 
-/// Checks the runtime files the host cannot start without. Only `vodka` has any: its zip leaves
-/// the runtimes to `vodka-launcher.exe` (or `scripts\get-runtimes.ps1`). Nothing is downloaded.
-/// A program that does not export `D3D12SDKPath` (an older build, or another fork that is just
-/// called `vodka.exe`) never looks in `D3D12\`, so it is not refused.
+/// Checks the runtime files the host cannot start without. `vodka` and `hyperport` both export a
+/// static `D3D12SDKPath` without OS fallback, so without `D3D12\D3D12Core.dll` beside the host
+/// program there is no D3D12 device. Nothing is downloaded. A program that does not export
+/// `D3D12SDKPath` (an older build, or another fork that is just called `vodka.exe`) never looks
+/// in `D3D12\`, so it is not refused.
 pub fn check_host_runtimes(host: &HostProfile) -> Result<(), crate::InstallerError> {
-    let Some(dir) = host.exe.parent().filter(|_| host.name == "vodka") else {
+    let Some(dir) = host
+        .exe
+        .parent()
+        .filter(|_| matches!(host.name.as_str(), "vodka" | "hyperport"))
+    else {
         return Ok(());
     };
     let core = dir.join(VODKA_D3D12_CORE[0]).join(VODKA_D3D12_CORE[1]);
@@ -499,7 +590,8 @@ pub fn check_host_runtimes(host: &HostProfile) -> Result<(), crate::InstallerErr
         .is_some_and(|bytes| find(&bytes, b"D3D12SDKPath").is_some());
     if uses_sdk_path && !core.is_file() {
         return Err(crate::InstallerError::Manifest(format!(
-            "vodka runtimes missing: '{}' not found",
+            "{} runtimes missing: '{}' not found",
+            host.name,
             core.display()
         )));
     }
@@ -513,30 +605,41 @@ const CONSOLE_FLAG_MARKER: &[u8] = b"--console series-s";
 /// title sees (Series X or Series S: device type and memory) from this flag, else from its own
 /// settings menu; it reads no variable for it. A fork without the flag is left alone.
 pub fn accepts_console_flag(exe: &Path) -> bool {
-    read_capped(exe, MAX_SCAN_BYTES).is_some_and(|bytes| {
-        find(&bytes, CONSOLE_FLAG_MARKER).is_some()
-            // VODKA's program has the flag too, but its command line comes from clap, so the
-            // text `--console series-s` is not in the file, only the values `series-x` and
-            // `series-s`. They are trusted only in the program called `vodka.exe`: another fork
-            // that merely holds those words is not sent a flag it may reject.
-            || (exe
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
-                && find(&bytes, b"console").is_some()
-                && find(&bytes, b"series-s").is_some()
-                && find(&bytes, b"series-x").is_some())
-    })
+    run_flags(exe).console
+}
+
+#[derive(Default)]
+pub(crate) struct RunFlags {
+    pub console: bool,
+    pub stream_budget: bool,
+}
+
+/// Inspect once without running the host. clap can store the option name and
+/// each value separately. Require a known host or matching runtime markers.
+pub(crate) fn run_flags(exe: &Path) -> RunFlags {
+    let Some(bytes) = read_capped(exe, MAX_SCAN_BYTES) else {
+        return RunFlags::default();
+    };
+    let name = exe.file_name().unwrap_or_default();
+    let larp = name.eq_ignore_ascii_case("larp.exe") || name.eq_ignore_ascii_case("vodka.exe");
+    let contains = |needle: &[u8]| find(&bytes, needle).is_some();
+    let console = contains(CONSOLE_FLAG_MARKER)
+        || (contains(b"console")
+            && contains(b"series-s")
+            && contains(b"series-x")
+            && (larp
+                || name.eq_ignore_ascii_case("victory.exe")
+                || (contains(b"execute") && contains(b"_DATA_DIR") && contains(b"_CACHE_DIR"))));
+    // Older larp packages already accepted the saved budget. Victory and
+    // derivatives can reject the entire command when this flag is absent.
+    RunFlags {
+        console,
+        stream_budget: larp || contains(b"stream-budget"),
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn count(haystack: &[u8], needle: &[u8]) -> usize {
-    haystack
-        .windows(needle.len())
-        .filter(|w| *w == needle)
-        .count()
 }
 
 /// The spec a detected program gets. A folder-based loader (the larp line) reads `.asi` files
@@ -656,11 +759,9 @@ fn is_helper_program(file_name: &str) -> bool {
 fn guess_host(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(u64, PathBuf)> = None;
     for path in programs_in(target_dir) {
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        if is_helper_program(&name) {
-            continue;
-        }
-        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES) else {
+        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES)
+            .filter(|bytes| !is_americasm_program(bytes))
+        else {
             continue;
         };
         let renders = imported_libraries(&bytes)
@@ -695,48 +796,46 @@ fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        // A runtime package can have hundreds of DLLs. Only count potential hosts.
+        let start = out.len();
         out.extend(
             entries
                 .flatten()
-                .map(|e| e.path())
-                .take(MAX_PROGRAMS_PER_DIR)
-                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))),
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    (path.extension()?.eq_ignore_ascii_case("exe")
+                        && !is_helper_program(&entry.file_name().to_string_lossy())
+                        && entry.file_type().ok()?.is_file())
+                    .then_some(path)
+                })
+                .take(MAX_PROGRAMS_PER_DIR),
         );
+        out[start..].sort_unstable();
     }
     out
 }
 
 /// Scans the programs of `bin\` and of the folder itself and takes the one with the most host
 /// variables.
-fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
+fn is_americasm_program(bytes: &[u8]) -> bool {
+    find(bytes, b"AMERICASM_DATA_DIR").is_some()
+}
+
+pub(crate) fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(ProgramTraits, PathBuf)> = None;
-    for dir in [target_dir.join("bin"), target_dir.to_path_buf()] {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    for path in programs_in(target_dir) {
+        let Some(traits) = read_capped(&path, MAX_SCAN_BYTES)
+            .filter(|bytes| !is_americasm_program(bytes))
+            .and_then(|bytes| scan_host_program(&bytes))
+        else {
             continue;
         };
-        for path in entries
-            .flatten()
-            .map(|e| e.path())
-            .take(MAX_PROGRAMS_PER_DIR)
+        if traits.variables >= MIN_HOST_VARIABLES
+            && best
+                .as_ref()
+                .is_none_or(|(b, _)| traits.variables > b.variables)
         {
-            let is_exe = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-            if !is_exe {
-                continue;
-            }
-            let Some(traits) =
-                read_capped(&path, MAX_SCAN_BYTES).and_then(|bytes| scan_host_program(&bytes))
-            else {
-                continue;
-            };
-            if traits.variables >= MIN_HOST_VARIABLES
-                && best
-                    .as_ref()
-                    .is_none_or(|(b, _)| traits.variables > b.variables)
-            {
-                best = Some((traits, path));
-            }
+            best = Some((traits, path));
         }
     }
     let (traits, exe) = best?;
@@ -851,12 +950,11 @@ impl HostProfile {
             text(target_dir.join(MODS_SUBDIR)),
         );
         // Controller trigger feedback and button prompts (DualSense-style) go under the host's
-        // own prefix and, as before, under the `LARP_` names for every host. VODKA is left without
-        // `DS_TRIGGERS`: unset, it turns them on only while a PlayStation pad is connected, and
-        // `1` would force the PS5 rumble curve on Xbox pads too (VODKA's own launcher leaves it
-        // unset for the same reason).
+        // own prefix and, as before, under the `LARP_` names for every host. VODKA and Hyperport
+        // (VODKA-derived) are left without `DS_TRIGGERS`: unset, they turn them on only while a
+        // PlayStation pad is connected, and `1` would force the PS5 rumble curve on Xbox pads too.
         for name in [prefix.as_str(), "LARP"] {
-            if self.name != "vodka" {
+            if !matches!(self.name.as_str(), "vodka" | "hyperport") {
                 env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
             }
             env.insert(format!("{name}_PROMPTS"), "auto".to_owned());
@@ -1019,6 +1117,71 @@ mod tests {
     }
 
     #[test]
+    fn americasms_own_program_is_never_taken_for_a_host() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_self_host_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Use a non-helper filename (`custom-app.exe`) and >= MIN_HOST_VARIABLES `LARP_*` vars
+        // with `LARP_DATA_DIR` + `LARP_CACHE_DIR` so ONLY `is_americasm_program` blocks it (P2-8).
+        let base_host = program("LARP", 40, true);
+        let mut own = base_host.clone();
+        own.extend_from_slice(b"AMERICASM_DATA_DIR");
+        let exe_path = dir.join("custom-app.exe");
+        std::fs::write(&exe_path, &own).unwrap();
+        assert!(
+            detect_by_content(&dir).is_none(),
+            "renamed AmericasM binary embedding AMERICASM_DATA_DIR must never be detected as a host"
+        );
+        // Without AMERICASM_DATA_DIR, the exact same binary & filename IS detected as a host.
+        std::fs::write(&exe_path, &base_host).unwrap();
+        assert_eq!(
+            detect_by_content(&dir).map(|h| h.exe),
+            Some(exe_path.clone()),
+            "proves the guard—not filename or variable count—rejected the AmericasM binary"
+        );
+
+        // Also verify `guess_host` rejects a D3D12-importing binary carrying `AMERICASM_DATA_DIR`.
+        let mut pe = vec![0u8; 0x300];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader = 0xF0
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+ magic
+        // DataDirectory[1] (Import Table) at opt + 0x70 + 8 = opt + 0x78: RVA = 0x200, Size = 0x28
+        pe[opt + 0x78..opt + 0x7c].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 0x7c..opt + 0x80].copy_from_slice(&0x28u32.to_le_bytes());
+        // Section header at 0x98 + 0xF0 = 0x188: VSize=0x100, VAddr=0x200, RawSize=0x100, RawPtr=0x200
+        let sec = opt + 0xF0;
+        pe[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Import descriptor at 0x200: Name RVA = 0x230 ("d3d12.dll\0")
+        pe[0x20c..0x210].copy_from_slice(&0x230u32.to_le_bytes());
+        pe[0x230..0x23a].copy_from_slice(b"d3d12.dll\0");
+
+        let guess_dir = dir.join("guess");
+        std::fs::create_dir_all(&guess_dir).unwrap();
+        let guess_exe = guess_dir.join("custom-app.exe");
+        let mut own_pe = pe.clone();
+        own_pe.extend_from_slice(b"AMERICASM_DATA_DIR");
+        std::fs::write(&guess_exe, &own_pe).unwrap();
+        assert!(
+            guess_host(&guess_dir).is_none(),
+            "guess_host must reject AmericasM binaries importing d3d12.dll"
+        );
+        std::fs::write(&guess_exe, &pe).unwrap();
+        assert_eq!(guess_host(&guess_dir).map(|h| h.exe), Some(guess_exe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn each_builtin_host_is_found_in_bin_or_in_the_folder_itself() {
         for spec in builtin_specs() {
             let exe = &spec.exe_names[0];
@@ -1157,6 +1320,44 @@ mod tests {
         }
         text.push_str("PIPELINE_CACHE_DIRSOME_DATA_DIR");
         text.into_bytes()
+    }
+
+    #[test]
+    fn issue35_finds_renamed_runtime_in_a_crowded_package() {
+        let root = std::env::temp_dir().join(format!("am35-crowded-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..MAX_PROGRAMS_PER_DIR + 10 {
+            fs::write(root.join(format!("{i:03}.dll")), b"library").unwrap();
+        }
+        let exe = root.join("z-runtime.exe");
+        fs::write(&exe, program("LARP", 40, true)).unwrap();
+        let detected = detect_host_in(&root, None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(detected.unwrap().exe, exe);
+    }
+
+    #[test]
+    fn issue35_launcher_markers_cannot_outrank_the_runtime() {
+        let root = std::env::temp_dir().join(format!("am35-helper-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let exe = root.join("renamed.exe");
+        fs::write(root.join("fork-launcher.exe"), program("LARP", 90, true)).unwrap();
+        fs::write(&exe, program("LARP", 40, true)).unwrap();
+        let detected = detect_host_in(&root, None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(detected.unwrap().exe, exe);
+    }
+
+    #[test]
+    fn issue35_invalid_prefix_does_not_claim_save_isolation() {
+        for prefix in ["___", "bad name", "bad-name", ""] {
+            let profile = format!("[[host]]\nexe = 'fork.exe'\nenv_prefix = '{prefix}'\n");
+            let spec = &parse_profiles(&profile)[0];
+            assert!(!spec.isolation_known, "prefix {prefix:?}");
+            assert_eq!(spec.env_prefix, "LARP");
+            let explicit = format!("{profile}data_env = 'FORK_SAVE_PATH'\n");
+            assert!(parse_profiles(&explicit)[0].isolation_known);
+        }
     }
 
     #[test]
@@ -1347,11 +1548,119 @@ mod tests {
         let (host, env) = env_of("[[host]]\nexe = \"h.exe\"\ndata_env = \"H_SAVES\"\n");
         assert!(host.isolation_known && host.mod_loader_known);
         assert!(!env.contains_key("LOCALAPPDATA"));
-        // Built-in hosts are known on both counts.
+        // Built-in hosts are known on both counts (except clean-room Ravana, which has no built-in
+        // mod loader and therefore uses the proxy path while keeping RAVANA_SAVES isolation).
         let larp = detect("root", &["bin/larp.exe"]).unwrap();
         assert!(larp.isolation_known && larp.mod_loader_known);
         assert!(is_helper_program("Game-Launcher.exe"));
         assert!(is_helper_program("AmericasM-Setup.exe"));
         assert!(!is_helper_program("otherhost.exe"));
+    }
+
+    #[test]
+    fn two_letter_prefixes_and_host_name_mod_loaders_are_detected() {
+        // VI-AIO (`VI-SP.exe`) uses a two-letter `VI_` prefix alongside `VI_NO_MODS`.
+        let vi = scan_host_program(&program("VI", 40, true)).unwrap();
+        assert_eq!(vi.env_prefix, "VI");
+        assert!(vi.folder_mod_loader);
+
+        // Kestrel Next (`kestrel-next.exe`) keeps working via `KN_` + `KN_NO_MODS`.
+        let kn = scan_host_program(&program("KN", 40, true)).unwrap();
+        assert_eq!(kn.env_prefix, "KN");
+        assert!(kn.folder_mod_loader);
+
+        // Unrelated two-letter prefix without a folder mod-loader marker is still rejected.
+        assert_eq!(scan_host_program(&program("XY", 40, false)), None);
+
+        // Two longer prefixes sharing a two-letter tail (e.g. `GODFATHER` + `SHADER` -> `ER`,
+        // `PALMLINE` + `ENGINE` -> `NE`, `VIGILANTE` + `STATE` -> `TE`) must NEVER hijack
+        // save isolation to the two-letter tail even with many matching `*ER_` strings or a
+        // standalone `ER_CACHE_DIR`.
+        for (fork, decoy_cache, extra_decoy) in [
+            ("GODFATHER", "SHADER_CACHE_DIR", "RENDER_MODE BUFFER_SIZE DRIVER_VER"),
+            ("PALMLINE", "ENGINE_CACHE_DIR", "PIPELINE_MODE SCENE_OPT"),
+            ("VIGILANTE", "STATE_CACHE_DIR", "UPDATE_MODE WRITE_MASK"),
+        ] {
+            let mut bytes = program(fork, 30, true);
+            bytes.extend_from_slice(format!(" {decoy_cache} ").as_bytes());
+            for _ in 0..20 {
+                bytes.extend_from_slice(format!(" {extra_decoy} ").as_bytes());
+            }
+            let traits = scan_host_program(&bytes).unwrap();
+            assert_eq!(traits.env_prefix, fork, "tail hijacked {fork}");
+            assert!(traits.folder_mod_loader);
+        }
+
+        // Even with a standalone `ER_CACHE_DIR` beside `GODFATHER_DATA_DIR` and
+        // `GODFATHER_NO_MODS`, `ER_NO_MODS` must not match inside `GODFATHER_NO_MODS`.
+        let mut bounded = program("GODFATHER", 30, true);
+        bounded.extend_from_slice(b" ER_CACHE_DIR ");
+        for _ in 0..40 {
+            bounded.extend_from_slice(b" RENDER_MODE SHADER_OPT ");
+        }
+        let bounded_traits = scan_host_program(&bounded).unwrap();
+        assert_eq!(bounded_traits.env_prefix, "GODFATHER");
+
+        // Delphinium (`delphinium.exe`) has `DELPHINIUM_HOST_NAME` in `mods.rs` without `NO_MODS`.
+        let mut delph_bytes = program("DELPHINIUM", 40, false);
+        delph_bytes.extend_from_slice(b"DELPHINIUM_HOST_NAME");
+        let delph = scan_host_program(&delph_bytes).unwrap();
+        assert_eq!(delph.env_prefix, "DELPHINIUM");
+        assert!(delph.folder_mod_loader);
+        let spec = spec_from_traits("delphinium.exe", &delph);
+        assert!(spec.mod_loader_known);
+        assert_eq!(spec.mod_files, [ASI_FILENAME]);
+    }
+
+    #[test]
+    fn hyperport_and_ravana_builtins_configure_isolation_and_quirks() {
+        let root = Path::new("root");
+        let data = root.join("data-mp");
+        let cache = root.join("cache");
+        let game = Path::new("games").join("game_scarlett_master.exe");
+
+        let hyperport = detect("root", &["bin/hyperport.exe"]).unwrap();
+        assert_eq!(hyperport.name, "hyperport");
+        assert_eq!(hyperport.env_prefix, "HYPERPORT");
+        assert!(hyperport.mod_loader_known && hyperport.isolation_known);
+        let mut hp_env = BTreeMap::new();
+        hyperport.apply_launch_env(&mut hp_env, root, &data, &cache, "60");
+        hyperport.apply_extra_env(&mut hp_env);
+        assert_eq!(
+            hp_env.get("HYPERPORT_DATA_DIR"),
+            Some(&data.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            hp_env.get("HYPERPORT_CACHE_DIR"),
+            Some(&cache.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            hp_env.get("HYPERPORT_MODS_DIR"),
+            Some(&root.join(MODS_SUBDIR).to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            hp_env.get("LARP_MOUSE_RAW_THREAD").map(String::as_str),
+            Some("0")
+        );
+        assert!(!hp_env.contains_key("HYPERPORT_DS_TRIGGERS"));
+        assert!(!hp_env.contains_key("LARP_DS_TRIGGERS"));
+
+        let ravana = detect("root", &["ravana.exe"]).unwrap();
+        assert_eq!(ravana.name, "ravana");
+        assert_eq!(ravana.env_prefix, "RAVANA");
+        assert!(!ravana.mod_loader_known);
+        assert!(ravana.isolation_known);
+        assert_eq!(
+            ravana.custom_launch_args(&game, root).unwrap(),
+            ["run", "--plain", "--game-dir", "games"]
+        );
+        let mut rv_env = BTreeMap::new();
+        ravana.apply_launch_env(&mut rv_env, root, &data, &cache, "60");
+        assert_eq!(
+            rv_env.get("RAVANA_SAVES"),
+            Some(&data.to_string_lossy().into_owned())
+        );
+        assert!(!rv_env.contains_key("LOCALAPPDATA"));
+        assert!(!rv_env.contains_key("APPDATA"));
     }
 }

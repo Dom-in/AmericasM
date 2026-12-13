@@ -104,7 +104,7 @@ pub fn joaat(s: &str) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Curated Clean-Room MetaPed Base Models (10) & Wardrobe Catalog (111 items)
+// Curated Clean-Room MetaPed Base Models (10) & Wardrobe Catalog (141 items)
 // ---------------------------------------------------------------------------
 
 /// Gender classification for MetaPed models and wardrobe items.
@@ -881,7 +881,7 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Top,
         sub_category: "Hoodies",
-        display_name: "Baddie Cropped Hoodie (Light Gray)",
+        display_name: "Baddie Cropped Hoodie (Light Gray Heather Melange)",
     },
     WardrobeItem {
         hash: 0xF183_CFBF,
@@ -895,28 +895,28 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Top,
         sub_category: "Hoodies",
-        display_name: "Basic Zipped Hoodie (Gray Heather)",
+        display_name: "Basic Zipped Hoodie (Gray Heather Melange)",
     },
     WardrobeItem {
         hash: 0x315C_9C28,
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Top,
         sub_category: "Jackets & Coats",
-        display_name: "Andy's Biker Jacket (Black Leather)",
+        display_name: "Andy's Biker Jacket (Black Distressed Leather)",
     },
     WardrobeItem {
         hash: 0xBD12_0A32,
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Top,
         sub_category: "Jackets & Coats",
-        display_name: "Anna Rex Frayed Jacket (Faded Indigo)",
+        display_name: "Anna Rex Frayed Jacket (Medium Faded Indigo)",
     },
     WardrobeItem {
         hash: 0x397A_0304,
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Top,
         sub_category: "Jackets & Coats",
-        display_name: "Baddie Cropped Denim Jacket (Faded Black)",
+        display_name: "Baddie Cropped Denim Jacket (Light Faded Black)",
     },
     // --- Pants (16 items: 8 Male, 8 Female) ---
     WardrobeItem {
@@ -931,7 +931,7 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Male,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Bigness Popper Joggers (Blue & Cinnamon)",
+        display_name: "Bigness Popper Joggers (Dark Blue & Cinnamon)",
     },
     WardrobeItem {
         hash: 0x239B_E3CC,
@@ -966,7 +966,7 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Male,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Distressed Regular Fit Jeans (Sand Wash)",
+        display_name: "Distressed Regular Fit Jeans (Dark Sand Wash)",
     },
     WardrobeItem {
         hash: 0x22E2_568E,
@@ -980,14 +980,14 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Adorn Baggy Jeans (Light Gray Paisley)",
+        display_name: "Adorn Baggy Jeans (Light Gray Wash Paisley)",
     },
     WardrobeItem {
         hash: 0x97B2_9BB9,
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Baggy Cargo Jeans (Indigo & Silver)",
+        display_name: "Baggy Cargo Jeans (Light Faded Indigo & Silver)",
     },
     WardrobeItem {
         hash: 0xE088_AD64,
@@ -1008,14 +1008,14 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Bigness Popper Joggers (Blue & Cinnamon)",
+        display_name: "Bigness Popper Joggers (Dark Blue & Cinnamon)",
     },
     WardrobeItem {
         hash: 0xF1C8_56BD,
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Broker Joggers (Light Gray Heather)",
+        display_name: "Broker Joggers (Light Gray Heather Melange)",
     },
     WardrobeItem {
         hash: 0x0527_B547,
@@ -1029,7 +1029,7 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Pants,
         sub_category: "Pants",
-        display_name: "Cuffed Sweatpants (Dark Gray Heather)",
+        display_name: "Cuffed Sweatpants (Dark Gray Heather Melange)",
     },
     // --- Shoes (16 items: 8 Male, 8 Female) ---
     WardrobeItem {
@@ -1079,7 +1079,7 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Male,
         slot: WardrobeSlot::Shoes,
         sub_category: "Shoes",
-        display_name: "Canvas High Tops (Tiger Camo)",
+        display_name: "Canvas High Tops (Brown & Green Tiger Camo)",
     },
     WardrobeItem {
         hash: 0x3EC9_2954,
@@ -1100,7 +1100,7 @@ pub const WARDROBE_CATALOG: &[WardrobeItem] = &[
         gender: WardrobeGender::Female,
         slot: WardrobeSlot::Shoes,
         sub_category: "Shoes",
-        display_name: "Ankle Cushion Logger Boots (Black)",
+        display_name: "Ankle Cushion Logger Boots (Black Leather)",
     },
     WardrobeItem {
         hash: 0xABDD_BA20,
@@ -1464,6 +1464,51 @@ pub fn find_item_by_hash(hash: u32) -> Option<&'static WardrobeItem> {
         return None;
     }
     all_items().find(|item| item.hash == hash)
+}
+
+/// Returns a display label that is unique within `(item.gender, item.slot)` across the full
+/// catalog (`WARDROBE_CATALOG` + `FULL_WARDROBE`). When two distinct hashes share an identical
+/// engine display name, appends `" (Variant N)"` in deterministic catalog order so Creator menus
+/// never show indistinguishable entries.
+pub fn disambiguated_display_name(item: &WardrobeItem) -> String {
+    let mut matches = all_items().filter(|other| {
+        other.gender == item.gender
+            && other.slot == item.slot
+            && other.display_name == item.display_name
+    });
+    let mut count = 0usize;
+    let mut ordinal = 0usize;
+    for other in &mut matches {
+        count += 1;
+        if other.hash == item.hash {
+            ordinal = count;
+        }
+    }
+    if count > 1 && ordinal > 0 {
+        format!("{} (Variant {ordinal})", item.display_name)
+    } else {
+        item.display_name.to_owned()
+    }
+}
+
+/// Audits the combined wardrobe catalog for `(gender, slot, display_name)` groups backed by more
+/// than one distinct item hash.
+pub fn duplicate_display_labels() -> Vec<(WardrobeGender, WardrobeSlot, &'static str, Vec<u32>)> {
+    let mut groups: HashMap<(WardrobeGender, WardrobeSlot, &'static str), Vec<u32>> =
+        HashMap::new();
+    for item in all_items() {
+        groups
+            .entry((item.gender, item.slot, item.display_name))
+            .or_default()
+            .push(item.hash);
+    }
+    let mut out: Vec<_> = groups
+        .into_iter()
+        .filter(|(_, hashes)| hashes.len() > 1)
+        .map(|((g, s, name), hashes)| (g, s, name, hashes))
+        .collect();
+    out.sort_by_key(|(g, s, name, _)| (format!("{g:?}"), format!("{s:?}"), *name));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2591,12 +2636,68 @@ const REMOVAL_REPASS_AT: [std::time::Duration; 2] = [
 /// How long after a wardrobe change the head size and body sliders are set again every tick.
 const BODY_HOLD: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// Diff between two snapshots of worn MetaPed components (e.g., before and after a top change).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WornComponentDiff {
+    pub added: Vec<WornComponent>,
+    pub removed: Vec<WornComponent>,
+    pub retained: Vec<WornComponent>,
+}
+
+/// Computes which components were added, removed, or retained between `before` and `after`.
+pub fn diff_worn_components(before: &[WornComponent], after: &[WornComponent]) -> WornComponentDiff {
+    let added = after
+        .iter()
+        .copied()
+        .filter(|c| !before.contains(c))
+        .collect();
+    let removed = before
+        .iter()
+        .copied()
+        .filter(|c| !after.contains(c))
+        .collect();
+    let retained = after
+        .iter()
+        .copied()
+        .filter(|c| before.contains(c))
+        .collect();
+    WornComponentDiff {
+        added,
+        removed,
+        retained,
+    }
+}
+
+/// Returns only the requested item hashes that were present in `before` (or required in
+/// `requested`) and disappeared in `after` (for example, lower garments unexpectedly cleared by
+/// the host when changing a top), so only host-reset dependencies are reapplied.
+pub fn dropped_requested_items(
+    requested: &[u32],
+    before: &[WornComponent],
+    after: &[WornComponent],
+) -> Vec<u32> {
+    requested
+        .iter()
+        .copied()
+        .filter(|&h| {
+            h != 0
+                && before.iter().any(|c| c.item_hash == h)
+                && !after.iter().any(|c| c.item_hash == h)
+        })
+        .collect()
+}
+
 /// `remove_categories` minus every category that holds one of `items` on the ped right now.
+/// If `worn` is empty while `items` is non-empty (readback unavailable), returns empty so a
+/// removal repass never blindly strips categories holding requested items.
 fn repass_categories(
     remove_categories: &[u32],
     items: &[QueuedItem],
     worn: &[WornComponent],
 ) -> Vec<u32> {
+    if worn.is_empty() && !items.is_empty() {
+        return Vec::new();
+    }
     let keep: Vec<u32> = worn
         .iter()
         .filter(|c| items.iter().any(|i| i.item_hash == c.item_hash))
@@ -2709,6 +2810,8 @@ const MAX_EQUIP_RETRIES: u8 = 16;
 #[derive(Debug, Default)]
 pub struct MetaPedWardrobeManager {
     jobs: HashMap<u64, PedWardrobeJob>,
+    /// One (ped key, body address) per job that equipped at least one piece this tick.
+    equipped_peds: Vec<(u64, usize)>,
     /// Asset requests this manager made, released once [`REQUEST_HOLD`] has passed.
     held_requests: Vec<(AlignedKey16, std::time::Instant)>,
 }
@@ -2739,6 +2842,7 @@ impl MetaPedWardrobeManager {
     pub fn new() -> Self {
         Self {
             jobs: HashMap::new(),
+            equipped_peds: Vec::new(),
             held_requests: Vec::new(),
         }
     }
@@ -2790,6 +2894,12 @@ impl MetaPedWardrobeManager {
     /// Clears all queued wardrobe jobs.
     pub fn clear(&mut self) {
         self.jobs.clear();
+        self.equipped_peds.clear();
+    }
+
+    /// The jobs that rebuilt a skeleton in the most recent tick.
+    pub(crate) fn equipped_peds(&self) -> &[(u64, usize)] {
+        &self.equipped_peds
     }
 
     /// Queues (or replaces) a non-blocking wardrobe & body-shape application for `ped_key`.
@@ -2880,6 +2990,7 @@ impl MetaPedWardrobeManager {
     /// - Equips resident assets via `metaped_direct_equip_item(ped, key, 1, 0, ...)`.
     /// - Applies guarded removals and `body_set_control_param` body-shape sliders safely.
     pub fn tick(&mut self, base: usize, resolved: &ResolvedMetaPedWardrobe) -> WardrobeTickStats {
+        self.equipped_peds.clear();
         let mut stats = WardrobeTickStats::default();
         if base == 0 {
             return stats;
@@ -2924,19 +3035,23 @@ impl MetaPedWardrobeManager {
             // 1. Body-layer-guarded removals (once per job).
             if !job.removals_done {
                 for &item_hash in &job.remove_items {
-                    let _ = remove_item_guarded(base, resolved, job.ped_ptr, item_hash);
+                    if !job.items.iter().any(|q| q.item_hash == item_hash) {
+                        let _ = remove_item_guarded(base, resolved, job.ped_ptr, item_hash);
+                    }
                 }
                 if !job.remove_categories.is_empty() {
-                    let _ = remove_categories_guarded(
-                        base,
-                        resolved,
-                        job.ped_ptr,
-                        &job.remove_categories,
-                    );
+                    let worn = inspect_worn_components(base, resolved, job.ped_ptr);
+                    let cats = if worn.is_empty() {
+                        job.remove_categories.clone()
+                    } else {
+                        repass_categories(&job.remove_categories, &job.items, &worn)
+                    };
+                    let _ = remove_categories_guarded(base, resolved, job.ped_ptr, &cats);
                 }
                 job.removals_done = true;
             }
 
+            let equipped_before = stats.equipped;
             // 2. Non-blocking async streaming + direct equip for each wardrobe item.
             if can_equip {
                 let build_fn: unsafe extern "C" fn(*mut u8, u32, u32, u32) -> *mut u8 =
@@ -3128,6 +3243,10 @@ impl MetaPedWardrobeManager {
                 }
             }
 
+            if stats.equipped > equipped_before {
+                self.equipped_peds.push((ped_key, job.ped_ptr));
+            }
+
             // 2b. Beards: rebuild the look through the outfit collection once the beard and its
             // colour are on, so the beard binds to the head piece (a single-item equip leaves it
             // floating where the ped stood, or not drawn at all).
@@ -3173,7 +3292,9 @@ impl MetaPedWardrobeManager {
                         .is_some_and(|&due| age >= due);
                 if removal_due {
                     for &item_hash in &job.remove_items {
-                        let _ = remove_item_guarded(base, resolved, job.ped_ptr, item_hash);
+                        if !job.items.iter().any(|q| q.item_hash == item_hash) {
+                            let _ = remove_item_guarded(base, resolved, job.ped_ptr, item_hash);
+                        }
                     }
                     // Never strip a category that holds one of the items this job put on.
                     let worn = inspect_worn_components(base, resolved, job.ped_ptr);
@@ -3637,6 +3758,71 @@ mod tests {
     }
 
     #[test]
+    fn equipped_bodies_are_reported_once_and_only_after_a_successful_item() {
+        unsafe extern "C" fn build(out: *mut u8, _: u32, _: u32, _: u32) -> *mut u8 {
+            out
+        }
+        unsafe extern "C" fn resident(_: *const u8) -> u8 {
+            1
+        }
+        unsafe extern "C" fn request(
+            _: *mut u8,
+            _: *const u8,
+            _: u32,
+            _: *const AlignedPos4,
+            _: *const RageDelegate,
+            _: *const RageDelegate,
+        ) {
+        }
+        unsafe extern "C" fn equip(
+            _: usize,
+            key: *const u8,
+            _: u32,
+            _: u64,
+            _: *const RageDelegate,
+            _: *const RageDelegate,
+        ) -> u8 {
+            // SAFETY: the manager passes a 16-byte asset key from the live job.
+            unsafe { *key }
+        }
+        let build = build as *const () as usize;
+        let resident = resident as *const () as usize;
+        let request = request as *const () as usize;
+        let equip = equip as *const () as usize;
+        let base = build.min(resident).min(request).min(equip);
+        let resolved = ResolvedMetaPedWardrobe {
+            metaped_build_var12_item: Some(build - base),
+            metaped_is_asset_resident: Some(resident - base),
+            metaped_request_asset: Some(request - base),
+            metaped_direct_equip_item: Some(equip - base),
+            ..Default::default()
+        };
+        let mut manager = MetaPedWardrobeManager::new();
+        let info = [0u8; MODEL_INFO_GENDER_HASH_OFF + 4];
+        let mut ped = [[0u8; 256]; 2];
+        for (i, body) in ped.iter_mut().enumerate() {
+            body[PED_MODEL_INFO_OFF..PED_MODEL_INFO_OFF + size_of::<usize>()]
+                .copy_from_slice(&(info.as_ptr() as usize).to_ne_bytes());
+            let id = (i + 2) as u64;
+            let req = WardrobeRequest {
+                items: vec![1, 2],
+                ..Default::default()
+            };
+            manager.queue_ped_wardrobe(id, body.as_ptr() as usize, [0.; 3], &req);
+            for item in &mut manager.jobs.get_mut(&id).unwrap().items {
+                let mut key = AlignedKey16::default();
+                key.bytes[0] = u8::from(i == 0);
+                item.state = ItemState::ReadyToEquip { key, retries: 0 };
+            }
+        }
+        assert_eq!(manager.tick(base, &resolved).equipped, 2);
+        assert_eq!(manager.equipped_peds(), &[(2, ped[0].as_ptr() as usize)]);
+        assert_eq!(manager.tick(base, &resolved).equipped, 0);
+        assert!(manager.equipped_peds().is_empty());
+        std::hint::black_box((&ped, &info));
+    }
+
+    #[test]
     fn asset_requests_are_released_after_the_hold() {
         let t0 = std::time::Instant::now();
         let mut a = AlignedKey16::default();
@@ -3833,5 +4019,151 @@ mod tests {
         assert_eq!(req.body_shape.muscle, Some(0.4));
         assert_eq!(req.body_shape.chest, Some(0.3));
         assert_eq!(req.body_shape.belly, Some(-0.2));
+    }
+
+    #[test]
+    fn u17_repass_categories_never_strips_blindly_when_worn_readback_is_empty() {
+        let items = vec![QueuedItem {
+            item_hash: 0x239B_E3CC, // Classic Joggers (Black)
+            state: ItemState::Done,
+        }];
+        let cats = repass_categories(&[0x0FB7_213C, 0x83BC_550A], &items, &[]);
+        assert!(
+            cats.is_empty(),
+            "empty worn readback with active requested items must not strip categories blindly: {cats:x?}"
+        );
+    }
+
+    #[test]
+    fn u17_wardrobe_catalog_pants_and_jogger_labels_match_spec_and_have_unique_hashes() {
+        // Every item hash across WARDROBE_CATALOG + FULL_WARDROBE must be unique.
+        let mut seen_hashes = std::collections::HashSet::new();
+        for item in all_items() {
+            assert!(
+                seen_hashes.insert(item.hash),
+                "duplicate wardrobe hash 0x{:08X} ({})",
+                item.hash,
+                item.display_name
+            );
+        }
+        // Within WARDROBE_CATALOG, (gender, slot, display_name) must be unique.
+        let mut seen_curated = std::collections::HashSet::new();
+        for item in WARDROBE_CATALOG {
+            assert!(
+                seen_curated.insert((item.gender, item.slot, item.display_name)),
+                "duplicate curated label {:?} {:?} {:?}",
+                item.gender,
+                item.slot,
+                item.display_name
+            );
+        }
+        // Verify audited black jogger hashes & spec-accurate color descriptions.
+        assert_eq!(
+            find_item_by_hash(0x239B_E3CC).map(|i| (i.gender, i.display_name)),
+            Some((WardrobeGender::Male, "Classic Joggers (Black)"))
+        );
+        assert_eq!(
+            find_item_by_hash(0x9189_88BB).map(|i| (i.gender, i.display_name)),
+            Some((WardrobeGender::Male, "Cuffed Joggers (Black)"))
+        );
+        assert_eq!(
+            find_item_by_hash(0x0527_B547).map(|i| (i.gender, i.display_name)),
+            Some((WardrobeGender::Female, "Cuffed Joggers (Black)"))
+        );
+        assert_eq!(
+            find_item_by_hash(0x0A2F_89BC).map(|i| i.display_name),
+            Some("Bigness Popper Joggers (Dark Blue & Cinnamon)")
+        );
+        assert_eq!(
+            find_item_by_hash(0xD4FE_0A26).map(|i| i.display_name),
+            Some("Bigness Popper Joggers (Dark Blue & Cinnamon)")
+        );
+        assert_eq!(
+            find_item_by_hash(0x6FA7_2E98).map(|i| i.display_name),
+            Some("Distressed Regular Fit Jeans (Dark Sand Wash)")
+        );
+        assert_eq!(
+            find_item_by_hash(0x3DBB_2BBA).map(|i| i.display_name),
+            Some("Canvas High Tops (Brown & Green Tiger Camo)")
+        );
+        assert_eq!(
+            find_item_by_hash(0xAF3B_792A).map(|i| i.display_name),
+            Some("Ankle Cushion Logger Boots (Black Leather)")
+        );
+    }
+
+    #[test]
+    fn u17_disambiguated_labels_are_unique_across_full_catalog() {
+        let dups = duplicate_display_labels();
+        assert!(
+            dups.iter().any(|(g, s, name, hashes)| {
+                *g == WardrobeGender::Male
+                    && *s == WardrobeSlot::Pants
+                    && *name == "Classic Joggers (Gray Heather Melange)"
+                    && hashes.len() == 2
+            }),
+            "audit should detect duplicate full-catalog jogger label"
+        );
+        let a = find_item_by_hash(0x3DF2_B50D).expect("first gray classic joggers");
+        let b = find_item_by_hash(0xF3C3_3AF1).expect("second gray classic joggers");
+        assert_eq!(
+            disambiguated_display_name(a),
+            "Classic Joggers (Gray Heather Melange) (Variant 1)"
+        );
+        assert_eq!(
+            disambiguated_display_name(b),
+            "Classic Joggers (Gray Heather Melange) (Variant 2)"
+        );
+        // Unique items keep their exact original label without any suffix.
+        let black_classic = find_item_by_hash(0x239B_E3CC).expect("black classic joggers");
+        assert_eq!(
+            disambiguated_display_name(black_classic),
+            "Classic Joggers (Black)"
+        );
+        // Every (gender, slot, disambiguated_display_name) across the entire 4,352-item catalog is unique.
+        let mut seen = std::collections::HashSet::new();
+        for item in all_items() {
+            let label = disambiguated_display_name(item);
+            assert!(
+                seen.insert((item.gender, item.slot, label.clone())),
+                "collision after disambiguation for {:?} {:?} {label}",
+                item.gender,
+                item.slot
+            );
+        }
+    }
+
+    #[test]
+    fn u17_component_diff_detects_dropped_lower_garment_after_top_change() {
+        let top_old = WornComponent {
+            item_hash: 0xC04C_0DEC,
+            category_hash: 0x1001,
+        };
+        let top_new = WornComponent {
+            item_hash: 0xCF26_ABA1,
+            category_hash: 0x1001,
+        };
+        let pants = WornComponent {
+            item_hash: 0x239B_E3CC,
+            category_hash: 0x1D4C_528A,
+        };
+        let shoes = WornComponent {
+            item_hash: 0x32ED_DEE1,
+            category_hash: 0x2002,
+        };
+        let before = [top_old, pants, shoes];
+        // Suppose host cleared pants unexpectedly when swapping top_old -> top_new, while shoes stayed.
+        let after = [top_new, shoes];
+        let diff = diff_worn_components(&before, &after);
+        assert_eq!(diff.added, vec![top_new]);
+        assert_eq!(diff.removed, vec![top_old, pants]);
+        assert_eq!(diff.retained, vec![shoes]);
+
+        let requested = [top_new.item_hash, pants.item_hash, shoes.item_hash];
+        assert_eq!(
+            dropped_requested_items(&requested, &before, &after),
+            vec![pants.item_hash],
+            "only host-dropped requested dependency (pants) should be reapplied; intact shoes stay untouched"
+        );
     }
 }

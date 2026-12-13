@@ -223,6 +223,7 @@ fn browser_live_search_filters_by_name_tags_and_region() {
             max_players: 128,
             tags: vec!["rp".to_owned(), "us-east".to_owned(), "economy".to_owned()],
             last_seen_unix: 100,
+            ..ServerListing::default()
         },
         ServerListing {
             server_id: "s2".to_owned(),
@@ -233,6 +234,7 @@ fn browser_live_search_filters_by_name_tags_and_region() {
             max_players: 64,
             tags: vec!["drift".to_owned(), "eu-west".to_owned()],
             last_seen_unix: 100,
+            ..ServerListing::default()
         },
     ];
 

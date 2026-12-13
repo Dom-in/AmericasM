@@ -435,6 +435,11 @@ pub fn friendly_error(message: &str) -> FriendlyError {
             title: "VODKA needs its runtimes",
             hint: "Open vodka-launcher.exe once and install the runtimes (or run scripts\\get-runtimes.ps1), then try again.",
         }
+    } else if has(&["hyperport runtimes missing"]) {
+        FriendlyError {
+            title: "Hyperport needs its runtimes",
+            hint: "Install the D3D12 runtime beside hyperport.exe (D3D12\\D3D12Core.dll) via the host launcher, then try again.",
+        }
     } else if has(&[
         "missing required americasm.asi",
         "missing detached signature",
@@ -898,6 +903,7 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
 fn build_game_launch_spec_for_console(
     target_dir: &Path,
     series_s_mode: bool,
+    appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<(GameLaunchSpec, crate::host::HostProfile), InstallerError> {
     validate_target_dir(target_dir)?;
 
@@ -962,13 +968,22 @@ fn build_game_launch_spec_for_console(
         }
     }
 
-    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    // Pick the save root before the host derives its aliases and per-user folders.
+    // The shader cache remains shared with the runtime in both layouts.
+    let (data_mp_dir, log_file) = if let Some(layout) = appdata_layout {
+        let play_log = layout.play_log_path();
+        crate::guard_installer_mp_write_path(&layout.data_mp_dir.join(".probe"))?;
+        crate::guard_installer_mp_write_path(&play_log)?;
+        (layout.data_mp_dir.clone(), play_log)
+    } else {
+        let data_mp = target_dir.join(DATA_MP_SUBDIR);
+        let logs = target_dir.join("logs");
+        ensure_outside_sp_data(target_dir, &data_mp)?;
+        ensure_outside_sp_data(target_dir, &logs)?;
+        (data_mp, logs.join("americasm-play.log"))
+    };
     let cache_dir = target_dir.join("cache");
-    let logs_dir = target_dir.join("logs");
-    let log_file = logs_dir.join("americasm-play.log");
-    ensure_outside_sp_data(target_dir, &data_mp_dir)?;
     ensure_outside_sp_data(target_dir, &cache_dir)?;
-    ensure_outside_sp_data(target_dir, &logs_dir)?;
 
     let data_mp_str = data_mp_dir.to_string_lossy().into_owned();
     let mut env = BTreeMap::new();
@@ -999,7 +1014,8 @@ fn build_game_launch_spec_for_console(
     ];
     // larp reads the console only from its command line (or its own settings menu), so the
     // Series S switch has to travel here; Series X is the default when it is off.
-    if crate::host::accepts_console_flag(&larp_exe) {
+    let flags = crate::host::run_flags(&larp_exe);
+    if flags.console {
         args.push("--console".to_owned());
         args.push(
             if series_s_mode {
@@ -1010,7 +1026,7 @@ fn build_game_launch_spec_for_console(
             .to_owned(),
         );
     }
-    if stream_budget != "default" {
+    if stream_budget != "default" && flags.stream_budget {
         args.push("--stream-budget".to_owned());
         args.push(stream_budget);
     }
@@ -1055,26 +1071,8 @@ pub fn build_game_launch_spec_with_appdata(
     series_s_mode: bool,
     appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<GameLaunchSpec, InstallerError> {
-    let (mut spec, host) = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
-    if let Some(layout) = appdata_layout {
-        let data_mp_probe = layout.data_mp_dir.join(".probe");
-        let play_log = layout.play_log_path();
-        crate::guard_installer_mp_write_path(&data_mp_probe)?;
-        crate::guard_installer_mp_write_path(&play_log)?;
-
-        let data_mp_str = layout.data_mp_dir.to_string_lossy().into_owned();
-        // Keep the host's own data-dir variable (`VICTORY_DATA_DIR`, ...) in step.
-        for (key, value) in spec.env.iter_mut() {
-            if key.ends_with("_DATA_DIR") {
-                value.clone_from(&data_mp_str);
-            }
-        }
-        spec.env
-            .insert("LARP_DATA_DIR".to_owned(), data_mp_str.clone());
-        spec.env
-            .insert("AMERICASM_DATA_DIR".to_owned(), data_mp_str);
-        spec.log_file = play_log;
-    }
+    let (mut spec, host) =
+        build_game_launch_spec_for_console(target_dir, series_s_mode, appdata_layout)?;
     if let Some(target) = connect_target {
         spec.env.insert(
             crate::AMERICASM_SERVER_ENV.to_owned(),

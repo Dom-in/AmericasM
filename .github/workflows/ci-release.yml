@@ -20,6 +20,15 @@ jobs:
       HAS_RELEASE_SIGNING_KEY: ${{ secrets.AMERICASM_RELEASE_SIGNING_KEY_B64 != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify release tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value.Trim()
+          if (-not $ver) { throw "Could not extract workspace version from Cargo.toml" }
+          if ("${{ github.ref_name }}" -ne "v$ver") {
+            throw "Release tag '${{ github.ref_name }}' does not match Cargo.toml version 'v$ver'"
+          }
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -28,12 +37,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-win-x86_64
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build the C# runtime and its test fixture
+        run: |
+          dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
+          dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
       - name: Clippy & Test full workspace
+        env:
+          AMERICASM_CS_TESTS: "1"
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
-      - name: Validate 19-resource V2 RP pack
-        run: cargo run --locked -p americasm-cli -- validate resources
+      - name: Validate bundled 29-resource V2 RP pack & check conflicts
+        run: |
+          cargo run --locked -p americasm-cli -- validate resources
+          cargo run --locked -p americasm-cli -- conflicts resources
       - name: Build Windows release binaries (client ASI, AmericasM-Setup.exe, server, webpanel, cli, diag)
         run: >-
           cargo build --locked --release --target x86_64-pc-windows-msvc
@@ -54,7 +74,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $t = "target\x86_64-pc-windows-msvc\release"
           Copy-Item "$t\americasm.dll" "$dist\americasm.asi"
-          Copy-Item "$t\americasm.dll" "$dist\americasm.dll"
           Copy-Item "$t\americasm_proxy.dll" "$dist\americasm_proxy.dll"
           Copy-Item "$t\AmericasM-Setup.exe" "$dist\AmericasM-Setup.exe"
           Copy-Item "$t\americasm-server.exe" "$dist\americasm-server.exe"
@@ -64,10 +83,20 @@ jobs:
           Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
           Copy-Item "server.example.toml" "$dist\server.example.toml"
           Copy-Item -Recurse "resources" "$dist\resources"
+          # The C# runtime: americasm-server looks for it in dotnet\ beside itself.
+          New-Item -ItemType Directory -Force -Path "$dist\dotnet" | Out-Null
+          Copy-Item "target\dotnet\AmericasM.Runtime.*" "$dist\dotnet\"
           # Release signing with the repository secret AMERICASM_RELEASE_SIGNING_KEY_B64 (base64
           # of the americasm-sign key file). A tag build is a release: it must be signed, so it
           # fails without the secret. A manual run without it builds unsigned files only.
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value.Trim()
+          if (-not $ver) {
+            throw "Could not extract workspace version from Cargo.toml"
+          }
           $isRelease = "${{ github.ref_type }}" -eq "tag"
+          if ($isRelease -and "${{ github.ref_name }}" -ne "v$ver") {
+            throw "Release tag '${{ github.ref_name }}' does not match Cargo.toml version 'v$ver'"
+          }
           if ($isRelease -and -not $env:AMERICASM_RELEASE_SIGNING_KEY_B64) {
             throw "AMERICASM_RELEASE_SIGNING_KEY_B64 is not set: a release cannot be published unsigned"
           }
@@ -75,7 +104,6 @@ jobs:
             $key = Join-Path $env:RUNNER_TEMP "release-signing.key"
             [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:AMERICASM_RELEASE_SIGNING_KEY_B64))
             try {
-              $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
               foreach ($f in "americasm.asi", "americasm_proxy.dll", "americasm-signatures.toml", "AmericasM-Setup.exe") {
                 cargo run --locked --release -p americasm-proto --bin americasm-sign -- sign "$dist\$f" --key $key --version $ver
                 if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
@@ -114,7 +142,7 @@ jobs:
           $dist = "dist\americasm-windows-x86_64"
           $out = "dist\release-assets"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value.Trim()
           $pubkey = (Select-String -Path apps\americasm-installer\src\locator.rs -Pattern 'None => "([0-9a-f]{64})"').Matches[0].Groups[1].Value
           if (-not $pubkey) { throw "release public key not found in locator.rs" }
           # Setup needs every one of these, each with its .sig.json.
@@ -130,13 +158,30 @@ jobs:
           if (Test-Path "dist\patches\*.amdpatch") { Copy-Item "dist\patches\*.amdpatch" $out }
           Copy-Item "dist\americasm-windows-x86_64.zip" $out
           # A fresh install from exactly these files must succeed and pass the status check.
+          # AmericasM-Setup.exe is a Windows GUI-subsystem binary, so PowerShell's `&` does not
+          # reliably wait or propagate $LASTEXITCODE; use Start-Process -Wait -PassThru (P1-3).
           $fresh = Join-Path $env:RUNNER_TEMP "fresh-install"
           New-Item -ItemType Directory -Force -Path $fresh | Out-Null
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "fresh-profile"
-          & "$out\AmericasM-Setup.exe" install --target $fresh --asi "$out\americasm.asi" --sig "$out\americasm.asi.sig.json" --pubkey $pubkey --version $ver
-          if ($LASTEXITCODE -ne 0) { throw "fresh install from the release asset set failed" }
-          & "$out\AmericasM-Setup.exe" status --target $fresh --pubkey $pubkey
-          if ($LASTEXITCODE -ne 0) { throw "status check of the fresh install failed" }
+          $installOut = Join-Path $env:RUNNER_TEMP "fresh-install.stdout.txt"
+          $installErr = Join-Path $env:RUNNER_TEMP "fresh-install.stderr.txt"
+          $installProc = Start-Process -FilePath "$out\AmericasM-Setup.exe" `
+            -ArgumentList @("install", "--target", "`"$fresh`"", "--asi", "`"$out\americasm.asi`"", "--sig", "`"$out\americasm.asi.sig.json`"", "--pubkey", $pubkey, "--version", $ver) `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $installOut -RedirectStandardError $installErr
+          Get-Content $installOut, $installErr -ErrorAction SilentlyContinue | Out-Host
+          if ($installProc.ExitCode -ne 0) { throw "fresh install from the release asset set failed (exit $($installProc.ExitCode))" }
+          if (-not (Test-Path "$fresh\mods\americasm.asi")) { throw "fresh install did not place $fresh\mods\americasm.asi" }
+          $statusOut = Join-Path $env:RUNNER_TEMP "fresh-status.stdout.txt"
+          $statusErr = Join-Path $env:RUNNER_TEMP "fresh-status.stderr.txt"
+          $statusProc = Start-Process -FilePath "$out\AmericasM-Setup.exe" `
+            -ArgumentList @("status", "--target", "`"$fresh`"", "--pubkey", $pubkey) `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $statusOut -RedirectStandardError $statusErr
+          Get-Content $statusOut, $statusErr -ErrorAction SilentlyContinue | Out-Host
+          if ($statusProc.ExitCode -ne 0) { throw "status check of the fresh install failed (exit $($statusProc.ExitCode))" }
+          $statusText = Get-Content $statusOut -Raw -ErrorAction SilentlyContinue
+          if ($statusText -notmatch "Launch check:\s+ok \(version $([regex]::Escape($ver))\)") {
+            throw "status check did not confirm 'Launch check: ok (version $ver)'"
+          }
           Get-ChildItem $out | Format-Table Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: env.HAS_RELEASE_SIGNING_KEY == 'true'
@@ -178,6 +223,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify release tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        run: |
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
+          if [ -z "$VER" ]; then
+            echo "Could not extract workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "${{ github.ref_name }}" != "v$VER" ]; then
+            echo "Release tag '${{ github.ref_name }}' does not match Cargo.toml version 'v$VER'" >&2
+            exit 1
+          fi
       - name: Install Linux aarch64 cross-toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
@@ -191,24 +248,35 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build the C# runtime and its test fixture
+        if: matrix.cross == false
+        run: |
+          dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
+          dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
       - name: Clippy & Test native targets
         if: matrix.cross == false
+        env:
+          AMERICASM_CS_TESTS: "1"
         run: |
           cargo clippy --locked --target ${{ matrix.target }} --all-targets \
             -p americasm-proto -p americasm-aob -p americasm-resources \
-            -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
-            -p americasm-nui -p americasm-server -p americasm-webpanel \
+            -p americasm-scripting -p americasm-script-lua -p americasm-script-cs -p americasm-vfs \
+            -p americasm-nui -p americasm-browser -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
             -- -D warnings
           cargo test --locked --target ${{ matrix.target }} \
             -p americasm-proto -p americasm-aob -p americasm-resources \
-            -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
-            -p americasm-nui -p americasm-server -p americasm-webpanel \
+            -p americasm-scripting -p americasm-script-lua -p americasm-script-cs -p americasm-vfs \
+            -p americasm-nui -p americasm-browser -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
             -- --test-threads=1
           cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- conflicts resources
       - name: Build release server, webpanel, CLI & diag
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -228,6 +296,7 @@ jobs:
           cp "$T/americasm-server" "$T/americasm-webpanel" "$T/americasm-cli" "$T/americasm-diag" "$DIST/"
           cp server.example.toml "$DIST/"
           cp -r resources "$DIST/resources"
+          dotnet build dotnet/AmericasM.Runtime -c Release -o "$DIST/dotnet"
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

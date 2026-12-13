@@ -12,8 +12,39 @@ use super::words::{self, Words};
 use crate::keybinds::KeyMapping;
 
 pub const PAGE: &str = "binds";
+/// Row id for the "Restore Defaults" action button on the Key Binds tab.
+pub const RESTORE_DEFAULTS_ROW: &str = "restore_defaults";
 /// The resource of the built-in actions.
 const CORE: &str = "core";
+
+fn owner_label<'a>(resource: &'a str, w: &'a Words) -> &'a str {
+    if resource == CORE {
+        w.get("binds.section.core")
+    } else {
+        resource
+    }
+}
+
+fn row_description(b: &KeyMapping, binds: &[KeyMapping], w: &Words) -> String {
+    let owner = owner_label(&b.resource, w);
+    let mut desc = if b.resource == CORE {
+        format!("{} Owner: {owner}.", w.get("binds.row_about"))
+    } else {
+        format!(
+            "{} Owner: {owner}.",
+            w.get("binds.server_about").replace("{command}", &b.action)
+        )
+    };
+    let conflicts: Vec<String> = binds
+        .iter()
+        .filter(|other| other.action != b.action && other.vk_code == b.vk_code)
+        .map(|other| format!("{} ({})", other.action, owner_label(&other.resource, w)))
+        .collect();
+    if !conflicts.is_empty() {
+        desc.push_str(&format!(" Conflict with {}.", conflicts.join(", ")));
+    }
+    desc
+}
 
 /// The binds page: the built-in actions, then a section per resource (in name order).
 pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
@@ -22,13 +53,8 @@ pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
     resources.dedup();
     let sections = resources
         .into_iter()
-        .map(|res| Section {
-            title: if res == CORE {
-                w.get("binds.section.core").to_owned()
-            } else {
-                res.to_owned()
-            },
-            rows: binds
+        .map(|res| {
+            let mut rows: Vec<Row> = binds
                 .iter()
                 .filter(|b| b.resource == res)
                 .map(|b| Row {
@@ -38,15 +64,25 @@ pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
                     } else {
                         b.description.clone()
                     },
-                    description: if res == CORE {
-                        w.get("binds.row_about").to_owned()
-                    } else {
-                        w.get("binds.server_about").replace("{command}", &b.action)
-                    },
+                    description: row_description(b, binds, w),
                     kind: Kind::Text(b.bound_key.clone()),
                     value: 0,
                 })
-                .collect(),
+                .collect();
+            if res == CORE {
+                rows.push(Row {
+                    id: RESTORE_DEFAULTS_ROW.to_owned(),
+                    label: "Restore Default Key Binds".to_owned(),
+                    description: "Reset all built-in and resource binds back to their defaults."
+                        .to_owned(),
+                    kind: Kind::Button,
+                    value: 0,
+                });
+            }
+            Section {
+                title: owner_label(res, w).to_owned(),
+                rows,
+            }
         })
         .collect();
     Page {
@@ -55,6 +91,53 @@ pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
         on: None,
         sections,
     }
+}
+
+/// Restores every modified binding in `binds` back to its `default_key` using `rebind`, parking
+/// swap-cycle occupants on a temporary unused key first so swapped defaults never deadlock.
+pub fn restore_all_defaults<F>(binds: &[KeyMapping], mut rebind: F) -> usize
+where
+    F: FnMut(&str, &str) -> Result<KeyMapping, String>,
+{
+    let mut current: Vec<KeyMapping> = binds.to_vec();
+    let mut changed = 0usize;
+
+    // Candidate scratch keys to break swap cycles (e.g. A<->B) without colliding with live binds.
+    let free_scratch_key = |state: &[KeyMapping]| -> Option<String> {
+        (0x03..=0xFE_u32).find_map(|vk| {
+            let name = crate::keybinds::key_name_for_vk(vk)?;
+            (!state.iter().any(|m| m.vk_code == vk)).then_some(name)
+        })
+    };
+
+    for idx in 0..current.len() {
+        let action = current[idx].action.clone();
+        let default_key = current[idx].default_key.clone();
+        let Ok((canon_default, default_vk)) = crate::keybinds::parse_bindable_key(&default_key)
+        else {
+            continue;
+        };
+        if current[idx].vk_code == default_vk && current[idx].bound_key == canon_default {
+            continue;
+        }
+        // If another modified action currently occupies `default_vk`, park it on a scratch key.
+        if let Some(occ_idx) = current
+            .iter()
+            .position(|m| m.action != action && m.vk_code == default_vk)
+        {
+            let occ_action = current[occ_idx].action.clone();
+            if let Some(scratch) = free_scratch_key(&current)
+                && let Ok(parked) = rebind(&occ_action, &scratch)
+            {
+                current[occ_idx] = parked;
+            }
+        }
+        if let Ok(restored) = rebind(&action, &canon_default) {
+            current[idx] = restored;
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// The text on the right of each row of `p`.
@@ -115,9 +198,19 @@ pub fn run() {
         match &waiting {
             None => {
                 if picked && let Some(a) = on {
-                    super::trace("settings_tabs_binds", &format!("waiting for a key: {a}"));
-                    keys::capture_start();
-                    waiting = Some(a);
+                    if a == RESTORE_DEFAULTS_ROW {
+                        if let Some(binds) = crate::runtime::keybind_list() {
+                            let n = restore_all_defaults(&binds, crate::runtime::rebind_key);
+                            crate::diag_log::log(
+                                "settings_tabs_binds",
+                                &format!("restored defaults ({n} binds changed)"),
+                            );
+                        }
+                    } else {
+                        super::trace("settings_tabs_binds", &format!("waiting for a key: {a}"));
+                        keys::capture_start();
+                        waiting = Some(a);
+                    }
                 }
             }
             Some(a) => {
@@ -212,5 +305,58 @@ mod tests {
         reg.register_key_mapping("jobs", "jobmenu", "Job menu", "F9")
             .unwrap();
         assert_ne!(shape(&b), shape(&page(&reg.list(), &w)));
+    }
+
+    #[test]
+    fn u14_binds_page_surfaces_conflicts_owners_and_restore_defaults() {
+        let mut reg = KeybindRegistry::new();
+        reg.register_key_mapping("job-menu", "open_job_menu", "Job menu", "F6")
+            .unwrap();
+        let p = page(&reg.list(), &Words::new(HashMap::new()));
+        let row = |id: &str| {
+            p.sections
+                .iter()
+                .flat_map(|s| &s.rows)
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing row {id}"))
+        };
+        let photo = row("photo_mode");
+        let job = row("open_job_menu");
+        assert!(
+            photo.description.to_ascii_lowercase().contains("conflict")
+                && photo.description.contains("open_job_menu"),
+            "conflicting built-in row must name conflicting action: {}",
+            photo.description
+        );
+        assert!(
+            job.description.to_ascii_lowercase().contains("conflict")
+                && job.description.contains("photo_mode"),
+            "conflicting resource row must name conflicting action: {}",
+            job.description
+        );
+        assert!(
+            job.description.contains("job-menu"),
+            "resource row must show its current owner: {}",
+            job.description
+        );
+        assert!(
+            p.sections
+                .iter()
+                .flat_map(|s| &s.rows)
+                .any(|r| matches!(r.kind, Kind::Button)),
+            "binds page must offer a Restore Defaults button row"
+        );
+    }
+
+    #[test]
+    fn u14_restore_all_defaults_breaks_swap_cycles_cleanly() {
+        let mut reg = KeybindRegistry::new();
+        reg.rebind("chat", "V").unwrap();
+        reg.rebind("scoreboard", "T").unwrap();
+        reg.rebind("chat", "Z").unwrap();
+        let changed = restore_all_defaults(&reg.list(), |a, k| reg.rebind(a, k));
+        assert_eq!(changed, 2);
+        assert_eq!(reg.vk_for_action("chat"), Some(u32::from(b'T')));
+        assert_eq!(reg.vk_for_action("scoreboard"), Some(u32::from(b'Z')));
     }
 }

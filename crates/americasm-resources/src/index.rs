@@ -59,6 +59,11 @@ pub struct IndexedFile {
     pub disk_path: PathBuf,
 }
 
+/// Whether a script path names a compiled .NET assembly (a C# resource's `.dll`).
+pub fn is_assembly(rel: &str) -> bool {
+    rel.len() > 4 && rel[rel.len() - 4..].eq_ignore_ascii_case(".dll")
+}
+
 /// Complete indexed resource bundle ready for Lua VM loading and BLAKE3 asset serving.
 #[derive(Clone, Debug)]
 pub struct ResourceBundle {
@@ -321,12 +326,27 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(self.manifest.scripts.server.iter())
+            .filter(|rel| !is_assembly(rel))
         {
             let bytes = self.read_verified_file(rel)?;
             let src = String::from_utf8(bytes).map_err(|_| {
                 ResourceError::InvalidManifest(format!("script '{rel}' is not valid UTF-8"))
             })?;
             out.push((rel.clone(), src));
+        }
+        Ok(out)
+    }
+
+    /// The compiled .NET assemblies (`.dll`) listed as server scripts, in order: checked against
+    /// their hashes, as their full paths for the host that runs them. Left out of
+    /// [`Self::load_server_script_sources`].
+    pub fn server_assemblies(&self) -> Result<Vec<PathBuf>, ResourceError> {
+        let mut out = Vec::new();
+        let server = &self.manifest.scripts.server;
+        for rel in server.iter().filter(|r| is_assembly(r)) {
+            self.read_verified_file(rel)?;
+            let (_, disk_path) = resolve_confined_path(&self.root_dir, rel)?;
+            out.push(disk_path);
         }
         Ok(out)
     }
@@ -465,6 +485,15 @@ impl ManifestDiff {
         }
         out.push_str("]}");
         out
+    }
+}
+
+/// A dependency-ordered group with resolved imports. Only the catalog constructs it.
+pub struct StagedStart(Vec<ResourceBundle>);
+
+impl StagedStart {
+    pub fn bundles(&self) -> &[ResourceBundle] {
+        &self.0
     }
 }
 
@@ -708,14 +737,21 @@ impl ResourceCatalog {
         bundle.resolve_imports_from(&self.discovered)
     }
 
-    /// Marks `name` (and its dependencies in topological order) as running, resolving static
-    /// `@<dep>/<path>` imports strictly against already-loaded dependencies, and returning the
-    /// bundles newly transitioned into the running state.
-    pub fn start_with_deps(&mut self, name: &str) -> Result<Vec<ResourceBundle>, ResourceError> {
-        let order = self.resolve_order(&[name.to_owned()])?;
-        let mut started: Vec<ResourceBundle> = Vec::new();
+    /// Resolve dependencies without changing the running set or client asset index.
+    pub fn stage_start_with_deps(&self, name: &str) -> Result<StagedStart, ResourceError> {
+        // A refresh can discover a different version than the VM still serving imports.
+        let manifests = self
+            .discovered
+            .iter()
+            .chain(&self.running)
+            .map(|(key, bundle)| (key.clone(), bundle.manifest.clone()))
+            .collect();
+        let order = resolve_start_order(&manifests, &[name.to_owned()])?;
+        let mut available = BTreeMap::new();
+        let mut staged = Vec::new();
         for res_name in order {
-            if self.running.contains_key(&res_name) {
+            if let Some(running) = self.running.get(&res_name) {
+                available.insert(res_name, running.clone());
                 continue;
             }
             let mut bundle = self
@@ -723,18 +759,30 @@ impl ResourceCatalog {
                 .get(&res_name)
                 .cloned()
                 .ok_or_else(|| ResourceError::MissingResource(res_name.clone()))?;
-            if let Err(err) = bundle.resolve_imports_from(&self.running) {
-                // Roll back anything started earlier in this batch on failure.
-                for prev in &started {
-                    self.running.remove(prev.name());
-                }
-                self.rebuild_asset_index();
-                return Err(err);
-            }
-            self.running.insert(res_name, bundle.clone());
-            started.push(bundle);
+            bundle.resolve_imports_from(&available)?;
+            available.insert(res_name, bundle.clone());
+            staged.push(bundle);
+        }
+        Ok(StagedStart(staged))
+    }
+
+    /// Publish once all VMs have started. The caller must keep this catalog unchanged between
+    /// staging and commit.
+    pub fn commit_started_bundles(&mut self, staged: StagedStart) {
+        if staged.0.is_empty() {
+            return;
+        }
+        for bundle in staged.0 {
+            self.running.insert(bundle.name().to_owned(), bundle);
         }
         self.rebuild_asset_index();
+    }
+
+    /// Publish the dependency group immediately for callers without a VM initialization phase.
+    pub fn start_with_deps(&mut self, name: &str) -> Result<Vec<ResourceBundle>, ResourceError> {
+        let staged = self.stage_start_with_deps(name)?;
+        let started = staged.0.clone();
+        self.commit_started_bundles(staged);
         Ok(started)
     }
 
@@ -747,11 +795,15 @@ impl ResourceCatalog {
         removed
     }
 
-    /// Re-indexes `name` from disk, resolves static `@<dep>/<path>` imports against running
-    /// declared dependencies, computes the [`ManifestDiff`] against the previous running
-    /// version, updates the running catalog & BLAKE3 index, and returns `(new_bundle, diff)`.
-    pub fn reload_resource(
-        &mut self,
+    /// Re-indexes `name` from disk, verifies its declared dependencies and static `@<dep>/<path>`
+    /// imports against currently running resources, and computes the [`ManifestDiff`] against the
+    /// active running version WITHOUT modifying [`Self::discovered`], [`Self::running`], or the
+    /// client BLAKE3 asset index.
+    ///
+    /// Callers (such as `ResourceManager::restart`) validate signatures, capabilities, and runtime
+    /// startup before calling [`Self::commit_reloaded_resource`].
+    pub fn stage_reload_resource(
+        &self,
         name: &str,
     ) -> Result<(ResourceBundle, ManifestDiff), ResourceError> {
         let root_dir = self
@@ -768,6 +820,31 @@ impl ResourceCatalog {
                 new_bundle.name()
             )));
         }
+        for dep in &new_bundle.manifest.resource.dependencies {
+            if dep.name == name {
+                return Err(ResourceError::DependencyCycle(vec![
+                    name.to_owned(),
+                    dep.name.clone(),
+                ]));
+            }
+            let Some(running_dep) = self.running.get(&dep.name) else {
+                return Err(ResourceError::MissingDependency {
+                    resource: name.to_owned(),
+                    dependency: dep.name.clone(),
+                });
+            };
+            if let Some(req) = &dep.version_req {
+                let found = crate::manifest::Semver::parse(&running_dep.manifest.resource.version)?;
+                if !req.matches(found) {
+                    return Err(ResourceError::IncompatibleDependencyVersion {
+                        resource: name.to_owned(),
+                        dependency: dep.name.clone(),
+                        required: req.raw.clone(),
+                        found: running_dep.manifest.resource.version.clone(),
+                    });
+                }
+            }
+        }
         new_bundle.resolve_imports_from(&self.running)?;
         let diff = match self.running.get(name) {
             Some(old) => new_bundle.diff_from(old),
@@ -783,11 +860,28 @@ impl ResourceCatalog {
                 removed: Vec::new(),
             },
         };
+        Ok((new_bundle, diff))
+    }
+
+    /// Commits a previously staged hot-reload bundle into [`Self::discovered`] and
+    /// [`Self::running`], rebuilding the client BLAKE3 asset index once.
+    pub fn commit_reloaded_resource(&mut self, new_bundle: ResourceBundle) {
         self.discovered
             .insert(new_bundle.name().to_owned(), new_bundle.clone());
         self.running
-            .insert(new_bundle.name().to_owned(), new_bundle.clone());
+            .insert(new_bundle.name().to_owned(), new_bundle);
         self.rebuild_asset_index();
+    }
+
+    /// Re-indexes `name` from disk, resolves static `@<dep>/<path>` imports against running
+    /// declared dependencies, computes the [`ManifestDiff`] against the previous running
+    /// version, updates the running catalog & BLAKE3 index, and returns `(new_bundle, diff)`.
+    pub fn reload_resource(
+        &mut self,
+        name: &str,
+    ) -> Result<(ResourceBundle, ManifestDiff), ResourceError> {
+        let (new_bundle, diff) = self.stage_reload_resource(name)?;
+        self.commit_reloaded_resource(new_bundle.clone());
         Ok((new_bundle, diff))
     }
 

@@ -43,6 +43,16 @@ struct Cli {
     #[arg(long)]
     panel_token_file: Option<PathBuf>,
 
+    /// Optional shared secret authenticating delegated `X-AmericasM-*` operator headers to
+    /// `americasm-server` for multi-admin F18 approvals (prefer `--delegation-token-file` or
+    /// env `AMERICASM_WEBPANEL_DELEGATION_TOKEN`).
+    #[arg(long)]
+    delegation_token: Option<String>,
+
+    /// Path to a file containing the optional shared WebPanel delegation secret.
+    #[arg(long)]
+    delegation_token_file: Option<PathBuf>,
+
     /// Private file for named panel accounts. Without this option named accounts last until exit.
     #[arg(long)]
     accounts_file: Option<PathBuf>,
@@ -77,6 +87,11 @@ fn main() -> Result<()> {
             "passing --panel-token on the CLI exposes secrets in OS process listings; prefer --panel-token-file or CTA_WEBPANEL_TOKEN"
         );
     }
+    if cli.delegation_token.is_some() {
+        tracing::warn!(
+            "passing --delegation-token on the CLI exposes secrets in OS process listings; prefer --delegation-token-file or AMERICASM_WEBPANEL_DELEGATION_TOKEN"
+        );
+    }
 
     let api_token = if let Some(path) = cli.api_token_file.as_deref() {
         read_token_file(path)
@@ -105,9 +120,39 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| api_token.clone())
     };
 
+    let delegation_token = if let Some(path) = cli.delegation_token_file.as_deref() {
+        Some(
+            read_token_file(path)
+                .with_context(|| format!("failed to read --delegation-token-file {}", path.display()))?,
+        )
+    } else if let Some(tok) = cli
+        .delegation_token
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(tok)
+    } else if let Ok(path) = std::env::var("AMERICASM_WEBPANEL_DELEGATION_TOKEN_FILE")
+        && !path.trim().is_empty()
+    {
+        Some(
+            read_token_file(std::path::Path::new(path.trim())).with_context(|| {
+                format!(
+                    "failed to read AMERICASM_WEBPANEL_DELEGATION_TOKEN_FILE {}",
+                    path.trim()
+                )
+            })?,
+        )
+    } else {
+        std::env::var("AMERICASM_WEBPANEL_DELEGATION_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+
     let mut cfg = WebPanelConfig::new(cli.api_url, api_token);
     cfg.bind = cli.bind;
     cfg.panel_token = panel_token;
+    cfg.delegation_token = delegation_token;
     cfg.accounts_file = cli.accounts_file;
     cfg.masterlist_url = cli.masterlist_url;
     cfg.audit_log_path = Some(cli.audit_log);

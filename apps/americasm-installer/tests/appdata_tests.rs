@@ -282,6 +282,7 @@ fn appdata_launcher_config_persistence_and_hub_shortcuts() {
         target_runtime_dir: Some(PathBuf::from(r"K:\Larp Game")),
         auto_update_on_launch: false,
         series_s_mode: true,
+        onboarding_dismissed: true,
     };
     write_appdata_launcher_config(&layout, &cfg).expect("write launcher-config.json");
     let loaded = read_appdata_launcher_config(&layout).expect("read launcher-config.json");

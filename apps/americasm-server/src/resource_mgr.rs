@@ -21,9 +21,9 @@ use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
 use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
-    InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
-    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, decode_script_args,
-    resource_db_table_prefix,
+    InMemoryHostApi, OutboundEvent, PersistentTaskBridge, ResourceMetrics, RoutingBucketOp,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    TypedEventRegistry, decode_script_args, resource_db_table_prefix,
 };
 
 pub use americasm_resources::bundle_tree::compute_bundle_tree_manifest_bytes;
@@ -53,6 +53,9 @@ pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 /// connected clients unload ONLY that resource without disconnecting.
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 
+/// Player flags by which a script takes responsibility for bringing a dead player back.
+pub(crate) const RESPAWN_FLAGS: [&str; 2] = ["player:downed", "death:respawnPending"];
+
 /// Result of flushing script side-effects at a tick or command boundary.
 #[derive(Default)]
 pub struct ScriptFlush {
@@ -62,6 +65,10 @@ pub struct ScriptFlush {
     pub world_ops: Vec<ServerWorldOp>,
     pub deferral_actions: Vec<DeferralAction>,
     pub replicated_convars: Vec<(String, String)>,
+    pub instance_env_ops: Vec<americasm_scripting::instance_world_api::QueuedInstanceEnvOp>,
+    pub instance_var_ops: Vec<americasm_scripting::instance_world_api::QueuedInstanceVarOp>,
+    pub presentation_ops: Vec<americasm_scripting::PresentationScriptOp>,
+    pub unloaded_resources: Vec<String>,
     pub logs: Vec<(String, String)>,
 }
 
@@ -125,10 +132,35 @@ fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
     }
 }
 
+/// Runs C# only for the resources `allow_csharp_resources` names.
+struct CsAllowList {
+    allowed: std::collections::BTreeSet<String>,
+    loader: americasm_script_cs::CsLoader,
+}
+
+impl americasm_script_lua::AssemblyLoader for CsAllowList {
+    fn load(
+        &self,
+        resource: &str,
+        root_dir: &Path,
+        lua: &mlua::Lua,
+        dlls: &[PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String> {
+        if !self.allowed.contains(resource) {
+            return Err(format!(
+                "{resource} is not in allow_csharp_resources, so its C# does not run"
+            ));
+        }
+        self.loader.load(resource, root_dir, lua, dlls)
+    }
+}
+
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
 pub struct ResourceManager {
     catalog: ResourceCatalog,
     runtime: LuaScriptRuntime,
+    /// Fraction of a millisecond left after the last tick, in units of 1 / tick_rate_hz.
+    script_ms_remainder: u32,
     js_runtime: JsScriptRuntime,
     wasm_runtime: WasmScriptRuntime,
     resource_runtimes: HashMap<String, ResourceRuntimeKind>,
@@ -139,22 +171,46 @@ pub struct ResourceManager {
     signed_version_floor: BTreeMap<String, Semver>,
     /// Where the floor is persisted; `None` keeps it in memory only.
     signed_version_floor_path: Option<PathBuf>,
+    /// Registry of optional typed network event schemas declared in `resource.toml` (`[events]`).
+    typed_events: TypedEventRegistry,
+    /// Resources unloaded since the last `drain_flush()` (used to cancel F11 presentations).
+    unloaded_resources: Vec<String>,
 }
 
 impl ResourceManager {
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
+        let host = InMemoryHostApi::new();
+        host.watch_player_flags(&RESPAWN_FLAGS);
         Self {
             catalog: ResourceCatalog::new(resources_dir),
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
+            script_ms_remainder: 0,
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
             resource_runtimes: HashMap::new(),
-            host: InMemoryHostApi::new(),
+            host,
             require_signed_resources: false,
             trusted_signing_pubkeys: Vec::new(),
             signed_version_floor: BTreeMap::new(),
             signed_version_floor_path: None,
+            typed_events: TypedEventRegistry::new(),
+            unloaded_resources: Vec::new(),
         }
+    }
+
+    /// Updates the read-through F10 instance variable cache exposed to server scripts.
+    pub fn sync_instance_var(&self, bucket: u32, key: &str, value: Option<BagValue>) {
+        self.host.sync_instance_var(bucket, key, value);
+    }
+
+    /// Clears all cached F10 instance variables for `bucket`.
+    pub fn clear_instance_vars_bucket(&self, bucket: u32) {
+        self.host.clear_instance_vars_bucket(bucket);
+    }
+
+    /// Returns the runtime registry of declared typed network event schemas and validation metrics.
+    pub fn typed_events(&self) -> &TypedEventRegistry {
+        &self.typed_events
     }
 
     /// Returns the runtime language backing a currently loaded resource, if any.
@@ -163,10 +219,47 @@ impl ResourceManager {
     }
 
     fn dispatch_event_all(&mut self, ev: &ScriptEvent) -> Result<(), ScriptError> {
-        let mut first_err: Option<ScriptError> = None;
-        if let Err(e) = self.runtime.dispatch_event(ev, &self.host) {
-            first_err = Some(e);
-        }
+        self.dispatch_event_for_group_split(ev, ev, None)
+    }
+
+    fn dispatch_event_all_split(
+        &mut self,
+        lua_wasm_ev: &ScriptEvent,
+        js_ev: &ScriptEvent,
+    ) -> Result<(), ScriptError> {
+        self.dispatch_event_for_group_split(lua_wasm_ev, js_ev, None)
+    }
+
+    fn dispatch_event_for_group(
+        &mut self,
+        ev: &ScriptEvent,
+        starting: Option<&[String]>,
+    ) -> Result<(), ScriptError> {
+        self.dispatch_event_for_group_split(ev, ev, starting)
+    }
+
+    fn dispatch_event_for_group_split(
+        &mut self,
+        lua_wasm_ev: &ScriptEvent,
+        js_ev: &ScriptEvent,
+        starting: Option<&[String]>,
+    ) -> Result<(), ScriptError> {
+        // Existing observers still receive lifecycle events, but their errors must neither
+        // veto the new group nor hide an initialization error in another Lua VM.
+        let relevant = |err: &ScriptError| match err {
+            ScriptError::Runtime { resource, .. }
+            | ScriptError::WatchdogTimeout { resource, .. } => {
+                starting.is_none_or(|names| names.contains(resource))
+            }
+            _ => true,
+        };
+        let mut first_err = match self
+            .runtime
+            .dispatch_event_cancellable_detailed(lua_wasm_ev, &self.host)
+        {
+            Ok((_, errors)) => errors.into_iter().find(relevant),
+            Err(err) => Some(err),
+        };
 
         {
             let lua_rt = &mut self.runtime;
@@ -198,8 +291,9 @@ impl ResourceManager {
                 };
             if let Err(e) = self
                 .js_runtime
-                .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
+                .dispatch_event_with_bridge(js_ev, host, Some(&mut bridge))
                 && first_err.is_none()
+                && relevant(&e)
             {
                 first_err = Some(e);
             }
@@ -233,10 +327,12 @@ impl ResourceManager {
                         }),
                     }
                 };
-            if let Err(e) =
-                self.wasm_runtime
-                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
-                && first_err.is_none()
+            if let Err(e) = self.wasm_runtime.dispatch_event_with_bridge(
+                lua_wasm_ev,
+                host,
+                Some(&mut bridge),
+            ) && first_err.is_none()
+                && relevant(&e)
             {
                 first_err = Some(e);
             }
@@ -252,9 +348,26 @@ impl ResourceManager {
         &mut self,
         bundle: &ResourceBundle,
     ) -> Result<ResourceRuntimeKind, ScriptError> {
-        let kind = detect_resource_runtime(bundle)?;
-        match kind {
-            ResourceRuntimeKind::Lua => self.runtime.load_resource(bundle, &self.host)?,
+        let rname = bundle.name().to_owned();
+        self.typed_events
+            .register_resource(&rname, &bundle.manifest.events)?;
+        let kind = match detect_resource_runtime(bundle) {
+            Ok(k) => k,
+            Err(err) => {
+                self.typed_events.unregister_resource(&rname);
+                return Err(err);
+            }
+        };
+        let load_res = match kind {
+            ResourceRuntimeKind::Lua => {
+                let res = self.runtime.load_resource(bundle, &self.host);
+                if res.is_ok() && !bundle.manifest.events.is_empty() {
+                    let _ = self
+                        .js_runtime
+                        .register_external_typed_events(&rname, &bundle.manifest.events);
+                }
+                res
+            }
             ResourceRuntimeKind::Js => {
                 let lua_rt = &mut self.runtime;
                 let wasm_rt = &mut self.wasm_runtime;
@@ -284,19 +397,35 @@ impl ResourceManager {
                         }
                     };
                 self.js_runtime
-                    .load_resource_with_bridge(bundle, host, Some(&mut bridge))?;
+                    .load_resource_with_bridge(bundle, host, Some(&mut bridge))
             }
             ResourceRuntimeKind::Wasm => {
-                self.wasm_runtime
-                    .load_resource_with_bridge(bundle, &self.host, None)?;
+                let res = self
+                    .wasm_runtime
+                    .load_resource_with_bridge(bundle, &self.host, None);
+                if res.is_ok() && !bundle.manifest.events.is_empty() {
+                    let _ = self
+                        .js_runtime
+                        .register_external_typed_events(&rname, &bundle.manifest.events);
+                }
+                res
             }
+        };
+        if let Err(err) = load_res {
+            self.typed_events.unregister_resource(&rname);
+            self.js_runtime.unregister_external_typed_events(&rname);
+            return Err(err);
         }
-        self.resource_runtimes
-            .insert(bundle.name().to_owned(), kind);
+        self.resource_runtimes.insert(rname, kind);
         Ok(kind)
     }
 
     fn unload_from_runtime(&mut self, name: &str) {
+        self.typed_events.unregister_resource(name);
+        self.js_runtime.unregister_external_typed_events(name);
+        if !self.unloaded_resources.iter().any(|r| r == name) {
+            self.unloaded_resources.push(name.to_owned());
+        }
         let kind = self
             .resource_runtimes
             .remove(name)
@@ -450,13 +579,8 @@ impl ResourceManager {
         self.signed_version_floor_path = Some(path);
     }
 
-    /// Refuses a signed bundle older than the highest version already started under signing,
-    /// then raises the floor (audit sig-03).
-    fn check_and_raise_version_floor(
-        &mut self,
-        name: &str,
-        version: &str,
-    ) -> Result<(), ScriptError> {
+    /// Validate without advancing the floor for a group that may still fail to start.
+    fn check_version_floor(&self, name: &str, version: &str) -> Result<(), ScriptError> {
         if !self.require_signed_resources {
             return Ok(());
         }
@@ -473,6 +597,16 @@ impl ResourceManager {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn raise_version_floor(&mut self, name: &str, version: &str) {
+        if !self.require_signed_resources {
+            return;
+        }
+        let Ok(v) = Semver::parse(version) else {
+            return;
+        };
         if self.signed_version_floor.get(name) != Some(&v) {
             self.signed_version_floor.insert(name.to_owned(), v);
             if let Some(path) = &self.signed_version_floor_path {
@@ -484,7 +618,6 @@ impl ResourceManager {
                 let _ = std::fs::write(path, text);
             }
         }
-        Ok(())
     }
 
     pub fn catalog(&self) -> &ResourceCatalog {
@@ -507,6 +640,18 @@ impl ResourceManager {
     /// Configures server-level capability allowlists enforced on `api_version >= 2` resources.
     pub fn set_capability_policy(&self, policy: CapabilityPolicy) {
         self.host.set_capability_policy(policy);
+    }
+
+    /// Lets the named resources run C# (compiled `.dll` server scripts) with the .NET runtime in
+    /// `runtime_dir`; an empty list runs none.
+    pub fn set_csharp_resources(&mut self, allowed: &[String], runtime_dir: PathBuf) {
+        let loader = (!allowed.is_empty()).then(|| {
+            Arc::new(CsAllowList {
+                allowed: allowed.iter().cloned().collect(),
+                loader: americasm_script_cs::CsLoader { dir: runtime_dir },
+            }) as Arc<dyn americasm_script_lua::AssemblyLoader>
+        });
+        self.runtime.set_assembly_loader(loader);
     }
 
     /// Evaluates whether a connected player's verified Ed25519 identity is allowed `object`.
@@ -554,6 +699,12 @@ impl ResourceManager {
     pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn americasm_scripting::KvpBridge>>) {
         self.host.set_kvp_bridge(bridge.clone());
         self.runtime.set_kvp_bridge(bridge);
+    }
+
+    /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
+    pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
+        self.host.set_persistent_task_bridge(bridge.clone());
+        self.runtime.set_persistent_task_bridge(bridge);
     }
 
     /// Seeds or updates a ConVar in the shared host [`americasm_scripting::ConVarStore`].
@@ -622,6 +773,40 @@ impl ResourceManager {
         });
     }
 
+    /// Dispatches the server-originated `onResourceConfigChanged(resource, values)` event to all
+    /// running server VMs after an F16 live settings update or reset.
+    pub fn dispatch_resource_config_changed(
+        &mut self,
+        resource: &str,
+        values: &BTreeMap<String, americasm_resources::ConfigValue>,
+    ) {
+        if self.catalog.running().is_empty() {
+            return;
+        }
+        let mut map = BTreeMap::new();
+        for (k, v) in values {
+            let sv = match v {
+                americasm_resources::ConfigValue::Bool(b) => ScriptValue::Bool(*b),
+                americasm_resources::ConfigValue::Integer(i) => ScriptValue::Int(*i),
+                americasm_resources::ConfigValue::Float(f) => ScriptValue::Float(*f),
+                americasm_resources::ConfigValue::Text(s)
+                | americasm_resources::ConfigValue::Dropdown(s) => ScriptValue::Str(s.clone()),
+                americasm_resources::ConfigValue::List(items) => {
+                    ScriptValue::Array(items.iter().cloned().map(ScriptValue::Str).collect())
+                }
+            };
+            map.insert(k.clone(), sv);
+        }
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "onResourceConfigChanged".to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Str(resource.to_owned()),
+                ScriptValue::Map(map),
+            ],
+        });
+    }
+
     pub fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
         match self.resource_runtimes.get(resource).copied() {
             Some(ResourceRuntimeKind::Js) => self.js_runtime.metrics(resource),
@@ -635,46 +820,65 @@ impl ResourceManager {
         self.catalog.refresh()
     }
 
-    /// Starts `name` and any missing dependencies in topological order.
+    fn rollback_started_group(&mut self, started_names: &[String]) {
+        for name in started_names.iter().rev() {
+            if let Err(err) = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.clone())],
+            }) {
+                tracing::warn!(resource = %name, %err, "resource rollback stop hook failed");
+            }
+            self.unload_from_runtime(name);
+            let _ = self.host.purge_persistent_tasks_for_resource(name);
+        }
+    }
+
+    /// Starts missing dependencies in topological order, publishing only a successful group.
     pub fn start(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
         if !self.catalog.discovered().contains_key(name) {
             let _ = self.catalog.refresh();
         }
-        let bundles = self.catalog.start_with_deps(name)?;
-        let mut started_names = Vec::with_capacity(bundles.len());
-        for bundle in bundles {
+        let staged = self.catalog.stage_start_with_deps(name)?;
+        for bundle in staged.bundles() {
+            let rname = bundle.name();
+            self.check_db_namespace_unique(rname)?;
+            self.verify_bundle_signature(bundle, rname)?;
+            self.check_version_floor(rname, &bundle.manifest.resource.version)?;
+            detect_resource_runtime(bundle)?;
+        }
+
+        let mut started_names = Vec::with_capacity(staged.bundles().len());
+        for bundle in staged.bundles() {
             let rname = bundle.name().to_owned();
-            if let Err(err) = self.check_db_namespace_unique(&rname) {
-                self.catalog.stop(&rname);
-                return Err(err);
-            }
-            if let Err(err) = self.verify_bundle_signature(&bundle, &rname) {
-                self.catalog.stop(&rname);
-                return Err(err);
-            }
-            if let Err(err) =
-                self.check_and_raise_version_floor(&rname, &bundle.manifest.resource.version)
-            {
-                self.catalog.stop(&rname);
-                return Err(err);
-            }
             self.host.register_resource_capabilities(
                 &rname,
                 bundle.manifest.resource.api_version,
                 bundle.manifest.capabilities,
             );
-            if let Err(err) = self.load_into_runtime(&bundle) {
-                let _ = self.host.dispose_resource(&rname);
-                self.catalog.stop(&rname);
+            if let Err(err) = self.load_into_runtime(bundle) {
+                self.unload_from_runtime(&rname);
+                let _ = self.host.purge_persistent_tasks_for_resource(&rname);
+                self.rollback_started_group(&started_names);
                 return Err(err);
             }
-            let _ = self.dispatch_event_all(&ScriptEvent {
-                name: "onResourceStart".to_owned(),
-                source: None,
-                args: vec![ScriptValue::Str(rname.clone())],
-            });
-            started_names.push(rname);
+            started_names.push(rname.clone());
+            if let Err(err) = self.dispatch_event_for_group(
+                &ScriptEvent {
+                    name: "onResourceStart".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(rname)],
+                },
+                Some(&started_names),
+            ) {
+                self.rollback_started_group(&started_names);
+                return Err(err);
+            }
         }
+        for bundle in staged.bundles() {
+            self.raise_version_floor(bundle.name(), &bundle.manifest.resource.version);
+        }
+        self.catalog.commit_started_bundles(staged);
         Ok(started_names)
     }
 
@@ -701,13 +905,29 @@ impl ResourceManager {
         Ok(true)
     }
 
-    /// Hot-reloads `name` from disk, computes the BLAKE3 [`ManifestDiff`], restarts its Lua VM,
+    /// Hot-reloads `name` from disk, computes the BLAKE3 [`ManifestDiff`], restarts its VM,
     /// and returns the diff so the server can notify connected clients without disconnecting them!
+    ///
+    /// Validates the candidate replacement (manifest, dependencies, imports, DB namespace,
+    /// signature, version floor, runtime kind) BEFORE unloading the active working revision so a
+    /// rejected reload never knocks an active service offline. If runtime load or `onResourceStart`
+    /// fails after retiring the previous VM, both the runtime and catalog transition cleanly to
+    /// an explicit stopped state.
     pub fn restart(&mut self, name: &str) -> Result<ManifestDiff, ScriptError> {
         if !self.catalog.discovered().contains_key(name) && !self.catalog.is_running(name) {
             let _ = self.catalog.refresh();
         }
-        if self.catalog.is_running(name) {
+        let was_running = self.catalog.is_running(name);
+
+        // Stage and pre-validate replacement BEFORE retiring any active working revision.
+        let (bundle, diff) = self.catalog.stage_reload_resource(name)?;
+        self.check_db_namespace_unique(name)?;
+        // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
+        self.verify_bundle_signature(&bundle, name)?;
+        self.check_version_floor(name, &bundle.manifest.resource.version)?;
+        let _kind = detect_resource_runtime(&bundle)?;
+
+        if was_running {
             let _ = self.dispatch_event_all(&ScriptEvent {
                 name: "onResourceStop".to_owned(),
                 source: None,
@@ -715,22 +935,7 @@ impl ResourceManager {
             });
             self.unload_from_runtime(name);
         }
-        let (bundle, diff) = self.catalog.reload_resource(name)?;
-        if let Err(err) = self.check_db_namespace_unique(name) {
-            self.catalog.stop(name);
-            return Err(err);
-        }
-        // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
-        if let Err(err) = self.verify_bundle_signature(&bundle, name) {
-            self.catalog.stop(name);
-            return Err(err);
-        }
-        if let Err(err) =
-            self.check_and_raise_version_floor(name, &bundle.manifest.resource.version)
-        {
-            self.catalog.stop(name);
-            return Err(err);
-        }
+
         self.host.register_resource_capabilities(
             name,
             bundle.manifest.resource.api_version,
@@ -741,11 +946,27 @@ impl ResourceManager {
             self.catalog.stop(name);
             return Err(err);
         }
-        let _ = self.dispatch_event_all(&ScriptEvent {
-            name: "onResourceStart".to_owned(),
-            source: None,
-            args: vec![ScriptValue::Str(name.to_owned())],
-        });
+        let restart_group = [name.to_owned()];
+        if let Err(err) = self.dispatch_event_for_group(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            },
+            Some(&restart_group),
+        ) {
+            let _ = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            });
+            self.unload_from_runtime(name);
+            self.catalog.stop(name);
+            return Err(err);
+        }
+
+        self.raise_version_floor(name, &bundle.manifest.resource.version);
+        self.catalog.commit_reloaded_resource(bundle);
         Ok(diff)
     }
 
@@ -766,20 +987,54 @@ impl ResourceManager {
         self.host.set_shop_zones(shop_zones);
         self.host.sync_state_bags_from(state_bags);
 
-        // Sync ALL State Bags (including `replicated == false` server-private bags) so server Lua VMs
-        // never lose private state on tick refresh (`P1-02`).
-        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
-            .all_entries_snapshot()
-            .into_iter()
-            .map(|d| (d.target, d.key, d.value))
-            .collect();
-        self.runtime.sync_host_cache(player_map, bag_entries);
+        // Sync ALL State Bags (including `replicated == false` server-private bags) from the full
+        // authoritative store when its mutation epoch advances (or Lua wrote a bag), skipping the
+        // full clone + cache rebuild on unchanged ticks (`perf-sync`).
+        self.runtime.replace_host_cache_full_if_changed(
+            player_map,
+            state_bags.mutation_epoch(),
+            || {
+                state_bags
+                    .iter_entries()
+                    .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                    .collect::<Vec<_>>()
+            },
+        );
         self.runtime.sync_routing_buckets(bucket_map);
+    }
+
+    /// Number of distinct [`BagTarget`] keys currently held in the Lua bridge State Bag cache.
+    pub fn lua_bag_cache_target_count(&self) -> usize {
+        self.runtime.bag_cache_target_count()
     }
 
     /// Synchronizes each connected player's server-authoritative health for `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
         self.runtime.sync_player_healths(healths);
+    }
+
+    pub(crate) fn track_spawned_vehicle(
+        &self,
+        resource: &str,
+        id: americasm_proto::NetEntityId,
+        pos: [f32; 3],
+        bucket: u32,
+    ) {
+        self.runtime
+            .track_spawned_vehicle(resource, id, pos, bucket);
+    }
+
+    pub(crate) fn sync_spawned_vehicles(
+        &self,
+        authority: &crate::entity_authority::EntityAuthority,
+    ) {
+        self.runtime
+            .sync_spawned_vehicles(|id| Some((authority.vehicle(id)?, authority.bucket_of(id))));
+    }
+
+    /// The world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
+    pub fn sync_world_env(&self, env: americasm_scripting::WorldEnvView) {
+        self.host.set_world_env_snapshot(env);
     }
 
     /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
@@ -828,11 +1083,24 @@ impl ResourceManager {
         if self.catalog.running().is_empty() {
             return Ok(false);
         }
-        self.runtime
-            .dispatch_command_checked(source, is_admin, command, args, raw, &self.host)
+        // M2-F06-01: tag synchronous outbound `cta:ui:chatMessage` emitted inside player commands
+        // with `source` so 2-arg third-party RP scripts cannot bypass personal text blocks.
+        let prev_origin = self
+            .host
+            .set_active_origin_player(source.is_valid().then_some(source));
+        let res = self
+            .runtime
+            .dispatch_command_checked(source, is_admin, command, args, raw, &self.host);
+        self.host.set_active_origin_player(prev_origin);
+        res
     }
 
-    /// Dispatches a client->server NetEvent to all loaded Lua VMs listening via `RegisterNetEvent`.
+    /// Dispatches a client->server NetEvent to all loaded VMs listening via `RegisterNetEvent`.
+    ///
+    /// If `name` is declared as a typed event in any running resource's `resource.toml`, the
+    /// payload is automatically validated (direction, version, payload size, field types/bounds,
+    /// collection limits, and optional ACE permission) **before** any Lua, JS, or WASM handler
+    /// executes. Untyped events pass through unchanged.
     pub fn dispatch_client_net_event(
         &mut self,
         sender_id: PlayerId,
@@ -851,11 +1119,48 @@ impl ResourceManager {
                 }
             }
         };
-        self.dispatch_event_all(&ScriptEvent {
-            name: name.to_owned(),
-            source: Some(sender_id),
-            args,
-        })
+        let host = &self.host;
+        let validated = self
+            .typed_events
+            .validate_inbound_c2s(name, &args, |perm| {
+                host.is_player_ace_allowed(sender_id, perm)
+            });
+        match validated {
+            Err(err) => {
+                self.host.log(&err.resource, &err.to_string());
+                Err(err.to_script_error())
+            }
+            Ok(Some(v)) => {
+                let lua_ev = ScriptEvent {
+                    name: name.to_owned(),
+                    source: Some(sender_id),
+                    args: v.positional_args.clone(),
+                };
+                let js_ev = ScriptEvent {
+                    name: name.to_owned(),
+                    source: Some(sender_id),
+                    args: vec![v.to_wire_envelope()],
+                };
+                let prev_origin = self
+                    .host
+                    .set_active_origin_player(sender_id.is_valid().then_some(sender_id));
+                let res = self.dispatch_event_all_split(&lua_ev, &js_ev);
+                self.host.set_active_origin_player(prev_origin);
+                res
+            }
+            Ok(None) => {
+                let prev_origin = self
+                    .host
+                    .set_active_origin_player(sender_id.is_valid().then_some(sender_id));
+                let res = self.dispatch_event_all(&ScriptEvent {
+                    name: name.to_owned(),
+                    source: Some(sender_id),
+                    args,
+                });
+                self.host.set_active_origin_player(prev_origin);
+                res
+            }
+        }
     }
 
     /// Dispatches a server-side hook event (such as `OnSuspiciousAction`, `OnEntityCreating`,
@@ -911,6 +1216,14 @@ impl ResourceManager {
                 (scope == americasm_scripting::ConVarScope::ServerInfo).then_some((k, v))
             })
             .collect()
+    }
+
+    /// Advance the scheduler once per server tick, including fixed-phase catch-up ticks.
+    pub(crate) fn tick_fixed(&mut self, tick_rate_hz: u16) -> Result<(), ScriptError> {
+        let rate = u32::from(tick_rate_hz).max(1);
+        let numerator = self.script_ms_remainder + 1000;
+        self.script_ms_remainder = numerator % rate;
+        self.tick(numerator / rate)
     }
 
     /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).
@@ -1061,13 +1374,58 @@ impl ResourceManager {
             .collect();
         let mut all_logs = logs;
         all_logs.extend(self.host.drain_logs());
+        // Validate outbound server->client typed events before transmission; drop malformed
+        // typed S2C events with exact field-path diagnostics while keeping untyped events intact.
+        let mut validated_outbound = Vec::with_capacity(remaining_outbound.len());
+        for ev in remaining_outbound {
+            match ev {
+                OutboundEvent::Client {
+                    resource,
+                    name,
+                    target,
+                    args,
+                } => match self
+                    .typed_events
+                    .validate_outbound_s2c(&resource, &name, &args)
+                {
+                    Ok(Some(v)) => {
+                        validated_outbound.push(OutboundEvent::Client {
+                            resource,
+                            name,
+                            target,
+                            args: vec![v.to_wire_envelope()],
+                        });
+                    }
+                    Ok(None) => {
+                        validated_outbound.push(OutboundEvent::Client {
+                            resource,
+                            name,
+                            target,
+                            args,
+                        });
+                    }
+                    Err(err) => {
+                        all_logs.push((err.resource.clone(), err.to_string()));
+                    }
+                },
+                other => validated_outbound.push(other),
+            }
+        }
+        let instance_env_ops = self.host.drain_instance_env_ops();
+        let instance_var_ops = self.host.drain_instance_var_ops();
+        let presentation_ops = self.host.drain_presentation_ops();
+        let unloaded_resources = std::mem::take(&mut self.unloaded_resources);
         ScriptFlush {
-            outbound_events: remaining_outbound,
+            outbound_events: validated_outbound,
             dirty_state_bags,
             routing_bucket_ops,
             world_ops,
             deferral_actions,
             replicated_convars,
+            instance_env_ops,
+            instance_var_ops,
+            presentation_ops,
+            unloaded_resources,
             logs: all_logs,
         }
     }
@@ -1097,6 +1455,393 @@ mod tests {
         .unwrap();
         std::fs::write(res.join("server/main.lua"), "print('legit')\n").unwrap();
         dir
+    }
+
+    fn write_test_resource(
+        root: &Path,
+        name: &str,
+        deps: &[&str],
+        server_lua: &str,
+        client_lua: Option<&str>,
+    ) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        let mut toml = format!("[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\n");
+        if !deps.is_empty() {
+            let dep_list: Vec<String> = deps.iter().map(|d| format!("\"{d} >=1.0.0\"")).collect();
+            toml.push_str(&format!("dependencies = [{}]\n", dep_list.join(", ")));
+        }
+        toml.push_str("\n[scripts]\nserver = [\"server/main.lua\"]\n");
+        if let Some(clua) = client_lua {
+            std::fs::create_dir_all(dir.join("client")).unwrap();
+            std::fs::write(dir.join("client/main.lua"), clua).unwrap();
+            toml.push_str("client = [\"client/main.lua\"]\n");
+        }
+        std::fs::write(dir.join("resource.toml"), toml).unwrap();
+        std::fs::write(dir.join("server/main.lua"), server_lua).unwrap();
+        dir
+    }
+
+    #[test]
+    fn r01_failed_dependency_rolls_back_only_new_resources_and_assets() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r01_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        write_test_resource(
+            &root,
+            "unrelated",
+            &[],
+            "exports('ping', function() return 'unrelated-ok' end)\n",
+            Some("print('unrelated client')\n"),
+        );
+        write_test_resource(
+            &root,
+            "res_c",
+            &[],
+            r#"
+exports('c_ready', function() return 'c-up' end)
+RegisterServerCallback('c:ping', function(src) return 'c-cb' end)
+AddEventHandler('onResourceStop', function(res)
+    if res == 'res_c' then
+        print('RES_C_CLEANUP_RAN')
+    end
+end)
+"#,
+            Some("print('res_c client')\n"),
+        );
+        write_test_resource(
+            &root,
+            "res_b",
+            &["res_c"],
+            "error('res_b init boom')\n",
+            Some("print('res_b client')\n"),
+        );
+        write_test_resource(
+            &root,
+            "res_a",
+            &["res_b"],
+            "exports('a_ready', function() return 'a-up' end)\n",
+            Some("print('res_a client')\n"),
+        );
+
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let (count, errs) = mgr.refresh();
+        assert_eq!(count, 4);
+        assert!(errs.is_empty());
+
+        let unrelated_hash = mgr.catalog().discovered()["unrelated"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+        let a_hash = mgr.catalog().discovered()["res_a"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+        let b_hash = mgr.catalog().discovered()["res_b"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+        let c_hash = mgr.catalog().discovered()["res_c"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+
+        mgr.start("unrelated").expect("unrelated must start");
+        let _ = mgr.drain_flush();
+
+        let staged = mgr.catalog().stage_start_with_deps("res_a").unwrap();
+        let names: Vec<_> = staged.bundles().iter().map(ResourceBundle::name).collect();
+        assert_eq!(names, ["res_c", "res_b", "res_a"]);
+        assert_eq!(mgr.catalog().running().len(), 1);
+        for hash in [&a_hash, &b_hash, &c_hash] {
+            assert!(mgr.catalog().lookup_client_asset_by_hash(hash).is_none());
+        }
+
+        let err = mgr
+            .start("res_a")
+            .expect_err("starting A->B->C must fail when B init fails");
+        assert!(err.to_string().contains("res_b init boom"), "got {err}");
+
+        // 1. Catalog running state: no advertised-but-unstarted A, no B, and newly-started C rolled back.
+        assert!(
+            !mgr.catalog().is_running("res_a"),
+            "unstarted dependent res_a must NOT be marked running"
+        );
+        assert!(
+            !mgr.catalog().is_running("res_b"),
+            "failed dependency res_b must NOT be marked running"
+        );
+        assert!(
+            !mgr.catalog().is_running("res_c"),
+            "newly-started dependency res_c must be rolled back"
+        );
+        assert!(
+            mgr.catalog().is_running("unrelated"),
+            "preexisting unrelated resource must remain running"
+        );
+
+        // 2. Asset index & client manifest must NOT expose A, B, or rolled-back C, while keeping unrelated.
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&a_hash).is_none());
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&b_hash).is_none());
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&c_hash).is_none());
+        assert!(
+            mgr.catalog()
+                .lookup_client_asset_by_hash(&unrelated_hash)
+                .is_some()
+        );
+        let manifest_json = mgr.catalog().active_client_manifest_json();
+        assert!(!manifest_json.contains("\"res_a\""));
+        assert!(!manifest_json.contains("\"res_b\""));
+        assert!(!manifest_json.contains("\"res_c\""));
+        assert!(manifest_json.contains("\"unrelated\""));
+
+        // 3. Runtime / exports / callbacks: res_c must be unloaded; unrelated still works.
+        assert!(mgr.call_export("res_c", "c_ready", vec![]).is_err());
+        assert!(mgr.call_export("res_a", "a_ready", vec![]).is_err());
+        let (cb_ok, _) = mgr
+            .dispatch_server_callback(PlayerId(1), 1, "c:ping", vec![])
+            .unwrap();
+        assert!(
+            !cb_ok,
+            "rolled-back res_c callback must not remain registered"
+        );
+        assert_eq!(
+            mgr.call_export("unrelated", "ping", vec![]).unwrap(),
+            ScriptValue::Str("unrelated-ok".to_owned())
+        );
+
+        // 4. Cleanup handler for newly-started res_c ran during rollback.
+        let flush = mgr.drain_flush();
+        assert!(
+            flush
+                .logs
+                .iter()
+                .any(|(_, msg)| msg.contains("RES_C_CLEANUP_RAN")),
+            "expected res_c onResourceStop cleanup handler to run on rollback, logs={:?}",
+            flush.logs
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn r01_preexisting_dependency_survives_rollback_and_start_hook_failure_rolls_back() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r01_preexisting_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        write_test_resource(
+            &root,
+            "base_c",
+            &[],
+            r#"
+exports('alive', function() return 'base-ok' end)
+AddEventHandler('onResourceStart', function(res)
+    if res ~= 'base_c' then error('unrelated observer failed') end
+end)
+"#,
+            Some("print('base_c')\n"),
+        );
+        write_test_resource(
+            &root,
+            "mid_b",
+            &["base_c"],
+            r#"
+exports('mid', function() return 'mid-up' end)
+AddEventHandler('onResourceStart', function(res)
+    if res == 'mid_b' then
+        error('mid_b start hook failed')
+    end
+end)
+"#,
+            Some("print('mid_b')\n"),
+        );
+        write_test_resource(
+            &root,
+            "top_a",
+            &["mid_b"],
+            "exports('top', function() return 'top-up' end)\n",
+            Some("print('top_a')\n"),
+        );
+
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        mgr.start("base_c").expect("base_c starts first");
+
+        let err = mgr
+            .start("top_a")
+            .expect_err("mid_b onResourceStart failure must fail top_a start");
+        assert!(
+            err.to_string().contains("mid_b start hook failed"),
+            "got {err}"
+        );
+
+        // Preexisting base_c MUST stay running, while mid_b and top_a are rolled back / never started.
+        assert!(mgr.catalog().is_running("base_c"));
+        assert!(!mgr.catalog().is_running("mid_b"));
+        assert!(!mgr.catalog().is_running("top_a"));
+        assert_eq!(
+            mgr.call_export("base_c", "alive", vec![]).unwrap(),
+            ScriptValue::Str("base-ok".to_owned())
+        );
+        assert!(mgr.call_export("mid_b", "mid", vec![]).is_err());
+
+        // A preexisting listener cannot block a subsequent valid start.
+        std::fs::write(root.join("mid_b/server/main.lua"), "print('ready')").unwrap();
+        assert!(mgr.refresh().1.is_empty());
+        assert_eq!(mgr.start("top_a").unwrap(), ["mid_b", "top_a"]);
+        assert!(mgr.catalog().is_running("base_c"));
+        assert!(mgr.catalog().is_running("mid_b"));
+        assert!(mgr.catalog().is_running("top_a"));
+        assert!(mgr.ensure("top_a").unwrap().is_empty());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn r01_uses_running_dependency_version_even_after_refresh() {
+        let root = make_temp_bundle_root("running_version");
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.start("signed_demo").unwrap();
+        let dep = root.join("signed_demo/resource.toml");
+        let previous = std::fs::read_to_string(&dep).unwrap();
+        std::fs::write(dep, previous.replace("1.0.0", "2.0.0")).unwrap();
+        let app = write_test_resource(&root, "app", &["signed_demo"], "", None);
+        let manifest = app.join("resource.toml");
+        let previous = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(manifest, previous.replace(">=1.0.0", ">=2.0.0")).unwrap();
+        assert!(mgr.refresh().1.is_empty());
+        assert!(matches!(
+            mgr.start("app"),
+            Err(ScriptError::Resource(
+                ResourceError::IncompatibleDependencyVersion { .. }
+            ))
+        ));
+        assert_eq!(mgr.catalog().running().len(), 1);
+        assert!(mgr.resource_runtime_kind("signed_demo").is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r01_failed_signed_group_does_not_raise_version_floor() {
+        let root = make_temp_bundle_root("failed_floor");
+        let failed = write_test_resource(&root, "app", &["signed_demo"], "error('boom')", None);
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        sign_resource_bundle(&root.join("signed_demo"), "1.0.0", &signer).unwrap();
+        sign_resource_bundle(&failed, "1.0.0", &signer).unwrap();
+        let floor = root.join("floor.txt");
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, &[pubkey]);
+        mgr.set_signed_version_floor_file(floor.clone());
+        assert!(mgr.start("app").unwrap_err().to_string().contains("boom"));
+        assert!(mgr.signed_version_floor.is_empty());
+        assert!(!floor.exists());
+        assert!(mgr.catalog().running().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fixed_ticks_keep_lua_timers_on_the_simulation_clock() {
+        let root = make_temp_bundle_root("fixed_clock");
+        std::fs::write(
+            root.join("signed_demo/server/main.lua"),
+            r#"
+            local elapsed, frames, fired = 0, 0, 0
+            OnTick(function(dt)
+                elapsed = elapsed + dt
+                frames = frames + 1
+            end)
+            SetTimeout(1000, function() fired = fired + 1 end)
+            SetTimeout(5000, function() fired = fired + 1 end)
+            exports("clock", function() return {elapsed, frames, fired} end)
+            "#,
+        )
+        .unwrap();
+        let mut failures = Vec::new();
+        for hz in [5_u16, 25, 30, 60, 120] {
+            let mut mgr = ResourceManager::new(
+                &root,
+                LuaSandboxConfig {
+                    hard_budget_us: 200_000,
+                    ..LuaSandboxConfig::default()
+                },
+            );
+            mgr.start("signed_demo").unwrap();
+            let rate = i64::from(hz);
+            for frame in 1..=5 * rate + 1 {
+                mgr.tick_fixed(hz).unwrap();
+                let observed = mgr.call_export("signed_demo", "clock", vec![]).unwrap();
+                let elapsed = frame * 1000 / rate;
+                let fired = i64::from(elapsed >= 1000) + i64::from(elapsed >= 5000);
+                let expected = ScriptValue::Array(vec![
+                    ScriptValue::Int(elapsed),
+                    ScriptValue::Int(frame),
+                    ScriptValue::Int(fired),
+                ]);
+                if observed != expected {
+                    failures.push((hz, frame, observed));
+                    break;
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(failures.is_empty(), "Lua clock drift: {failures:?}");
+    }
+
+    #[test]
+    fn quarantine_releases_both_pending_and_already_downed_players() {
+        let root = make_temp_bundle_root("downed");
+        std::fs::write(
+            root.join("signed_demo/server/main.lua"),
+            r#"
+            AddEventHandler("playerDied", function(pid)
+                if pid == 1 then
+                    SetStateBag("player:1", "player:downed", true, true)
+                else
+                    SetStateBag("player:2", "death:respawnPending", true, false)
+                    while true do end
+                end
+            end)
+        "#,
+        )
+        .unwrap();
+        let sandbox = LuaSandboxConfig {
+            hard_budget_us: 50_000,
+            ..LuaSandboxConfig::default()
+        };
+        let mut mgr = ResourceManager::new(&root, sandbox);
+        assert!(mgr.refresh().1.is_empty());
+        mgr.start("signed_demo").unwrap();
+        mgr.dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(1)])
+            .unwrap();
+        assert_eq!(mgr.drain_flush().dirty_state_bags.len(), 1);
+        assert!(mgr.host().drain_abandoned_player_flags().is_empty());
+        let err = mgr
+            .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
+        assert!(mgr.runtime().is_quarantined("signed_demo"));
+        let _ = mgr.drain_flush();
+        let mut lost = mgr.host().drain_abandoned_player_flags();
+        lost.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            lost,
+            vec![
+                (PlayerId(1), "player:downed"),
+                (PlayerId(2), "death:respawnPending")
+            ]
+        );
     }
 
     #[test]
@@ -1164,13 +1909,23 @@ mod tests {
         mgr.restart("signed_demo")
             .expect("untouched signed bundle must restart");
 
-        // Tampered script + restart (audit sig-01) must be refused and leave it stopped.
+        // Tampered script + restart (audit sig-01 + R02) must be refused BEFORE unloading
+        // the previously verified running revision, and must never execute the tampered script.
+        let _ = mgr.drain_flush();
         std::fs::write(res_dir.join("server/main.lua"), "print('pwned')\n").unwrap();
         let err = mgr
             .restart("signed_demo")
             .expect_err("tampered bundle must not hot-reload");
         assert!(err.to_string().contains("verification"), "got {err}");
-        assert!(!mgr.catalog().is_running("signed_demo"));
+        assert!(
+            mgr.catalog().is_running("signed_demo"),
+            "previously verified running revision must remain active when tampered replacement is rejected"
+        );
+        let flush = mgr.drain_flush();
+        assert!(
+            !flush.logs.iter().any(|(_, m)| m.contains("pwned")),
+            "tampered script must never execute"
+        );
 
         // A never-started unsigned resource must not load through restart either.
         let evil = root.join("evil");
@@ -1262,6 +2017,428 @@ mod tests {
         mgr2.set_signed_version_floor_file(floor_file);
         let _ = mgr2.refresh();
         assert!(mgr2.start("signed_demo").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_snapshot_prunes_departed_players_over_1200_reconnect_cycles() {
+        let root = std::env::temp_dir().join(format!(
+            "am_resmgr_bag_cache_soak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("CLEAR".to_owned()),
+            true,
+        );
+
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "economy:balance",
+                BagValue::Int(500),
+                true,
+            );
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "server:private_note",
+                BagValue::Bool(true),
+                false,
+            );
+            let players = BTreeMap::from([(pid, [1.0, 2.0, 30.0])]);
+            let buckets = BTreeMap::from([(pid, 0u32)]);
+            mgr.sync_snapshot(players, buckets, &bags, Vec::new());
+            // Player disconnects and server clears their StateBagStore entries.
+            bags.remove_player(pid);
+            mgr.sync_snapshot(BTreeMap::new(), BTreeMap::new(), &bags, Vec::new());
+        }
+
+        let targets = mgr.lua_bag_cache_target_count();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            targets <= 1,
+            "departed player entries leaked in Lua bag_cache: {targets} targets after 1,200 cycles"
+        );
+    }
+
+    #[test]
+    fn soak_23res_permissions_and_compat_framework_stay_bounded_across_400_unique_joins() {
+        let res_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        assert!(res_root.is_dir(), "workspace resources/ missing");
+
+        let mut mgr = ResourceManager::new(
+            &res_root,
+            LuaSandboxConfig {
+                hard_budget_us: 200_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        let _ = mgr.refresh();
+        mgr.start("americasm-permissions")
+            .expect("americasm-permissions must start");
+        mgr.start("americasm-compat-framework")
+            .expect("americasm-compat-framework must start");
+        let _ = mgr.drain_flush();
+
+        let baseline_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        let mut mem_at_50 = 0usize;
+
+        for cycle in 1..=400u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:soak-{cycle:04}");
+            let mut idents = BTreeMap::new();
+            idents.insert(pid, cta);
+            mgr.sync_player_identities(idents);
+            mgr.dispatch_player_joining(pid, "SoakBot");
+            let _ = mgr.drain_flush();
+
+            // Mirrors end_client_session: client is removed from active roster before playerDropped.
+            mgr.sync_player_identities(BTreeMap::new());
+            mgr.dispatch_player_dropped(pid, "quit");
+            let _ = mgr.drain_flush();
+            if cycle % 10 == 0 {
+                let _ = mgr.tick_fixed(25);
+                let _ = mgr.drain_flush();
+            }
+            if cycle == 50 {
+                mem_at_50 = mgr
+                    .metrics("americasm-compat-framework")
+                    .expect("compat-framework metrics")
+                    .memory_bytes;
+            }
+        }
+
+        // Flush incremental Lua GC so dead tables are collected before measuring heap delta.
+        for _ in 0..40 {
+            let _ = mgr.tick_fixed(25);
+            let _ = mgr.drain_flush();
+        }
+        let mem_at_400 = mgr
+            .metrics("americasm-compat-framework")
+            .expect("compat-framework metrics")
+            .memory_bytes;
+
+        let after_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        assert_eq!(
+            after_ace, baseline_ace,
+            "americasm-permissions leaked ephemeral ACE principals: baseline={baseline_ace} after_400={after_ace}"
+        );
+
+        // Player #401 joining after 400 unique cycles must still receive its native ACE principal
+        // (would fail at MAX_EPHEMERAL_ACE_PER_RESOURCE=256 without cleanup), and drop cleanly.
+        let pid_401 = PlayerId(401);
+        mgr.sync_player_identities(BTreeMap::from([(pid_401, "cta:soak-0401".to_owned())]));
+        mgr.dispatch_player_joining(pid_401, "Soak401");
+        let _ = mgr.drain_flush();
+        let active_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        assert_eq!(
+            active_ace,
+            baseline_ace + 1,
+            "player #401 must receive its native ACE principal past 256 unique joins"
+        );
+        // Modified compat-framework player state must still survive disconnect + reconnect.
+        let set_job_ok = mgr
+            .call_export(
+                "americasm-compat-framework",
+                "SetJob",
+                vec![
+                    ScriptValue::Int(401),
+                    ScriptValue::Str("police".to_owned()),
+                    ScriptValue::Int(2),
+                ],
+            )
+            .unwrap();
+        assert_eq!(set_job_ok, ScriptValue::Bool(true));
+        mgr.sync_player_identities(BTreeMap::new());
+        mgr.dispatch_player_dropped(pid_401, "quit");
+        let _ = mgr.drain_flush();
+        assert_eq!(
+            mgr.ace()
+                .lock()
+                .unwrap()
+                .ephemeral_count_for("americasm-permissions"),
+            baseline_ace
+        );
+        let pid_402 = PlayerId(402);
+        mgr.sync_player_identities(BTreeMap::from([(pid_402, "cta:soak-0401".to_owned())]));
+        mgr.dispatch_player_joining(pid_402, "Soak401Rejoined");
+        let _ = mgr.drain_flush();
+        let job_rejoined = mgr
+            .call_export(
+                "americasm-compat-framework",
+                "GetPlayerData",
+                vec![ScriptValue::Int(402)],
+            )
+            .unwrap();
+        assert!(
+            format!("{job_rejoined:?}").contains("police"),
+            "modified job must survive disconnect/reconnect: got {job_rejoined:?}"
+        );
+
+        let growth = mem_at_400.saturating_sub(mem_at_50);
+        assert!(
+            growth <= 64 * 1024,
+            "americasm-compat-framework Lua heap leaked across 350 unique join/drop cycles: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
+        );
+    }
+
+    #[test]
+    fn soak_character_creator_evicts_db_backed_grants_on_drop_and_reloads_from_sqlite() {
+        let res_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        assert!(res_root.is_dir(), "workspace resources/ missing");
+
+        let db_dir = std::env::temp_dir().join(format!(
+            "am_resmgr_char_creator_f1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&db_dir);
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("creator_f1.sqlite");
+        let (mut db, _snap) = crate::db::ServerDb::open(&db_path, None, None, None)
+            .expect("open temp ServerDb");
+
+        let mut mgr = ResourceManager::new(
+            &res_root,
+            LuaSandboxConfig {
+                hard_budget_us: 200_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        mgr.set_db_bridge(Some(Arc::new(db.handle())));
+        let _ = mgr.refresh();
+        mgr.start("americasm-character-creator")
+            .expect("americasm-character-creator must start");
+        let _ = mgr.drain_flush();
+
+        let mut bags = StateBagStore::new();
+        let mut mem_at_50 = 0usize;
+
+        for cycle in 1..=400u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:cc-{cycle:04}");
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "character:appearance",
+                BagValue::Str(format!(
+                    r#"{{"first":"Alex","last":"User{cycle}","model":"mp_m_freemode_01"}}"#
+                )),
+                true,
+            );
+            let players = BTreeMap::from([(pid, [0.0, 0.0, 30.0])]);
+            let buckets = BTreeMap::from([(pid, 0u32)]);
+            mgr.sync_player_identities(BTreeMap::from([(pid, cta)]));
+            mgr.sync_snapshot(players, buckets, &bags, Vec::new());
+
+            let done = mgr
+                .call_export(
+                    "americasm-character-creator",
+                    "CompleteCreator",
+                    vec![
+                        ScriptValue::Int(i64::from(cycle)),
+                        ScriptValue::Str("Alex".to_owned()),
+                        ScriptValue::Str(format!("User{cycle}")),
+                        ScriptValue::Str("mp_m_freemode_01".to_owned()),
+                    ],
+                )
+                .unwrap();
+            assert!(
+                format!("{done:?}").contains("ok\": Bool(true)")
+                    || format!("{done:?}").contains("(\"ok\", Bool(true))"),
+                "CompleteCreator failed at cycle {cycle}: {done:?}"
+            );
+            let _ = mgr.drain_flush();
+
+            // Mirrors end_client_session: client removed from roster before playerDropped.
+            bags.remove_player(pid);
+            mgr.sync_player_identities(BTreeMap::new());
+            mgr.sync_snapshot(BTreeMap::new(), BTreeMap::new(), &bags, Vec::new());
+            mgr.dispatch_player_dropped(pid, "quit");
+            let _ = mgr.drain_flush();
+
+            if cycle % 10 == 0 {
+                let _ = mgr.tick_fixed(25);
+                let _ = mgr.drain_flush();
+            }
+            if cycle == 50 {
+                for _ in 0..20 {
+                    let _ = mgr.tick_fixed(25);
+                    let _ = mgr.drain_flush();
+                }
+                mem_at_50 = mgr
+                    .metrics("americasm-character-creator")
+                    .expect("character-creator metrics")
+                    .memory_bytes;
+            }
+        }
+
+        for _ in 0..40 {
+            let _ = mgr.tick_fixed(25);
+            let _ = mgr.drain_flush();
+        }
+        let mem_at_400 = mgr
+            .metrics("americasm-character-creator")
+            .expect("character-creator metrics")
+            .memory_bytes;
+
+        // Reconnect cta:cc-0001 on a fresh PlayerId WITHOUT character:appearance bag;
+        // must still be RP-locked via SQLite loadLockedFromDb reload!
+        let pid_rejoin = PlayerId(500);
+        mgr.sync_player_identities(BTreeMap::from([(pid_rejoin, "cta:cc-0001".to_owned())]));
+        mgr.sync_snapshot(
+            BTreeMap::from([(pid_rejoin, [0.0, 0.0, 30.0])]),
+            BTreeMap::from([(pid_rejoin, 0u32)]),
+            &bags,
+            Vec::new(),
+        );
+        let locked = mgr
+            .call_export(
+                "americasm-character-creator",
+                "IsCharacterLocked",
+                vec![ScriptValue::Int(500)],
+            )
+            .unwrap();
+        assert_eq!(
+            locked,
+            ScriptValue::Bool(true),
+            "evicted DB-backed grant must reload as RP-locked on reconnect"
+        );
+        mgr.sync_player_identities(BTreeMap::new());
+        mgr.dispatch_player_dropped(pid_rejoin, "quit");
+        let _ = mgr.drain_flush();
+
+        drop(mgr);
+        let _ = db.shutdown();
+        let _ = std::fs::remove_dir_all(&db_dir);
+
+        let growth = mem_at_400.saturating_sub(mem_at_50);
+        assert!(
+            growth <= 40 * 1024,
+            "americasm-character-creator Lua heap leaked across 350 unique character creations: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
+        );
+    }
+
+    #[test]
+    fn r02_hot_reload_validates_before_unloading_active_working_resource() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r02_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let svc_dir = write_test_resource(
+            &root,
+            "svc",
+            &[],
+            "exports('ver', function() return 'v1' end)\n",
+            Some("print('svc client v1')\n"),
+        );
+
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        mgr.start("svc").expect("svc v1 must start");
+        let v1_hash = mgr.catalog().running()["svc"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+
+        // 1. Malformed resource.toml on hot reload must keep v1 serving untouched!
+        std::fs::write(svc_dir.join("resource.toml"), "[resource\nnot valid toml").unwrap();
+        assert!(
+            mgr.restart("svc").is_err(),
+            "malformed resource.toml must fail hot reload"
+        );
+        assert!(
+            mgr.catalog().is_running("svc"),
+            "v1 must remain running in catalog after malformed manifest reload"
+        );
+        assert_eq!(
+            mgr.call_export("svc", "ver", vec![]).unwrap(),
+            ScriptValue::Str("v1".to_owned()),
+            "v1 runtime must still serve active callers after malformed manifest reload"
+        );
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&v1_hash).is_some());
+
+        // 2. Missing dependency on hot reload must also keep v1 serving untouched!
+        std::fs::write(
+            svc_dir.join("resource.toml"),
+            "[resource]\nname = \"svc\"\nversion = \"1.1.0\"\ndependencies = [\"nonexistent_dep >=1.0.0\"]\n\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        assert!(
+            mgr.restart("svc").is_err(),
+            "missing dependency must fail hot reload"
+        );
+        assert!(
+            mgr.catalog().is_running("svc"),
+            "v1 must remain running after missing-dependency reload"
+        );
+        assert_eq!(
+            mgr.call_export("svc", "ver", vec![]).unwrap(),
+            ScriptValue::Str("v1".to_owned()),
+            "v1 runtime must still serve active callers after missing-dependency reload"
+        );
+
+        // 3. Valid config but failing onResourceStart hook must fail reload and report explicit stopped state everywhere.
+        std::fs::write(
+            svc_dir.join("resource.toml"),
+            "[resource]\nname = \"svc\"\nversion = \"1.2.0\"\n\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            svc_dir.join("server/main.lua"),
+            r#"
+exports('ver', function() return 'v2-broken' end)
+AddEventHandler('onResourceStart', function(res)
+    if res == 'svc' then
+        error('v2 start hook failed')
+    end
+end)
+"#,
+        )
+        .unwrap();
+        let hook_err = mgr
+            .restart("svc")
+            .expect_err("failed onResourceStart hook must fail hot reload");
+        assert!(hook_err.to_string().contains("v2 start hook failed"), "got {hook_err}");
+        assert!(
+            !mgr.catalog().is_running("svc"),
+            "catalog must explicitly report stopped after failed start hook"
+        );
+        assert!(
+            mgr.call_export("svc", "ver", vec![]).is_err(),
+            "failed v2 runtime must be unloaded"
+        );
+        assert!(
+            mgr.catalog().lookup_client_asset_by_hash(&v1_hash).is_none(),
+            "stopped resource assets must be cleared from client index"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

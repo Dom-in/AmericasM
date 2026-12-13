@@ -1,0 +1,44 @@
+[resource]
+api_version = 2
+name = "example-typed-events"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "Reference custom resource demonstrating optional typed network events, versioning, payload bounds, generated Lua/TS bindings, and server-side authorization."
+
+[scripts]
+shared = ["shared/events_gen.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[[events]]
+name = "shop:purchase"
+direction = "c2s"
+version = 2
+min_version = 1
+max_payload_bytes = 2048
+max_collection_len = 8
+description = "Client request to buy an item from an in-world shop."
+args = [
+  { name = "item_id", type = "string", required = true, min_len = 1, max_len = 32, ascii_only = true, description = "Catalog item identifier" },
+  { name = "quantity", type = "int", required = true, min = 1, max = 50, description = "Requested unit count" },
+  { name = "payment", type = "enum", required = true, values = ["cash", "bank"], description = "Payment account" },
+  { name = "tags", type = "array<string>", required = false, max_items = 4, item_max_len = 16, description = "Optional receipt tags" },
+  { name = "meta", type = "object", required = false, description = "Optional shop context", fields = [
+      { name = "shop_id", type = "string", required = true, min_len = 1, max_len = 24, ascii_only = true },
+      { name = "gift", type = "bool", required = false }
+    ] }
+]
+
+[[events]]
+name = "shop:receipt"
+direction = "s2c"
+version = 1
+require_version_envelope = true
+max_payload_bytes = 1024
+description = "Authoritative server receipt returned after a shop purchase attempt."
+args = [
+  { name = "ok", type = "bool", required = true, description = "Whether the purchase succeeded" },
+  { name = "order_id", type = "string", required = false, max_len = 48, description = "Server-generated receipt ID" },
+  { name = "total_cost", type = "int", required = true, min = 0, description = "Authoritative total charged" },
+  { name = "reason", type = "string", required = false, max_len = 96, description = "Human-readable status or rejection reason" }
+]

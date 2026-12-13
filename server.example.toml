@@ -145,6 +145,11 @@ admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
 web_panel_bind = "127.0.0.1:40120"
 
+# Optional shared secret authenticating delegated X-AmericasM-* operator headers from
+# americasm-webpanel (required for multi-admin F18 dual-approval across distinct WebPanel
+# accounts; may also be set via AMERICASM_WEBPANEL_DELEGATION_TOKEN or --delegation-token-file).
+# webpanel_delegation_token = "replace-with-random-32-byte-secret"
+
 [ace]
 # Persistent ACE principal inheritance links ("child -> parent" or "child parent"):
 # Example: ["identifier.cta:<hex> -> group.admin", "group.admin -> group.mod"]
@@ -160,6 +165,10 @@ allow_http_resources = []
 
 # Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
+
+# Resources allowed to run C# (compiled .dll server scripts). .NET code is not sandboxed: it can
+# do anything the server process can, so list only resources you trust. Needs .NET 8.
+allow_csharp_resources = []
 
 # Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
 # (story characters, police, gangs, locals, workers) as well as the four player bodies.

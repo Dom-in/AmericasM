@@ -15,6 +15,7 @@ Struct offsets are not patterns. Keep each one as a named constant in code and n
 - [Jump state](#jump-state)
 - [Last-damage record (ECS component 26)](#last-damage-record-ecs-component-26)
 - [Blip names](#blip-names)
+- [Blip styles and setters](#blip-styles-and-setters)
 - [Screen effects](#screen-effects)
 
 ## Entities and handles
@@ -98,6 +99,22 @@ How it was found: by watching every component of the player's ped through deaths
 | A blip keeps its name in an object of its own, pointed to from `+0x130`. | Static. Logged as `name_obj` by the client. |
 | `+0x14b` is a busy flag. `blip_set_name` reads it (`mov al, [rcx+0x14b]; cmp al, 1`). While it is 1, the name goes to the blip manager as a message and is set a little later, so `+0x130` can still be empty right after the call. | Static (the `blip_set_name` pattern covers this check) |
 | Other blip fields: style record at `+0xe0`, scale (two floats, 1.0 by default) at `+0xe8`, four RGBA colour words at `+0xf0` (icons fill with the first two), handle at `+0x140`. The style hash `0xb10e6543` is a plain dot, the default, and `0x3ea0a440` is an arrow. | Game tests (blip colours, scale and styles) |
+
+## Blip styles and setters
+
+Found statically from the blip natives in the HUD block (see [natives](natives.md#named-handlers)): every handler that takes a blip calls a small helper in the wrapper block after the handlers, and those helpers reach the functions below. None of it is game-tested yet; the client's use of it is in `crates/americasm-client-asi/src/script_blips.rs`.
+
+| Fact | How it was found |
+| --- | --- |
+| Script natives name a blip by its handle (`+0x140`). `blip_from_handle(handle)` (rva `0x15446d0`) turns it into the blip: it reads the blip manager global and calls the manager's lookup (rva `0xc1a850`). "Does a blip exist" (`0x20f47a0`) also checks the script id pool (type `0x10`) with the same number. | Static. About 25 natives reach the lookup within three calls (the `callers` tool). |
+| A blip's icon comes from its *styles*: hashes kept as a list in the blip (capacity `+0x40`, count `+0x44`, array `+0x48`; the first one also at `+0x88`). Each hash is looked up in the style table (`blip_style_table_ptr`, `blip_style_lookup`); a style record's `+0x04` is its kind, and a new style replaces the one of the same kind. | Static, `0x2a56e30` (add a style) |
+| `blip_set_style(blip, hash)` (rva `0x2a574d0`) drops all styles and adds this one. The native that calls it (handler `0x44bc350`, hash `0x665c250f429d2678`) is "set the blip's style". "Add a style" is `0xc1bb10` (handler `0x44bc2f0`, hash `0x40e921d099d2c9b5`), "remove a style" is `0x17f70e0` (handler `0x44bc550`, hash `0xc2873e904fa62842`). An unknown hash changes nothing (the lookup fails first). | Static |
+| These setters check `+0x14b`: at 1 they change the blip at once, otherwise they post a message to the blip manager (a small object with the handle at `+0x08` and the hash at `+0x10`) and the change is made a little later. The per-frame blip update (`0x2a57410`) sets `+0x14b` to 2 while it runs, then 0. | Static |
+| Style names are `BLIP_STYLE_*`, hashed with joaat. The game's text shows style icons inline with tags like `~BLIP_STYLE_GARAGE~`, which gives about 150 style names. `BLIP_STYLE_ENEMY`, `BLIP_STYLE_WAYPOINT` and `BLIP_STYLE_OBJECTIVE` also appear as constants in code. Plain icon names (`BLIP_AMBIENT_ATM`) are textures that styles use, not styles. | Static (text tables and a hash search of the image) |
+| A blip's target (what it marks) is at `+0xb0`. Its vtable slot `0x28` writes the place to a vector; slot `0x60` moves it ("set the blip's place", `blip_set_coords`, rva `0x44ef2d0`, handler `0x44c28c0`, hash `0x1dc2b631b0098b0a`); slot `0x68` sets the radius (handlers `0x44bce30` with one float, `0x44bcdd0` with two). "Get the blip's place" is handler `0x44be560` (hash `0x684259fcdfe3ce68`). | Static |
+| The game's "add a blip for a place" (handler `0x44bc1c0`, helper `0x44f8c50`) takes a style hash, a place, a radius and a flag. It builds a 0x50-byte target: vtable `vtable_blip_target_area` (rva `0x66247c0`), 0 at `+0x08`, `1 << 32` at `+0x10`, the flag at `+0x18`, the place at `+0x20`, the radius four times at `+0x30`, `0x168` at `+0x40` and 2 at `+0x42`. The 0x20-byte target (`vtable_blip_target_coord`) has no radius. | Static |
+| `+0x10c` is a range (`f32`): the per-frame update compares it with `+0x108` and hides the blip beyond it in some views. Adding a style sets it to the largest its styles give; AmericasM's blip create sets `1e12`. `+0x11b` is a priority byte set the same way. | Static |
+| No GPS route call was found among the natives that take a blip. | Static |
 
 ## Screen effects
 

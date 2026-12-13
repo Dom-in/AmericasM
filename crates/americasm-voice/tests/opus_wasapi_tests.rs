@@ -7,7 +7,8 @@ use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame, VoiceRange}
 use americasm_voice::{
     AudioBackendMode, CODEC_IMA_ADPCM, CODEC_OPUS, ImaAdpcmCodec, ListenerPose, LiveAudioConfig,
     LiveAudioEngine, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ, OpusVoiceCodec, SpscPcmRing,
-    VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE_HZ, VoiceCodec, VoiceError, create_codec_for_id,
+    VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE_HZ, VoiceCodec, VoiceError, VoiceTxMode,
+    create_codec_for_id,
 };
 
 fn synth_sine_48k(frame_idx: usize, freq_hz: f32, amp: f32) -> Vec<i16> {
@@ -250,8 +251,9 @@ fn live_audio_engine_headless_ptt_vad_3d_spatial_fec_and_legacy_peer() {
     assert_eq!(ptt_frame.codec_id, CODEC_OPUS);
     assert_eq!(ptt_frame.sample_rate, OPUS_SAMPLE_RATE_HZ);
 
-    // 3. Loud tone with PTT OFF -> VAD opens and produces 6 Opus 48 kHz frames.
+    // 3. Explicit VoiceActivated (VAD) mode with loud tone produces 6 Opus 48 kHz frames.
     tx.set_push_to_talk(false);
+    tx.set_vad_enabled(true);
     tx.set_range(VoiceRange::Normal);
     let mut opus_frames = Vec::new();
     for f in 0..6 {
@@ -340,6 +342,66 @@ fn live_audio_engine_headless_ptt_vad_3d_spatial_fec_and_legacy_peer() {
         OPUS_FRAME_SAMPLES * 2
     );
     assert!(stereo_buf.iter().any(|&s| s != 0));
+}
+
+#[test]
+fn v01_ptt_privacy_key_up_never_leaks_and_listen_only_never_requests_capture() {
+    let mut engine = LiveAudioEngine::headless();
+    assert_eq!(engine.tx_mode(), VoiceTxMode::PushToTalk);
+    assert!(!engine.status().capture_requested);
+
+    // Incoming peer audio starts playback path while PTT is up and VAD is disabled.
+    let now = Instant::now();
+    let mut legacy = ImaAdpcmCodec::default();
+    let peer_pcm: Vec<i16> = (0..VOICE_FRAME_SAMPLES)
+        .map(|i| {
+            let t = (i as f32) / f32::from(VOICE_SAMPLE_RATE_HZ);
+            ((t * 330.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16
+        })
+        .collect();
+    let encoded = legacy.encode(&peer_pcm).unwrap();
+    for seq in 1..=3u32 {
+        engine.ingest_rx_frames(
+            [VoiceFrame {
+                speaker_id: PlayerId(7),
+                seq,
+                codec_id: CODEC_IMA_ADPCM,
+                sample_rate: VOICE_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: encoded.clone(),
+            }],
+            now,
+        );
+    }
+    let listener = ListenerPose::from_pos_heading([0.0; 3], 0.0);
+    let positions = HashMap::from([(PlayerId(7), [2.0, 0.0, 0.0])]);
+    assert!(engine.step_rx_mix(listener, &positions, now));
+    assert!(!engine.status().capture_requested);
+
+    // 1,000 key-up frames with loud synthetic PCM and silence hangover -> zero TX packets.
+    let silence = vec![0i16; OPUS_FRAME_SAMPLES];
+    for f in 0..1_000usize {
+        if f % 10 < 4 {
+            let loud = synth_sine_48k(f, 440.0, 24_000.0);
+            engine.push_capture_pcm(&loud);
+        } else {
+            engine.push_capture_pcm(&silence);
+        }
+        assert!(
+            engine.poll_tx_frame(PlayerId(1)).is_none(),
+            "key-up frame {f} must never transmit in PushToTalk mode"
+        );
+    }
+    assert_eq!(engine.status().tx_frames, 0);
+
+    // ReceiveOnly suppresses transmission even if PTT is held.
+    engine.set_tx_mode(VoiceTxMode::ReceiveOnly);
+    engine.set_push_to_talk(true);
+    engine.push_capture_pcm(&synth_sine_48k(0, 440.0, 24_000.0));
+    assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
+    assert!(!engine.status().capture_requested);
 }
 
 #[test]

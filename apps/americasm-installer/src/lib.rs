@@ -14,6 +14,7 @@ pub mod deeplink;
 pub mod delta_patch;
 pub mod game_dir;
 pub mod host;
+pub mod host_settings;
 pub mod hub;
 pub mod launch_watch;
 pub mod locator;
@@ -26,13 +27,14 @@ pub mod wizard;
 pub use appdata::{
     AMERICASM_APPDATA_DIR_ENV, AMERICASM_PORTABLE_ENV, APP_SUBDIR, APPDATA_ROOT_SUBDIR,
     ASI_CRASH_LOG_FILENAME, AppDataBootstrapReport, AppDataLauncherConfig, AppDataLayout,
-    AppDataStatus, DIAG_LOG_FILENAME, IDENTITY_KEY_FILENAME, KEYBINDS_FILENAME, KVP_SUBDIR,
-    LAUNCHER_CONFIG_JSON_FILENAME, LOGS_SUBDIR, NETDUMPS_SUBDIR, NUI_CACHE_SUBDIR,
-    PLAY_LOG_FILENAME, RESOURCE_CACHE_SUBDIR, SETTINGS_INI_FILENAME, SINGLE_EXE_FILENAME,
-    STREAM_CACHE_SUBDIR, TITLE_PROFILE_SUBDIR, bootstrap_single_exe_appdata,
+    AppDataStatus, DIAG_LOG_FILENAME, EffectiveLaunchSettings, IDENTITY_KEY_FILENAME,
+    KEYBINDS_FILENAME, KVP_SUBDIR, LAUNCHER_CONFIG_JSON_FILENAME, LOGS_SUBDIR, NETDUMPS_SUBDIR,
+    NUI_CACHE_SUBDIR, PLAY_LOG_FILENAME, RESOURCE_CACHE_SUBDIR, SETTINGS_INI_FILENAME,
+    SINGLE_EXE_FILENAME, STREAM_CACHE_SUBDIR, TITLE_PROFILE_SUBDIR, bootstrap_single_exe_appdata,
     bootstrap_single_exe_appdata_with_registration, build_appdata_shortcut_specs,
     inspect_appdata_status, is_portable_mode_enabled, read_appdata_launcher_config,
-    resolve_active_appdata_for_target, write_appdata_launcher_config,
+    resolve_active_appdata_for_target, resolve_effective_launch_settings,
+    resolve_effective_launch_settings_with, write_appdata_launcher_config,
 };
 pub use crash_bundle::{
     CrashBundleReport, export_redacted_crash_bundle,
@@ -77,16 +79,19 @@ pub use program::{
 pub use updater::{
     DEFAULT_GITHUB_RELEASES_URL, GitHubRelease, GitHubReleaseAsset, GitHubUpdateCheck,
     MAX_GITHUB_RELEASE_JSON_BYTES, MAX_SIG_FILE_BYTES, MAX_SIGNATURES_TOML_BYTES,
-    RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, SETUP_EXE_FILENAME,
-    SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME, SIGNATURES_TOML_SIG_FILENAME,
-    StagedUpdatePayload, UPDATE_JOURNAL_FILENAME, UPDATE_LOCK_FILENAME, UpdateApplyReport,
-    UpdateRecovery, VERSION_FILENAME, apply_verified_staged_update, check_github_latest_release,
-    cleanup_stale_old_files, cleanup_stale_old_files_with, delta_patch_asset_name,
-    install_is_old_line, is_installer_backup, newest_complete_release, parse_github_release_json,
-    parse_github_release_list_json, perform_signed_github_update,
-    perform_signed_github_update_with_progress, read_installed_version, recover_interrupted_update,
+    RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, RecoveryOutcome,
+    SETUP_EXE_FILENAME, SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME,
+    SIGNATURES_TOML_SIG_FILENAME, StagedUpdatePayload, UPDATE_JOURNAL_FILENAME,
+    UPDATE_LOCK_FILENAME, UpdateApplyReport, UpdatePlanAction, UpdateRecovery, VERSION_FILENAME,
+    apply_verified_staged_update, check_github_latest_release, cleanup_stale_old_files,
+    cleanup_stale_old_files_with, delta_patch_asset_name, ensure_update_recovered_for,
+    fetch_verified_asi_for_release, install_is_old_line, is_installer_backup,
+    newest_complete_release, parse_github_release_json, parse_github_release_list_json,
+    perform_signed_github_update, perform_signed_github_update_with_progress,
+    plan_signed_update_for_release, read_installed_version, recover_interrupted_update,
     release_is_complete, release_list_url_for, release_replaces_running_setup,
-    try_delta_update_asi, verified_release_floor,
+    resolve_github_release_check, try_delta_update_asi,
+    try_recover_interrupted_update, verified_release_floor,
 };
 pub use winhttp::{
     GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, ParsedHttpsUrl, UPDATER_USER_AGENT,
@@ -818,8 +823,10 @@ pub fn uninstall(
         ensure_outside_sp_data(target_dir, p)?;
     }
 
-    // An update cut short is undone first, so its backups are neither lost nor left behind.
-    let _ = updater::recover_interrupted_update(target_dir);
+    // An update cut short must be cleanly resolved first; if recovery fails (corrupt journal,
+    // locked rollback target, missing backup), block uninstall so the journal, recovery copies,
+    // and last working install are never destroyed.
+    updater::ensure_update_recovered_for(target_dir, "uninstall")?;
 
     let asi_sig = AsiReleaseSignature::load_json(&sig_path).ok();
     let profile_sig = AsiReleaseSignature::load_json(&toml_sig_path).ok();
@@ -983,6 +990,174 @@ pub fn uninstall(
     })
 }
 
+/// Non-destructive uninstall preview grouped by program artifacts, downloaded cache, settings,
+/// player identity, and unrelated/modified files that will be preserved (F16).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UninstallPreview {
+    /// Owned AmericasM program/mod/signature files that uninstall will remove.
+    pub program_files: Vec<PathBuf>,
+    /// Downloaded cache directories under `data-mp\` (removed only if `will_remove_profile`).
+    pub cache_dirs: Vec<PathBuf>,
+    /// User settings and server lists under `data-mp\` (removed only if `will_remove_profile`).
+    pub settings_files: Vec<PathBuf>,
+    /// Player identity keys/backups under `data-mp\` (removed only if `will_remove_profile`).
+    pub identity_files: Vec<PathBuf>,
+    /// Unrelated mods or modified files beside AmericasM that uninstall will keep intact.
+    pub kept_unrelated_or_modified: Vec<PathBuf>,
+    /// `true` only when profile removal (`purge_data_mp`) was explicitly requested.
+    pub will_remove_profile: bool,
+}
+
+/// Builds a grouped, non-destructive [`UninstallPreview`] for `target_dir` without modifying any
+/// files on disk (F16).
+pub fn preview_uninstall(
+    target_dir: &Path,
+    purge_data_mp: bool,
+) -> Result<UninstallPreview, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let mut preview = UninstallPreview {
+        will_remove_profile: purge_data_mp,
+        ..UninstallPreview::default()
+    };
+
+    let mods_dir = target_dir.join(MODS_SUBDIR);
+    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    let asi_sig = AsiReleaseSignature::load_json(&mods_dir.join(ASI_SIDECAR_FILENAME)).ok();
+    let profile_sig =
+        AsiReleaseSignature::load_json(&target_dir.join(SIGNATURES_TOML_SIG_FILENAME)).ok();
+    let recorded = program::recorded_hashes(target_dir);
+    let in_record = |path: &Path, bytes: &[u8]| {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        path.strip_prefix(target_dir).ok().is_some_and(|rel| {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            recorded
+                .iter()
+                .any(|(h, n)| h == &hash && n.eq_ignore_ascii_case(&rel))
+        })
+    };
+
+    let classify_program = |path: &Path, is_ours: bool, preview: &mut UninstallPreview| {
+        if !path.is_file() {
+            return;
+        }
+        if is_ours {
+            if !preview.program_files.contains(&path.to_path_buf()) {
+                preview.program_files.push(path.to_path_buf());
+            }
+        } else if !preview
+            .kept_unrelated_or_modified
+            .contains(&path.to_path_buf())
+        {
+            preview.kept_unrelated_or_modified.push(path.to_path_buf());
+        }
+    };
+
+    // Inspect mods/ for owned files vs unrelated mods.
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let bytes = fs::read(&p).unwrap_or_default();
+            let is_ours = if name.eq_ignore_ascii_case(ASI_FILENAME) {
+                matches_sig(asi_sig.as_ref(), &bytes) || in_record(&p, &bytes)
+            } else if name.eq_ignore_ascii_case(ASI_SIDECAR_FILENAME) {
+                is_sidecar_for(&bytes, ASI_FILENAME)
+            } else if name.eq_ignore_ascii_case(SIGNATURES_FILENAME) {
+                matches_sig(profile_sig.as_ref(), &bytes) || in_record(&p, &bytes)
+            } else if name.eq_ignore_ascii_case(PROXY_RELEASE_SIG_FILENAME) {
+                is_sidecar_for(&bytes, PROXY_RELEASE_FILENAME)
+            } else {
+                false
+            };
+            classify_program(&p, is_ours, &mut preview);
+        }
+    }
+
+    // Root-level owned program/metadata files.
+    for (rel, check) in [
+        (SIGNATURES_TOML_FILENAME, "profile"),
+        (SIGNATURES_TOML_SIG_FILENAME, "profile_sig"),
+        (ENABLED_MARKER_FILENAME, "marker"),
+        (VERSION_FILENAME, "version"),
+        (RELEASE_LINE_FILENAME, "line"),
+        (program::PROGRAM_EXE_FILENAME, "program_exe"),
+        (program::PROGRAM_EXE_SIG_FILENAME, "program_sig"),
+    ] {
+        let p = target_dir.join(rel);
+        if !p.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&p).unwrap_or_default();
+        let is_ours = match check {
+            "profile" => matches_sig(profile_sig.as_ref(), &bytes) || in_record(&p, &bytes),
+            "profile_sig" => is_sidecar_for(&bytes, SIGNATURES_TOML_FILENAME),
+            "marker" => bytes.starts_with(b"enabled=1\n"),
+            "version" => bytes.len() <= updater::MAX_VERSION_FILE_BYTES,
+            "line" => bytes.len() <= 8,
+            "program_exe" => program::is_own_program_bytes(&bytes),
+            "program_sig" => is_sidecar_for(&bytes, SETUP_EXE_FILENAME),
+            _ => false,
+        };
+        classify_program(&p, is_ours, &mut preview);
+    }
+
+    // Group data-mp/ into cache, settings, and identity.
+    if data_mp_dir.is_dir() {
+        for cache_name in [
+            "cache",
+            STREAM_CACHE_SUBDIR,
+            NUI_CACHE_SUBDIR,
+            RESOURCE_CACHE_SUBDIR,
+        ] {
+            let d = data_mp_dir.join(cache_name);
+            if d.is_dir() {
+                preview.cache_dirs.push(d);
+            }
+        }
+        for settings_rel in [
+            KNOWN_SERVERS_FILENAME,
+            KEYBINDS_FILENAME,
+            LAUNCHER_CONFIG_REL,
+        ] {
+            let f = data_mp_dir.join(settings_rel);
+            if f.is_file() {
+                preview.settings_files.push(f);
+            }
+        }
+        let title_settings = data_mp_dir
+            .join(TITLE_PROFILE_SUBDIR)
+            .join(SETTINGS_INI_FILENAME);
+        if title_settings.is_file() {
+            preview.settings_files.push(title_settings);
+        }
+        if let Ok(entries) = fs::read_dir(&data_mp_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && (name.eq_ignore_ascii_case(IDENTITY_KEY_FILENAME)
+                        || name
+                            .to_ascii_lowercase()
+                            .starts_with("identity.key.before-restore-"))
+                {
+                    preview.identity_files.push(p);
+                }
+            }
+        }
+    }
+
+    Ok(preview)
+}
+
 /// Environment switch for developers: `1` starts the game even when the installed files do not
 /// match their release signatures (a locally built mod, say). Never set by Setup itself.
 pub const ALLOW_UNVERIFIED_LAUNCH_ENV: &str = "AMERICASM_ALLOW_UNVERIFIED_LAUNCH";
@@ -1106,6 +1281,93 @@ pub fn verify_installed_release_with(
         })?;
     }
     Ok(version)
+}
+
+/// Cryptographically verified state of an AmericasM installation under a target directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SignedInstallState {
+    /// Every artifact the game loads (module, profile, host copies, proxy) is present and matches
+    /// a valid signature from the expected release key.
+    Current {
+        version: String,
+        asi_blake3_hex: String,
+    },
+    /// Install artifacts, signed metadata, or an unresolved update journal exist, but at least
+    /// one required installed artifact is missing, damaged, or failed signature verification.
+    Repairable {
+        known_version: Option<String>,
+        reason: String,
+    },
+    /// No AmericasM install artifacts or signed release metadata are present (fresh directory).
+    Unknown { reason: String },
+}
+
+fn has_install_artifacts_or_metadata(target_dir: &Path) -> bool {
+    let mods_dir = target_dir.join(MODS_SUBDIR);
+    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    [
+        target_dir.join(updater::UPDATE_JOURNAL_FILENAME),
+        mods_dir.join(ASI_FILENAME),
+        mods_dir.join(ASI_SIDECAR_FILENAME),
+        target_dir.join(ENABLED_MARKER_FILENAME),
+        target_dir.join(VERSION_FILENAME),
+        target_dir.join(SIGNATURES_TOML_SIG_FILENAME),
+        data_mp_dir.join(INSTALL_RECEIPT_FILENAME),
+        data_mp_dir.join(updater::RELEASE_FLOOR_FILENAME),
+    ]
+    .iter()
+    .any(|p| fs::symlink_metadata(p).is_ok())
+}
+
+/// Inspects `target_dir` using the same full signature check as launch
+/// ([`verify_installed_release`]), distinguishing a verified [`SignedInstallState::Current`]
+/// install from a damaged [`SignedInstallState::Repairable`] install and an empty/uninitialized
+/// [`SignedInstallState::Unknown`] directory.
+pub fn inspect_signed_install_state(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+) -> Result<SignedInstallState, InstallerError> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    inspect_signed_install_state_with(target_dir, expected_pubkey_hex, local_appdata.as_deref())
+}
+
+/// [`inspect_signed_install_state`] with `%LOCALAPPDATA%` passed in.
+pub fn inspect_signed_install_state_with(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    local_appdata: Option<&Path>,
+) -> Result<SignedInstallState, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
+        .ok_or(InstallerError::InvalidPublicKeyHex)?;
+    match verify_installed_release_with(target_dir, expected_pubkey_hex, local_appdata) {
+        Ok(version) => {
+            let sig_path = target_dir.join(MODS_SUBDIR).join(ASI_SIDECAR_FILENAME);
+            let asi_sig = AsiReleaseSignature::load_json(&sig_path).map_err(|e| {
+                InstallerError::Integrity(format!(
+                    "{MODS_SUBDIR}\\{ASI_SIDECAR_FILENAME} could not be read ({e})"
+                ))
+            })?;
+            Ok(SignedInstallState::Current {
+                version,
+                asi_blake3_hex: asi_sig.blake3_hex,
+            })
+        }
+        Err(InstallerError::Integrity(reason)) => {
+            let known_version = updater::verified_release_floor(target_dir, &pubkey);
+            if known_version.is_some() || has_install_artifacts_or_metadata(target_dir) {
+                Ok(SignedInstallState::Repairable {
+                    known_version,
+                    reason,
+                })
+            } else {
+                Ok(SignedInstallState::Unknown { reason })
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Inspects an installation directory and optionally verifies the installed `.asi` against `pubkey_hex`.
@@ -1447,12 +1709,34 @@ fn collect_files_recursive(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> i
     Ok(())
 }
 
+/// Returns `true` when `dir` contains a detected host runtime executable distinct from the
+/// title executable (`game_scarlett_master.exe`), e.g. OceanDrive's `victory.exe` sitting
+/// beside `game_scarlett_master.exe` in a single-folder Xbox host layout.
+pub(crate) fn has_separate_host_exe(dir: &Path) -> bool {
+    crate::host::detect_host(dir).is_some_and(|h| {
+        !h.exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::game_dir::GAME_EXE_FILENAME))
+    })
+}
+
 pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
-    if !dir.is_dir() {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|_| InstallerError::InvalidTargetDir(dir.to_path_buf()))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(InstallerError::UnsafePath(format!(
+            "refusing symlink or junction as target: {}",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
         return Err(InstallerError::InvalidTargetDir(dir.to_path_buf()));
     }
-    // SP isolation: the target must never be (or sit inside) the original game install
-    // (`game_scarlett_master.exe` / `Leonardo\game`) nor be the Singleplayer `data\` folder.
+    // SP isolation: the target must never be `Leonardo\game`, never be (or sit inside) a host's
+    // Singleplayer `data\` folder, never sit nested inside a game install, and never be a plain
+    // game install (`game_scarlett_master.exe`) without a separate host runtime executable.
+    // A single-folder host layout (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`)
+    // is permitted only at the host root itself, while SP `data\` remains strictly untouched.
     // Checked on both the given and the canonical path so junctions cannot bypass it.
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     for path in [dir, canon.as_path()] {
@@ -1467,14 +1751,31 @@ pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
                 _ => None,
             })
             .collect();
-        let in_game_install = segs
+        let in_leonardo_game = segs
             .windows(2)
-            .any(|w| w[0] == "leonardo" && w[1] == "game")
-            || path
-                .ancestors()
-                .filter(|a| !a.as_os_str().is_empty())
-                .any(|a| a.join("game_scarlett_master.exe").is_file());
-        if in_game_install || segs.last().is_some_and(|s| s == SP_DATA_SUBDIR) {
+            .any(|w| w[0] == "leonardo" && w[1] == "game");
+        let in_nested_game_install = path
+            .ancestors()
+            .skip(1)
+            .filter(|a| !a.as_os_str().is_empty())
+            .any(|a| a.join(crate::game_dir::GAME_EXE_FILENAME).is_file());
+        let plain_game_dir = path.join(crate::game_dir::GAME_EXE_FILENAME).is_file()
+            && !has_separate_host_exe(path);
+        let in_sp_data_dir = segs.last().is_some_and(|s| s == SP_DATA_SUBDIR)
+            || path.ancestors().any(|a| {
+                a.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.trim_end_matches(['.', ' '])
+                            .eq_ignore_ascii_case(SP_DATA_SUBDIR)
+                    })
+                    && a.parent().is_some_and(|parent| {
+                        parent.join("options.ini").is_file()
+                            || parent.join("controls.ini").is_file()
+                            || has_separate_host_exe(parent)
+                    })
+            });
+        if in_leonardo_game || in_nested_game_install || plain_game_dir || in_sp_data_dir {
             return Err(InstallerError::UnsafePath(format!(
                 "refusing Singleplayer game install or data\\ folder as target: {}",
                 dir.display()
@@ -1857,4 +2158,97 @@ pub(crate) fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use americasm_proto::{PlayerIdentity, sign_asi_bytes};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TMP_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_lib_lifecycle_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn payload(signer: &PlayerIdentity, version: &str, asi: &[u8]) -> StagedUpdatePayload {
+        let toml = format!("[signatures]\nversion = \"{version}\"\n").into_bytes();
+        StagedUpdatePayload {
+            version: version.to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: sign_asi_bytes(asi, ASI_FILENAME, version, signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: Some((
+                toml.clone(),
+                sign_asi_bytes(&toml, SIGNATURES_TOML_FILENAME, version, signer)
+                    .unwrap()
+                    .to_json(),
+            )),
+            setup_exe: None,
+            load_proxy: None,
+        }
+    }
+
+    #[test]
+    fn f16_uninstall_preview_groups_state_and_upgrade_uninstall_reinstall_preserves_unrelated_and_identity() {
+        let target = temp_dir("f16");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+        // Seed an unrelated user mod beside AmericasM.
+        fs::create_dir_all(target.join(MODS_SUBDIR)).unwrap();
+        let unrelated_mod = target.join(MODS_SUBDIR).join("unrelated_camera.asi");
+        let unrelated_bytes = b"USER-UNRELATED-MOD-BYTES";
+        fs::write(&unrelated_mod, unrelated_bytes).unwrap();
+
+        // Install v1.5.1, upgrade to v1.5.2, then upgrade to v1.5.3.
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.1", b"MZ-V151"), &pubkey_hex)
+            .unwrap();
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.2", b"MZ-V152"), &pubkey_hex)
+            .unwrap();
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.3", b"MZ-V153"), &pubkey_hex)
+            .unwrap();
+
+        // Create user identity, settings, and cache under data-mp/.
+        let id_path = target.join(DATA_MP_SUBDIR).join(IDENTITY_KEY_FILENAME);
+        let me = PlayerIdentity::load_or_generate(&id_path).unwrap();
+        let my_id = me.id().as_str().to_owned();
+        write_launcher_config(&target, &LauncherConfig::default()).unwrap();
+        fs::create_dir_all(target.join(DATA_MP_SUBDIR).join(STREAM_CACHE_SUBDIR)).unwrap();
+
+        // Non-destructive preview groups program, cache, settings, identity, and unrelated mods.
+        let prev = preview_uninstall(&target, false).unwrap();
+        assert!(!prev.will_remove_profile);
+        assert!(prev.program_files.iter().any(|p| p.ends_with(ASI_FILENAME)));
+        assert!(prev.cache_dirs.iter().any(|p| p.ends_with(STREAM_CACHE_SUBDIR)));
+        assert!(prev.settings_files.iter().any(|p| p.ends_with("launcher.ini")));
+        assert!(prev.identity_files.iter().any(|p| p == &id_path));
+        assert!(prev.kept_unrelated_or_modified.contains(&unrelated_mod));
+
+        // Uninstall without purging profile preserves unrelated mod and player identity.
+        let rep = uninstall(&target, false).unwrap();
+        assert!(rep.removed_asi);
+        assert!(!rep.removed_data_mp);
+        assert_eq!(fs::read(&unrelated_mod).unwrap(), unrelated_bytes);
+        assert_eq!(read_player_id(&id_path).as_deref(), Some(my_id.as_str()));
+
+        // Reinstall cleanly and verify state is Current while unrelated mod & identity still work.
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.3", b"MZ-V153"), &pubkey_hex)
+            .unwrap();
+        assert!(matches!(
+            inspect_signed_install_state(&target, &pubkey_hex).unwrap(),
+            SignedInstallState::Current { ref version, .. } if version == "1.5.3"
+        ));
+        assert_eq!(fs::read(&unrelated_mod).unwrap(), unrelated_bytes);
+        assert_eq!(read_player_id(&id_path).as_deref(), Some(my_id.as_str()));
+
+        let _ = fs::remove_dir_all(&target);
+    }
 }

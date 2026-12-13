@@ -15,8 +15,9 @@
 #![allow(unsafe_code)]
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use americasm_resources::NuiLayer;
 
@@ -91,6 +92,34 @@ pub enum RawInputQueryResult {
 /// stylesheet and script went to the network and failed after ~5 s: on a fresh WebView2 profile
 /// (no variations seed yet) the first join showed raw unstyled HTML over the game.
 pub const ISOLATE_SANDBOXED_IFRAMES_FEATURE: &str = "IsolateSandboxedIframes";
+
+/// Mandatory Chromium WebRTC privacy switch forced onto WebView2 to block non-proxied UDP /
+/// local-IP ICE leaks (`SEC-MED-09`).
+pub const WEBRTC_IP_POLICY_FLAG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+/// Pre-document initialization script injected via `AddScriptToExecuteOnDocumentCreated` so
+/// runtime WebRTC APIs cannot be reached even via computed property lookups (`window["RTC"+"PeerConnection"]`).
+pub const WEBRTC_DISABLE_INIT_SCRIPT: &str = "(function(){try{var b=function(){throw new Error('WebRTC disabled by AmericasM NUI security policy');};var ks=['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'];for(var i=0;i<ks.length;i++){try{Object.defineProperty(window,ks[i],{value:b,writable:false,configurable:false});}catch(_){}}}catch(_){}})();";
+
+/// Computes the hardened `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value from `current`:
+/// 1. Ensures `IsolateSandboxedIframes` is present in `--disable-features=...`.
+/// 2. Unconditionally strips any pre-existing `--force-webrtc-ip-handling-policy*` switch (case-
+///    insensitively, preventing an environment variable from weakening the policy) and appends
+///    [`WEBRTC_IP_POLICY_FLAG`] (`SEC-MED-09`).
+pub fn browser_args_for_nui_security(current: &str) -> String {
+    let base = browser_args_keeping_frames_in_process(current)
+        .unwrap_or_else(|| current.to_owned());
+    let mut args: Vec<&str> = base
+        .split_whitespace()
+        .filter(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower != "--force-webrtc-ip-handling-policy"
+                && !lower.starts_with("--force-webrtc-ip-handling-policy=")
+        })
+        .collect();
+    args.push(WEBRTC_IP_POLICY_FLAG);
+    args.join(" ")
+}
 
 /// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value that keeps NUI frames in-process: `current`
 /// with [`ISOLATE_SANDBOXED_IFRAMES_FEATURE`] added to its `--disable-features` list (or a new
@@ -335,6 +364,10 @@ pub enum NuiHostCmd {
         resource: String,
         rev: u64,
     },
+    SetFrameHidden {
+        resource: String,
+        hidden: bool,
+    },
     PostResourceMessage {
         resource: String,
         json: String,
@@ -412,6 +445,11 @@ pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             r#"{{"type":"__host:reloadFrame","resource":{},"rev":{}}}"#,
             json_quote(resource),
             rev
+        )),
+        NuiHostCmd::SetFrameHidden { resource, hidden } => Some(format!(
+            r#"{{"type":"__host:setFrameHidden","resource":{},"hidden":{}}}"#,
+            json_quote(resource),
+            if *hidden { "true" } else { "false" }
         )),
         // Resource-supplied JSON is embedded only as a JSON *string* (`dataJson`) that the host
         // shell parses, so it can never add or override envelope keys.
@@ -701,8 +739,10 @@ pub fn is_valid_window(hwnd: usize) -> bool {
 
 /// Live WebView2 STA bridge handle owned by [`crate::NuiManager`].
 pub struct WebView2Bridge {
-    cmd_tx: Sender<NuiHostCmd>,
+    cmd_queue: Arc<Mutex<BoundedNuiCommandQueue>>,
     cb_rx: Receiver<NuiCallbackRequest>,
+    shell_ready: Arc<AtomicBool>,
+    shell_fallback: Arc<AtomicBool>,
     backend_description: String,
     #[cfg(windows)]
     sta_hwnd: Arc<std::sync::atomic::AtomicIsize>,
@@ -714,6 +754,8 @@ impl std::fmt::Debug for WebView2Bridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebView2Bridge")
             .field("backend", &self.backend_description)
+            .field("shell_ready", &self.is_shell_ready())
+            .field("shell_fallback", &self.is_shell_fallback())
             .finish_non_exhaustive()
     }
 }
@@ -723,6 +765,18 @@ impl WebView2Bridge {
     pub fn backend_description(&self) -> &str {
         &self.backend_description
     }
+
+    /// Returns `true` only after both navigation succeeded and `__host__.js` sent its positive
+    /// versioned application-ready acknowledgement for the active generation (U10).
+    pub fn is_shell_ready(&self) -> bool {
+        self.shell_ready.load(AtomicOrdering::Acquire)
+    }
+
+    /// Returns `true` if the shell exhausted startup/recovery retries and entered fallback (U10).
+    pub fn is_shell_fallback(&self) -> bool {
+        self.shell_fallback.load(AtomicOrdering::Acquire)
+    }
+
     /// Spawns the dedicated `americasm-nui-sta` WebView2 host attached to `config.parent_hwnd`.
     ///
     /// Returns `Err` cleanly when WebView2Loader.dll / runtime is unavailable, when `parent_hwnd`
@@ -738,21 +792,26 @@ impl WebView2Bridge {
         Err("WebView2 compositor is only available on Windows".to_owned())
     }
 
-    /// Sends a lock-free [`NuiHostCmd`] to the `americasm-nui-sta` thread and wakes its pump.
+    /// Enqueues a bounded, coalescing [`NuiHostCmd`] to the `americasm-nui-sta` thread and wakes its pump.
     pub fn send(&self, cmd: NuiHostCmd) {
-        if self.cmd_tx.send(cmd).is_ok() {
-            #[cfg(windows)]
-            {
-                let hwnd = self.sta_hwnd.load(std::sync::atomic::Ordering::Acquire);
-                if hwnd != 0 {
-                    unsafe {
-                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            hwnd as *mut core::ffi::c_void,
-                            win_impl::WM_APP_NUI_CMD,
-                            0,
-                            0,
-                        );
-                    }
+        {
+            let mut q = self
+                .cmd_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push(cmd);
+        }
+        #[cfg(windows)]
+        {
+            let hwnd = self.sta_hwnd.load(std::sync::atomic::Ordering::Acquire);
+            if hwnd != 0 {
+                unsafe {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        hwnd as *mut core::ffi::c_void,
+                        win_impl::WM_APP_NUI_CMD,
+                        0,
+                        0,
+                    );
                 }
             }
         }
@@ -773,7 +832,13 @@ impl WebView2Bridge {
 
 impl Drop for WebView2Bridge {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(NuiHostCmd::Shutdown);
+        {
+            let mut q = self
+                .cmd_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push(NuiHostCmd::Shutdown);
+        }
         #[cfg(windows)]
         {
             let hwnd = self.sta_hwnd.load(std::sync::atomic::Ordering::Acquire);
@@ -809,7 +874,7 @@ mod win_impl {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc;
     use std::thread;
 
     use windows_sys::Win32::Foundation::{
@@ -882,8 +947,9 @@ mod win_impl {
                 String::from_utf16_lossy(&buf[..(written as usize).min(buf.len())])
             }
         };
-        if let Some(args) = super::browser_args_keeping_frames_in_process(&current) {
-            let value = to_wide(&args);
+        let next = super::browser_args_for_nui_security(&current);
+        if next != current {
+            let value = to_wide(&next);
             unsafe {
                 SetEnvironmentVariableW(name.as_ptr(), value.as_ptr());
             }
@@ -992,8 +1058,10 @@ mod win_impl {
     use windows_sys::core::BOOL;
 
     use super::{
-        AssetResolver, NuiCallbackRequest, NuiHostCmd, WebView2Bridge, WebView2Config,
-        encode_host_cmd_json, parse_inbound_web_message,
+        AssetResolver, BoundedNuiCommandQueue, MAX_DRAIN_BYTES_PER_SLICE, MAX_DRAIN_CMDS_PER_SLICE,
+        MAX_DRAIN_TIME_PER_SLICE, MAX_INBOUND_CALLBACK_QUEUE, NuiCallbackRequest, NuiHostCmd,
+        ShellReadinessAction, ShellReadinessGate, ShellReadyAck, WebView2Bridge, WebView2Config,
+        encode_host_cmd_json, parse_inbound_web_message, parse_shell_ready_message,
     };
     use crate::security::{VIRTUAL_HOST_PREFIX, VIRTUAL_HOST_SHELL_URL};
 
@@ -1074,6 +1142,14 @@ mod win_impl {
         data2: 0x1C49,
         data3: 0x4F98,
         data4: [0x93, 0xAB, 0x00, 0x6E, 0x05, 0x33, 0xFE, 0x1C],
+    };
+
+    /// `ICoreWebView2ProcessFailedEventHandler` `{79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1}`.
+    const IID_ICOREWEBVIEW2_PROCESS_FAILED_EVENT_HANDLER: Guid = Guid {
+        data1: 0x79E0_AEA4,
+        data2: 0x990B,
+        data3: 0x42D9,
+        data4: [0xAA, 0x1D, 0x0F, 0xCC, 0x2E, 0x5B, 0xC7, 0xF1],
     };
 
     const IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER: Guid = Guid {
@@ -1272,9 +1348,11 @@ mod win_impl {
         add_permission_requested:
             unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
         remove_permission_requested: *const c_void,
-        add_process_failed: *const c_void,
+        add_process_failed:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
         remove_process_failed: *const c_void,
-        add_script_to_execute_on_document_created: *const c_void,
+        add_script_to_execute_on_document_created:
+            unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> HResult,
         remove_script_to_execute_on_document_created: *const c_void,
         execute_script: *const c_void,
         capture_preview: *const c_void,
@@ -1319,6 +1397,13 @@ mod win_impl {
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, navigate) == 5 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_starting) == 7 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_completed) == 15 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_process_failed) == 25 * PTR);
+        assert!(
+            std::mem::offset_of!(
+                ICoreWebView2Vtbl,
+                add_script_to_execute_on_document_created
+            ) == 27 * PTR
+        );
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, post_web_message_as_json) == 32 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_message_received) == 34 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_new_window_requested) == 44 * PTR);
@@ -1347,6 +1432,14 @@ mod win_impl {
                 == 8 * PTR
         );
     };
+
+    #[repr(C)]
+    struct ICoreWebView2NavigationCompletedEventArgsVtbl {
+        base: IUnknownVtbl,
+        get_is_success: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HResult,
+        get_web_error_status: *const c_void,
+        get_navigation_id: *const c_void,
+    }
 
     #[repr(C)]
     struct ICoreWebView2AcceleratorKeyPressedEventArgsVtbl {
@@ -1750,15 +1843,20 @@ mod win_impl {
         parent_hwnd: HWND,
         allow_devtools: bool,
         resolver: AssetResolver,
-        cb_tx: Sender<NuiCallbackRequest>,
+        cb_tx: mpsc::SyncSender<NuiCallbackRequest>,
         env: *mut c_void,
         controller: *mut c_void,
         webview: *mut c_void,
-        pending_cmds: Vec<NuiHostCmd>,
-        /// `__host__.html` finished loading. Messages posted before that are dropped by WebView2
-        /// (they reach the old blank document), so commands wait in `pending_cmds` until then.
-        shell_ready: bool,
-        cmd_rx: Receiver<NuiHostCmd>,
+        pending_cmds: BoundedNuiCommandQueue,
+        /// Active mounted frames retained for single recovery replay on shell retry (U10).
+        mounted_frames: std::collections::BTreeMap<String, NuiHostCmd>,
+        /// Privacy-hidden frames retained for recovery replay on shell retry (F07).
+        hidden_frames: std::collections::BTreeSet<String>,
+        /// Versioned shell readiness gate requiring navigation success + positive app ack (U10).
+        readiness: ShellReadinessGate,
+        shell_ready_flag: Arc<std::sync::atomic::AtomicBool>,
+        shell_fallback_flag: Arc<std::sync::atomic::AtomicBool>,
+        cmd_queue: Arc<std::sync::Mutex<BoundedNuiCommandQueue>>,
         focused: bool,
         raw_input_snapshot: super::RawInputSnapshot,
         /// The host floats over the game as a click-through top-level popup while the NUI is
@@ -2067,6 +2165,89 @@ mod win_impl {
             }
         }
 
+        fn sync_readiness_flags(&self) {
+            self.shell_ready_flag
+                .store(self.readiness.is_ready(), Ordering::Release);
+            self.shell_fallback_flag
+                .store(self.readiness.is_fallback(), Ordering::Release);
+        }
+
+        fn release_focus_on_failure(&mut self) {
+            self.apply_window_focus_style(false);
+            if !self.parent_hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(self.parent_hwnd, WM_APP_NUI_SHIFT_ESC, 0, 0);
+                }
+            }
+        }
+
+        fn apply_readiness_action(&mut self, action: ShellReadinessAction) {
+            self.sync_readiness_flags();
+            match action {
+                ShellReadinessAction::None => {}
+                ShellReadinessAction::FlushPending => {
+                    self.flush_pending_after_ready();
+                }
+                ShellReadinessAction::RetryNavigate {
+                    next_generation,
+                    release_focus,
+                } => {
+                    if release_focus {
+                        self.release_focus_on_failure();
+                    }
+                    for mount_cmd in self.mounted_frames.values().cloned() {
+                        self.pending_cmds.push(mount_cmd);
+                    }
+                    for resource in self.hidden_frames.iter().cloned() {
+                        self.pending_cmds.push(NuiHostCmd::SetFrameHidden {
+                            resource,
+                            hidden: true,
+                        });
+                    }
+                    if !self.webview.is_null() {
+                        let url = format!("{VIRTUAL_HOST_SHELL_URL}?gen={next_generation}");
+                        let url_w = to_wide(&url);
+                        unsafe {
+                            let vtbl = *(self.webview as *const *const ICoreWebView2Vtbl);
+                            let _ = ((*vtbl).navigate)(self.webview, url_w.as_ptr());
+                        }
+                    }
+                }
+                ShellReadinessAction::EnterFallback { release_focus, .. } => {
+                    if release_focus {
+                        self.release_focus_on_failure();
+                    }
+                }
+            }
+        }
+
+        fn on_navigation_completed(&mut self, is_success: bool) {
+            let action = self
+                .readiness
+                .on_navigation_completed(is_success, std::time::Instant::now());
+            self.apply_readiness_action(action);
+        }
+
+        fn on_shell_ready_ack(&mut self, ack: ShellReadyAck) {
+            let action = self.readiness.on_app_ready_ack(ack);
+            self.apply_readiness_action(action);
+        }
+
+        fn on_process_failed(&mut self) {
+            let action = self
+                .readiness
+                .on_process_failed(std::time::Instant::now());
+            self.apply_readiness_action(action);
+        }
+
+        fn poll_readiness_timeout(&mut self) {
+            if self.webview.is_null() {
+                return;
+            }
+            let action = self.readiness.on_tick(std::time::Instant::now());
+            self.apply_readiness_action(action);
+        }
+
         fn execute_cmd(&mut self, cmd: NuiHostCmd) -> bool {
             match &cmd {
                 NuiHostCmd::Shutdown => {
@@ -2082,12 +2263,30 @@ mod win_impl {
                     return true;
                 }
                 NuiHostCmd::SetFocus { has_focus, .. } => {
+                    if self.readiness.is_fallback() && *has_focus {
+                        self.release_focus_on_failure();
+                        return true;
+                    }
                     self.apply_window_focus_style(*has_focus);
+                }
+                NuiHostCmd::MountFrame { resource, .. } => {
+                    self.mounted_frames.insert(resource.clone(), cmd.clone());
+                }
+                NuiHostCmd::UnmountFrame { resource } => {
+                    self.mounted_frames.remove(resource);
+                    self.hidden_frames.remove(resource);
+                }
+                NuiHostCmd::SetFrameHidden { resource, hidden } => {
+                    if *hidden {
+                        self.hidden_frames.insert(resource.clone());
+                    } else {
+                        self.hidden_frames.remove(resource);
+                    }
                 }
                 _ => {}
             }
-            if self.webview.is_null() || !self.shell_ready {
-                if self.pending_cmds.len() < 512 {
+            if self.webview.is_null() || !self.readiness.is_ready() {
+                if !self.readiness.is_fallback() {
                     self.pending_cmds.push(cmd);
                 }
                 return true;
@@ -2099,22 +2298,70 @@ mod win_impl {
         }
 
         fn drain_commands(&mut self) -> bool {
-            let mut batch = Vec::new();
-            while let Ok(cmd) = self.cmd_rx.try_recv() {
-                batch.push(cmd);
-            }
-            for cmd in batch {
-                if !self.execute_cmd(cmd) {
+            let started = std::time::Instant::now();
+            let (batch, has_more) = {
+                let mut q = self
+                    .cmd_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let slice = q.drain_slice(MAX_DRAIN_CMDS_PER_SLICE, MAX_DRAIN_BYTES_PER_SLICE);
+                (slice, !q.is_empty())
+            };
+            for (idx, cmd) in batch.iter().enumerate() {
+                if !self.execute_cmd(cmd.clone()) {
                     return false;
+                }
+                let processed = idx + 1;
+                if processed < batch.len() && started.elapsed() >= MAX_DRAIN_TIME_PER_SLICE {
+                    let mut q = self
+                        .cmd_queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for leftover in batch.iter().skip(processed).cloned().rev() {
+                        q.push_front_unchecked(leftover);
+                    }
+                    if !self.child_hwnd.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
+                        }
+                    }
+                    return true;
+                }
+            }
+            if has_more && !self.child_hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
                 }
             }
             true
         }
 
         fn flush_pending_after_ready(&mut self) {
-            let pending = std::mem::take(&mut self.pending_cmds);
-            for cmd in pending {
-                let _ = self.execute_cmd(cmd);
+            let started = std::time::Instant::now();
+            let batch = self
+                .pending_cmds
+                .drain_slice(MAX_DRAIN_CMDS_PER_SLICE, MAX_DRAIN_BYTES_PER_SLICE);
+            for (idx, cmd) in batch.iter().enumerate() {
+                let _ = self.execute_cmd(cmd.clone());
+                let processed = idx + 1;
+                if processed < batch.len() && started.elapsed() >= MAX_DRAIN_TIME_PER_SLICE {
+                    for leftover in batch.iter().skip(processed).cloned().rev() {
+                        self.pending_cmds.push_front_unchecked(leftover);
+                    }
+                    break;
+                }
+            }
+            if !self.pending_cmds.is_empty() && !self.child_hwnd.is_null() {
+                let mut q = self
+                    .cmd_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while let Some(cmd) = self.pending_cmds.pop_front() {
+                    q.push(cmd);
+                }
+                unsafe {
+                    let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
+                }
             }
         }
     }
@@ -2162,6 +2409,7 @@ mod win_impl {
                         && let Ok(mut rt) = rt.try_borrow_mut()
                     {
                         rt.follow_game_window();
+                        rt.poll_readiness_timeout();
                     }
                 });
                 0
@@ -2343,6 +2591,14 @@ mod win_impl {
             let _ = ((*wv_vtbl).add_web_resource_requested)(webview, res_handler, &mut tok);
             com_release(res_handler);
 
+            // Runtime WebRTC lockdown before any NUI document script executes (`SEC-MED-09`).
+            let webrtc_init_w = to_wide(super::WEBRTC_DISABLE_INIT_SCRIPT);
+            let _ = ((*wv_vtbl).add_script_to_execute_on_document_created)(
+                webview,
+                webrtc_init_w.as_ptr(),
+                ptr::null_mut(),
+            );
+
             // NavigationStarting handler: hard-cancel any non-virtual-host navigation.
             let nav_handler =
                 CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_NAVIGATION_STARTING_EVENT_HANDLER, move |_sender, args| {
@@ -2438,8 +2694,35 @@ mod win_impl {
                 } else {
                     String::new()
                 };
-                if let Ok(req) = parse_inbound_web_message(origin_only, &raw) {
-                    let _ = cb_tx.send(req);
+                if let Ok(ack) = parse_shell_ready_message(origin_only, &raw) {
+                    TLS_STA.with(|cell| {
+                        if let Some(rt) = cell.borrow().as_ref()
+                            && let Ok(mut rt) = rt.try_borrow_mut()
+                        {
+                            rt.on_shell_ready_ack(ack);
+                        }
+                    });
+                    return S_OK;
+                }
+                if let Ok(req) = parse_inbound_web_message(origin_only, &raw)
+                    && let Err(mpsc::TrySendError::Full(rejected)) = cb_tx.try_send(req)
+                {
+                    // Explicitly resolve the JS callback on overload rather than silently hanging (U11).
+                    let reply = NuiHostCmd::CallbackReply {
+                        resource: rejected.resource,
+                        req_id: rejected.req_id,
+                        ok: false,
+                        payload_json: r#"{"error":"nui_callback_queue_overloaded"}"#.to_owned(),
+                    };
+                    if let Some(json) = encode_host_cmd_json(&reply) {
+                        TLS_STA.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref()
+                                && let Ok(rt) = rt.try_borrow()
+                            {
+                                rt.post_json(&json);
+                            }
+                        });
+                    }
                 }
                 S_OK
             });
@@ -2492,17 +2775,24 @@ mod win_impl {
             let _ = ((*ctrl_vtbl).add_accelerator_key_pressed)(controller, accel_handler, &mut tok);
             com_release(accel_handler);
 
-            // Frame mounts, focus and resource messages queued so far (and any sent while the
-            // shell loads) are delivered once `__host__.html` has loaded and its script listens.
+            // NavigationCompleted requires both `get_IsSuccess == true` AND a subsequent positive
+            // versioned `__nuiShellReady` acknowledgement from `__host__.js` before flushing mounts (U10).
             let nav_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
                 IID_ICOREWEBVIEW2_NAVIGATION_COMPLETED_EVENT_HANDLER,
-                move |_sender, _args| {
+                move |_sender, args| {
+                    let is_success = if !args.is_null() {
+                        let args_vtbl =
+                            *(args as *const *const ICoreWebView2NavigationCompletedEventArgsVtbl);
+                        let mut ok: BOOL = 0;
+                        ((*args_vtbl).get_is_success)(args, &mut ok) == S_OK && ok != 0
+                    } else {
+                        false
+                    };
                     TLS_STA.with(|cell| {
                         if let Some(rt) = cell.borrow().as_ref()
                             && let Ok(mut rt) = rt.try_borrow_mut()
                         {
-                            rt.shell_ready = true;
-                            rt.flush_pending_after_ready();
+                            rt.on_navigation_completed(is_success);
                         }
                     });
                     S_OK
@@ -2511,8 +2801,26 @@ mod win_impl {
             let _ = ((*wv_vtbl).add_navigation_completed)(webview, nav_handler, &mut tok);
             com_release(nav_handler);
 
+            // ProcessFailed: immediately release focus and retry with a fresh generation (or fallback) (U10).
+            let proc_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_PROCESS_FAILED_EVENT_HANDLER,
+                move |_sender, _args| {
+                    TLS_STA.with(|cell| {
+                        if let Some(rt) = cell.borrow().as_ref()
+                            && let Ok(mut rt) = rt.try_borrow_mut()
+                        {
+                            rt.on_process_failed();
+                        }
+                    });
+                    S_OK
+                },
+            );
+            let _ = ((*wv_vtbl).add_process_failed)(webview, proc_handler, &mut tok);
+            com_release(proc_handler);
+
             let _ = ((*ctrl_vtbl).put_is_visible)(controller, 1);
-            let shell_url = to_wide(VIRTUAL_HOST_SHELL_URL);
+            let shell_gen = rt_rc.borrow().readiness.generation();
+            let shell_url = to_wide(&format!("{VIRTUAL_HOST_SHELL_URL}?gen={shell_gen}"));
             let _ = ((*wv_vtbl).navigate)(webview, shell_url.as_ptr());
             let raw_input_snapshot = rt_rc.borrow().raw_input_snapshot.clone();
             restore_process_raw_input(&raw_input_snapshot);
@@ -2533,8 +2841,13 @@ mod win_impl {
             FreeLibrary(probe.hmod);
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<NuiHostCmd>();
-        let (cb_tx, cb_rx) = mpsc::channel::<NuiCallbackRequest>();
+        let cmd_queue = Arc::new(std::sync::Mutex::new(BoundedNuiCommandQueue::new()));
+        let cmd_queue_bg = Arc::clone(&cmd_queue);
+        let (cb_tx, cb_rx) = mpsc::sync_channel::<NuiCallbackRequest>(MAX_INBOUND_CALLBACK_QUEUE);
+        let shell_ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shell_ready_bg = Arc::clone(&shell_ready_flag);
+        let shell_fallback_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shell_fallback_bg = Arc::clone(&shell_fallback_flag);
         let sta_hwnd_slot = Arc::new(AtomicIsize::new(0));
         let sta_hwnd_bg = Arc::clone(&sta_hwnd_slot);
 
@@ -2654,6 +2967,11 @@ mod win_impl {
                     }
                     return;
                 }
+                if !toplevel {
+                    unsafe {
+                        SetTimer(child_hwnd, FOLLOW_TIMER_ID, 100, ptr::null());
+                    }
+                }
                 restore_process_raw_input(&raw_input_snapshot);
 
                 sta_hwnd_bg.store(child_hwnd as isize, Ordering::Release);
@@ -2666,9 +2984,13 @@ mod win_impl {
                     env: ptr::null_mut(),
                     controller: ptr::null_mut(),
                     webview: ptr::null_mut(),
-                    pending_cmds: Vec::new(),
-                    shell_ready: false,
-                    cmd_rx,
+                    pending_cmds: BoundedNuiCommandQueue::new(),
+                    mounted_frames: std::collections::BTreeMap::new(),
+                    hidden_frames: std::collections::BTreeSet::new(),
+                    readiness: ShellReadinessGate::new(std::time::Instant::now()),
+                    shell_ready_flag: shell_ready_bg,
+                    shell_fallback_flag: shell_fallback_bg,
+                    cmd_queue: cmd_queue_bg,
                     focused: false,
                     raw_input_snapshot,
                     toplevel,
@@ -2787,8 +3109,10 @@ mod win_impl {
         // `CreateWindowExW(WS_CHILD, parent_hwnd)` <-> `tick()` deadlock on late post-world_ready
         // connects while queued commands drain automatically once `americasm-nui-sta` is ready.
         Ok(WebView2Bridge {
-            cmd_tx,
+            cmd_queue,
             cb_rx,
+            shell_ready: shell_ready_flag,
+            shell_fallback: shell_fallback_flag,
             backend_description,
             sta_hwnd: sta_hwnd_slot,
             thread: Some(handle),
@@ -2896,10 +3220,684 @@ mod win_impl {
             for accepted in [IID_IUNKNOWN, IID_TEST_HANDLER] {
                 let (hr, out) = query(obj, &accepted);
                 assert_eq!(hr, S_OK);
-                assert_eq!(out, obj);
-                unsafe { com_release(out) };
-            }
-            unsafe { com_release(obj) };
+            assert_eq!(out, obj);
+            unsafe { com_release(out) };
         }
+        unsafe { com_release(obj) };
+    }
+    }
+}
+
+/// Protocol version required in `__host__.js`'s positive application-ready acknowledgement (U10).
+pub const NUI_SHELL_PROTOCOL_VERSION: u32 = 1;
+/// Maximum time to wait for a positive application-ready ack before timeout/retry/fallback (U10).
+pub const NUI_SHELL_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Maximum automatic shell reload retries before entering fallback mode (U10).
+pub const NUI_SHELL_MAX_RETRIES: u32 = 2;
+
+/// Hard queue bounds for outbound WebView2 commands and per-slice draining (U11).
+pub const MAX_PENDING_NUI_CMDS: usize = 256;
+pub const MAX_PENDING_NUI_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_DRAIN_CMDS_PER_SLICE: usize = 64;
+pub const MAX_DRAIN_BYTES_PER_SLICE: usize = 256 * 1024;
+pub const MAX_DRAIN_TIME_PER_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
+pub const MAX_INBOUND_CALLBACK_QUEUE: usize = 128;
+
+/// Positive application-ready acknowledgement posted by `__host__.js` after registering its
+/// native message listener (U10).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellReadyAck {
+    pub version: u32,
+    pub generation: u64,
+}
+
+/// Parses an inbound `__nuiShellReady` acknowledgement from the trusted host shell origin.
+pub fn parse_shell_ready_message(origin: &str, raw_json: &str) -> Result<ShellReadyAck, NuiError> {
+    validate_nui_origin(origin)?;
+    validate_nui_json_payload(raw_json)?;
+    if !raw_json.trim_start().starts_with(r#"{"__nuiShellReady":true,"#) {
+        return Err(NuiError::InvalidPayload(
+            "message is not a host shell ready acknowledgement".to_owned(),
+        ));
+    }
+    let version = extract_json_u64_field(raw_json, "version")
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| NuiError::InvalidPayload("missing shell ready 'version'".to_owned()))?;
+    let generation = extract_json_u64_field(raw_json, "generation")
+        .filter(|&g| g >= 1)
+        .ok_or_else(|| NuiError::InvalidPayload("missing shell ready 'generation'".to_owned()))?;
+    Ok(ShellReadyAck {
+        version,
+        generation,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellFailureReason {
+    NavigationFailed,
+    ReadyTimeout,
+    ProcessFailed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellReadinessAction {
+    None,
+    FlushPending,
+    RetryNavigate {
+        next_generation: u64,
+        release_focus: bool,
+    },
+    EnterFallback {
+        release_focus: bool,
+        reason: ShellFailureReason,
+    },
+}
+
+/// Deterministic shell readiness & generation-retry gate (U10).
+#[derive(Clone, Debug)]
+pub struct ShellReadinessGate {
+    generation: u64,
+    retries_used: u32,
+    nav_succeeded: bool,
+    app_ready: bool,
+    ready: bool,
+    fallback: Option<ShellFailureReason>,
+    started_at: std::time::Instant,
+}
+
+impl ShellReadinessGate {
+    pub fn new(now: std::time::Instant) -> Self {
+        Self {
+            generation: 1,
+            retries_used: 0,
+            nav_succeeded: false,
+            app_ready: false,
+            ready: false,
+            fallback: None,
+            started_at: now,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn is_fallback(&self) -> bool {
+        self.fallback.is_some()
+    }
+
+    fn fail_attempt(
+        &mut self,
+        reason: ShellFailureReason,
+        now: std::time::Instant,
+    ) -> ShellReadinessAction {
+        self.ready = false;
+        self.nav_succeeded = false;
+        self.app_ready = false;
+        if self.retries_used < NUI_SHELL_MAX_RETRIES {
+            self.retries_used += 1;
+            self.generation = self.generation.saturating_add(1);
+            self.started_at = now;
+            ShellReadinessAction::RetryNavigate {
+                next_generation: self.generation,
+                release_focus: true,
+            }
+        } else {
+            self.fallback = Some(reason);
+            ShellReadinessAction::EnterFallback {
+                release_focus: true,
+                reason,
+            }
+        }
+    }
+
+    pub fn on_navigation_completed(
+        &mut self,
+        is_success: bool,
+        now: std::time::Instant,
+    ) -> ShellReadinessAction {
+        if self.fallback.is_some() {
+            return ShellReadinessAction::None;
+        }
+        if !is_success {
+            return self.fail_attempt(ShellFailureReason::NavigationFailed, now);
+        }
+        self.nav_succeeded = true;
+        if self.app_ready && !self.ready {
+            self.ready = true;
+            return ShellReadinessAction::FlushPending;
+        }
+        ShellReadinessAction::None
+    }
+
+    pub fn on_app_ready_ack(&mut self, ack: ShellReadyAck) -> ShellReadinessAction {
+        if self.fallback.is_some()
+            || ack.version != NUI_SHELL_PROTOCOL_VERSION
+            || ack.generation != self.generation
+        {
+            return ShellReadinessAction::None;
+        }
+        self.app_ready = true;
+        if self.nav_succeeded && !self.ready {
+            self.ready = true;
+            return ShellReadinessAction::FlushPending;
+        }
+        ShellReadinessAction::None
+    }
+
+    pub fn on_tick(&mut self, now: std::time::Instant) -> ShellReadinessAction {
+        if self.ready || self.fallback.is_some() {
+            return ShellReadinessAction::None;
+        }
+        if now.saturating_duration_since(self.started_at) >= NUI_SHELL_READY_TIMEOUT {
+            return self.fail_attempt(ShellFailureReason::ReadyTimeout, now);
+        }
+        ShellReadinessAction::None
+    }
+
+    pub fn on_process_failed(&mut self, now: std::time::Instant) -> ShellReadinessAction {
+        if self.fallback.is_some() {
+            return ShellReadinessAction::None;
+        }
+        self.fail_attempt(ShellFailureReason::ProcessFailed, now)
+    }
+}
+
+fn estimate_host_cmd_bytes(cmd: &NuiHostCmd) -> usize {
+    match cmd {
+        NuiHostCmd::MountFrame { resource, url, .. } => 64 + resource.len() + url.len(),
+        NuiHostCmd::UnmountFrame { resource } => 32 + resource.len(),
+        NuiHostCmd::ReloadFrame { resource, .. } => 40 + resource.len(),
+        NuiHostCmd::SetFrameHidden { resource, .. } => 36 + resource.len(),
+        NuiHostCmd::PostResourceMessage { resource, json } => 48 + resource.len() + json.len(),
+        NuiHostCmd::CallbackReply {
+            resource,
+            payload_json,
+            ..
+        } => 64 + resource.len() + payload_json.len(),
+        NuiHostCmd::SetFocus { focus_owner, .. } => {
+            40 + focus_owner.as_deref().map_or(0, str::len)
+        }
+        NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => 16,
+    }
+}
+
+fn is_replaceable_visual_cmd(cmd: &NuiHostCmd) -> bool {
+    matches!(cmd, NuiHostCmd::PostResourceMessage { .. })
+}
+
+fn visual_message_coalesce_key(cmd: &NuiHostCmd) -> Option<(&str, String)> {
+    let NuiHostCmd::PostResourceMessage { resource, json } = cmd else {
+        return None;
+    };
+    if let Some(ty) = extract_json_string_field(json, "type")
+        && !ty.is_empty()
+    {
+        return Some((resource.as_str(), format!("type:{ty}")));
+    }
+    if let Some(act) = extract_json_string_field(json, "action")
+        && !act.is_empty()
+    {
+        return Some((resource.as_str(), format!("action:{act}")));
+    }
+    None
+}
+
+/// Bounded, byte-accounted, coalescing outbound NUI command queue (U11).
+#[derive(Clone, Debug, Default)]
+pub struct BoundedNuiCommandQueue {
+    items: std::collections::VecDeque<NuiHostCmd>,
+    queued_bytes: usize,
+    high_water_cmds: usize,
+    high_water_bytes: usize,
+    coalesced_count: u64,
+    dropped_overload_count: u64,
+}
+
+impl BoundedNuiCommandQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    pub fn high_water_cmds(&self) -> usize {
+        self.high_water_cmds
+    }
+
+    pub fn high_water_bytes(&self) -> usize {
+        self.high_water_bytes
+    }
+
+    pub fn coalesced_count(&self) -> u64 {
+        self.coalesced_count
+    }
+
+    pub fn dropped_overload_count(&self) -> u64 {
+        self.dropped_overload_count
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        if let Some(removed) = self.items.remove(idx) {
+            self.queued_bytes = self
+                .queued_bytes
+                .saturating_sub(estimate_host_cmd_bytes(&removed));
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<NuiHostCmd> {
+        let cmd = self.items.pop_front()?;
+        self.queued_bytes = self
+            .queued_bytes
+            .saturating_sub(estimate_host_cmd_bytes(&cmd));
+        Some(cmd)
+    }
+
+    fn push_front_unchecked(&mut self, cmd: NuiHostCmd) {
+        self.queued_bytes = self.queued_bytes.saturating_add(estimate_host_cmd_bytes(&cmd));
+        self.items.push_front(cmd);
+    }
+
+    pub fn push(&mut self, cmd: NuiHostCmd) {
+        match &cmd {
+            NuiHostCmd::Resize { .. } => {
+                if let Some(idx) = self
+                    .items
+                    .iter()
+                    .rposition(|c| matches!(c, NuiHostCmd::Resize { .. }))
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::SetFocus { .. } => {
+                if let Some(idx) = self
+                    .items
+                    .iter()
+                    .rposition(|c| matches!(c, NuiHostCmd::SetFocus { .. }))
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::SetFrameHidden { resource, .. } => {
+                let target = resource.as_str();
+                if let Some(idx) = self.items.iter().rposition(|c| {
+                    matches!(c, NuiHostCmd::SetFrameHidden { resource: r, .. } if r == target)
+                }) {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::UnmountFrame { resource } => {
+                // Stopping/unmounting a resource immediately purges obsolete queued updates &
+                // mount/reload commands for that resource while preserving CallbackReply & UnmountFrame.
+                let target = resource.as_str();
+                let mut i = 0;
+                while i < self.items.len() {
+                    let drop_item = match &self.items[i] {
+                        NuiHostCmd::PostResourceMessage { resource: r, .. }
+                        | NuiHostCmd::MountFrame { resource: r, .. }
+                        | NuiHostCmd::ReloadFrame { resource: r, .. }
+                        | NuiHostCmd::SetFrameHidden { resource: r, .. } => r == target,
+                        _ => false,
+                    };
+                    if drop_item {
+                        self.remove_at(i);
+                        self.coalesced_count = self.coalesced_count.saturating_add(1);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            NuiHostCmd::PostResourceMessage { .. } => {
+                if let Some((res, key)) = visual_message_coalesce_key(&cmd)
+                    && let Some(idx) = self.items.iter().rposition(|c| {
+                        visual_message_coalesce_key(c)
+                            .is_some_and(|(r, k)| r == res && k == key)
+                    })
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+
+        let cmd_bytes = estimate_host_cmd_bytes(&cmd);
+        let replaceable = is_replaceable_visual_cmd(&cmd);
+
+        // Enforce count and byte caps by evicting ONLY replaceable visual updates, never lifecycle
+        // commands (Mount/Unmount/Reload/SetFocus/Resize/Shutdown) or CallbackReply!
+        while self.items.len() >= MAX_PENDING_NUI_CMDS
+            || self.queued_bytes.saturating_add(cmd_bytes) > MAX_PENDING_NUI_BYTES
+        {
+            if let Some(evict_idx) = self.items.iter().position(is_replaceable_visual_cmd) {
+                self.remove_at(evict_idx);
+                self.dropped_overload_count = self.dropped_overload_count.saturating_add(1);
+            } else {
+                if replaceable {
+                    self.dropped_overload_count = self.dropped_overload_count.saturating_add(1);
+                    return;
+                }
+                break;
+            }
+        }
+
+        self.queued_bytes = self.queued_bytes.saturating_add(cmd_bytes);
+        self.items.push_back(cmd);
+        self.high_water_cmds = self.high_water_cmds.max(self.items.len());
+        self.high_water_bytes = self.high_water_bytes.max(self.queued_bytes);
+    }
+
+    pub fn drain_slice(&mut self, max_cmds: usize, max_bytes: usize) -> Vec<NuiHostCmd> {
+        let limit_cmds = max_cmds.max(1);
+        let limit_bytes = max_bytes.max(1);
+        let mut out = Vec::with_capacity(self.items.len().min(limit_cmds));
+        let mut drained_bytes = 0usize;
+        while out.len() < limit_cmds {
+            let Some(front) = self.items.front() else {
+                break;
+            };
+            let next_bytes = estimate_host_cmd_bytes(front);
+            if !out.is_empty() && drained_bytes.saturating_add(next_bytes) > limit_bytes {
+                break;
+            }
+            if let Some(cmd) = self.pop_front() {
+                drained_bytes = drained_bytes.saturating_add(next_bytes);
+                out.push(cmd);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod u10_u11_tests {
+    use std::time::{Duration, Instant};
+
+    use americasm_resources::NuiLayer;
+
+    use super::{
+        BoundedNuiCommandQueue, MAX_DRAIN_BYTES_PER_SLICE, MAX_DRAIN_CMDS_PER_SLICE,
+        MAX_PENDING_NUI_BYTES, MAX_PENDING_NUI_CMDS, NUI_SHELL_PROTOCOL_VERSION,
+        NUI_SHELL_READY_TIMEOUT, NuiCallbackRequest, NuiHostCmd, ShellFailureReason,
+        ShellReadinessAction, ShellReadinessGate, ShellReadyAck, parse_shell_ready_message,
+    };
+    use crate::host::HOST_SHELL_JS;
+    use crate::security::VIRTUAL_HOST_ORIGIN;
+
+    #[test]
+    fn u10_host_shell_js_emits_versioned_positive_app_ready_ack() {
+        assert!(
+            HOST_SHELL_JS.contains("__nuiShellReady"),
+            "HOST_SHELL_JS must post a positive __nuiShellReady acknowledgement"
+        );
+        assert!(
+            HOST_SHELL_JS.contains("SHELL_PROTOCOL_VERSION") || HOST_SHELL_JS.contains("version"),
+            "HOST_SHELL_JS ready ack must be versioned"
+        );
+        assert!(
+            HOST_SHELL_JS.contains("generation"),
+            "HOST_SHELL_JS ready ack must carry the shell generation"
+        );
+        let parsed = parse_shell_ready_message(
+            VIRTUAL_HOST_ORIGIN,
+            r#"{"__nuiShellReady":true,"version":1,"generation":2}"#,
+        )
+        .expect("valid shell ready ack");
+        assert_eq!(
+            parsed,
+            ShellReadyAck {
+                version: NUI_SHELL_PROTOCOL_VERSION,
+                generation: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn u10_navigation_completed_alone_never_marks_shell_ready() {
+        let t0 = Instant::now();
+        let mut gate = ShellReadinessGate::new(t0);
+        // NavigationCompleted(success=true) alone must NOT flush pending mounts before app ack!
+        assert_eq!(
+            gate.on_navigation_completed(true, t0 + Duration::from_millis(50)),
+            ShellReadinessAction::None
+        );
+        assert!(!gate.is_ready());
+
+        // Stale or wrong-version ack is rejected.
+        assert_eq!(
+            gate.on_app_ready_ack(ShellReadyAck {
+                version: 99,
+                generation: 1
+            }),
+            ShellReadinessAction::None
+        );
+        assert_eq!(
+            gate.on_app_ready_ack(ShellReadyAck {
+                version: NUI_SHELL_PROTOCOL_VERSION,
+                generation: 2
+            }),
+            ShellReadinessAction::None
+        );
+        assert!(!gate.is_ready());
+
+        // Matching positive ack completes readiness and flushes queued commands.
+        assert_eq!(
+            gate.on_app_ready_ack(ShellReadyAck {
+                version: NUI_SHELL_PROTOCOL_VERSION,
+                generation: 1
+            }),
+            ShellReadinessAction::FlushPending
+        );
+        assert!(gate.is_ready());
+    }
+
+    #[test]
+    fn u10_failed_nav_timeout_and_process_crash_release_focus_retry_and_fallback() {
+        let t0 = Instant::now();
+        let mut gate = ShellReadinessGate::new(t0);
+        // 1. Initial navigation fails -> relinquish focus & retry with generation 2.
+        assert_eq!(
+            gate.on_navigation_completed(false, t0 + Duration::from_millis(100)),
+            ShellReadinessAction::RetryNavigate {
+                next_generation: 2,
+                release_focus: true,
+            }
+        );
+        assert!(!gate.is_ready());
+        assert_eq!(gate.generation(), 2);
+
+        // 2. Generation 2 navigates OK, but script delays past timeout -> relinquish focus & retry gen 3.
+        let t_nav2 = t0 + Duration::from_millis(200);
+        assert_eq!(
+            gate.on_navigation_completed(true, t_nav2),
+            ShellReadinessAction::None
+        );
+        assert_eq!(
+            gate.on_tick(t0 + Duration::from_millis(100) + NUI_SHELL_READY_TIMEOUT),
+            ShellReadinessAction::RetryNavigate {
+                next_generation: 3,
+                release_focus: true,
+            }
+        );
+        assert_eq!(gate.generation(), 3);
+
+        // 3. Generation 3 succeeds & acks, then web process crashes -> fallback (retries exhausted) + focus release.
+        let t_ok3 = t0 + Duration::from_secs(6);
+        assert_eq!(gate.on_navigation_completed(true, t_ok3), ShellReadinessAction::None);
+        assert_eq!(
+            gate.on_app_ready_ack(ShellReadyAck {
+                version: NUI_SHELL_PROTOCOL_VERSION,
+                generation: 3
+            }),
+            ShellReadinessAction::FlushPending
+        );
+        assert!(gate.is_ready());
+
+        assert_eq!(
+            gate.on_process_failed(t_ok3 + Duration::from_secs(1)),
+            ShellReadinessAction::EnterFallback {
+                release_focus: true,
+                reason: ShellFailureReason::ProcessFailed,
+            }
+        );
+        assert!(!gate.is_ready());
+        assert!(gate.is_fallback());
+    }
+
+    #[test]
+    fn u11_host_shell_js_bounds_pre_ready_queue_bytes_coalesces_and_preserves_replies() {
+        assert!(
+            HOST_SHELL_JS.contains("MAX_FRAME_QUEUE_BYTES"),
+            "HOST_SHELL_JS must enforce a per-frame pre-ready byte cap"
+        );
+        assert!(
+            HOST_SHELL_JS.contains("__nuiReply"),
+            "HOST_SHELL_JS must preserve __nuiReply entries during queue eviction/coalescing"
+        );
+    }
+
+    #[test]
+    fn u11_bounded_queue_caps_1000_updates_coalesces_preserves_lifecycle_and_purges_unmount() {
+        let mut q = BoundedNuiCommandQueue::new();
+        q.push(NuiHostCmd::MountFrame {
+            resource: "hud".to_owned(),
+            url: "https://americasm-nui.local/hud/index.html".to_owned(),
+            layer: NuiLayer::Hud,
+            z_index: 100,
+        });
+        q.push(NuiHostCmd::CallbackReply {
+            resource: "hud".to_owned(),
+            req_id: 7,
+            ok: true,
+            payload_json: r#"{"ok":true}"#.to_owned(),
+        });
+        // Flood 1,000 visual updates (mix of same-type coalescable & distinct large payloads).
+        let pad = "x".repeat(4096);
+        for i in 0..1000 {
+            let json = if i % 2 == 0 {
+                format!(r#"{{"type":"hud:speed","speed":{i},"pad":"{pad}"}}"#)
+            } else {
+                format!(r#"{{"type":"hud:tick_{i}","pad":"{pad}"}}"#)
+            };
+            q.push(NuiHostCmd::PostResourceMessage {
+                resource: "hud".to_owned(),
+                json,
+            });
+        }
+        assert!(
+            q.high_water_cmds() <= MAX_PENDING_NUI_CMDS,
+            "queue exceeded MAX_PENDING_NUI_CMDS: {}",
+            q.high_water_cmds()
+        );
+        assert!(
+            q.high_water_bytes() <= MAX_PENDING_NUI_BYTES,
+            "queue exceeded MAX_PENDING_NUI_BYTES: {}",
+            q.high_water_bytes()
+        );
+        assert!(q.coalesced_count() >= 400, "expected same-type visual updates to coalesce");
+
+        // Stop the resource: UnmountFrame must purge stale hud PostResourceMessages and survive!
+        q.push(NuiHostCmd::UnmountFrame {
+            resource: "hud".to_owned(),
+        });
+        q.push(NuiHostCmd::SetFocus {
+            has_focus: false,
+            has_cursor: false,
+            keep_input: false,
+            focus_owner: None,
+        });
+
+        let drained = q.drain_slice(MAX_DRAIN_CMDS_PER_SLICE, MAX_DRAIN_BYTES_PER_SLICE);
+        assert!(
+            drained
+                .iter()
+                .any(|c| matches!(c, NuiHostCmd::UnmountFrame { resource } if resource == "hud")),
+            "UnmountFrame lifecycle command must never be evicted"
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|c| matches!(c, NuiHostCmd::CallbackReply { req_id: 7, .. })),
+            "CallbackReply must never be evicted by visual update floods"
+        );
+        assert!(
+            !drained
+                .iter()
+                .any(|c| matches!(c, NuiHostCmd::PostResourceMessage { resource, .. } if resource == "hud")),
+            "UnmountFrame must purge obsolete queued updates for the stopped resource"
+        );
+    }
+
+    #[test]
+    fn u11_slice_drain_bounds_commands_and_bytes_per_frame() {
+        let mut q = BoundedNuiCommandQueue::new();
+        let pad = "a".repeat(8192);
+        for i in 0..100 {
+            q.push(NuiHostCmd::PostResourceMessage {
+                resource: "chat".to_owned(),
+                json: format!(r#"{{"type":"msg_{i}","body":"{pad}"}}"#),
+            });
+        }
+        let first_slice = q.drain_slice(MAX_DRAIN_CMDS_PER_SLICE, MAX_DRAIN_BYTES_PER_SLICE);
+        assert!(first_slice.len() <= MAX_DRAIN_CMDS_PER_SLICE);
+        assert!(
+            !q.is_empty(),
+            "drain_slice must yield remaining commands once per-frame byte/count budget is reached"
+        );
+    }
+
+    #[test]
+    fn u11_unregister_resource_purges_queued_messages_and_cancels_pending_callbacks() {
+        let mut mgr = crate::NuiManager::new_headless();
+        mgr.mount_frame(
+            "menu",
+            "https://americasm-nui.local/menu/index.html",
+            NuiLayer::Modal,
+        )
+        .expect("mount");
+        mgr.set_nui_focus_for("menu", true, true);
+        mgr.send_nui_message_to("menu", r#"{"type":"tick","n":1}"#)
+            .expect("send menu");
+        mgr.send_nui_message_to("other", r#"{"type":"keep"}"#)
+            .expect("send other");
+        mgr.enqueue_inbound_callback(NuiCallbackRequest {
+            resource: "menu".to_owned(),
+            callback: "submit".to_owned(),
+            req_id: 42,
+            payload_json: "{}".to_owned(),
+        })
+        .expect("enqueue cb");
+
+        let released = mgr.unregister_resource("menu");
+        assert!(released);
+        assert!(!mgr.focus().has_focus);
+        let rem_msgs = mgr.drain_outbound_resource_messages();
+        assert!(
+            !rem_msgs.iter().any(|(r, _)| r == "menu"),
+            "unregister_resource must purge queued outbound messages for stopped resource"
+        );
+        assert!(rem_msgs.iter().any(|(r, _)| r == "other"));
+        let rem_cbs = mgr.drain_inbound_callbacks(16);
+        assert!(
+            !rem_cbs.iter().any(|c| c.resource == "menu"),
+            "unregister_resource must drop/cancel pending inbound callbacks for stopped resource"
+        );
     }
 }

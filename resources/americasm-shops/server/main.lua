@@ -194,13 +194,103 @@ local function refundAuthoritativeCash(playerId, totalCost, account)
     return false, "refund failed"
 end
 
--- Styling (clothing/barber) purchases are only charged once the server has applied the
--- change: the order waits for the replicated `character:appearance` bag to change, the money
--- is taken at that point, and the success event follows the charge. Nothing is held, so a
--- timeout, a disconnect or a restart simply drops the order with no charge to undo.
+local function resolvePlayerCta(pid)
+    if type(GetPlayerIdentifier) == "function" then
+        local ok, id = pcall(GetPlayerIdentifier, pid)
+        if ok and type(id) == "string" and id ~= "" then
+            return id
+        end
+    end
+    return "pid:" .. tostring(pid)
+end
+
+local pendingRefundsByKey = {} -- [ownerKey] = { txId, account, amount, itemId, reason }
+local nextShopTxSeq = 0
+
+local function pendingRefundKvpKey(ownerKey)
+    return "shops_pending_refund:" .. tostring(ownerKey)
+end
+
+local function encodePendingRefund(entry)
+    return table.concat({
+        tostring(entry.txId),
+        tostring(entry.account),
+        tostring(math.floor(tonumber(entry.amount) or 0)),
+        tostring(entry.itemId),
+    }, "|")
+end
+
+local function decodePendingRefund(raw)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local txId, account, amtStr, itemId = string.match(raw, "^([^|]+)|([^|]+)|(%d+)|([^|]+)$")
+    local amount = tonumber(amtStr)
+    if not txId or not account or not amount or amount <= 0 or not itemId then
+        return nil
+    end
+    return {
+        txId = txId,
+        account = account,
+        amount = math.floor(amount),
+        itemId = itemId,
+    }
+end
+
+local function savePendingRefund(ownerKey, entry)
+    pendingRefundsByKey[ownerKey] = entry
+    if type(SetResourceKvp) == "function" then
+        pcall(SetResourceKvp, pendingRefundKvpKey(ownerKey), encodePendingRefund(entry))
+    end
+end
+
+local function loadPendingRefund(ownerKey)
+    if pendingRefundsByKey[ownerKey] ~= nil then
+        return pendingRefundsByKey[ownerKey]
+    end
+    if type(GetResourceKvpString) == "function" then
+        local ok, raw = pcall(GetResourceKvpString, pendingRefundKvpKey(ownerKey))
+        if ok and type(raw) == "string" and raw ~= "" then
+            local decoded = decodePendingRefund(raw)
+            if decoded ~= nil then
+                pendingRefundsByKey[ownerKey] = decoded
+                return decoded
+            end
+        end
+    end
+    return nil
+end
+
+local function clearPendingRefund(ownerKey)
+    pendingRefundsByKey[ownerKey] = nil
+    if type(DeleteResourceKvp) == "function" then
+        pcall(DeleteResourceKvp, pendingRefundKvpKey(ownerKey))
+    elseif type(SetResourceKvp) == "function" then
+        pcall(SetResourceKvp, pendingRefundKvpKey(ownerKey), "")
+    end
+end
+
+local function reconcilePendingRefund(pid)
+    local ownerKey = resolvePlayerCta(pid)
+    local entry = loadPendingRefund(ownerKey)
+    if entry == nil then
+        return true, "none"
+    end
+    local ok = refundAuthoritativeCash(pid, entry.amount, entry.account)
+    if ok then
+        clearPendingRefund(ownerKey)
+        return true, "refunded"
+    end
+    return false, "refund_pending"
+end
+
+-- Styling (clothing/barber) purchases are correlated by orderId, owner identity, shop zone,
+-- and exact appearance baseline/acknowledgement. Nothing is debited until the intended change
+-- is acknowledged once; disconnect, timeout, or unrelated changes cancel without charging.
 local STYLING_CONFIRM_TIMEOUT_MS = 15000
 local STYLING_POLL_MS = 500
 local pendingStyling = {} -- [playerId] = order
+local nextStylingOrderSeq = 0
 
 local function isStylingKind(kind)
     return kind == "clothing" or kind == "barber"
@@ -208,6 +298,19 @@ end
 
 local function appearanceOf(pid)
     return GetStateBag("player:" .. tostring(pid), "character:appearance")
+end
+
+local function appearanceMatchesSlot(baseline, current, slot)
+    if current == baseline then
+        return false
+    end
+    if type(slot) ~= "string" or slot == "" then
+        return true
+    end
+    if type(current) == "string" and string.find(current, "slot=", 1, true) ~= nil then
+        return string.find(current, "slot=" .. slot, 1, true) ~= nil
+    end
+    return true
 end
 
 local function recordPurchase(entry)
@@ -219,13 +322,31 @@ local function recordPurchase(entry)
 end
 
 local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
-    if pendingStyling[pid] ~= order then
-        return
+    if pendingStyling[pid] ~= order or order.committed then
+        return false
     end
+    order.committed = true
     pendingStyling[pid] = nil
+    local bagKey = "player:" .. tostring(pid)
+    local paidToken = GetStateBag(bagKey, "shop:styling_paid")
+    -- Always revoke the single-use server-only styling authorization/settlement token.
+    SetStateBag(bagKey, "shop:styling_paid", nil, false)
     local failure = reason
     if applied then
-        local debited, remainingOrErr, paidFrom = debitAuthoritativeCash(pid, order.price)
+        if resolvePlayerCta(pid) ~= order.ownerCtaId then
+            return false
+        end
+        local debited, remainingOrErr, paidFrom
+        -- If Rust `ShopAppearance` already debited funds atomically when persisting the new look,
+        -- record the receipt without double-charging (`SEC-HIGH-02`).
+        if type(paidToken) == "string" and string.sub(paidToken, 1, 8) == "settled:" then
+            local sAcct, sRem = string.match(paidToken, "^settled:([^:]+):([^:]+):")
+            debited = true
+            paidFrom = sAcct or "cash"
+            remainingOrErr = tonumber(sRem) or 0
+        else
+            debited, remainingOrErr, paidFrom = debitAuthoritativeCash(pid, order.price)
+        end
         if debited then
             recordPurchase({
                 playerId = pid,
@@ -243,6 +364,7 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
             )
             TriggerClientEvent("cta:shops:purchaseResult", pid, {
                 ok = true,
+                order_id = order.orderId,
                 item_id = order.item.id,
                 label = order.item.label,
                 kind = order.item.kind,
@@ -253,25 +375,65 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
                 cash_remaining = remainingOrErr,
                 paid_from = paidFrom,
             })
-            return
+            return true
         end
         failure = string.format("Payment declined ($%d): %s", order.price, tostring(remainingOrErr))
         print("[americasm-shops] styling change applied but payment declined player=" .. tostring(pid) .. " item=" .. order.item.id .. ": " .. tostring(remainingOrErr))
+        -- P0 free-styling race guard: revert appearance back to pre-order baseline if debit failed.
+        if order.baseline ~= nil then
+            SetStateBag("player:" .. tostring(pid), "character:appearance", order.baseline, true)
+        end
     end
     if notifyPlayer then
         TriggerClientEvent("cta:shops:purchaseResult", pid, {
             ok = false,
+            order_id = order.orderId,
             item_id = order.item.id,
             error = tostring(failure) .. "; you were not charged.",
         })
     end
+    return false
+end
+
+local function confirmStylingOrder(pid, orderId, appliedSlot)
+    local order = pendingStyling[pid]
+    if order == nil or order.committed then
+        return false, "no matching pending styling order"
+    end
+    if tostring(orderId or "") ~= order.orderId then
+        return false, "styling order id mismatch"
+    end
+    if resolvePlayerCta(pid) ~= order.ownerCtaId then
+        finishStylingOrder(pid, order, false, "player session changed", false)
+        return false, "player session changed"
+    end
+    if appliedSlot ~= nil and order.item.slot ~= nil and tostring(appliedSlot) ~= tostring(order.item.slot) then
+        return false, "styling slot mismatch"
+    end
+    local zone = findNearbyShopForPlayer(pid, order.item.kind)
+    if zone == nil or zone.id ~= order.zoneId then
+        finishStylingOrder(pid, order, false, "left shop zone before styling confirmation", true)
+        return false, "left shop zone before styling confirmation"
+    end
+    local ok = finishStylingOrder(pid, order, true, nil, true)
+    return ok, ok and "confirmed" or "payment declined"
 end
 
 local function pollStylingOrder(pid, order)
-    if pendingStyling[pid] ~= order then
+    if pendingStyling[pid] ~= order or order.committed then
         return
     end
-    if appearanceOf(pid) ~= order.baseline then
+    if resolvePlayerCta(pid) ~= order.ownerCtaId then
+        finishStylingOrder(pid, order, false, "player session changed", false)
+        return
+    end
+    local zone = findNearbyShopForPlayer(pid, order.item.kind)
+    if zone == nil or zone.id ~= order.zoneId then
+        finishStylingOrder(pid, order, false, "left shop zone before styling completed", true)
+        return
+    end
+    local curAppearance = appearanceOf(pid)
+    if appearanceMatchesSlot(order.baseline, curAppearance, order.item.slot) then
         finishStylingOrder(pid, order, true, nil, true)
         return
     end
@@ -341,22 +503,41 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
+    -- Reconcile any prior pending refund before starting a new purchase.
+    local reconOk, reconStatus = reconcilePendingRefund(pid)
+    if not reconOk then
+        return false, "Previous shop refund is still pending (" .. tostring(reconStatus) .. "); try again shortly."
+    end
+
     if styling then
-        -- Charged later, when the server has applied the change; only check the funds now.
+        -- Charged once when the intended orderId/change is confirmed (D04), while issuing a
+        -- single-use server-only State Bag token checked & consumed by Rust `ShopAppearance`
+        -- (closing raw-packet and mid-window free-styling bypasses — `SEC-HIGH-02`).
         if not playerCanAfford(pid, totalCost) then
             return false, string.format("Payment declined ($%d): insufficient funds", totalCost)
         end
+        nextStylingOrderSeq = nextStylingOrderSeq + 1
         local order = {
+            orderId = string.format("style:%d:%d", pid, nextStylingOrderSeq),
+            ownerCtaId = resolvePlayerCta(pid),
             item = item,
             zoneId = zone.id,
             price = totalCost,
             baseline = appearanceOf(pid),
             waitedMs = 0,
+            committed = false,
         }
         pendingStyling[pid] = order
+        SetStateBag(
+            "player:" .. tostring(pid),
+            "shop:styling_paid",
+            tostring(zone.id) .. ":" .. tostring(item.kind) .. ":" .. tostring(totalCost),
+            false
+        )
         TriggerClientEvent("cta:shops:purchaseResult", pid, {
             ok = true,
             pending = true,
+            order_id = order.orderId,
             item_id = item.id,
             label = item.label,
             kind = item.kind,
@@ -368,7 +549,7 @@ local function processPurchase(playerId, itemId, rawQty)
         SetTimeout(STYLING_POLL_MS, function()
             pollStylingOrder(pid, order)
         end)
-        return true, string.format("Order for %s placed ($%d); you are charged when the change is applied.", item.label, totalCost)
+        return true, string.format("Order %s for %s placed ($%d); you are charged when the change is applied.", order.orderId, item.label, totalCost)
     end
 
     -- 4. Authoritatively debit player cash via native economy bridge or americasm-economy.
@@ -377,26 +558,45 @@ local function processPurchase(playerId, itemId, rawQty)
         return false, string.format("Payment declined ($%d): %s", totalCost, tostring(remainingOrErr))
     end
 
-    -- 5. Grant inventory item when applicable; refund debit on inventory failure.
+    local function compensateFailedGrant(prefix)
+        local ownerKey = resolvePlayerCta(pid)
+        nextShopTxSeq = nextShopTxSeq + 1
+        local entry = {
+            txId = string.format("stx_%d_%d", pid, nextShopTxSeq),
+            account = paidFrom or "cash",
+            amount = totalCost,
+            itemId = item.id,
+        }
+        savePendingRefund(ownerKey, entry)
+        if refundAuthoritativeCash(pid, totalCost, paidFrom) then
+            clearPendingRefund(ownerKey)
+            return false, prefix .. "; payment refunded."
+        end
+        return false, prefix .. "; refund pending (tx " .. entry.txId .. "), will retry automatically."
+    end
+
+    -- 5. Grant inventory item when applicable; persist & verify compensation on failure (D05).
     if invItemId ~= nil then
         local okInv, invRes = pcall(function()
             return exports["americasm-inventory"]:AddItem(pid, invItemId, qty)
         end)
         if not okInv or type(invRes) ~= "table" or not invRes.ok then
-            refundAuthoritativeCash(pid, totalCost, paidFrom)
             local invErr = (type(invRes) == "table" and invRes.error)
                 or (not okInv and tostring(invRes))
                 or "inventory grant failed"
-            return false, "Inventory rejected item (" .. tostring(invErr) .. "); payment refunded."
+            return compensateFailedGrant("Inventory rejected item (" .. tostring(invErr) .. ")")
         end
     end
 
-    -- 5b. Grant authoritative weapon loadout if weaponHash is configured; refund on failure.
-    if item.kind == "weapon" and item.weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
+    -- 5b. Grant authoritative weapon loadout if weaponHash is configured; fail closed & refund if
+    --     the weapon grant native is unavailable or fails (`SEC-MED-08`).
+    if item.kind == "weapon" and item.weaponHash ~= nil then
+        if type(GivePlayerWeapon) ~= "function" then
+            return compensateFailedGrant("Weapon grant service unavailable")
+        end
         local okWep, wepRes = pcall(GivePlayerWeapon, pid, item.weaponHash, 60 * qty)
         if not okWep or wepRes == false then
-            refundAuthoritativeCash(pid, totalCost, paidFrom)
-            return false, "Weapon grant failed; payment refunded."
+            return compensateFailedGrant("Weapon grant failed")
         end
     end
 
@@ -430,7 +630,7 @@ end
 
 RegisterNetEvent("cta:shops:open", function()
     local src = source
-    if not src or src <= 0 then
+    if not src or src <= 0 or not lib.throttle("shops:open", src, 5, 2) then
         return
     end
     local zone, err = findNearbyShopForPlayer(src, nil)
@@ -505,11 +705,56 @@ RegisterCommand("buy", function(src, args)
     TriggerClientEvent("cta:ui:chatMessage", src, "Shops", (ok and "[OK] " or "[DENIED] ") .. tostring(msg))
 end, false)
 
+RegisterNetEvent("cta:shops:confirmStyling", function(orderId, appliedSlot)
+    local pid = parsePlayerId(source)
+    if pid ~= nil then
+        confirmStylingOrder(pid, orderId, appliedSlot)
+    end
+end)
+
+AddEventHandler("playerJoining", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        reconcilePendingRefund(pid)
+    end
+end)
+
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
-        pendingStyling[pid] = nil
+        local order = pendingStyling[pid]
+        if order ~= nil then
+            finishStylingOrder(pid, order, false, "player disconnected before styling completed", false)
+        else
+            SetStateBag("player:" .. tostring(pid), "shop:styling_paid", nil, false)
+        end
     end
+end)
+
+exports("ConfirmStylingOrder", function(playerId, orderId, appliedSlot)
+    local pid = parsePlayerId(playerId)
+    if pid == nil then
+        return { ok = false, error = "invalid player" }
+    end
+    local ok, msg = confirmStylingOrder(pid, orderId, appliedSlot)
+    return { ok = ok, message = msg }
+end)
+
+exports("ReconcilePendingRefunds", function(playerId)
+    local pid = parsePlayerId(playerId)
+    if pid == nil then
+        return { ok = false, status = "invalid player" }
+    end
+    local ok, status = reconcilePendingRefund(pid)
+    return { ok = ok, status = status }
+end)
+
+exports("GetPendingRefunds", function(playerId)
+    local pid = parsePlayerId(playerId)
+    if pid == nil then
+        return nil
+    end
+    return loadPendingRefund(resolvePlayerCta(pid))
 end)
 
 exports("findNearbyShop", function(playerId, requiredKind)
@@ -542,6 +787,9 @@ AddEventHandler("onResourceStart", function(resName)
                 return getAllZones()
             end)
             lib.callback.register("americasm:shops:buy", function(src, itemId, qty)
+                if src and src > 0 and not lib.throttle("shops:buy", src, 5, 2) then
+                    return { ok = false, message = "Slow down." }
+                end
                 local ok, msg = processPurchase(src, itemId, qty)
                 return { ok = ok, message = msg }
             end)

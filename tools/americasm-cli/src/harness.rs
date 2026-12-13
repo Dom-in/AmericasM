@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{EventTarget, PlayerId};
-use americasm_resources::{ResourceBundle, ResourceManifest, resolve_start_order};
+use americasm_resources::{
+    ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceManifest,
+    detect_conflicts_in_dirs, resolve_start_order,
+};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
@@ -41,6 +44,7 @@ pub struct TestRunReport {
     pub server_leaked_handles: usize,
     pub client_leaked_handles: usize,
     pub quarantined_resources: Vec<String>,
+    pub conflict_report: ConflictReport,
 }
 
 /// In-memory SQLite [`DbBridge`] enforcing strict `validate_resource_sql` isolation.
@@ -105,6 +109,46 @@ impl DbBridge for MemorySqliteBridge {
             .map_err(|e| e.to_string())?;
         let id = if changed == 0 { 0 } else { conn.last_insert_rowid() };
         Ok((changed as u64, id))
+    }
+
+    fn execute_transaction(
+        &self,
+        resource: &str,
+        steps: Vec<(String, Vec<DbValue>, bool)>,
+    ) -> Result<Vec<(u64, i64)>, String> {
+        for (sql, params, is_query) in &steps {
+            validate_resource_sql(resource, sql, params.len(), *is_query)?;
+        }
+        let mut conn = self.conn.lock().expect("sqlite lock");
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(steps.len());
+        for (sql, params, is_query) in steps {
+            let sql_params: Vec<rusqlite::types::Value> =
+                params.iter().map(db_to_sql_value).collect();
+            if is_query {
+                let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(sql_params))
+                    .map_err(|e| e.to_string())?;
+                let mut count = 0u64;
+                while rows.next().map_err(|e| e.to_string())?.is_some() {
+                    count += 1;
+                }
+                out.push((count, 0));
+            } else {
+                let changed = tx
+                    .execute(&sql, rusqlite::params_from_iter(sql_params))
+                    .map_err(|e| e.to_string())?;
+                let id = if changed == 0 {
+                    0
+                } else {
+                    tx.last_insert_rowid()
+                };
+                out.push((changed as u64, id));
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(out)
     }
 }
 fn db_to_sql_value(v: &DbValue) -> rusqlite::types::Value {
@@ -540,6 +584,26 @@ pub fn run_resource_tests(
     let load_order = resolve_start_order(&manifests, std::slice::from_ref(&target_name))
         .map_err(|e| format!("dependency resolution failed: {e}"))?;
 
+    // Static & manifest conflict preflight across the target resource and its dependency closure,
+    // using the full discovered pool for optional cross-resource export resolution.
+    let closure_dirs: Vec<PathBuf> = load_order
+        .iter()
+        .filter_map(|name| pool.get(name).map(|b| b.root_dir.clone()))
+        .collect();
+    let pool_dirs: Vec<PathBuf> = pool.values().map(|b| b.root_dir.clone()).collect();
+    let conflict_report = detect_conflicts_in_dirs(
+        &closure_dirs,
+        &ConflictDetectorConfig {
+            extra_pool_dirs: pool_dirs,
+        },
+    )?;
+    if conflict_report.has_conflicts() {
+        return Err(format!(
+            "resource conflict preflight failed:\n{}",
+            conflict_report.format_human(false)
+        ));
+    }
+
     // Resolve static @<dep>/<path> imports in topological order.
     let mut loaded_bundles: BTreeMap<String, ResourceBundle> = BTreeMap::new();
     let mut ordered_bundles: Vec<ResourceBundle> = Vec::with_capacity(load_order.len());
@@ -673,6 +737,7 @@ pub fn run_resource_tests(
         server_leaked_handles: server_leaks,
         client_leaked_handles: client_leaks,
         quarantined_resources: quarantined,
+        conflict_report,
     })
 }
 
@@ -1055,5 +1120,343 @@ fn script_value_to_lua(lua: &Lua, v: &ScriptValue) -> mlua::Result<Value> {
             }
             Ok(Value::Table(tbl))
         }
+    }
+}
+
+#[cfg(test)]
+mod r08_client_tests {
+    use super::*;
+
+    fn stats_counts(v: &ScriptValue) -> (i64, i64) {
+        let ScriptValue::Map(m) = v else {
+            panic!("expected stats map, got {v:?}");
+        };
+        let p = match m.get("pending") {
+            Some(ScriptValue::Int(i)) => *i,
+            other => panic!("expected int pending, got {other:?}"),
+        };
+        let c = match m.get("completed") {
+            Some(ScriptValue::Int(i)) => *i,
+            other => panic!("expected int completed, got {other:?}"),
+        };
+        (p, c)
+    }
+
+    #[test]
+    fn r08_client_callbacks_bound_lost_pending_expire_to_zero_and_ignore_late_replies() {
+        let lib_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/americasm-lib");
+        let bundle = ResourceBundle::load_from_dir(&lib_dir).expect("load americasm-lib");
+        let host = InMemoryHostApi::new();
+        host.register_resource_capabilities(
+            bundle.name(),
+            bundle.manifest.resource.api_version,
+            bundle.manifest.capabilities,
+        );
+        let mut rt = LuaScriptRuntime::new(
+            ScriptSide::Client,
+            LuaSandboxConfig {
+                hard_budget_us: 250_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        rt.load_resource(&bundle, &host).expect("load client lib");
+
+        // 1. Trigger 400 callbacks with zero server replies -> pending strictly capped at 256.
+        let mut last_lost_id = 0i64;
+        for i in 0..400 {
+            let id = rt
+                .call_export(
+                    "americasm-lib",
+                    "TriggerCallback",
+                    vec![ScriptValue::Str("test:lost".to_owned()), ScriptValue::Int(i)],
+                    &host,
+                )
+                .unwrap();
+            if let ScriptValue::Int(n) = id {
+                last_lost_id = n;
+            }
+        }
+        let _ = host.drain_outbound_events();
+        let (pending, completed) = stats_counts(
+            &rt.call_export("americasm-lib", "GetCallbackStats", vec![], &host)
+                .unwrap(),
+        );
+        assert_eq!(pending, 256, "pendingCallbacks must cap at 256");
+        assert_eq!(completed, 0);
+
+        // 2. Advance ticks past 10s timeout -> pending returns to 0/0 baseline.
+        for _ in 0..25 {
+            rt.tick(500, &host).unwrap();
+        }
+        let (pending, completed) = stats_counts(
+            &rt.call_export("americasm-lib", "GetCallbackStats", vec![], &host)
+                .unwrap(),
+        );
+        assert_eq!((pending, completed), (0, 0), "expired pending must return to 0/0");
+
+        // 3. Trigger a fresh request, then send a late reply for the expired request -> ignored!
+        let fresh_id = match rt
+            .call_export(
+                "americasm-lib",
+                "TriggerCallback",
+                vec![ScriptValue::Str("test:fresh".to_owned())],
+                &host,
+            )
+            .unwrap()
+        {
+            ScriptValue::Int(n) => n,
+            other => panic!("expected int id, got {other:?}"),
+        };
+        assert!(fresh_id > last_lost_id);
+
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "cta:lib:callbackResponse".to_owned(),
+                source: Some(PlayerId(0)),
+                args: vec![
+                    ScriptValue::Int(last_lost_id),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Str("stale".to_owned()),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.call_export(
+                "americasm-lib",
+                "GetCallbackResult",
+                vec![ScriptValue::Int(last_lost_id)],
+                &host,
+            )
+            .unwrap(),
+            ScriptValue::Null,
+            "late reply for expired reqId must not resolve"
+        );
+        assert_eq!(
+            rt.call_export(
+                "americasm-lib",
+                "GetCallbackResult",
+                vec![ScriptValue::Int(fresh_id)],
+                &host,
+            )
+            .unwrap(),
+            ScriptValue::Null,
+            "old reply must never resolve newer pending request"
+        );
+
+        // 4. Full dual-VM Lua test suite inside resources/americasm-lib/tests/ passes cleanly.
+        let rep = run_resource_tests(&lib_dir, lib_dir.parent()).expect("americasm-lib tests");
+        assert_eq!(rep.test_files_executed, 1);
+        assert_eq!(rep.server_leaked_handles, 0);
+        assert_eq!(rep.client_leaked_handles, 0);
+    }
+
+    #[test]
+    fn r09_failed_migration_exposes_failed_state_never_fires_ready_and_retries_cleanly() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r09_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let mysql_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/americasm-mysql");
+        let mysql_bundle = ResourceBundle::load_from_dir(&mysql_src).expect("load americasm-mysql");
+
+        let app_dir = root.join("r09-app");
+        fs::create_dir_all(app_dir.join("server")).unwrap();
+        fs::write(
+            app_dir.join("resource.toml"),
+            r#"[resource]
+api_version = 2
+name = "r09-app"
+version = "1.0.0"
+dependencies = ["americasm-mysql"]
+
+[capabilities]
+db = true
+
+[imports]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+server = ["server/schema.lua", "server/main.lua"]
+"#,
+        )
+        .unwrap();
+
+        let write_schema = |second_sql: &str, second_hash: &str| {
+            fs::write(
+                app_dir.join("server/schema.lua"),
+                format!(
+                    r#"AmericasmMySqlSchema = {{
+  {{ file = "01_users.sql", hash = "h1", sql = "CREATE TABLE r09_users (id INT PRIMARY KEY);" }},
+  {{ file = "02_second.sql", hash = "{second_hash}", sql = "{second_sql}" }},
+  {{ file = "03_after.sql", hash = "h3", sql = "CREATE TABLE r09_after (id INT PRIMARY KEY);" }},
+}}
+"#
+                ),
+            )
+            .unwrap();
+        };
+
+        fs::write(
+            app_dir.join("server/main.lua"),
+            r#"
+local readyCount = 0
+local lateReadyCount = 0
+local awaitResult = nil
+
+MySQL.ready(function()
+  readyCount = readyCount + 1
+end)
+
+exports("RegisterLateReady", function()
+  MySQL.ready(function()
+    lateReadyCount = lateReadyCount + 1
+  end)
+end)
+
+exports("CheckAwait", function()
+  CreateThread(function()
+    local ok = MySQL.awaitConnection()
+    awaitResult = ok
+  end)
+end)
+
+exports("GetStatus", function()
+  local state = type(MySQL.getState) == "function" and MySQL.getState() or "missing"
+  local lastErr = type(MySQL.getLastError) == "function" and MySQL.getLastError() or nil
+  local afterOk = pcall(function()
+    MySQL.query.await("SELECT COUNT(*) FROM r09_after")
+  end)
+  return {
+    readyCount = readyCount,
+    lateReadyCount = lateReadyCount,
+    isReady = MySQL.isReady(),
+    state = state,
+    lastErr = lastErr,
+    awaitResult = awaitResult,
+    afterExists = afterOk,
+  }
+end)
+"#,
+        )
+        .unwrap();
+
+        // Shared persistent SQLite bridge across initial failed boot and subsequent fixed restart.
+        let db = Arc::new(MemorySqliteBridge::new().expect("sqlite bridge"));
+        let server_host = InMemoryHostApi::new();
+        server_host.set_db_bridge(Some(db.clone()));
+
+        // --- Pass 1: migration #2 fails ---
+        write_schema("INSERT INTO definitely_missing_table_xyz (id) VALUES (1);", "h2_bad");
+
+        let mut app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
+        let mut deps = BTreeMap::new();
+        deps.insert("americasm-mysql".to_owned(), mysql_bundle.clone());
+        app_bundle.resolve_imports_from(&deps).unwrap();
+
+        server_host.register_resource_capabilities(
+            app_bundle.name(),
+            app_bundle.manifest.resource.api_version,
+            app_bundle.manifest.capabilities,
+        );
+        let mut rt = LuaScriptRuntime::new(
+            ScriptSide::Server,
+            LuaSandboxConfig {
+                hard_budget_us: 250_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        rt.set_db_bridge(Some(db.clone()));
+        rt.load_resource(&app_bundle, &server_host).unwrap();
+
+        for _ in 0..10 {
+            rt.tick(50, &server_host).unwrap();
+        }
+        rt.call_export("r09-app", "RegisterLateReady", vec![], &server_host)
+            .unwrap();
+        rt.call_export("r09-app", "CheckAwait", vec![], &server_host)
+            .unwrap();
+        for _ in 0..5 {
+            rt.tick(50, &server_host).unwrap();
+        }
+
+        let ScriptValue::Map(st1) = rt
+            .call_export("r09-app", "GetStatus", vec![], &server_host)
+            .unwrap()
+        else {
+            panic!("expected status map");
+        };
+        assert_eq!(
+            st1.get("readyCount"),
+            Some(&ScriptValue::Int(0)),
+            "MySQL.ready must NOT fire after failed migration: {st1:?}"
+        );
+        assert_eq!(
+            st1.get("lateReadyCount"),
+            Some(&ScriptValue::Int(0)),
+            "late MySQL.ready must NOT fire in failed state: {st1:?}"
+        );
+        assert_eq!(
+            st1.get("isReady"),
+            Some(&ScriptValue::Bool(false)),
+            "MySQL.isReady must be false after failed migration: {st1:?}"
+        );
+        assert_eq!(
+            st1.get("state"),
+            Some(&ScriptValue::Str("failed".to_owned())),
+            "MySQL.getState must report 'failed': {st1:?}"
+        );
+        assert_eq!(
+            st1.get("awaitResult"),
+            Some(&ScriptValue::Bool(false)),
+            "MySQL.awaitConnection must return false on failed migration: {st1:?}"
+        );
+        assert_eq!(
+            st1.get("afterExists"),
+            Some(&ScriptValue::Bool(false)),
+            "migration #3 must NOT run after migration #2 failed: {st1:?}"
+        );
+
+        // --- Pass 2: fix migration #2, restart & retry against the same DB ---
+        rt.unload_resource("r09-app").unwrap();
+        write_schema("CREATE TABLE r09_items (id INT PRIMARY KEY);", "h2_good");
+        let mut app_bundle2 = ResourceBundle::load_from_dir(&app_dir).unwrap();
+        app_bundle2.resolve_imports_from(&deps).unwrap();
+        rt.load_resource(&app_bundle2, &server_host).unwrap();
+        for _ in 0..10 {
+            rt.tick(50, &server_host).unwrap();
+        }
+        rt.call_export("r09-app", "CheckAwait", vec![], &server_host)
+            .unwrap();
+        for _ in 0..5 {
+            rt.tick(50, &server_host).unwrap();
+        }
+        let ScriptValue::Map(st2) = rt
+            .call_export("r09-app", "GetStatus", vec![], &server_host)
+            .unwrap()
+        else {
+            panic!("expected status map");
+        };
+        assert_eq!(st2.get("readyCount"), Some(&ScriptValue::Int(1)));
+        assert_eq!(st2.get("isReady"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(
+            st2.get("state"),
+            Some(&ScriptValue::Str("available".to_owned()))
+        );
+        assert_eq!(st2.get("awaitResult"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(st2.get("afterExists"), Some(&ScriptValue::Bool(true)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

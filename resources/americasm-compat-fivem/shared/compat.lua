@@ -1311,6 +1311,18 @@ function Compat.SelfTest()
         check(Compat.GetLabelText("ADDER") == "Adder", "label of a known display name")
         check(Compat.GetLabelText("AM_NO_SUCH_LABEL") == "NULL", "unknown labels read NULL")
         Compat.AddTextEntry("AMSTCAR", "Selftest Car")
+        if Compat.TakeCommandText ~= nil then
+            Compat.BeginTextCommand("STRING")
+            Compat.AddTextComponent("~g~Paid~s~ ")
+            Compat.AddTextComponent(50)
+            check(Compat.TakeCommandText() == "Paid 50", "feed text joins its parts without colour codes")
+            Compat.AddTextEntry("AM_ST_FEED", "Hello ~a~,~n~you have ~a~")
+            Compat.BeginTextCommand("AM_ST_FEED")
+            Compat.AddTextComponent("Bob")
+            Compat.AddTextComponent("mail")
+            check(Compat.TakeCommandText() == "Hello Bob, you have mail", "a feed label takes its parts in order")
+            check(Compat.TakeCommandText() == "", "the feed text is taken once")
+        end
         check(Compat.GetLabelText("AMSTCAR") == "Selftest Car", "AddTextEntry / GetLabelText")
         Compat.DataVehicles.amselftestcar = nil
         Compat.TextEntries.AMSTCAR = nil

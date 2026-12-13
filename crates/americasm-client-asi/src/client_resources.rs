@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,7 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use americasm_nui::{
-    AssetResolver, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX, VirtualHostMapper,
+    AssetResolver, NuiBackendMode, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX,
+    VirtualHostMapper,
 };
 use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
 use americasm_resources::{
@@ -32,8 +33,8 @@ use americasm_resources::{
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, InMemoryHostApi,
-    KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
+    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, HudNotice,
+    InMemoryHostApi, KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
     MAX_CLIENT_KVP_KEYS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind,
     OwnedWeapon, ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi,
     ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
@@ -48,6 +49,8 @@ pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 pub const MAX_TOAST_TEXT_CHARS: usize = 180;
 pub const MAX_HELP_TEXT_CHARS: usize = 160;
+/// The longest notice title shown, in characters.
+pub const MAX_TOAST_TITLE_CHARS: usize = 48;
 
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
@@ -265,10 +268,14 @@ pub struct ClientScriptFlush {
     pub server_events: Vec<(String, Vec<u8>)>,
     pub state_bag_writes: Vec<(BagTarget, String, BagValue, bool)>,
     pub logs: Vec<(String, String)>,
-    pub notifications: Vec<String>,
+    pub notifications: Vec<HudNotice>,
+    pub proximity_chat: Option<String>,
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
     pub nui_callbacks_processed: usize,
+    /// Core F06 scoreboard NUI callbacks (`blocks:toggleVoice`, `blocks:toggleText`, etc.)
+    /// intercepted from WebView2 for direct runtime dispatch (`ClientBlockManager`).
+    pub player_block_nui_callbacks: Vec<(String, PlayerId)>,
     pub client_world_ops: Vec<ClientWorldOp>,
 }
 
@@ -304,10 +311,10 @@ pub struct ClientResourceManager {
     last_lua_tick: Option<Instant>,
     downloaded_count: usize,
     cached_hit_count: usize,
-    pending_notifications: Vec<String>,
+    pending_notifications: Vec<HudNotice>,
     pending_help_text: Option<String>,
-    /// A stopped resource took the NUI focus with it: the next flush tells the overlay.
-    nui_focus_released: bool,
+    /// An owner or browser changed outside a script flush. Refresh input routing next time.
+    nui_focus_dirty: bool,
     /// Server events a resource sent from its start handlers, sent with the next flush.
     pending_server_events: Vec<(String, Vec<u8>)>,
     /// Engine-loadable stream files of loaded resources, for [`crate::engine_stream`].
@@ -317,6 +324,8 @@ pub struct ClientResourceManager {
     /// The player's picks on resources' settings tabs for this server, and their file.
     settings_saved: americasm_scripting::settings_tabs::SavedValues,
     settings_saved_path: Option<PathBuf>,
+    /// Tracks `host.commands().len()` so lazily registered Lua commands sync into F01 Palette.
+    last_synced_command_count: usize,
 }
 
 impl Default for ClientResourceManager {
@@ -361,12 +370,13 @@ impl ClientResourceManager {
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
             pending_help_text: None,
-            nui_focus_released: false,
+            nui_focus_dirty: false,
             pending_server_events: Vec::new(),
             pending_stream_plans: Vec::new(),
             failed_resources: BTreeMap::new(),
             settings_saved: Default::default(),
             settings_saved_path: None,
+            last_synced_command_count: 0,
         }
     }
 
@@ -587,6 +597,16 @@ impl ClientResourceManager {
         self.runtime.sync_control_input_state(pressed, suppressed);
     }
 
+    /// One game frame of input for client Lua `IsControlPressed(group, control)` and friends.
+    pub fn feed_control_frame(&self, frame: &americasm_script_lua::controls::ControlFrame) {
+        self.runtime.feed_control_frame(frame);
+    }
+
+    /// Keys and pad inputs of the controls client scripts disabled in their last tick.
+    pub fn control_block_masks(&self, now: Instant) -> americasm_script_lua::controls::BlockMasks {
+        self.runtime.control_block_masks(now)
+    }
+
     /// Returns active owned handle count for `resource` in the client `ResourceOwnershipRegistry`.
     pub fn owned_handle_count(&self, resource: &str) -> usize {
         self.host.owned_handle_count(resource)
@@ -627,31 +647,43 @@ impl ClientResourceManager {
         nui_cache_dir: PathBuf,
         asi_dll_dir: Option<PathBuf>,
     ) -> bool {
+        self.attach_nui_profile(parent_hwnd, &nui_cache_dir, asi_dll_dir.as_deref())
+    }
+
+    pub(crate) fn attach_nui_profile(
+        &mut self,
+        parent_hwnd: usize,
+        nui_cache_dir: &Path,
+        asi_dll_dir: Option<&Path>,
+    ) -> bool {
         if parent_hwnd == 0
             || (self.nui_attached_hwnd == parent_hwnd
-                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir.as_path()))
+                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir))
         {
             return self.nui_attached_hwnd != 0;
         }
         let now = Instant::now();
         if let Some((hwnd, dir, retry_at, _)) = &self.nui_attach_retry
             && *hwnd == parent_hwnd
-            && *dir == nui_cache_dir
+            && dir == nui_cache_dir
             && now < *retry_at
         {
             return false;
         }
+        // A retry can make an already requested panel visible. If attachment
+        // fails, release input even when its resource has not sent another update.
+        self.nui_focus_dirty = true;
         if self.nui_attached_hwnd != 0
-            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir.as_path())
+            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir)
         {
             // Another server's profile: close the old browser before opening the new one.
             self.nui.detach_live_webview2();
             self.nui_attached_hwnd = 0;
             self.nui_attached_dir = None;
         }
-        let requested_dir = nui_cache_dir.clone();
+        let requested_dir = nui_cache_dir.to_owned();
         // The WebView2 user-data folder receives a full browser profile: SP-isolation guard it.
-        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(&nui_cache_dir) {
+        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(nui_cache_dir) {
             Ok(p) => p,
             Err(e) => {
                 crate::diag_log::log("nui_attach", &format!("nui-cache path rejected: {e}"));
@@ -669,7 +701,7 @@ impl ClientResourceManager {
         let attached = self.nui.try_attach_live_webview2_with_dir(
             parent_hwnd,
             nui_cache_dir,
-            asi_dll_dir,
+            asi_dll_dir.map(Path::to_owned),
             resolver,
         );
         crate::diag_log::log(
@@ -735,6 +767,8 @@ impl ClientResourceManager {
             let _ = self.host.dispose_resource(name);
         }
         crate::settings_tabs::server_tabs::resource_stopped(name);
+        crate::overlay_d3d12::on_palette_resource_stopped(name);
+        crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         let focus_released = self.nui.unregister_resource(name);
         if let Some(cache) = &mut self.vfs_cache {
             self.vfs.unmount_resource_with_cache(name, cache);
@@ -746,7 +780,7 @@ impl ClientResourceManager {
             guard.remove(name);
         }
         let _ = self.drain_flush();
-        self.nui_focus_released |= focus_released;
+        self.nui_focus_dirty |= focus_released;
     }
 
     /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and
@@ -1027,6 +1061,10 @@ impl ClientResourceManager {
         self.last_auth_manifest.clear();
         self.failed_resources.clear();
         self.last_lua_tick = None;
+        self.runtime.reset_controls();
+        crate::script_controls::publish_blocks(
+            &americasm_script_lua::controls::BlockMasks::default(),
+        );
     }
 
     pub fn poll_and_tick(
@@ -1067,10 +1105,17 @@ impl ClientResourceManager {
         }
 
         if self.active_bundles.is_empty() {
-            if self.pending_notifications.is_empty() && self.pending_help_text.is_none() {
+            let (block_cbs, processed) = self.drain_standalone_block_nui_callbacks();
+            if self.pending_notifications.is_empty()
+                && self.pending_help_text.is_none()
+                && block_cbs.is_empty()
+            {
                 return ClientScriptFlush::default();
             }
-            return self.drain_flush();
+            let mut flush = self.drain_flush();
+            flush.nui_callbacks_processed = processed;
+            flush.player_block_nui_callbacks = block_cbs;
+            return flush;
         }
 
         let should_tick = self
@@ -1094,7 +1139,31 @@ impl ClientResourceManager {
         // each executed inside the 480 us client Lua watchdog budget so excess traffic backpressures cleanly.
         let inbound_nui = self.nui.drain_inbound_callbacks(MAX_NUI_CALLBACKS_PER_TICK);
         let nui_callbacks_processed = inbound_nui.len();
+        let mut player_block_nui_callbacks = Vec::new();
         for req in inbound_nui {
+            if is_player_block_nui_callback(&req.callback) {
+                let (ok, reply_json) = if req.resource != "americasm-core-ui" {
+                    (
+                        false,
+                        r#"{"ok":false,"error":"forbidden_resource"}"#.to_owned(),
+                    )
+                } else {
+                    match parse_nui_player_id(&req.payload_json) {
+                        Some(pid) => {
+                            player_block_nui_callbacks.push((req.callback.clone(), pid));
+                            (true, r#"{"ok":true}"#.to_owned())
+                        }
+                        None => (
+                            false,
+                            r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
+                        ),
+                    }
+                };
+                let _ = self
+                    .nui
+                    .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
+                continue;
+            }
             let res_filter = (!req.resource.is_empty()).then_some(req.resource.as_str());
             let (ok, reply_json) = match self.runtime.dispatch_nui_callback(
                 res_filter,
@@ -1116,7 +1185,44 @@ impl ClientResourceManager {
         let _ = self.runtime.tick(dt_ms, &self.host);
         let mut flush = self.drain_flush();
         flush.nui_callbacks_processed = nui_callbacks_processed;
+        flush.player_block_nui_callbacks = player_block_nui_callbacks;
         flush
+    }
+
+    fn drain_standalone_block_nui_callbacks(&mut self) -> (Vec<(String, PlayerId)>, usize) {
+        let inbound_nui = self.nui.drain_inbound_callbacks(MAX_NUI_CALLBACKS_PER_TICK);
+        let processed = inbound_nui.len();
+        let mut block_cbs = Vec::new();
+        for req in inbound_nui {
+            let (ok, reply_json) = if is_player_block_nui_callback(&req.callback) {
+                if req.resource != "americasm-core-ui" {
+                    (
+                        false,
+                        r#"{"ok":false,"error":"forbidden_resource"}"#.to_owned(),
+                    )
+                } else {
+                    match parse_nui_player_id(&req.payload_json) {
+                        Some(pid) => {
+                            block_cbs.push((req.callback.clone(), pid));
+                            (true, r#"{"ok":true}"#.to_owned())
+                        }
+                        None => (
+                            false,
+                            r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
+                        ),
+                    }
+                }
+            } else {
+                (
+                    false,
+                    r#"{"ok":false,"error":"no_active_resources"}"#.to_owned(),
+                )
+            };
+            let _ = self
+                .nui
+                .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
+        }
+        (block_cbs, processed)
     }
 
     /// Fires a client-local event (no source player) at every loaded client resource, for
@@ -1150,10 +1256,11 @@ impl ClientResourceManager {
             }
             return self.drain_flush();
         }
-        if self.active_bundles.is_empty() {
+        let proximity = sender_id == PlayerId::SERVER && name == "cta:chat:proximity";
+        if self.active_bundles.is_empty() && !proximity {
             return ClientScriptFlush::default();
         }
-        let args = match decode_script_args(payload) {
+        let mut args = match decode_script_args(payload) {
             Ok(decoded) => decoded,
             Err(_) => {
                 if payload.is_empty() {
@@ -1177,6 +1284,27 @@ impl ClientResourceManager {
             }
             return self.drain_flush();
         }
+        // The server already checked range and formatted the sender. A
+        // notification loses the end at the HUD byte or character limit.
+        let proximity_chat = if proximity
+            && args.len() == 7
+            && let Some(ScriptValue::Str(line)) = args.get(2)
+            && !line.trim().is_empty()
+        {
+            let full = line.clone();
+            // Local-only optional argument. The same Lua bundle must still
+            // show a notification on clients without native proximity chat.
+            args.push(ScriptValue::Bool(true));
+            Some(full)
+        } else {
+            None
+        };
+        if self.active_bundles.is_empty() {
+            return ClientScriptFlush {
+                proximity_chat,
+                ..Default::default()
+            };
+        }
         let _ = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
@@ -1185,7 +1313,9 @@ impl ClientResourceManager {
             },
             &self.host,
         );
-        self.drain_flush()
+        let mut flush = self.drain_flush_except_proximity(proximity_chat.as_deref());
+        flush.proximity_chat = proximity_chat;
+        flush
     }
 
     pub fn dispatch_chat_command(
@@ -1427,12 +1557,20 @@ impl ClientResourceManager {
             None
         };
 
+        let nui_privacy = bundle.manifest.nui.privacy;
+        let hud_widgets = bundle.manifest.hud.widgets.clone();
         if let Ok(mut guard) = self.shared_bundles.write() {
             guard.insert(name.clone(), bundle.clone());
         }
         self.active_bundles.insert(name.clone(), bundle);
+        crate::overlay_d3d12::register_manifest_hud_widgets(&name, &hud_widgets);
 
         if let Some((url, layer)) = nui_mount_spec {
+            // F07: register manifest [nui].privacy class before mounting so Streamer Mode
+            // hides unclassified/sensitive NUI frames fail-closed with zero visible flash.
+            crate::overlay_d3d12::register_nui_resource_privacy(&name, nui_privacy);
+            let hide_now = crate::overlay_d3d12::should_hide_nui_resource(&name);
+            self.nui.set_frame_hidden(&name, hide_now);
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
@@ -1458,6 +1596,9 @@ impl ClientResourceManager {
                     &self.host,
                 );
             }
+            // Sync F01 client commands BEFORE draining local events so start-time
+            // `RegisterCommandMetadata` enriches the freshly registered entries immediately.
+            self.sync_palette_commands_for_resource(&name);
             let startup = self.drain_flush();
             self.pending_notifications.extend(startup.notifications);
             self.pending_server_events.extend(startup.server_events);
@@ -1466,6 +1607,56 @@ impl ClientResourceManager {
             }
         }
         Ok(())
+    }
+
+    /// Synchronizes all mounted WebView2 NUI frames against live F07 Streamer Mode privacy policy,
+    /// hiding `Unclassified` (by default) and `Sensitive` frames and restoring them cleanly when
+    /// Streamer Mode turns off. Returns `true` if any frame's visibility changed.
+    pub fn sync_streamer_nui_visibility(&mut self) -> bool {
+        let frames = self.nui.mounted_frames();
+        let mut changed = false;
+        for frame in frames {
+            let hide = crate::overlay_d3d12::should_hide_nui_resource(&frame.resource);
+            if self.nui.set_frame_hidden(&frame.resource, hide) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.nui_focus_dirty = true;
+        }
+        changed
+    }
+
+    /// Returns `true` if `resource`'s mounted NUI frame is currently hidden by F07 Streamer Mode.
+    pub fn is_nui_frame_hidden(&self, resource: &str) -> bool {
+        self.nui.is_frame_hidden(resource)
+    }
+
+    fn sync_palette_commands_for_resource(&mut self, resource: &str) {
+        let all = self.host.commands();
+        self.last_synced_command_count = all.len();
+        let res_cmds: Vec<_> = all
+            .into_iter()
+            .filter(|c| c.resource.eq_ignore_ascii_case(resource))
+            .collect();
+        if !res_cmds.is_empty() {
+            crate::overlay_d3d12::sync_palette_resource_commands(resource, res_cmds);
+        }
+    }
+
+    fn sync_all_palette_commands_if_changed(&mut self) {
+        let all = self.host.commands();
+        if all.len() == self.last_synced_command_count {
+            return;
+        }
+        self.last_synced_command_count = all.len();
+        let mut by_res: BTreeMap<String, Vec<americasm_scripting::ScriptCommand>> = BTreeMap::new();
+        for cmd in all {
+            by_res.entry(cmd.resource.clone()).or_default().push(cmd);
+        }
+        for (res, cmds) in by_res {
+            crate::overlay_d3d12::sync_palette_resource_commands(&res, cmds);
+        }
     }
 
     fn sync_host_snapshot(
@@ -1484,21 +1675,18 @@ impl ClientResourceManager {
 
         // Sync replicated ConVars from GlobalState (`__convar:<key>`, with V2 `convar:<key>` fallback)
         // into the read-only client ConVar cache so client Lua `GetConvar` / `GetConvarInt` stays live.
-        for delta in state_bags.all_entries_snapshot() {
-            if delta.target != BagTarget::Global {
-                continue;
-            }
-            let BagValue::Str(val) = delta.value else {
+        for (key, value) in state_bags.target_entries(BagTarget::Global) {
+            let BagValue::Str(val) = value else {
                 continue;
             };
-            if let Some(cv_key) = delta.key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
+            if let Some(cv_key) = key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
                 let _ = self
                     .host
-                    .set_convar_scoped_value(cv_key, &val, ConVarScope::Replicated);
-            } else if let Some(cv_key) = delta.key.strip_prefix("convar:") {
+                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
+            } else if let Some(cv_key) = key.strip_prefix("convar:") {
                 let _ = self
                     .host
-                    .set_convar_scoped_value(cv_key, &val, ConVarScope::Replicated);
+                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
             }
         }
 
@@ -1517,15 +1705,29 @@ impl ClientResourceManager {
             self.runtime.sync_local_player_snapshot(snap);
         }
 
-        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
-            .replicated_snapshot()
-            .into_iter()
-            .map(|d| (d.target, d.key, d.value))
-            .collect();
-        self.runtime.sync_host_cache(player_map, bag_entries);
+        // SYNC-QA-02: replace the full replicated bag cache when the store epoch changes so
+        // deleted keys are pruned cleanly even while `sync_from_host` skips unchanged ticks.
+        self.runtime.replace_host_cache_full_if_changed(
+            player_map,
+            state_bags.mutation_epoch(),
+            || {
+                state_bags
+                    .iter_entries()
+                    .filter(|&(_, _, _, _, rep)| rep)
+                    .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                    .collect::<Vec<_>>()
+            },
+        );
     }
 
     fn drain_flush(&mut self) -> ClientScriptFlush {
+        self.drain_flush_except_proximity(None)
+    }
+
+    // Older servers still deliver Lua that calls lib.notify for this line.
+    // It emits both a short HUD notice and a local event for the web view.
+    // Filter only that resource's matching outputs during this dispatch.
+    fn drain_flush_except_proximity(&mut self, line: Option<&str>) -> ClientScriptFlush {
         let mut flush = ClientScriptFlush {
             logs: self.host.drain_logs(),
             notifications: std::mem::take(&mut self.pending_notifications),
@@ -1534,17 +1736,31 @@ impl ClientResourceManager {
             ..Default::default()
         };
         for notice in self.host.drain_hud_notices() {
+            if !notice.is_help
+                && notice.resource == "americasm-chat"
+                && line.is_some_and(|text| notice.matches_text(text))
+            {
+                continue;
+            }
             let limit = if notice.is_help {
                 MAX_HELP_TEXT_CHARS
             } else {
                 MAX_TOAST_TEXT_CHARS
             };
             let clean = sanitize_hud_text(&notice.text, limit);
-            if !clean.is_empty() {
-                if notice.is_help {
+            if notice.is_help {
+                if !clean.is_empty() {
                     flush.help_text = Some(clean);
-                } else {
-                    flush.notifications.push(clean);
+                }
+            } else {
+                let n = HudNotice::new(
+                    &sanitize_hud_text(&notice.title, MAX_TOAST_TITLE_CHARS),
+                    &clean,
+                    notice.kind,
+                    notice.duration_ms,
+                );
+                if !n.is_empty() {
+                    flush.notifications.push(n);
                 }
             }
         }
@@ -1555,7 +1771,24 @@ impl ClientResourceManager {
                         flush.server_events.push((name, encoded));
                     }
                 }
-                OutboundEvent::Local { name, args, .. } => {
+                OutboundEvent::Local {
+                    resource,
+                    name,
+                    args,
+                } => {
+                    if let Some(line) = line
+                        && resource == "americasm-chat"
+                        && name == "americasm:lib:nui:send"
+                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
+                            args.as_slice()
+                        && action == "notify"
+                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
+                    {
+                        continue;
+                    }
+                    if handle_core_ui_local_bridge_event(&resource, &name, &args) {
+                        continue;
+                    }
                     let _ = self.runtime.dispatch_event(
                         &ScriptEvent {
                             name,
@@ -1575,11 +1808,19 @@ impl ClientResourceManager {
                 MAX_TOAST_TEXT_CHARS
             };
             let clean = sanitize_hud_text(&notice.text, limit);
-            if !clean.is_empty() {
-                if notice.is_help {
+            if notice.is_help {
+                if !clean.is_empty() {
                     flush.help_text = Some(clean);
-                } else {
-                    flush.notifications.push(clean);
+                }
+            } else {
+                let n = HudNotice::new(
+                    &sanitize_hud_text(&notice.title, MAX_TOAST_TITLE_CHARS),
+                    &clean,
+                    notice.kind,
+                    notice.duration_ms,
+                );
+                if !n.is_empty() {
+                    flush.notifications.push(n);
                 }
             }
         }
@@ -1594,14 +1835,29 @@ impl ClientResourceManager {
         flush.client_world_ops = self.host.drain_client_world_ops();
         flush.logs.extend(self.host.drain_logs());
 
+        // Sync any lazily registered Lua commands into F01 Command Palette.
+        self.sync_all_palette_commands_if_changed();
+
+        // Enforce live F07 Streamer Mode NUI hiding before forwarding any outbound NUI traffic
+        // or focus grants so unclassified/sensitive frames stay hidden fail-closed.
+        self.sync_streamer_nui_visibility();
+
         // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.
         for msg in self.host.drain_nui_messages() {
+            if crate::overlay_d3d12::should_hide_nui_resource(&msg.resource) {
+                continue;
+            }
             let _ = self
                 .nui
                 .send_nui_message_to(&msg.resource, &msg.payload_json);
         }
-        let mut focus_changed = std::mem::take(&mut self.nui_focus_released);
+        let mut focus_changed = std::mem::take(&mut self.nui_focus_dirty);
         for upd in self.host.drain_nui_focus_updates() {
+            if (upd.has_focus || upd.has_cursor)
+                && crate::overlay_d3d12::should_hide_nui_resource(&upd.resource)
+            {
+                continue;
+            }
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
             focus_changed = true;
@@ -1611,9 +1867,300 @@ impl ClientResourceManager {
             focus_changed = true;
         }
         if focus_changed {
-            flush.nui_focus = Some(self.nui.focus());
+            // Preserve the resource's request for a future successful attach.
+            // A headless surface cannot receive keyboard or pointer events.
+            flush.nui_focus = Some(match self.nui.backend_mode() {
+                NuiBackendMode::WebView2DirectComposition => self.nui.focus(),
+                NuiBackendMode::HeadlessFallback => NuiFocusState::default(),
+            });
         }
         flush
+    }
+}
+
+fn sv_str(map: &BTreeMap<String, ScriptValue>, key: &str) -> Option<String> {
+    match map.get(key) {
+        Some(ScriptValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn sv_i32(map: &BTreeMap<String, ScriptValue>, key: &str, default: i32) -> i32 {
+    match map.get(key) {
+        Some(ScriptValue::Int(v)) => (*v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        Some(ScriptValue::Float(f)) if f.is_finite() => {
+            f.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+        }
+        _ => default,
+    }
+}
+
+fn sv_bool(map: &BTreeMap<String, ScriptValue>, key: &str, default: bool) -> bool {
+    match map.get(key) {
+        Some(ScriptValue::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn sv_string_list(map: &BTreeMap<String, ScriptValue>, key: &str) -> Option<Vec<String>> {
+    let ScriptValue::Array(items) = map.get(key)? else {
+        return None;
+    };
+    let out: Vec<String> = items
+        .iter()
+        .filter_map(|v| match v {
+            ScriptValue::Str(s) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    Some(out)
+}
+
+fn parse_palette_metadata_from_lua(
+    fallback_resource: &str,
+    map: &BTreeMap<String, ScriptValue>,
+) -> Option<(String, String, crate::command_palette::CommandMetadataPatch)> {
+    use crate::command_palette::{ArgKind, ArgSpec, CommandMetadataPatch};
+
+    let command = sv_str(map, "command")?;
+    if command.trim().is_empty() {
+        return None;
+    }
+    let requested_res = sv_str(map, "resource")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_resource.to_owned());
+    let resource = if fallback_resource == "americasm-core-ui" {
+        requested_res
+    } else {
+        // Untrusted third-party resources may only enrich their own commands.
+        fallback_resource.to_owned()
+    };
+
+    let args = match map.get("args") {
+        Some(ScriptValue::Array(items)) => {
+            let mut parsed = Vec::new();
+            for item in items {
+                let ScriptValue::Map(amap) = item else {
+                    continue;
+                };
+                let Some(arg_name) = sv_str(amap, "name").filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let kind_str = sv_str(amap, "kind").unwrap_or_else(|| "text".to_owned());
+                let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+                    "player" | "player_id" | "playerid" => ArgKind::PlayerId,
+                    "int" | "integer" => ArgKind::Integer {
+                        min: None,
+                        max: None,
+                    },
+                    "float" | "number" => ArgKind::Float {
+                        min: None,
+                        max: None,
+                    },
+                    "bool" | "boolean" => ArgKind::Bool,
+                    "resource" | "resource_name" => ArgKind::ResourceName,
+                    "coord" | "coordinate" | "vec3" => ArgKind::Coordinate,
+                    "enum" | "choice" => {
+                        ArgKind::Enum(sv_string_list(amap, "values").unwrap_or_default())
+                    }
+                    _ => ArgKind::Text,
+                };
+                let desc = sv_str(amap, "description").unwrap_or_default();
+                let mut spec = if sv_bool(amap, "required", true) {
+                    ArgSpec::required(arg_name, kind, desc)
+                } else {
+                    ArgSpec::optional(arg_name, kind, desc)
+                };
+                if let Some(def) = sv_str(amap, "default") {
+                    spec = spec.with_default(def);
+                }
+                parsed.push(spec);
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let patch = CommandMetadataPatch {
+        category: sv_str(map, "category"),
+        description: sv_str(map, "description"),
+        usage: sv_str(map, "usage"),
+        examples: sv_string_list(map, "examples"),
+        aliases: sv_string_list(map, "aliases"),
+        args,
+        required_ace: sv_str(map, "required_ace"),
+    };
+    Some((resource, command, patch))
+}
+
+fn parse_hud_widget_spec_from_lua(
+    fallback_resource: &str,
+    map: &BTreeMap<String, ScriptValue>,
+) -> Option<crate::hud_layout::HudWidgetSpec> {
+    use crate::hud_layout::{CollapsePolicy, HudAnchor, HudWidgetSpec};
+
+    let id = sv_str(map, "id")?;
+    if id.trim().is_empty() {
+        return None;
+    }
+    let requested_res = sv_str(map, "resource")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_resource.to_owned());
+    let resource = if fallback_resource == "americasm-core-ui" {
+        requested_res
+    } else {
+        // Untrusted third-party resources may only register widgets owned by themselves.
+        fallback_resource.to_owned()
+    };
+    let label = sv_str(map, "label").unwrap_or_else(|| id.clone());
+    let anchor = match sv_str(map, "anchor")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "top-center" => HudAnchor::TopCenter,
+        "top-right" => HudAnchor::TopRight,
+        "middle-left" => HudAnchor::MiddleLeft,
+        "center" => HudAnchor::Center,
+        "middle-right" => HudAnchor::MiddleRight,
+        "bottom-left" => HudAnchor::BottomLeft,
+        "bottom-center" => HudAnchor::BottomCenter,
+        "bottom-right" => HudAnchor::BottomRight,
+        _ => HudAnchor::TopLeft,
+    };
+    let collapse_policy = match sv_str(map, "collapsePolicy")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "collapse-on-pause" => CollapsePolicy::CollapseOnPause,
+        "collapse-on-creator" => CollapsePolicy::CollapseOnCreator,
+        "collapse-on-low-space" => CollapsePolicy::CollapseOnLowSpace,
+        "auto-hide-when-idle" => CollapsePolicy::AutoHideWhenIdle,
+        _ => CollapsePolicy::Never,
+    };
+    Some(HudWidgetSpec {
+        id,
+        resource,
+        label,
+        anchor,
+        default_offset_x: sv_i32(map, "offsetX", 0),
+        default_offset_y: sv_i32(map, "offsetY", 0),
+        default_w: sv_i32(map, "width", 220).max(48),
+        default_h: sv_i32(map, "height", 56).max(20),
+        min_w: sv_i32(map, "minWidth", 140).max(48),
+        min_h: sv_i32(map, "minHeight", 32).max(20),
+        max_w: sv_i32(map, "maxWidth", 640).max(120),
+        max_h: sv_i32(map, "maxHeight", 360).max(40),
+        resizable: sv_bool(map, "resizable", true),
+        allow_hide: sv_bool(map, "allowHide", true),
+        collapse_policy,
+        priority: sv_i32(map, "priority", 50).clamp(0, 200) as u8,
+        avoid_collisions: true,
+    })
+}
+
+/// Routes `americasm-core-ui` local Lua bridge events (F01 Palette, F03 Notifications,
+/// F04 HUD Editor, F07 Streamer Mode) directly into live `overlay_d3d12` handlers.
+/// Returns `true` for internal Rust-only bridge events that do not need Lua re-dispatch.
+fn handle_core_ui_local_bridge_event(resource: &str, name: &str, args: &[ScriptValue]) -> bool {
+    let is_core_ui = resource == "americasm-core-ui";
+    match name {
+        "am:palette:toggle" => {
+            if is_core_ui {
+                crate::overlay_d3d12::toggle_command_palette();
+            }
+            true
+        }
+        "am:palette:register_meta" => {
+            if let Some(ScriptValue::Map(map)) = args.first()
+                && let Some((res, cmd, patch)) = parse_palette_metadata_from_lua(resource, map)
+            {
+                crate::overlay_d3d12::apply_palette_command_metadata(&res, &cmd, patch);
+            }
+            true
+        }
+        "am:palette:resource_stopped" => {
+            if let Some(ScriptValue::Str(res)) = args.first()
+                && (is_core_ui || res.eq_ignore_ascii_case(resource))
+            {
+                crate::overlay_d3d12::on_palette_resource_stopped(res);
+            }
+            true
+        }
+        "americasm:notifications:internal" => {
+            if let Some(ScriptValue::Str(action)) = args.first() {
+                let empty = ScriptValue::Map(BTreeMap::new());
+                let payload = args.get(1).unwrap_or(&empty);
+                let in_creator = crate::overlay_d3d12::is_creator_open();
+                if let Ok(cmd) = crate::notification_center::parse_script_command(
+                    resource, action, payload, in_creator,
+                ) {
+                    let allowed = is_core_ui
+                        || matches!(
+                            cmd,
+                            crate::notification_center::ScriptNotificationCommand::Push(_)
+                        );
+                    if allowed {
+                        crate::overlay_d3d12::apply_notification_command(cmd);
+                    }
+                }
+            }
+            true
+        }
+        "americasm:streamer:internal" => {
+            if let Some(ScriptValue::Str(action)) = args.first() {
+                let empty = ScriptValue::Map(BTreeMap::new());
+                let payload = args.get(1).unwrap_or(&empty);
+                if let Ok(cmd) =
+                    crate::streamer_mode::parse_streamer_script_command(resource, action, payload)
+                {
+                    // Single-owner Streamer Mode toggle: untrusted third-party resources can NEVER
+                    // disable/toggle Streamer Mode to leak the player's identity on stream!
+                    let allowed = is_core_ui
+                        || !matches!(
+                            cmd,
+                            crate::streamer_mode::StreamerScriptCommand::SetEnabled(_)
+                        );
+                    if allowed {
+                        crate::overlay_d3d12::apply_streamer_command(cmd);
+                    }
+                }
+            }
+            true
+        }
+        "americasm:hud:internal" => {
+            if is_core_ui && let Some(ScriptValue::Str(action)) = args.first() {
+                let explicit = match action.trim().to_ascii_lowercase().as_str() {
+                    "open" => Some(true),
+                    "close" => Some(false),
+                    _ => None,
+                };
+                crate::overlay_d3d12::set_hud_editor_open(explicit);
+            }
+            true
+        }
+        "americasm:hud:widgetRegistered" => {
+            if let Some(ScriptValue::Map(map)) = args.first()
+                && let Some(spec) = parse_hud_widget_spec_from_lua(resource, map)
+            {
+                crate::overlay_d3d12::register_dynamic_hud_widget(spec);
+            }
+            false
+        }
+        "americasm:hud:widgetUnregistered" => {
+            if let Some(ScriptValue::Str(id)) = args.first() {
+                // Non-core resources may only unregister widgets scoped to their own prefix (`<res>:`).
+                let prefix = format!("{}:", resource.to_ascii_lowercase());
+                if is_core_ui || id.to_ascii_lowercase().starts_with(&prefix) {
+                    crate::overlay_d3d12::unregister_dynamic_hud_widget(id);
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -1996,13 +2543,16 @@ fn run_sync_job(
                         loadscreen_manual_shutdown: decl.nui.loadscreen_manual_shutdown,
                         layer: decl.nui.layer,
                         cursor_allowed: decl.nui.cursor_allowed,
+                        privacy: decl.nui.privacy,
                         files: nui_files,
                     },
+                    hud: decl.hud,
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
                     },
                     exports: decl.exports,
+                    events: decl.events,
                 }
             } else {
                 ResourceManifest {
@@ -2031,13 +2581,16 @@ fn run_sync_job(
                         loadscreen_manual_shutdown: false,
                         layer: NuiLayer::Modal,
                         cursor_allowed: false,
+                        privacy: americasm_resources::manifest::NuiPrivacyClass::Unclassified,
                         files: nui_files,
                     },
+                    hud: americasm_resources::manifest::HudManifest::default(),
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
                     },
                     exports: ExportsManifest::default(),
+                    events: Default::default(),
                 }
             };
             result.bundles.push(ResourceBundle {
@@ -2576,6 +3129,43 @@ fn parse_client_kvp_json(text: &str) -> BTreeMap<String, KvpValue> {
     map
 }
 
+/// Returns `true` when `callback` is one of the core F06 scoreboard block NUI callbacks.
+#[inline]
+pub(crate) fn is_player_block_nui_callback(callback: &str) -> bool {
+    matches!(
+        callback,
+        "blocks:toggleVoice" | "blocks:toggleText" | "blocks:toggleBoth" | "blocks:unblock"
+    )
+}
+
+/// Parses a non-zero `playerId` / `player_id` integer (or numeric string) from a bounded NUI
+/// callback JSON payload such as `{"playerId":7}`.
+pub(crate) fn parse_nui_player_id(payload_json: &str) -> Option<PlayerId> {
+    if payload_json.len() > 2048 {
+        return None;
+    }
+    for key in ["\"playerId\"", "\"player_id\""] {
+        let Some(key_pos) = payload_json.find(key) else {
+            continue;
+        };
+        let rest = &payload_json[key_pos + key.len()..];
+        let colon = rest.find(':')?;
+        let after = rest[colon + 1..].trim_start();
+        let digits_src = after.strip_prefix('"').unwrap_or(after);
+        let digits: String = digits_src
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let raw = digits.parse::<u16>().ok()?;
+        let pid = PlayerId(raw);
+        return pid.is_valid().then_some(pid);
+    }
+    None
+}
+
 #[cfg(test)]
 mod asset_port_tests {
     use super::*;
@@ -2599,8 +3189,208 @@ mod asset_port_tests {
 }
 
 #[cfg(test)]
+mod proximity_chat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_proximity_handler_keeps_history_without_extra_hud_or_nui_alerts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+        let mut manager = ClientResourceManager::new();
+        manager
+            .load_verified_bundle(
+                ResourceBundle::load_from_dir(&root.join("americasm-lib")).unwrap(),
+            )
+            .unwrap();
+        // Exercise the seven-argument receiver shipped in 1.5.1. Observe the
+        // NUI bridge independently of whether a WebView is attached.
+        let temp = std::env::temp_dir().join(format!(
+            "am_legacy_chat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(
+            temp.join("resource.toml"),
+            r#"
+[resource]
+api_version = 2
+name = "americasm-chat"
+version = "2.0.0"
+dependencies = ["americasm-lib"]
+[imports]
+shared = ["@americasm-lib/init.lua"]
+[scripts]
+client = ["main.lua"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("main.lua"),
+            r#"
+local n = 0
+RegisterNetEvent("cta:chat:proximity", function(sender, kind, text, x, y, z, radius)
+    n = n + 1
+    lib.notify({description=text, type="info"})
+    lib.notify({description="other", type="info"})
+    ShowNotification("history " .. n)
+end)
+AddEventHandler("americasm:lib:nui:send", function(action, data)
+    if action == "notify" then ShowNotification("web " .. data.description) end
+end)
+"#,
+        )
+        .unwrap();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&temp).unwrap())
+            .unwrap();
+        let _ = manager.drain_flush();
+        let mut results = Vec::new();
+        for (i, line) in [
+            "* waves".into(),
+            "* waves".into(),
+            format!("* {} end", "界".repeat(89)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = encode_script_args(&[
+                ScriptValue::Int(7),
+                ScriptValue::Str("me".into()),
+                ScriptValue::Str(line.clone()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ])
+            .unwrap();
+            let out =
+                manager.dispatch_server_net_event(PlayerId::SERVER, "cta:chat:proximity", &payload);
+            assert_eq!(out.proximity_chat, Some(line));
+            results.push((i, out.notifications));
+        }
+        std::fs::remove_dir_all(&temp).unwrap();
+        for (i, notices) in results {
+            assert_eq!(
+                notices,
+                [
+                    HudNotice::text("other"),
+                    HudNotice::text(&format!("history {}", i + 1)),
+                    HudNotice::text("web other"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn native_proximity_keeps_the_whole_line_without_a_second_short_toast() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+        let mut manager = ClientResourceManager::new();
+        for name in ["americasm-lib", "americasm-chat"] {
+            manager
+                .load_verified_bundle(ResourceBundle::load_from_dir(&root.join(name)).unwrap())
+                .unwrap();
+        }
+        let _ = manager.drain_flush();
+        let body = format!("{}{}!", "Å".repeat(76), "W".repeat(99));
+        assert_eq!(body.len() + "/me ".len(), americasm_proto::MAX_STRING_LEN);
+        for (kind, line) in [
+            ("me", format!("* Linn Åström {body}")),
+            ("do", format!("** {body} (( Linn Åström ))")),
+        ] {
+            assert!(line.len() > americasm_scripting::MAX_HUD_TEXT_BYTES);
+            let payload = encode_script_args(&[
+                ScriptValue::Int(7),
+                ScriptValue::Str(kind.into()),
+                ScriptValue::Str(line.clone()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ])
+            .unwrap();
+            let event = "cta:chat:proximity";
+            let out = manager.dispatch_server_net_event(PlayerId::SERVER, event, &payload);
+            assert_eq!(
+                out.proximity_chat,
+                Some(line),
+                "toasts={:?}",
+                out.notifications
+            );
+            assert!(out.notifications.is_empty());
+            assert!(
+                manager
+                    .dispatch_server_net_event(PlayerId(7), event, &payload)
+                    .proximity_chat
+                    .is_none()
+            );
+            let mut loading = ClientResourceManager::new();
+            assert_eq!(
+                loading
+                    .dispatch_server_net_event(PlayerId::SERVER, event, &payload)
+                    .proximity_chat,
+                out.proximity_chat
+            );
+        }
+        let payload = encode_script_args(&[ScriptValue::Str("invalid appearance".into())]).unwrap();
+        let warning = manager.dispatch_server_net_event(
+            PlayerId::SERVER,
+            "cta:chat:appearanceRejected",
+            &payload,
+        );
+        assert!(warning.proximity_chat.is_none());
+        assert_eq!(
+            warning.notifications,
+            [HudNotice::text("[RP-LOCK] invalid appearance")]
+        );
+        // Old clients invoke this Lua bundle without a native-render flag.
+        // Leave the original alert in place for them.
+        let old = manager.dispatch_local_event(
+            "cta:chat:proximity",
+            vec![
+                ScriptValue::Int(7),
+                ScriptValue::Str("me".into()),
+                ScriptValue::Str("* legacy".into()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ],
+        );
+        assert_eq!(old.notifications, [HudNotice::text("* legacy")]);
+    }
+}
+
+#[cfg(test)]
 mod nui_attach_tests {
     use super::*;
+
+    #[test]
+    fn headless_welcome_keeps_the_request_but_never_captures_input() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host
+            .set_nui_focus("americasm-welcome", true, true)
+            .unwrap();
+        let flush = mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), Some("americasm-welcome"));
+        assert!(
+            mgr.nui.focus().has_focus,
+            "a later live attachment needs the pending request"
+        );
+        assert_eq!(
+            flush.nui_focus,
+            Some(NuiFocusState::default()),
+            "an invisible page cannot accept clicks or keys"
+        );
+        assert!(mgr.drain_flush().nui_focus.is_none());
+        mgr.host
+            .set_nui_focus("americasm-welcome", false, false)
+            .unwrap();
+        assert_eq!(mgr.drain_flush().nui_focus, Some(NuiFocusState::default()));
+        assert!(!mgr.nui.focus().has_focus);
+    }
 
     #[test]
     fn a_failed_nui_attach_is_not_reported_as_attached_and_backs_off() {
@@ -2998,5 +3788,59 @@ mod throttle_retry_tests {
             |_| panic!("no wait for a final answer"),
         );
         assert_eq!((got.unwrap().0, calls), (404, 1));
+    }
+
+    #[test]
+    fn sync_qa_02_client_runtime_prunes_deleted_bags_and_hits_cache_across_ticks() {
+        let mut mgr = ClientResourceManager::new();
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("SUNNY".to_owned()),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Player(PlayerId(7)),
+            "player:job",
+            BagValue::Str("ems".to_owned()),
+            true,
+        );
+        let players = BTreeMap::from([(PlayerId(7), [10.0, 20.0, 30.0])]);
+
+        // Tick 1 populates host + Lua bag cache once.
+        mgr.sync_host_snapshot(players.clone(), &bags, &[], None);
+        let _ = mgr.runtime.tick(50, &mgr.host);
+        assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 1);
+        assert_eq!(mgr.runtime.bag_cache_target_count(), 2);
+
+        // Repeated unchanged ticks hit the epoch cache (0 additional rebuilds).
+        for _ in 0..8 {
+            mgr.sync_host_snapshot(players.clone(), &bags, &[], None);
+            let _ = mgr.runtime.tick(50, &mgr.host);
+        }
+        assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 1);
+
+        // Deleting the player bag prunes the target from the client Lua cache cleanly.
+        bags.apply_authoritative(BagTarget::Player(PlayerId(7)), "player:job", BagValue::Null, true);
+        mgr.sync_host_snapshot(players, &bags, &[], None);
+        let _ = mgr.runtime.tick(50, &mgr.host);
+        assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 2);
+        assert_eq!(mgr.runtime.bag_cache_target_count(), 1);
+    }
+
+    #[test]
+    fn unload_all_clears_control_state_and_block_masks() {
+        let mut mgr = ClientResourceManager::new();
+        let mut frame = americasm_script_lua::controls::ControlFrame::default();
+        frame.set_key(0x51); // Q
+        mgr.feed_control_frame(&frame);
+        let _ = mgr.runtime.tick(50, &mgr.host);
+        // Simulate a published script block on Q (0x51), then disconnect (`unload_all`).
+        let mut masks = americasm_script_lua::controls::BlockMasks::default();
+        masks.vks[0x51 / 64] |= 1 << (0x51 % 64);
+        crate::script_controls::publish_blocks(&masks);
+        mgr.unload_all();
+        assert!(mgr.control_block_masks(Instant::now()).is_empty());
     }
 }

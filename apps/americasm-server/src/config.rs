@@ -9,7 +9,8 @@ use std::str::FromStr;
 
 use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
-    ServerProfile,
+    MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerMetadata, ServerProfile,
+    sanitize_discord_invite_url, sanitize_https_public_url, sanitize_server_description,
 };
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
@@ -461,6 +462,11 @@ admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
 web_panel_bind = "127.0.0.1:40120"
 
+# Optional shared secret authenticating delegated X-AmericasM-* operator headers from
+# americasm-webpanel (required for multi-admin F18 dual-approval across distinct WebPanel
+# accounts; may also be set via AMERICASM_WEBPANEL_DELEGATION_TOKEN or --delegation-token-file).
+# webpanel_delegation_token = "replace-with-random-32-byte-secret"
+
 [ace]
 # Persistent ACE principal inheritance links ("child -> parent" or "child parent"):
 # Example: ["identifier.cta:<hex> -> group.admin", "group.admin -> group.mod"]
@@ -476,6 +482,10 @@ allow_http_resources = []
 
 # Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
+
+# Resources allowed to run C# (compiled .dll server scripts). .NET code is not sandboxed: it can
+# do anything the server process can, so list only resources you trust. Needs .NET 8.
+allow_csharp_resources = []
 
 # Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
 # (story characters, police, gangs, locals, workers) as well as the four player bodies.
@@ -640,6 +650,7 @@ rules = []
 [capabilities]
 allow_http_resources = []
 allow_ace_mutate_resources = ["americasm-permissions"]
+allow_csharp_resources = []
 
 # Clothing stores and barbers: the only places a locked character can change clothes, hair or
 # beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
@@ -721,6 +732,7 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let ace_rules = format_toml_string_list(&ace_rules_vec);
     let allow_http_resources = format_toml_string_list(&cfg.allow_http_resources);
     let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
+    let allow_csharp_resources = format_toml_string_list(&cfg.allow_csharp_resources);
     let shop_zones = if cfg.shop_zones.is_empty() {
         String::new()
     } else {
@@ -831,6 +843,7 @@ rules = {ace_rules}
 [capabilities]
 allow_http_resources = {allow_http_resources}
 allow_ace_mutate_resources = {allow_ace_mutate_resources}
+allow_csharp_resources = {allow_csharp_resources}
 {characters}{shop_zones}"#,
         profile = cfg.profile,
         max_players = cfg.max_players.clamp(1, MAX_ALLOWED_PLAYERS),
@@ -1649,6 +1662,10 @@ pub struct ServerConfig {
     pub asset_cdn_url: Option<String>,
     /// Optional bearer token enabling the loopback-default Admin REST API (disabled unless set).
     pub admin_api_token: Option<String>,
+    /// Optional shared delegation secret authenticating `X-AmericasM-*` operator identity headers
+    /// forwarded by `americasm-webpanel` (`X-AmericasM-Delegation-Token`) for multi-admin F18
+    /// dual-approval workflows. May also be supplied via `AMERICASM_WEBPANEL_DELEGATION_TOKEN`.
+    pub webpanel_delegation_token: Option<String>,
     /// TCP bind address for the Admin REST API when `admin_api_token` is configured.
     pub admin_api_bind: String,
     /// Optional TCP bind address for the built-in localhost Web Admin Panel + `/setup` wizard
@@ -1662,6 +1679,16 @@ pub struct ServerConfig {
     pub public_endpoint: Option<String>,
     /// Server discovery tags (e.g. `["freeroam", "high"]`).
     pub tags: Vec<String>,
+    /// Optional public `https://` server icon URL (`<= 256` chars) advertised in masterlist heartbeats.
+    pub icon_url: Option<String>,
+    /// Optional public `https://` server banner URL (`<= 256` chars) advertised in masterlist heartbeats.
+    pub banner_url: Option<String>,
+    /// Optional plain-text server description (`<= 500` chars) advertised in masterlist heartbeats.
+    pub description: Option<String>,
+    /// Optional public `https://` website URL (`<= 200` chars) advertised in masterlist heartbeats.
+    pub website: Option<String>,
+    /// Optional Discord invite URL (`https://discord.gg/...` or `https://discord.com/invite/...`).
+    pub discord: Option<String>,
     /// Explicit resources listed via `ensure <name>` in `server.cfg`.
     pub ensured_resources: Vec<String>,
     /// Server-only (non-replicated) ConVars loaded from `server.toml` `[convars]` or `server.cfg` `set <key> <val>`.
@@ -1719,12 +1746,18 @@ pub struct ServerConfig {
     pub allow_http_resources: Vec<String>,
     /// Server-level allowlist of resources (any `api_version`) permitted to call `AddAce` / `AddPrincipal`.
     pub allow_ace_mutate_resources: Vec<String>,
+    /// Resources allowed to run C# (compiled `.dll` server scripts, unsandboxed .NET); empty
+    /// (the default) runs none.
+    pub allow_csharp_resources: Vec<String>,
     /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
     pub has_capabilities_section: bool,
     /// V3 Anti-Cheat v2 `[anticheat]` configuration (default enabled in `Warn`/`Log` safe mode).
     pub anticheat: AntiCheatConfig,
     /// Require Ed25519 `.sig.json` resource pack signatures before loading resources (default `false` for V2 compat).
     pub require_signed_resources: bool,
+    /// List each player's `ip:<address>` in server Lua `GetPlayerIdentifiers` (default `false`:
+    /// player addresses stay out of scripts).
+    pub script_player_ips: bool,
     /// Trusted Ed25519 64-hex public keys allowed to sign resources when `require_signed_resources = true`.
     pub resource_signing_pubkeys: Vec<String>,
     /// Enable Masterlist v2 `SignedServerHeartbeat` emission when `masterlist_url` is configured.
@@ -1817,6 +1850,10 @@ impl fmt::Debug for ServerConfig {
                 "admin_api_token",
                 &self.admin_api_token.as_ref().map(|_| "***"),
             )
+            .field(
+                "webpanel_delegation_token",
+                &self.webpanel_delegation_token.as_ref().map(|_| "***"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1866,12 +1903,18 @@ impl Default for ServerConfig {
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
             asset_cdn_url: None,
             admin_api_token: None,
+            webpanel_delegation_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
             web_panel_bind: None,
             config_path: None,
             masterlist_url: None,
             public_endpoint: None,
             tags: Vec::new(),
+            icon_url: None,
+            banner_url: None,
+            description: None,
+            website: None,
+            discord: None,
             ensured_resources: Vec::new(),
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
@@ -1899,9 +1942,11 @@ impl Default for ServerConfig {
             ace_rules: Vec::new(),
             allow_http_resources: Vec::new(),
             allow_ace_mutate_resources: Vec::new(),
+            allow_csharp_resources: Vec::new(),
             has_capabilities_section: false,
             anticheat: AntiCheatConfig::default(),
             require_signed_resources: false,
+            script_player_ips: false,
             resource_signing_pubkeys: Vec::new(),
             masterlist_v2_enabled: false,
             masterlist_region: "US".to_owned(),
@@ -1919,6 +1964,19 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Returns the sanitized optional masterlist showcase metadata (`icon_url`, `banner_url`,
+    /// `description`, `website`, `discord`) configured under `[server]`.
+    pub fn server_metadata(&self) -> ServerMetadata {
+        ServerMetadata {
+            icon_url: self.icon_url.clone(),
+            banner_url: self.banner_url.clone(),
+            description: self.description.clone(),
+            website: self.website.clone(),
+            discord: self.discord.clone(),
+        }
+        .sanitized()
+    }
+
     /// Parses a `server.toml` file (supports `[section]` headers, `#` comments,
     /// single- and multi-line `[...]` arrays, quoted strings, booleans, floats, and integers).
     /// Reads one `[shop_zones]` line: `kind | name | x, y, z | radius`.
@@ -2186,6 +2244,9 @@ impl ServerConfig {
                 "admin_api_token" if !unquoted.is_empty() => {
                     cfg.admin_api_token = Some(unquoted.to_owned());
                 }
+                "webpanel_delegation_token" if !unquoted.is_empty() => {
+                    cfg.webpanel_delegation_token = Some(unquoted.to_owned());
+                }
                 "admin_api_bind" if !unquoted.is_empty() => {
                     cfg.admin_api_bind = unquoted.to_owned();
                 }
@@ -2254,6 +2315,21 @@ impl ServerConfig {
                 }
                 "tags" | "sv_tags" => {
                     cfg.tags = parse_string_list(val);
+                }
+                "icon_url" => {
+                    cfg.icon_url = sanitize_https_public_url(unquoted, MAX_SERVER_IMAGE_URL_LEN);
+                }
+                "banner_url" => {
+                    cfg.banner_url = sanitize_https_public_url(unquoted, MAX_SERVER_IMAGE_URL_LEN);
+                }
+                "description" => {
+                    cfg.description = sanitize_server_description(unquoted);
+                }
+                "website" => {
+                    cfg.website = sanitize_https_public_url(unquoted, MAX_SERVER_WEBSITE_URL_LEN);
+                }
+                "discord" => {
+                    cfg.discord = sanitize_discord_invite_url(unquoted);
                 }
                 // World & AI toggles
                 "preset" | "world_preset" if !unquoted.is_empty() => {
@@ -2409,6 +2485,11 @@ impl ServerConfig {
                     cfg.has_capabilities_section = true;
                     cfg.allow_ace_mutate_resources = parse_string_list(val);
                 }
+                // Not part of the capability policy: C# runs only where listed, whatever else
+                // `[capabilities]` holds.
+                "allow_csharp_resources" => {
+                    cfg.allow_csharp_resources = parse_string_list(val);
+                }
                 "anticheat_enabled" | "ac_enabled" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.anticheat.enabled = b;
@@ -2466,6 +2547,11 @@ impl ServerConfig {
                 }
                 "resource_signing_pubkeys" => {
                     cfg.resource_signing_pubkeys = parse_string_list(val);
+                }
+                "script_player_ips" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.script_player_ips = b;
+                    }
                 }
                 "masterlist_v2_enabled" | "masterlist_v2" => {
                     if let Some(b) = parse_bool(unquoted) {
@@ -2761,6 +2847,9 @@ impl ServerConfig {
                 }
                 "admin_api_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.admin_api_token = Some(tokens[1].clone());
+                }
+                "webpanel_delegation_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.webpanel_delegation_token = Some(tokens[1].clone());
                 }
                 "admin_api_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.admin_api_bind = tokens[1].clone();
@@ -3289,6 +3378,13 @@ mod tests {
     }
 
     #[test]
+    fn script_player_ips_is_off_unless_set() {
+        assert!(!ServerConfig::parse_toml(DEFAULT_SERVER_TOML).script_player_ips);
+        let on = ServerConfig::parse_toml("[resources]\nscript_player_ips = true\n");
+        assert!(on.script_player_ips);
+    }
+
+    #[test]
     fn default_server_toml_parses_cleanly_and_matches_example_file() {
         let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -3607,6 +3703,7 @@ disabled_resources = ["americasm-economy"]
         )];
         custom.ace_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
         custom.allow_http_resources = vec!["my-webhook".to_owned()];
+        custom.allow_csharp_resources = vec!["my-cs".to_owned()];
         custom.resources_dir = PathBuf::from("custom_resources");
         custom.weather = "RAIN".to_owned();
         custom.traffic_density = 0.45;
@@ -3622,6 +3719,7 @@ disabled_resources = ["americasm-economy"]
         assert_eq!(reloaded.ace_principals, custom.ace_principals);
         assert_eq!(reloaded.ace_rules, custom.ace_rules);
         assert_eq!(reloaded.allow_http_resources, vec!["my-webhook".to_owned()]);
+        assert_eq!(reloaded.allow_csharp_resources, vec!["my-cs".to_owned()]);
         assert_eq!(reloaded.resources_dir, PathBuf::from("custom_resources"));
         assert_eq!(reloaded.weather, "RAIN");
         assert!((reloaded.traffic_density - 0.45).abs() < 1e-4);
@@ -3784,5 +3882,53 @@ rules = ["No RDM", "No VDM"]
         let reparsed = ServerConfig::parse_toml(&patched);
         assert_eq!(reparsed.ace_rules.len(), 1);
         assert_eq!(reparsed.loading_screen.rules, vec!["Rule Alpha"]);
+    }
+
+    #[test]
+    fn server_toml_parses_and_sanitizes_optional_showcase_metadata() {
+        let valid_toml = r#"
+[server]
+name = "Portwatch RP"
+icon_url = "https://cdn.americasm.tech/portwatch/icon.png"
+banner_url = "https://cdn.americasm.tech/portwatch/banner.jpg"
+description = "Coastal roleplay with custom jobs & housing."
+website = "https://portwatch.example.com"
+discord = "https://discord.gg/portwatch2"
+"#;
+        let cfg = ServerConfig::parse_toml(valid_toml);
+        let meta = cfg.server_metadata();
+        assert_eq!(
+            meta.icon_url.as_deref(),
+            Some("https://cdn.americasm.tech/portwatch/icon.png")
+        );
+        assert_eq!(
+            meta.banner_url.as_deref(),
+            Some("https://cdn.americasm.tech/portwatch/banner.jpg")
+        );
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Coastal roleplay with custom jobs & housing.")
+        );
+        assert_eq!(meta.website.as_deref(), Some("https://portwatch.example.com"));
+        assert_eq!(
+            meta.discord.as_deref(),
+            Some("https://discord.gg/portwatch2")
+        );
+
+        let unsafe_toml = r#"
+[server]
+name = "Unsafe Server"
+icon_url = "javascript:alert(1)"
+banner_url = "https://127.0.0.1/internal.jpg"
+description = "Safe text only"
+website = "http://not-https.example.com"
+discord = "https://discord.com/channels/1/2"
+"#;
+        let bad = ServerConfig::parse_toml(unsafe_toml);
+        assert_eq!(bad.icon_url, None);
+        assert_eq!(bad.banner_url, None);
+        assert_eq!(bad.description.as_deref(), Some("Safe text only"));
+        assert_eq!(bad.website, None);
+        assert_eq!(bad.discord, None);
     }
 }

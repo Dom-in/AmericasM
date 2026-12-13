@@ -201,11 +201,10 @@ pub fn is_likely_host_runtime_dir(dir: &Path) -> bool {
     {
         return true;
     }
-    if dir_has_known_host_exe(dir) && dir.join("game-dir.txt").is_file() {
-        return true;
-    }
-
-    false
+    // A flat, renamed package may not create data/ or mods/ until first run.
+    // Keep an unrelated program next to a text file out of Setup's suggestions.
+    dir.join("game-dir.txt").is_file()
+        && (dir_has_known_host_exe(dir) || crate::host::detect_by_content(dir).is_some())
 }
 
 /// `true` when `dir` holds a program named like one of the built-in host profiles (`host.rs`).
@@ -484,17 +483,21 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
             "$log = Join-Path $logs 'americasm-play.log'\r\n",
             "Set-Location $here\r\n",
             "$args_ = @('run', \"`\"$title`\"\", '--execute')\r\n",
-            "if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }\r\n",
-            "$args_ += '--'\r\n",
-            "if (-not $Intro) { $args_ += '-skipToIIS' }\r\n",
             "Write-Host \"[AmericasM] Isolated MP data: $($env:LARP_DATA_DIR) (SP data\\ untouched)\"\r\n",
             "$hostExe = 'larp.exe', 'vodka.exe', 'victory.exe' | ForEach-Object { Join-Path $bin $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1\r\n",
             "if (-not $hostExe) { throw \"no host runtime (larp.exe, vodka.exe or victory.exe) in $bin\" }\r\n",
             "# Hosts that take --console pick Series X or Series S from it (Series X unless -SeriesS).\r\n",
-            "if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($hostExe)).Contains('--console series-s')) {\r\n",
+            "$hostText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($hostExe))\r\n",
+            "if ($hostText.Contains('--console series-s') -or ($hostText.Contains('console') -and $hostText.Contains('series-x') -and $hostText.Contains('series-s'))) {\r\n",
             "    $console = if ($SeriesS) { 'series-s' } else { 'series-x' }\r\n",
-            "    $args_ = @($args_[0..2]) + @('--console', $console) + @($args_[3..($args_.Count - 1)])\r\n",
+            "    $args_ += @('--console', $console)\r\n",
             "}\r\n",
+            "if ($opt['stream_budget'] -ne 'default' -and ((Split-Path -Leaf $hostExe) -ne 'victory.exe' -or $hostText.Contains('stream-budget'))) {\r\n",
+            "    $args_ += @('--stream-budget', $opt['stream_budget'])\r\n",
+            "}\r\n",
+            "$hostText = $null\r\n",
+            "$args_ += '--'\r\n",
+            "if (-not $Intro) { $args_ += '-skipToIIS' }\r\n",
             "if ((Split-Path -Leaf $hostExe) -eq 'victory.exe') {\r\n",
             "    $env:VICTORY_DATA_DIR = $env:LARP_DATA_DIR\r\n",
             "    $env:VICTORY_CACHE_DIR = $env:LARP_CACHE_DIR\r\n",

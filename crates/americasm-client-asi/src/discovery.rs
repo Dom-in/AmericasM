@@ -753,6 +753,12 @@ pub struct ResolvedWorld3dSync {
     pub blip_name_value_make: Option<usize>,
     pub blip_set_name: Option<usize>,
     pub blip_name_drop: Option<usize>,
+    /// The blip setters: the blip for a handle (handle), give a blip a style (blip, hash), move a
+    /// blip (handle, &pos), and the vtable of a target with a radius (see `script_blips`).
+    pub blip_from_handle: Option<usize>,
+    pub blip_set_style: Option<usize>,
+    pub blip_set_coords: Option<usize>,
+    pub vtable_blip_target_area: Option<usize>,
     /// Engine objects for replicated world props: fill a creation description (desc, model
     /// index, entity type), make the object from it (desc), delete one (object, now), and the
     /// global holding the object pool (entity type 4).
@@ -999,6 +1005,10 @@ impl ResolvedWorld3dSync {
             blip_name_value_make: get(&["blip_name_value_make"]),
             blip_set_name: get(&["blip_set_name"]),
             blip_name_drop: get(&["blip_name_drop"]),
+            blip_from_handle: get(&["blip_from_handle"]),
+            blip_set_style: get(&["blip_set_style"]),
+            blip_set_coords: get(&["blip_set_coords"]),
+            vtable_blip_target_area: get(&["vtable_blip_target_area"]),
             object_desc_init: get(&["object_desc_init"]),
             object_create_from_desc: get(&["object_create_from_desc"]),
             object_delete: get(&["object_delete"]),
@@ -1557,6 +1567,103 @@ impl ResolvedSettingsTabs {
     ];
 }
 
+/// The pause menu's entries and input prompts, for the trimmed menu ([`crate::pause_trim`]).
+/// All or nothing: the trim stays off when any pattern is missing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedPauseTrim {
+    /// The two UI panel classes' vtables (shared with [`ResolvedSettingsTabs`]).
+    pub vtable_panel: usize,
+    pub vtable_holder_part: usize,
+    /// The input prompt class's vtable (the menu's button prompts).
+    pub vtable_input_prompt: usize,
+}
+
+impl ResolvedPauseTrim {
+    /// The pause menu's addresses, or `None` when any pattern is missing.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |name: &str| map.get(name).copied();
+        Some(Self {
+            vtable_panel: get("vtable_ui_panel")?,
+            vtable_holder_part: get("vtable_ui_holder_part")?,
+            vtable_input_prompt: get("vtable_ui_input_prompt")?,
+        })
+    }
+
+    /// The pattern names, for a log line naming what is missing.
+    pub const NAMES: [&'static str; 3] = [
+        "vtable_ui_panel",
+        "vtable_ui_holder_part",
+        "vtable_ui_input_prompt",
+    ];
+}
+
+/// The game's feed ticker and hint box, posted the way their natives post them
+/// ([`crate::native_notify`]). All or nothing: the feature stays off when any pattern is missing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedNativeNotify {
+    /// The ticker native's handler (`0xDEC439A6D9502CAB`).
+    pub ticker_native: usize,
+    /// The hint native's handler (`0x808D0C83BECE7ACE`).
+    pub hint_native: usize,
+    /// The lock the HUD natives hold while they run, and its take and release.
+    pub feed_lock: usize,
+    pub feed_lock_enter: usize,
+    pub feed_lock_leave: usize,
+    /// The ticker post and the hint post the natives reach (checked at install).
+    pub ticker_post: usize,
+    pub hint_post: usize,
+    /// `get() -> feed manager`.
+    pub feed_manager_get: usize,
+    /// `alloc(size) -> ptr` (16-byte aligned).
+    pub ui_alloc: usize,
+    /// `ctor(msg, &fields, type_info) -> msg`.
+    pub ticker_ctor: usize,
+    pub hint_ctor: usize,
+    /// `post(manager, message_type, msg) -> id` (0 and the message freed when refused).
+    pub feed_post: usize,
+    /// `set(field, const char*)`.
+    pub string_set: usize,
+}
+
+impl ResolvedNativeNotify {
+    /// The feed's addresses, or `None` when any pattern is missing.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |name: &str| map.get(name).copied();
+        Some(Self {
+            ticker_native: get("native_notify_ticker_native")?,
+            hint_native: get("native_notify_hint_native")?,
+            feed_lock: get("native_notify_feed_lock")?,
+            feed_lock_enter: get("native_notify_feed_lock_enter")?,
+            feed_lock_leave: get("native_notify_feed_lock_leave")?,
+            ticker_post: get("native_notify_ticker_post")?,
+            hint_post: get("native_notify_hint_post")?,
+            feed_manager_get: get("native_notify_feed_manager_get")?,
+            ui_alloc: get("native_notify_ui_alloc")?,
+            ticker_ctor: get("native_notify_ticker_ctor")?,
+            hint_ctor: get("native_notify_hint_ctor")?,
+            feed_post: get("native_notify_feed_post")?,
+            string_set: get("native_notify_string_set")?,
+        })
+    }
+
+    /// The pattern names, for a log line naming what is missing.
+    pub const NAMES: [&'static str; 13] = [
+        "native_notify_ticker_native",
+        "native_notify_hint_native",
+        "native_notify_feed_lock",
+        "native_notify_feed_lock_enter",
+        "native_notify_feed_lock_leave",
+        "native_notify_ticker_post",
+        "native_notify_hint_post",
+        "native_notify_feed_manager_get",
+        "native_notify_ui_alloc",
+        "native_notify_ticker_ctor",
+        "native_notify_hint_ctor",
+        "native_notify_feed_post",
+        "native_notify_string_set",
+    ];
+}
+
 /// Custom content entry points: the `fiDevice` mount layer and the loose-file streaming
 /// registrar (resource `stream/` folders). All optional; the feature stays off when any is missing.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1630,6 +1737,8 @@ pub struct DiscoveredTitle {
     pub stability_hooks: ResolvedStabilityHooks,
     pub stream_content: ResolvedStreamContent,
     pub settings_tabs: Option<ResolvedSettingsTabs>,
+    pub pause_trim: Option<ResolvedPauseTrim>,
+    pub native_notify: Option<ResolvedNativeNotify>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2066,6 +2175,24 @@ pub unsafe fn validate_mapped_candidate(
             .collect();
         crate::diag_log::log("settings_tabs_unresolved", &missing.join(","));
     }
+    let pause_trim = ResolvedPauseTrim::from_symbol_map(&toml_map);
+    if pause_trim.is_none() {
+        let missing: Vec<&str> = ResolvedPauseTrim::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !toml_map.contains_key(*n))
+            .collect();
+        crate::diag_log::log("pause_trim_unresolved", &missing.join(","));
+    }
+    let native_notify = ResolvedNativeNotify::from_symbol_map(&toml_map);
+    if native_notify.is_none() {
+        let missing: Vec<&str> = ResolvedNativeNotify::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !toml_map.contains_key(*n))
+            .collect();
+        crate::diag_log::log("native_notify_unresolved", &missing.join(","));
+    }
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -2080,6 +2207,8 @@ pub unsafe fn validate_mapped_candidate(
         stability_hooks,
         stream_content,
         settings_tabs,
+        pause_trim,
+        native_notify,
     })
 }
 

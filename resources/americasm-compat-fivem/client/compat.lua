@@ -481,6 +481,83 @@ function Compat.ExecuteCommandClient(cmd)
     return false, cmd
 end
 
+-- GTA's text commands for the notification feed and help text, as ESX's ShowNotification and
+-- many scripts call them: Begin* names the text (a label, or "STRING"), AddTextComponent*
+-- adds its parts, End* shows it as an AmericasM notice. GTA colour codes (~g~, ~s~, ...) are
+-- dropped and ~n~ is a space.
+local textCommand = { entry = "STRING", parts = {} }
+
+local function beginTextCommand(entry)
+    textCommand.entry = tostring(entry or "STRING")
+    textCommand.parts = {}
+end
+
+local function addTextComponent(value)
+    local parts = textCommand.parts
+    if #parts < 32 and value ~= nil then
+        parts[#parts + 1] = tostring(value)
+    end
+end
+
+Compat.BeginTextCommand = beginTextCommand
+Compat.AddTextComponent = addTextComponent
+
+--- The text built since the last Begin*, its parts in a label's ~a~ places (or joined).
+function Compat.TakeCommandText()
+    local entry, parts = textCommand.entry, textCommand.parts
+    textCommand.entry, textCommand.parts = "STRING", {}
+    local text
+    local label = Compat.TextEntries[entry]
+    if label ~= nil then
+        local i = 0
+        text = label:gsub("~a~", function()
+            i = i + 1
+            return parts[i] or ""
+        end)
+    else
+        text = table.concat(parts)
+    end
+    text = text:gsub("~n~", " "):gsub("~[%a_]+~", "")
+    return text
+end
+
+local function showNotice(notice)
+    if type(Notify) == "function" then
+        Notify(notice)
+    elseif type(ShowNotification) == "function" then
+        ShowNotification(type(notice) == "table" and (notice.description or "") or notice)
+    end
+end
+
+function Compat.EndTextCommandThefeedPostTicker()
+    local text = Compat.TakeCommandText()
+    if text ~= "" then
+        showNotice(text)
+    end
+    return 0
+end
+
+--- `EndTextCommandThefeedPostMessagetext(txd, txn, flash, iconType, sender, subject)`: a
+--- notice titled with the sender (the picture is not shown).
+function Compat.EndTextCommandThefeedPostMessagetext(_txd, _txn, _flash, _icon, sender, subject)
+    local text = Compat.TakeCommandText()
+    local title = tostring(sender or "")
+    if subject ~= nil and tostring(subject) ~= "" then
+        title = title ~= "" and (title .. " - " .. tostring(subject)) or tostring(subject)
+    end
+    if text ~= "" or title ~= "" then
+        showNotice({ title = title, description = text })
+    end
+    return 0
+end
+
+function Compat.EndTextCommandDisplayHelp()
+    local text = Compat.TakeCommandText()
+    if text ~= "" and type(ShowHelpText) == "function" then
+        ShowHelpText(text)
+    end
+end
+
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -524,6 +601,24 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetDisplayNameFromVehicleModel", Compat.GetDisplayNameFromVehicleModel },
         { "AddTextEntry", Compat.AddTextEntry },
         { "GetLabelText", Compat.GetLabelText },
+        { "BeginTextCommandThefeedPost", beginTextCommand },
+        { "SetNotificationTextEntry", beginTextCommand },
+        { "BeginTextCommandDisplayHelp", beginTextCommand },
+        { "AddTextComponentSubstringPlayerName", addTextComponent },
+        { "AddTextComponentString", addTextComponent },
+        { "AddTextComponentSubstringKeyboardDisplay", addTextComponent },
+        { "AddTextComponentSubstringWebsite", addTextComponent },
+        { "AddTextComponentInteger", addTextComponent },
+        { "AddTextComponentFloat", function(value, decimals)
+            addTextComponent(string.format("%." .. (math.tointeger(decimals) or 2) .. "f", tonumber(value) or 0))
+        end },
+        { "AddTextComponentSubstringTextLabel", function(label) addTextComponent(Compat.GetLabelText(label)) end },
+        { "EndTextCommandThefeedPostTicker", Compat.EndTextCommandThefeedPostTicker },
+        { "DrawNotification", Compat.EndTextCommandThefeedPostTicker },
+        { "EndTextCommandThefeedPostMessagetext", Compat.EndTextCommandThefeedPostMessagetext },
+        { "EndTextCommandDisplayHelp", Compat.EndTextCommandDisplayHelp },
+        { "ThefeedSetNextPostBackgroundColor", function() end },
+        { "ThefeedRemoveItem", function() end },
         { "LoadResourceFile", Compat.UnsupportedStub("LoadResourceFile", nil, "ship data as Lua tables in shared scripts") },
     }
     for i = 1, #fivemNatives do

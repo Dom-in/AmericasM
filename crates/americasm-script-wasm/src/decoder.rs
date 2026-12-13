@@ -508,6 +508,7 @@ fn decode_code_body(bytes: &[u8], resource: &str) -> Result<CodeBody, ScriptErro
     let mut ctrl_stack: Vec<(u8, usize, Option<usize>)> = Vec::new();
 
     while !r.is_eof() {
+        let op_offset = r.pos;
         let op = r.read_u8()?;
         let pc = instrs.len();
         match op {
@@ -674,7 +675,7 @@ fn decode_code_body(bytes: &[u8], resource: &str) -> Result<CodeBody, ScriptErro
             0xAD => instrs.push(Instr::I64ExtendI32U),
             other => {
                 return Err(ScriptError::SandboxViolation(format!(
-                    "WASM module '{resource}': unsupported opcode 0x{other:02x}"
+                    "WASM module '{resource}': unsupported opcode 0x{other:02x} at code body offset {op_offset} (instruction #{pc})"
                 )));
             }
         }

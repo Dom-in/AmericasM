@@ -18,9 +18,13 @@ page = "ui/loading.html"
 loadscreen = "ui/loading.html"
 loadscreen_manual_shutdown = false
 layer = "loading"
-cursor_allowed = false
+cursor_allowed = true
+privacy = "safe"
 files = [
     "ui/loading.html",
     "ui/style.css",
     "ui/app.js",
+    "ui/rules_gate.html",
+    "ui/rules_gate.css",
+    "ui/rules_gate.js",
 ]

@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MAGIC: u32 = 0xa847_8889;
 /// Smaller tables (mission text) also exist; the game's main one has tens of thousands.
 const MIN_ENTRIES: u32 = 0x1000;
+/// Entry count above which a table is likely the game's main global text table rather than an
+/// early-loaded secondary/mission table. While below this threshold, [`keep`] rescans on every
+/// tick so latching an early non-main table never leaves Settings tab labels permanently blank.
+const MAIN_TABLE_CONFIDENT_ENTRIES: u32 = 0x8000;
 const GROUP: usize = 0x110;
 /// A lookup slot's tag when the slot is empty.
 const EMPTY: u8 = 0x80;
@@ -39,7 +43,8 @@ pub struct SelfProcess;
 impl Memory for SelfProcess {
     fn regions(&self) -> Vec<(usize, usize)> {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
         };
         let mut out = Vec::new();
         let mut at = 0x1_0000usize;
@@ -56,10 +61,19 @@ impl Memory for SelfProcess {
             if n == 0 || mbi.RegionSize == 0 {
                 break;
             }
-            let readable = mbi.State == MEM_COMMIT
+            // The text table and its lookup are written to (our entries go in): only writable
+            // memory can hold them. The image's read-only data can hold bytes that look like a
+            // table header, and writing there crashed the game at boot.
+            let writable = mbi.Protect
+                & (PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY)
+                != 0;
+            let usable = mbi.State == MEM_COMMIT
                 && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
-                && mbi.Protect != 0;
-            if readable {
+                && writable;
+            if usable {
                 out.push((mbi.BaseAddress as usize, mbi.RegionSize));
             }
             at = mbi.BaseAddress as usize + mbi.RegionSize;
@@ -102,14 +116,19 @@ fn table_at(mem: &impl Memory, at: usize, image: (usize, usize)) -> Option<(u32,
     let count = u32::from_le_bytes(h[4..8].try_into().ok()?) >> 4;
     let entries = u64::from_le_bytes(h[8..16].try_into().ok()?) as usize;
     let lookup = u64::from_le_bytes(h[0x28..0x30].try_into().ok()?) as usize;
+    // The table, its entries and its lookup are the game's heap; our entries are written into
+    // the lookup, so none of them may lie inside the image.
+    let in_image = |p: usize| (image.0..image.1).contains(&p);
+    if in_image(at) || in_image(entries) || in_image(lookup) {
+        return None;
+    }
     let vt = read_usize(mem, entries)?;
     let mut probe = [0u8; 1];
-    (count >= MIN_ENTRIES && (image.0..image.1).contains(&vt) && mem.read(lookup, &mut probe))
-        .then_some((count, vt))
+    (count >= MIN_ENTRIES && in_image(vt) && mem.read(lookup, &mut probe)).then_some((count, vt))
 }
 
-/// The game's main text table: the largest one in memory, with its entries' vtable.
-pub fn find_table(mem: &impl Memory, image: (usize, usize)) -> Option<(usize, usize)> {
+/// The game's main text table: the largest one in memory, with its entries' vtable and entry count.
+pub fn find_table_with_count(mem: &impl Memory, image: (usize, usize)) -> Option<(usize, usize, u32)> {
     let mut best: Option<(u32, usize, usize)> = None;
     let mut buf = vec![0u8; 1 << 20];
     let magic = MAGIC.to_le_bytes();
@@ -133,7 +152,38 @@ pub fn find_table(mem: &impl Memory, image: (usize, usize)) -> Option<(usize, us
             at += k;
         }
     }
-    best.map(|(_, at, vt)| (at, vt))
+    best.map(|(n, at, vt)| (at, vt, n))
+}
+
+/// The game's main text table: the largest one in memory, with its entries' vtable.
+pub fn find_table(mem: &impl Memory, image: (usize, usize)) -> Option<(usize, usize)> {
+    find_table_with_count(mem, image).map(|(at, vt, _)| (at, vt))
+}
+
+/// Reconciles the currently latched text table against live memory.
+///
+/// Prevents [`keep`] from staying permanently latched to an early-loaded non-main table during
+/// startup: whenever the latched table has fewer than [`MAIN_TABLE_CONFIDENT_ENTRIES`] entries
+/// (or on periodic `rescan`), scans for a strictly larger table and switches immediately.
+pub fn refresh_table(
+    mem: &impl Memory,
+    image: (usize, usize),
+    current: Option<(usize, usize, u32)>,
+    rescan: bool,
+) -> Option<(usize, usize, u32)> {
+    let Some((cur_at, _cur_vt, _cur_n)) = current else {
+        return find_table_with_count(mem, image);
+    };
+    let Some((live_n, live_vt)) = table_at(mem, cur_at, image) else {
+        return find_table_with_count(mem, image);
+    };
+    if (rescan || live_n < MAIN_TABLE_CONFIDENT_ENTRIES)
+        && let Some((best_at, best_vt, best_n)) = find_table_with_count(mem, image)
+        && best_n > live_n
+    {
+        return Some((best_at, best_vt, best_n));
+    }
+    Some((cur_at, live_vt, live_n))
 }
 
 /// The entry for `key` in the table at `table`.
@@ -321,18 +371,31 @@ fn insert_added(table: usize, vt: usize) -> usize {
 #[cfg(windows)]
 pub fn keep(image: (usize, usize)) {
     let mem = SelfProcess;
-    let mut table: Option<(usize, usize)> = None;
+    let mut table: Option<(usize, usize, u32)> = None;
+    let mut tick: u32 = 0;
     loop {
-        if table.is_none_or(|(t, _)| table_at(&mem, t, image).is_none()) {
-            table = find_table(&mem, image);
-            match table {
-                Some((t, _)) => {
-                    crate::diag_log::log("settings_tabs_text", &format!("table={t:#x}"))
+        let prev = table;
+        let rescan = tick.is_multiple_of(5);
+        table = refresh_table(&mem, image, table, rescan);
+        if table.map(|(t, _, n)| (t, n)) != prev.map(|(t, _, n)| (t, n)) {
+            match (prev, table) {
+                (_, Some((t, _, n))) => {
+                    crate::diag_log::log(
+                        "settings_tabs_text",
+                        &format!("table={t:#x} entries={n}"),
+                    );
                 }
-                None => crate::diag_log::log("settings_tabs_text", "table not found yet"),
+                (Some(_), None) => {
+                    crate::diag_log::log("settings_tabs_text", "table lost; rescanning");
+                }
+                (None, None) => {
+                    if tick.is_multiple_of(5) {
+                        crate::diag_log::log("settings_tabs_text", "table not found yet");
+                    }
+                }
             }
         }
-        if let Some((t, vt)) = table {
+        if let Some((t, vt, _)) = table {
             ENTRY_VT.store(vt, Ordering::Release);
             TABLE.store(t, Ordering::Release);
             let n = insert_added(t, vt);
@@ -342,11 +405,8 @@ pub fn keep(image: (usize, usize)) {
         } else {
             TABLE.store(0, Ordering::Release);
         }
-        std::thread::sleep(std::time::Duration::from_secs(if table.is_some() {
-            2
-        } else {
-            10
-        }));
+        tick = tick.wrapping_add(1);
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 
@@ -423,9 +483,75 @@ mod tests {
     }
 
     #[test]
+    fn a_table_that_points_into_the_image_is_never_taken() {
+        // Bytes in the image's read-only data that look like a table header: writing our
+        // entries through such a lookup crashed the game at boot.
+        let base = IMAGE.0;
+        let m = Fake {
+            base,
+            bytes: RefCell::new(vec![0; 0x20_0000]),
+        };
+        table(&m, base + 0x100, 0x9000, base + 0x1000, base + 0x10_0000);
+        assert_eq!(find_table(&m, IMAGE), None);
+        // A heap table whose lookup lies in the image is refused too.
+        let heap = 0x1_0000_0000;
+        let h = Fake {
+            base: heap,
+            bytes: RefCell::new(vec![0; 0x20_0000]),
+        };
+        table(&h, heap + 0x100, 0x9000, heap + 0x1000, IMAGE.0 + 0x10);
+        assert_eq!(table_at(&h, heap + 0x100, IMAGE), None);
+    }
+
+    #[test]
     fn our_keys_are_stable_and_never_zero() {
         assert_eq!(our_key("tab:voice"), our_key("tab:voice"));
         assert_ne!(our_key("tab:voice"), our_key("tab:binds"));
         assert_ne!(our_key(""), 0);
+    }
+
+    #[test]
+    fn refresh_table_upgrades_from_early_secondary_table_to_main_table_when_loaded() {
+        let base = 0x1_0000_0000;
+        let m = Fake {
+            base,
+            bytes: RefCell::new(vec![0; 0x20_0000]),
+        };
+        let lookup = base + 0x10_0000;
+
+        // Boot phase: only a smaller non-main table (0x2000 entries) exists in memory.
+        table(&m, base + 0x100, 0x2000, base + 0x1000, lookup);
+        let latched = refresh_table(&m, IMAGE, None, false);
+        assert_eq!(latched, Some((base + 0x100, VT, 0x2000)));
+
+        // Later during load: the real main text table (0x12000 entries) finishes loading at a
+        // different address while the smaller secondary table remains valid in memory.
+        table(&m, base + 0x400, 0x12000, base + 0x2000, lookup);
+
+        // Even with `rescan = false`, because the latched table is below
+        // MAIN_TABLE_CONFIDENT_ENTRIES, refresh_table must immediately upgrade to the main table.
+        let upgraded = refresh_table(&m, IMAGE, latched, false);
+        assert_eq!(upgraded, Some((base + 0x400, VT, 0x12000)));
+
+        // Once on the main table, steady-state refresh stays pinned without churning.
+        assert_eq!(
+            refresh_table(&m, IMAGE, upgraded, false),
+            Some((base + 0x400, VT, 0x12000))
+        );
+
+        // If a language switch builds an even larger main table while the old one is still mapped,
+        // periodic `rescan = true` picks up the new table.
+        table(&m, base + 0x800, 0x13000, base + 0x3000, lookup);
+        assert_eq!(
+            refresh_table(&m, IMAGE, upgraded, true),
+            Some((base + 0x800, VT, 0x13000))
+        );
+
+        // If the latched table's header is invalidated/overwritten, refresh_table falls back cleanly.
+        m.put(base + 0x800, &0u32.to_le_bytes());
+        assert_eq!(
+            refresh_table(&m, IMAGE, Some((base + 0x800, VT, 0x13000)), false),
+            Some((base + 0x400, VT, 0x12000))
+        );
     }
 }

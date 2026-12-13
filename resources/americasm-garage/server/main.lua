@@ -3,10 +3,14 @@
 -- parameterized `DbExecute`/`DbQuery` when configured on the server VM, with clean
 -- in-memory fallback for standalone tests.
 
-local playerGarages = {} -- [ownerCtaId] = { [plate] = { plate, model, garageId, stored, locked, ownerCtaId } }
+local playerGarages = {} -- [ownerCtaId] = { [plate] = { plate, model, garageId, stored, locked, state, ownerCtaId } }
 local plateOwners = {}   -- [plate] = ownerCtaId
 local activeCtaByPid = {} -- [playerId] = ownerCtaId
-local dbReady = false
+local pendingTxByCta = {} -- [ownerCtaId] = { status, txId, plate, model, garageId, amount }
+local nextTxSeq = 0
+local storage = "unloaded" -- "unloaded" | "memory" | "sqlite" | "unavailable"
+local startupResetDone = false
+local GARAGE_DB_UNAVAILABLE = "garage database unavailable, please try again"
 local GARAGE_INTERACT_RADIUS = 15.0
 
 local function isFiniteNumber(n)
@@ -58,26 +62,54 @@ local function isNearGarage(pid, garageId)
 end
 
 local function initGarageDb()
+    if storage == "memory" or storage == "sqlite" then
+        return storage == "sqlite"
+    end
     if type(DbExecute) ~= "function" or type(DbQuery) ~= "function" then
-        dbReady = false
+        if storage == "unloaded" then
+            storage = "memory"
+        end
         return false
     end
-    local ok = pcall(
+    local ok, result = pcall(
         DbExecute,
         "CREATE TABLE IF NOT EXISTS res_americasm_garage_vehicles (plate TEXT PRIMARY KEY, owner_cta_id TEXT NOT NULL, model TEXT NOT NULL, garage_id TEXT NOT NULL, stored INTEGER NOT NULL, locked INTEGER NOT NULL)",
         {}
     )
-    dbReady = ok == true
-    return dbReady
+    if ok and type(result) == "number" then
+        storage = "sqlite"
+        if not startupResetDone then
+            local okReset = pcall(
+                DbExecute,
+                "UPDATE res_americasm_garage_vehicles SET stored = 1 WHERE stored = 0",
+                {}
+            )
+            if okReset then
+                startupResetDone = true
+            end
+        end
+    elseif storage == "unloaded" and not ok
+        and string.find(tostring(result), "database bridge is not available on this server", 1, true) then
+        storage = "memory"
+    else
+        storage = "unavailable"
+    end
+    return storage == "sqlite"
 end
 
 local function persistNewVehicle(record)
-    if not dbReady or type(record.ownerCtaId) ~= "string" or record.ownerCtaId == "" then
-        return
+    if storage == "unloaded" or storage == "unavailable" then
+        initGarageDb()
     end
-    pcall(
+    if storage == "memory" then
+        return true
+    end
+    if storage ~= "sqlite" then
+        return false
+    end
+    local ok, affected = pcall(
         DbExecute,
-        "INSERT OR REPLACE INTO res_americasm_garage_vehicles (plate, owner_cta_id, model, garage_id, stored, locked) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO res_americasm_garage_vehicles (plate, owner_cta_id, model, garage_id, stored, locked) VALUES (?, ?, ?, ?, ?, ?)",
         {
             record.plate,
             record.ownerCtaId,
@@ -87,11 +119,18 @@ local function persistNewVehicle(record)
             record.locked and 1 or 0,
         }
     )
+    return ok == true and affected == 1
 end
 
 local function persistVehicleState(record)
-    if not dbReady or type(record.ownerCtaId) ~= "string" or record.ownerCtaId == "" then
+    if storage == "unloaded" or storage == "unavailable" then
+        initGarageDb()
+    end
+    if storage == "memory" then
         return true
+    end
+    if storage ~= "sqlite" or type(record.ownerCtaId) ~= "string" or record.ownerCtaId == "" then
+        return false
     end
     local ok, res = pcall(
         DbExecute,
@@ -104,58 +143,76 @@ local function persistVehicleState(record)
             record.ownerCtaId,
         }
     )
-    return ok == true and res ~= false
+    return ok == true and res == 1
 end
 
 local function lookupPlateOwner(plate)
     if plateOwners[plate] ~= nil then
-        return plateOwners[plate]
+        return plateOwners[plate], nil
     end
-    if not dbReady then
-        return nil
+    if storage == "unloaded" or storage == "unavailable" then
+        initGarageDb()
+    end
+    if storage == "memory" then
+        return nil, nil
+    end
+    if storage ~= "sqlite" then
+        return nil, GARAGE_DB_UNAVAILABLE
     end
     local ok, rows = pcall(
         DbQuery,
         "SELECT owner_cta_id FROM res_americasm_garage_vehicles WHERE plate = ?",
         { plate }
     )
-    if ok and type(rows) == "table" and type(rows[1]) == "table" then
+    if not ok or type(rows) ~= "table" then
+        return nil, GARAGE_DB_UNAVAILABLE
+    end
+    if type(rows[1]) == "table" then
         local owner = rows[1].owner_cta_id
         if type(owner) == "string" and owner ~= "" then
             plateOwners[plate] = owner
-            return owner
+            return owner, nil
         end
     end
-    return nil
+    return nil, nil
 end
 
 local function loadGarageFromDb(ownerCtaId)
-    local garage = {}
-    if not dbReady or type(ownerCtaId) ~= "string" or ownerCtaId == "" then
-        return garage
+    if storage == "unloaded" or storage == "unavailable" then
+        initGarageDb()
     end
+    if storage == "memory" then
+        return {}
+    end
+    if storage ~= "sqlite" or type(ownerCtaId) ~= "string" or ownerCtaId == "" then
+        return nil
+    end
+    local garage = {}
     local ok, rows = pcall(
         DbQuery,
         "SELECT plate, owner_cta_id, model, garage_id, stored, locked FROM res_americasm_garage_vehicles WHERE owner_cta_id = ?",
         { ownerCtaId }
     )
-    if ok and type(rows) == "table" then
-        for _, row in ipairs(rows) do
-            if type(row) == "table" then
-                local plate = SanitizePlate(row.plate)
-                local model = SanitizeGarageVehicleModel(row.model)
-                local garageId = NormalizeGarageId(row.garage_id)
-                if plate ~= nil and model ~= nil and garageId ~= nil then
-                    garage[plate] = {
-                        plate = plate,
-                        model = model,
-                        garageId = garageId,
-                        stored = (tonumber(row.stored) or 1) ~= 0,
-                        locked = (tonumber(row.locked) or 1) ~= 0,
-                        ownerCtaId = ownerCtaId,
-                    }
-                    plateOwners[plate] = ownerCtaId
-                end
+    if not ok or type(rows) ~= "table" then
+        return nil
+    end
+    for _, row in ipairs(rows) do
+        if type(row) == "table" then
+            local plate = SanitizePlate(row.plate)
+            local model = SanitizeGarageVehicleModel(row.model)
+            local garageId = NormalizeGarageId(row.garage_id)
+            if plate ~= nil and model ~= nil and garageId ~= nil then
+                local isStored = (tonumber(row.stored) or 1) ~= 0
+                garage[plate] = {
+                    plate = plate,
+                    model = model,
+                    garageId = garageId,
+                    stored = isStored,
+                    locked = (tonumber(row.locked) or 1) ~= 0,
+                    state = isStored and "stored" or "active",
+                    ownerCtaId = ownerCtaId,
+                }
+                plateOwners[plate] = ownerCtaId
             end
         end
     end
@@ -164,12 +221,16 @@ end
 
 local function ensureGarage(ctaId)
     if type(ctaId) ~= "string" or ctaId == "" then
-        return nil
+        return nil, "player identity unavailable"
     end
     if playerGarages[ctaId] == nil then
-        playerGarages[ctaId] = loadGarageFromDb(ctaId)
+        local loaded = loadGarageFromDb(ctaId)
+        if loaded == nil then
+            return nil, GARAGE_DB_UNAVAILABLE
+        end
+        playerGarages[ctaId] = loaded
     end
-    return playerGarages[ctaId]
+    return playerGarages[ctaId], nil
 end
 
 local function countOwnedVehicles(garage)
@@ -224,10 +285,17 @@ local function registerVehicle(playerId, rawModel, rawPlate, rawGarageId)
     if model == nil or plate == nil or garageId == nil then
         return false, "invalid model, plate (2-10 A-Z/0-9/-), or garage id"
     end
-    if lookupPlateOwner(plate) ~= nil then
+    local existingOwner, lookupErr = lookupPlateOwner(plate)
+    if lookupErr ~= nil then
+        return false, lookupErr
+    end
+    if existingOwner ~= nil then
         return false, "license plate already registered"
     end
-    local garage = ensureGarage(ctaId)
+    local garage, garageErr = ensureGarage(ctaId)
+    if garage == nil then
+        return false, garageErr
+    end
     if countOwnedVehicles(garage) >= GarageConfig.maxVehiclesPerPlayer then
         return false, "personal garage capacity reached"
     end
@@ -237,26 +305,101 @@ local function registerVehicle(playerId, rawModel, rawPlate, rawGarageId)
         garageId = garageId,
         stored = true,
         locked = true,
+        state = "stored",
         ownerCtaId = ctaId,
     }
+    if not persistNewVehicle(record) then
+        return false, "garage database write failed"
+    end
     garage[plate] = record
     plateOwners[plate] = ctaId
-    persistNewVehicle(record)
     syncGarageSummary(pid, ctaId)
     return true, record
 end
 
 local spawnedNetIds = {} -- [plate] = serverNetEntityId
 
+local function encodePendingTx(tx)
+    return table.concat({
+        tostring(tx.status),
+        tostring(tx.txId),
+        tostring(tx.plate),
+        tostring(tx.model),
+        tostring(tx.garageId),
+        tostring(math.floor(tonumber(tx.amount) or 0)),
+    }, "|")
+end
+
+local function decodePendingTx(raw)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local status, txId, plate, model, garageId, amtStr =
+        string.match(raw, "^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)|(%d+)$")
+    local amount = tonumber(amtStr)
+    if not status or not txId or not plate or not amount or amount <= 0 then
+        return nil
+    end
+    return {
+        status = status,
+        txId = txId,
+        plate = plate,
+        model = model,
+        garageId = garageId,
+        amount = math.floor(amount),
+    }
+end
+
+local function pendingTxKey(ctaId)
+    return "garage_tx:" .. tostring(ctaId)
+end
+
+local function savePendingTx(ctaId, tx)
+    pendingTxByCta[ctaId] = tx
+    if type(SetResourceKvp) == "function" then
+        pcall(SetResourceKvp, pendingTxKey(ctaId), encodePendingTx(tx))
+    end
+end
+
+local function loadPendingTx(ctaId)
+    if pendingTxByCta[ctaId] ~= nil then
+        return pendingTxByCta[ctaId]
+    end
+    if type(GetResourceKvpString) == "function" then
+        local ok, raw = pcall(GetResourceKvpString, pendingTxKey(ctaId))
+        if ok and type(raw) == "string" and raw ~= "" then
+            local decoded = decodePendingTx(raw)
+            if decoded ~= nil then
+                pendingTxByCta[ctaId] = decoded
+                return decoded
+            end
+        end
+    end
+    return nil
+end
+
+local function clearPendingTx(ctaId)
+    pendingTxByCta[ctaId] = nil
+    if type(DeleteResourceKvp) == "function" then
+        pcall(DeleteResourceKvp, pendingTxKey(ctaId))
+    elseif type(SetResourceKvp) == "function" then
+        pcall(SetResourceKvp, pendingTxKey(ctaId), "")
+    end
+end
+
 -- Picks a plate nobody owns yet ("AM" + 5 digits).
 local function freshPlate()
     for _ = 1, 64 do
         local plate = string.format("AM%05d", math.random(0, 99999))
-        if lookupPlateOwner(plate) == nil then
-            return plate
+        local owner, err = lookupPlateOwner(plate)
+        if err ~= nil then
+            return nil, err
+        end
+        if owner == nil then
+            return plate, nil
         end
     end
-    return nil
+    return nil, "no free plate, try again"
 end
 
 local function chargeBank(pid, price)
@@ -271,9 +414,42 @@ local function chargeBank(pid, price)
 end
 
 local function refundBank(pid, price)
-    pcall(function()
+    local ok, res = pcall(function()
         return exports["americasm-economy"]:AddMoney(pid, "bank", price)
     end)
+    return ok and type(res) == "table" and res.ok == true
+end
+
+local function reconcilePendingTx(pid, ctaId)
+    local tx = loadPendingTx(ctaId)
+    if tx == nil then
+        return true, "none"
+    end
+    if tx.status == "pending" then
+        -- Crash occurred before bank debit was recorded; drop safely without crediting.
+        clearPendingTx(ctaId)
+        return true, "cleared_unconfirmed"
+    end
+    if tx.status == "charged" or tx.status == "refund_pending" then
+        local owner, err = lookupPlateOwner(tx.plate)
+        if err ~= nil then
+            return false, err
+        end
+        if owner == ctaId then
+            -- Vehicle insert committed before crash; do not double-refund.
+            clearPendingTx(ctaId)
+            return true, "committed"
+        end
+        if refundBank(pid, tx.amount) then
+            clearPendingTx(ctaId)
+            return true, "refunded"
+        end
+        tx.status = "refund_pending"
+        savePendingTx(ctaId, tx)
+        return false, "refund_pending"
+    end
+    clearPendingTx(ctaId)
+    return true, "none"
 end
 
 -- /garage buy <model> [garage]: pays from the bank and registers the car, stored, in that garage.
@@ -299,23 +475,55 @@ local function buyVehicle(playerId, rawModel, rawGarageId)
     if not isNearGarage(pid, garageId) then
         return false, "must be within 15m of garage " .. garageId
     end
-    local garage = ensureGarage(ctaId)
+    if storage == "unloaded" or storage == "unavailable" then
+        initGarageDb()
+    end
+    if storage ~= "sqlite" then
+        return false, "garage database unavailable"
+    end
+    local reconOk, reconStatus = reconcilePendingTx(pid, ctaId)
+    if not reconOk then
+        return false, "previous purchase compensation still pending (" .. tostring(reconStatus) .. ")"
+    end
+    local garage, garageErr = ensureGarage(ctaId)
+    if garage == nil then
+        return false, garageErr
+    end
     if countOwnedVehicles(garage) >= GarageConfig.maxVehiclesPerPlayer then
         return false, "personal garage capacity reached"
     end
-    local plate = freshPlate()
+    local plate, plateErr = freshPlate()
     if plate == nil then
-        return false, "no free plate, try again"
+        return false, plateErr or "no free plate, try again"
     end
+    nextTxSeq = nextTxSeq + 1
+    local tx = {
+        status = "pending",
+        txId = string.format("gtx_%d_%d", pid, nextTxSeq),
+        plate = plate,
+        model = model,
+        garageId = garageId,
+        amount = price,
+    }
+    savePendingTx(ctaId, tx)
     local paid, payErr = chargeBank(pid, price)
     if not paid then
+        clearPendingTx(ctaId)
         return false, "payment declined ($" .. tostring(price) .. "): " .. payErr
     end
+    tx.status = "charged"
+    savePendingTx(ctaId, tx)
     local ok, res = registerVehicle(pid, model, plate, garageId)
     if not ok then
-        refundBank(pid, price)
+        tx.status = "refund_pending"
+        savePendingTx(ctaId, tx)
+        if not refundBank(pid, price) then
+            return false, tostring(res) .. "; refund pending (tx " .. tx.txId .. "), contact support or reconnect to reconcile"
+        end
+        clearPendingTx(ctaId)
         return false, tostring(res) .. "; payment refunded"
     end
+    clearPendingTx(ctaId)
     return true, { plate = plate, model = model, garageId = garageId, price = price }
 end
 
@@ -334,34 +542,99 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
     if not isNearGarage(pid, garageId) then
         return false, "must be within 15m of garage " .. garageId
     end
-    local garage = ensureGarage(ctaId)
-    if lookupPlateOwner(plate) ~= ctaId then
+    local garage, garageErr = ensureGarage(ctaId)
+    if garage == nil then
+        return false, garageErr
+    end
+    local owner, ownerErr = lookupPlateOwner(plate)
+    if ownerErr ~= nil then
+        return false, ownerErr
+    end
+    if owner ~= ctaId then
         return false, "only the vehicle owner can store this vehicle"
     end
     local veh = garage[plate]
     if veh == nil then
         return false, "vehicle not found"
     end
-    if veh.stored then
+    if veh.stored or veh.state == "stored" then
         return false, "vehicle is already stored"
     end
-    -- Only mark the car stored once its entity is confirmed gone; a failed removal leaves the
-    -- logical state "out" so the player keeps access to the car that still exists.
-    local netId = spawnedNetIds[plate]
-    if netId ~= nil then
-        if type(DeleteServerVehicle) ~= "function" then
-            return false, "vehicle removal service unavailable"
-        end
-        local okDel, deleted = pcall(DeleteServerVehicle, netId)
-        if not okDel or deleted ~= true then
-            return false, "failed to remove the vehicle from the world"
-        end
-        spawnedNetIds[plate] = nil
+    if veh.state == "spawning" or veh.state == "storing" then
+        return false, "vehicle transition already in progress"
     end
+    local prevLocked = veh.locked
+    local prevGarageId = veh.garageId
+    local netId = spawnedNetIds[plate]
+    local liveState = nil
+    local liveChecked = false
+    -- Validate routing bucket & 25 m proximity BEFORE persisting `stored = 1` so a DB rollback
+    -- failure or crash can never leave a distant/other-bucket vehicle marked stored (`SEC-MED-04`).
+    if netId ~= nil and type(GetSpawnedVehicleState) == "function" then
+        liveChecked = true
+        liveState = GetSpawnedVehicleState(netId)
+        if liveState ~= nil then
+            local liveBucket = liveState.bucket
+            if liveBucket == nil then
+                liveBucket = liveState.routing_bucket
+            end
+            if liveBucket ~= nil and type(GetPlayerRoutingBucket) == "function" then
+                local okB, pBucket = pcall(GetPlayerRoutingBucket, pid)
+                if okB and isFiniteNumber(pBucket) and math.floor(pBucket) ~= math.floor(tonumber(liveBucket) or 0) then
+                    return false, "vehicle is in a different routing bucket"
+                end
+            end
+            local spot = GarageConfig.garages[garageId]
+            if liveState.pos and spot then
+                local dx = (liveState.pos.x or 0) - spot.x
+                local dy = (liveState.pos.y or 0) - spot.y
+                local dz = (liveState.pos.z or 0) - spot.z
+                if (dx * dx + dy * dy + dz * dz) > (25.0 * 25.0) then
+                    return false, "vehicle must be within 25m of the garage to store"
+                end
+            end
+        end
+    end
+    veh.state = "storing"
+    -- Persist stored state BEFORE deleting the live vehicle entity so a missing/deleted DB row or
+    -- DB outage is rejected before deleting the world vehicle. If live world deletion fails, roll
+    -- the row back to stored=0; if the entity was already gone (`liveChecked and liveState == nil`),
+    -- clear the stale netId cleanly instead of softlocking storage (`SEC-MED-04`).
     veh.stored = true
     veh.locked = true
     veh.garageId = garageId
-    persistVehicleState(veh)
+    if not persistVehicleState(veh) then
+        veh.stored = false
+        veh.locked = prevLocked
+        veh.garageId = prevGarageId
+        veh.state = "active"
+        return false, "garage database write failed"
+    end
+    if netId ~= nil then
+        if liveChecked and liveState == nil then
+            spawnedNetIds[plate] = nil
+        else
+            if type(DeleteServerVehicle) ~= "function" then
+                veh.stored = false
+                veh.locked = prevLocked
+                veh.garageId = prevGarageId
+                veh.state = "active"
+                persistVehicleState(veh)
+                return false, "vehicle removal service unavailable"
+            end
+            local okDel, deleted = pcall(DeleteServerVehicle, netId)
+            if not okDel or deleted ~= true then
+                veh.stored = false
+                veh.locked = prevLocked
+                veh.garageId = prevGarageId
+                veh.state = "active"
+                persistVehicleState(veh)
+                return false, "failed to remove the vehicle from the world"
+            end
+            spawnedNetIds[plate] = nil
+        end
+    end
+    veh.state = "stored"
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:stored", pid, { plate = plate, garageId = garageId })
     return true, veh
@@ -380,16 +653,26 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     if not isNearGarage(pid, garageId) then
         return false, "must be within 15m of garage " .. garageId
     end
-    local garage = ensureGarage(ctaId)
-    if lookupPlateOwner(plate) ~= ctaId then
+    local garage, garageErr = ensureGarage(ctaId)
+    if garage == nil then
+        return false, garageErr
+    end
+    local owner, ownerErr = lookupPlateOwner(plate)
+    if ownerErr ~= nil then
+        return false, ownerErr
+    end
+    if owner ~= ctaId then
         return false, "only the vehicle owner can spawn this vehicle"
     end
     local veh = garage[plate]
     if veh == nil then
         return false, "vehicle not found"
     end
-    if not veh.stored then
+    if not veh.stored or veh.state == "active" then
         return false, "vehicle is already spawned outside"
+    end
+    if veh.state == "spawning" or veh.state == "storing" then
+        return false, "vehicle transition already in progress"
     end
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
@@ -397,6 +680,8 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
         -- Without the spawn binding no entity would exist: never mark the car "outside".
         return false, "vehicle spawn service unavailable"
     end
+    local bucket = (type(GetPlayerRoutingBucket) == "function" and GetPlayerRoutingBucket(pid)) or 0
+    veh.state = "spawning"
     do
         -- Not persisted: the garage DB is the source of truth and resets stored = 1 on start, so a
         -- persisted entity would survive a restart next to a fresh spawn (garage-01).
@@ -404,21 +689,35 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
             plate = veh.plate,
             locked = veh.locked,
             owner_identity = ctaId,
+            routing_bucket = bucket,
             persist = false,
         })
         if not okSpawn or type(netId) ~= "number" or netId <= 0 then
+            veh.state = "stored"
             return false, "failed to spawn server vehicle"
         end
         serverNetId = netId
+        -- Re-check the player's routing bucket after creation: cancel if the player switched
+        -- worlds in flight so no vehicle or event leaks across routing buckets (D07).
+        local currentBucket = (type(GetPlayerRoutingBucket) == "function" and GetPlayerRoutingBucket(pid)) or 0
+        if currentBucket ~= bucket then
+            veh.state = "stored"
+            if type(DeleteServerVehicle) == "function" then
+                pcall(DeleteServerVehicle, serverNetId)
+            end
+            return false, "world changed during spawn; cancelled"
+        end
         spawnedNetIds[veh.plate] = netId
     end
     local prevGarageId = veh.garageId
     veh.stored = false
+    veh.state = "active"
     veh.garageId = garageId
     if not persistVehicleState(veh) then
         -- Not confirmed durable: take the entity back out instead of leaving a car the record
         -- still says is stored.
         veh.stored = true
+        veh.state = "stored"
         veh.garageId = prevGarageId
         spawnedNetIds[veh.plate] = nil
         if type(DeleteServerVehicle) == "function" then
@@ -450,16 +749,27 @@ local function toggleLock(playerId, rawPlate)
     if plate == nil then
         return false, "invalid plate"
     end
-    local garage = ensureGarage(ctaId)
-    if lookupPlateOwner(plate) ~= ctaId then
+    local garage, garageErr = ensureGarage(ctaId)
+    if garage == nil then
+        return false, garageErr
+    end
+    local owner, ownerErr = lookupPlateOwner(plate)
+    if ownerErr ~= nil then
+        return false, ownerErr
+    end
+    if owner ~= ctaId then
         return false, "access denied: you do not own plate " .. plate
     end
     local veh = garage[plate]
     if veh == nil then
         return false, "vehicle not found"
     end
-    veh.locked = not veh.locked
-    persistVehicleState(veh)
+    local prevLocked = veh.locked
+    veh.locked = not prevLocked
+    if not persistVehicleState(veh) then
+        veh.locked = prevLocked
+        return false, "garage database write failed"
+    end
     local netId = spawnedNetIds[plate]
     if netId ~= nil then
         SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
@@ -488,7 +798,11 @@ RegisterCommand("garage", function(src, args)
             TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] Player identity unavailable.")
             return
         end
-        local garage = ensureGarage(ctaId)
+        local garage, garageErr = ensureGarage(ctaId)
+        if garage == nil then
+            TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] " .. tostring(garageErr))
+            return
+        end
         local entries = {}
         for plate, veh in pairs(garage) do
             entries[#entries + 1] = string.format(
@@ -621,7 +935,11 @@ end)
 exports("IsOwner", function(src, plate)
     local _, ctaId = resolvePlayerIdentity(src)
     local clean = SanitizePlate(plate)
-    return ctaId ~= nil and clean ~= nil and lookupPlateOwner(clean) == ctaId
+    if ctaId == nil or clean == nil then
+        return false
+    end
+    local owner, err = lookupPlateOwner(clean)
+    return err == nil and owner == ctaId
 end)
 
 exports("GetOwnedVehicles", function(src)
@@ -629,24 +947,51 @@ exports("GetOwnedVehicles", function(src)
     if ctaId == nil then
         return {}
     end
-    return ensureGarage(ctaId)
+    local garage = ensureGarage(ctaId)
+    return garage or {}
+end)
+
+exports("ReconcilePendingRefunds", function(src)
+    local pid, ctaId = resolvePlayerIdentity(src)
+    if pid == nil or ctaId == nil then
+        return { ok = false, status = "player identity unavailable" }
+    end
+    local ok, status = reconcilePendingTx(pid, ctaId)
+    return { ok = ok, status = status }
+end)
+
+exports("GetPendingCompensations", function(src)
+    local _, ctaId = resolvePlayerIdentity(src)
+    if ctaId == nil then
+        return nil
+    end
+    return loadPendingTx(ctaId)
+end)
+
+AddEventHandler("playerJoining", function(playerId)
+    local pid, ctaId = resolvePlayerIdentity(playerId or source)
+    if pid ~= nil and ctaId ~= nil then
+        reconcilePendingTx(pid, ctaId)
+    end
 end)
 
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-garage" then
         local persisted = initGarageDb()
-        if persisted and type(DbExecute) == "function" then
-            -- Reset any orphaned stored=false vehicles from a prior server run/restart.
-            pcall(DbExecute, "UPDATE res_americasm_garage_vehicles SET stored = 1 WHERE stored = 0", {})
-        end
         GlobalState.garage_addon_enabled = GarageConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:garage:list", function(src)
+                if not lib.throttle("garage:list", src, 5, 1) then
+                    return {}
+                end
                 local _, ctaId = resolvePlayerIdentity(src)
                 if ctaId == nil then
                     return {}
                 end
                 local garage = ensureGarage(ctaId)
+                if garage == nil then
+                    return {}
+                end
                 local out = {}
                 for plate, veh in pairs(garage) do
                     out[#out + 1] = {

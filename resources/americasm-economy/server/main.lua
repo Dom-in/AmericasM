@@ -6,6 +6,10 @@
 local playerAccounts = {} -- [playerId] = { cash = 500, bank = 5000, ... }
 local activePlayers = {}  -- [playerId] = true (tracked for paychecks in native bridge mode)
 local lastPaycheckUnix = os.time()
+local PAYCHECK_BATCH_SIZE = 16
+local paycheckQueue = {}
+local paycheckCursor = 1
+local paycheckInProgress = false
 
 local function isFiniteNumber(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -13,7 +17,7 @@ end
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
-    if not isFiniteNumber(n) then
+    if not isFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
     local pid = math.floor(n)
@@ -285,36 +289,102 @@ local function transferMoney(fromId, toId, account, amount)
     return true, "transferred " .. EconomyConfig.currencySymbol .. tostring(amt) .. " (" .. acct .. ")"
 end
 
+local function paySinglePlayer(pid)
+    if not activePlayers[pid] then
+        return false
+    end
+    local ok = addMoney(pid, EconomyConfig.paycheckAccount, EconomyConfig.paycheckAmount)
+    if ok then
+        TriggerClientEvent(
+            "cta:ui:chatMessage",
+            pid,
+            "Economy",
+            "Paycheck received: +"
+                .. EconomyConfig.currencySymbol
+                .. tostring(EconomyConfig.paycheckAmount)
+                .. " ("
+                .. EconomyConfig.paycheckAccount
+                .. ")"
+        )
+        return true
+    end
+    return false
+end
+
+local function startPaycheckCycle(now)
+    if not EconomyConfig.enabled or EconomyConfig.paycheckAmount <= 0 then
+        paycheckQueue = {}
+        paycheckCursor = 1
+        paycheckInProgress = false
+        lastPaycheckUnix = now
+        return false
+    end
+    local queue = {}
+    for pid, _ in pairs(activePlayers) do
+        queue[#queue + 1] = pid
+    end
+    lastPaycheckUnix = now
+    if #queue == 0 then
+        paycheckQueue = {}
+        paycheckCursor = 1
+        paycheckInProgress = false
+        return false
+    end
+    paycheckQueue = queue
+    paycheckCursor = 1
+    paycheckInProgress = true
+    return true
+end
+
+local function stepPaycheckCycle()
+    if not paycheckInProgress then
+        return 0
+    end
+    if not EconomyConfig.enabled or EconomyConfig.paycheckAmount <= 0 then
+        paycheckQueue = {}
+        paycheckCursor = 1
+        paycheckInProgress = false
+        return 0
+    end
+    local paid = 0
+    local processed = 0
+    local total = #paycheckQueue
+    while paycheckCursor <= total and processed < PAYCHECK_BATCH_SIZE do
+        local pid = paycheckQueue[paycheckCursor]
+        paycheckCursor = paycheckCursor + 1
+        processed = processed + 1
+        if paySinglePlayer(pid) then
+            paid = paid + 1
+        end
+    end
+    if paycheckCursor > total then
+        paycheckQueue = {}
+        paycheckCursor = 1
+        paycheckInProgress = false
+    end
+    return paid
+end
+
 local function runPaychecks()
     if not EconomyConfig.enabled or EconomyConfig.paycheckAmount <= 0 then
         return 0
     end
-    local paid = 0
-    for pid, _ in pairs(activePlayers) do
-        local ok = addMoney(pid, EconomyConfig.paycheckAccount, EconomyConfig.paycheckAmount)
-        if ok then
-            paid = paid + 1
-            TriggerClientEvent(
-                "cta:ui:chatMessage",
-                pid,
-                "Economy",
-                "Paycheck received: +"
-                    .. EconomyConfig.currencySymbol
-                    .. tostring(EconomyConfig.paycheckAmount)
-                    .. " ("
-                    .. EconomyConfig.paycheckAccount
-                    .. ")"
-            )
+    if not paycheckInProgress then
+        if not startPaycheckCycle(os.time()) then
+            return 0
         end
     end
-    lastPaycheckUnix = os.time()
-    return paid
+    return stepPaycheckCycle()
 end
 
 -- /balance [account]
 RegisterCommand("balance", function(src, args)
     local pid = parsePlayerId(src)
     if pid == nil then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "[DENIED] Slow down.")
         return
     end
     activePlayers[pid] = true
@@ -432,9 +502,15 @@ OnTick(function(_dtMs)
     if not EconomyConfig.enabled then
         return
     end
+    if paycheckInProgress then
+        stepPaycheckCycle()
+        return
+    end
     local now = os.time()
     if now - lastPaycheckUnix >= EconomyConfig.paycheckIntervalSecs then
-        runPaychecks()
+        if startPaycheckCycle(now) then
+            stepPaycheckCycle()
+        end
     end
 end)
 
@@ -529,6 +605,9 @@ AddEventHandler("onResourceStart", function(resName)
                 local pid = parsePlayerId(src)
                 if pid == nil then
                     return { ok = false, error = "invalid player" }
+                end
+                if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
+                    return { ok = false, error = "slow down" }
                 end
                 return {
                     ok = true,

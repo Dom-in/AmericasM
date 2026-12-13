@@ -161,3 +161,115 @@ fn server_timeline_vehicle_absorbs_correction_without_a_jump() {
         "lateral position did not converge: {p:?}"
     );
 }
+
+#[test]
+fn stale_relay_does_not_send_a_car_past_its_last_projected_driver() {
+    use americasm_proto::{
+        MAX_RELAY_EXTRAPOLATION_MS, NetEntityId, PlayerState, VehicleState, resample_player_state,
+        resample_vehicle_state,
+    };
+    let car = VehicleState {
+        net_id: NetEntityId(81),
+        pos: [100., 200., 30.],
+        vel: [20., 0., 0.],
+        rot_quat: yaw(0.),
+        ang_vel: [0., 0., 1.],
+        ..Default::default()
+    };
+    let driver = PlayerState {
+        pos: car.pos,
+        veh_net_id: car.net_id,
+        seat_idx: 0,
+        veh_pos: car.pos,
+        vel: car.vel,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let limit = MAX_RELAY_EXTRAPOLATION_MS;
+    for age in [limit - 1, limit, limit + 200] {
+        let relayed = resample_vehicle_state(&car, age);
+        let seated = resample_player_state(&driver, age);
+        assert_eq!(relayed.pos, seated.veh_pos);
+        let mut buf = VehicleInterpBuffer::new(car.rot_quat);
+        buf.push_server_sample(
+            start,
+            relayed.pos,
+            relayed.rot_quat,
+            relayed.vel,
+            relayed.ang_vel,
+            relayed.steer_angle,
+            Duration::from_millis(40),
+        );
+        let late = buf
+            .sample_at(start + Duration::from_millis(250), 0.0)
+            .unwrap();
+        let extra = late.pos[0] - seated.veh_pos[0];
+        let angle = quat_angle_between_rad(relayed.rot_quat, late.rot_quat);
+        eprintln!("age={age}ms extra={extra:.3}m turn={angle:.3}rad");
+        if age < limit {
+            assert!((extra - 5.0).abs() < 0.001 && (angle - 0.25).abs() < 0.002);
+        } else {
+            assert!(
+                extra.abs() < 0.001 && angle < 0.002,
+                "extrapolated a capped pose by {extra} m and {angle} rad"
+            );
+            assert_eq!(relayed.vel, seated.vel);
+        }
+    }
+}
+
+#[test]
+fn local_vehicle_motion_does_not_project_residual_motion_from_an_unchanged_pose() {
+    let now = Instant::now();
+    let prev = LocalVehicleMotion {
+        ptr: 0x1000,
+        at: now,
+        pos: [-5352., 3420., 66.],
+        rot_quat: yaw(0.7),
+        vel: [18., 0., 0.],
+        ang_vel: [0., 0., 0.4],
+    };
+    let at = now + Duration::from_millis(33);
+    let stopped = prev.velocities_to(prev.ptr, at, prev.pos, prev.rot_quat, [0.; 3]);
+    assert_eq!(
+        stopped,
+        ([0.; 3], [0.; 3]),
+        "two identical poses should not keep predicting forward"
+    );
+    let (rolling, turning) = prev.velocities_to(
+        prev.ptr,
+        at,
+        [prev.pos[0] + 0.5, prev.pos[1], prev.pos[2]],
+        prev.rot_quat,
+        [0.; 3],
+    );
+    assert!(rolling[0] > 15.);
+    assert_eq!(
+        turning, [0.; 3],
+        "straight motion must not inherit the previous turn"
+    );
+    let (stationary, spin) = prev.velocities_to(prev.ptr, at, prev.pos, yaw(0.73), [0.; 3]);
+    assert_eq!(stationary, [0.; 3], "turning in place must not slide");
+    assert!(spin[2] > 0.);
+}
+
+#[test]
+fn local_vehicle_motion_does_not_stop_on_a_repeated_read_when_physics_is_still_moving() {
+    let now = Instant::now();
+    let prev = LocalVehicleMotion {
+        ptr: 0x1000,
+        at: now,
+        pos: [1., 2., 3.],
+        rot_quat: yaw(0.),
+        vel: [18., 0., 0.],
+        ang_vel: [0.; 3],
+    };
+    let (vel, _) = prev.velocities_to(
+        prev.ptr,
+        now + Duration::from_millis(33),
+        prev.pos,
+        prev.rot_quat,
+        [18., 0., 0.],
+    );
+    assert!(vel[0] > 0.);
+}

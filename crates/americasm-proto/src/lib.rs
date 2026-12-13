@@ -18,10 +18,13 @@ pub mod crypto;
 pub mod game_weapons;
 pub mod identity;
 pub mod impair;
+pub mod instance_state;
 pub mod interp;
 pub mod lmp3;
 pub mod net_timeline;
 pub mod ped_catalog;
+pub mod player_block;
+pub mod presentation;
 pub mod quant;
 pub mod reliability;
 pub mod state_bag;
@@ -44,8 +47,11 @@ pub use asi_sign::{
     sign_asi_file, verify_asi_bytes, verify_asi_file_with_sidecar,
 };
 pub use browser::{
-    DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, ServerListing,
-    SignedHeartbeat, discover_lan_servers, encode_server_listings_json, parse_server_listings_json,
+    DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,
+    MAX_SERVER_DISCORD_URL_LEN, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
+    ServerListing, ServerMetadata, SignedHeartbeat, discover_lan_servers,
+    encode_server_listings_json, parse_server_listings_json, sanitize_discord_invite_url,
+    sanitize_https_public_url, sanitize_server_description,
 };
 pub use client::{
     ClientEvent, ClientSession, ClientSummary, ClientTransport, ConnectionStatus,
@@ -99,6 +105,29 @@ pub use net_timeline::{
     MAX_RELAY_EXTRAPOLATION_MS, RENDER_DELAY_MAX_MS, RENDER_DELAY_MIN_MS, RenderClock,
     SenderTimeline, angular_velocity_between, integrate_angular_velocity,
     quat_from_rotation_columns, relay_age_ms, resample_player_state, resample_vehicle_state,
+};
+pub use player_block::{
+    BLOCK_UPDATE_WIRE_SIZE, BlockChannels, BlockError, BlockRosterPacket, BlockRosterPeer,
+    BlockSyncEntry, BlockSyncPacket, BlockUpdatePacket, EVENT_PLAYER_BLOCK_ROSTER,
+    EVENT_PLAYER_BLOCK_SYNC, EVENT_PLAYER_BLOCK_UPDATE, MAX_BLOCK_DISPLAY_NAME_LEN,
+    MAX_BLOCK_STORE_BYTES, MAX_BLOCK_SYNC_ENTRIES_PER_PACKET, MAX_BLOCKED_PLAYERS_PER_SERVER,
+    MAX_ROSTER_PEERS_PER_PACKET, MAX_TRACKED_SERVERS, MessageOrigin, OPAQUE_BLOCK_ID_BYTES,
+    OPAQUE_BLOCK_ID_PREFIX, OpaqueBlockId, PLAYER_BLOCK_WIRE_VERSION, SERVER_BLOCK_SCOPE_BYTES,
+    SERVER_BLOCK_SCOPE_PREFIX, ServerBlockScope, ServerBlockSecret, classify_chat_origin,
+    classify_script_chat_origin, decode_block_roster, decode_block_sync, decode_block_update,
+    encode_block_roster_chunks, encode_block_sync_chunks, encode_block_update,
+    is_essential_channel_label, sanitize_block_display_name,
+};
+pub use presentation::{
+    CAP_PRESENTATION_SYNC, ClientPlaybackState, DEFAULT_DRIFT_DEADBAND_MS, DEFAULT_DRIFT_MAX_SLEW,
+    DEFAULT_DRIFT_SNAP_MS, DriftCorrectionConfig, EVENT_PRESENTATION_SYNC, LateArrivalPolicy,
+    MAX_ACTIVE_CLIENT_PRESENTATIONS, MAX_CLIENT_PRESENTATION_TOMBSTONES,
+    MAX_PENDING_REORDER_CONTROLS, MAX_PRESENTATION_META_LEN, MAX_PRESENTATION_TAG_LEN,
+    MAX_PRESENTATION_WIRE_BYTES, PRESENTATION_RTT_WINDOW, PRESENTATION_WIRE_VERSION,
+    PresentationCancelReason, PresentationCodecError, PresentationControlCaps,
+    PresentationEventSpec, PresentationFrameEvent, PresentationHookSample, PresentationKind,
+    PresentationPlayerStats, PresentationTimelinePlayer, PresentationWireMsg,
+    evaluate_hook_sample, negotiate_presentation_capabilities, peer_supports_presentation_sync,
 };
 pub use quant::{
     DELTA_FRAME_HEADER_SIZE, DELTA_POS16_MAX_METERS, DeltaPos16, EntityDelta, EntityDeltaFrame,

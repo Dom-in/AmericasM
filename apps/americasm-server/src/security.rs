@@ -6,7 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use americasm_proto::{PlayerId, PlayerIdentityId, PlayerState};
+use americasm_proto::{
+    BagTarget, MAX_EVENT_PAYLOAD_LEN, MAX_STRING_LEN, PlayerId, PlayerIdentityId, PlayerState,
+};
 
 /// Maximum tracked distinct IP entries before evicting stale entries.
 const MAX_TRACKED_IPS: usize = 4096;
@@ -23,9 +25,6 @@ pub const MAX_VEHICLE_SPEED_MPS: f32 = 450.0;
 /// Single-step teleport distance burst allowance for normal physics/latency jitter.
 pub(crate) const JITTER_ALLOWANCE_M: f32 = 35.0;
 
-/// Single-tick blatant teleport speed threshold (triggers immediate rejection).
-const BLATANT_TELEPORT_SPEED_MPS: f32 = 2000.0;
-
 /// Token bucket rate limiter.
 #[derive(Clone, Debug)]
 pub struct TokenBucket {
@@ -37,15 +36,28 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn new(capacity: f64, refill_per_sec: f64, now: Instant) -> Self {
+        let safe_cap = if capacity.is_finite() && capacity > 0.0 {
+            capacity
+        } else {
+            0.0
+        };
+        let safe_refill = if refill_per_sec.is_finite() && refill_per_sec > 0.0 {
+            refill_per_sec
+        } else {
+            0.0
+        };
         Self {
-            tokens: capacity,
-            capacity,
-            refill_per_sec,
+            tokens: safe_cap,
+            capacity: safe_cap,
+            refill_per_sec: safe_refill,
             last_refill: now,
         }
     }
 
     pub fn allow(&mut self, cost: f64, now: Instant) -> bool {
+        if !cost.is_finite() || cost < 0.0 {
+            return false;
+        }
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
@@ -176,6 +188,9 @@ impl IpGuard {
     }
 
     fn get_or_insert(&mut self, ip: IpAddr, now: Instant) -> &mut IpEntry {
+        // Canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d` -> `a.b.c.d`) so dual-stack sockets
+        // cannot split per-IP rate limits or strike escalation across two entries.
+        let ip = canonical_ip(ip);
         // Full table: evict the oldest-tracked IP in O(1). Stale entries are pruned on the
         // housekeeping timer, never per packet (a spoofed-source flood must not scan the table).
         if !self.entries.contains_key(&ip) {
@@ -571,7 +586,7 @@ impl ClientGuard {
         if !in_world_bounds(state.pos) {
             return Err(AnticheatViolation::OutOfWorldBounds { pos: state.pos });
         }
-        if state.veh_model != 0 && !in_world_bounds(state.veh_pos) {
+        if (state.veh_model != 0 || state.veh_net_id.is_valid()) && !in_world_bounds(state.veh_pos) {
             return Err(AnticheatViolation::OutOfWorldBounds { pos: state.veh_pos });
         }
 
@@ -669,8 +684,9 @@ impl ClientGuard {
 
         if dt < Duration::from_millis(50) {
             // Fast sub-50ms packet: DO NOT advance `last_pos`/`last_state_at` so `dt` accumulates
-            // across packets, AND still immediately catch blatant instant teleports!
-            let instant_cap = JITTER_ALLOWANCE_M + BLATANT_TELEPORT_SPEED_MPS * 0.05;
+            // across packets, AND cap single-packet displacement at the exact 50 ms envelope so
+            // cheaters cannot blink-teleport 50-135 m away and back inside a sub-50ms window!
+            let instant_cap = JITTER_ALLOWANCE_M + max_speed * 0.05;
             if dist_sq > instant_cap * instant_cap {
                 let dist = dist_sq.sqrt();
                 let dt_s = dt.as_secs_f32().max(0.001);
@@ -729,9 +745,140 @@ pub fn is_authorized_admin(
     if allow_loopback_admin && src_ip.is_loopback() {
         return true;
     }
-    admin_identities
-        .iter()
-        .any(|allowed| allowed.trim().eq_ignore_ascii_case(identity_id.as_str()))
+    let ident = identity_id.as_str().trim();
+    if ident.is_empty() {
+        return false;
+    }
+    admin_identities.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(ident)
+    })
+}
+
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their IPv4 form.
+#[inline]
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Validation error for an incoming client `NetEvent` name/payload envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PayloadViolation {
+    EmptyEventName,
+    EventNameTooLong { len: usize, max: usize },
+    InvalidEventNameControlChar,
+    ReservedNamespaceSpoof,
+    PayloadTooLarge { len: usize, max: usize },
+}
+
+/// Validates a client-originated `NetEvent` envelope against string bombs, control characters,
+/// oversized payloads, and reserved internal namespace (`__am:*`, `__lmp3:*`) forgery.
+///
+/// Pass `allow_rpc_request = true` only on the server path that explicitly routes `__am:rpc:req`
+/// into the rate-limited RPC dispatcher.
+pub fn validate_net_event_envelope(
+    name: &str,
+    payload: &[u8],
+    allow_rpc_request: bool,
+) -> Result<(), PayloadViolation> {
+    if name.is_empty() {
+        return Err(PayloadViolation::EmptyEventName);
+    }
+    if name.len() > MAX_STRING_LEN {
+        return Err(PayloadViolation::EventNameTooLong {
+            len: name.len(),
+            max: MAX_STRING_LEN,
+        });
+    }
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PayloadViolation::InvalidEventNameControlChar);
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("__lmp3:") {
+        return Err(PayloadViolation::ReservedNamespaceSpoof);
+    }
+    if lower.starts_with("__am:") && !(allow_rpc_request && name == "__am:rpc:req") {
+        return Err(PayloadViolation::ReservedNamespaceSpoof);
+    }
+    if payload.len() > MAX_EVENT_PAYLOAD_LEN {
+        return Err(PayloadViolation::PayloadTooLarge {
+            len: payload.len(),
+            max: MAX_EVENT_PAYLOAD_LEN,
+        });
+    }
+    Ok(())
+}
+
+/// Maximum UTF-8 byte length of a client-supplied State Bag key.
+pub const MAX_STATE_BAG_KEY_LEN: usize = 64;
+
+/// Validation error for a client-initiated State Bag mutation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StateBagViolation {
+    InvalidKey,
+    ForbiddenGlobalWrite,
+    CrossPlayerWrite { sender: PlayerId, target: PlayerId },
+    UnownedEntityWrite { sender: PlayerId },
+    ServerOnlyKey { key: String },
+}
+
+/// Validates whether `sender` is authorized to write `key` on `target` State Bag.
+///
+/// Non-admin clients may NEVER write `Global`, another player's bag, an entity they do not own,
+/// or any key outside the strict server allowlist (`player:anim`, `player:voice_mode`,
+/// `player:custom:<suffix>`, `entity:anim`, `entity:lights`, `entity:custom:<suffix>`).
+pub fn validate_state_bag_write_policy(
+    sender: PlayerId,
+    is_admin: bool,
+    target: BagTarget,
+    key: &str,
+    entity_owner: Option<PlayerId>,
+) -> Result<(), StateBagViolation> {
+    if key.is_empty()
+        || key.len() > MAX_STATE_BAG_KEY_LEN
+        || key.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(StateBagViolation::InvalidKey);
+    }
+    if is_admin {
+        return Ok(());
+    }
+    match target {
+        BagTarget::Global => Err(StateBagViolation::ForbiddenGlobalWrite),
+        BagTarget::Player(target_id) => {
+            if target_id != sender {
+                return Err(StateBagViolation::CrossPlayerWrite {
+                    sender,
+                    target: target_id,
+                });
+            }
+            if crate::server::is_client_writable_player_bag_key(key) {
+                Ok(())
+            } else {
+                Err(StateBagViolation::ServerOnlyKey {
+                    key: key.to_owned(),
+                })
+            }
+        }
+        BagTarget::Entity(_) => {
+            if entity_owner != Some(sender) {
+                return Err(StateBagViolation::UnownedEntityWrite { sender });
+            }
+            if crate::server::is_client_writable_entity_bag_key(key) {
+                Ok(())
+            } else {
+                Err(StateBagViolation::ServerOnlyKey {
+                    key: key.to_owned(),
+                })
+            }
+        }
+    }
 }
 
 /// A player moving up or down slower than this on foot is standing on something.

@@ -8,6 +8,7 @@
     authenticated: false,
     username: "",
     role: "viewer",
+    capabilities: [],
     activeView: "dashboard",
     players: [],
     playerHistory: [],
@@ -294,16 +295,50 @@
   }
 
   const roles = ["viewer", "moderator", "admin", "superadmin"];
-  const viewRoles = {
-    bans: "moderator",
-    presets: "admin",
-    whitelist: "admin",
-    console: "admin",
-    switches: "admin",
-    schedule: "admin",
-    audit: "admin",
-    admins: "superadmin",
+  const roleCapabilities = {
+    viewer: ["status.read"],
+    moderator: ["status.read", "moderation.act"],
+    admin: [
+      "status.read",
+      "moderation.act",
+      "resources.manage",
+      "world.manage",
+      "access.manage",
+      "logs.read",
+      "supervision.manage",
+      "backup.create",
+    ],
+    superadmin: [
+      "status.read",
+      "moderation.act",
+      "resources.manage",
+      "world.manage",
+      "access.manage",
+      "logs.read",
+      "supervision.manage",
+      "backup.create",
+      "console.execute",
+      "admins.manage",
+    ],
   };
+  const viewCapabilities = {
+    dashboard: "status.read",
+    players: "status.read",
+    resources: "status.read",
+    resmon: "status.read",
+    bans: "moderation.act",
+    presets: "world.manage",
+    whitelist: "access.manage",
+    console: "logs.read",
+    switches: "world.manage",
+    schedule: "supervision.manage",
+    audit: "logs.read",
+    admins: "admins.manage",
+  };
+
+  function hasCapability(cap) {
+    return state.authenticated && Array.isArray(state.capabilities) && state.capabilities.includes(cap);
+  }
 
   function can(role) {
     return state.authenticated && roles.indexOf(state.role) >= roles.indexOf(role);
@@ -374,6 +409,9 @@
     state.authenticated = true;
     state.username = sessionInfo.username;
     state.role = sessionInfo.role;
+    state.capabilities = Array.isArray(sessionInfo.capabilities)
+      ? sessionInfo.capabilities.filter(function (c) { return typeof c === "string"; })
+      : (roleCapabilities[state.role] || []).slice();
     byId("login-screen").classList.add("hidden");
     byId("app-shell").classList.remove("hidden");
     if (sessionInfo && sessionInfo.api_url) {
@@ -393,18 +431,22 @@
               : "badge-muted");
     }
     document.querySelectorAll(".nav-btn").forEach(function (btn) {
-      const required = viewRoles[btn.dataset.view] || "viewer";
-      btn.classList.toggle("hidden", !can(required));
-      if (btn.dataset.view === "console" && !can("superadmin")) {
+      const requiredCap = viewCapabilities[btn.dataset.view] || "status.read";
+      btn.classList.toggle("hidden", !hasCapability(requiredCap));
+      if (btn.dataset.view === "console" && !hasCapability("console.execute")) {
         btn.querySelector(".nav-label").textContent = "Live logs";
       }
     });
-    byId("announce-form").closest(".card").classList.toggle("hidden", !can("moderator"));
-    byId("loading-screen-card").classList.toggle("hidden", !can("admin"));
-    byId("console-form").closest(".card").classList.toggle("hidden", !can("superadmin"));
-    byId("bot-controls-card").classList.toggle("hidden", !can("superadmin"));
+    byId("announce-form").closest(".card").classList.toggle("hidden", !hasCapability("moderation.act"));
+    byId("loading-screen-card").classList.toggle("hidden", !hasCapability("world.manage"));
+    byId("console-form").closest(".card").classList.toggle("hidden", !hasCapability("console.execute"));
+    byId("bot-controls-card").classList.toggle("hidden", !hasCapability("console.execute"));
+    const backupCard = byId("backup-card");
+    if (backupCard) {
+      backupCard.classList.toggle("hidden", !hasCapability("backup.create"));
+    }
     refreshAll();
-    if (can("admin")) {
+    if (hasCapability("world.manage")) {
       loadLoadingScreen();
     }
     if (!state.pollTimer) {
@@ -413,7 +455,7 @@
   }
 
   function switchView(viewName) {
-    if (!can(viewRoles[viewName] || "viewer")) {
+    if (!hasCapability(viewCapabilities[viewName] || "status.read")) {
       return;
     }
     state.activeView = viewName;
@@ -677,7 +719,17 @@
         state.world = Object.assign({}, state.world, res.data);
         state.presetVerified = null;
         renderWorldControls();
-        showToast("World controls applied.", false);
+        if (res.data.partial || res.data.upstream_supported === false || res.data.warning) {
+          const unsupported = Array.isArray(res.data.unsupported_fields) && res.data.unsupported_fields.length > 0
+            ? " Unsupported: " + res.data.unsupported_fields.join(", ") + "."
+            : "";
+          showToast(
+            String(res.data.warning || "World controls applied partially.") + unsupported,
+            true
+          );
+        } else {
+          showToast("World controls applied.", false);
+        }
         loadSwitches();
         loadAudit();
       } else {
@@ -871,10 +923,10 @@
         openActionModal("ban", p);
       });
 
-      if (can("superadmin")) {
+      if (hasCapability("console.execute")) {
         grp.append(moneyBtn, freezeBtn, bucketBtn);
       }
-      if (can("moderator")) {
+      if (hasCapability("moderation.act")) {
         grp.append(warnBtn, kickBtn, banBtn);
         tdAct.appendChild(grp);
       } else {
@@ -988,7 +1040,7 @@
         resourceAction(r.name, "restart", restartBtn);
       });
 
-      if (can("admin")) {
+      if (hasCapability("resources.manage")) {
         grp.append(toggle, restartBtn);
         tdAct.appendChild(grp);
       } else {
@@ -2078,27 +2130,31 @@
       badge.textContent = st;
       tdStatus.appendChild(badge);
       const tdAct = document.createElement("td");
-      const grp = document.createElement("div");
-      grp.className = "action-group";
-      const btnRestart = document.createElement("button");
-      btnRestart.type = "button";
-      btnRestart.className = "btn btn-sm";
-      btnRestart.textContent = "Restart";
-      btnRestart.dataset.focusKey = "resmon:" + String(r.name || "") + ":restart";
-      btnRestart.addEventListener("click", function () {
-        resourceAction(String(r.name || ""), "restart", btnRestart);
-      });
-      const btnStop = document.createElement("button");
-      btnStop.type = "button";
-      btnStop.className = "btn btn-sm btn-danger";
-      btnStop.textContent = "Stop";
-      btnStop.dataset.focusKey = "resmon:" + String(r.name || "") + ":stop";
-      btnStop.addEventListener("click", function () {
-        resourceAction(String(r.name || ""), "stop", btnStop);
-      });
-      grp.appendChild(btnRestart);
-      grp.appendChild(btnStop);
-      tdAct.appendChild(grp);
+      if (hasCapability("resources.manage")) {
+        const grp = document.createElement("div");
+        grp.className = "action-group";
+        const btnRestart = document.createElement("button");
+        btnRestart.type = "button";
+        btnRestart.className = "btn btn-sm";
+        btnRestart.textContent = "Restart";
+        btnRestart.dataset.focusKey = "resmon:" + String(r.name || "") + ":restart";
+        btnRestart.addEventListener("click", function () {
+          resourceAction(String(r.name || ""), "restart", btnRestart);
+        });
+        const btnStop = document.createElement("button");
+        btnStop.type = "button";
+        btnStop.className = "btn btn-sm btn-danger";
+        btnStop.textContent = "Stop";
+        btnStop.dataset.focusKey = "resmon:" + String(r.name || "") + ":stop";
+        btnStop.addEventListener("click", function () {
+          resourceAction(String(r.name || ""), "stop", btnStop);
+        });
+        grp.appendChild(btnRestart);
+        grp.appendChild(btnStop);
+        tdAct.appendChild(grp);
+      } else {
+        tdAct.textContent = "Read only";
+      }
       tr.appendChild(tdName);
       tr.appendChild(tdAvg);
       tr.appendChild(tdPeak);
@@ -2885,6 +2941,51 @@
       confirmBtn.disabled = false;
     }
   });
+
+  async function triggerHotBackup() {
+    if (!hasCapability("backup.create")) {
+      return;
+    }
+    const btn = byId("backup-now-btn");
+    const badge = byId("backup-status-badge");
+    const receipt = byId("backup-receipt");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/backup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (res.ok && res.data && res.data.ok !== false) {
+        const savedPath = String(res.data.path || res.data.file || "backup created");
+        if (badge) {
+          badge.textContent = "Verified receipt";
+          badge.className = "badge badge-ok";
+        }
+        if (receipt) {
+          receipt.textContent = savedPath + " (" + new Date().toISOString() + ")";
+        }
+        showToast("Hot backup saved: " + savedPath, false);
+        loadAudit();
+      } else {
+        const errMsg = String((res.data && res.data.error) || ("HTTP " + res.status));
+        if (badge) {
+          badge.textContent = "Failed";
+          badge.className = "badge badge-danger";
+        }
+        if (receipt) {
+          receipt.textContent = "Backup failed: " + errMsg;
+        }
+        showToast("Backup failed: " + errMsg, true);
+      }
+    } catch (error) {
+      reportFailure(error);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  byId("backup-now-btn").addEventListener("click", triggerHotBackup);
 
   // Check existing HttpOnly session on boot.
   (async function init() {

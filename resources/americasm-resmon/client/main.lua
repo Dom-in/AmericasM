@@ -5,7 +5,10 @@ local lastSnapshot = nil
 local clientTickPeakMs = 0.0
 local clientTickSamples = 0
 local clientTickSumMs = 0.0
-local lastReportUnix = 0
+local lastWindowPeakMs = 0.0
+local lastWindowSamples = 0
+local windowElapsedMs = 0.0
+local SAMPLE_WINDOW_MS = 2000.0
 
 local function renderResmonHud(summary)
     if type(lib) == "table" and type(lib.showTextUI) == "function" then
@@ -45,21 +48,36 @@ RegisterNetEvent("cta:resmon:snapshot", function(snap)
     end
 end)
 
+local function shouldStreamClientSamples()
+    if overlayVisible then
+        return true
+    end
+    return type(GlobalState) == "table" and GlobalState.resmon_client_sampling == true
+end
+
 OnTick(function(dtMs)
     local dt = tonumber(dtMs)
     if ResmonIsFiniteNumber(dt) and dt >= 0.0 and dt <= 10000.0 then
         clientTickSamples = clientTickSamples + 1
         clientTickSumMs = clientTickSumMs + dt
+        windowElapsedMs = windowElapsedMs + dt
         if dt > clientTickPeakMs then
             clientTickPeakMs = dt
         end
-        -- Opt-in 0.5 Hz compact client Lua telemetry report (<= 128 B) for V2.4 server resmon aggregation.
-        local now = os.time()
-        if now - lastReportUnix >= 2 and type(TriggerServerEvent) == "function" then
-            lastReportUnix = now
+        -- Opt-in 0.5 Hz compact client Lua telemetry report (<= 128 B) when resmon UI/sampling is active.
+        -- Always reset per-window counters so peak/avg reflect the latest 2s window instead of boot hitches.
+        if windowElapsedMs >= SAMPLE_WINDOW_MS then
             local avgUs = math.floor((clientTickSumMs / math.max(1, clientTickSamples)) * 1000.0)
             local peakUs = math.floor(clientTickPeakMs * 1000.0)
-            TriggerServerEvent("resmon:client_sample", avgUs, peakUs, 0)
+            lastWindowPeakMs = clientTickPeakMs
+            lastWindowSamples = clientTickSamples
+            clientTickSamples = 0
+            clientTickSumMs = 0.0
+            clientTickPeakMs = 0.0
+            windowElapsedMs = 0.0
+            if shouldStreamClientSamples() and type(TriggerServerEvent) == "function" then
+                TriggerServerEvent("resmon:client_sample", avgUs, peakUs, 0)
+            end
         end
     end
 end)
@@ -71,8 +89,8 @@ end)
 exports("GetClientTelemetry", function()
     return {
         visible = overlayVisible,
-        clientTickPeakMs = clientTickPeakMs,
-        clientTickSamples = clientTickSamples,
+        clientTickPeakMs = (clientTickSamples > 0) and clientTickPeakMs or lastWindowPeakMs,
+        clientTickSamples = (clientTickSamples > 0) and clientTickSamples or lastWindowSamples,
         lastServerSnapshot = lastSnapshot,
     }
 end)

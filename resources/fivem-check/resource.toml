@@ -6,7 +6,7 @@ api_version = 2
 name = "fivem-check"
 version = "0.1.0"
 author = ""
-description = "In-game check for FiveM natives on AmericasM (looks, markers, ACE, entity owner)"
+description = "In-game check for FiveM natives on AmericasM (looks, markers, blips, ACE, entity owner)"
 dependencies = [
     "americasm-compat-fivem",
 ]

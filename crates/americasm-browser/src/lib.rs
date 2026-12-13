@@ -11,6 +11,7 @@ pub mod lan;
 pub mod masterlist;
 pub mod masterlist_v2;
 pub mod store;
+pub mod whitelist_client;
 
 use std::collections::HashSet;
 
@@ -33,6 +34,16 @@ pub use masterlist_v2::{
     sanitize_tags,
 };
 pub use store::{SavedServer, ServerBrowserStore};
+pub use whitelist_client::{
+    APP_SIGNATURE_MAX_SKEW_SECS, ApplicantStatusResponse, ApplicationAnswer, ApplicationFormField,
+    ApplicationFormSpec, ApplicationStatus, BrowserApplicationRecord, BrowserDecisionNotification,
+    FormFieldType, MAX_ANSWER_LEN, MAX_DECISION_NOTE_LEN, MAX_DISPLAY_NAME_LEN, MAX_FIELD_HELP_LEN,
+    MAX_FIELD_ID_LEN, MAX_FIELD_LABEL_LEN, MAX_FORM_FIELDS, MAX_INTRO_TEXT_LEN, MAX_JSON_DEPTH,
+    MAX_OPTION_LEN, MAX_SELECT_OPTIONS, MAX_SERVER_ID_LEN, MAX_WHITELIST_RESPONSE_BYTES,
+    NONCE_BYTES, SignedApplicationStatusQuery, SignedApplicationSubmit, SignedApplicationWithdraw,
+    SignedNotificationAck, WHITELIST_APP_SIGNING_DOMAIN, WhitelistBrowserClient,
+    server_advertises_applications, server_advertises_whitelist,
+};
 
 /// Errors produced by Server Browser operations.
 #[derive(Debug, Error)]
@@ -93,7 +104,11 @@ pub fn filter_listings(
                 let in_name = s.name.to_ascii_lowercase().contains(&q);
                 let in_endpoint = s.endpoint.to_ascii_lowercase().contains(&q);
                 let in_tags = s.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
-                if !in_name && !in_endpoint && !in_tags {
+                let in_desc = s
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&q));
+                if !in_name && !in_endpoint && !in_tags && !in_desc {
                     return false;
                 }
             }

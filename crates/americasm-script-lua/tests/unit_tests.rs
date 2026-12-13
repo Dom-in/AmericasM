@@ -2219,6 +2219,227 @@ GlobalState.ev_cap_ok = (not ok_129th_ev)
 }
 
 #[test]
+fn player_identifiers_read_as_in_fivem() {
+    let (dir, bundle) = make_resource(
+        "fivem_ids",
+        "fivem-ids",
+        r#"
+AddEventHandler("check:ids", function()
+    local ids = GetPlayerIdentifiers("1")
+    GlobalState.all = table.concat(ids, ",")
+    GlobalState.count = GetNumPlayerIdentifiers(1)
+    GlobalState.first = GetPlayerIdentifier(1)
+    GlobalState.zero_idx = GetPlayerIdentifier(1, 0)
+    GlobalState.second = GetPlayerIdentifier(1, 1)
+    GlobalState.third = GetPlayerIdentifier(1, "2")
+    GlobalState.past_end = (GetPlayerIdentifier(1, 3) == nil)
+    GlobalState.negative = (GetPlayerIdentifier(1, -1) == nil)
+    GlobalState.frac_idx = (GetPlayerIdentifier(1, 1.5) == nil)
+    GlobalState.zero_pid = (GetPlayerIdentifier(0, 0) == nil)
+    GlobalState.discord = GetPlayerIdentifierByType(1, "Discord")
+    GlobalState.discord_colon = GetPlayerIdentifierByType(1, "discord:")
+    GlobalState.ip = GetPlayerIdentifierByType(1.0, "ip")
+    GlobalState.license = GetPlayerIdentifierByType(1, "license")
+    GlobalState.license2 = GetPlayerIdentifierByType(1, "license2")
+    GlobalState.empty_type = (GetPlayerIdentifierByType(1, "") == nil)
+    GlobalState.colon_only_type = (GetPlayerIdentifierByType(1, ":::") == nil)
+    GlobalState.steam_nil = (GetPlayerIdentifierByType(1, "steam") == nil)
+    GlobalState.unknown_count = GetNumPlayerIdentifiers(999)
+    GlobalState.unknown_nil = (GetPlayerIdentifierByType(999, "ip") == nil)
+    GlobalState.bad_nil = (GetPlayerIdentifier("x") == nil)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_player_identifier(PlayerId(1), "cta:00ff".to_owned());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.sync_player_federated_identities(
+        [(
+            PlayerId(1),
+            vec!["discord:42".to_owned(), "ip:127.0.0.1".to_owned()],
+        )]
+        .into_iter()
+        .collect(),
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "check:ids".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let get = |k: &str| host.get_state_bag(BagTarget::Global, k);
+    let text = |v: &str| Some(BagValue::Str(v.to_owned()));
+    assert_eq!(get("all"), text("cta:00ff,discord:42,ip:127.0.0.1"));
+    assert_eq!(get("count"), Some(BagValue::Int(3)));
+    assert_eq!(get("first"), text("cta:00ff"));
+    assert_eq!(get("zero_idx"), text("cta:00ff"));
+    assert_eq!(get("second"), text("discord:42"));
+    assert_eq!(get("third"), text("ip:127.0.0.1"));
+    assert_eq!(get("discord"), text("discord:42"));
+    assert_eq!(get("discord_colon"), text("discord:42"));
+    assert_eq!(get("ip"), text("ip:127.0.0.1"));
+    assert_eq!(get("license"), text("license:00ff"));
+    assert_eq!(get("license2"), text("license2:00ff"));
+    assert_eq!(get("unknown_count"), Some(BagValue::Int(0)));
+    for k in [
+        "past_end",
+        "negative",
+        "frac_idx",
+        "zero_pid",
+        "empty_type",
+        "colon_only_type",
+        "steam_nil",
+        "unknown_nil",
+        "bad_nil",
+    ] {
+        assert_eq!(get(k), Some(BagValue::Bool(true)), "{k}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn player_identifier_natives_are_server_only_and_compat_endpoint_honors_ip_opt_in() {
+    // 1. Client side must NOT expose any player identifier native.
+    let cdir = std::env::temp_dir().join(format!(
+        "cta_lua_test_client_id_gate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(cdir.join("client")).unwrap();
+    fs::write(
+        cdir.join("resource.toml"),
+        "[resource]\nname = \"client-id-gate\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        cdir.join("client/main.lua"),
+        r#"
+AddEventHandler("check:client_gate", function()
+    GlobalState.id_nil = (GetPlayerIdentifier == nil)
+    GlobalState.ids_nil = (GetPlayerIdentifiers == nil)
+    GlobalState.num_nil = (GetNumPlayerIdentifiers == nil)
+    GlobalState.by_type_nil = (GetPlayerIdentifierByType == nil)
+end)
+"#,
+    )
+    .unwrap();
+    let cbundle = ResourceBundle::load_from_dir(&cdir).unwrap();
+    let chost = InMemoryHostApi::new();
+    let mut crt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    crt.load_resource(&cbundle, &chost).unwrap();
+    crt.dispatch_event(
+        &ScriptEvent {
+            name: "check:client_gate".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &chost,
+    )
+    .unwrap();
+    for k in ["id_nil", "ids_nil", "num_nil", "by_type_nil"] {
+        assert_eq!(
+            chost.get_state_bag(BagTarget::Global, k),
+            Some(BagValue::Bool(true)),
+            "client Lua must not expose server-only player identifier native ({k})"
+        );
+    }
+    let _ = fs::remove_dir_all(&cdir);
+
+    // 2. Compat `GetPlayerEndpoint` returns nil when `ip:` is absent and strips `ip:` when opted in.
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let compat_dir = repo_root.join("resources/americasm-compat-fivem");
+    let sdir = std::env::temp_dir().join(format!(
+        "cta_lua_test_endpoint_probe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(sdir.join("server")).unwrap();
+    fs::write(
+        sdir.join("resource.toml"),
+        "[resource]\nname = \"endpoint-probe\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/shared_compat.lua\", \"server/server_compat.lua\", \"server/install.lua\", \"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::copy(
+        compat_dir.join("shared/compat.lua"),
+        sdir.join("server/shared_compat.lua"),
+    )
+    .unwrap();
+    fs::copy(
+        compat_dir.join("server/compat.lua"),
+        sdir.join("server/server_compat.lua"),
+    )
+    .unwrap();
+    fs::copy(
+        compat_dir.join("server/install.lua"),
+        sdir.join("server/install.lua"),
+    )
+    .unwrap();
+    fs::write(
+        sdir.join("server/main.lua"),
+        r#"
+AddEventHandler("check:ep", function()
+    GlobalState.ep_off = (GetPlayerEndpoint(1) == nil)
+    GlobalState.ep_v4 = GetPlayerEndpoint("2")
+    GlobalState.ep_v6 = GetPlayerEndpoint(3)
+end)
+"#,
+    )
+    .unwrap();
+    let probe_bundle = ResourceBundle::load_from_dir(&sdir).unwrap();
+    let shost = InMemoryHostApi::new();
+    shost.set_player_identifier(PlayerId(1), "cta:aaaa".to_owned());
+    shost.set_player_identifier(PlayerId(2), "cta:bbbb".to_owned());
+    shost.set_player_identifier(PlayerId(3), "cta:cccc".to_owned());
+    let mut srt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    srt.load_resource(&probe_bundle, &shost).unwrap();
+    srt.sync_player_federated_identities(
+        [
+            (PlayerId(1), vec!["discord:1".to_owned()]),
+            (PlayerId(2), vec!["ip:127.0.0.1".to_owned()]),
+            (PlayerId(3), vec!["ip:2001:db8::1".to_owned()]),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    srt.dispatch_event(
+        &ScriptEvent {
+            name: "check:ep".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &shost,
+    )
+    .unwrap();
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "ep_off"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "ep_v4"),
+        Some(BagValue::Str("127.0.0.1".to_owned()))
+    );
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "ep_v6"),
+        Some(BagValue::Str("2001:db8::1".to_owned()))
+    );
+    let _ = fs::remove_dir_all(&sdir);
+}
+
+#[test]
 fn sec05_sec07_sec25_player_identifier_restricted_commands_and_client_gating() {
     let (dir, bundle) = make_resource(
         "sec05_07_25",
@@ -4265,6 +4486,113 @@ fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi,
     }
 }
 
+fn run_chat(command: &str, msg: &str) -> Vec<(EventTarget, String, Vec<ScriptValue>)> {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    load_real_server_resources(&mut rt, &host, &["americasm-lib", "americasm-chat"]);
+    let sender = PlayerId(7);
+    let character = americasm_proto::CharacterAppearance {
+        first_name: "  Märta ".into(),
+        last_name: "von \"Älg\"".into(),
+        ..Default::default()
+    };
+    rt.sync_host_cache(
+        [
+            (sender, [100.0, 40.0, 21.0]),
+            (PlayerId(8), [115.0, 60.0, 21.0]),  // exactly 25 m
+            (PlayerId(9), [115.0, 60.0, 22.0]),  // above the 3D boundary
+            (PlayerId(10), [100.0, 40.0, 21.0]), // same spot, other world
+        ]
+        .into(),
+        [(
+            BagTarget::Player(sender),
+            "character:appearance".to_string(),
+            BagValue::Str(character.to_state_bag_json()),
+        )],
+    );
+    rt.sync_routing_buckets([(sender, 12), (PlayerId(8), 12), (PlayerId(9), 12)].into());
+    host.drain_outbound_events();
+    assert!(
+        rt.dispatch_command_checked(
+            sender,
+            false,
+            command,
+            &[msg.into()],
+            &format!("/{command} {msg}"),
+            &host
+        )
+        .unwrap()
+    );
+    host.drain_outbound_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            OutboundEvent::Client {
+                target, name, args, ..
+            } => Some((target, name, args)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rp_chat_obeys_three_dimensional_radius_and_routing_bucket() {
+    for command in ["me", "do"] {
+        let messages = run_chat(command, "vinkar");
+        let recipients: Vec<_> = messages
+            .iter()
+            .filter(|(_, name, _)| name == "cta:chat:proximity")
+            .map(|(target, _, _)| *target)
+            .collect();
+        assert_eq!(
+            recipients,
+            [
+                EventTarget::Player(PlayerId(7)),
+                EventTarget::Player(PlayerId(8))
+            ],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn rp_chat_uses_the_authoritative_character_name() {
+    for command in ["me", "do"] {
+        let messages = run_chat(command, "vinkar");
+        assert!(messages.iter().any(|(_, name, args)| name == "cta:chat:proximity" &&
+            matches!(args.get(2), Some(ScriptValue::Str(body)) if body.contains("Märta von \"Älg\"") && body.contains("vinkar"))), "{messages:?}");
+    }
+}
+
+#[test]
+fn rp_chat_keeps_valid_multibyte_text_past_the_old_default() {
+    for msg in [
+        format!("{}Ö", "a".repeat(239)),
+        format!("{}Ö", "a".repeat(americasm_proto::MAX_STRING_LEN - 2)),
+    ] {
+        let messages = run_chat("ooc", &msg);
+        assert!(
+            messages
+                .iter()
+                .any(|(_, name, args)| name == "cta:ui:chatMessage"
+                    && args.get(1) == Some(&ScriptValue::Str(msg.clone()))),
+            "{messages:?}"
+        );
+    }
+}
+
+#[test]
+fn rp_chat_does_not_cut_a_utf8_character_at_the_byte_limit() {
+    let prefix = "a".repeat(americasm_proto::MAX_STRING_LEN - 1);
+    let messages = run_chat("ooc", &format!("{prefix}Ö"));
+    assert!(
+        messages
+            .iter()
+            .any(|(_, name, args)| name == "cta:ui:chatMessage"
+                && args.get(1) == Some(&ScriptValue::Str(prefix.clone()))),
+        "{messages:?}"
+    );
+}
+
 #[test]
 fn death_respawn_console_revive_export_only_for_trusted_callers_and_lib_hides_callback_errors() {
     let host = InMemoryHostApi::new();
@@ -5094,4 +5422,779 @@ end)
     assert_eq!(global("owner_player_ped"), Some(BagValue::Int(5)));
     assert_eq!(global("owner_unknown"), Some(BagValue::Int(-1)));
     let _ = fs::remove_dir_all(dir);
+}
+
+fn ems_session() -> (LuaScriptRuntime, InMemoryHostApi) {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_convars([("world_preset".into(), "freeroam".into(), true)]);
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &[
+            "americasm-lib",
+            "americasm-chat",
+            "americasm-permissions",
+            "americasm-death-respawn",
+            "americasm-spawnmanager",
+        ],
+    );
+    let positions = (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.]));
+    host.set_player_snapshot(positions.clone().collect());
+    rt.sync_host_cache(positions.collect(), []);
+    let ids = (1..=64).map(|p| (PlayerId(p), format!("cta:{p:064x}")));
+    host.set_player_identifiers(ids.clone().collect());
+    rt.sync_player_identifiers(ids.collect());
+    (rt, host)
+}
+
+fn ems_group(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, player: i64, group: &str) {
+    let status = rt
+        .call_export(
+            "americasm-permissions",
+            "SetGroup",
+            vec![ScriptValue::Int(player), ScriptValue::Str(group.into())],
+            host,
+        )
+        .unwrap();
+    assert_eq!(status, ScriptValue::Bool(true));
+}
+
+fn ems_death(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, patient: i64) {
+    let (_, errors) = rt
+        .dispatch_event_cancellable_detailed(
+            &ScriptEvent {
+                name: "playerDied".into(),
+                source: None,
+                args: vec![
+                    ScriptValue::Int(patient),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Float(10.),
+                    ScriptValue::Float(1.),
+                    ScriptValue::Float(2.),
+                ],
+            },
+            host,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn ems_cpr_client(target: &str, completed: bool) -> (bool, Vec<ScriptEvent>) {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &["americasm-lib", "americasm-death-respawn"],
+    );
+    let medic = PlayerId(64);
+    assert!(
+        rt.dispatch_command(
+            medic,
+            "emsrevive",
+            &[target.into()],
+            &format!("/emsrevive {target}"),
+            &host
+        )
+        .unwrap()
+    );
+    // Simulate the NUI reply for the exact progress operation the resource opened.
+    let mut started = false;
+    for ev in host.drain_outbound_events() {
+        assert!(
+            !matches!(ev, OutboundEvent::Server { .. }),
+            "request before CPR finished"
+        );
+        if let OutboundEvent::Local { name, args, .. } = ev
+            && name == "americasm:lib:nui:send"
+            && let [ScriptValue::Str(action), ScriptValue::Map(data)] = args.as_slice()
+            && action == "progressStart"
+        {
+            started = true;
+            assert_eq!(
+                data["caller"],
+                ScriptValue::Str("americasm-death-respawn".into())
+            );
+            let ScriptValue::Int(id) = data["id"] else {
+                panic!("missing progress id")
+            };
+            let reply = format!(
+                r#"{{"caller":"americasm-death-respawn","id":{id},"completed":{completed}}}"#
+            );
+            let (ok, result) = rt
+                .dispatch_nui_callback(Some("americasm-lib"), "lib:progressComplete", &reply, &host)
+                .unwrap();
+            assert!(ok, "{result}");
+        }
+    }
+    for ev in host.drain_outbound_events() {
+        if let OutboundEvent::Local { name, args, .. } = ev {
+            rt.dispatch_event(
+                &ScriptEvent {
+                    name,
+                    args,
+                    source: None,
+                },
+                &host,
+            )
+            .unwrap();
+        }
+    }
+    let requests = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Server { name, args, .. } => {
+                let payload = americasm_scripting::encode_script_args(&args).unwrap();
+                let args = americasm_scripting::decode_script_args(&payload).unwrap();
+                Some(ScriptEvent {
+                    name,
+                    args,
+                    source: Some(medic),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    (started, requests)
+}
+
+#[test]
+fn death_ems_cpr_completion_revives_only_the_patient_without_public_chat() {
+    let (started, requests) = ems_cpr_client("1", true);
+    assert!(started);
+    assert_eq!(requests.len(), 1);
+    let (mut rt, host) = ems_session();
+    // Place medic #64 next to patient #1 (within the 8 m CPR proximity guard).
+    let mut positions: std::collections::HashMap<PlayerId, [f32; 3]> =
+        (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.])).collect();
+    positions.insert(PlayerId(64), [10., 2., 2.]);
+    host.set_player_snapshot(positions.iter().map(|(&k, &v)| (k, v)).collect());
+    rt.sync_host_cache(positions, []);
+    rt.sync_routing_buckets([(PlayerId(64), 7), (PlayerId(1), 7)].into());
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    host.drain_outbound_events();
+    host.drain_world_ops();
+    rt.dispatch_event(&requests[0], &host).unwrap();
+    let events = host.drain_outbound_events();
+    let mut revived = Vec::new();
+    for event in &events {
+        if let OutboundEvent::Client { target, name, .. } = event {
+            if name == "cta:death:revived" {
+                revived.push(*target);
+            }
+            assert!(
+                matches!(target, EventTarget::Player(PlayerId(1 | 64))),
+                "{event:?}"
+            );
+        }
+    }
+    assert_eq!(requests[0].name, "cta:death:requestRevive");
+    assert_eq!(requests[0].args, [ScriptValue::Int(1)]);
+    assert_eq!(revived, [EventTarget::Player(PlayerId(1))]);
+    assert_eq!(
+        host.drain_world_ops(),
+        [americasm_scripting::ServerWorldOp::RevivePlayer {
+            target_id: PlayerId(1),
+            health: 100.
+        }]
+    );
+    rt.dispatch_event(&requests[0], &host).unwrap();
+    assert!(host.drain_world_ops().is_empty(), "already revived");
+}
+
+#[test]
+fn death_ems_cpr_canceled_or_invalid_input_never_requests_a_revive() {
+    let (started, canceled) = ems_cpr_client("1", false);
+    assert!(started && canceled.is_empty());
+    for target in ["1.5", "0", "65536", "unknown"] {
+        let (started, requests) = ems_cpr_client(target, true);
+        assert!(!started && requests.is_empty(), "{target}");
+    }
+}
+
+#[test]
+fn death_ems_cpr_requires_a_real_medic_and_integer_patient_in_the_same_bucket() {
+    let (mut rt, host) = ems_session();
+    let medic = PlayerId(64);
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    host.drain_world_ops();
+    host.drain_outbound_events();
+    let mut deny = |source, target| {
+        let request = ScriptEvent {
+            name: "cta:death:requestRevive".into(),
+            source,
+            args: vec![target],
+        };
+        rt.dispatch_event(&request, &host).unwrap();
+        assert!(host.drain_world_ops().is_empty(), "{request:?}");
+        assert_eq!(
+            host.get_state_bag(BagTarget::Player(PlayerId(1)), "player:downed"),
+            Some(BagValue::Bool(true))
+        );
+    };
+    for source in [None, Some(PlayerId::SERVER), Some(PlayerId(2))] {
+        deny(source, ScriptValue::Int(1));
+    }
+    for target in [
+        ScriptValue::Int(0),
+        ScriptValue::Int(-1),
+        ScriptValue::Int(65536),
+        ScriptValue::Float(1.5),
+        ScriptValue::Str("1".into()),
+    ] {
+        deny(Some(medic), target);
+    }
+    rt.sync_routing_buckets([(medic, 2), (PlayerId(1), 3)].into());
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "cta:death:requestRevive".into(),
+            source: Some(medic),
+            args: vec![ScriptValue::Int(1)],
+        },
+        &host,
+    )
+    .unwrap();
+    assert!(host.drain_world_ops().is_empty());
+    // Non-admin EMS `/revive` also enforces same-bucket & 8m proximity (`SEC-MED-06`):
+    // cross-bucket `/revive 1` is denied for both unprivileged PlayerId(2) and EMS `medic`.
+    for sender in [PlayerId(2), medic] {
+        assert!(
+            rt.dispatch_command(sender, "revive", &["1".into()], "/revive 1", &host)
+                .unwrap()
+        );
+        assert_eq!(host.drain_world_ops().len(), 0);
+    }
+    // Once `medic` is in the same bucket and within 8 m of the patient, `/revive 1` succeeds once.
+    rt.sync_routing_buckets([(medic, 3), (PlayerId(1), 3)].into());
+    rt.sync_host_cache(
+        [(medic, [10.0, 10.0, 20.0]), (PlayerId(1), [12.0, 10.0, 20.0])].into(),
+        Vec::new(),
+    );
+    for (sender, expected) in [(PlayerId(2), 0), (medic, 1), (medic, 0)] {
+        assert!(
+            rt.dispatch_command(sender, "revive", &["1".into()], "/revive 1", &host)
+                .unwrap()
+        );
+        assert_eq!(host.drain_world_ops().len(), expected);
+    }
+}
+
+fn distress_targets(host: &InMemoryHostApi) -> Vec<u16> {
+    host.drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Client { target, name, .. } if name == "cta:death:emsDistress" => {
+                let EventTarget::Player(p) = target else {
+                    panic!("distress must never broadcast")
+                };
+                Some(p.0)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn death_ems_bounds_responder_work_and_delivers_each_alert_once() {
+    let (mut rt, host) = ems_session();
+    for player in 1..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    // Getting a countdown must not depend on scanning the entire responder ACL.
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(PlayerId(1)), "player:downed"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(distress_targets(&host), [1]);
+    let mut targets = Vec::new();
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+        let batch = distress_targets(&host);
+        assert!(batch.len() <= 8, "{batch:?}");
+        targets.extend(batch);
+    }
+    targets.sort_unstable();
+    assert_eq!(targets, (2..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_rechecks_roles_and_drops_stale_patients_and_sessions() {
+    let (mut rt, host) = ems_session();
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_group(&mut rt, &host, 63, "admin");
+    ems_group(&mut rt, &host, 62, "ems");
+    for id in 1..=3 {
+        ems_death(&mut rt, &host, id);
+    }
+    assert_eq!(distress_targets(&host), [1, 2, 3]);
+    ems_group(&mut rt, &host, 64, "user");
+    rt.call_export(
+        "americasm-death-respawn",
+        "RevivePlayer",
+        vec![ScriptValue::Int(0), ScriptValue::Int(2)],
+        &host,
+    )
+    .unwrap();
+    for id in [3, 62] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".into(),
+                source: None,
+                args: vec![ScriptValue::Int(id)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    // A new connection reusing a slot must not inherit the previous responder's alerts.
+    ems_group(&mut rt, &host, 62, "ems");
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host), [63]);
+}
+
+#[test]
+fn death_ems_resumes_burst_without_duplicate_or_stale_alerts() {
+    let (mut rt, host) = ems_session();
+    // One responder has more queued patients than a single tick may notify.
+    ems_group(&mut rt, &host, 64, "ems");
+    for id in 1..=20 {
+        ems_death(&mut rt, &host, id);
+    }
+    assert_eq!(distress_targets(&host), (1..=20).collect::<Vec<_>>());
+    let mut total = 0;
+    for _ in 0..12 {
+        rt.tick(40, &host).unwrap();
+        let batch = distress_targets(&host);
+        assert!(batch.len() <= 16);
+        assert!(batch.iter().all(|target| *target == 64));
+        total += batch.len();
+    }
+    assert_eq!(total, 20);
+    ems_death(&mut rt, &host, 21);
+    for enabled in [false, true] {
+        rt.call_export(
+            "americasm-death-respawn",
+            "SetRpDownedEnabled",
+            vec![ScriptValue::Bool(enabled)],
+            &host,
+        )
+        .unwrap();
+    }
+    for _ in 0..12 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host), [21]);
+}
+
+#[test]
+fn death_ems_duplicate_report_does_not_repeat_alerts_before_revive() {
+    let (mut rt, host) = ems_session();
+    ems_group(&mut rt, &host, 64, "ems");
+    let report = |rt: &mut LuaScriptRuntime| {
+        ems_death(rt, &host, 1);
+        for _ in 0..10 {
+            rt.tick(40, &host).unwrap();
+        }
+        distress_targets(&host)
+    };
+    assert_eq!(report(&mut rt), [1, 64]);
+    // The local engine can report death before the server's death reaches the client.
+    assert_eq!(report(&mut rt), Vec::<u16>::new());
+    rt.call_export(
+        "americasm-death-respawn",
+        "RevivePlayer",
+        vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+        &host,
+    )
+    .unwrap();
+    assert_eq!(report(&mut rt), [1, 64]);
+}
+
+fn ems_marker_clients(host: &InMemoryHostApi) -> impl FnMut() -> [Vec<String>; 2] + '_ {
+    let mut clients = [1, 64].map(|id| {
+        let local = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+        load_real_server_resources(
+            &mut rt,
+            &local,
+            &["americasm-lib", "americasm-death-respawn"],
+        );
+        (PlayerId(id), rt, local)
+    });
+    move || {
+        for event in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = event
+                && name.starts_with("cta:death:")
+            {
+                let EventTarget::Player(pid) = target else {
+                    panic!("medical events must be private: {name}");
+                };
+                if let Some((_, rt, local)) = clients.iter_mut().find(|(id, ..)| *id == pid) {
+                    rt.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: Some(PlayerId::SERVER),
+                            args,
+                        },
+                        local,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        clients.each_ref().map(|(_, _, local)| {
+            let mut labels: Vec<_> = local
+                .blips()
+                .into_iter()
+                .filter_map(|b| b.label.strip_prefix("EMS Distress #").map(str::to_owned))
+                .collect();
+            labels.sort();
+            labels
+        })
+    }
+}
+
+#[test]
+fn death_ems_delivered_markers_belong_to_the_original_world() {
+    for (patient, medic) in [(12, 9), (9, 12), (12, 12), (9, 9)] {
+        let (mut rt, host) = ems_session();
+        ems_group(&mut rt, &host, 64, "ems");
+        let mut deliver = ems_marker_clients(&host);
+        let buckets = |p, m| [(PlayerId(1), p), (PlayerId(2), 9), (PlayerId(64), m)].into();
+        rt.sync_routing_buckets(buckets(9, 9));
+        ems_death(&mut rt, &host, 1);
+        ems_death(&mut rt, &host, 2);
+        for _ in 0..10 {
+            rt.tick(40, &host).unwrap();
+        }
+        assert_eq!(deliver(), [vec!["1"], vec!["1", "2"]]);
+        rt.sync_routing_buckets(buckets(patient, medic));
+        for _ in 0..4 {
+            rt.tick(40, &host).unwrap();
+        }
+        let own = if patient == 9 { vec!["1"] } else { vec![] };
+        let alerts = match (patient, medic) {
+            (9, 9) => vec!["1", "2"],
+            (_, 9) => vec!["2"],
+            _ => vec![],
+        };
+        assert_eq!(deliver(), [own, alerts], "patient {patient}, medic {medic}");
+        rt.call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+        rt.tick(40, &host).unwrap();
+        let other = if medic == 9 { vec!["2"] } else { vec![] };
+        assert_eq!(deliver(), [vec![], other]);
+    }
+}
+
+#[test]
+fn death_ems_delivered_marker_cleanup_shares_the_dispatch_budget() {
+    let (mut rt, host) = ems_session();
+    for player in 2..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host).len(), 64);
+    rt.sync_routing_buckets([(PlayerId(1), 9)].into());
+    ems_death(&mut rt, &host, 2);
+    assert_eq!(distress_targets(&host), [2]);
+    let mut cleared = Vec::new();
+    let mut alerted = Vec::new();
+    for tick in 0..20 {
+        rt.tick(40, &host).unwrap();
+        if tick == 0 {
+            // Return before all 64 clears fit. The original coordinates are still stale.
+            rt.sync_routing_buckets([(PlayerId(1), 0)].into());
+        }
+        let mut sent = 0;
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = ev
+            {
+                let EventTarget::Player(id) = target else {
+                    panic!("broadcast: {name}")
+                };
+                match name.as_str() {
+                    "cta:death:clearDistress" => {
+                        assert_eq!(args, [ScriptValue::Int(1)]);
+                        cleared.push(id.0);
+                    }
+                    "cta:death:emsDistress" => alerted.push(id.0),
+                    _ => continue,
+                }
+                sent += 1;
+            }
+        }
+        assert!(sent <= 16, "{sent} alerts and clears in one tick");
+    }
+    cleared.sort_unstable();
+    alerted.sort_unstable();
+    assert_eq!(cleared, (1..=64).collect::<Vec<_>>());
+    assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_removes_only_the_resolved_patients_markers() {
+    let (mut server, host) = ems_session();
+    ems_group(&mut server, &host, 64, "ems");
+    let mut deliver = ems_marker_clients(&host);
+    ems_death(&mut server, &host, 1);
+    ems_death(&mut server, &host, 2);
+    for _ in 0..10 {
+        server.tick(40, &host).unwrap();
+    }
+    assert_eq!(deliver(), [vec!["1"], vec!["1", "2"]]);
+    server
+        .call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+    // The patient clears immediately. Responder work shares the per-tick alert budget.
+    assert!(deliver()[0].is_empty());
+    server.tick(40, &host).unwrap();
+    assert_eq!(deliver(), [vec![], vec!["2"]]);
+    server
+        .call_export(
+            "americasm-death-respawn",
+            "RespawnPlayer",
+            vec![ScriptValue::Int(2), ScriptValue::Bool(true)],
+            &host,
+        )
+        .unwrap();
+    server.tick(40, &host).unwrap();
+    assert!(deliver().iter().all(Vec::is_empty));
+}
+
+#[test]
+fn death_ems_bounds_cleanup_and_preserves_a_reused_patients_new_alert() {
+    let (mut rt, host) = ems_session();
+    for player in 3..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host).len(), 63);
+    for id in [1, 64] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".into(),
+                source: None,
+                args: vec![ScriptValue::Int(id)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    // Both slots return while old cleanup is pending. The new responder never saw the old marker.
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    assert_eq!(distress_targets(&host), [1]);
+    let mut cleared = Vec::new();
+    let mut alerted = Vec::new();
+    for _ in 0..16 {
+        rt.tick(40, &host).unwrap();
+        let mut sent = 0;
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = ev
+                && name.starts_with("cta:death:")
+            {
+                let EventTarget::Player(pid) = target else {
+                    panic!("unexpected broadcast: {name}");
+                };
+                sent += 1;
+                match name.as_str() {
+                    "cta:death:clearDistress" => {
+                        assert_eq!(args, [ScriptValue::Int(1)]);
+                        assert!(!alerted.contains(&pid.0), "late clear for {pid:?}");
+                        cleared.push(pid.0);
+                    }
+                    "cta:death:emsDistress" => alerted.push(pid.0),
+                    _ => panic!("unexpected medical event: {name}"),
+                }
+            }
+        }
+        assert!(sent <= 16, "{sent} medical messages in one tick");
+    }
+    cleared.sort_unstable();
+    alerted.sort_unstable();
+    assert_eq!(cleared, (3..=63).collect::<Vec<_>>());
+    assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_coordinates_stay_in_the_patients_original_routing_bucket() {
+    let (mut rt, host) = ems_session();
+    for player in 61..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    let mut buckets = [
+        (PlayerId(1), 9),
+        (PlayerId(2), 9),
+        (PlayerId(61), 9),
+        (PlayerId(62), 9),
+        (PlayerId(63), 12),
+    ];
+    rt.sync_routing_buckets(buckets.into());
+    ems_death(&mut rt, &host, 1);
+    ems_death(&mut rt, &host, 2);
+    assert_eq!(distress_targets(&host), [1, 2]);
+    // The second patient and one responder switch worlds before the first dispatch.
+    // Even in their new shared world, the old coordinates belong to world 9.
+    buckets[1].1 = 12;
+    buckets[3].1 = 12;
+    rt.sync_routing_buckets(buckets.into());
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    let mut delivered = Vec::new();
+    for event in host.drain_outbound_events() {
+        if let OutboundEvent::Client {
+            target, name, args, ..
+        } = event
+            && name == "cta:death:emsDistress"
+        {
+            let [ScriptValue::Map(info)] = args.as_slice() else {
+                panic!("unexpected distress payload: {args:?}");
+            };
+            delivered.push((target, info["patientId"].clone()));
+        }
+    }
+    assert_eq!(
+        delivered,
+        [(EventTarget::Player(PlayerId(61)), ScriptValue::Int(1))]
+    );
+}
+
+#[test]
+fn notify_shows_notices_and_notify_player_sends_them_to_clients() {
+    use americasm_proto::EventTarget;
+    use americasm_scripting::{EVENT_NOTIFY, HudNotice, NoticeKind};
+
+    let (dir, _) = make_resource(
+        "notify",
+        "notify-probe",
+        r#"
+AddEventHandler("test:client", function()
+    Notify("Plain text")
+    Notify({ title = "Bank", description = "Paid $50", type = "success", duration = 2500 })
+    Notify({ text = "From QBCore", type = "ERROR" })
+    Notify({})
+    Notify(nil)
+    ShowNotification("Old style")
+end)
+AddEventHandler("test:server", function()
+    GlobalState.one = NotifyPlayer(3, { title = "Job", description = "Hired", type = "inform" })
+    GlobalState.all = NotifyPlayer(-1, "Restart in 5 minutes")
+    GlobalState.bad = NotifyPlayer("nobody", "x")
+    GlobalState.empty = NotifyPlayer(3, {})
+end)
+"#,
+    );
+    // The same script on both sides.
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::copy(dir.join("server/main.lua"), dir.join("client/main.lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"notify-probe\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let run = |rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, name: &str| {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: None,
+                args: vec![],
+            },
+            host,
+        )
+        .unwrap();
+    };
+
+    let chost = InMemoryHostApi::new();
+    let mut crt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    crt.load_resource(&bundle, &chost).unwrap();
+    run(&mut crt, &chost, "test:client");
+    let shown: Vec<(String, String, NoticeKind, u32)> = chost
+        .drain_hud_notices()
+        .into_iter()
+        .map(|n| (n.title, n.text, n.kind, n.duration_ms))
+        .collect();
+    let ms = americasm_scripting::notice::DEFAULT_NOTICE_MS;
+    let plain = |t: &str, k| (String::new(), t.to_owned(), k, ms);
+    assert_eq!(
+        shown,
+        vec![
+            plain("Plain text", NoticeKind::Info),
+            ("Bank".into(), "Paid $50".into(), NoticeKind::Success, 2500),
+            plain("From QBCore", NoticeKind::Error),
+            plain("Old style", NoticeKind::Info),
+        ]
+    );
+
+    let shost = InMemoryHostApi::new();
+    let mut srt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    srt.load_resource(&bundle, &shost).unwrap();
+    run(&mut srt, &shost, "test:server");
+    let sent: Vec<(EventTarget, HudNotice)> = shost
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Client {
+                name, target, args, ..
+            } if name == EVENT_NOTIFY => Some((target, HudNotice::from_args(&args)?)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                EventTarget::Player(PlayerId(3)),
+                HudNotice::new("Job", "Hired", NoticeKind::Info, ms)
+            ),
+            (
+                EventTarget::Broadcast,
+                HudNotice::text("Restart in 5 minutes")
+            ),
+        ]
+    );
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "one"),
+        Some(BagValue::Bool(true))
+    );
+    for k in ["bad", "empty"] {
+        assert_eq!(
+            shost.get_state_bag(BagTarget::Global, k),
+            Some(BagValue::Bool(false)),
+            "{k}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

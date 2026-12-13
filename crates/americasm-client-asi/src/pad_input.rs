@@ -19,13 +19,23 @@
 //!
 //! `AMERICASM_MAP_MOUSE=0` turns the map part off, `AMERICASM_PAUSE_MOUSE=0` the menu part,
 //! `AMERICASM_PAD_HOOK=0` the whole hook. `AMERICASM_PAUSE_MOUSE_ROWS` sets how many entries the
-//! pause menu shows (default [`crate::pause_mouse::DEFAULT_ROWS`]). `AMERICASM_MAP_MOUSE_TEST`
+//! pause menu shows (default 2 while [`crate::pause_trim`] trims it, else
+//! [`crate::pause_mouse::DEFAULT_ROWS`]). `AMERICASM_MAP_MOUSE_TEST`
 //! names a file of scripted mouse steps for the map (see [`crate::map_mouse::Script`]), and
 //! `AMERICASM_PAD_TRACE=1` logs the hook's readings every two seconds.
+//!
+//! The map's "Set Destination" is the pad's A, but larp's mouse-and-keyboard controls ignore an
+//! injected A there and take Space instead, and Space right after a working A takes the
+//! destination away again. Which one works cannot be told from larp's settings (`auto`), so a map
+//! click presses A, watches the blips, and taps Space (tagged `SendInput`, as hold-to-run does)
+//! only when no destination came within [`SPACE_AFTER_MS`]. A click with the reticle on the
+//! current destination presses nothing. `AMERICASM_MAP_SPACE=1` uses Space only, `=0` A only.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::Instant;
 
 use americasm_hook::trampoline::TrampolineMem;
@@ -164,7 +174,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_ENABLED: AtomicBool = AtomicBool::new(true);
 static PAUSE_ENABLED: AtomicBool = AtomicBool::new(true);
 static TRACE: AtomicBool = AtomicBool::new(false);
-static ROWS: AtomicUsize = AtomicUsize::new(crate::pause_mouse::DEFAULT_ROWS);
+/// The entry count `AMERICASM_PAUSE_MOUSE_ROWS` sets, 0 when unset (see [`rows`]).
+static ROWS_SET: AtomicUsize = AtomicUsize::new(0);
 /// Set by the runtime tick from the game's UI apps.
 static MAP_OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSE_UP: AtomicBool = AtomicBool::new(false);
@@ -188,15 +199,207 @@ static PRESSED: [AtomicBool; 3] = [
 ];
 /// A map click was seen (pad thread); the tick then notes the blips as they were.
 static CLICKED: AtomicBool = AtomicBool::new(false);
-/// When A was last pressed for a click (ms on [`now_ms`]'s clock).
+/// Monotonic generation for each map click, pairing `Event::Click` with its `Event::Waypoint`
+/// press timestamps even if both happen before `probe_click` runs.
+static CLICK_GEN: AtomicU64 = AtomicU64::new(0);
+static CLICK_AT: AtomicU64 = AtomicU64::new(0);
+/// When A, or Space, was last pressed for a click (ms on [`now_ms`]'s clock) and its generation.
+static CLICK_A_GEN: AtomicU64 = AtomicU64::new(0);
 static CLICK_A_AT: AtomicU64 = AtomicU64::new(0);
+static CLICK_SPACE_GEN: AtomicU64 = AtomicU64::new(0);
+static CLICK_SPACE_AT: AtomicU64 = AtomicU64::new(0);
+/// The tick's word on the current click: not given yet, press, or skip (the reticle rests on the
+/// current destination, and pressing again would take it away).
+static CLICK_VERDICT: AtomicU8 = AtomicU8::new(VERDICT_PENDING);
+const VERDICT_PENDING: u8 = 0;
+const VERDICT_PRESS: u8 = 1;
+const VERDICT_SKIP: u8 = 2;
+/// Maximum time (ms) the pad thread defers a map click press while waiting for `probe_click` on
+/// the script-tick thread to check whether the reticle hovers the current destination (`M3-PR41-02`).
+pub const VERDICT_WAIT_CAP_MS: u64 = 150;
+/// How long a deferred A press is held (ms) once `CLICK_VERDICT` resolves.
+const DEFERRED_A_HOLD_MS: u64 = 80;
+
+/// Decision for a map waypoint press while `CLICK_VERDICT` is resolved on the script-tick thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictDecision {
+    Wait,
+    Press,
+    Skip,
+}
+
+/// Decides whether to wait for `probe_click`, press, or skip given `verdict` and `waited_ms`.
+pub fn resolve_verdict_wait(verdict: u8, waited_ms: u64) -> VerdictDecision {
+    match verdict {
+        VERDICT_SKIP => VerdictDecision::Skip,
+        VERDICT_PRESS => VerdictDecision::Press,
+        _ if waited_ms >= VERDICT_WAIT_CAP_MS => VerdictDecision::Press,
+        _ => VerdictDecision::Wait,
+    }
+}
+/// The destination blip a click last set (its handle), 0 when none is known.
+static DEST_HANDLE: AtomicU32 = AtomicU32::new(0);
+/// [`DestMode`] as set at install.
+static DEST_MODE: AtomicU8 = AtomicU8::new(DestMode::Auto as u8);
+/// How long the Space fallback is held (ms): over one key read of the title (about 100 ms).
+const DEST_SPACE_MS: u64 = 150;
+/// After A, how long to wait for the destination blip before tapping Space instead (ms): three
+/// or four pad readings (A set it within 90 ms where it works).
+pub const SPACE_AFTER_MS: u64 = 350;
 /// How long after a click the tick looks for the destination blip (ms).
-const PROBE_MS: u64 = 3_000;
+pub const PROBE_MS: u64 = 3_000;
+
+/// How a map click sets the destination. Which press works depends on larp's controls: with its
+/// pad (or `auto`) controls the pad's A does, with its mouse-and-keyboard controls the injected A
+/// is ignored and Space does, and Space right after a working A takes the destination away again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DestMode {
+    /// A, then Space only when no destination came within [`SPACE_AFTER_MS`].
+    Auto = 0,
+    /// Space only (`AMERICASM_MAP_SPACE=1`).
+    SpaceOnly = 1,
+    /// A only (`AMERICASM_MAP_SPACE=0`).
+    PadOnly = 2,
+}
+
+impl DestMode {
+    /// From `AMERICASM_MAP_SPACE`.
+    pub fn from_env(over: Option<&str>) -> Self {
+        match over.map(str::trim) {
+            Some("1") => Self::SpaceOnly,
+            Some("0") => Self::PadOnly,
+            _ => Self::Auto,
+        }
+    }
+}
+
+fn dest_mode() -> DestMode {
+    match DEST_MODE.load(Ordering::Relaxed) {
+        1 => DestMode::SpaceOnly,
+        2 => DestMode::PadOnly,
+        _ => DestMode::Auto,
+    }
+}
+
+/// Whether larp says it runs its mouse-and-keyboard controls (`LARP_CONTROLS=mnk` or
+/// `LARP_MNK=1`). Only logged: with `auto` controls this cannot tell.
+pub fn larp_mnk(controls: Option<&str>, mnk: Option<&str>) -> bool {
+    controls.is_some_and(|c| c.trim().eq_ignore_ascii_case("mnk"))
+        || mnk.is_some_and(|m| m.trim() == "1")
+}
+
+/// What a click did to the blips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DestChange {
+    /// A blip came, or moved, to a world position: the destination.
+    Set { handle: u32, pos: [f32; 3] },
+    /// A blip went away, or to the origin: the destination taken away.
+    Cleared { handle: u32 },
+}
+
+/// The first destination change between `before` and `now`.
+pub fn dest_change(before: &HashMap<u32, [f32; 3]>, now: &[(u32, [f32; 3])]) -> Option<DestChange> {
+    let finite = |p: &[f32; 3]| p.iter().all(|v| v.is_finite());
+    let at_origin = |p: &[f32; 3]| finite(p) && p.iter().all(|v| v.abs() < 0.01);
+    if let Some(&(handle, pos)) = changed_blips(before, now)
+        .iter()
+        .find(|(_, p)| finite(p) && !at_origin(p))
+    {
+        return Some(DestChange::Set { handle, pos });
+    }
+    for (&handle, p) in before {
+        if !finite(p) || at_origin(p) {
+            continue;
+        }
+        match now.iter().find(|(h, _)| *h == handle) {
+            None => return Some(DestChange::Cleared { handle }),
+            Some((_, q)) if at_origin(q) => return Some(DestChange::Cleared { handle }),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What the tick does next for a click.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeStep {
+    Wait,
+    /// A brought nothing in time: tap Space.
+    TapSpace,
+    /// Map closed or game lost focus: stop watching and do not tap Space.
+    Cancelled,
+    /// Settled: what changed (by Space when it was tapped), or nothing within [`PROBE_MS`].
+    Done {
+        change: Option<DestChange>,
+        by_space: bool,
+    },
+}
 
 /// After a map click: the blips before it, to find the destination blip it makes.
-struct ClickProbe {
-    at_ms: u64,
-    before: HashMap<u32, [f32; 3]>,
+#[derive(Debug)]
+pub struct ClickProbe {
+    pub click_gen: u64,
+    pub at_ms: u64,
+    pub before: HashMap<u32, [f32; 3]>,
+    pub mode: DestMode,
+    pub space_at: Option<u64>,
+}
+
+impl ClickProbe {
+    /// One tick at `now`: `a_at` / `space_at` when A / Space was pressed for this click, `blips`
+    /// the live blips.
+    pub fn step(
+        &mut self,
+        now: u64,
+        a_at: Option<u64>,
+        space_at: Option<u64>,
+        blips: &[(u32, [f32; 3])],
+    ) -> ProbeStep {
+        self.step_if_active(true, now, a_at, space_at, blips)
+    }
+
+    /// Same as [`Self::step`], cancelling immediately when `active` is `false` (map closed or
+    /// focus lost) so the delayed Space fallback never fires outside the pause map.
+    pub fn step_if_active(
+        &mut self,
+        active: bool,
+        now: u64,
+        a_at: Option<u64>,
+        space_at: Option<u64>,
+        blips: &[(u32, [f32; 3])],
+    ) -> ProbeStep {
+        if !active {
+            return ProbeStep::Cancelled;
+        }
+        if space_at.is_some() {
+            self.space_at = self.space_at.or(space_at);
+        }
+        let by_space = self.space_at.is_some();
+        if (a_at.is_some() || by_space)
+            && let Some(change) = dest_change(&self.before, blips)
+        {
+            return ProbeStep::Done {
+                change: Some(change),
+                by_space,
+            };
+        }
+        if self.mode == DestMode::Auto
+            && !by_space
+            && let Some(a) = a_at
+            && now.saturating_sub(a) >= SPACE_AFTER_MS
+        {
+            self.space_at = Some(now);
+            return ProbeStep::TapSpace;
+        }
+        if now.saturating_sub(self.at_ms) >= PROBE_MS {
+            return ProbeStep::Done {
+                change: None,
+                by_space,
+            };
+        }
+        ProbeStep::Wait
+    }
 }
 
 static PROBE: Mutex<Option<ClickProbe>> = Mutex::new(None);
@@ -209,14 +412,60 @@ static TAPS: Mutex<TapQueue> = Mutex::new(TapQueue {
 });
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Explicit owner of synthetic pad-input injection on the pause menu vs pause map.
+///
+/// Any other owner (gameplay, settings sub-screens, Creator, chat/console text entry, focused
+/// NUI, keybind capture, or an unfocused window) resolves to [`Self::None`], which immediately
+/// clears queued synthetic buttons and latched mouse clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PadInputOwner {
+    #[default]
+    None,
+    PauseMenu,
+    PauseMap,
+}
+
+fn resolve_owner(
+    map_open: bool,
+    pause_first: bool,
+    has_mouse: bool,
+    has_map_test: bool,
+) -> PadInputOwner {
+    if map_open && (has_mouse || has_map_test) {
+        PadInputOwner::PauseMap
+    } else if pause_first && has_mouse {
+        PadInputOwner::PauseMenu
+    } else {
+        PadInputOwner::None
+    }
+}
+
+fn clear_latched_mouse_inputs() {
+    for p in &PRESSED {
+        p.store(false, Ordering::Relaxed);
+    }
+    WHEEL.store(0, Ordering::Relaxed);
+}
+
 struct MouseState {
     map: MapMouse,
     pause: PauseMouse,
+    settings: crate::settings_mouse::SettingsMouse,
     last: Option<Instant>,
     /// The scripted mouse (`AMERICASM_MAP_MOUSE_TEST`) and when the map opened.
     test: Option<(Script, Option<Instant>)>,
     events: Vec<Event>,
     map_was_open: bool,
+    settings_was_up: bool,
+    /// Generation of the most recent `Event::Click` on the pause map.
+    click_gen: u64,
+    /// Deferred waypoint `(click_gen, ready_at_ms)` waiting for `CLICK_VERDICT` on tick hitches.
+    pending_waypoint: Option<(u64, u64)>,
+    /// End timestamp (ms) for a deferred A press once `CLICK_VERDICT` resolved to `Press`.
+    deferred_a_until: Option<u64>,
+    /// The current click's A is not pressed (see [`Event::Waypoint`] handling).
+    suppress_a: bool,
+    last_owner: PadInputOwner,
 }
 
 static MOUSE: Mutex<Option<MouseState>> = Mutex::new(None);
@@ -240,6 +489,14 @@ fn note(s: String) {
 
 fn env_off(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("0")
+}
+
+/// The entries the pause menu shows now (2 while it is trimmed, unless set).
+fn rows() -> usize {
+    crate::pause_mouse::menu_rows(
+        ROWS_SET.load(Ordering::Relaxed),
+        crate::pause_trim::active(),
+    )
 }
 
 /// Whether the pad hook is in.
@@ -282,8 +539,24 @@ pub fn install(base: usize, site_rva: usize) -> Result<(), String> {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| (1..=16).contains(n))
     {
-        ROWS.store(n, Ordering::Relaxed);
+        ROWS_SET.store(n, Ordering::Relaxed);
     }
+    let controls = std::env::var("LARP_CONTROLS").ok();
+    let mnk_env = std::env::var("LARP_MNK").ok();
+    let mnk = larp_mnk(controls.as_deref(), mnk_env.as_deref());
+    let mode = DestMode::from_env(std::env::var("AMERICASM_MAP_SPACE").ok().as_deref());
+    DEST_MODE.store(mode as u8, Ordering::Relaxed);
+    note(format!(
+        "larp controls: mouse_and_keyboard={mnk} (LARP_CONTROLS={} LARP_MNK={}); map destination \
+         by {}",
+        controls.as_deref().unwrap_or("unset"),
+        mnk_env.as_deref().unwrap_or("unset"),
+        match mode {
+            DestMode::Auto => "A, then Space if A set nothing within 350 ms",
+            DestMode::SpaceOnly => "Space only (AMERICASM_MAP_SPACE=1)",
+            DestMode::PadOnly => "A only (AMERICASM_MAP_SPACE=0)",
+        }
+    ));
     let code = build_thunk(
         pad_get_state as PadGetStateFn as usize,
         site + SITE_BYTES.len(),
@@ -313,6 +586,30 @@ pub fn deactivate() {
     MAP_OPEN.store(false, Ordering::Relaxed);
     PAUSE_UP.store(false, Ordering::Relaxed);
     PAUSE_FIRST.store(false, Ordering::Relaxed);
+    MOUSE_OURS.store(false, Ordering::Relaxed);
+    clear_latched_mouse_inputs();
+    CLICKED.store(false, Ordering::Release);
+    CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
+    CLICK_GEN.store(0, Ordering::Release);
+    CLICK_AT.store(0, Ordering::Release);
+    CLICK_A_GEN.store(0, Ordering::Release);
+    CLICK_A_AT.store(0, Ordering::Release);
+    CLICK_SPACE_GEN.store(0, Ordering::Release);
+    CLICK_SPACE_AT.store(0, Ordering::Release);
+    DEST_HANDLE.store(0, Ordering::Release);
+    if let Ok(mut p) = PROBE.lock() {
+        *p = None;
+    }
+    if let Ok(mut t) = TAPS.lock() {
+        t.clear();
+    }
+    if let Ok(mut g) = MOUSE.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.last_owner = PadInputOwner::None;
+        m.pause = PauseMouse::default();
+    }
+    crate::settings_mouse::reset();
 }
 
 /// Called by the thunk in place of the reading's `GetGamepadState` (`real`, read from the same
@@ -336,34 +633,118 @@ unsafe extern "system" fn pad_get_state(reading: usize, state: *mut PadState, re
 
 fn on_reading(state: &mut PadState) {
     let now = now_ms();
-    let player_buttons = state.buttons;
     let map_open = MAP_OPEN.load(Ordering::Relaxed) && MAP_ENABLED.load(Ordering::Relaxed);
     let pause_up = PAUSE_UP.load(Ordering::Relaxed);
     let first = PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed);
+    let settings = crate::settings_mouse::current();
+    // Never let script `DisableControlAction` / `DisableAllControlActions` block pad navigation
+    // inside the pause menu, map, or settings screens.
+    script_reading(state, now, !(pause_up || map_open || settings.is_some()));
     let Ok(mut taps) = TAPS.lock() else { return };
-    if !pause_up && !map_open {
+    if !pause_up && !map_open && settings.is_none() {
+        taps.clear();
+    }
+    let Ok(mut g) = MOUSE.lock() else { return };
+    let m = g.get_or_insert_with(mouse_init);
+    if m.settings_was_up && settings.is_none() {
+        // Settings just closed: drop any queued settings taps so they cannot fire on the pause
+        // menu's first screen.
+        taps.clear();
+    }
+    m.settings_was_up = settings.is_some();
+    let wall = Instant::now();
+    let mouse = if map_open || first || settings.is_some() {
+        read_mouse()
+    } else {
+        clear_latched_mouse_inputs();
+        None
+    };
+    if mouse.is_none() && !map_open && settings.is_none() {
+        WHEEL.store(0, Ordering::Relaxed);
+    }
+    MOUSE_OURS.store(mouse.is_some(), Ordering::Relaxed);
+    let rows = rows();
+    if settings.is_some() {
+        let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
+        m.last = Some(wall);
+        state.buttons |= taps.step(now);
+        map_step(m, state, false, None, dt, wall);
+        let pointer = mouse.map(|s| s.pointer);
+        let wheel = mouse.map_or(0, |s| s.sample.wheel);
+        if let Some((what, taps_for)) =
+            m.settings
+                .step(settings.as_ref(), pointer, wheel, taps.is_idle())
+        {
+            note(format!("settings: {what} (taps {taps_for:x?})"));
+            for b in taps_for {
+                taps.push(b);
+            }
+        }
+    } else {
+        let _ = step_reading_with_mouse(
+            m,
+            &mut taps,
+            state,
+            map_open,
+            pause_up,
+            first,
+            rows,
+            now,
+            wall,
+            mouse,
+        );
+    }
+    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_reading_with_mouse(
+    m: &mut MouseState,
+    taps: &mut TapQueue,
+    state: &mut PadState,
+    map_open: bool,
+    pause_up: bool,
+    first: bool,
+    rows: usize,
+    now: u64,
+    wall: Instant,
+    mouse: Option<RealMouse>,
+) -> PadInputOwner {
+    let player_buttons = state.buttons;
+    let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
+    m.last = Some(wall);
+
+    let owner = resolve_owner(map_open, first, mouse.is_some(), m.test.is_some());
+    if owner != m.last_owner {
+        // Clear queued synthetic buttons and latched mouse inputs on every owner change
+        // so taps/clicks never leak into gameplay, settings, map, overlay, or NUI.
+        taps.clear();
+        if owner == PadInputOwner::None {
+            clear_latched_mouse_inputs();
+        }
+        m.last_owner = owner;
+    }
+    if owner != PadInputOwner::PauseMenu {
         taps.clear();
     }
     state.buttons |= taps.step(now);
-    let Ok(mut g) = MOUSE.lock() else { return };
-    let m = g.get_or_insert_with(mouse_init);
-    let wall = Instant::now();
-    let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
-    m.last = Some(wall);
-    let mouse = if map_open || first {
-        read_mouse()
-    } else {
-        for p in &PRESSED {
-            p.store(false, Ordering::Relaxed);
-        }
-        None
-    };
-    MOUSE_OURS.store(mouse.is_some(), Ordering::Relaxed);
 
-    map_step(m, state, map_open, mouse, dt, wall);
+    map_step(
+        m,
+        state,
+        owner == PadInputOwner::PauseMap,
+        if owner == PadInputOwner::PauseMap {
+            mouse
+        } else {
+            None
+        },
+        dt,
+        wall,
+    );
 
-    let pointer = mouse.map(|s| s.pointer);
-    let rows = ROWS.load(Ordering::Relaxed);
+    let pointer = (owner == PadInputOwner::PauseMenu)
+        .then(|| mouse.map(|s| s.pointer))
+        .flatten();
     if let Some(act) = m.pause.step(
         pause_up,
         first,
@@ -389,7 +770,7 @@ fn on_reading(state: &mut PadState) {
             taps.push(b);
         }
     }
-    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
+    owner
 }
 
 fn map_step(
@@ -414,24 +795,56 @@ fn map_step(
     } else if map_open && let Some(r) = mouse {
         (r.sample, r.aspect)
     } else {
-        // Wheel turns while the map is shut, or the mouse not ours, are not for it.
-        WHEEL.store(0, Ordering::Relaxed);
         (Sample::default(), 16.0 / 9.0)
     };
     let open = map_open && (mouse.is_some() || m.test.is_some());
     if open != m.map_was_open {
         m.map_was_open = open;
+        if !open {
+            m.suppress_a = false;
+            m.pending_waypoint = None;
+            m.deferred_a_until = None;
+            CLICKED.store(false, Ordering::Release);
+            CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
+        }
         note(format!("map {}", if open { "open" } else { "shut" }));
     }
     let mut events = std::mem::take(&mut m.events);
-    let out = m
+    let mut out = m
         .map
         .step(open, sample, dt, (aspect / 2.0, 0.5), &mut events);
+    let fire_waypoint = |m: &mut MouseState, now: u64, deferred: bool| -> String {
+        if dest_mode() == DestMode::SpaceOnly {
+            m.suppress_a = true;
+            if crate::sprint_assist::tap_space_for(DEST_SPACE_MS) {
+                CLICK_SPACE_AT.store(now, Ordering::Release);
+                CLICK_SPACE_GEN.store(m.click_gen, Ordering::Release);
+                "set destination: Space tapped (AMERICASM_MAP_SPACE=1)".into()
+            } else {
+                "set destination: Space skipped (game window not foreground)".into()
+            }
+        } else {
+            m.suppress_a = false;
+            if deferred {
+                m.deferred_a_until = Some(now.saturating_add(DEFERRED_A_HOLD_MS));
+            }
+            CLICK_A_AT.store(now, Ordering::Release);
+            CLICK_A_GEN.store(m.click_gen, Ordering::Release);
+            "set destination: A pressed".into()
+        }
+    };
     for e in events.drain(..) {
         note(match e {
             Event::DragStart => format!("drag from {:.3} {:.3}", sample.x, sample.y),
             Event::DragEnd => format!("drag ended at {:.3} {:.3}", sample.x, sample.y),
             Event::Click(x, y) => {
+                m.suppress_a = false;
+                m.pending_waypoint = None;
+                m.deferred_a_until = None;
+                let click_gen = CLICK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                m.click_gen = click_gen;
+                CLICK_AT.store(now_ms(), Ordering::Release);
+                CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
                 CLICKED.store(true, Ordering::Release);
                 if m.map.slides() {
                     format!("click at {x:.3} {y:.3}: moving it under the reticle")
@@ -440,14 +853,64 @@ fn map_step(
                 }
             }
             Event::Waypoint => {
-                CLICK_A_AT.store(now_ms(), Ordering::Release);
-                "set destination: A pressed".into()
+                let now = now_ms();
+                match resolve_verdict_wait(CLICK_VERDICT.load(Ordering::Acquire), 0) {
+                    VerdictDecision::Skip => {
+                        // Pressing again would take the destination away.
+                        m.suppress_a = true;
+                        "set destination: the reticle is on the current destination, nothing pressed"
+                            .into()
+                    }
+                    VerdictDecision::Wait => {
+                        // Script tick has not evaluated `on_dest` yet: defer up to VERDICT_WAIT_CAP_MS.
+                        m.suppress_a = true;
+                        m.pending_waypoint = Some((m.click_gen, now));
+                        "set destination: waiting for tick verdict".into()
+                    }
+                    VerdictDecision::Press => fire_waypoint(m, now, false),
+                }
             }
             Event::Zoom(n) => format!("wheel {n:+}"),
             Event::Centre => "middle button: centre on the player".into(),
         });
     }
+    if open
+        && let Some((click_gen, since)) = m.pending_waypoint
+        && click_gen == m.click_gen
+    {
+        let now = now_ms();
+        match resolve_verdict_wait(
+            CLICK_VERDICT.load(Ordering::Acquire),
+            now.saturating_sub(since),
+        ) {
+            VerdictDecision::Wait => {
+                m.suppress_a = true;
+            }
+            VerdictDecision::Skip => {
+                m.pending_waypoint = None;
+                m.suppress_a = true;
+                note(
+                    "set destination: the reticle is on the current destination, nothing pressed"
+                        .into(),
+                );
+            }
+            VerdictDecision::Press => {
+                m.pending_waypoint = None;
+                note(fire_waypoint(m, now, true));
+            }
+        }
+    }
     m.events = events;
+    if let Some(until) = m.deferred_a_until {
+        if open && now_ms() < until {
+            out.accept = true;
+        } else {
+            m.deferred_a_until = None;
+        }
+    }
+    if m.suppress_a {
+        out.accept = false;
+    }
     merge_map_out(state, &out);
 }
 
@@ -468,10 +931,17 @@ fn mouse_init() -> MouseState {
     MouseState {
         map: MapMouse::with_slide(std::env::var("AMERICASM_MAP_CLICK_SLIDE").as_deref() == Ok("1")),
         pause: PauseMouse::default(),
+        settings: crate::settings_mouse::SettingsMouse::default(),
         last: None,
         test,
         events: Vec::new(),
         map_was_open: false,
+        settings_was_up: false,
+        click_gen: 0,
+        pending_waypoint: None,
+        deferred_a_until: None,
+        suppress_a: false,
+        last_owner: PadInputOwner::None,
     }
 }
 
@@ -501,6 +971,7 @@ fn read_mouse() -> Option<RealMouse> {
         || crate::input_gate::ui_owns_keyboard()
         || crate::overlay_d3d12::is_overlay_capturing_input()
     {
+        clear_latched_mouse_inputs();
         return None;
     }
     let hwnd = hwnd as *mut core::ffi::c_void;
@@ -518,13 +989,17 @@ fn read_mouse() -> Option<RealMouse> {
             || ScreenToClient(hwnd, &mut p) == 0
             || GetClientRect(hwnd, &mut r) == 0
         {
+            clear_latched_mouse_inputs();
             return None;
         }
     }
+    if r.right <= r.left || r.bottom <= r.top {
+        return None;
+    }
     // SAFETY: reads key state only.
     let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
-    let w = (r.right - r.left).max(1) as f32;
-    let h = (r.bottom - r.top).max(1) as f32;
+    let w = (r.right - r.left) as f32;
+    let h = (r.bottom - r.top) as f32;
     // Whole notches; a fine-scrolling wheel's rest stays for later.
     let notches = WHEEL.load(Ordering::Relaxed) / 120;
     WHEEL.fetch_sub(notches * 120, Ordering::Relaxed);
@@ -562,11 +1037,15 @@ fn read_mouse() -> Option<RealMouse> {
 }
 
 /// A mouse button went down on the game window (0 left, 1 right, 2 middle): kept for the next
-/// pad reading while the map or the pause menu's first screen is up.
+/// pad reading while the map or the pause menu's first screen is up and no overlay/NUI owns input.
 pub fn on_button_down(button: usize) {
     if button < PRESSED.len()
         && INSTALLED.load(Ordering::Relaxed)
-        && (MAP_OPEN.load(Ordering::Relaxed) || PAUSE_FIRST.load(Ordering::Relaxed))
+        && (MAP_OPEN.load(Ordering::Relaxed)
+            || PAUSE_FIRST.load(Ordering::Relaxed)
+            || crate::settings_mouse::is_up())
+        && !crate::input_gate::ui_owns_keyboard()
+        && !crate::overlay_d3d12::is_overlay_capturing_input()
     {
         PRESSED[button].store(true, Ordering::Release);
     }
@@ -574,7 +1053,11 @@ pub fn on_button_down(button: usize) {
 
 /// A `WM_MOUSEWHEEL` on the game window (`delta` in `WHEEL_DELTA` units).
 pub fn on_wheel(delta: i32) {
-    if MAP_OPEN.load(Ordering::Relaxed) && INSTALLED.load(Ordering::Relaxed) {
+    if (MAP_OPEN.load(Ordering::Relaxed) || crate::settings_mouse::is_up())
+        && INSTALLED.load(Ordering::Relaxed)
+        && !crate::input_gate::ui_owns_keyboard()
+        && !crate::overlay_d3d12::is_overlay_capturing_input()
+    {
         WHEEL.fetch_add(delta, Ordering::Relaxed);
     }
 }
@@ -584,7 +1067,8 @@ pub fn wants_cursor() -> bool {
     ACTIVE.load(Ordering::Acquire)
         && MOUSE_OURS.load(Ordering::Relaxed)
         && ((MAP_OPEN.load(Ordering::Relaxed) && MAP_ENABLED.load(Ordering::Relaxed))
-            || (PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed)))
+            || (PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed))
+            || crate::settings_mouse::is_up())
 }
 
 /// Runtime tick: which pause screens are up, what a map click did, then what the mouse did since
@@ -593,17 +1077,20 @@ pub fn sync_from_tick(base: usize, blip_pool_global: usize) {
     if !INSTALLED.load(Ordering::Acquire) || !ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    probe_click(base, blip_pool_global);
     let map = crate::pause_ui::map_open(base);
     let up = crate::pause_ui::pause_menu_visible(base) || map;
     let first = crate::pause_ui::pause_first_screen_open(base);
     MAP_OPEN.store(map, Ordering::Relaxed);
     PAUSE_UP.store(up, Ordering::Relaxed);
+    let focus_ok = MOUSE_OURS.load(Ordering::Relaxed)
+        && !crate::input_gate::ui_owns_keyboard()
+        && !crate::overlay_d3d12::is_overlay_capturing_input();
+    probe_click(base, blip_pool_global, map, focus_ok);
     if PAUSE_FIRST.swap(first, Ordering::Relaxed) != first {
         note(format!(
             "pause menu {} (rows {})",
             if first { "open" } else { "left" },
-            ROWS.load(Ordering::Relaxed)
+            rows()
         ));
     }
     let notes = NOTES
@@ -632,54 +1119,117 @@ pub fn sync_from_tick(base: usize, blip_pool_global: usize) {
 
 /// After a map click: notes the blips as they were, and once A went in, logs the blip that came
 /// or moved (the destination) with its world position, or that none did within [`PROBE_MS`].
-fn probe_click(base: usize, blip_pool_global: usize) {
+fn probe_click(base: usize, blip_pool_global: usize, map_open: bool, focus_ok: bool) {
     let Ok(mut probe) = PROBE.lock() else { return };
     let now = now_ms();
-    if CLICKED.swap(false, Ordering::AcqRel) {
-        let hovered = crate::pause_ui::map_hovered_blip_handle(base);
-        let before: HashMap<u32, [f32; 3]> = live_blips(blip_pool_global).into_iter().collect();
-        crate::diag_log::log(
-            "pad_mouse",
-            &format!(
-                "click: reticle on blip {} ({} blips before)",
-                hovered.map_or("none".to_owned(), |h| format!("{h:#x}")),
-                before.len()
-            ),
-        );
-        *probe = Some(ClickProbe { at_ms: now, before });
+    let log = |s: String| crate::diag_log::log("pad_mouse", &s);
+    if !map_open || !focus_ok {
+        CLICKED.store(false, Ordering::Release);
+        CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
+        if probe.take().is_some() {
+            log(format!(
+                "destination: probe cancelled (map_open={map_open} focus_ok={focus_ok})"
+            ));
+        }
         return;
     }
-    let Some(p) = probe.as_ref() else { return };
-    let a_at = CLICK_A_AT.load(Ordering::Acquire);
-    if a_at >= p.at_ms {
-        let changed = changed_blips(&p.before, &live_blips(blip_pool_global));
-        if !changed.is_empty() {
-            for (h, [x, y, z]) in changed.iter().take(4) {
-                crate::diag_log::log(
-                    "pad_mouse",
-                    &format!(
-                        "destination: blip {h:#x} at world {x:.1} {y:.1} {z:.1} ({} ms after A)",
-                        now.saturating_sub(a_at)
-                    ),
-                );
-            }
-            *probe = None;
-            return;
-        }
-    }
-    if now.saturating_sub(p.at_ms) >= PROBE_MS {
-        crate::diag_log::log(
-            "pad_mouse",
-            &format!(
-                "destination: no blip came or moved within {PROBE_MS} ms of the click (A {})",
-                if a_at >= p.at_ms {
-                    "pressed"
-                } else {
-                    "not pressed"
-                }
-            ),
+    if CLICKED.swap(false, Ordering::AcqRel) {
+        let click_gen = CLICK_GEN.load(Ordering::Acquire);
+        let click_at = CLICK_AT.load(Ordering::Acquire);
+        let hovered = crate::pause_ui::map_hovered_blip_handle(base);
+        let blips = live_blips(blip_pool_global);
+        let before: HashMap<u32, [f32; 3]> = blips.iter().map(|&(h, p, _)| (h, p)).collect();
+        let dest = DEST_HANDLE.load(Ordering::Acquire);
+        let on_dest = dest != 0
+            && hovered == Some(dest)
+            && before
+                .get(&dest)
+                .is_some_and(|p| p.iter().any(|v| v.abs() >= 0.01));
+        CLICK_VERDICT.store(
+            if on_dest { VERDICT_SKIP } else { VERDICT_PRESS },
+            Ordering::Release,
         );
-        *probe = None;
+        log(format!(
+            "click: reticle on blip {} ({} blips before{})",
+            hovered.map_or("none".to_owned(), |h| format!("{h:#x}")),
+            before.len(),
+            if on_dest {
+                "; it is the current destination: no press"
+            } else {
+                ""
+            }
+        ));
+        *probe = (!on_dest).then_some(ClickProbe {
+            click_gen,
+            at_ms: if click_at != 0 { click_at } else { now },
+            before,
+            mode: dest_mode(),
+            space_at: None,
+        });
+        return;
+    }
+    let Some(p) = probe.as_mut() else { return };
+    let a_at = (CLICK_A_GEN.load(Ordering::Acquire) == p.click_gen)
+        .then(|| CLICK_A_AT.load(Ordering::Acquire));
+    let space_at = (CLICK_SPACE_GEN.load(Ordering::Acquire) == p.click_gen)
+        .then(|| CLICK_SPACE_AT.load(Ordering::Acquire));
+    let blips = live_blips(blip_pool_global);
+    let now_blips: Vec<(u32, [f32; 3])> = blips.iter().map(|&(h, p, _)| (h, p)).collect();
+    match p.step_if_active(map_open && focus_ok, now, a_at, space_at, &now_blips) {
+        ProbeStep::Wait => {}
+        ProbeStep::Cancelled => {
+            log("destination: probe cancelled".into());
+            *probe = None;
+        }
+        ProbeStep::TapSpace => {
+            if crate::sprint_assist::tap_space_for(DEST_SPACE_MS) {
+                log(format!(
+                    "destination: A set nothing within {SPACE_AFTER_MS} ms, Space tapped"
+                ));
+            } else {
+                log("destination: Space fallback skipped (game window not foreground)".into());
+                *probe = None;
+            }
+        }
+        ProbeStep::Done { change, by_space } => {
+            let by = if by_space { "Space" } else { "A" };
+            let pressed = p.space_at.or(a_at).unwrap_or(p.at_ms);
+            let after = now.saturating_sub(pressed);
+            let hash = |h: u32| blips.iter().find(|b| b.0 == h).map_or(0, |b| b.2);
+            log(match change {
+                Some(DestChange::Set {
+                    handle,
+                    pos: [x, y, z],
+                }) => {
+                    DEST_HANDLE.store(handle, Ordering::Release);
+                    format!(
+                        "destination set by {by}: blip {handle:#x} (name hash {:#010x}) at world \
+                         {x:.1} {y:.1} {z:.1} ({after} ms after the press)",
+                        hash(handle)
+                    )
+                }
+                Some(DestChange::Cleared { handle }) => {
+                    let _ = DEST_HANDLE.compare_exchange(
+                        handle,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    format!("destination cleared by {by}: blip {handle:#x} ({after} ms after)")
+                }
+                None => format!(
+                    "destination: no blip came or moved within {PROBE_MS} ms of the click (A {}, \
+                     Space {})",
+                    if a_at.is_some() {
+                        "pressed"
+                    } else {
+                        "not pressed"
+                    },
+                    if by_space { "tapped" } else { "not tapped" }
+                ),
+            });
+            *probe = None;
+        }
     }
 }
 
@@ -701,14 +1251,16 @@ pub fn changed_blips(
 
 /// Blip slot layout (build b99f876b; the same reads as the story-blip sweep): pool pointer at the
 /// global (low 4 bits tagged), storage +0, stride +8, capacity +0xc, slot flags +0x28, allocated
-/// mask +0x30; in a blip, world position +0xd0, handle +0x140, pending delete +0x14a.
+/// mask +0x30; in a blip, name hash +0x88, world position +0xd0, handle +0x140, pending delete
+/// +0x14a.
 const BLIP_STRIDE: usize = 0x150;
 const BLIP_POS_OFF: usize = 0xd0;
 const BLIP_HANDLE_OFF: usize = 0x140;
 const BLIP_PENDING_DELETE_OFF: usize = 0x14a;
+const BLIP_NAME_HASH_OFF: usize = 0x88;
 
-/// Every live blip: handle and world position.
-fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3])> {
+/// Every live blip: handle, world position and name hash (+0x88, the blip's kind).
+fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3], u32)> {
     use crate::discovery::is_readable_range;
     let rd64 = |a: usize| {
         // SAFETY: each caller checks the range first.
@@ -753,14 +1305,291 @@ fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3])> {
             continue;
         }
         let pos = [0, 4, 8].map(|o| f32::from_bits(rd32(b + BLIP_POS_OFF + o)));
-        out.push((rd32(b + BLIP_HANDLE_OFF), pos));
+        if !pos.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        out.push((rd32(b + BLIP_HANDLE_OFF), pos, rd32(b + BLIP_NAME_HASH_OFF)));
     }
     out
+}
+
+// --- Script controls (`IsControlPressed`, `DisableControlAction`) ---------------------------
+
+/// The player's own pad buttons and triggers at the last reading, before anything is added.
+static SCRIPT_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_LT: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_RT: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_READ_AT: AtomicU64 = AtomicU64::new(0);
+/// Buttons and triggers client scripts disable, hidden from the game until `BLOCK_UNTIL`.
+static BLOCK_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static BLOCK_LT: AtomicBool = AtomicBool::new(false);
+static BLOCK_RT: AtomicBool = AtomicBool::new(false);
+static BLOCK_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// A pad reading older than this is not the player's pad any more (unplugged, hook off).
+const SCRIPT_READING_MAX_AGE_MS: u64 = 500;
+/// How long a block set holds without being published again.
+const BLOCK_HOLD_MS: u64 = 500;
+
+/// Records the reading for scripts, then hides the buttons scripts disabled when `apply_blocks`
+/// is true (suppressed while pause/map/settings own the pad so scripts cannot soft-lock menus).
+fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
+    SCRIPT_BUTTONS.store(state.buttons, Ordering::Relaxed);
+    SCRIPT_LT.store(state.axes[AXIS_LT].to_bits(), Ordering::Relaxed);
+    SCRIPT_RT.store(state.axes[AXIS_RT].to_bits(), Ordering::Relaxed);
+    SCRIPT_READ_AT.store(now.max(1), Ordering::Relaxed);
+    if apply_blocks && now < BLOCK_UNTIL.load(Ordering::Acquire) {
+        apply_script_block(
+            state,
+            BLOCK_BUTTONS.load(Ordering::Relaxed),
+            BLOCK_LT.load(Ordering::Relaxed),
+            BLOCK_RT.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Clears the blocked buttons and zeroes the blocked triggers of a reading.
+pub fn apply_script_block(state: &mut PadState, buttons: u32, lt: bool, rt: bool) {
+    state.buttons &= !buttons;
+    if lt {
+        state.axes[AXIS_LT] = 0.0;
+    }
+    if rt {
+        state.axes[AXIS_RT] = 0.0;
+    }
+}
+
+/// The player's pad for scripts: buttons and the two triggers (zero without a recent reading).
+pub fn script_pad() -> (u32, [f32; 2]) {
+    let at = SCRIPT_READ_AT.load(Ordering::Relaxed);
+    if at == 0 || now_ms().saturating_sub(at) > SCRIPT_READING_MAX_AGE_MS {
+        return (0, [0.0; 2]);
+    }
+    (
+        SCRIPT_BUTTONS.load(Ordering::Relaxed),
+        [
+            f32::from_bits(SCRIPT_LT.load(Ordering::Relaxed)),
+            f32::from_bits(SCRIPT_RT.load(Ordering::Relaxed)),
+        ],
+    )
+}
+
+/// Runtime tick: the pad buttons and triggers scripts disabled, hidden from the game for
+/// [`BLOCK_HOLD_MS`] unless published again.
+pub fn set_script_block(buttons: u32, lt: bool, rt: bool) {
+    BLOCK_BUTTONS.store(buttons, Ordering::Relaxed);
+    BLOCK_LT.store(lt, Ordering::Relaxed);
+    BLOCK_RT.store(rt, Ordering::Relaxed);
+    let until = if buttons == 0 && !lt && !rt {
+        0
+    } else {
+        now_ms() + BLOCK_HOLD_MS
+    };
+    BLOCK_UNTIL.store(until, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn larp_mouse_and_keyboard_mode_is_read_from_either_variable() {
+        assert!(larp_mnk(Some("mnk"), None));
+        assert!(larp_mnk(Some(" MNK "), Some("0")));
+        assert!(larp_mnk(None, Some("1")));
+        assert!(!larp_mnk(Some("pad"), Some("0")));
+        assert!(!larp_mnk(None, None));
+    }
+
+    #[test]
+    fn the_space_override_picks_the_mode() {
+        assert_eq!(DestMode::from_env(None), DestMode::Auto);
+        assert_eq!(DestMode::from_env(Some("1")), DestMode::SpaceOnly);
+        assert_eq!(DestMode::from_env(Some(" 0")), DestMode::PadOnly);
+        assert_eq!(DestMode::from_env(Some("x")), DestMode::Auto);
+    }
+
+    const WP: u32 = 0x502;
+    const SPOT: [f32; 3] = [-5166.5, 3651.7, 55.8];
+
+    fn probe(mode: DestMode, before: &[(u32, [f32; 3])]) -> ClickProbe {
+        ClickProbe {
+            click_gen: 1,
+            at_ms: 1_000,
+            before: before.iter().copied().collect(),
+            mode,
+            space_at: None,
+        }
+    }
+
+    #[test]
+    fn a_that_sets_the_destination_gets_no_space() {
+        let mut p = probe(DestMode::Auto, &[(WP, [0.0; 3]), (7, [1.0, 2.0, 3.0])]);
+        let still = [(WP, [0.0; 3]), (7, [1.0, 2.0, 3.0])];
+        assert_eq!(p.step(1_100, None, None, &still), ProbeStep::Wait);
+        assert_eq!(p.step(1_200, Some(1_150), None, &still), ProbeStep::Wait);
+        let set = [(WP, SPOT), (7, [1.0, 2.0, 3.0])];
+        assert_eq!(
+            p.step(1_240, Some(1_150), None, &set),
+            ProbeStep::Done {
+                change: Some(DestChange::Set {
+                    handle: WP,
+                    pos: SPOT
+                }),
+                by_space: false
+            }
+        );
+    }
+
+    #[test]
+    fn space_follows_only_when_a_set_nothing() {
+        let mut p = probe(DestMode::Auto, &[(WP, [0.0; 3])]);
+        let still = [(WP, [0.0; 3])];
+        assert_eq!(p.step(1_300, Some(1_150), None, &still), ProbeStep::Wait);
+        assert_eq!(
+            p.step(1_150 + SPACE_AFTER_MS, Some(1_150), None, &still),
+            ProbeStep::TapSpace
+        );
+        // Only once.
+        assert_eq!(p.step(1_600, Some(1_150), None, &still), ProbeStep::Wait);
+        assert_eq!(
+            p.step(1_700, Some(1_150), None, &[(WP, SPOT)]),
+            ProbeStep::Done {
+                change: Some(DestChange::Set {
+                    handle: WP,
+                    pos: SPOT
+                }),
+                by_space: true
+            }
+        );
+    }
+
+    #[test]
+    fn forced_modes_never_add_the_other_press() {
+        for mode in [DestMode::PadOnly, DestMode::SpaceOnly] {
+            let mut p = probe(mode, &[]);
+            let (a, s) = match mode {
+                DestMode::PadOnly => (Some(1_150), None),
+                _ => (None, Some(1_150)),
+            };
+            for t in (1_200..1_000 + PROBE_MS).step_by(50) {
+                assert_eq!(p.step(t, a, s, &[]), ProbeStep::Wait, "{mode:?} at {t}");
+            }
+            assert_eq!(
+                p.step(1_000 + PROBE_MS, a, s, &[]),
+                ProbeStep::Done {
+                    change: None,
+                    by_space: mode == DestMode::SpaceOnly
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_destination_going_to_the_origin_or_away_is_cleared() {
+        let before: HashMap<u32, [f32; 3]> = [(WP, SPOT)].into_iter().collect();
+        assert_eq!(
+            dest_change(&before, &[(WP, [0.0; 3])]),
+            Some(DestChange::Cleared { handle: WP })
+        );
+        assert_eq!(
+            dest_change(&before, &[]),
+            Some(DestChange::Cleared { handle: WP })
+        );
+        assert_eq!(dest_change(&before, &[(WP, SPOT)]), None);
+        // Non-finite coordinates are never reported as a valid destination.
+        assert_eq!(dest_change(&HashMap::new(), &[(WP, [f32::NAN, 1.0, 2.0])]), None);
+    }
+
+    #[test]
+    fn map_close_or_focus_loss_cancels_space_fallback() {
+        let mut p = probe(DestMode::Auto, &[(WP, [0.0; 3])]);
+        let still = [(WP, [0.0; 3])];
+        assert_eq!(
+            p.step_if_active(true, 1_300, Some(1_150), None, &still),
+            ProbeStep::Wait
+        );
+        // Map closes or focus is lost right at/after SPACE_AFTER_MS: cancelled, never TapSpace.
+        assert_eq!(
+            p.step_if_active(false, 1_150 + SPACE_AFTER_MS, Some(1_150), None, &still),
+            ProbeStep::Cancelled
+        );
+        assert_eq!(p.space_at, None);
+    }
+
+    #[test]
+    fn a_pressed_before_probe_tick_still_triggers_space_fallback() {
+        // Simulates Event::Click + Event::Waypoint firing on the pad thread (t=1000) before
+        // probe_click runs on the script tick thread: generation matching passes a_at=Some(1000)
+        // even when a_at == at_ms.
+        let mut p = probe(DestMode::Auto, &[(WP, [0.0; 3])]);
+        let still = [(WP, [0.0; 3])];
+        assert_eq!(p.step(1_050, Some(1_000), None, &still), ProbeStep::Wait);
+        assert_eq!(
+            p.step(1_000 + SPACE_AFTER_MS, Some(1_000), None, &still),
+            ProbeStep::TapSpace
+        );
+    }
+
+    #[test]
+    fn verdict_pending_waits_up_to_cap_then_resolves_cleanly() {
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PENDING, 0),
+            VerdictDecision::Wait
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PENDING, VERDICT_WAIT_CAP_MS - 1),
+            VerdictDecision::Wait
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PENDING, VERDICT_WAIT_CAP_MS),
+            VerdictDecision::Press
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_SKIP, 0),
+            VerdictDecision::Skip
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PRESS, 0),
+            VerdictDecision::Press
+        );
+    }
+
+    #[test]
+    fn script_blocks_clear_buttons_and_triggers() {
+        let mut s = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.1, 0.2, 0.0, 0.0],
+        };
+        apply_script_block(&mut s, 0x0800, false, true);
+        assert_eq!(s.buttons, BTN_A);
+        assert_eq!(s.axes[AXIS_LT], 0.8);
+        assert_eq!(s.axes[AXIS_RT], 0.0);
+        assert_eq!(s.axes[AXIS_LX], 0.1);
+    }
+
+    #[test]
+    fn script_reading_skips_blocks_when_menu_owns_pad() {
+        let now = now_ms();
+        set_script_block(BTN_A | 0x0800, true, true);
+        let mut menu_state = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.0, 0.0, 0.0, 0.0],
+        };
+        script_reading(&mut menu_state, now, false);
+        assert_eq!(menu_state.buttons, BTN_A | 0x0800);
+        assert_eq!(menu_state.axes[AXIS_LT], 0.8);
+        assert_eq!(menu_state.axes[AXIS_RT], 0.9);
+
+        let mut play_state = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.0, 0.0, 0.0, 0.0],
+        };
+        script_reading(&mut play_state, now, true);
+        assert_eq!(play_state.buttons, 0);
+        assert_eq!(play_state.axes[AXIS_LT], 0.0);
+        assert_eq!(play_state.axes[AXIS_RT], 0.0);
+        set_script_block(0, false, false);
+    }
 
     #[test]
     fn only_new_or_moved_blips_count() {
@@ -794,6 +1623,139 @@ mod tests {
         q.push(0x08);
         q.clear();
         assert!(q.is_idle());
+    }
+
+    #[test]
+    fn u13_owner_change_and_deactivate_clear_queued_taps_and_latched_clicks() {
+        // Queue pause-menu taps, then leave the first screen into another pause sub-screen
+        // (e.g. Settings: `PAUSE_UP = true`, `PAUSE_FIRST = false`, `MAP_OPEN = false`).
+        PAUSE_UP.store(true, Ordering::Relaxed);
+        PAUSE_FIRST.store(false, Ordering::Relaxed);
+        MAP_OPEN.store(false, Ordering::Relaxed);
+        {
+            let mut taps = TAPS.lock().unwrap();
+            taps.clear();
+            taps.push(crate::pause_mouse::BTN_DOWN);
+            taps.push(BTN_A);
+        }
+        let mut state = PadState::default();
+        on_reading(&mut state);
+        assert_eq!(
+            state.buttons, 0,
+            "queued pause-menu taps must be cleared when leaving the pause first screen"
+        );
+        assert!(
+            TAPS.lock().unwrap().is_idle(),
+            "tap queue must be empty after owner change"
+        );
+
+        // Deactivate must also clear any queued taps and latched mouse clicks.
+        {
+            let mut taps = TAPS.lock().unwrap();
+            taps.push(BTN_A);
+        }
+        PRESSED[0].store(true, Ordering::Relaxed);
+        WHEEL.store(240, Ordering::Relaxed);
+        deactivate();
+        assert!(TAPS.lock().unwrap().is_idle());
+        assert!(!PRESSED[0].load(Ordering::Relaxed));
+        assert_eq!(WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn u13_owner_transitions_clear_taps_between_pause_menu_map_overlay_and_gameplay() {
+        let mut m = mouse_init();
+        let mut taps = TapQueue::default();
+        let wall = Instant::now();
+        let make_mouse = |lx: f32, ly: f32, left: bool| {
+            Some(RealMouse {
+                sample: Sample {
+                    x: lx / 2160.0,
+                    y: ly / 2160.0,
+                    left,
+                    right: false,
+                    middle: false,
+                    wheel: 0,
+                },
+                aspect: 16.0 / 9.0,
+                pointer: Pointer {
+                    x: lx / 2.0,
+                    y: ly / 2.0,
+                    w: 1920.0,
+                    h: 1080.0,
+                    left,
+                    right: false,
+                },
+            })
+        };
+
+        // 1. Pause menu opens with pointer off-row, then hovers row 3 -> queues 3 DOWN taps.
+        let mut state = PadState::default();
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut state,
+            false,
+            true,
+            true,
+            6,
+            0,
+            wall,
+            make_mouse(200.0, 300.0, false),
+        );
+        assert_eq!(o, PadInputOwner::PauseMenu);
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut state,
+            false,
+            true,
+            true,
+            6,
+            16,
+            wall,
+            make_mouse(200.0, 448.0 + 48.0 + 144.0 * 3.0, false),
+        );
+        assert_eq!(o, PadInputOwner::PauseMenu);
+        assert!(!taps.is_idle(), "hover should have queued DOWN taps");
+
+        // 2. Owner changes to PauseMap while taps are pending -> taps cleared immediately, 0 injected.
+        let mut map_state = PadState::default();
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut map_state,
+            true,
+            true,
+            false,
+            6,
+            32,
+            wall,
+            make_mouse(500.0, 500.0, false),
+        );
+        assert_eq!(o, PadInputOwner::PauseMap);
+        assert!(taps.is_idle());
+        assert_eq!(map_state.buttons, 0);
+
+        // 3. Re-enter PauseMenu, queue taps, then overlay/Alt-Tab takes mouse (`mouse = None`) -> cleared.
+        taps.push(BTN_A);
+        m.last_owner = PadInputOwner::PauseMenu;
+        let mut overlay_state = PadState::default();
+        let o = step_reading_with_mouse(
+            &mut m,
+            &mut taps,
+            &mut overlay_state,
+            false,
+            true,
+            true,
+            6,
+            48,
+            wall,
+            None,
+        );
+        assert_eq!(o, PadInputOwner::None);
+        assert!(taps.is_idle());
+        assert_eq!(overlay_state.buttons, 0);
     }
 
     #[test]

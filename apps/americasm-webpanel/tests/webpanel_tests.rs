@@ -1395,5 +1395,235 @@ fn timed_bans_preserve_the_servers_minutes_contract_and_reject_bad_intervals() {
     }
 }
 
+#[test]
+fn o02_world_update_validation_is_atomic_and_reconciles_upstream_policy() {
+    use std::sync::Mutex;
+
+    let post_count = Arc::new(Mutex::new(0usize));
+    let post_count_c = post_count.clone();
+    let upstream_state = Arc::new(Mutex::new(
+        r#"{"traffic_density":65,"ped_density":55,"pvp_friendly_fire":false,"clock_frozen":true,"clock_hour":21,"clock_minute":15,"weather":"FOGGY"}"#.to_owned(),
+    ));
+    let upstream_state_c = upstream_state.clone();
+
+    let mock = MockUpstream::start(move |method, path, _, body| match (method, path) {
+        ("GET", "/v1/world-policy") => (200, upstream_state_c.lock().unwrap().clone()),
+        ("POST", "/v1/world-policy") => {
+            *post_count_c.lock().unwrap() += 1;
+            // Upstream reconciles/authoritatively returns adjusted values.
+            let reconciled = if body.contains(r#""weather":"RAIN""#) {
+                r#"{"ok":true,"traffic_density":40,"ped_density":30,"pvp_friendly_fire":true,"clock_frozen":false,"clock_hour":17,"clock_minute":45,"weather":"OVERCAST"}"#
+            } else {
+                r#"{"ok":true,"traffic_density":65,"ped_density":55,"pvp_friendly_fire":false,"clock_frozen":true,"clock_hour":21,"clock_minute":15,"weather":"FOGGY"}"#
+            };
+            *upstream_state_c.lock().unwrap() = reconciled.to_owned();
+            (200, reconciled.to_owned())
+        }
+        _ => (404, r#"{"error":"not found"}"#.to_owned()),
+    });
+
+    let panel = PanelHarness::start(WebPanelConfig::new(
+        format!("http://{}", mock.addr),
+        "o02-secret",
+    ));
+    let auth = [("Authorization", "Bearer o02-secret")];
+
+    // 1. GET /api/world must read real upstream /v1/world-policy instead of stale defaults.
+    let (st, _, body) = raw_http_request(panel.addr, "GET", "/api/world", &auth, None).unwrap();
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(r#""traffic_density":65"#), "{body}");
+    assert!(body.contains(r#""ped_density":55"#), "{body}");
+    assert!(body.contains(r#""hour":21"#), "{body}");
+    assert!(body.contains(r#""minute":15"#), "{body}");
+    assert!(body.contains(r#""weather":"FOGGY""#), "{body}");
+    assert!(body.contains(r#""synced":true"#), "{body}");
+
+    // 2. Partial validation failure must NOT retain earlier fields or hit upstream.
+    let (st_bad, _, bad_body) = raw_http_request(
+        panel.addr,
+        "POST",
+        "/api/world",
+        &auth,
+        Some(r#"{"traffic_density":15,"ped_density":25,"hour":8,"weather":"METEOR_SHOWER"}"#),
+    )
+    .unwrap();
+    assert_eq!(st_bad, 400, "{bad_body}");
+    assert_eq!(*post_count.lock().unwrap(), 0, "invalid patch must not call upstream");
+
+    let (st_after_bad, _, after_bad_body) =
+        raw_http_request(panel.addr, "GET", "/api/world", &auth, None).unwrap();
+    assert_eq!(st_after_bad, 200);
+    assert!(
+        after_bad_body.contains(r#""traffic_density":65"#)
+            && after_bad_body.contains(r#""ped_density":55"#)
+            && after_bad_body.contains(r#""hour":21"#)
+            && after_bad_body.contains(r#""weather":"FOGGY""#),
+        "earlier fields must not be retained after later validation error: {after_bad_body}"
+    );
+
+    // 3. Valid update reconciles returned upstream values instead of echoing unverified request.
+    let (st_ok, _, ok_body) = raw_http_request(
+        panel.addr,
+        "POST",
+        "/api/world",
+        &auth,
+        Some(r#"{"traffic_density":45,"ped_density":35,"pvp_friendly_fire":true,"clock_frozen":false,"hour":18,"minute":30,"weather":"RAIN"}"#),
+    )
+    .unwrap();
+    assert_eq!(st_ok, 200, "{ok_body}");
+    assert_eq!(*post_count.lock().unwrap(), 1);
+    assert!(ok_body.contains(r#""synced":true"#), "{ok_body}");
+    assert!(ok_body.contains(r#""traffic_density":40"#), "{ok_body}");
+    assert!(ok_body.contains(r#""ped_density":30"#), "{ok_body}");
+    assert!(ok_body.contains(r#""hour":17"#), "{ok_body}");
+    assert!(ok_body.contains(r#""minute":45"#), "{ok_body}");
+    assert!(ok_body.contains(r#""weather":"OVERCAST""#), "{ok_body}");
+}
+
+#[test]
+fn o02_world_update_surfaces_offline_partial_and_unsupported_honestly() {
+    let auth = [("Authorization", "Bearer o02-offline-secret")];
+
+    // 1. Offline upstream must NOT return 200 OK on GET or POST /api/world.
+    let offline_panel = PanelHarness::start(WebPanelConfig::new(
+        "http://127.0.0.1:1",
+        "o02-offline-secret",
+    ));
+    let (st_get_off, _, get_off_body) =
+        raw_http_request(offline_panel.addr, "GET", "/api/world", &auth, None).unwrap();
+    assert_eq!(st_get_off, 502, "{get_off_body}");
+    assert!(get_off_body.contains(r#""offline":true"#), "{get_off_body}");
+
+    let (st_post_off, _, post_off_body) = raw_http_request(
+        offline_panel.addr,
+        "POST",
+        "/api/world",
+        &auth,
+        Some(r#"{"traffic_density":10,"weather":"RAIN"}"#),
+    )
+    .unwrap();
+    assert_eq!(st_post_off, 502, "{post_off_body}");
+    assert!(post_off_body.contains(r#""offline":true"#), "{post_off_body}");
+
+    // 2. Legacy server without /v1/world-policy where /v1/switches succeeds but /v1/console fails:
+    //    must surface partial failure (502), NOT fake 200 OK!
+    let partial_mock = MockUpstream::start(|method, path, _, _| match (method, path) {
+        ("POST", "/v1/switches") => (200, r#"{"ok":true}"#.to_owned()),
+        ("POST", "/v1/console") => (500, r#"{"error":"console failed"}"#.to_owned()),
+        _ => (404, r#"{"error":"not found"}"#.to_owned()),
+    });
+    let partial_panel = PanelHarness::start(WebPanelConfig::new(
+        format!("http://{}", partial_mock.addr),
+        "o02-offline-secret",
+    ));
+    let (st_partial, _, partial_body) = raw_http_request(
+        partial_panel.addr,
+        "POST",
+        "/api/world",
+        &auth,
+        Some(r#"{"traffic_density":20,"weather":"RAIN"}"#),
+    )
+    .unwrap();
+    assert_eq!(st_partial, 502, "{partial_body}");
+    assert!(partial_body.contains(r#""partial":true"#), "{partial_body}");
+    assert!(partial_body.contains("weather"), "{partial_body}");
+
+    // 3. Legacy server without /v1/world-policy where legacy switches + console succeed:
+    //    honestly reports upstream_supported:false and unsupported_fields.
+    let legacy_mock = MockUpstream::start(|method, path, _, _| match (method, path) {
+        ("POST", "/v1/switches") => (200, r#"{"ok":true}"#.to_owned()),
+        ("POST", "/v1/console") => (200, r#"{"ok":true}"#.to_owned()),
+        _ => (404, r#"{"error":"not found"}"#.to_owned()),
+    });
+    let legacy_panel = PanelHarness::start(WebPanelConfig::new(
+        format!("http://{}", legacy_mock.addr),
+        "o02-offline-secret",
+    ));
+    let (st_legacy, _, legacy_body) = raw_http_request(
+        legacy_panel.addr,
+        "POST",
+        "/api/world",
+        &auth,
+        Some(r#"{"traffic_density":20,"pvp_friendly_fire":false,"weather":"RAIN"}"#),
+    )
+    .unwrap();
+    assert_eq!(st_legacy, 200, "{legacy_body}");
+    assert!(
+        legacy_body.contains(r#""upstream_supported":false"#),
+        "{legacy_body}"
+    );
+    assert!(
+        legacy_body.contains(r#""unsupported_fields""#)
+            && legacy_body.contains("pvp_friendly_fire"),
+        "{legacy_body}"
+    );
+}
+
+#[test]
+fn o05_docker_compose_recipes_preserve_bundled_resources_and_document_custom_mount() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+
+    let deploy_compose = std::fs::read_to_string(repo_root.join("deploy/docker/docker-compose.yml"))
+        .expect("read deploy/docker/docker-compose.yml");
+    let deploy_dockerfile = std::fs::read_to_string(repo_root.join("deploy/docker/Dockerfile"))
+        .expect("read deploy/docker/Dockerfile");
+    let custom_compose_path = repo_root.join("deploy/docker/docker-compose.custom-resources.yml");
+    let legacy_compose = std::fs::read_to_string(repo_root.join("docker/docker-compose.yml"))
+        .expect("read docker/docker-compose.yml");
+
+    // 1. Default deploy/docker/docker-compose.yml must NEVER overlay /opt/americasm/resources with a host bind mount.
+    assert!(
+        !deploy_compose.contains(":/opt/americasm/resources"),
+        "default deploy/docker/docker-compose.yml must not mount over bundled /opt/americasm/resources"
+    );
+    assert!(
+        deploy_compose.contains("\"/opt/americasm/resources\""),
+        "default deploy/docker/docker-compose.yml must pass --resources-dir /opt/americasm/resources"
+    );
+    assert!(
+        deploy_compose.contains("americasm_data:/data"),
+        "default deploy/docker/docker-compose.yml must use named persistent volume for UID 10001 ownership"
+    );
+    assert!(
+        deploy_compose.contains("127.0.0.1:${WEBPANEL_PORT:-40120}:"),
+        "default deploy/docker/docker-compose.yml must keep web panel loopback-bound"
+    );
+
+    // 2. Explicit custom pack override must exist and mount to a distinct path without masking bundled resources.
+    assert!(
+        custom_compose_path.exists(),
+        "deploy/docker/docker-compose.custom-resources.yml must exist for explicit custom pack mounts"
+    );
+    let custom_compose =
+        std::fs::read_to_string(&custom_compose_path).expect("read custom-resources compose");
+    assert!(
+        custom_compose.contains("${CUSTOM_RESOURCES_DIR:?")
+            && custom_compose.contains(":/opt/americasm/custom-resources:ro")
+            && custom_compose.contains("/opt/americasm/custom-resources"),
+        "custom-resources compose must require CUSTOM_RESOURCES_DIR and mount to /opt/americasm/custom-resources:ro"
+    );
+
+    // 3. deploy/docker/Dockerfile must bundle resources and include preflight ownership/resources validation.
+    assert!(deploy_dockerfile.contains("COPY --chown=10001:10001 resources/ /opt/americasm/resources/"));
+    assert!(deploy_dockerfile.contains("HEALTHCHECK"));
+    assert!(
+        deploy_dockerfile.contains("americasm-entrypoint.sh"),
+        "deploy/docker/Dockerfile must run startup preflight entrypoint"
+    );
+
+    // 4. docker/docker-compose.yml must keep bundled /var/lib/americasm/resources unmasked,
+    //    persist server_data, bind webpanel on loopback, and document custom pack mounting.
+    assert!(!legacy_compose.contains(":/var/lib/americasm/resources"));
+    assert!(legacy_compose.contains("server_data:/var/lib/americasm/data"));
+    assert!(legacy_compose.contains("127.0.0.1:30140:30140/tcp"));
+    assert!(
+        legacy_compose.contains("CUSTOM_RESOURCES_DIR"),
+        "docker/docker-compose.yml must document custom resource pack mounting"
+    );
+}
+
 #[path = "panel/roles.rs"]
 mod roles;

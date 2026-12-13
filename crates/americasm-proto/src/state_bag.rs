@@ -4,6 +4,8 @@
 //! clients apply updates monotonically by revision and query bags locally in O(log N).
 
 use std::collections::BTreeMap;
+use std::ops::RangeBounds;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -86,6 +88,11 @@ struct StoredEntry {
 /// Maximum delete tombstones retained to block stale packet resurrection.
 const MAX_TOMBSTONES: usize = MAX_STATE_BAG_ENTRIES;
 
+/// Process-wide source of [`StateBagStore::mutation_epoch`] values. Shared across instances so
+/// two different stores (e.g. before and after a reconnect) never report the same epoch for
+/// different contents.
+static NEXT_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 /// Canonical key-value State Bag store shared by both `americasm-server` and `ClientTransport`.
 ///
 /// Indexed by `BagTarget -> (key -> StoredEntry)` so `&str` reads allocate zero heap memory
@@ -103,6 +110,8 @@ pub struct StateBagStore {
     client_entry_counts: BTreeMap<PlayerId, usize>,
     entries: BTreeMap<BagTarget, BTreeMap<String, StoredEntry>>,
     tombstones: BTreeMap<(BagTarget, String), u64>,
+    /// Changes on every mutation (`0` = never mutated). See [`Self::mutation_epoch`].
+    mutation_epoch: u64,
 }
 
 impl StateBagStore {
@@ -115,10 +124,68 @@ impl StateBagStore {
             client_entry_counts: BTreeMap::new(),
             entries: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            mutation_epoch: 0,
         }
     }
 
+    /// Opaque value that changes whenever this store is mutated, and is never shared by two
+    /// stores with different contents. Readers that derive caches from the store every frame
+    /// can skip the rebuild while it is unchanged.
+    #[inline]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    #[inline]
+    fn touch(&mut self) {
+        self.mutation_epoch = NEXT_MUTATION_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Borrowing iterator over the entries whose target lies in `targets`, in target and key
+    /// order: `(target, key, value, revision, replicated)`. Allocates nothing.
+    fn entries_in<'a>(
+        &'a self,
+        targets: impl RangeBounds<BagTarget> + 'a,
+    ) -> impl Iterator<Item = (BagTarget, &'a str, &'a BagValue, u64, bool)> + 'a {
+        self.entries.range(targets).flat_map(|(&target, bag)| {
+            bag.iter()
+                .map(move |(k, e)| (target, k.as_str(), &e.value, e.revision, e.replicated))
+        })
+    }
+
+    /// Every entry (replicated or not) of `target` as `(key, value)`. Allocates nothing.
+    pub fn target_entries(&self, target: BagTarget) -> impl Iterator<Item = (&str, &BagValue)> {
+        self.entries_in(target..=target).map(|(_, k, v, _, _)| (k, v))
+    }
+
+    /// Every entry as `(target, key, value, revision, replicated)`, in the same order as
+    /// [`Self::all_entries_snapshot`], without cloning keys or values.
+    pub fn iter_entries(
+        &self,
+    ) -> impl Iterator<Item = (BagTarget, &str, &BagValue, u64, bool)> {
+        self.entries_in(..)
+    }
+
+    /// Replicated `BagTarget::Entity` entries named `key` as `(entity, value, revision)`, in
+    /// entity order. Skips global and player bags entirely and allocates nothing.
+    pub fn replicated_entity_values<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = (NetEntityId, &'a BagValue, u64)> + 'a {
+        self.entries_in(BagTarget::Entity(NetEntityId(0))..)
+            .filter_map(move |(target, k, v, rev, replicated)| match target {
+                BagTarget::Entity(id) if replicated && k == key => Some((id, v, rev)),
+                _ => None,
+            })
+    }
+
+    /// Number of replicated entries. Allocates nothing.
+    pub fn replicated_len(&self) -> usize {
+        self.entries_in(..).filter(|e| e.4).count()
+    }
+
     pub fn clear(&mut self) {
+        self.touch();
         self.entries.clear();
         self.tombstones.clear();
         self.client_entry_counts.clear();
@@ -201,6 +268,13 @@ impl StateBagStore {
         }
     }
 
+    /// Reads `(target, key)` only if it is a replicated, non-null entry. Zero allocations.
+    #[inline]
+    pub fn replicated_value(&self, target: BagTarget, key: &str) -> Option<&BagValue> {
+        let entry = self.entries.get(&target)?.get(key)?;
+        (entry.replicated && !matches!(entry.value, BagValue::Null)).then_some(&entry.value)
+    }
+
     /// Reads `(value, revision)` for `(target, key)`. Zero allocations.
     #[inline]
     pub fn get_with_revision(&self, target: BagTarget, key: &str) -> Option<(&BagValue, u64)> {
@@ -221,6 +295,7 @@ impl StateBagStore {
         replicated: bool,
     ) -> Option<StateBagDelta> {
         let key = key.into();
+        let replicated = replicated && Self::may_replicate(target, &key);
         if matches!(value, BagValue::Null) {
             let exists = self
                 .entries
@@ -282,6 +357,12 @@ impl StateBagStore {
         Some(self.apply_authoritative(target, key, value, replicated))
     }
 
+    // The durable owner is an account identifier used by server-side lock checks.
+    // Keep it local across restores, scripted changes and deletions as well as spawns.
+    fn may_replicate(target: BagTarget, key: &str) -> bool {
+        !matches!(target, BagTarget::Entity(_)) || key != "veh:owner_identity"
+    }
+
     /// Server-authoritative mutation: assigns the next canonical monotonic revision,
     /// updates storage, and returns the resulting [`StateBagDelta`] ready for replication.
     pub fn apply_authoritative(
@@ -291,7 +372,9 @@ impl StateBagStore {
         value: BagValue,
         replicated: bool,
     ) -> StateBagDelta {
+        self.touch();
         let key = key.into();
+        let replicated = replicated && Self::may_replicate(target, &key);
         let revision = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
 
@@ -420,6 +503,7 @@ impl StateBagStore {
             if !was_removed {
                 return Ok(None);
             }
+            self.touch();
             self.decrement_owner_counters(removed_owner);
             let revision = self.next_revision;
             self.next_revision = self.next_revision.wrapping_add(1).max(1);
@@ -456,6 +540,7 @@ impl StateBagStore {
                     limit: MAX_CLIENT_STATE_BAG_ENTRIES,
                 });
             }
+            self.touch();
             if prev_owner != Some(owner) {
                 self.decrement_owner_counters(prev_owner);
                 self.increment_owner_counters(Some(owner));
@@ -493,6 +578,7 @@ impl StateBagStore {
             });
         }
 
+        self.touch();
         let revision = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
         self.tombstones.remove(&(target, key.clone()));
@@ -539,6 +625,7 @@ impl StateBagStore {
                 None
             };
             if let Some(old) = removed {
+                self.touch();
                 self.total_entries = self.total_entries.saturating_sub(1);
                 self.decrement_owner_counters(old.client_owner);
                 let revision = self.next_revision;
@@ -578,6 +665,8 @@ impl StateBagStore {
         if delta.revision >= self.next_revision {
             self.next_revision = delta.revision.wrapping_add(1).max(1);
         }
+        // Conservative: the only `false` returns below leave the entries unchanged.
+        self.touch();
         if matches!(delta.value, BagValue::Null) {
             let mut removed_owner = None;
             let mut was_removed = false;
@@ -666,18 +755,45 @@ impl StateBagStore {
 
     /// Removes all keys belonging to a disconnected player in O(log N).
     pub fn remove_player(&mut self, player_id: PlayerId) {
+        self.take_player_entries(player_id);
+    }
+
+    /// Server teardown. Retire public keys with their own canonical revisions
+    /// so observers in other buckets can clear them on the state bag lane.
+    /// The caller applies the usual per-recipient key visibility rules.
+    pub fn remove_player_with_deltas(&mut self, player_id: PlayerId) -> Vec<StateBagDelta> {
+        self.take_player_entries(player_id)
+            .into_iter()
+            .filter(|(_, entry)| entry.replicated)
+            .map(|(key, _)| {
+                let revision = self.next_revision;
+                self.next_revision = self.next_revision.wrapping_add(1).max(1);
+                StateBagDelta {
+                    target: BagTarget::Player(player_id),
+                    key,
+                    value: BagValue::Null,
+                    revision,
+                    replicated: true,
+                }
+            })
+            .collect()
+    }
+
+    fn take_player_entries(&mut self, player_id: PlayerId) -> BTreeMap<String, StoredEntry> {
+        self.touch();
         let target = BagTarget::Player(player_id);
-        if let Some(removed) = self.entries.remove(&target) {
-            self.total_entries = self.total_entries.saturating_sub(removed.len());
-            for entry in removed.values() {
-                self.decrement_owner_counters(entry.client_owner);
-            }
+        let removed = self.entries.remove(&target).unwrap_or_default();
+        self.total_entries = self.total_entries.saturating_sub(removed.len());
+        for entry in removed.values() {
+            self.decrement_owner_counters(entry.client_owner);
         }
         self.tombstones.retain(|(t, _), _| *t != target);
+        removed
     }
 
     /// Removes all keys belonging to a despawned networked entity in O(log N).
     pub fn remove_entity(&mut self, entity_id: NetEntityId) {
+        self.touch();
         let target = BagTarget::Entity(entity_id);
         if let Some(removed) = self.entries.remove(&target) {
             self.total_entries = self.total_entries.saturating_sub(removed.len());
@@ -692,6 +808,22 @@ impl StateBagStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vehicle_owner_identity_is_local_even_when_replication_is_requested() {
+        let mut bags = StateBagStore::new();
+        let target = BagTarget::Entity(NetEntityId(17));
+        let identity = BagValue::Str("owner-a".into());
+        let delta = bags.apply_authoritative(target, "veh:owner_identity", identity.clone(), true);
+        assert_eq!(bags.get(target, "veh:owner_identity"), Some(&identity));
+        assert!(!delta.replicated, "owner identity in live replication");
+        assert!(bags.apply_authoritative_if_changed(target, "veh:owner_identity", identity, true).is_none());
+        let public = bags.apply_authoritative(target, "veh:locked", BagValue::Bool(true), true);
+        assert_eq!(bags.replicated_snapshot(), vec![public]);
+        let removal = bags.apply_authoritative(target, "veh:owner_identity", BagValue::Null, true);
+        assert!(!removal.replicated);
+        assert_eq!(bags.get(target, "veh:owner_identity"), None);
+    }
 
     #[test]
     fn client_quota_exhaustion_never_blocks_server_authoritative_bags() {
@@ -795,6 +927,101 @@ mod tests {
         assert_eq!(
             store.get(BagTarget::Player(p1), "economy:balance"),
             Some(&BagValue::Int(5000))
+        );
+    }
+    #[test]
+    fn mutation_epoch_changes_on_every_write_but_not_on_reads_or_no_op_writes() {
+        let mut store = StateBagStore::new();
+        assert_eq!(store.mutation_epoch(), 0);
+        let prop = BagTarget::Entity(NetEntityId(7));
+        let mut last = store.mutation_epoch();
+        let mut changed = |store: &StateBagStore, what: &str| {
+            assert_ne!(store.mutation_epoch(), last, "{what} did not change the epoch");
+            last = store.mutation_epoch();
+        };
+        store.apply_authoritative(prop, "prop:meta", BagValue::Str("a".into()), true);
+        changed(&store, "authoritative write");
+        // A no-op write and every read leave the epoch alone.
+        let before = store.mutation_epoch();
+        assert!(
+            store
+                .apply_authoritative_if_changed(prop, "prop:meta", BagValue::Str("a".into()), true)
+                .is_none()
+        );
+        let _ = store.get(prop, "prop:meta");
+        let _ = store.replicated_entity_values("prop:meta").count();
+        let _ = store.replicated_len();
+        assert_eq!(store.mutation_epoch(), before);
+        store
+            .apply_client_write_with_quota(
+                PlayerId(2),
+                BagTarget::Player(PlayerId(2)),
+                "k".into(),
+                BagValue::Int(1),
+                4,
+                64,
+            )
+            .unwrap();
+        changed(&store, "client write");
+        assert!(store.apply_remote(&StateBagDelta {
+            target: prop,
+            key: "prop:meta".into(),
+            value: BagValue::Str("b".into()),
+            revision: 99,
+            replicated: true,
+        }));
+        changed(&store, "remote delta");
+        store.remove_player(PlayerId(2));
+        changed(&store, "player removal");
+        store.remove_entity(NetEntityId(7));
+        changed(&store, "entity removal");
+        store.clear();
+        changed(&store, "clear");
+        // Separate stores never share an epoch once written.
+        let mut other = StateBagStore::new();
+        other.apply_authoritative(prop, "prop:meta", BagValue::Str("a".into()), true);
+        assert_ne!(other.mutation_epoch(), store.mutation_epoch());
+    }
+
+    #[test]
+    fn borrowing_iterators_match_the_cloning_snapshots() {
+        let mut store = StateBagStore::new();
+        store.apply_authoritative(BagTarget::Global, "world:pop_mode", BagValue::Str("full".into()), true);
+        store.apply_authoritative(BagTarget::Global, "private", BagValue::Int(3), false);
+        store.apply_authoritative(BagTarget::Player(PlayerId(4)), "prop:meta", BagValue::Int(1), true);
+        for id in [9u32, 3, u32::MAX] {
+            store.apply_authoritative(
+                BagTarget::Entity(NetEntityId(id)),
+                "prop:meta",
+                BagValue::Str(format!("p{id}")),
+                true,
+            );
+        }
+        store.apply_authoritative(BagTarget::Entity(NetEntityId(5)), "prop:meta", BagValue::Int(0), false);
+        store.apply_authoritative(BagTarget::Entity(NetEntityId(5)), "ped:meta", BagValue::Int(0), true);
+
+        let expected: Vec<(NetEntityId, BagValue, u64)> = store
+            .replicated_snapshot()
+            .into_iter()
+            .filter_map(|d| match d.target {
+                BagTarget::Entity(id) if d.key == "prop:meta" => Some((id, d.value, d.revision)),
+                _ => None,
+            })
+            .collect();
+        let borrowed: Vec<(NetEntityId, BagValue, u64)> = store
+            .replicated_entity_values("prop:meta")
+            .map(|(id, v, rev)| (id, v.clone(), rev))
+            .collect();
+        assert_eq!(borrowed, expected);
+        assert_eq!(borrowed.len(), 3, "player bags and private entries must be skipped");
+        assert_eq!(store.replicated_len(), store.replicated_snapshot().len());
+        let globals: Vec<(&str, &BagValue)> = store.target_entries(BagTarget::Global).collect();
+        assert_eq!(
+            globals,
+            vec![
+                ("private", &BagValue::Int(3)),
+                ("world:pop_mode", &BagValue::Str("full".into())),
+            ]
         );
     }
 }

@@ -1,8 +1,28 @@
 -- Client-side V2 downed state bleedout HUD, hospital blips, EMS distress pings & lib.progressBar CPR revive.
 
 local localDowned = false
+local localRespawnPending = false
+local localRecoveryGen = 0
 local lastHospital = nil
 local distressBlips = {} -- [patientId] = blipHandle
+
+local function acceptGeneration(info)
+    if type(info) ~= "table" or info.generation == nil then
+        return true
+    end
+    local gen = tonumber(info.generation)
+    if gen == nil then
+        return true
+    end
+    gen = math.floor(gen)
+    if gen < localRecoveryGen then
+        return false
+    end
+    if gen > localRecoveryGen then
+        localRecoveryGen = gen
+    end
+    return true
+end
 
 local function notifyMed(msg, kind)
     if type(lib) == "table" and type(lib.notify) == "function" then
@@ -23,19 +43,20 @@ local function registerHospitalBlips()
 end
 
 RegisterCommand("emsrevive", function(_src, args)
-    local targetId = tonumber(args and args[1])
-    if not targetId or targetId <= 0 then
+    local raw = args and args[1]
+    local targetId = raw and raw:match("^%d+$") and tonumber(raw)
+    if not targetId or targetId < 1 or targetId > 65535 then
         notifyMed("Usage: /emsrevive <player_id>", "warn")
         return
     end
     if type(lib) == "table" and type(lib.progressBar) == "function" then
         lib.progressBar({
             duration = 3500,
-            label = "Administering CPR to #" .. tostring(math.floor(targetId)) .. "...",
+            label = "Administering CPR to #" .. tostring(targetId) .. "...",
             canCancel = true,
             onComplete = function(completed)
                 if completed then
-                    TriggerServerEvent("cta:chat:say", "/revive " .. tostring(math.floor(targetId)))
+                    TriggerServerEvent("cta:death:requestRevive", targetId)
                 end
             end,
         })
@@ -80,7 +101,29 @@ local function clearDownedCountdown()
     shownSecsLeft = nil
 end
 
+RegisterNetEvent("cta:death:respawnPending", function(info)
+    if not acceptGeneration(info) then
+        return
+    end
+    localRespawnPending = true
+end)
+
+RegisterNetEvent("cta:death:respawnCancelled", function(info)
+    if not acceptGeneration(info) then
+        return
+    end
+    localRespawnPending = false
+    clearDownedCountdown()
+    if type(lib) == "table" and type(lib.hideTextUI) == "function" then
+        lib.hideTextUI()
+    end
+end)
+
 RegisterNetEvent("cta:death:downed", function(info)
+    if not acceptGeneration(info) then
+        return
+    end
+    localRespawnPending = true
     localDowned = true
     local secs = (type(info) == "table" and tonumber(info.respawnTimerSecs)) or DeathRespawnConfig.respawnTimerSecs
     respawnAt = os.time() + math.max(0, math.floor(tonumber(secs) or 0))
@@ -92,6 +135,16 @@ OnTick(function(_dtMs)
     refreshDownedCountdown()
 end)
 
+local function clearDistress(pid)
+    local blip = distressBlips[pid]
+    if blip then
+        blip:remove()
+        distressBlips[pid] = nil
+    end
+end
+
+RegisterNetEvent("cta:death:clearDistress", clearDistress)
+
 RegisterNetEvent("cta:death:emsDistress", function(info)
     if type(info) ~= "table" or not info.patientId then
         return
@@ -101,9 +154,7 @@ RegisterNetEvent("cta:death:emsDistress", function(info)
         return
     end
     if type(lib) == "table" and type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-        if distressBlips[pid] ~= nil then
-            pcall(function() distressBlips[pid]:remove() end)
-        end
+        clearDistress(pid)
         distressBlips[pid] = lib.blips.add({
             x = info.x,
             y = info.y,
@@ -113,7 +164,11 @@ RegisterNetEvent("cta:death:emsDistress", function(info)
     end
 end)
 
-RegisterNetEvent("cta:death:revived", function(_info)
+RegisterNetEvent("cta:death:revived", function(info)
+    if not acceptGeneration(info) then
+        return
+    end
+    localRespawnPending = false
     clearDownedCountdown()
     if type(lib) == "table" and type(lib.hideTextUI) == "function" then
         lib.hideTextUI()
@@ -122,6 +177,10 @@ RegisterNetEvent("cta:death:revived", function(_info)
 end)
 
 RegisterNetEvent("cta:death:respawnAt", function(hosp)
+    if not acceptGeneration(hosp) then
+        return
+    end
+    localRespawnPending = false
     clearDownedCountdown()
     if type(lib) == "table" and type(lib.hideTextUI) == "function" then
         lib.hideTextUI()
@@ -134,6 +193,14 @@ end)
 
 exports("IsLocalDowned", function()
     return localDowned
+end)
+
+exports("IsRespawnPending", function()
+    return localRespawnPending or localDowned
+end)
+
+exports("GetRecoveryGeneration", function()
+    return localRecoveryGen
 end)
 
 exports("GetLastHospital", function()

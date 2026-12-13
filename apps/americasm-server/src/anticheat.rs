@@ -123,6 +123,9 @@ pub enum MovementMode {
     OnFoot,
     Swimming,
     Parachute,
+    /// Passenger riding inside an untracked ambient/AI vehicle (e.g. GTA V taxi/bus): bounded to
+    /// 45 m/s horizontal and still subject to authoritative vertical climb validation.
+    UntrackedPassenger,
     GroundVehicle,
     Boat,
     Aircraft,
@@ -155,6 +158,11 @@ impl MovementMode {
             Self::Parachute => PhysicsEnvelope {
                 max_speed_mps: 65.0,
                 max_accel_mps2: 60.0,
+                base_jitter_m: 12.0,
+            },
+            Self::UntrackedPassenger => PhysicsEnvelope {
+                max_speed_mps: 45.0,
+                max_accel_mps2: 45.0,
                 base_jitter_m: 12.0,
             },
             // Any seat: the server does not know the vehicle class, and planes and tuned
@@ -207,6 +215,59 @@ pub const MAX_FALL_SPEED_MPS: f32 = 90.0;
 /// envelope, as a skydive or a jump off a roof covers ground fast.
 pub const AIRBORNE_SINK_MPS: f32 = 8.0;
 
+/// Maximum sustained upward climb speed (m/s) for an on-foot player before fly/noclip is flagged.
+pub const MAX_ON_FOOT_CLIMB_SPEED_MPS: f32 = 8.0;
+
+/// Horizontal-slope-bound climb limits for [`MovementMode::UntrackedPassenger`]: wheeled ambient
+/// taxis/buses cannot ascend vertically while stationary (`dx = dy = 0`), while steep mountain
+/// roads at normal speed stay below `effective_horiz_mps * 0.45` clamped to `[2.5, 10.0]` m/s
+/// (`SEC-CRIT-02` / `SEC-CRIT-02-R2`).
+pub const UNTRACKED_PASSENGER_SLOPE_RATIO: f32 = 0.45;
+pub const MIN_UNTRACKED_PASSENGER_CLIMB_MPS: f32 = 2.5;
+pub const MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS: f32 = 10.0;
+
+/// Returns `true` only for genuine GTA ambient transit/AI-passenger vehicle model hashes
+/// (`taxi`, `cabby`, `rom`, `bus`, `airbus`, `coach`, `tourbus`, `rentalbus`, `cablecar`,
+/// `freight`, `metrotrain`) so arbitrary `veh_model = 1` spoofing cannot claim
+/// [`MovementMode::UntrackedPassenger`] (`SEC-CRIT-02-R2`).
+#[inline]
+pub const fn is_ambient_transit_vehicle_model(model: u64) -> bool {
+    matches!(
+        model,
+        0xC703_DB5F // taxi
+            | 0x705A_3E41 // cabby
+            | 0x2560_B2FC // rom (Roman's taxi)
+            | 0xD577_C962 // bus
+            | 0x4C80_EB0E // airbus
+            | 0x8471_8D34 // coach
+            | 0x73B1_C3CB // tourbus
+            | 0xBE81_9C63 // rentalbus
+            | 0xC6C3_242D // cablecar
+            | 0x3D6A_AA9B // freight
+            | 0x2FBC_4D30 // metrotrain
+    )
+}
+
+/// Minimum continuous downward duration (s) and vertical drop (m) before an on-foot player is
+/// promoted to [`MovementMode::Parachute`] (blocks single-tick saw-tooth Z-oscillation bypasses).
+pub const AIRBORNE_SUSTAINED_DESCENT_S: f32 = 0.40;
+pub const AIRBORNE_SUSTAINED_DESCENT_M: f32 = 4.0;
+
+/// Leaky-bucket upward vertical distance budget (m) absorbing normal jumps/knockback while
+/// catching sustained on-foot fly/noclip climbs.
+pub const ON_FOOT_CLIMB_BUDGET_M: f32 = 10.0;
+
+/// Maximum plausible client-reported health before health-tamper godmode is flagged immediately.
+pub const MAX_LEGITIMATE_HEALTH: u16 = 500;
+
+/// GTA V natural health regeneration ceiling (50% of 200 HP + 50 base = 150 HP); environmental
+/// recovery up to this cap without unaccounted combat damage never counts as unauthorized heal.
+pub const NATURAL_REGEN_CAP_HP: u16 = 150;
+
+/// Leaky-bucket shot burst capacity for sustained fire-rate enforcement (absorbs 3-4 shot
+/// hitch bursts while catching repeating multi-shot burst-reset rapid-fire exploits).
+const FIRE_RATE_BURST_CAPACITY: f64 = 4.0;
+
 /// A sample that ends a silence at least this long leaves catch-up credit (see `catchup`).
 pub const CATCHUP_GAP: Duration = Duration::from_millis(250);
 
@@ -240,13 +301,35 @@ struct PlayerTrack {
     /// Snapback windows ignored in a row.
     snapbacks_ignored: u32,
     ragdoll_grace_until: Option<Instant>,
+    /// Leaky-bucket upward climb budget (m) for on-foot fly/noclip detection.
+    climb_budget_m: f32,
+    /// Consecutive continuous downward duration (s) & drop (m) for sustained airborne promotion.
+    sustained_descent_s: f32,
+    sustained_descent_m: f32,
+    /// Rolling ~1.0 s displacement/tortuosity window for [`MovementMode::UntrackedPassenger`]
+    /// (`SEC-CRIT-02-R2`: closes zig-zag and helical spiral climbs + high-speed strafe reversals).
+    untracked_win_pos: Option<[f32; 3]>,
+    untracked_win_at: Option<Instant>,
+    untracked_win_horiz_path_m: f32,
+    untracked_prev_horiz_dir: Option<[f32; 2]>,
+    untracked_reversal_count: u32,
     last_shot_at: Option<Instant>,
     rapid_fire_streak: u32,
+    /// Leaky-bucket sustained shot budget preventing 2/3-shot burst-reset rapid-fire bypasses.
+    fire_rate_tokens: f64,
     expected_damage_unaccounted: u32,
+    /// Server-authorized health ceiling (set on `record_authorized_heal`, lowered on
+    /// `record_expected_damage`) so stale in-flight low/0 HP packets after a respawn/heal never
+    /// count as unauthorized self-heal when the client subsequently reports the healed HP.
+    authorized_health_ceiling: Option<u16>,
+    /// Accumulated client-reported health increases beyond the authorized ceiling / natural regen.
+    unauthorized_heal_accum: u32,
     last_observed_health: Option<u16>,
     /// Lowest client-reported health observed since the last server-authorized heal/respawn.
     min_observed_health_since_heal: Option<u16>,
     entity_spawns: VecDeque<Instant>,
+    /// Last accepted vehicle positions keyed by `NetEntityId` for vehicle warp validation.
+    last_vehicle_pos: HashMap<NetEntityId, [f32; 3]>,
     /// Server-reserved vehicle seat last seen for this player.
     seat_vehicle: Option<NetEntityId>,
     /// When `seat_vehicle` last changed.
@@ -270,12 +353,24 @@ impl Default for PlayerTrack {
             snapback_noncompliant: false,
             snapbacks_ignored: 0,
             ragdoll_grace_until: None,
+            climb_budget_m: ON_FOOT_CLIMB_BUDGET_M,
+            sustained_descent_s: 0.0,
+            sustained_descent_m: 0.0,
+            untracked_win_pos: None,
+            untracked_win_at: None,
+            untracked_win_horiz_path_m: 0.0,
+            untracked_prev_horiz_dir: None,
+            untracked_reversal_count: 0,
             last_shot_at: None,
             rapid_fire_streak: 0,
+            fire_rate_tokens: FIRE_RATE_BURST_CAPACITY,
             expected_damage_unaccounted: 0,
+            authorized_health_ceiling: None,
+            unauthorized_heal_accum: 0,
             last_observed_health: None,
             min_observed_health_since_heal: None,
             entity_spawns: VecDeque::new(),
+            last_vehicle_pos: HashMap::new(),
             seat_vehicle: None,
             seat_changed_at: None,
             mode_before_seat_change: MovementMode::OnFoot,
@@ -326,11 +421,22 @@ impl AntiCheatEngine {
         now: Instant,
         duration: Duration,
     ) {
+        if !target_pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
         let track = self.players.entry(player_id).or_default();
         track.last_pos = Some(target_pos);
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
         track.burst_budget_m = None;
+        track.climb_budget_m = ON_FOOT_CLIMB_BUDGET_M;
+        track.sustained_descent_s = 0.0;
+        track.sustained_descent_m = 0.0;
+        track.untracked_win_pos = None;
+        track.untracked_win_at = None;
+        track.untracked_win_horiz_path_m = 0.0;
+        track.untracked_prev_horiz_dir = None;
+        track.untracked_reversal_count = 0;
         track.catchup = None;
         track.snapback_anchor = None;
         track.teleport_grace_until = Some(now + duration);
@@ -347,13 +453,34 @@ impl AntiCheatEngine {
         now: Instant,
         duration: Duration,
     ) {
+        if !snap_pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
         let track = self.players.entry(player_id).or_default();
         track.last_pos = Some(snap_pos);
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
+        track.climb_budget_m = ON_FOOT_CLIMB_BUDGET_M;
+        track.sustained_descent_s = 0.0;
+        track.sustained_descent_m = 0.0;
+        track.untracked_win_pos = None;
+        track.untracked_win_at = None;
+        track.untracked_win_horiz_path_m = 0.0;
+        track.untracked_prev_horiz_dir = None;
+        track.untracked_reversal_count = 0;
         track.catchup = None;
         track.snapback_anchor = Some((snap_pos, now + duration.max(SNAPBACK_WINDOW)));
         track.snapback_noncompliant = false;
+    }
+
+    /// Marks the active snapback window non-compliant when an upstream `ClientGuard` drops an
+    /// off-target packet during `PendingSnapBack`, preserving `snapbacks_ignored` kick progression.
+    pub fn mark_snapback_noncompliant(&mut self, player_id: PlayerId, now: Instant) {
+        if let Some(track) = self.players.get_mut(&player_id)
+            && track.snapback_anchor.is_some_and(|(_, until)| now < until)
+        {
+            track.snapback_noncompliant = true;
+        }
     }
 
     /// Grants a ragdoll/knockback grace window so explosion launches or falls never trigger false positives.
@@ -416,6 +543,22 @@ impl AntiCheatEngine {
                 rule: AntiCheatRule::Teleport,
                 action: self.policy.action_for(AntiCheatRule::Teleport),
                 detail: "non-finite position coordinates".to_owned(),
+                snapback_pos: self.players.get(&player_id).and_then(|t| t.last_pos),
+            });
+        }
+        if pos[0].abs() > crate::security::MAX_WORLD_XY
+            || pos[1].abs() > crate::security::MAX_WORLD_XY
+            || pos[2] < crate::security::MIN_WORLD_Z
+            || pos[2] > crate::security::MAX_WORLD_Z
+        {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::Teleport,
+                action: self.policy.action_for(AntiCheatRule::Teleport),
+                detail: format!(
+                    "out-of-world coordinates [{:.1}, {:.1}, {:.1}]",
+                    pos[0], pos[1], pos[2]
+                ),
                 snapback_pos: self.players.get(&player_id).and_then(|t| t.last_pos),
             });
         }
@@ -516,6 +659,13 @@ impl AntiCheatEngine {
             track.last_vel_mps = 0.0;
             track.last_sample_at = Some(now);
             track.catchup = None;
+            track.sustained_descent_s = 0.0;
+            track.sustained_descent_m = 0.0;
+            track.untracked_win_pos = None;
+            track.untracked_win_at = None;
+            track.untracked_win_horiz_path_m = 0.0;
+            track.untracked_prev_horiz_dir = None;
+            track.untracked_reversal_count = 0;
             return Ok(());
         }
 
@@ -524,24 +674,174 @@ impl AntiCheatEngine {
         const MIN_DT_S: f32 = 0.016;
         let raw_dt_s = now.saturating_duration_since(prev_at).as_secs_f32();
         let dt_s = raw_dt_s.max(MIN_DT_S);
-        let dx = pos[0] - prev_pos[0];
-        let dy = pos[1] - prev_pos[1];
-        let dz = pos[2] - prev_pos[2];
+        let dx = f64::from(pos[0]) - f64::from(prev_pos[0]);
+        let dy = f64::from(pos[1]) - f64::from(prev_pos[1]);
+        let dz = f64::from(pos[2]) - f64::from(prev_pos[2]);
         // Falling is never speed: descending up to MAX_FALL_SPEED_MPS is free, and a player
         // sinking fast (skydive, jump off a roof) gets the parachute envelope sideways.
-        let fall_free_m = MAX_FALL_SPEED_MPS * dt_s;
+        let fall_free_m = f64::from(MAX_FALL_SPEED_MPS) * f64::from(dt_s);
         let dz_judged = if dz < 0.0 {
             (-dz - fall_free_m).max(0.0)
         } else {
             dz
         };
-        let dist_m = (dx * dx + dy * dy + dz_judged * dz_judged).sqrt();
-        let mode = if mode == MovementMode::OnFoot && -dz / dt_s > AIRBORNE_SINK_MPS {
+        let dist_m = (dx * dx + dy * dy + dz_judged * dz_judged).sqrt() as f32;
+        let dz_f32 = dz as f32;
+        // Track continuous downward motion using authoritative position delta (NEVER client vel[2])
+        // so single-tick saw-tooth ±0.41 m oscillation cannot trigger the 65 m/s Parachute envelope.
+        let sink_mps = -dz_f32 / dt_s;
+        let (next_descent_s, next_descent_m) = if mode == MovementMode::OnFoot && sink_mps >= 4.0 {
+            (
+                (track.sustained_descent_s + dt_s).min(10.0),
+                (track.sustained_descent_m + (-dz_f32)).min(500.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let sustained_airborne = next_descent_s >= AIRBORNE_SUSTAINED_DESCENT_S
+            && next_descent_m >= AIRBORNE_SUSTAINED_DESCENT_M;
+        let mode = if mode == MovementMode::OnFoot
+            && sustained_airborne
+            && (sink_mps > AIRBORNE_SINK_MPS || sink_mps >= 4.0)
+        {
             MovementMode::Parachute
         } else {
             mode
         };
         let env = mode.envelope();
+
+        // Rolling ~1.0 s net-horizontal slope, path-tortuosity, and velocity-reversal guards for
+        // `UntrackedPassenger` (`SEC-CRIT-02-R2`): prevents zig-zag/helical in-place climbs and
+        // instant high-speed direction reversals while keeping smooth road transit at 0 FP.
+        let step_horiz_m = dx.hypot(dy) as f32;
+        let step_horiz_mps = step_horiz_m / dt_s;
+        let mut next_win_pos = track.untracked_win_pos;
+        let mut next_win_at = track.untracked_win_at;
+        let mut next_win_path_m = track.untracked_win_horiz_path_m;
+        let mut next_prev_dir = track.untracked_prev_horiz_dir;
+        let mut next_reversals = track.untracked_reversal_count;
+        let mut untracked_effective_horiz_mps = 0.0f32;
+        let mut untracked_anomaly_finding: Option<AntiCheatFinding> = None;
+
+        if mode == MovementMode::UntrackedPassenger {
+            let (win_pos, win_at) = match (next_win_pos, next_win_at) {
+                (Some(p), Some(t)) => (p, t),
+                _ => {
+                    next_win_pos = Some(prev_pos);
+                    next_win_at = Some(prev_at);
+                    next_win_path_m = 0.0;
+                    next_reversals = 0;
+                    (prev_pos, prev_at)
+                }
+            };
+            next_win_path_m += step_horiz_m;
+            let win_dt = now.saturating_duration_since(win_at).as_secs_f32();
+            let net_horiz_m = (f64::from(pos[0]) - f64::from(win_pos[0]))
+                .hypot(f64::from(pos[1]) - f64::from(win_pos[1])) as f32;
+            let net_dz = pos[2] - win_pos[2];
+
+            // Only allow horizontal speed to raise the road-slope climb allowance when backed by
+            // sustained net horizontal displacement across at least 0.25 s.
+            if win_dt >= 0.25 {
+                let net_horiz_mps = net_horiz_m / win_dt;
+                untracked_effective_horiz_mps = step_horiz_mps.min(net_horiz_mps);
+            }
+
+            if step_horiz_mps > 16.0 && step_horiz_m > 0.1 {
+                let dir = [(dx as f32) / step_horiz_m, (dy as f32) / step_horiz_m];
+                if let Some(prev_d) = next_prev_dir
+                    && (prev_d[0] * dir[0] + prev_d[1] * dir[1]) < -0.25
+                {
+                    next_reversals = next_reversals.saturating_add(1);
+                }
+                next_prev_dir = Some(dir);
+            }
+
+            if (next_win_path_m > net_horiz_m * 2.0 + 6.0 && net_dz > 3.0)
+                || (win_dt >= 0.30 && next_win_path_m > net_horiz_m * 2.2 + 12.0)
+            {
+                untracked_anomaly_finding = Some(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::MovementSpeed,
+                    action: self.policy.action_for(AntiCheatRule::MovementSpeed),
+                    detail: format!(
+                        "untracked passenger tortuous path (path={next_win_path_m:.1}m, net={net_horiz_m:.1}m, dz={net_dz:.1}m)"
+                    ),
+                    snapback_pos: Some(prev_pos),
+                });
+            } else if next_reversals >= 2 {
+                untracked_anomaly_finding = Some(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::MovementSpeed,
+                    action: self.policy.action_for(AntiCheatRule::MovementSpeed),
+                    detail: format!(
+                        "untracked passenger high-speed direction reversal ({step_horiz_mps:.1}m/s, reversals={next_reversals})"
+                    ),
+                    snapback_pos: Some(prev_pos),
+                });
+            }
+
+            if win_dt >= 1.0 {
+                next_win_pos = Some(pos);
+                next_win_at = Some(now);
+                next_win_path_m = 0.0;
+                next_reversals = 0;
+            }
+        } else {
+            next_win_pos = None;
+            next_win_at = None;
+            next_win_path_m = 0.0;
+            next_prev_dir = None;
+            next_reversals = 0;
+        }
+
+        // Sustained upward climb check (applies to OnFoot AND UntrackedPassenger, and NEVER resets
+        // to full on a single dip tick or Parachute transition, closing 24-tick+dip flyhack bypasses).
+        let mut next_climb_budget = track.climb_budget_m;
+        let climb_finding = if let Some(af) = untracked_anomaly_finding {
+            Some(af)
+        } else if matches!(
+            mode,
+            MovementMode::OnFoot | MovementMode::Parachute | MovementMode::UntrackedPassenger
+        ) {
+            let max_climb_mps = if mode == MovementMode::UntrackedPassenger {
+                (untracked_effective_horiz_mps * UNTRACKED_PASSENGER_SLOPE_RATIO).clamp(
+                    MIN_UNTRACKED_PASSENGER_CLIMB_MPS,
+                    MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS,
+                )
+            } else {
+                MAX_ON_FOOT_CLIMB_SPEED_MPS
+            };
+            let max_climb_step = max_climb_mps * dt_s;
+            if dz_f32 > max_climb_step {
+                let climb_excess = dz_f32 - max_climb_step;
+                if climb_excess > next_climb_budget {
+                    Some(AntiCheatFinding {
+                        player_id,
+                        rule: AntiCheatRule::MovementSpeed,
+                        action: self.policy.action_for(AntiCheatRule::MovementSpeed),
+                        detail: format!(
+                            "sustained vertical climb {:.1}m/s exceeds limit {:.1}m/s (dz={:.1}m, dt={:.3}s, mode={mode:?})",
+                            dz_f32 / dt_s,
+                            max_climb_mps,
+                            dz_f32,
+                            dt_s
+                        ),
+                        snapback_pos: Some(prev_pos),
+                    })
+                } else {
+                    next_climb_budget -= climb_excess;
+                    None
+                }
+            } else {
+                // Slow recharge (1.5 m/s) so a single 50 ms dip only restores ~0.075 m instead of 10 m.
+                next_climb_budget = (next_climb_budget + 1.5 * dt_s).min(ON_FOOT_CLIMB_BUDGET_M);
+                None
+            }
+        } else {
+            next_climb_budget = ON_FOOT_CLIMB_BUDGET_M;
+            None
+        };
 
         // Leaky-bucket distance burst budget: absorbs genuine RTT jitter / lag spikes while
         // preventing sustained per-tick micro-step speed bypasses.
@@ -584,6 +884,8 @@ impl AntiCheatEngine {
                 ),
                 snapback_pos: Some(prev_pos),
             })
+        } else if let Some(cf) = climb_finding {
+            Some(cf)
         } else {
             // Acceleration envelope check (after subtracting max burst jitter allowance).
             let effective_dist = (dist_m - max_burst_m - catchup_m).max(0.0);
@@ -637,6 +939,14 @@ impl AntiCheatEngine {
                 .filter(|&(credit, _)| credit > 0.0)
         };
         track.burst_budget_m = Some((budget_m - (excess_m - from_catchup).max(0.0)).max(0.0));
+        track.climb_budget_m = next_climb_budget;
+        track.sustained_descent_s = next_descent_s;
+        track.sustained_descent_m = next_descent_m;
+        track.untracked_win_pos = next_win_pos;
+        track.untracked_win_at = next_win_at;
+        track.untracked_win_horiz_path_m = next_win_path_m;
+        track.untracked_prev_horiz_dir = next_prev_dir;
+        track.untracked_reversal_count = next_reversals;
         track.last_pos = Some(pos);
         track.last_vel_mps = (dist_m / dt_s).min(env.max_speed_mps);
         track.last_sample_at = Some(now);
@@ -652,7 +962,9 @@ impl AntiCheatEngine {
         reported_distance_m: f32,
         now: Instant,
     ) -> Result<(), AntiCheatFinding> {
-        if !reported_distance_m.is_finite()
+        if !max_range_m.is_finite()
+            || max_range_m < 0.0
+            || !reported_distance_m.is_finite()
             || reported_distance_m < 0.0
             || reported_distance_m > max_range_m
         {
@@ -670,9 +982,14 @@ impl AntiCheatEngine {
 
         let track = self.players.entry(player_id).or_default();
         // Allow 15% network jitter margin on fire interval.
-        let min_interval = Duration::from_millis(((min_fire_interval_ms as f32) * 0.85) as u64);
+        let min_interval_ms = ((min_fire_interval_ms as f64) * 0.85).max(1.0);
+        let min_interval = Duration::from_millis(min_interval_ms as u64);
         if let Some(prev) = track.last_shot_at {
             let elapsed = now.saturating_duration_since(prev);
+            // Compute refilled leaky-bucket shot budget locally; commit ONLY when accepted
+            // alongside `last_shot_at` so rejected shots at a fixed timestamp cannot double-refill!
+            let refill = (elapsed.as_secs_f64() * 1000.0) / min_interval_ms;
+            let refilled_tokens = (track.fire_rate_tokens + refill).min(FIRE_RATE_BURST_CAPACITY);
             if elapsed < min_interval {
                 track.rapid_fire_streak = track.rapid_fire_streak.saturating_add(1);
                 if track.rapid_fire_streak >= 3 {
@@ -692,8 +1009,153 @@ impl AntiCheatEngine {
             } else {
                 track.rapid_fire_streak = 0;
             }
+            if refilled_tokens < 1.0 {
+                return Err(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::FireRate,
+                    action: self.policy.action_for(AntiCheatRule::FireRate),
+                    detail: format!(
+                        "sustained rapid-fire burst exceeded weapon cadence (min={}ms, tokens={:.2})",
+                        min_interval.as_millis(),
+                        refilled_tokens
+                    ),
+                    snapback_pos: None,
+                });
+            }
+            track.fire_rate_tokens = refilled_tokens - 1.0;
+        } else {
+            track.fire_rate_tokens = (FIRE_RATE_BURST_CAPACITY - 1.0).max(0.0);
         }
         track.last_shot_at = Some(now);
+        Ok(())
+    }
+
+    /// Validates a weapon hit's damage against the server-authoritative weapon ceiling so
+    /// client-side damage-multiplier or NaN/negative damage cheats cannot bypass combat rules.
+    pub fn validate_weapon_damage(
+        &self,
+        player_id: PlayerId,
+        reported_damage: f32,
+        max_weapon_damage: f32,
+    ) -> Result<(), AntiCheatFinding> {
+        if !max_weapon_damage.is_finite()
+            || max_weapon_damage <= 0.0
+            || !reported_damage.is_finite()
+            || reported_damage < 0.0
+            || reported_damage > max_weapon_damage * 1.05
+        {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::WeaponRange,
+                action: self.policy.action_for(AntiCheatRule::WeaponRange),
+                detail: format!(
+                    "impossible weapon damage {:.1} (max {:.1})",
+                    reported_damage, max_weapon_damage
+                ),
+                snapback_pos: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates a client-reported vehicle state update against world bounds, velocity caps,
+    /// single-tick warp deltas, and locked/non-owner seat-hijack attempts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_vehicle_state(
+        &mut self,
+        player_id: PlayerId,
+        net_id: NetEntityId,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        dt_s: f32,
+        is_owner: bool,
+        vehicle_locked: bool,
+    ) -> Result<(), AntiCheatFinding> {
+        if !is_owner && vehicle_locked {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::Teleport,
+                action: self.policy.action_for(AntiCheatRule::Teleport),
+                detail: format!("locked vehicle hijack attempt on entity {}", net_id.0),
+                snapback_pos: None,
+            });
+        }
+        if !pos.iter().all(|c| c.is_finite()) || !vel.iter().all(|c| c.is_finite()) {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::Teleport,
+                action: self.policy.action_for(AntiCheatRule::Teleport),
+                detail: "non-finite vehicle position or velocity".to_owned(),
+                snapback_pos: self
+                    .players
+                    .get(&player_id)
+                    .and_then(|t| t.last_vehicle_pos.get(&net_id).copied()),
+            });
+        }
+        if pos[0].abs() > crate::security::MAX_WORLD_XY
+            || pos[1].abs() > crate::security::MAX_WORLD_XY
+            || pos[2] < crate::security::MIN_WORLD_Z
+            || pos[2] > crate::security::MAX_WORLD_Z
+        {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::Teleport,
+                action: self.policy.action_for(AntiCheatRule::Teleport),
+                detail: format!("out-of-world vehicle position {pos:?}"),
+                snapback_pos: self
+                    .players
+                    .get(&player_id)
+                    .and_then(|t| t.last_vehicle_pos.get(&net_id).copied()),
+            });
+        }
+        let speed_sq =
+            f64::from(vel[0]).powi(2) + f64::from(vel[1]).powi(2) + f64::from(vel[2]).powi(2);
+        let max_v = f64::from(crate::security::MAX_VEHICLE_SPEED_MPS);
+        if speed_sq > max_v * max_v {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::MovementSpeed,
+                action: self.policy.action_for(AntiCheatRule::MovementSpeed),
+                detail: format!(
+                    "vehicle velocity {:.1}m/s exceeds cap {:.1}m/s",
+                    speed_sq.sqrt(),
+                    max_v
+                ),
+                snapback_pos: self
+                    .players
+                    .get(&player_id)
+                    .and_then(|t| t.last_vehicle_pos.get(&net_id).copied()),
+            });
+        }
+        let track = self.players.entry(player_id).or_default();
+        if let Some(&prev) = track.last_vehicle_pos.get(&net_id) {
+            let dt = if dt_s.is_finite() {
+                dt_s.clamp(0.016, 10.0)
+            } else {
+                0.016
+            };
+            let dx = f64::from(pos[0]) - f64::from(prev[0]);
+            let dy = f64::from(pos[1]) - f64::from(prev[1]);
+            let dz = f64::from(pos[2]) - f64::from(prev[2]);
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let max_step = f64::from(crate::security::JITTER_ALLOWANCE_M) + max_v * f64::from(dt);
+            if dist > max_step {
+                return Err(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::Teleport,
+                    action: self.policy.action_for(AntiCheatRule::Teleport),
+                    detail: format!(
+                        "vehicle warp {:.1}m in {:.3}s (max {:.1}m)",
+                        dist, dt, max_step
+                    ),
+                    snapback_pos: Some(prev),
+                });
+            }
+        }
+        if track.last_vehicle_pos.len() >= 16 && !track.last_vehicle_pos.contains_key(&net_id) {
+            track.last_vehicle_pos.clear();
+        }
+        track.last_vehicle_pos.insert(net_id, pos);
         Ok(())
     }
 
@@ -703,28 +1165,77 @@ impl AntiCheatEngine {
         track.expected_damage_unaccounted = track
             .expected_damage_unaccounted
             .saturating_add(u32::from(damage));
+        if let Some(ceil) = track.authorized_health_ceiling {
+            track.authorized_health_ceiling = Some(ceil.saturating_sub(damage));
+        } else if let Some(last_hp) = track.last_observed_health {
+            track.authorized_health_ceiling = Some(last_hp.saturating_sub(damage));
+        }
     }
 
     /// Records a server-authorized heal, revive, or health reset so subsequent legitimate
     /// damage is measured cleanly from `new_health`.
     pub fn record_authorized_heal(&mut self, player_id: PlayerId, new_health: u16) {
         let track = self.players.entry(player_id).or_default();
+        track.authorized_health_ceiling = Some(new_health);
         track.min_observed_health_since_heal = Some(new_health);
         track.last_observed_health = Some(new_health);
         track.expected_damage_unaccounted = 0;
+        track.unauthorized_heal_accum = 0;
     }
 
-    /// Reports the client's observed health and checks for godmode damage-vs-health discrepancy.
+    /// Reports the client's observed health and checks for godmode damage-vs-health discrepancy,
+    /// impossible super-health values, and repeated unauthorized self-heals.
     ///
     /// Tracks `min_observed_health_since_heal` so a cheater oscillating reported HP
     /// (`200 -> 100 -> 200 -> 100`) without a server-authorized heal cannot drain
-    /// `expected_damage_unaccounted`.
+    /// `expected_damage_unaccounted`, while honoring `authorized_health_ceiling` (for stale
+    /// in-flight low/0 HP packets after a server respawn/heal) and GTA V natural regeneration
+    /// up to [`NATURAL_REGEN_CAP_HP`] when no combat damage is unaccounted.
     pub fn report_observed_health(
         &mut self,
         player_id: PlayerId,
         observed_health: u16,
     ) -> Result<(), AntiCheatFinding> {
+        if observed_health > MAX_LEGITIMATE_HEALTH {
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::Godmode,
+                action: self.policy.action_for(AntiCheatRule::Godmode),
+                detail: format!(
+                    "impossible health value {} exceeds max {}",
+                    observed_health, MAX_LEGITIMATE_HEALTH
+                ),
+                snapback_pos: None,
+            });
+        }
         let track = self.players.entry(player_id).or_default();
+        if let Some(prev_hp) = track.last_observed_health
+            && observed_health > prev_hp
+        {
+            let natural_regen =
+                track.expected_damage_unaccounted == 0 && observed_health <= NATURAL_REGEN_CAP_HP;
+            let authorized_ceiling = track.authorized_health_ceiling.unwrap_or(0);
+            if !natural_regen {
+                let baseline = prev_hp.max(authorized_ceiling);
+                if observed_health > baseline {
+                    track.unauthorized_heal_accum = track
+                        .unauthorized_heal_accum
+                        .saturating_add(u32::from(observed_health - baseline));
+                }
+            }
+            // Advance `min_observed_health_since_heal` when converging back up to an authorized
+            // ceiling OR during GTA V natural regeneration (<= NATURAL_REGEN_CAP_HP with zero
+            // unaccounted combat damage), so subsequent legitimate PvP damage from the regenerated
+            // HP is credited accurately (`SEC-HIGH-04`).
+            if track.expected_damage_unaccounted == 0
+                && (observed_health <= authorized_ceiling || natural_regen)
+                && track
+                    .min_observed_health_since_heal
+                    .is_some_and(|m| observed_health > m)
+            {
+                track.min_observed_health_since_heal = Some(observed_health);
+            }
+        }
         if let Some(min_hp) = track.min_observed_health_since_heal {
             if observed_health < min_hp {
                 let real_drop = u32::from(min_hp - observed_health);
@@ -737,17 +1248,19 @@ impl AntiCheatEngine {
         }
         track.last_observed_health = Some(observed_health);
 
-        if track.expected_damage_unaccounted >= self.policy.godmode_damage_threshold
-            && observed_health > 0
+        if observed_health > 0
+            && (track.expected_damage_unaccounted >= self.policy.godmode_damage_threshold
+                || track.unauthorized_heal_accum >= self.policy.godmode_damage_threshold)
         {
             let unaccounted = track.expected_damage_unaccounted;
+            let unauth_heal = track.unauthorized_heal_accum;
             return Err(AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::Godmode,
                 action: self.policy.action_for(AntiCheatRule::Godmode),
                 detail: format!(
-                    "godmode discrepancy: {} expected damage unaccounted while health={}",
-                    unaccounted, observed_health
+                    "godmode discrepancy: {} expected damage unaccounted, {} unauthorized heal while health={}",
+                    unaccounted, unauth_heal, observed_health
                 ),
                 snapback_pos: None,
             });

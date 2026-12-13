@@ -732,6 +732,25 @@
               </div>
             </form>
           </div>
+
+          <div id="backup-card" class="card panel-card">
+            <div class="card-head toolbar">
+              <div>
+                <h3>SQLite hot backup &amp; restore readiness</h3>
+                <p class="muted">Create a point-in-time backup without stopping the server. Verify the returned file path exists on disk before performing maintenance or upgrades.</p>
+              </div>
+              <span id="backup-status-badge" class="badge badge-muted">Ready</span>
+            </div>
+            <div class="info-list">
+              <div class="info-row">
+                <span class="muted">Last backup receipt</span>
+                <span id="backup-receipt" class="mono">No backup triggered in this session</span>
+              </div>
+            </div>
+            <div class="action-group">
+              <button id="backup-now-btn" type="button" class="btn btn-primary">Run hot backup</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -979,5 +998,9 @@
   </div>
 
   <script src="/app.js"></script>
+  <script src="/whitelist_apps.js"></script>
+  <script src="/server_rules.js"></script>
+  <script src="/ops_features.js"></script>
+  <script src="/authz_features.js"></script>
 </body>
 </html>
