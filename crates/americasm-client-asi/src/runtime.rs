@@ -3384,6 +3384,26 @@ fn voice_channel_from_bags(
     (range, freq)
 }
 
+fn rider_tag_position(
+    riders: &HashMap<PlayerId, [f32; 3]>,
+    pid: PlayerId,
+    fallback: [f32; 3],
+) -> [f32; 3] {
+    let pos = riders.get(&pid).copied().unwrap_or(fallback);
+    [pos[0], pos[1], pos[2] + 1.15]
+}
+
+fn fill_speaker_positions(
+    positions: &mut HashMap<PlayerId, [f32; 3]>,
+    players: &[(PlayerId, PlayerState)],
+    riders: &HashMap<PlayerId, [f32; 3]>,
+) {
+    positions.clear();
+    for &(pid, ref st) in players {
+        positions.insert(pid, riders.get(&pid).copied().unwrap_or(st.pos));
+    }
+}
+
 fn note_speaker_activity(
     active: &mut HashMap<PlayerId, Instant>,
     incoming: &[americasm_proto::VoiceFrame],
@@ -7027,6 +7047,7 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
 
+            let mut pending_hud = None;
             if crate::overlay_d3d12::is_overlay_active() {
                 if !rt_ref.entered_world_notified && rt_ref.join_ready {
                     rt_ref.entered_world_notified = true;
@@ -7216,7 +7237,8 @@ fn run_script_tick_inner(paused: bool) {
                     nametags.push(NametagRender {
                         player_id: pid.raw(),
                         name,
-                        world_pos: [st.pos[0], st.pos[1], st.pos[2] + 1.15],
+                        // Leave the raw network root here until the car and rider have moved.
+                        world_pos: st.pos,
                         downed,
                         speaking,
                     });
@@ -7260,7 +7282,7 @@ fn run_script_tick_inner(paused: bool) {
                     &rt_ref.scratch_remote_peds,
                     &rt_ref.scratch_remote_vehs,
                 );
-                crate::overlay_d3d12::update_hud_snapshot(InWorldHudSnapshot {
+                pending_hud = Some(InWorldHudSnapshot {
                     connection_status: sum.status.as_str().to_owned(),
                     server_name: sum.server_name,
                     local_player_id: sum.local_player_id.map_or(0, |p| p.raw()),
@@ -7426,6 +7448,16 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
+            if let Some(mut hud) = pending_hud {
+                for tag in &mut hud.nametags {
+                    tag.world_pos = rider_tag_position(
+                        rt_ref.world_sync.rider_positions(),
+                        PlayerId(tag.player_id),
+                        tag.world_pos,
+                    );
+                }
+                crate::overlay_d3d12::update_hud_snapshot(hud);
+            }
 
             // OneSync ambient vehicle sync (1 Hz):
             // - Only block/sweep local ambient traffic when the server explicitly sets
@@ -7509,9 +7541,13 @@ fn run_script_tick_inner(paused: bool) {
                     {
                         rt_ref.last_voice_mix += VOICE_MIX_STEP;
                         mix_steps += 1;
-                        rt_ref.scratch_speaker_positions.clear();
-                        for &(pid, ref st) in &rt_ref.scratch_remote_peds {
-                            rt_ref.scratch_speaker_positions.insert(pid, st.pos);
+                        if mix_steps == 1 {
+                            // A catch-up mix can consume several audio frames but only one world step.
+                            fill_speaker_positions(
+                                &mut rt_ref.scratch_speaker_positions,
+                                &rt_ref.scratch_remote_peds,
+                                rt_ref.world_sync.rider_positions(),
+                            );
                         }
                         let live_cam = crate::overlay_d3d12::read_live_camera_snapshot(
                             title.base,
@@ -8627,6 +8663,49 @@ pub unsafe fn dll_dir_from_hmodule(hmodule: *mut core::ffi::c_void) -> Option<Pa
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[test]
+    fn rider_label_and_voice_follow_the_body_in_the_displayed_car() {
+        let rider = PlayerId(2);
+        let walker = PlayerId(3);
+        // A rider's packet can be older than the car, even while the engine
+        // has already carried the rider through the current frame's turn.
+        let network = [8., 0., 1.2];
+        let body = [7.9936, 0.32, 1.2];
+        let other = [-1., 5., 0.];
+        let mut riders = HashMap::from([(rider, body)]);
+        let mut speakers = HashMap::from([(PlayerId(7), other)]);
+        let players = [
+            (
+                walker,
+                PlayerState {
+                    pos: other,
+                    ..Default::default()
+                },
+            ),
+            (
+                rider,
+                PlayerState {
+                    pos: network,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for expected in [body, network] {
+            fill_speaker_positions(&mut speakers, &players, &riders);
+            let tag = rider_tag_position(&riders, rider, network);
+            assert_eq!(tag, [expected[0], expected[1], expected[2] + 1.15]);
+            assert_eq!(speakers[&rider], expected);
+            assert_eq!(speakers[&walker], other);
+            assert_eq!(speakers.len(), 2);
+            assert_eq!(
+                players[1].1.pos, network,
+                "do not mutate simulation or script input"
+            );
+            // Exit, unreadable seat, model change or new life next frame.
+            riders.clear();
+        }
+    }
 
     #[test]
     fn late_radio_does_not_reactivate_a_speaking_face_or_extend_proximity_activity() {

@@ -1697,6 +1697,22 @@ impl SeatTry {
     }
 }
 
+/// Only a positive sighting can move a label. A failed component or table
+/// read must neither imply a confirmed seat nor force a fresh entry.
+fn rider_seat_matches(
+    target: SeatTarget,
+    current: PedSeatState,
+    actual_seat: Option<i8>,
+) -> Option<bool> {
+    match current {
+        PedSeatState::Unknown => None,
+        PedSeatState::InVehicle { veh, .. } if veh == target.2 => {
+            actual_seat.map(|slot| slot == target.1)
+        }
+        _ => Some(false),
+    }
+}
+
 /// Wait after `tries` refused seat warps: every 100 ms for the first 2 s (a new vehicle gets its
 /// seat component within about 1 s), then every 0.5 s for 10 s more, then every 2 s. A refused
 /// warp changes nothing in the engine, so retrying is safe.
@@ -2848,6 +2864,7 @@ pub enum OwnVehSpot {
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
+    rider_positions: HashMap<PlayerId, [f32; 3]>,
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     pending_ped_models: HashMap<(u64, u32), PendingPedModel>,
     /// The model the local player became last and the outfit it wears.
@@ -3214,6 +3231,11 @@ impl StandaloneWorldSync {
         } else {
             &self.onesync_pop_mode
         }
+    }
+
+    /// This step's verified seated bodies, for nametags and spatial audio only.
+    pub(crate) fn rider_positions(&self) -> &HashMap<PlayerId, [f32; 3]> {
+        &self.rider_positions
     }
 
     /// Returns the live tracked vehicle pointer for a server `NetEntityId`, if spawned.
@@ -3698,6 +3720,8 @@ impl StandaloneWorldSync {
         control_env: bool,
         now: Instant,
     ) {
+        // Never reuse a previous body's position during a seat change or a skipped step.
+        self.rider_positions.clear();
         let Some(ws) = title.world_sync else {
             return;
         };
@@ -5073,33 +5097,41 @@ impl StandaloneWorldSync {
                 av.height = PedHeightFollow::default();
                 let (veh_nid, seat_idx, veh_ptr) = target;
                 if av.seated_veh == Some(target) {
-                    // The engine can move a rider to another seat without
-                    // changing cars. Keep a missing read distinct from a known move.
-                    if (self.tick_counter.wrapping_add(u64::from(pid.raw()))).is_multiple_of(60) {
-                        let now_state = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
-                        let in_car = matches!(now_state, PedSeatState::InVehicle { veh, .. }
-                            if veh == veh_ptr);
-                        let changed_seat = in_car
-                            && self
-                                .vehicles
-                                .get(&veh_nid)
-                                .filter(|rv| rv.veh_ptr == veh_ptr)
-                                .and_then(|rv| rv.driver_entry)
-                                .is_some_and(|driver| {
-                                    // The target car was validated when resolving desired_seat.
-                                    unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }
-                                        .and_then(|entries| seat_of_handle(&entries, av.handle))
-                                        .is_some_and(|slot| {
-                                            observed_seat_number(slot, driver) != seat_idx
-                                        })
-                                });
-                        if changed_seat || (!in_car && now_state != PedSeatState::Unknown) {
-                            av.seated_veh = None;
-                            crate::diag_log::log(
-                                "remote_ped_seat_lost",
-                                &format!("pid={} vid={}", pid.raw(), veh_nid.raw()),
-                            );
-                        }
+                    // The car already moved this step. Read its rider only when both the
+                    // ped's current vehicle and the actual seat agree with this frame.
+                    let now_state = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
+                    let in_car = matches!(now_state, PedSeatState::InVehicle { veh, .. }
+                        if veh == veh_ptr);
+                    let actual = if in_car {
+                        self.vehicles
+                            .get(&veh_nid)
+                            .filter(|rv| rv.veh_ptr == veh_ptr)
+                            .and_then(|rv| rv.driver_entry)
+                            .and_then(|driver| {
+                                // SAFETY: desired_seat resolved this live car on the script thread.
+                                unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }
+                                    .and_then(|entries| seat_of_handle(&entries, av.handle))
+                                    .map(|slot| observed_seat_number(slot, driver))
+                            })
+                    } else {
+                        None
+                    };
+                    let confirmed = rider_seat_matches(target, now_state, actual);
+                    if confirmed == Some(true)
+                        && let Some(pos) = read_entity_pos(av.ped_ptr)
+                    {
+                        self.rider_positions.insert(pid, pos);
+                    }
+                    // A missing read must not change membership. Keep the existing
+                    // staggered recovery cadence for a known change.
+                    if confirmed == Some(false)
+                        && (self.tick_counter.wrapping_add(u64::from(pid.raw()))).is_multiple_of(60)
+                    {
+                        av.seated_veh = None;
+                        crate::diag_log::log(
+                            "remote_ped_seat_lost",
+                            &format!("pid={} vid={}", pid.raw(), veh_nid.raw()),
+                        );
                     }
                 } else {
                     av.seated_veh = None;
@@ -13926,6 +13958,35 @@ mod layout_tests {
         assert_eq!(local_seat_from_entries(&seats, 0x0046_003E, None), 1);
         assert_eq!(local_seat_from_entries(&seats, 0x0046_003E, Some(0)), 1);
         assert_eq!(local_seat_from_entries(&seats, 0x0086_0014, Some(0)), 0);
+    }
+
+    #[test]
+    fn rider_label_requires_both_the_car_and_current_seat() {
+        let target = (NetEntityId(9), 1, 0x230000);
+        let riding = PedSeatState::InVehicle {
+            comp: 0x330000,
+            veh: target.2,
+        };
+        let other = PedSeatState::InVehicle {
+            comp: 0x330000,
+            veh: 0x220000,
+        };
+        for driver in [0, 2] {
+            let at =
+                |slot| rider_seat_matches(target, riding, Some(observed_seat_number(slot, driver)));
+            assert_eq!(at(driver + 1), Some(true));
+            assert_eq!(at(driver), Some(false));
+        }
+        assert_eq!(rider_seat_matches(target, other, Some(1)), Some(false));
+        assert_eq!(
+            rider_seat_matches(target, PedSeatState::OnFoot, Some(1)),
+            Some(false)
+        );
+        assert_eq!(
+            rider_seat_matches(target, PedSeatState::Unknown, Some(1)),
+            None
+        );
+        assert_eq!(rider_seat_matches(target, riding, None), None);
     }
 
     #[test]
