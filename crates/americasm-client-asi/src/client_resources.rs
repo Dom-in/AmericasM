@@ -314,6 +314,9 @@ pub struct ClientResourceManager {
     pending_stream_plans: Vec<crate::engine_stream::StreamPlan>,
     /// Resources of this connection that did not download or start, with the first reason.
     failed_resources: BTreeMap<String, String>,
+    /// The player's picks on resources' settings tabs for this server, and their file.
+    settings_saved: americasm_scripting::settings_tabs::SavedValues,
+    settings_saved_path: Option<PathBuf>,
 }
 
 impl Default for ClientResourceManager {
@@ -362,7 +365,92 @@ impl ClientResourceManager {
             pending_server_events: Vec::new(),
             pending_stream_plans: Vec::new(),
             failed_resources: BTreeMap::new(),
+            settings_saved: Default::default(),
+            settings_saved_path: None,
         }
+    }
+
+    /// Carries out the resources' settings tab requests (`AddSettingsTab` and the rest) and tells
+    /// each resource what the player changed on its tabs (`americasm:settingChanged`). `saved` is
+    /// the file of this server's picks: a tab added again gets the player's saved picks, told to
+    /// its resource as changes.
+    pub fn tick_settings_tabs(&mut self, saved: Option<PathBuf>) -> ClientScriptFlush {
+        use crate::settings_tabs::server_tabs;
+        use americasm_scripting::settings_tabs::{SavedValues, TabOp};
+        if saved != self.settings_saved_path {
+            self.settings_saved = saved
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| SavedValues::parse(&t))
+                .unwrap_or_default();
+            self.settings_saved_path = saved;
+        }
+        let ops = self.host.drain_settings_tab_ops();
+        let installed = crate::settings_tabs::installed();
+        let mut tell: Vec<(String, String, String, Option<u32>)> = Vec::new();
+        for (resource, op) in ops {
+            if !installed {
+                continue;
+            }
+            match op {
+                TabOp::Set(mut tab) => {
+                    let picks: Vec<(String, u32)> = tab
+                        .sections
+                        .iter()
+                        .flat_map(|s| &s.rows)
+                        .filter_map(|r| {
+                            self.settings_saved
+                                .get(&resource, &tab.id, &r.id)
+                                .map(|v| (r.id.clone(), v))
+                        })
+                        .collect();
+                    for (row, v) in picks {
+                        if tab.set(&row, v) {
+                            tell.push((resource.clone(), tab.id.clone(), row, Some(v)));
+                        }
+                    }
+                    server_tabs::apply(&resource, &TabOp::Set(tab));
+                }
+                op => server_tabs::apply(&resource, &op),
+            }
+        }
+        if installed {
+            for (resource, tab, row, v) in server_tabs::poll() {
+                if let Some(v) = v {
+                    self.settings_saved.set(&resource, &tab, &row, v);
+                }
+                tell.push((resource, tab, row, v));
+            }
+        }
+        if tell.is_empty() {
+            return ClientScriptFlush::default();
+        }
+        for (resource, tab, row, v) in tell {
+            if let Err(e) = self
+                .runtime
+                .settings_changed(&resource, &tab, &row, v, &self.host)
+            {
+                crate::diag_log::log(
+                    "settings_tabs_resource",
+                    &format!("{resource} {tab}.{row}: {e}"),
+                );
+            }
+        }
+        if self.settings_saved.take_dirty()
+            && let Some(path) = &self.settings_saved_path
+        {
+            let text = self.settings_saved.to_text();
+            let res = crate::sp_isolation::guard_mp_write_path_io(path).and_then(|p| {
+                if let Some(dir) = p.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(p, text)
+            });
+            if let Err(e) = res {
+                crate::diag_log::log("settings_tabs_resource", &format!("picks not saved: {e}"));
+            }
+        }
+        self.drain_flush()
     }
 
     /// Stream files of resources loaded since the last call (engine registration happens on the
@@ -646,6 +734,7 @@ impl ClientResourceManager {
         {
             let _ = self.host.dispose_resource(name);
         }
+        crate::settings_tabs::server_tabs::resource_stopped(name);
         let focus_released = self.nui.unregister_resource(name);
         if let Some(cache) = &mut self.vfs_cache {
             self.vfs.unmount_resource_with_cache(name, cache);
@@ -930,6 +1019,7 @@ impl ClientResourceManager {
             self.unload_resource(&name);
         }
         self.nui.emergency_release_focus();
+        crate::settings_tabs::server_tabs::all_stopped();
         self.active_bundles.clear();
         if let Ok(mut guard) = self.shared_bundles.write() {
             guard.clear();

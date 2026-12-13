@@ -1437,6 +1437,122 @@ impl ResolvedStabilityHooks {
     }
 }
 
+/// The game's settings screen and its page model, for the tabs of ours on it
+/// ([`crate::settings_tabs`]). All or nothing: the feature stays off when any pattern is missing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedSettingsTabs {
+    /// `jne` over the account tab's add, in the tab builder.
+    pub account_tab_branch: usize,
+    /// After the tab builder's last add (`nop; add rsp, 0x58`, `rsi` the screen).
+    pub tabs_added_site: usize,
+    /// `add_tab(screen, &id, page, label, layout)`.
+    pub add_tab: usize,
+    /// The end of the page fill (`cmp edi, 2; mov rcx, rsi`, `rsi` the page model).
+    pub page_filled_site: usize,
+    /// "A setting's value changed" (its value's address).
+    pub value_changed: usize,
+    /// The settings screen's single instance (pointer).
+    pub screen: usize,
+    pub page_section: usize,
+    pub page_count: usize,
+    pub array_grow: usize,
+    pub vtable_row: usize,
+    pub vtable_row_08: usize,
+    pub vtable_row_10: usize,
+    pub vtable_row_value: usize,
+    pub row_init: usize,
+    pub row_paint: usize,
+    pub vtable_def_ref: usize,
+    pub attr_min: usize,
+    pub attr_max: usize,
+    pub attr_step: usize,
+    pub option_lists: usize,
+    pub vtable_options: usize,
+    pub item_key: usize,
+    pub screen_focus: usize,
+    pub vtable_part_node: usize,
+    pub vtable_panel: usize,
+    pub vtable_holder_part: usize,
+    pub vtable_counter_part: usize,
+    pub vtable_row_part: usize,
+    /// The language the game's text is in (u32 joaat of its code), and the system one.
+    pub language_current: usize,
+    pub language_system: usize,
+}
+
+impl ResolvedSettingsTabs {
+    /// The settings screen's addresses, or `None` when any pattern is missing.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |name: &str| map.get(name).copied();
+        Some(Self {
+            account_tab_branch: get("settings_account_tab_branch")?,
+            tabs_added_site: get("settings_tabs_added_site")?,
+            add_tab: get("settings_add_tab")?,
+            page_filled_site: get("settings_page_filled_site")?,
+            value_changed: get("settings_value_changed")?,
+            screen: get("settings_screen")?,
+            page_section: get("settings_page_section")?,
+            page_count: get("settings_page_count")?,
+            array_grow: get("settings_array_grow")?,
+            vtable_row: get("vtable_settings_row")?,
+            vtable_row_08: get("vtable_settings_row_08")?,
+            vtable_row_10: get("vtable_settings_row_10")?,
+            vtable_row_value: get("vtable_settings_row_value")?,
+            row_init: get("settings_row_init")?,
+            row_paint: get("settings_row_paint")?,
+            vtable_def_ref: get("vtable_settings_def_ref")?,
+            attr_min: get("settings_attr_min")?,
+            attr_max: get("settings_attr_max")?,
+            attr_step: get("settings_attr_step")?,
+            option_lists: get("settings_option_lists")?,
+            vtable_options: get("vtable_settings_options")?,
+            item_key: get("settings_item_key")?,
+            screen_focus: get("settings_screen_focus")?,
+            vtable_part_node: get("vtable_ui_part_node")?,
+            vtable_panel: get("vtable_ui_panel")?,
+            vtable_holder_part: get("vtable_ui_holder_part")?,
+            vtable_counter_part: get("vtable_ui_counter_part")?,
+            vtable_row_part: get("vtable_ui_row_part")?,
+            language_current: get("game_language_current")?,
+            language_system: get("game_language_system")?,
+        })
+    }
+
+    /// The pattern names, for a log line naming what is missing.
+    pub const NAMES: [&'static str; 30] = [
+        "settings_account_tab_branch",
+        "settings_tabs_added_site",
+        "settings_add_tab",
+        "settings_page_filled_site",
+        "settings_value_changed",
+        "settings_screen",
+        "settings_page_section",
+        "settings_page_count",
+        "settings_array_grow",
+        "vtable_settings_row",
+        "vtable_settings_row_08",
+        "vtable_settings_row_10",
+        "vtable_settings_row_value",
+        "settings_row_init",
+        "settings_row_paint",
+        "vtable_settings_def_ref",
+        "settings_attr_min",
+        "settings_attr_max",
+        "settings_attr_step",
+        "settings_option_lists",
+        "vtable_settings_options",
+        "settings_item_key",
+        "settings_screen_focus",
+        "vtable_ui_part_node",
+        "vtable_ui_panel",
+        "vtable_ui_holder_part",
+        "vtable_ui_counter_part",
+        "vtable_ui_row_part",
+        "game_language_current",
+        "game_language_system",
+    ];
+}
+
 /// Custom content entry points: the `fiDevice` mount layer and the loose-file streaming
 /// registrar (resource `stream/` folders). All optional; the feature stays off when any is missing.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1509,6 +1625,7 @@ pub struct DiscoveredTitle {
     pub save_free_boot: ResolvedSaveFreeBoot,
     pub stability_hooks: ResolvedStabilityHooks,
     pub stream_content: ResolvedStreamContent,
+    pub settings_tabs: Option<ResolvedSettingsTabs>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1936,6 +2053,15 @@ pub unsafe fn validate_mapped_candidate(
     let save_free_boot = ResolvedSaveFreeBoot::from_symbol_map(&toml_map);
     let stability_hooks = ResolvedStabilityHooks::from_symbol_map(&toml_map);
     let stream_content = ResolvedStreamContent::from_symbol_map(&toml_map);
+    let settings_tabs = ResolvedSettingsTabs::from_symbol_map(&toml_map);
+    if settings_tabs.is_none() {
+        let missing: Vec<&str> = ResolvedSettingsTabs::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !toml_map.contains_key(*n))
+            .collect();
+        crate::diag_log::log("settings_tabs_unresolved", &missing.join(","));
+    }
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -1949,6 +2075,7 @@ pub unsafe fn validate_mapped_candidate(
         save_free_boot,
         stability_hooks,
         stream_content,
+        settings_tabs,
     })
 }
 
