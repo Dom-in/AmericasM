@@ -2882,6 +2882,7 @@ struct RemoteVehicle {
     /// `car_physics = wake`: when this car was first fed its network velocity, and whether its
     /// body was checked again a second later (v10.20).
     physics_fed_at: Option<Instant>,
+    parked_angle: ParkedAngle,
     physics_checked: bool,
     /// Wake requires owner-only damage. Cache refusal for this binding so
     /// unsupported cars stay on pose updates without a retry every frame.
@@ -6424,6 +6425,7 @@ impl StandaloneWorldSync {
                             driver_entry: None,
                             driver_exit_grace_until: None,
                             physics_fed_at: None,
+                            parked_angle: ParkedAngle::default(),
                             physics_checked: false,
                             damage_proof: CarProtection::Unchecked,
                         },
@@ -6480,6 +6482,7 @@ impl StandaloneWorldSync {
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
                 rv.was_local_driver = true;
                 rv.driver_exit_grace_until = None;
+                rv.parked_angle = ParkedAngle::default();
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
                 continue;
             }
@@ -6564,12 +6567,25 @@ impl StandaloneWorldSync {
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
 
             let orient_delta = quat_angle_between_rad(rv.last_rot_quat, sampled.rot_quat);
-            let warp = match plan_vehicle_pose_write(
-                rv.last_pos,
+            let readback = read_entity_pos(rv.veh_ptr);
+            let plan = plan_vehicle_pose_write(rv.last_pos, sampled.pos, orient_delta, readback);
+            let angle_eligible = parked_angle_eligible(
+                moving,
+                sampled.dead_reckoned,
+                local_veh_ptr == Some(rv.veh_ptr) || local_veh_net_id == vid,
+                st.seat_occupants
+                    .iter()
+                    .any(|&(_, p)| Some(p) == local_player_id),
+                local_pos,
                 sampled.pos,
-                orient_delta,
-                read_entity_pos(rv.veh_ptr),
-            ) {
+                readback,
+            );
+            let plan = rv
+                .parked_angle
+                .refine(plan, now, angle_eligible, sampled.rot_quat, || {
+                    crate::runtime::read_entity_rotation_quat(rv.veh_ptr)
+                });
+            let warp = match plan {
                 VehPoseWrite::Skip => continue,
                 VehPoseWrite::Move => false,
                 VehPoseWrite::Warp => {
@@ -6678,6 +6694,7 @@ impl StandaloneWorldSync {
                 driver_entry: None,
                 driver_exit_grace_until: None,
                 physics_fed_at: None,
+                parked_angle: ParkedAngle::default(),
                 physics_checked: false,
                 damage_proof: CarProtection::Unchecked,
             },
@@ -7234,7 +7251,7 @@ pub struct PedHeightFollow {
     jump: Option<RemoteJump>,
     last_height: Option<(f32, Instant)>,
     rise_origin: Option<PedRise>,
-    early_ascent: Option<Instant>,
+    early_ascent: Option<(f32, Instant, Instant)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -7392,10 +7409,18 @@ impl PedHeightFollow {
             // A missing takeoff packet can compress two ticks of ascent into
             // one. Keep that steep segment as evidence, never as a launch.
             let min = if self.rise_origin.is_some() { 1.7 } else { 3.0 };
-            // The first interpolated segment can be shallower than
-            // takeoff. Remember its time only across a continuous rise.
-            if self.rise_origin.is_none() && (PED_JUMP_UP_SPEED_MPS..min).contains(&speed) {
-                self.early_ascent = early.or(Some(now));
+            // The first interpolated segment can be shallower than takeoff, and
+            // a borderline rounded takeoff can dip below 2.5 m/s on the frame
+            // where the second confirming packet arrives. Keep the lead-in across
+            // continuous >= 1.7 m/s ascent once started at >= 2.5 m/s.
+            let takeoff_min = if early.is_some() {
+                1.7
+            } else {
+                PED_JUMP_UP_SPEED_MPS
+            };
+            if self.rise_origin.is_none() && (takeoff_min..min).contains(&speed) {
+                self.early_ascent = early
+                    .or_else(|| (speed >= PED_JUMP_UP_SPEED_MPS).then_some((z, time, now)));
                 if net_vz.abs() < PED_JUMP_LANDED_VZ_MPS
                     && let Some(measured) = takeoff()
                 {
@@ -7429,15 +7454,15 @@ impl PedHeightFollow {
                 let tick = Duration::from_millis(
                     interval_ms.max(americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS),
                 );
-                let height = net_z - rise.origin_z;
                 // Count the lead-in only once clear of local ground.
-                // The steep segment and its 22 cm gain stay mandatory.
-                let first = early
-                    .filter(|&t| {
+                // The steep segment and >= 22 cm continuous climb stay mandatory.
+                let (origin_z, started, first) = early
+                    .filter(|&(_, _, first_at)| {
                         net_z - engine_z > PED_HEIGHT_OFF_M
-                            && rise.first_rise.saturating_duration_since(t) <= tick * 2
+                            && rise.first_rise.saturating_duration_since(first_at) <= tick * 5
                     })
-                    .unwrap_or(rise.first_rise);
+                    .unwrap_or((rise.origin_z, rise.started, rise.first_rise));
+                let height = net_z - origin_z;
                 // Near the apex, require deceleration to distinguish a
                 // slowing jump from a steady uphill pace.
                 let slowing = now.saturating_duration_since(first) >= tick * 2
@@ -7445,7 +7470,7 @@ impl PedHeightFollow {
                     // A late first read omits the fastest part of takeoff.
                     // An avatar already clear of local ground can still qualify.
                     && (net_z - engine_z > PED_HEIGHT_OFF_M
-                        || height >= 3.0 * now.saturating_duration_since(rise.started).as_secs_f32());
+                        || height >= 3.0 * now.saturating_duration_since(started).as_secs_f32());
                 rise.last_speed = speed;
                 let sustained = time.saturating_duration_since(first) >= tick
                     && (speed > PED_JUMP_UP_SPEED_MPS || slowing);
@@ -7453,7 +7478,7 @@ impl PedHeightFollow {
                 // next rise must carry the ped beyond the ground tolerance.
                 let long_frame = rise.first_rise.duration_since(rise.started) >= tick * 2
                     && height > PED_HEIGHT_OFF_M;
-                (z > rise.origin_z
+                (z > origin_z
                     && speed <= 6.5
                     && height >= 0.22
                     && (sustained || long_frame)
@@ -7532,6 +7557,81 @@ impl PedHeightFollow {
             return (net_z, PedHeightAction::Place);
         }
         (engine_z, PedHeightAction::Ground)
+    }
+}
+
+/// Minimum squared distance (`4 m`) from the local player to BOTH the target
+/// and live vehicle positions before a parked angle recovery may run.
+const VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ: f32 = 4.0 * 4.0;
+
+#[inline]
+fn parked_angle_eligible(
+    moving: bool,
+    dead_reckoned: bool,
+    is_local_vehicle: bool,
+    local_is_occupant: bool,
+    local_pos: [f32; 3],
+    target_pos: [f32; 3],
+    readback: Option<[f32; 3]>,
+) -> bool {
+    !moving
+        && !dead_reckoned
+        && !is_local_vehicle
+        && !local_is_occupant
+        && dist_sq_3d(local_pos, target_pos) > VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ
+        && readback.is_some_and(|live| {
+            is_valid_world_pos(live)
+                && dist_sq_3d(local_pos, live) > VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ
+        })
+}
+
+/// Bounded parked-vehicle orientation recovery: checks live engine rotation at
+/// most every 100 ms when parked (`Skip`) and requires two consecutive valid
+/// readings > 90 deg from target within 250 ms before issuing at most one
+/// `Resync` until the vehicle moves (`Move` / `Warp`) again.
+#[derive(Default, Debug)]
+struct ParkedAngle {
+    last_check: Option<Instant>,
+    far: bool,
+    attempted: bool,
+}
+
+impl ParkedAngle {
+    fn refine(
+        &mut self,
+        plan: VehPoseWrite,
+        now: Instant,
+        eligible: bool,
+        target: [f32; 4],
+        current: impl FnOnce() -> Option<[f32; 4]>,
+    ) -> VehPoseWrite {
+        if matches!(plan, VehPoseWrite::Move | VehPoseWrite::Warp) {
+            *self = Self::default();
+            return plan;
+        }
+        if plan != VehPoseWrite::Skip || !eligible {
+            self.last_check = None;
+            self.far = false;
+            return plan;
+        }
+        let age = self
+            .last_check
+            .map(|last| now.saturating_duration_since(last));
+        if self.attempted || age.is_some_and(|gap| gap < Duration::from_millis(100)) {
+            return plan;
+        }
+        self.last_check = Some(now);
+        let valid = |q| (0.90..=1.10).contains(&quat_norm_sq(q));
+        let far = valid(target)
+            && current().is_some_and(|live| {
+                valid(live) && quat_angle_between_rad(live, target) > std::f32::consts::FRAC_PI_2
+            });
+        if far && self.far && age.is_some_and(|gap| gap <= Duration::from_millis(250)) {
+            self.attempted = true;
+            return VehPoseWrite::Resync;
+        }
+        self.far = far;
+        plan
     }
 }
 
@@ -14208,6 +14308,7 @@ mod layout_tests {
                 driver_entry: None,
                 driver_exit_grace_until: None,
                 physics_fed_at: None,
+                parked_angle: ParkedAngle::default(),
                 physics_checked: false,
                 damage_proof: CarProtection::Unchecked,
             },
@@ -16993,6 +17094,370 @@ mod layout_tests {
             let peer = triplet(245, 220, 100, change);
             assert_eq!(recent_takeoff(&peer, 180, 40), None);
         }
+    }
+
+    #[test]
+    fn rounded_takeoff_survives_30fps_and_60fps_packet_phase_sweep() {
+        let mut peer = americasm_proto::RemotePlayer::new(PlayerId(7), "runner", 9);
+        for (i, z) in [
+            66.75, 66.75, 66.86963, 66.97705, 67.07373, 67.16406, 67.239746, 67.35547, 67.39746,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = 87320 + i as u64 * 40;
+            peer.push_snapshot_with_server_time(
+                PlayerState {
+                    player_id: PlayerId(7),
+                    ped_model: 9,
+                    pos: [0., 0., z],
+                    seat_idx: -1,
+                    ..PlayerState::default()
+                },
+                time,
+                time,
+            );
+        }
+        for fps in [30_u64, 60_u64] {
+            let dt_us = (1_000_000_f64 / fps as f64).round() as u64;
+            for phase_ms in 0..40_u64 {
+                let start = Instant::now();
+                let mut height = PedHeightFollow::default();
+                let mut k = 0_u64;
+                loop {
+                    let us = k * dt_us;
+                    let ms = 87320 + phase_ms + us / 1_000;
+                    if ms > 87640 {
+                        break;
+                    }
+                    let sampled = peer.sample_at_server_time(ms).unwrap();
+                    height.step_with_takeoff(
+                        66.715,
+                        sampled.pos[2],
+                        sampled.vel[2],
+                        start + Duration::from_micros(us),
+                        40,
+                        || recent_takeoff(&peer, ms, 40),
+                    );
+                    if height.is_jumping() {
+                        break;
+                    }
+                    k += 1;
+                }
+                assert!(
+                    height.is_jumping(),
+                    "missed rounded 245/2048 takeoff at {fps} FPS phase {phase_ms} ms"
+                );
+            }
+        }
+        // Grounded 30 FPS sweep must produce zero false launches.
+        let dt_us = (1_000_000_f64 / 30.0).round() as u64;
+        for phase_ms in 0..40_u64 {
+            let start = Instant::now();
+            let mut height = PedHeightFollow::default();
+            let mut k = 0_u64;
+            loop {
+                let us = k * dt_us;
+                let ms = 87320 + phase_ms + us / 1_000;
+                if ms > 87640 {
+                    break;
+                }
+                let sampled = peer.sample_at_server_time(ms).unwrap();
+                height.step_with_takeoff(
+                    sampled.pos[2] - 0.02,
+                    sampled.pos[2],
+                    sampled.vel[2],
+                    start + Duration::from_micros(us),
+                    40,
+                    || recent_takeoff(&peer, ms, 40),
+                );
+                assert!(
+                    !height.is_jumping(),
+                    "false grounded launch at 30 FPS phase {phase_ms} ms"
+                );
+                k += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn live_gjump14_split_takeoffs_launch_when_ungrounded_and_stay_grounded_on_terrain() {
+        // Exact recorded live misses from gjump14a #6 (78840) and gjump14b #4 (70760)
+        // where takeoff straddled packet t0 (+9 mm early) leaving s1 = 2.86..2.94 m/s.
+        let cases: [(&str, &[(u64, f32)], &[(u64, u64, f32, f32)]); 2] = [
+            (
+                "gjump14a_6",
+                &[
+                    (78800, 66.75),
+                    (78840, 66.75928),
+                    (78880, 66.873535),
+                    (78920, 66.98047),
+                    (78960, 67.075195),
+                    (79000, 67.23682),
+                    (79040, 67.30078),
+                    (79080, 67.353516),
+                ],
+                &[
+                    (0, 78809, 66.73277, 66.75209),
+                    (34_185, 78842, 66.73277, 66.76499),
+                    (67_047, 78875, 66.73277, 66.85925),
+                    (100_896, 78908, 66.73277, 66.94839),
+                    (133_630, 78941, 66.73277, 67.0302),
+                    (169_009, 78977, 66.73277, 67.14388),
+                    (207_114, 79015, 66.73277, 67.2608),
+                    (234_489, 79042, 66.73277, 67.30342),
+                ],
+            ),
+            (
+                "gjump14b_4",
+                &[
+                    (70720, 66.75),
+                    (70760, 66.75928),
+                    (70800, 66.87695),
+                    (70840, 66.97656),
+                    (70880, 67.0791),
+                    (70920, 67.16406),
+                    (70960, 67.30176),
+                    (71000, 67.354004),
+                ],
+                &[
+                    (0, 70725, 66.73434, 66.75116),
+                    (33_117, 70758, 66.73434, 66.75881),
+                    (73_585, 70799, 66.73434, 66.87401),
+                    (100_269, 70826, 66.73434, 66.941696),
+                    (132_767, 70858, 66.73434, 67.022705),
+                    (167_032, 70893, 66.73434, 67.10671),
+                    (199_968, 70926, 66.73434, 67.184715),
+                    (232_670, 70958, 66.73434, 67.294876),
+                    (266_095, 70992, 66.73434, 67.34355),
+                ],
+            ),
+        ];
+        for (label, pkts, frames) in cases {
+            let mut peer = americasm_proto::RemotePlayer::new(PlayerId(7), "runner", 9);
+            for &(time, z) in pkts {
+                peer.push_snapshot_with_server_time(
+                    PlayerState {
+                        player_id: PlayerId(7),
+                        ped_model: 9,
+                        pos: [0., 0., z],
+                        seat_idx: -1,
+                        ..PlayerState::default()
+                    },
+                    time,
+                    time,
+                );
+            }
+            for grounded in [false, true] {
+                let start = Instant::now();
+                let mut height = PedHeightFollow::default();
+                let mut launched = false;
+                for &(us, ms, eng_z, net_z) in frames {
+                    let z_ground = if grounded { net_z - 0.02 } else { eng_z };
+                    height.step_with_takeoff(
+                        z_ground,
+                        net_z,
+                        0.0,
+                        start + Duration::from_micros(us),
+                        40,
+                        || recent_takeoff(&peer, ms, 40),
+                    );
+                    launched |= height.is_jumping();
+                }
+                assert_eq!(
+                    launched, !grounded,
+                    "{label} grounded={grounded} launch mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parked_rotation_rechecks_and_limits_recovery_to_one_attempt() {
+        // Measured stopped position and overturned rotation from lift13a.
+        const TARGET_ROT: [f32; 4] = [
+            0.0003454356,
+            0.0003454356,
+            0.70710665,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        const LOST_ROT: [f32; 4] = [0.6926755, -0.68754554, -0.006228904, 0.21781418];
+        let start = Instant::now();
+        let target = [-5364.73, 3491.5103, 66.44043];
+        let actual = [-5364.4937, 3490.7476, 67.09976];
+        let mut parked = ParkedAngle::default();
+        let mut reads = 0;
+        for ms in [0, 33, 66, 100, 132, 165, 200, 300, 400, 500] {
+            let plan = plan_vehicle_pose_write(target, target, 0.0, Some(actual));
+            assert_eq!(plan, VehPoseWrite::Skip);
+            let next =
+                parked.refine(plan, start + Duration::from_millis(ms), true, TARGET_ROT, || {
+                    reads += 1;
+                    Some(LOST_ROT)
+                });
+            let expect = if ms == 100 {
+                VehPoseWrite::Resync
+            } else {
+                VehPoseWrite::Skip
+            };
+            assert_eq!(next, expect, "frame {ms}");
+        }
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn parked_stability_and_unknown_angle_never_override_motion_or_a_passenger() {
+        const TARGET_ROT: [f32; 4] = [
+            0.0003454356,
+            0.0003454356,
+            0.70710665,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        let now = Instant::now();
+        for q in [
+            None,
+            Some(TARGET_ROT),
+            Some(TARGET_ROT.map(|v| -v)),
+            Some([f32::NAN; 4]),
+            Some([0.0; 4]),
+            Some([0.0, 0.0, 0.258819, 0.9659258]),
+        ] {
+            let mut state = ParkedAngle::default();
+            for ms in [0, 100, 200, 300] {
+                assert_eq!(
+                    state.refine(
+                        VehPoseWrite::Skip,
+                        now + Duration::from_millis(ms),
+                        true,
+                        TARGET_ROT,
+                        || q,
+                    ),
+                    VehPoseWrite::Skip
+                );
+            }
+        }
+        for (mode, allow) in [
+            (VehPoseWrite::Skip, false),
+            (VehPoseWrite::Move, true),
+            (VehPoseWrite::Warp, true),
+            (VehPoseWrite::Resync, true),
+        ] {
+            let mut state = ParkedAngle::default();
+            for ms in [0, 100, 200] {
+                assert_eq!(
+                    state.refine(mode, now + Duration::from_millis(ms), allow, TARGET_ROT, || {
+                        panic!("unneeded rotation read")
+                    }),
+                    mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parked_rotation_requires_continuity_and_can_rearm_only_after_moving() {
+        const TARGET_ROT: [f32; 4] = [
+            0.0003454356,
+            0.0003454356,
+            0.70710665,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        const LOST_ROT: [f32; 4] = [0.6926755, -0.68754554, -0.006228904, 0.21781418];
+        let now = Instant::now();
+        for middle in [
+            VehPoseWrite::Move,
+            VehPoseWrite::Warp,
+            VehPoseWrite::Resync,
+            VehPoseWrite::Skip,
+        ] {
+            let mut state = ParkedAngle::default();
+            for (ms, kind, live, result) in [
+                (0, VehPoseWrite::Skip, Some(LOST_ROT), VehPoseWrite::Skip),
+                (100, middle, None, middle),
+                (200, VehPoseWrite::Skip, Some(LOST_ROT), VehPoseWrite::Skip),
+                (600, VehPoseWrite::Skip, Some(LOST_ROT), VehPoseWrite::Skip),
+                (
+                    700,
+                    VehPoseWrite::Skip,
+                    Some(LOST_ROT),
+                    VehPoseWrite::Resync,
+                ),
+                (800, middle, None, middle),
+                (900, VehPoseWrite::Skip, Some(LOST_ROT), VehPoseWrite::Skip),
+                (
+                    1000,
+                    VehPoseWrite::Skip,
+                    Some(LOST_ROT),
+                    if matches!(middle, VehPoseWrite::Move | VehPoseWrite::Warp) {
+                        VehPoseWrite::Resync
+                    } else {
+                        VehPoseWrite::Skip
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    state.refine(kind, now + Duration::from_millis(ms), true, TARGET_ROT, || {
+                        live
+                    }),
+                    result,
+                    "{middle:?} {ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parked_rotation_skips_when_live_body_rolled_near_local_player() {
+        let local_pos = [100.0, 200.0, 66.0];
+        let far_target = [105.0, 200.0, 66.0]; // 5 m away from local player
+        let near_live = [102.0, 200.0, 66.0]; // rolled to 2 m from local player
+        let far_live = [105.5, 200.0, 66.0]; // 5.5 m away
+        assert!(!parked_angle_eligible(
+            false,
+            false,
+            false,
+            false,
+            local_pos,
+            far_target,
+            Some(near_live),
+        ));
+        assert!(parked_angle_eligible(
+            false,
+            false,
+            false,
+            false,
+            local_pos,
+            far_target,
+            Some(far_live),
+        ));
+        // Local occupant, moving, or dead-reckoned cars remain excluded.
+        assert!(!parked_angle_eligible(
+            false,
+            false,
+            false,
+            true,
+            local_pos,
+            far_target,
+            Some(far_live),
+        ));
+        assert!(!parked_angle_eligible(
+            true,
+            false,
+            false,
+            false,
+            local_pos,
+            far_target,
+            Some(far_live),
+        ));
+        assert!(!parked_angle_eligible(
+            false,
+            true,
+            false,
+            false,
+            local_pos,
+            far_target,
+            Some(far_live),
+        ));
     }
 
     #[test]
