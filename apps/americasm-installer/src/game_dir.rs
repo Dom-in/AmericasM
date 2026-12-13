@@ -118,6 +118,15 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// A decoded JSON scalar value from VODKA's `launcher-config.json`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VodkaValue {
+    /// A JSON string literal, unescaped.
+    Str(String),
+    /// A non-string JSON scalar token (`true`, `false`, `null`, or a number).
+    Raw(String),
+}
+
 /// Reads `<section>.<key>` from the text of VODKA's `launcher-config.json`: a string decoded, or
 /// the text of any other scalar (`true`, `12`, `null`). `None` when it is missing, or an object or
 /// an array.
@@ -127,6 +136,14 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
 /// stop the walk); only the value asked for is decoded, including Unicode escapes. Anything that
 /// is not that shape, or nests deeper than [`MAX_JSON_DEPTH`], gives `None`.
 pub fn parse_vodka_field(json: &str, section: &str, field: &str) -> Option<String> {
+    match parse_vodka_value(json, section, field)? {
+        VodkaValue::Str(s) | VodkaValue::Raw(s) => Some(s),
+    }
+}
+
+/// Same as [`parse_vodka_field`], preserving whether the JSON value was a quoted string or a raw
+/// scalar (`true`, `false`, number, `null`).
+pub(crate) fn parse_vodka_value(json: &str, section: &str, field: &str) -> Option<VodkaValue> {
     let b = json.as_bytes();
     let (mut i, mut depth, mut paths_depth, mut after_paths_key) = (0, 0usize, None, false);
     while i < b.len() {
@@ -135,9 +152,18 @@ pub fn parse_vodka_field(json: &str, section: &str, field: &str) -> Option<Strin
                 after_paths_key = false;
                 let mut end = i + 1;
                 while *b.get(end)? != b'"' {
-                    end += if b[end] == b'\\' { 2 } else { 1 };
+                    if b[end] == b'\\' {
+                        // Ensure the escaped byte exists and avoid landing mid-UTF-8 sequence.
+                        let next = *b.get(end + 1)?;
+                        if !next.is_ascii() {
+                            return None;
+                        }
+                        end += 2;
+                    } else {
+                        end += 1;
+                    }
                 }
-                let key = &json[i + 1..end];
+                let key = json.get(i + 1..end)?;
                 i = end + 1;
                 let mut k = i;
                 while b.get(k).is_some_and(u8::is_ascii_whitespace) {
@@ -149,14 +175,14 @@ pub fn parse_vodka_field(json: &str, section: &str, field: &str) -> Option<Strin
                     } else if paths_depth == Some(depth) && key == field {
                         let rest = json[k + 1..].trim_start();
                         if rest.starts_with('"') {
-                            return decode_json_string(rest);
+                            return decode_json_string(rest).map(VodkaValue::Str);
                         }
                         let end = rest
                             .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
                             .unwrap_or(rest.len());
                         let token = &rest[..end];
                         return (!token.is_empty() && !token.starts_with(['{', '[']))
-                            .then(|| token.to_owned());
+                            .then(|| VodkaValue::Raw(token.to_owned()));
                     }
                 }
                 continue;
@@ -724,5 +750,29 @@ mod tests {
         let out = heal_game_dir_file(&install, || panic!("must not ask")).unwrap();
         assert_eq!(out, GameDirHeal::NotFound);
         assert!(!install.join(GAME_DIR_FILENAME).exists());
+    }
+
+    #[test]
+    fn parse_vodka_field_handles_scalars_nested_objects_bom_and_malformed_utf8_escapes() {
+        let json = "\u{feff}{\"launch\":{\"nested\":{\"resolution\":\"720p\"},\"resolution\":\"2560x1440\",\"ultrawide\":true,\"nullVal\":null,\"arr\":[1,2]}}";
+        assert_eq!(
+            parse_vodka_field(json, "launch", "resolution").as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            parse_vodka_field(json, "launch", "ultrawide").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            parse_vodka_field(json, "launch", "nullVal").as_deref(),
+            Some("null")
+        );
+        assert_eq!(parse_vodka_field(json, "launch", "nested"), None);
+        assert_eq!(parse_vodka_field(json, "launch", "arr"), None);
+        // Malformed backslash before a multi-byte UTF-8 character must return None, never panic.
+        assert_eq!(
+            parse_vodka_field("{\"launch\":{\"\\é\":\"x\",\"resolution\":\"1080p\"}}", "launch", "resolution"),
+            None
+        );
     }
 }

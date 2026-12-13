@@ -106,7 +106,7 @@ pub fn mirror(sp_data: &Path, mp_data: &Path, keep_mp: bool) -> io::Result<Mirro
     // never the target even if the two paths name the same place.
     let mp_file = crate::sp_isolation::guard_mp_write_path_io(&mp_dir.join(SETTINGS_FILE))?;
     let sp_file = settings_dir(sp_data).join(SETTINGS_FILE);
-    if same_place(&sp_file, &mp_file) {
+    if same_place(sp_data, mp_data) || same_place(&sp_file, &mp_file) {
         return Ok(MirrorAction::Keep);
     }
     let marker_path = crate::sp_isolation::guard_mp_write_path_io(&mp_dir.join(MARKER_FILE))?;
@@ -211,18 +211,34 @@ fn sp_data_dir_for_run(dll_dir: &Path, from_host_variable: bool) -> Option<PathB
     sp_data_dir_for(dll_dir).filter(|sp| from_host_variable || sp.is_dir())
 }
 
+/// Resolves singleplayer's data folder for this run: prefers a valid absolute
+/// `AMERICASM_SP_DATA_DIR` from the launcher (even when `dll_dir` is unavailable), falling back
+/// to `data\` beside `mods\`.
+fn resolve_sp_data_dir(
+    named: Option<OsString>,
+    dll_dir: Option<&Path>,
+    from_host_variable: bool,
+) -> Option<PathBuf> {
+    let from_env = named
+        .map(|v| v.to_string_lossy().trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir());
+    from_env.or_else(|| dll_dir.and_then(|d| sp_data_dir_for_run(d, from_host_variable)))
+}
+
 /// Runs the mirror for this process, logging what happened. Never fails the start.
 pub fn mirror_for_this_run(dll_dir: Option<&Path>) {
-    let (Some(dll_dir), Some((mp_data, from_host_variable))) = (dll_dir, host_data_dir_from_env())
-    else {
+    let Some((mp_data, from_host_variable)) = host_data_dir_from_env() else {
         return;
     };
     // The launcher names singleplayer's folder when it knows it (VODKA keeps it where its own
     // launcher says, not beside `mods\`).
-    let named = std::env::var_os(SP_DATA_ENV)
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-    let Some(sp_data) = named.or_else(|| sp_data_dir_for_run(dll_dir, from_host_variable)) else {
+    let Some(sp_data) = resolve_sp_data_dir(
+        std::env::var_os(SP_DATA_ENV),
+        dll_dir,
+        from_host_variable,
+    ) else {
         return;
     };
     let keep = std::env::var(KEEP_ENV).is_ok_and(|v| v.trim() == "1");
@@ -441,5 +457,39 @@ mod tests {
             sp_data_dir_for(Path::new(r"K:\Larp Game\mods")),
             Some(PathBuf::from(r"K:\Larp Game\data"))
         );
+    }
+
+    #[test]
+    fn resolve_sp_data_dir_prefers_valid_absolute_env_and_rejects_relative_or_missing() {
+        let root = temp_root("resolve-sp");
+        let vodka_sp = root.join("vodka-data");
+        let install_mods = root.join("install").join("mods");
+        let install_sp = root.join("install").join("data");
+        fs::create_dir_all(&vodka_sp).unwrap();
+        fs::create_dir_all(&install_mods).unwrap();
+        fs::create_dir_all(&install_sp).unwrap();
+
+        // Valid absolute AMERICASM_SP_DATA_DIR (even with surrounding spaces, and even if dll_dir is None) wins.
+        let padded = OsString::from(format!("  {}  ", vodka_sp.display()));
+        assert_eq!(
+            resolve_sp_data_dir(Some(padded.clone()), Some(&install_mods), true),
+            Some(vodka_sp.clone())
+        );
+        assert_eq!(resolve_sp_data_dir(Some(padded), None, false), Some(vodka_sp));
+
+        // Relative or non-existent AMERICASM_SP_DATA_DIR falls back to `data\` beside `mods\`.
+        assert_eq!(
+            resolve_sp_data_dir(Some(OsString::from("relative-dir")), Some(&install_mods), true),
+            Some(install_sp.clone())
+        );
+        assert_eq!(
+            resolve_sp_data_dir(
+                Some(root.join("does-not-exist").into_os_string()),
+                Some(&install_mods),
+                true,
+            ),
+            Some(install_sp)
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
