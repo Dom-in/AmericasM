@@ -12862,6 +12862,9 @@ pub unsafe fn apply_vehicle_window_state(
 }
 
 #[cfg(test)]
+mod netfeel_replay;
+
+#[cfg(test)]
 mod layout_tests {
 
     #[test]
