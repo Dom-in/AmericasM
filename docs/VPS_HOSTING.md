@@ -4,6 +4,23 @@ How the project's own test server runs (Ubuntu 24.04, systemd). It hosts the gam
 masterlist and the web panel on one machine, next to other services that are left alone.
 No addresses or secrets are in this file: put your own in the places marked `<…>`.
 
+## Listing a server on another host
+
+Set `visibility = "public"` (or `"public-whitelisted"`) and provide your own public
+game address in `server.toml`. Replace the example IPv4 address with yours.
+
+```toml
+[visibility]
+visibility = "public"
+public_endpoint = "203.0.113.10:30120"
+```
+
+Leave `masterlist_url` unset to use `https://americasm.tech`. The server posts signed
+heartbeats over HTTPS. The IP in `public_endpoint` must match the outbound public IP
+of the server. Check [the server list](https://americasm.tech/servers.html) after
+the first heartbeat. The loopback URL below only applies when you run your own
+directory on the same host.
+
 ## Layout
 
 | What | Where |

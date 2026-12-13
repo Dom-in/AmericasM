@@ -21,7 +21,7 @@ use americasm_browser::masterlist_v2::{
 };
 use americasm_proto::{
     BagTarget, BagValue, BotMode, COOKIE_EPOCH_SECS, CharacterResult, CryptoError,
-    DEFAULT_GAME_BUILD_HASH, DEFAULT_MASTERLIST_PORT, DEFAULT_RESEND_INTERVAL, DamageAck,
+    DEFAULT_GAME_BUILD_HASH, DEFAULT_RESEND_INTERVAL, DamageAck,
     DoorState, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EventTarget, ForceTeleport,
     LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, Lmp2Frame,
     Lmp3Capabilities, MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER,
@@ -14273,50 +14273,74 @@ fn spawn_heartbeat_worker(
     (tx, result_rx)
 }
 
-/// Splits a masterlist URL into `(host:port, base path)`. Only plain `http://` (or no scheme)
-/// is supported; any other scheme is an error instead of being sent as a host name.
-fn masterlist_http_target(base_url: &str) -> io::Result<(String, String)> {
-    let trimmed = base_url.trim();
-    let stripped = match trimmed.split_once("://") {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
-        Some((scheme, _)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("unsupported masterlist URL scheme '{scheme}' (only http:// is supported)"),
-            ));
-        }
-        None => trimmed,
-    };
-    let (host_port, base_path) = match stripped.split_once('/') {
-        Some((h, p)) => (h.to_owned(), format!("/{p}")),
-        None => (stripped.to_owned(), String::new()),
-    };
-    if host_port.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "masterlist URL has no host",
-        ));
-    }
-    let host_port = if host_port.contains(':') {
-        host_port
+/// Preserve the legacy HTTP default for bare addresses, including local test directories.
+fn masterlist_http_target(base_url: &str) -> io::Result<americasm_browser::MasterlistEndpoint> {
+    let url = base_url.trim();
+    let explicit;
+    let url = if url.contains("://") {
+        url
     } else {
-        format!("{host_port}:{DEFAULT_MASTERLIST_PORT}")
+        explicit = format!("http://{url}");
+        &explicit
     };
-    Ok((host_port, base_path))
+    americasm_browser::parse_masterlist_base_url(url)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
 }
 
-/// Posts one heartbeat and returns the masterlist's HTTP status; a non-2xx answer is an error.
-fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Result<u16> {
-    let (host_port, base_path) = masterlist_http_target(base_url)?;
-    let addr = host_port
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, host_port.clone()))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+fn heartbeat_socket(host: &str, port: u16, endpoint: &str) -> io::Result<TcpStream> {
+    // Match the advertised address family on dual-stack hosts to avoid an IPv6
+    // heartbeat for an IPv4 game endpoint (or vice versa).
+    let mut addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if let Ok(game) = endpoint.parse::<SocketAddr>() {
+        addrs.sort_by_key(|addr| addr.is_ipv4() != game.ip().to_canonical().is_ipv4());
+    }
+    let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, host.to_owned());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_secs(2))) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                return Ok(stream);
+            }
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
 
-    let path = format!("{}/v1/heartbeat", base_path.trim_end_matches('/'));
+/// Posts one heartbeat. Never replay a signed request over a redirect or downgrade TLS.
+fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Result<u16> {
+    let target = masterlist_http_target(base_url)?;
+    let socket = heartbeat_socket(&target.host, target.port, &hb.endpoint)?;
+    if !target.https {
+        return send_heartbeat(socket, &target, hb);
+    }
+    let name = rustls::pki_types::ServerName::try_from(target.host.clone())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = rustls::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    send_heartbeat(rustls::StreamOwned::new(tls, socket), &target, hb)
+}
+
+fn send_heartbeat(
+    mut stream: impl Read + Write,
+    target: &americasm_browser::MasterlistEndpoint,
+    hb: &SignedHeartbeat,
+) -> io::Result<u16> {
+    let host_port = target.host_port();
+    let path = format!("{}/v1/heartbeat", target.base_path.trim_end_matches('/'));
     let body = hb.to_json();
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
@@ -16146,6 +16170,47 @@ mod tests {
     }
 
     #[test]
+    fn servernet_masterlist_public_default_starts_heartbeat_worker() {
+        let url = crate::config::DEFAULT_PUBLIC_MASTERLIST_URL;
+        let public = masterlist_http_target(url).unwrap();
+        assert!(public.https);
+        assert_eq!(public.port, 443);
+        let local = masterlist_http_target("localhost/prefix").unwrap();
+        assert!(!local.https);
+        assert_eq!(local.port, americasm_proto::DEFAULT_MASTERLIST_PORT);
+        assert_eq!(local.base_path, "/prefix");
+        let server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            masterlist_url: Some(url.to_owned()),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        assert!(server.masterlist_last_error().is_none());
+        assert!(server.heartbeat_tx.is_some());
+    }
+
+    #[test]
+    fn servernet_masterlist_https_never_posts_in_cleartext() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut first = [0; 5];
+            stream.read_exact(&mut first).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            first
+        });
+        let hb = review_server().build_signed_heartbeat();
+        assert!(post_signed_heartbeat_http(&format!("https://{addr}"), &hb).is_err());
+        assert_eq!(&worker.join().unwrap()[..2], &[0x16, 0x03]);
+    }
+
+    #[test]
     fn servernet_masterlist_delivery_checks_status_and_scheme() {
         // R66: before, any answer (even a 503) and an https:// URL sent as a host name both
         // counted as delivered, with nothing to tell the operator the listing was stale.
@@ -16160,8 +16225,14 @@ mod tests {
             post_signed_heartbeat_http(&servernet_fake_masterlist("HTTP/1.1 503 Busy"), &hb)
                 .unwrap_err();
         assert!(rejected.to_string().contains("503"), "{rejected}");
-        let https = post_signed_heartbeat_http("https://masterlist.example", &hb).unwrap_err();
-        assert_eq!(https.kind(), io::ErrorKind::Unsupported);
+        let unsupported = post_signed_heartbeat_http("ftp://masterlist.example", &hb).unwrap_err();
+        assert_eq!(unsupported.kind(), io::ErrorKind::InvalidInput);
+        let redirect = post_signed_heartbeat_http(
+            &servernet_fake_masterlist("HTTP/1.1 308 Permanent Redirect"),
+            &hb,
+        )
+        .unwrap_err();
+        assert!(redirect.to_string().contains("308"));
 
         // The server records the outcome it is told about.
         let mut live = Server::bind(ServerConfig {
@@ -16183,11 +16254,11 @@ mod tests {
             bind: "127.0.0.1:0".to_owned(),
             asset_http_bind: None,
             web_panel_bind: None,
-            masterlist_url: Some("https://masterlist.example".to_owned()),
+            masterlist_url: Some("ftp://masterlist.example".to_owned()),
             ..ServerConfig::default()
         })
         .unwrap();
-        assert!(bad.masterlist_last_error().unwrap().contains("https"));
+        assert!(bad.masterlist_last_error().unwrap().contains("ftp"));
     }
 
     #[test]
