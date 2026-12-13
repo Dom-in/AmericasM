@@ -378,6 +378,10 @@ const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
 const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
 /// Upper bound on deferring remote-driver recovery while a verified local entry transition runs.
 pub const CONTENDED_ENTRY_DEFER_MAX: Duration = Duration::from_millis(1500);
+/// Highest passenger seat index targeted by engine-intent passenger boarding redirect (`1..=3`).
+pub const PASSENGER_REDIRECT_MAX_SEAT: i8 = 3;
+/// Cooldown applied after voluntary vehicle exit or a passenger redirect warp on the same car.
+pub const PASSENGER_REDIRECT_COOLDOWN: Duration = Duration::from_millis(1200);
 const PED_HANDLE_TYPE_MASK: u32 = 0x003e_0000;
 const PED_HANDLE_TYPE_PED: u32 = 0x0006_0000;
 
@@ -3010,6 +3014,8 @@ pub struct StandaloneWorldSync {
     ambient_prev_pos: HashMap<usize, [f32; 3]>,
     /// Most recent local vehicle pointer + timestamp (protects newly-exited cars from ambient sweep).
     last_local_veh_ptr: Option<(usize, Instant)>,
+    /// Rising-edge tracker & exit/redirect cooldowns for ordinary passenger boarding redirect.
+    passenger_redirect: PassengerRedirectState,
     /// Handles of the last [`RECENT_LOCAL_VEHICLES`] cars the local player sat in, newest first:
     /// never swept and never removed as a spawn blocker (v10.16).
     recent_local_vehs: VecDeque<u32>,
@@ -4118,6 +4124,18 @@ impl StandaloneWorldSync {
                 player_history,
                 now,
             );
+            self.try_redirect_local_passenger_boarding(
+                title.base,
+                &ext,
+                &cv,
+                local_player_id,
+                local_ped,
+                local_veh_ptr,
+                remote_players,
+                remote_vehicles,
+                state_bags,
+                now,
+            );
         }
         let sync_us = sync_started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
         self.feel.frames = self.feel.frames.saturating_add(1);
@@ -4496,6 +4514,7 @@ impl StandaloneWorldSync {
         self.promoted_local_vehs.clear();
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
+        self.passenger_redirect.reset();
         self.pending_doors.clear();
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
@@ -5028,6 +5047,7 @@ impl StandaloneWorldSync {
         self.promoted_local_vehs.clear();
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
+        self.passenger_redirect.reset();
         self.pending_local_swap = None;
         self.stale_local_reqs.clear();
         self.last_local_swap_at = None;
@@ -5122,6 +5142,160 @@ impl StandaloneWorldSync {
                 ),
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_redirect_local_passenger_boarding(
+        &mut self,
+        base: usize,
+        ext: &ResolvedExtendedSync,
+        cv: &ResolvedCombatVehicleSync,
+        local_player_id: Option<PlayerId>,
+        local_ped: usize,
+        local_veh_ptr: Option<usize>,
+        remote_players: &[(PlayerId, PlayerState)],
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        state_bags: &StateBagStore,
+        now: Instant,
+    ) {
+        if !is_plausible_user_ptr(local_ped)
+            || read_u8_safe(local_ped + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_PED)
+        {
+            self.passenger_redirect.reset();
+            return;
+        }
+        let Some(local_handle) =
+            read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| is_valid_ped_handle(h))
+        else {
+            self.passenger_redirect.reset();
+            return;
+        };
+        // Always update the state machine every tick (in-car and on-foot) so voluntary passenger
+        // exits arm cooldowns and periodic in-car `comp46` pulses never emit fake rising edges.
+        let interaction = read_local_vehicle_interaction(base, ext, local_ped, local_veh_ptr);
+        let Some(target_ped_ptr) = self.passenger_redirect.observe_and_rising_target(
+            local_ped,
+            local_handle,
+            local_veh_ptr,
+            interaction.comp46_alt_ptr,
+            now,
+        ) else {
+            return;
+        };
+
+        // Gate 1: world / UI / swap state clean.
+        if self.env.creator_lit
+            || self.pending_local_swap.is_some()
+            || self.own_veh_place.is_some()
+            || crate::overlay_d3d12::is_gameplay_input_suppressed()
+        {
+            return;
+        }
+        // Gate 2: local ped strictly on foot in live engine seat state.
+        if !matches!(
+            read_ped_seat_state(base, ext, local_ped, local_handle),
+            PedSeatState::OnFoot
+        ) {
+            return;
+        }
+        // Gate 3 & 4: local ped not dead/downed, not aiming, and task tree slots 0..=2 idle.
+        let bag_downed = local_player_id.is_some_and(|lpid| {
+            state_bags.get(BagTarget::Player(lpid), "player:downed") == Some(&BagValue::Bool(true))
+        });
+        let dead_or_downed = bag_downed
+            || unsafe {
+                engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, local_ped, Some(local_handle))
+            };
+        let local_tasks = unsafe { read_ped_task_tree_vtables(base, ext, local_handle) };
+        if !local_ped_tasks_allow_passenger_redirect(
+            local_tasks.as_ref(),
+            dead_or_downed,
+            is_local_aiming_rmb(),
+        ) {
+            return;
+        }
+        // Gate 5: target must be a live, server-confirmed remote driver in seat 0.
+        let Some((driver_pid, vid, veh_ptr, driver_ped, driver_handle)) =
+            self.avatars.iter().find_map(|(&pid, av)| {
+                if av.ped_ptr != target_ped_ptr
+                    || av.missing_comps != 0
+                    || !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+                {
+                    return None;
+                }
+                let (vid, 0, veh_ptr) = av.seated_veh? else {
+                    return None;
+                };
+                is_server_confirmed_remote_driver(remote_players, pid, vid)
+                    .then_some((pid, vid, veh_ptr, av.ped_ptr, av.handle))
+            })
+        else {
+            return;
+        };
+        // Gate 6: tracked live vehicle, cooldowns, and seat fence clear.
+        let Some((driver_entry, rv_last_flags)) = self
+            .vehicles
+            .get(&vid)
+            .filter(|rv| {
+                rv.veh_ptr == veh_ptr
+                    && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
+            })
+            .map(|rv| (rv.driver_entry, rv.last_flags))
+        else {
+            return;
+        };
+        if !self.passenger_redirect.can_redirect_vehicle(veh_ptr, now)
+            || !passenger_redirect_fence_clear(&self.seat_fence, local_ped, veh_ptr, driver_ped)
+        {
+            return;
+        }
+        // Gate 7: unlocked vehicle (flags + state bag) and verified free passenger seat 1..=3.
+        let Some((_, veh_st)) = remote_vehicles.iter().find(|(id, _)| *id == vid) else {
+            return;
+        };
+        let Some(seats) = (unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }) else {
+            return;
+        };
+        let bag_locked = state_bags.get(BagTarget::Entity(vid), "veh:locked")
+            == Some(&BagValue::Bool(true));
+        let mut server_held: Vec<i8> = remote_players
+            .iter()
+            .filter(|(_, st)| (st.flags & player_flags::IN_VEHICLE) != 0 && st.veh_net_id == vid)
+            .map(|(_, st)| st.seat_idx)
+            .collect();
+        for &(seat_idx, _) in &veh_st.seat_occupants {
+            if !server_held.contains(&seat_idx) {
+                server_held.push(seat_idx);
+            }
+        }
+        let Some(target_seat) = select_passenger_redirect_seat(
+            veh_st.flags | rv_last_flags,
+            bag_locked,
+            &seats,
+            driver_entry,
+            driver_handle,
+            local_handle,
+            &server_held,
+        ) else {
+            return;
+        };
+        // Gate 8: warp into verified free passenger seat, fence entities, record cooldown.
+        let ok = unsafe {
+            engine_warp_ped_into_vehicle_seat(base, cv, local_ped, veh_ptr, target_seat)
+        };
+        if ok {
+            self.note_local_seat_warp(local_ped, veh_ptr, now);
+            self.passenger_redirect.record_redirect(veh_ptr, now);
+        }
+        crate::diag_log::log(
+            "local_passenger_redirect",
+            &format!(
+                "vid={} driver_pid={} seat={} ok={ok}",
+                vid.raw(),
+                driver_pid.raw(),
+                target_seat,
+            ),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9172,6 +9346,156 @@ fn read_local_vehicle_interaction(
         local_veh_ptr,
         comp46_alt_ptr,
     }
+}
+
+/// Per-client rising-edge and cooldown tracker for redirecting ordinary `Y`/`F` carjack attempts
+/// on a remote-driven vehicle into a verified free passenger seat (`1..=3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassengerRedirectState {
+    last_local_ped: Option<(usize, u32)>,
+    prev_local_veh_ptr: Option<usize>,
+    prev_comp46_alt_ptr: Option<usize>,
+    last_exited_veh: Option<(usize, Instant)>,
+    last_redirect: Option<(usize, Instant)>,
+}
+
+impl PassengerRedirectState {
+    /// Updates state unconditionally every tick (in-car and on-foot) and returns
+    /// `Some(target_ped_ptr)` strictly on a 2-frame on-foot rising edge of `comp46+0xda0`.
+    pub fn observe_and_rising_target(
+        &mut self,
+        local_ped: usize,
+        local_handle: u32,
+        local_veh_ptr: Option<usize>,
+        comp46_alt_ptr: Option<usize>,
+        now: Instant,
+    ) -> Option<usize> {
+        let ped_id = (local_ped, local_handle);
+        if self.last_local_ped != Some(ped_id) {
+            self.reset();
+            self.last_local_ped = Some(ped_id);
+            self.prev_local_veh_ptr = local_veh_ptr;
+            self.prev_comp46_alt_ptr = comp46_alt_ptr;
+            return None;
+        }
+        if let Some(exited) = self.prev_local_veh_ptr
+            && local_veh_ptr != Some(exited)
+        {
+            self.last_exited_veh = Some((exited, now));
+        }
+        let was_on_foot = self.prev_local_veh_ptr.is_none();
+        let prev_alt = self.prev_comp46_alt_ptr;
+        self.prev_local_veh_ptr = local_veh_ptr;
+        self.prev_comp46_alt_ptr = comp46_alt_ptr;
+        if was_on_foot
+            && local_veh_ptr.is_none()
+            && comp46_alt_ptr.is_some()
+            && comp46_alt_ptr != prev_alt
+        {
+            comp46_alt_ptr
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `veh_ptr` is outside both the voluntary-exit and recent-redirect
+    /// cooldown windows (`PASSENGER_REDIRECT_COOLDOWN`).
+    pub fn can_redirect_vehicle(&self, veh_ptr: usize, now: Instant) -> bool {
+        let in_exit_cooldown = self.last_exited_veh.is_some_and(|(v, at)| {
+            v == veh_ptr && now.saturating_duration_since(at) < PASSENGER_REDIRECT_COOLDOWN
+        });
+        let in_redirect_cooldown = self.last_redirect.is_some_and(|(v, at)| {
+            v == veh_ptr && now.saturating_duration_since(at) < PASSENGER_REDIRECT_COOLDOWN
+        });
+        !in_exit_cooldown && !in_redirect_cooldown
+    }
+
+    pub fn record_redirect(&mut self, veh_ptr: usize, now: Instant) {
+        self.last_redirect = Some((veh_ptr, now));
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Fail-closed combat/ragdoll/aiming/death gate for passenger boarding redirect.
+#[inline]
+pub fn local_ped_tasks_allow_passenger_redirect(
+    slots: Option<&[Option<usize>; TASK_TREE_SLOT_COUNT]>,
+    dead_or_downed: bool,
+    is_aiming: bool,
+) -> bool {
+    if dead_or_downed || is_aiming {
+        return false;
+    }
+    slots.is_some_and(|s| s[0].is_none() && s[1].is_none() && s[2].is_none())
+}
+
+/// Picks the first verified free passenger seat (`1..=PASSENGER_REDIRECT_MAX_SEAT`) on an
+/// unlocked vehicle whose learned `driver_entry` currently holds `driver_handle` and does not
+/// already contain `local_handle`. Never returns seat `0`.
+pub fn select_passenger_redirect_seat(
+    veh_flags: u16,
+    bag_locked: bool,
+    seats: &[u32; VEH_SEAT_COUNT],
+    driver_entry: Option<i8>,
+    driver_handle: u32,
+    local_handle: u32,
+    server_held_seats: &[i8],
+) -> Option<i8> {
+    if (veh_flags & vehicle_flags::LOCKED) != 0 || bag_locked {
+        return None;
+    }
+    let driver_slot = driver_entry?;
+    if seat_of_handle(seats, driver_handle) != Some(driver_slot) {
+        return None;
+    }
+    if seat_of_handle(seats, local_handle).is_some() {
+        return None;
+    }
+    let occupied = occupied_for_yield(seats, Some(driver_slot));
+    (1..=PASSENGER_REDIRECT_MAX_SEAT)
+        .filter(|s| !server_held_seats.contains(s))
+        .find(|&s| occupied.get(usize::from(s as u8)) == Some(&false))
+}
+
+fn passenger_redirect_fence_clear(
+    fence: &SeatChangeFence,
+    local_ped: usize,
+    veh_ptr: usize,
+    driver_ped: usize,
+) -> bool {
+    !fence.holds(local_ped)
+        && !fence.holds(veh_ptr)
+        && !fence.holds(driver_ped)
+        && !fence.is_parked(veh_ptr)
+}
+
+fn is_server_confirmed_remote_driver(
+    remote_players: &[(PlayerId, PlayerState)],
+    driver_pid: PlayerId,
+    vid: NetEntityId,
+) -> bool {
+    remote_players.iter().any(|&(pid, ref st)| {
+        pid == driver_pid
+            && (st.flags & player_flags::IN_VEHICLE) != 0
+            && st.veh_net_id == vid
+            && st.seat_idx == 0
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn is_local_aiming_rmb() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    const VK_RBUTTON: i32 = 0x02;
+    crate::runtime::game_window_is_foreground()
+        && (unsafe { GetAsyncKeyState(VK_RBUTTON) } as u16 & 0x8000) != 0
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn is_local_aiming_rmb() -> bool {
+    false
 }
 
 /// Sets or clears a verified `CPedConfigFlags` bit in `comp40` (`[comp40 + 0x10 + idx/8]`)
@@ -16190,6 +16514,291 @@ mod layout_tests {
             let pax_try = SeatTry::new((NetEntityId(9), seat, car), now);
             assert!(!pax_try.blocked_or_deferred(PedSeatState::OnFoot, None, &vehicles, true));
         }
+    }
+
+    #[test]
+    fn passenger_redirect_state_requires_on_foot_rising_edge_and_blocks_voluntary_exit_retrigger() {
+        let t0 = Instant::now();
+        let mut st = PassengerRedirectState::default();
+        let ped = 0x2000_1000usize;
+        let ped_h = PED_HANDLE_TYPE_PED | 0x01;
+        let veh = 0x2000_2000usize;
+        let drv = 0x2000_3000usize;
+
+        // First tick initializes ped identity -> never redirects on frame 0.
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h, None, Some(drv), t0),
+            None
+        );
+        // Idle on foot with null comp46 -> None.
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h, None, None, t0 + Duration::from_millis(33)),
+            None
+        );
+        // Rising edge None -> Some(drv) while on foot -> fires once.
+        assert_eq!(
+            st.observe_and_rising_target(
+                ped,
+                ped_h,
+                None,
+                Some(drv),
+                t0 + Duration::from_millis(66)
+            ),
+            Some(drv)
+        );
+        // Held Some(drv) on next tick -> None (rising edge only).
+        assert_eq!(
+            st.observe_and_rising_target(
+                ped,
+                ped_h,
+                None,
+                Some(drv),
+                t0 + Duration::from_millis(99)
+            ),
+            None
+        );
+
+        // Recording redirect enforces PASSENGER_REDIRECT_COOLDOWN.
+        let t_redir = t0 + Duration::from_millis(66);
+        st.record_redirect(veh, t_redir);
+        assert!(!st.can_redirect_vehicle(veh, t_redir + Duration::from_millis(1199)));
+        assert!(st.can_redirect_vehicle(veh, t_redir + PASSENGER_REDIRECT_COOLDOWN));
+
+        // In-car periodic comp46 pulses (like gfrontfix15a ticks 1374/1576) never fire.
+        let t_in = t_redir + Duration::from_secs(2);
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h, Some(veh), None, t_in),
+            None
+        );
+        assert_eq!(
+            st.observe_and_rising_target(
+                ped,
+                ped_h,
+                Some(veh),
+                Some(drv),
+                t_in + Duration::from_millis(33)
+            ),
+            None
+        );
+
+        // Voluntary exit from seat 1 (Some(veh) -> None) does NOT emit a fake rising edge
+        // and arms last_exited_veh cooldown for PASSENGER_REDIRECT_COOLDOWN.
+        let t_exit = t_in + Duration::from_millis(66);
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h, None, Some(drv), t_exit),
+            None
+        );
+        assert!(!st.can_redirect_vehicle(veh, t_exit + Duration::from_millis(1199)));
+        assert!(st.can_redirect_vehicle(veh, t_exit + PASSENGER_REDIRECT_COOLDOWN));
+
+        // Even a fresh rising edge right after voluntary exit is blocked by exit cooldown.
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h, None, None, t_exit + Duration::from_millis(33)),
+            None
+        );
+        assert_eq!(
+            st.observe_and_rising_target(
+                ped,
+                ped_h,
+                None,
+                Some(drv),
+                t_exit + Duration::from_millis(66)
+            ),
+            Some(drv)
+        );
+        assert!(!st.can_redirect_vehicle(veh, t_exit + Duration::from_millis(66)));
+
+        // Same-address local ped recreation (new handle) resets state and returns None on frame 0.
+        let ped_h2 = PED_HANDLE_TYPE_PED | 0x02;
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h2, None, Some(drv), t_exit + Duration::from_secs(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn select_passenger_redirect_seat_picks_first_free_passenger_seat_and_fails_closed() {
+        let driver_h = PED_HANDLE_TYPE_PED | 0x10;
+        let pax1_h = PED_HANDLE_TYPE_PED | 0x11;
+        let local_h = PED_HANDLE_TYPE_PED | 0x05;
+
+        // Non-zero learned driver slot = 2 (mirrors RAGE9 raw seat layout offset).
+        let mut seats = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        seats[2] = seat_entry_of_handle(driver_h);
+
+        // Seat 1 free -> picks 1.
+        assert_eq!(
+            select_passenger_redirect_seat(0, false, &seats, Some(2), driver_h, local_h, &[0]),
+            Some(1)
+        );
+
+        // Seat 1 occupied in engine table (raw slot 3 -> seat 1) -> picks 2.
+        seats[3] = seat_entry_of_handle(pax1_h);
+        assert_eq!(
+            select_passenger_redirect_seat(0, false, &seats, Some(2), driver_h, local_h, &[0]),
+            Some(2)
+        );
+
+        // Seat 2 also held on server -> picks 3.
+        assert_eq!(
+            select_passenger_redirect_seat(0, false, &seats, Some(2), driver_h, local_h, &[0, 2]),
+            Some(3)
+        );
+
+        // All passenger seats 1..=3 held -> None (never returns seat 0 or >= 4).
+        assert_eq!(
+            select_passenger_redirect_seat(
+                0,
+                false,
+                &seats,
+                Some(2),
+                driver_h,
+                local_h,
+                &[0, 2, 3]
+            ),
+            None
+        );
+
+        // Locked via flags or state bag -> None.
+        seats[3] = HANDLE_INDEX_MASK;
+        assert_eq!(
+            select_passenger_redirect_seat(
+                vehicle_flags::LOCKED,
+                false,
+                &seats,
+                Some(2),
+                driver_h,
+                local_h,
+                &[0]
+            ),
+            None
+        );
+        assert_eq!(
+            select_passenger_redirect_seat(0, true, &seats, Some(2), driver_h, local_h, &[0]),
+            None
+        );
+
+        // Missing driver_entry, mismatched driver handle, or local ped already in seats -> None.
+        assert_eq!(
+            select_passenger_redirect_seat(0, false, &seats, None, driver_h, local_h, &[0]),
+            None
+        );
+        assert_eq!(
+            select_passenger_redirect_seat(0, false, &seats, Some(2), pax1_h, local_h, &[0]),
+            None
+        );
+        seats[3] = seat_entry_of_handle(local_h);
+        assert_eq!(
+            select_passenger_redirect_seat(0, false, &seats, Some(2), driver_h, local_h, &[0]),
+            None
+        );
+    }
+
+    #[test]
+    fn passenger_redirect_task_and_flag_gate_blocks_ragdoll_combat_aiming_and_dead() {
+        let idle = [None, None, None, None, None, Some(0x6517_f100usize)];
+        assert!(local_ped_tasks_allow_passenger_redirect(
+            Some(&idle),
+            false,
+            false
+        ));
+
+        // Unreadable task tree -> fail closed.
+        assert!(!local_ped_tasks_allow_passenger_redirect(None, false, false));
+
+        // Priority 0 ragdoll/stumble (0x66d57e0), Priority 1 hit flinch, Priority 2 combat -> fail closed.
+        let mut ragdoll = idle;
+        ragdoll[0] = Some(0x66d5_7e00);
+        assert!(!local_ped_tasks_allow_passenger_redirect(
+            Some(&ragdoll),
+            false,
+            false
+        ));
+
+        let mut flinch = idle;
+        flinch[1] = Some(0x6665_2d00);
+        assert!(!local_ped_tasks_allow_passenger_redirect(
+            Some(&flinch),
+            false,
+            false
+        ));
+
+        let mut combat = idle;
+        combat[2] = Some(0x6665_3300);
+        assert!(!local_ped_tasks_allow_passenger_redirect(
+            Some(&combat),
+            false,
+            false
+        ));
+
+        // Dead/downed or aiming -> fail closed.
+        assert!(!local_ped_tasks_allow_passenger_redirect(
+            Some(&idle),
+            true,
+            false
+        ));
+        assert!(!local_ped_tasks_allow_passenger_redirect(
+            Some(&idle),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn passenger_redirect_respects_seat_fence_and_rejects_non_driver_targets() {
+        let now = Instant::now();
+        let local_ped = 0x2000_1000usize;
+        let veh = 0x2000_2000usize;
+        let driver_ped = 0x2000_3000usize;
+
+        let mut fence = SeatChangeFence::default();
+        assert!(passenger_redirect_fence_clear(&fence, local_ped, veh, driver_ped));
+
+        // Fence holding driver/veh blocks redirect.
+        fence.record(driver_ped, veh, 10, now);
+        assert!(!passenger_redirect_fence_clear(&fence, local_ped, veh, driver_ped));
+
+        // Parked vehicle blocks redirect even after fence expiry.
+        let mut fence2 = SeatChangeFence::default();
+        fence2.record(driver_ped, veh, 10, now);
+        assert!(fence2.park_if_held(DeferredDestroy {
+            kind: DeferredKind::Vehicle,
+            ptr: veh,
+            handle: 1,
+            vtable: 0,
+        }));
+        fence2.expire(20, now + Duration::from_secs(1));
+        assert!(!passenger_redirect_fence_clear(&fence2, local_ped, veh, driver_ped));
+
+        // Server-confirmed remote driver predicate rejects passenger seat 1, on-foot, and wrong car.
+        let vid = NetEntityId(9);
+        let seated_driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            seat_idx: 0,
+            ..Default::default()
+        };
+        let seated_pax = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            seat_idx: 1,
+            ..Default::default()
+        };
+        assert!(is_server_confirmed_remote_driver(
+            &[(PlayerId(2), seated_driver.clone())],
+            PlayerId(2),
+            vid
+        ));
+        assert!(!is_server_confirmed_remote_driver(
+            &[(PlayerId(2), seated_pax)],
+            PlayerId(2),
+            vid
+        ));
+        assert!(!is_server_confirmed_remote_driver(
+            &[(PlayerId(2), seated_driver)],
+            PlayerId(2),
+            NetEntityId(10)
+        ));
     }
 
     #[test]
