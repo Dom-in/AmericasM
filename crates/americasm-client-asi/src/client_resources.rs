@@ -1528,21 +1528,18 @@ impl ClientResourceManager {
 
         // Sync replicated ConVars from GlobalState (`__convar:<key>`, with V2 `convar:<key>` fallback)
         // into the read-only client ConVar cache so client Lua `GetConvar` / `GetConvarInt` stays live.
-        for delta in state_bags.all_entries_snapshot() {
-            if delta.target != BagTarget::Global {
-                continue;
-            }
-            let BagValue::Str(val) = delta.value else {
+        for (key, value) in state_bags.target_entries(BagTarget::Global) {
+            let BagValue::Str(val) = value else {
                 continue;
             };
-            if let Some(cv_key) = delta.key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
+            if let Some(cv_key) = key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
                 let _ = self
                     .host
-                    .set_convar_scoped_value(cv_key, &val, ConVarScope::Replicated);
-            } else if let Some(cv_key) = delta.key.strip_prefix("convar:") {
+                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
+            } else if let Some(cv_key) = key.strip_prefix("convar:") {
                 let _ = self
                     .host
-                    .set_convar_scoped_value(cv_key, &val, ConVarScope::Replicated);
+                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
             }
         }
 
@@ -1561,12 +1558,17 @@ impl ClientResourceManager {
             self.runtime.sync_local_player_snapshot(snap);
         }
 
-        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
-            .replicated_snapshot()
-            .into_iter()
-            .map(|d| (d.target, d.key, d.value))
-            .collect();
-        self.runtime.sync_host_cache(player_map, bag_entries);
+        self.runtime.sync_host_cache_if_changed(
+            player_map,
+            state_bags.mutation_epoch(),
+            || {
+                state_bags
+                    .iter_entries()
+                    .filter(|&(_, _, _, _, rep)| rep)
+                    .map(|(t, k, v, _, _)| (t, k.to_owned(), v.clone()))
+                    .collect::<Vec<_>>()
+            },
+        );
     }
 
     fn drain_flush(&mut self) -> ClientScriptFlush {
