@@ -22,6 +22,11 @@
 //! pause menu shows (default [`crate::pause_mouse::DEFAULT_ROWS`]). `AMERICASM_MAP_MOUSE_TEST`
 //! names a file of scripted mouse steps for the map (see [`crate::map_mouse::Script`]), and
 //! `AMERICASM_PAD_TRACE=1` logs the hook's readings every two seconds.
+//!
+//! The map's "Set Destination" is the pad's A, but larp's mouse-and-keyboard controls
+//! (`LARP_CONTROLS=mnk`, `LARP_MNK=1`) ignore an injected A there and take Space instead. So in
+//! that mode a map click also taps Space (tagged `SendInput`, as hold-to-run does);
+//! `AMERICASM_MAP_SPACE=1` or `0` forces it on or off.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -190,6 +195,28 @@ static PRESSED: [AtomicBool; 3] = [
 static CLICKED: AtomicBool = AtomicBool::new(false);
 /// When A was last pressed for a click (ms on [`now_ms`]'s clock).
 static CLICK_A_AT: AtomicU64 = AtomicU64::new(0);
+/// A map click also taps Space (larp's mouse-and-keyboard "Set Destination"), see
+/// [`space_for_destination`].
+static SPACE_FOR_DESTINATION: AtomicBool = AtomicBool::new(false);
+/// How long that Space is held (ms): over one pad/key read of the title (about 100 ms).
+const DEST_SPACE_MS: u64 = 150;
+
+/// Whether larp runs its mouse-and-keyboard controls (`LARP_CONTROLS=mnk` or `LARP_MNK=1`).
+pub fn larp_mnk(controls: Option<&str>, mnk: Option<&str>) -> bool {
+    controls.is_some_and(|c| c.trim().eq_ignore_ascii_case("mnk"))
+        || mnk.is_some_and(|m| m.trim() == "1")
+}
+
+/// Whether a map click taps Space as well as the pad's A: with larp's mouse-and-keyboard
+/// controls, unless `AMERICASM_MAP_SPACE` (`over`) says `0` or `1`.
+pub fn space_for_destination(over: Option<&str>, mnk: bool) -> bool {
+    match over.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => mnk,
+    }
+}
+
 /// How long after a click the tick looks for the destination blip (ms).
 const PROBE_MS: u64 = 3_000;
 
@@ -285,6 +312,18 @@ pub fn install(base: usize, site_rva: usize) -> Result<(), String> {
     {
         ROWS.store(n, Ordering::Relaxed);
     }
+    let controls = std::env::var("LARP_CONTROLS").ok();
+    let mnk_env = std::env::var("LARP_MNK").ok();
+    let mnk = larp_mnk(controls.as_deref(), mnk_env.as_deref());
+    let space = space_for_destination(std::env::var("AMERICASM_MAP_SPACE").ok().as_deref(), mnk);
+    SPACE_FOR_DESTINATION.store(space, Ordering::Relaxed);
+    note(format!(
+        "larp controls: mouse_and_keyboard={mnk} (LARP_CONTROLS={} LARP_MNK={}); map destination \
+         by {}",
+        controls.as_deref().unwrap_or("unset"),
+        mnk_env.as_deref().unwrap_or("unset"),
+        if space { "Space and pad A" } else { "pad A" }
+    ));
     let code = build_thunk(
         pad_get_state as PadGetStateFn as usize,
         site + SITE_BYTES.len(),
@@ -453,7 +492,14 @@ fn map_step(
             }
             Event::Waypoint => {
                 CLICK_A_AT.store(now_ms(), Ordering::Release);
-                "set destination: A pressed".into()
+                if SPACE_FOR_DESTINATION.load(Ordering::Relaxed) {
+                    // larp's mouse-and-keyboard controls ignore the pad's A on the map: its
+                    // "Set Destination" is Space, read from the keyboard.
+                    crate::sprint_assist::tap_space_for(DEST_SPACE_MS);
+                    "set destination: A pressed, Space tapped".into()
+                } else {
+                    "set destination: A pressed".into()
+                }
             }
             Event::Zoom(n) => format!("wheel {n:+}"),
             Event::Centre => "middle button: centre on the player".into(),
@@ -779,6 +825,24 @@ fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn larp_mouse_and_keyboard_mode_is_read_from_either_variable() {
+        assert!(larp_mnk(Some("mnk"), None));
+        assert!(larp_mnk(Some(" MNK "), Some("0")));
+        assert!(larp_mnk(None, Some("1")));
+        assert!(!larp_mnk(Some("pad"), Some("0")));
+        assert!(!larp_mnk(None, None));
+    }
+
+    #[test]
+    fn space_follows_the_mode_unless_forced() {
+        assert!(space_for_destination(None, true));
+        assert!(!space_for_destination(None, false));
+        assert!(space_for_destination(Some("1"), false));
+        assert!(!space_for_destination(Some("0"), true));
+        assert!(space_for_destination(Some("x"), true));
+    }
 
     #[test]
     fn only_new_or_moved_blips_count() {

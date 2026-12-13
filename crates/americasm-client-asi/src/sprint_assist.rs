@@ -177,6 +177,13 @@ pub fn tap_space_once() {
     tap_key_once(VK_SPACE, SCAN_SPACE);
 }
 
+/// One tagged Space press held for `down_ms`, long enough for a title that reads keys only every
+/// few frames. Used by [`crate::pad_input`] for the pause map's "Set Destination" (Space in
+/// larp's mouse-and-keyboard controls).
+pub fn tap_space_for(down_ms: u64) {
+    tap_key_for(VK_SPACE, SCAN_SPACE, down_ms);
+}
+
 /// One tagged W tap. The keyboard pad handed over by `boot_engage` keeps a stale "forward" until
 /// it sees a move key held for a frame; tapping forward clears it without a visible step.
 pub fn tap_forward_once() {
