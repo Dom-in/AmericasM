@@ -1816,7 +1816,7 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
     let key = delta.key.as_str();
     (key.starts_with("economy:")
         || key.starts_with("player:economy:")
-        || matches!(key, "cash" | "bank" | "shop:last_purchase"))
+        || matches!(key, "cash" | "bank" | "shop:last_purchase" | "shop:styling_paid"))
     .then_some(owner)
 }
 
@@ -2131,6 +2131,12 @@ struct ClientSlot {
     last_death_life_gen: Option<u32>,
     /// Timestamp of the last authoritative respawn or revive (guards delayed pre-revive `PlayerDied`).
     last_revive_at: Option<Instant>,
+    /// Timestamp of the last server-confirmed lethal PvP hit (suppresses false Godmode kicks from
+    /// in-flight pre-death non-`DEAD` `LocalState` UDP packets during 1-RTT — `SEC-HIGH-03`).
+    last_lethal_hit_at: Option<Instant>,
+    /// One-shot server-tracked Character Creator stage transition state (`SEC-HIGH-01`).
+    creator_stage_entry_allowed: bool,
+    in_character_creator: bool,
     seen_peers: SeenIdBitset,
     seen_vehicles: SeenIdBitset,
     /// Index into the per-tick vehicle table where the next vehicle pass starts: the first
@@ -6243,6 +6249,7 @@ impl Server {
                         client.latest_state.vel = [0.0; 3];
                         client.life_generation = client.life_generation.wrapping_add(1).max(1);
                         client.last_revive_at = Some(now);
+                        client.last_lethal_hit_at = None;
                     }
                     let now_ms = self.elapsed_ms_u32(now);
                     self.lag_comp.record_sample(target_id, now_ms, pos);
@@ -9519,6 +9526,10 @@ impl Server {
         } else {
             f64::INFINITY
         };
+        let creator_stage_entry_allowed = !self
+            .character_store
+            .get(identity_id.as_str())
+            .is_some_and(|r| r.locked);
         self.clients.insert(
             player_id,
             ClientSlot {
@@ -9562,6 +9573,9 @@ impl Server {
                 life_generation: 1,
                 last_death_life_gen: None,
                 last_revive_at: None,
+                last_lethal_hit_at: None,
+                creator_stage_entry_allowed,
+                in_character_creator: false,
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
                 vehicle_cursor: 0,
@@ -9953,18 +9967,40 @@ impl Server {
             .clients
             .get(&client_id)
             .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
-        // The Character Creator moves a player without a finished character to the Creator stage
-        // and back. Accept exactly those moves: onto the stage, or off it.
-        if let Some(c) = self.clients.get(&client_id)
-            && (americasm_proto::on_creator_stage(state.pos)
-                || c.guard
-                    .last_accepted_pos()
-                    .is_some_and(americasm_proto::on_creator_stage))
-            && !self
+        // The Character Creator moves a new (unlocked) player onto the Creator stage and back
+        // ONCE per session (`SEC-HIGH-01`). Repeatable teleports back onto or off the stage are
+        // rejected and snapped back.
+        let target_on_stage = americasm_proto::on_creator_stage(state.pos);
+        let allow_creator_transition = self.clients.get_mut(&client_id).is_some_and(|c| {
+            let locked = self
                 .character_store
                 .get(c.identity_id.as_str())
-                .is_some_and(|r| r.locked)
-        {
+                .is_some_and(|r| r.locked);
+            if locked {
+                c.creator_stage_entry_allowed = false;
+                c.in_character_creator = false;
+                return false;
+            }
+            if target_on_stage {
+                if c.in_character_creator {
+                    true
+                } else if c.creator_stage_entry_allowed {
+                    c.in_character_creator = true;
+                    c.creator_stage_entry_allowed = false;
+                    true
+                } else {
+                    false
+                }
+            } else if c.in_character_creator {
+                // One-shot exit off the creator stage permanently disarms creator grace.
+                c.in_character_creator = false;
+                c.creator_stage_entry_allowed = false;
+                true
+            } else {
+                false
+            }
+        });
+        if allow_creator_transition {
             if let Some(c) = self.clients.get_mut(&client_id) {
                 c.guard.grant_teleport_grace(now + Duration::from_secs(5));
                 c.guard.reset_accepted_pos(state.pos, now);
@@ -10172,33 +10208,29 @@ impl Server {
         // V3 Anti-Cheat v2 live movement envelope validation (default safe Warn/Log mode).
         if self.config.anticheat.enabled {
             let rtt_ms = self.clients.get(&client_id).map_or(0, |c| c.rtt_ms);
-            // Strictly server-authoritative mode & ragdoll state (NEVER trust client seat_idx or DEAD flag!).
-            // A seat change only switches the envelope after SEAT_ENVELOPE_GRACE (ac2-02).
-            // A seat the server tracks, else a vehicle the client reports (a taxi or bus driven
-            // by the game, which the server never tracks): riding one must not be judged as
-            // running. Claiming a vehicle only buys the vehicle envelope, after the seat grace.
-            let claimed_vehicle = (state.veh_model != 0).then(|| {
-                if state.veh_net_id.is_valid() {
-                    state.veh_net_id
-                } else {
-                    NetEntityId(u32::MAX)
-                }
-            });
+            // Strictly server-authoritative mode & ragdoll state (`SEC-CRIT-02`): pass ONLY
+            // server-tracked vehicle seats to `movement_mode_for_seat` (never untrusted
+            // client-claimed `veh_model`/`veh_net_id`!). Only a genuine untracked ambient/AI
+            // passenger (`seat_idx > 0`, `veh_model != 0`, `!veh_net_id.is_valid()`, `veh_pos`
+            // finite & within 8 m of `pos`) receives the bounded `UntrackedPassenger` envelope
+            // (45 m/s horizontal + authoritative `dz/dt` climb validation).
             let tracked_seat = authoritative_seat.map(|(vid, _)| vid);
-            let mut mode = self.anticheat_v2.movement_mode_for_seat(
-                client_id,
-                tracked_seat.or(claimed_vehicle),
-                now,
-            );
-            // Only allow untracked client-claimed vehicles up to the Boat envelope (65 m/s) when
-            // seated as a passenger (`seat_idx > 0`, e.g. AI taxi/bus at ~38 m/s) and not climbing
-            // vertically — blocks on-foot 150 m/s speedhack / vertical fly-hack bypasses (`SEC-P0`).
+            let mut mode = self
+                .anticheat_v2
+                .movement_mode_for_seat(client_id, tracked_seat, now);
+            let untracked_passenger_pos_ok = state.veh_pos.iter().all(|v| v.is_finite()) && {
+                let dx = f64::from(state.veh_pos[0]) - f64::from(state.pos[0]);
+                let dy = f64::from(state.veh_pos[1]) - f64::from(state.pos[1]);
+                let dz = f64::from(state.veh_pos[2]) - f64::from(state.pos[2]);
+                (dx * dx + dy * dy + dz * dz) <= (8.0 * 8.0)
+            };
             if tracked_seat.is_none()
-                && claimed_vehicle.is_some()
                 && state.seat_idx > 0
-                && state.vel[2] <= 6.0
+                && state.veh_model != 0
+                && !state.veh_net_id.is_valid()
+                && untracked_passenger_pos_ok
             {
-                mode = crate::anticheat::MovementMode::Boat;
+                mode = crate::anticheat::MovementMode::UntrackedPassenger;
             }
             let is_ragdoll = self.lag_comp.is_dead(client_id);
             if let Err(finding) = self
@@ -10211,31 +10243,50 @@ impl Server {
                 }
             }
 
-            // Live godmode discrepancy check against server-authoritative damage & reported health/alive state.
+            // Live godmode discrepancy check against server-authoritative damage & reported
+            // health/alive state. Suppress synthetic `200 HP` during the 1500 ms post-lethal RTT
+            // window so in-flight pre-death UDP packets never false-kick an innocent victim
+            // (`SEC-HIGH-03`).
+            let is_client_dead = (state.flags & player_flags::DEAD) != 0;
+            if is_client_dead
+                && let Some(c) = self.clients.get_mut(&client_id)
+            {
+                c.last_lethal_hit_at = None;
+            }
+            let in_lethal_rtt_grace = self.lag_comp.is_dead(client_id)
+                && !is_client_dead
+                && self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.last_lethal_hit_at)
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1_500));
             let observed_hp = match self
                 .state_bags
                 .get(BagTarget::Player(client_id), "player:health")
             {
-                Some(BagValue::Int(h)) => (*h).clamp(0, i64::from(u16::MAX)) as u16,
+                Some(BagValue::Int(h)) => Some((*h).clamp(0, i64::from(u16::MAX)) as u16),
                 Some(BagValue::Float(h)) if h.is_finite() => {
-                    h.round().clamp(0.0, f64::from(u16::MAX)) as u16
+                    Some(h.round().clamp(0.0, f64::from(u16::MAX)) as u16)
                 }
                 _ => {
-                    if self.lag_comp.is_dead(client_id) && (state.flags & player_flags::DEAD) == 0 {
-                        200
-                    } else if (state.flags & player_flags::DEAD) != 0 {
-                        0
+                    if in_lethal_rtt_grace {
+                        None
+                    } else if self.lag_comp.is_dead(client_id) && !is_client_dead {
+                        Some(200)
+                    } else if is_client_dead {
+                        Some(0)
                     } else {
-                        self.lag_comp
-                            .health(client_id)
-                            .round()
-                            .clamp(0.0, f32::from(u16::MAX)) as u16
+                        Some(
+                            self.lag_comp
+                                .health(client_id)
+                                .round()
+                                .clamp(0.0, f32::from(u16::MAX)) as u16,
+                        )
                     }
                 }
             };
-            if let Err(finding) = self
-                .anticheat_v2
-                .report_observed_health(client_id, observed_hp)
+            if let Some(hp) = observed_hp
+                && let Err(finding) = self.anticheat_v2.report_observed_health(client_id, hp)
             {
                 let should_drop = self.record_anticheat_finding(finding, now);
                 if should_drop {
@@ -11630,6 +11681,7 @@ impl Server {
                 if ack.accepted && ack.lethal {
                     if let Some(victim) = self.clients.get_mut(&ack.victim_id) {
                         victim.last_death_life_gen = Some(victim.life_generation);
+                        victim.last_lethal_hit_at = Some(now);
                     }
                     let (victim_pos, victim_name) = self.clients.get(&ack.victim_id).map_or(
                         (ack.hit_pos, format!("Player {}", ack.victim_id.raw())),
@@ -11973,6 +12025,10 @@ impl Server {
                     {
                         self.set_player_routing_bucket(client_id, DEFAULT_ROUTING_BUCKET);
                     }
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.creator_stage_entry_allowed = false;
+                        c.in_character_creator = false;
+                    }
                     // The client now moves the player back from the Creator stage.
                     if let Some(pos) = self
                         .clients
@@ -12008,6 +12064,67 @@ impl Server {
                     self.apply_client_strike_action(client_id, "shop appearance flood", action);
                     return;
                 }
+                let shops_enabled = self
+                    .state_bags
+                    .get(BagTarget::Global, "shops_enabled")
+                    == Some(&BagValue::Bool(true));
+                let expected_prefix = format!(
+                    "{}:{}:",
+                    req.shop_id,
+                    match req.kind {
+                        americasm_proto::ShopKind::Clothing => "clothing",
+                        americasm_proto::ShopKind::Barber => "barber",
+                    }
+                );
+                let authorized_price: Option<i64> = if !shops_enabled {
+                    Some(0)
+                } else {
+                    match self
+                        .state_bags
+                        .get(BagTarget::Player(client_id), "shop:styling_paid")
+                    {
+                        Some(BagValue::Str(token)) => token
+                            .strip_prefix(&expected_prefix)
+                            .and_then(|p| p.parse::<i64>().ok())
+                            .filter(|&p| p >= 0),
+                        _ => None,
+                    }
+                };
+                // Also re-verify live funds against authoritative economy if a positive price was
+                // recorded on the order so transferring cash away mid-window cannot obtain free
+                // styling (`SEC-HIGH-02`).
+                let can_cover_styling = authorized_price.is_some_and(|price| {
+                    if !shops_enabled || price <= 0 {
+                        return true;
+                    }
+                    let cash = self
+                        .economy
+                        .get_money(identity_id.as_str(), "cash")
+                        .unwrap_or(0);
+                    let bank = self
+                        .economy
+                        .get_money(identity_id.as_str(), "bank")
+                        .unwrap_or(0);
+                    if cash >= price || bank >= price {
+                        return true;
+                    }
+                    let bag_cash = match self
+                        .state_bags
+                        .get(BagTarget::Player(client_id), "economy:cash")
+                    {
+                        Some(BagValue::Int(v)) => *v,
+                        _ => 0,
+                    };
+                    let bag_bank = match self
+                        .state_bags
+                        .get(BagTarget::Player(client_id), "economy:bank")
+                    {
+                        Some(BagValue::Int(v)) => *v,
+                        _ => 0,
+                    };
+                    bag_cash >= price || bag_bank >= price
+                });
+                let has_paid_styling = authorized_price.is_some() && can_cover_styling;
                 let res = if !has_state {
                     let existing = self.character_store.get(identity_id.as_str());
                     CharacterResult {
@@ -12016,6 +12133,14 @@ impl Server {
                         appearance: existing.map(|r| r.appearance.clone()),
                         reason: "player position not yet synchronized".to_owned(),
                     }
+                } else if !has_paid_styling {
+                    let existing = self.character_store.get(identity_id.as_str());
+                    CharacterResult {
+                        accepted: false,
+                        locked: existing.is_some_and(|r| r.locked),
+                        appearance: existing.map(|r| r.appearance.clone()),
+                        reason: "styling purchase not paid or authorized".to_owned(),
+                    }
                 } else {
                     self.character_store.apply_shop_appearance(
                         identity_id.as_str(),
@@ -12023,6 +12148,15 @@ impl Server {
                         &req,
                     )
                 };
+                if res.accepted && shops_enabled {
+                    // Single-use token: consume immediately so one purchase cannot be replayed.
+                    let _ = self.state_bags.apply_authoritative(
+                        BagTarget::Player(client_id),
+                        "shop:styling_paid",
+                        BagValue::Null,
+                        false,
+                    );
+                }
                 let reply_pkt = self.clients.get_mut(&client_id).map(|c| {
                     c.reliable
                         .queue_reliable(ReliableMsg::CharacterResult(res.clone()), now)
@@ -13429,6 +13563,7 @@ impl Server {
             client.has_state = true;
             client.life_generation = client.life_generation.wrapping_add(1).max(1);
             client.last_revive_at = Some(now);
+            client.last_lethal_hit_at = None;
         }
         let now_ms = self.elapsed_ms_u32(now);
         self.lag_comp.record_sample(player_id, now_ms, respawn.pos);
@@ -14023,10 +14158,21 @@ impl Server {
             AntiCheatAction::Drop => true,
             AntiCheatAction::Snapback => {
                 if let Some(snap_pos) = finding.snapback_pos {
-                    let heading = self
-                        .clients
-                        .get(&finding.player_id)
-                        .map_or(0.0, |c| c.latest_state.heading);
+                    let heading = if let Some(c) = self.clients.get_mut(&finding.player_id) {
+                        // Sync ClientGuard with anticheat_v2 snapback so obeying the ForceTeleport
+                        // inside < 50 ms never triggers a ClientGuard ping-pong snapback (`SEC-MED-01`).
+                        let rejected_pos = c.latest_state.pos;
+                        c.guard.set_snap_back_target_with_origin(
+                            snap_pos,
+                            Some(rejected_pos),
+                            now,
+                            now + crate::security::SNAP_BACK_WINDOW,
+                        );
+                        c.guard.reset_accepted_pos(snap_pos, now);
+                        c.latest_state.heading
+                    } else {
+                        0.0
+                    };
                     self.anticheat_v2.record_snapback(
                         finding.player_id,
                         snap_pos,
