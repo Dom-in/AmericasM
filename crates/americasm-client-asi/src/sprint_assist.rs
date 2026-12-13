@@ -179,9 +179,14 @@ pub fn tap_space_once() {
 
 /// One tagged Space press held for `down_ms`, long enough for a title that reads keys only every
 /// few frames. Used by [`crate::pad_input`] for the pause map's "Set Destination" (Space in
-/// larp's mouse-and-keyboard controls).
-pub fn tap_space_for(down_ms: u64) {
-    tap_key_for(VK_SPACE, SCAN_SPACE, down_ms);
+/// larp's mouse-and-keyboard controls). Returns `false` without injecting anything if the game
+/// window is not currently in the foreground.
+pub fn tap_space_for(down_ms: u64) -> bool {
+    if !game_foreground() {
+        return false;
+    }
+    tap_key_for(VK_SPACE, SCAN_SPACE, down_ms.clamp(1, 1_000));
+    true
 }
 
 /// One tagged W tap. The keyboard pad handed over by `boot_engage` keeps a stale "forward" until
@@ -257,5 +262,10 @@ mod tests {
         on_real_key_message(false, usize::from(VK_SPACE));
         assert!(!SPACE_HELD.load(Ordering::Acquire));
         assert!(is_injected(INJECTED_TAG) && !is_injected(0));
+    }
+
+    #[test]
+    fn tap_space_for_refuses_when_game_is_not_foreground() {
+        assert!(!tap_space_for(150));
     }
 }

@@ -501,20 +501,27 @@ unsafe fn on_panel(part: usize) {
         return;
     };
     note_focus();
-    if let Some(screen) = unsafe { native::screen() } {
-        // SAFETY: a part of the screen the game is calling, on its UI thread.
-        unsafe {
-            crate::settings_mouse::capture(part, screen, a.row_part_vt, a.counter_part_vt);
-        }
-    }
-    // The binds rows show only their keys, where the counters were.
+    let screen = unsafe { native::screen() };
+    let on_binds = screen.is_some_and(|s| unsafe {
+        native::tab(s + native::MODEL) == tab_ids(binds_page::PAGE).0
+    });
+    // The binds rows show only their keys, where the counters were. Hide them before
+    // `settings_mouse::capture` reads the part tree so hidden counter arrows are never clickable.
     // SAFETY: a part of the screen the game is calling, on its UI thread.
     unsafe {
-        native::on_part(a, part, || {
-            native::screen().is_some_and(|screen| {
-                native::tab(screen + native::MODEL) == tab_ids(binds_page::PAGE).0
-            })
-        });
+        native::on_part(a, part, || on_binds);
+    }
+    if let Some(screen) = screen {
+        // SAFETY: a part of the screen the game is calling, on its UI thread.
+        unsafe {
+            crate::settings_mouse::capture(
+                part,
+                screen,
+                a.row_part_vt,
+                a.counter_part_vt,
+                on_binds,
+            );
+        }
     }
     let Ok(mut q) = CHANGED.try_lock() else {
         return;
