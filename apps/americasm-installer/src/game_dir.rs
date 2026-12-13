@@ -81,7 +81,7 @@ pub fn is_game_dir(dir: &Path) -> bool {
 }
 
 /// Reads a small regular file as UTF-8 (`None` when missing, too large or not text).
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -112,13 +112,21 @@ pub fn inspect_game_dir_file(install_dir: &Path) -> GameDirFile {
 }
 
 /// Reads `paths.gameDir` from the text of VODKA's `launcher-config.json`.
-///
-/// Walks the text once down to the `gameDir` key of the top-level `paths` object. Strings are
-/// stepped over without decoding (an escape this code does not know, in a value it does not
-/// need, must not stop the walk); only the `gameDir` value is decoded, including Unicode
-/// escapes. Anything that is not that shape, or nests deeper than
-/// [`MAX_JSON_DEPTH`], gives `None`.
 pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
+    parse_vodka_field(json, "paths", "gameDir")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Reads `<section>.<key>` from the text of VODKA's `launcher-config.json`: a string decoded, or
+/// the text of any other scalar (`true`, `12`, `null`). `None` when it is missing, or an object or
+/// an array.
+///
+/// Walks the text once down to `key` in the top-level `section` object. Strings are stepped over
+/// without decoding (an escape this code does not know, in a value it does not need, must not
+/// stop the walk); only the value asked for is decoded, including Unicode escapes. Anything that
+/// is not that shape, or nests deeper than [`MAX_JSON_DEPTH`], gives `None`.
+pub fn parse_vodka_field(json: &str, section: &str, field: &str) -> Option<String> {
     let b = json.as_bytes();
     let (mut i, mut depth, mut paths_depth, mut after_paths_key) = (0, 0usize, None, false);
     while i < b.len() {
@@ -136,11 +144,19 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
                     k += 1;
                 }
                 if b.get(k) == Some(&b':') {
-                    if depth == 1 && key == "paths" {
+                    if depth == 1 && key == section {
                         after_paths_key = true;
-                    } else if paths_depth == Some(depth) && key == "gameDir" {
-                        let value = decode_json_string(json[k + 1..].trim_start())?;
-                        return (!value.is_empty()).then(|| PathBuf::from(value));
+                    } else if paths_depth == Some(depth) && key == field {
+                        let rest = json[k + 1..].trim_start();
+                        if rest.starts_with('"') {
+                            return decode_json_string(rest);
+                        }
+                        let end = rest
+                            .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+                            .unwrap_or(rest.len());
+                        let token = &rest[..end];
+                        return (!token.is_empty() && !token.starts_with(['{', '[']))
+                            .then(|| token.to_owned());
                     }
                 }
                 continue;
