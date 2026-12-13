@@ -749,6 +749,13 @@ pub struct ResolvedWorld3dSync {
     pub blip_name_value_make: Option<usize>,
     pub blip_set_name: Option<usize>,
     pub blip_name_drop: Option<usize>,
+    /// Engine objects for replicated world props: fill a creation description (desc, model
+    /// index, entity type), make the object from it (desc), delete one (object, now), and the
+    /// global holding the object pool (entity type 4).
+    pub object_desc_init: Option<usize>,
+    pub object_create_from_desc: Option<usize>,
+    pub object_delete: Option<usize>,
+    pub object_pool: Option<usize>,
     // Group 4.3: Emotes / Anim & Task Dispatch Primitives.
     pub anim_manager: Option<usize>,
     pub anim_dict_lookup: Option<usize>,
@@ -983,6 +990,10 @@ impl ResolvedWorld3dSync {
             blip_name_value_make: get(&["blip_name_value_make"]),
             blip_set_name: get(&["blip_set_name"]),
             blip_name_drop: get(&["blip_name_drop"]),
+            object_desc_init: get(&["object_desc_init"]),
+            object_create_from_desc: get(&["object_create_from_desc"]),
+            object_delete: get(&["object_delete"]),
+            object_pool: get(&["object_pool"]),
             anim_manager: get(&["anim_manager"]),
             anim_dict_lookup: get(&["anim_dict_lookup"]),
             ped_script_task_give: get(&["ped_script_task_give"]),
