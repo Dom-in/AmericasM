@@ -12,8 +12,10 @@ use crate::command_palette::{ACTION_COMMAND_PALETTE, DEFAULT_PALETTE_VK};
 use crate::keybinds::{
     ACTION_CHAT, ACTION_CONSOLE, ACTION_SCOREBOARD, ACTION_VOICE_PTT, KeybindRegistry,
 };
+use crate::notification_center::{ACTION_NOTIFICATION_INBOX, DEFAULT_NOTIFICATION_INBOX_VK};
 use crate::overlay_ui::palette::PaletteOverlayInput;
 use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
+use crate::streamer_mode::{ACTION_STREAMER_MODE, DEFAULT_STREAMER_MODE_VK};
 
 /// Maximum characters accepted from a single `Ctrl+V` clipboard paste.
 pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
@@ -57,6 +59,8 @@ pub const VK_N: u32 = 0x4E;
 pub const VK_T: u32 = 0x54;
 pub const VK_V: u32 = 0x56;
 pub const VK_Z: u32 = 0x5A;
+pub const VK_PGDN: u32 = 0x22;
+pub const VK_F1: u32 = 0x70;
 pub const VK_F3: u32 = 0x72;
 pub const VK_F4: u32 = 0x73;
 pub const VK_F8: u32 = 0x77;
@@ -69,6 +73,8 @@ static BOUND_VK_CHAT: AtomicU32 = AtomicU32::new(VK_T);
 static BOUND_VK_SCOREBOARD: AtomicU32 = AtomicU32::new(VK_Z);
 static BOUND_VK_VOICE_PTT: AtomicU32 = AtomicU32::new(VK_N);
 static BOUND_VK_PALETTE: AtomicU32 = AtomicU32::new(DEFAULT_PALETTE_VK);
+static BOUND_VK_NOTIFICATION_INBOX: AtomicU32 = AtomicU32::new(DEFAULT_NOTIFICATION_INBOX_VK);
+static BOUND_VK_STREAMER_MODE: AtomicU32 = AtomicU32::new(DEFAULT_STREAMER_MODE_VK);
 
 /// Synchronizes lock-free WndProc hotkeys from the persistent [`KeybindRegistry`].
 pub fn sync_bound_vks(registry: &KeybindRegistry) {
@@ -92,6 +98,18 @@ pub fn sync_bound_vks(registry: &KeybindRegistry) {
         registry
             .vk_for_action(ACTION_COMMAND_PALETTE)
             .unwrap_or(DEFAULT_PALETTE_VK),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_NOTIFICATION_INBOX.store(
+        registry
+            .vk_for_action(ACTION_NOTIFICATION_INBOX)
+            .unwrap_or(DEFAULT_NOTIFICATION_INBOX_VK),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_STREAMER_MODE.store(
+        registry
+            .vk_for_action(ACTION_STREAMER_MODE)
+            .unwrap_or(DEFAULT_STREAMER_MODE_VK),
         Ordering::Relaxed,
     );
 }
@@ -467,6 +485,48 @@ where
                     command: None,
                 };
             }
+            // Single-owner F07 Streamer Mode toggle hotkey (default PGDN = 0x22) across all screens.
+            let text_input_focused = ui.console_open
+                || ui.chat_open
+                || ui.palette_state.is_open()
+                || ui.direct_connect_focused
+                || ui.search_focused
+                || ui.creator_open;
+            let streamer_vk = BOUND_VK_STREAMER_MODE.load(Ordering::Relaxed);
+            if !tracker.ctrl_held
+                && !tracker.shift_held
+                && ui.on_streamer_mode_key_with_bound(vk, streamer_vk, text_input_focused)
+            {
+                tracker.swallow_keyup_vk = Some(vk);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            let notif_vk = BOUND_VK_NOTIFICATION_INBOX.load(Ordering::Relaxed);
+            if ui.notification_inbox_ui.open && !ui.console_open {
+                if !tracker.ctrl_held && !tracker.shift_held && vk == notif_vk {
+                    ui.set_notification_inbox_open(false);
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                if ui.on_notification_inbox_key(vk) {
+                    if !ui.notification_inbox_ui.open {
+                        tracker.swallow_keyup_vk = Some(vk);
+                    }
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             let palette_vk = BOUND_VK_PALETTE.load(Ordering::Relaxed);
             if ui.palette_state.is_open() && !ui.console_open {
                 if ui.palette_hotkey.matches_toggle_key(
@@ -583,6 +643,14 @@ where
 
             // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed), respecting `<data-mp>\keybinds.json`.
             if ui.screen == OverlayScreen::InWorld && !nui.game_paused {
+                if !tracker.ctrl_held && !tracker.shift_held && vk == notif_vk {
+                    ui.toggle_notification_inbox();
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
                 if ui.palette_hotkey.matches_toggle_key(
                     vk,
                     tracker.ctrl_held,

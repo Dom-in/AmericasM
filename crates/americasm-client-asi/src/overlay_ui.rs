@@ -92,7 +92,9 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
+pub mod notifications;
 pub mod palette;
+pub mod streamer;
 
 /// Maximum characters stored in Chat input.
 pub const MAX_CHAT_INPUT_LEN: usize = 180;
@@ -904,6 +906,8 @@ pub enum HitAction {
     /// Browser row: the model at this position of `PED_MODELS`.
     CreatorBrowsePick(u16),
     CreatorBrowseFocusSearch,
+    Notification(notifications::NotificationHitAction),
+    Streamer(streamer::StreamerHitAction),
 }
 
 /// High-level action emitted by UI interactions for [`crate::runtime`] to execute.
@@ -1949,6 +1953,10 @@ pub struct StandaloneOverlayUi {
     pub creator_game_characters: bool,
     pub creator_locked_groups: Vec<PedGroup>,
     pub toasts: Vec<(String, Instant)>,
+    pub notification_center: crate::notification_center::NotificationCenter,
+    pub notification_inbox_ui: notifications::NotificationInboxUiState,
+    pub streamer_mode: crate::streamer_mode::StreamerModeController,
+    pub streamer_ui: streamer::StreamerModeUiState,
     pub command_catalog: crate::command_palette::CommandCatalog,
     pub command_permissions: crate::command_palette::PermissionSnapshot,
     pub completion_context: crate::command_palette::CompletionContext,
@@ -2050,6 +2058,10 @@ impl StandaloneOverlayUi {
             creator_game_characters: true,
             creator_locked_groups: Vec::new(),
             toasts: Vec::new(),
+            notification_center: crate::notification_center::NotificationCenter::default(),
+            notification_inbox_ui: notifications::NotificationInboxUiState::new(),
+            streamer_mode: crate::streamer_mode::StreamerModeController::default(),
+            streamer_ui: streamer::StreamerModeUiState::new(),
             command_catalog: crate::command_palette::CommandCatalog::with_builtins(),
             command_permissions: crate::command_palette::PermissionSnapshot::default(),
             completion_context: crate::command_palette::CompletionContext::default(),
@@ -2131,6 +2143,8 @@ impl StandaloneOverlayUi {
             || self.console_open
             || self.creator_open
             || self.palette_state.is_open()
+            || self.notification_inbox_ui.open
+            || self.streamer_ui.panel_open
     }
 
     /// Toggles the F01 Universal Command Palette in-world and pins initial highlighted entry.
@@ -2243,6 +2257,11 @@ impl StandaloneOverlayUi {
         if text.trim().is_empty() {
             return;
         }
+        let now_ms = self.monotonic_ms();
+        let utc_secs = crate::notification_center::current_utc_secs();
+        let busy = self.creator_open || crate::overlay_d3d12::is_game_paused();
+        self.notification_center
+            .push_legacy_toast(&text, busy, now_ms, utc_secs);
         if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
@@ -2696,6 +2715,8 @@ impl StandaloneOverlayUi {
         self.chat_layout = chat::ChatLayout::default();
         self.chat_select_all = false;
         self.toasts.clear();
+        self.notification_center.clear_server_notifications();
+        self.notification_inbox_ui.reset_for_session();
         self.help_text = None;
         self.chat_input.clear();
         self.chat_open = false;
@@ -2966,6 +2987,9 @@ impl StandaloneOverlayUi {
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
     pub fn on_mouse_wheel(&mut self, delta: i32) {
+        if self.on_notification_inbox_wheel(delta) {
+            return;
+        }
         if self.screen == OverlayScreen::InWorld && self.chat_open && !self.console_open {
             let scroll = &mut self.chat_layout.scroll;
             if delta > 0 {
@@ -3315,6 +3339,14 @@ impl StandaloneOverlayUi {
                 ))
             }
             HitAction::CreatorSubmit => self.submit_character_creator(),
+            HitAction::Notification(act) => {
+                self.handle_notification_hit_action(act);
+                None
+            }
+            HitAction::Streamer(act) => {
+                self.handle_streamer_hit_action(act);
+                None
+            }
         }
     }
 
@@ -3988,10 +4020,18 @@ impl StandaloneOverlayUi {
             self.console_select_all = false;
             return None;
         }
+        if self.streamer_ui.panel_open {
+            self.streamer_ui.panel_open = false;
+            return None;
+        }
         match self.screen {
             OverlayScreen::Loading => {
                 self.return_to_browser(Some("Connection cancelled.".to_owned()));
                 Some(OverlayCommand::CancelConnect)
+            }
+            OverlayScreen::InWorld if self.notification_inbox_ui.open => {
+                self.notification_inbox_ui.open = false;
+                None
             }
             OverlayScreen::InWorld if self.chat_open => {
                 self.chat_open = false;
@@ -4053,6 +4093,7 @@ impl StandaloneOverlayUi {
             OverlayScreen::Loading => 2,
             OverlayScreen::InWorld => 3,
         });
+        self.hash_streamer_state(&mut h);
         h.bool(self.console_open);
         if self.console_open {
             h.str(&self.console_input);
@@ -4338,8 +4379,10 @@ impl StandaloneOverlayUi {
                         &self.command_permissions,
                     ));
                 }
-                // Ephemeral HUD overlays (toasts, help text, hitmarker).
+                // Ephemeral HUD overlays (toasts, help text, hitmarker) & F03 Notification Center.
                 let now = Instant::now();
+                let suppress_sensitive = self.should_suppress_sensitive_notifications();
+                self.hash_notification_state(&mut h, self.monotonic_ms(), suppress_sensitive);
                 h.usize(self.toasts.len());
                 // Each entry stores its creation time; hash "still on screen" with the same
                 // lifetimes `render_in_world_hud` uses so an expiry re-rasterizes and the
@@ -4432,16 +4475,18 @@ impl StandaloneOverlayUi {
         } else {
             &hud.connection_status
         };
-        let srv = if hud.server_name.is_empty() {
+        let srv_raw = if hud.server_name.is_empty() {
             "NONE"
         } else {
             &hud.server_name
         };
-        let id_str = if hud.identity_id.is_empty() {
+        let srv = self.display_server_name(srv_raw, &self.loading_endpoint);
+        let id_raw = if hud.identity_id.is_empty() {
             "NONE"
         } else {
             &hud.identity_id
         };
+        let id_str = self.display_personal_id(id_raw);
         let voice_str = if hud.voice_enabled {
             if hud.voice_ptt { "PTT-TX" } else { "READY" }
         } else {
@@ -4459,6 +4504,7 @@ impl StandaloneOverlayUi {
             OverlayScreen::Loading => self.render_loading_screen(canvas),
             OverlayScreen::InWorld => self.render_in_world_hud(canvas, hud),
         }
+        self.render_streamer_mode_overlay(canvas);
         if self.console_open {
             self.render_console_overlay(canvas);
         }
@@ -4505,11 +4551,12 @@ impl StandaloneOverlayUi {
             } else {
                 COL_TEXT_PRIMARY
             };
+            let shown_line = self.display_redacted_text(line);
             canvas.draw_text_clipped(
                 14,
                 log_area_y + (i as i32) * line_h,
                 (w - 28).max(0),
-                line,
+                &shown_line,
                 OverlayFont::Consolas,
                 14,
                 400,
@@ -4991,12 +5038,13 @@ impl StandaloneOverlayUi {
         );
         let caret_on = self.direct_connect_focused
             && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
+        let dc_shown = self.display_direct_connect(&self.direct_connect);
         let dc_display = if self.direct_connect.is_empty() && !self.direct_connect_focused {
             "play.americasm.tech or 127.0.0.1:30120".to_owned()
         } else if caret_on {
-            format!("{}|", self.direct_connect)
+            format!("{dc_shown}|")
         } else {
-            self.direct_connect.clone()
+            dc_shown
         };
         let dc_col = if self.direct_connect.is_empty() && !self.direct_connect_focused {
             COL_TEXT_MUTED
@@ -5386,17 +5434,19 @@ impl StandaloneOverlayUi {
             }
 
             // Bold server name + subtle endpoint subtitle.
-            let display_name = if srv.name.trim().is_empty() {
+            let raw_name = if srv.name.trim().is_empty() {
                 "Unnamed Server"
             } else {
                 &srv.name
             };
+            let display_name = self.display_server_name(raw_name, &srv.endpoint);
+            let display_endpoint = self.display_server_endpoint(&srv.endpoint);
             let name_max_w = (tag_right - (row_rect.x + 54) - 12).max(120);
             canvas.draw_text_clipped(
                 row_rect.x + 54,
                 row_rect.y + (row_h - 34) / 2,
                 name_max_w,
-                display_name,
+                &display_name,
                 OverlayFont::Outfit,
                 15,
                 600,
@@ -5406,7 +5456,7 @@ impl StandaloneOverlayUi {
                 row_rect.x + 54,
                 row_rect.y + (row_h - 34) / 2 + name_th + 2,
                 name_max_w,
-                &srv.endpoint,
+                &display_endpoint,
                 OverlayFont::Consolas,
                 11,
                 400,
@@ -5487,11 +5537,12 @@ impl StandaloneOverlayUi {
                 700,
                 COL_TEXT_CRISP,
             );
+            let card_name = self.display_server_name(&card.server_name, &card.endpoint);
             canvas.draw_text_clipped(
                 cx + 20,
                 cy + 58,
                 cw - 40,
-                &card.server_name,
+                &card_name,
                 OverlayFont::Outfit,
                 18,
                 600,
@@ -5519,11 +5570,12 @@ impl StandaloneOverlayUi {
                     COL_TEXT_MUTED,
                 );
             } else {
+                let card_reason = self.display_redacted_text(&card.reason);
                 canvas.draw_text_clipped(
                     cx + 20,
                     cy + 90,
                     cw - 40,
-                    &card.reason,
+                    &card_reason,
                     OverlayFont::Outfit,
                     14,
                     500,
@@ -5667,10 +5719,12 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
 
-        let display_title = active_theme
+        let raw_title = active_theme
             .filter(|t| !t.title.is_empty())
-            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str())
-            .to_owned();
+            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
+        let display_title = self
+            .display_server_name(raw_title, &self.loading_endpoint)
+            .into_owned();
         canvas.draw_text_clipped(
             cx + 24,
             cy + 40,
@@ -5736,11 +5790,12 @@ impl StandaloneOverlayUi {
         // What is happening right now, so a long step never looks stuck.
         let (line1, line2) = self.loading_detail_lines();
         if let Some((text, col)) = line1 {
+            let shown = self.display_redacted_text(&text);
             canvas.draw_text_clipped(
                 cx + 24,
                 bar_y + 17,
                 (card_w - 48).max(0),
-                &text,
+                &shown,
                 OverlayFont::Outfit,
                 14,
                 600,
@@ -5748,11 +5803,12 @@ impl StandaloneOverlayUi {
             );
         }
         if let Some((text, col)) = line2 {
+            let shown = self.display_redacted_text(&text);
             canvas.draw_text_clipped(
                 cx + 24,
                 bar_y + 38,
                 (card_w - 48).max(0),
-                &text,
+                &shown,
                 OverlayFont::Consolas,
                 12,
                 400,
@@ -6230,7 +6286,11 @@ impl StandaloneOverlayUi {
         let mut banner_y = 74;
         let mut toast_y = (h - 110).max(100);
 
-        for cmd in commands {
+        for raw_cmd in commands {
+            let Some(cmd_owned) = self.streamer_mode.redact_fallback_command(raw_cmd) else {
+                continue;
+            };
+            let cmd = &cmd_owned;
             match cmd {
                 FallbackRenderCommand::DrawBanner(banner) => {
                     let bw = 380.min((w - 40).max(200));
@@ -6526,13 +6586,14 @@ impl StandaloneOverlayUi {
         // be painted across the character: leave them out until the Creator closes. The same
         // goes for the game's pause menu, which covers the world they belong to.
         if !self.creator_open && !crate::overlay_d3d12::is_game_paused() {
-            render_world_3d_overlay(canvas, hud);
+            render_world_3d_overlay_with_privacy(canvas, hud, Some(&self.streamer_mode));
         }
 
         // 0a. The pause map's cursor rests on the player's own arrow: show their name beside it,
         // the way other players' names show over their heads.
         if hud.map_self_hover {
-            render_map_self_label(canvas, &hud.local_nickname, self.cursor_x, self.cursor_y);
+            let self_name = self.display_local_name(&hud.local_nickname);
+            render_map_self_label(canvas, &self_name, self.cursor_x, self.cursor_y);
         }
 
         // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
@@ -6722,9 +6783,10 @@ impl StandaloneOverlayUi {
             let sy = (h - sh) / 2;
             canvas.fill_rect(sx, sy, sw, sh, COL_BG_SURFACE);
             canvas.stroke_rect(sx, sy, sw, sh, 1, COL_BORDER);
+            let sb_server = self.display_server_name(&hud.server_name, &self.loading_endpoint);
             let header = format!(
                 "{}   ({}/{})   {} ms",
-                hud.server_name, hud.player_count, hud.max_players, hud.rtt_ms
+                sb_server, hud.player_count, hud.max_players, hud.rtt_ms
             );
             canvas.draw_text_clipped(
                 sx + 16,
@@ -6737,11 +6799,12 @@ impl StandaloneOverlayUi {
                 COL_TEXT_PRIMARY,
             );
             canvas.fill_rect(sx, sy + 44, sw, 1, COL_BORDER);
+            let local_label = self.display_local_name(&hud.local_nickname);
             canvas.draw_text_clipped(
                 sx + 16,
                 sy + 52,
                 sw - 32,
-                &format!("Local: {}", hud.local_nickname),
+                &format!("Local: {local_label}"),
                 OverlayFont::SegoeUi,
                 15,
                 600,
@@ -6752,11 +6815,12 @@ impl StandaloneOverlayUi {
                 if i % 2 == 1 {
                     canvas.fill_rect(sx + 8, ry - 2, sw - 16, 24, COL_BG_ROW_ALT);
                 }
+                let shown_nick = self.display_player_name(nick);
                 canvas.draw_text_clipped(
                     sx + 16,
                     ry + 2,
                     sw - 32,
-                    &format!("#{pid}  {nick}"),
+                    &format!("#{pid}  {shown_nick}"),
                     OverlayFont::SegoeUi,
                     15,
                     400,
@@ -6764,9 +6828,17 @@ impl StandaloneOverlayUi {
                 );
             }
         }
-        // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
+        // 5. Client Lua Toasts (`ShowNotification`) & F03 Notification Center inbox/toasts.
         let now = Instant::now();
-        self.render_toasts(canvas, paused, chat_bottom);
+        let now_ms = self.monotonic_ms();
+        let suppress_sensitive = self.should_suppress_sensitive_notifications();
+        self.render_notification_hud(canvas, paused, chat_bottom, now_ms, suppress_sensitive);
+        if self.notification_center.is_empty() {
+            self.render_toasts(canvas, paused, chat_bottom);
+        } else {
+            self.toasts
+                .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
+        }
 
         // 5b. F01 Universal Command Palette modal (suppressed while paused or in Creator).
         if self.palette_state.is_open() && !paused && !self.creator_open {
@@ -7945,6 +8017,43 @@ impl FnvHasher64 {
                 self.u32(u32::from(i));
             }
             Some(HitAction::CreatorBrowseFocusSearch) => self.u8(32),
+            Some(HitAction::Notification(act)) => {
+                self.u8(33);
+                match act {
+                    notifications::NotificationHitAction::ToggleInbox => self.u8(1),
+                    notifications::NotificationHitAction::CloseInbox => self.u8(2),
+                    notifications::NotificationHitAction::MarkAllRead => self.u8(3),
+                    notifications::NotificationHitAction::ClearInbox => self.u8(10),
+                    notifications::NotificationHitAction::SelectTab(t) => {
+                        self.u8(4);
+                        self.u8(t as u8);
+                    }
+                    notifications::NotificationHitAction::SelectEntry(id) => {
+                        self.u8(5);
+                        self.u64(id);
+                    }
+                    notifications::NotificationHitAction::ToggleEntryRead(id) => {
+                        self.u8(6);
+                        self.u64(id);
+                    }
+                    notifications::NotificationHitAction::DismissEntry(id) => {
+                        self.u8(7);
+                        self.u64(id);
+                    }
+                    notifications::NotificationHitAction::CycleResourceModeByIndex(i) => {
+                        self.u8(8);
+                        self.usize(i);
+                    }
+                    notifications::NotificationHitAction::CycleEntryResourceMode(id) => {
+                        self.u8(9);
+                        self.u64(id);
+                    }
+                }
+            }
+            Some(HitAction::Streamer(act)) => {
+                self.u8(34);
+                self.u8(act as u8);
+            }
         }
     }
 
@@ -9212,6 +9321,14 @@ pub fn render_map_self_label(canvas: &mut OverlayCanvas, name: &str, x: i32, y: 
 }
 
 pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+    render_world_3d_overlay_with_privacy(canvas, hud, None);
+}
+
+pub fn render_world_3d_overlay_with_privacy(
+    canvas: &mut OverlayCanvas,
+    hud: &InWorldHudSnapshot,
+    streamer: Option<&crate::streamer_mode::StreamerModeController>,
+) {
     let vp_w = canvas.width as f32;
     let vp_h = canvas.height as f32;
 
@@ -9343,7 +9460,11 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
         }
         projected_tags.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (_, sx, sy, tag) in projected_tags {
-            let label = format!("{} (#{})", tag.name, tag.player_id);
+            let shown_name = match streamer {
+                Some(s) => s.display_player_name(&tag.name),
+                None => std::borrow::Cow::Borrowed(tag.name.as_str()),
+            };
+            let label = format!("{shown_name} (#{})", tag.player_id);
             let (tw, th) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
             let voice_extra = if tag.speaking { 18 } else { 0 };
             let downed_extra = if tag.downed { 64 } else { 0 };

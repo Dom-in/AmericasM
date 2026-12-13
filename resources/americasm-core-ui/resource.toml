@@ -10,7 +10,7 @@ dependencies = []
 nui = true
 
 [scripts]
-client = ["client/nui_bridge.lua"]
+client = ["client/nui_bridge.lua", "client/palette.lua", "client/notifications.lua"]
 
 [nui]
 page = "ui/index.html"

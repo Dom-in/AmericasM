@@ -642,6 +642,62 @@ pub fn push_toast(text: String) {
     }
 }
 
+/// Applies a validated F03 Notification Center scripting command to the overlay UI.
+pub fn apply_notification_command(cmd: crate::notification_center::ScriptNotificationCommand) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        let now_ms = st.ui.monotonic_ms();
+        let utc = crate::notification_center::current_utc_secs();
+        match st.ui.notification_center.apply_script_command(cmd, now_ms, utc) {
+            crate::notification_center::ScriptCommandResult::InboxOpen(open) => {
+                st.ui.set_notification_inbox_open(open);
+            }
+            crate::notification_center::ScriptCommandResult::ToggleInbox => {
+                st.ui.toggle_notification_inbox();
+            }
+            _ => {}
+        }
+        sync_overlay_ui_flags(&st.ui);
+    }
+}
+
+/// Applies a validated F07 Streamer Mode scripting command to the overlay UI.
+pub fn apply_streamer_command(cmd: crate::streamer_mode::StreamerScriptCommand) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.streamer_mode.apply_script_command(cmd);
+        if !st.ui.streamer_mode.is_enabled() {
+            st.ui.streamer_ui.panel_open = false;
+        }
+        sync_overlay_ui_flags(&st.ui);
+    }
+}
+
+/// Registers a resource's `[nui].privacy` class with the single-owner F07 Streamer Mode controller.
+pub fn register_nui_resource_privacy(
+    resource: &str,
+    class: americasm_resources::manifest::NuiPrivacyClass,
+) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui
+            .streamer_mode
+            .register_nui_resource_privacy(resource, class);
+    }
+}
+
+/// Returns `true` if F07 Streamer Mode is currently active.
+pub fn is_streamer_mode_enabled() -> bool {
+    overlay_state_lock()
+        .try_lock()
+        .is_ok_and(|st| st.ui.streamer_mode.is_enabled())
+}
+
+/// Returns `true` if `resource`'s normal WebView2/NUI frame should be hidden under active
+/// F07 Streamer Mode (hiding `Sensitive` and, by default, `Unclassified` NUI frames).
+pub fn should_hide_nui_resource(resource: &str) -> bool {
+    overlay_state_lock()
+        .try_lock()
+        .is_ok_and(|st| st.ui.streamer_mode.should_hide_nui_resource(resource))
+}
+
 /// Updates the client Lua `ShowHelpText` prompt on the in-world HUD.
 pub fn set_help_text(text: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
