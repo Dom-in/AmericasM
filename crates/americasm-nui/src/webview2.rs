@@ -3507,7 +3507,7 @@ impl BoundedNuiCommandQueue {
         Some(cmd)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     fn push_front_unchecked(&mut self, cmd: NuiHostCmd) {
         self.queued_bytes = self.queued_bytes.saturating_add(estimate_host_cmd_bytes(&cmd));
         self.items.push_front(cmd);
