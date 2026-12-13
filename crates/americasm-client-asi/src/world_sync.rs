@@ -5124,8 +5124,10 @@ impl StandaloneWorldSync {
                 engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, local_ped, Some(local_handle))
             };
         let local_tasks = unsafe { read_ped_task_tree_vtables(base, ext, local_handle) };
-        let bag_locked = state_bags.get(BagTarget::Entity(vid), "veh:locked")
-            == Some(&BagValue::Bool(true));
+        let bag_locked = match state_bags.get(BagTarget::Entity(vid), "veh:locked") {
+            Some(BagValue::Bool(locked)) => Some(*locked),
+            _ => None,
+        };
 
         let world_gate = PassengerRedirectWorldGate {
             creator_lit: self.env.creator_lit,
@@ -5162,8 +5164,7 @@ impl StandaloneWorldSync {
         };
 
         // Gate 8: warp into verified free passenger seat, fence entities, and arm cooldown only
-        // when `comp47` confirms entry (so a silently refused seat-2 warp on a 2-seater does not
-        // spuriously arm the 1200 ms cooldown).
+        // when both the vehicle component and fresh seat table confirm the requested place.
         let ok = unsafe {
             engine_warp_ped_into_vehicle_seat(base, cv, local_ped, veh_ptr, target_seat)
         };
@@ -5171,7 +5172,14 @@ impl StandaloneWorldSync {
         if ok {
             self.note_local_seat_warp(local_ped, veh_ptr, now);
             let after = read_ped_seat_state(base, ext, local_ped, local_handle);
-            entered = passenger_redirect_entered_vehicle(after, veh_ptr);
+            if passenger_redirect_entered_vehicle(after, veh_ptr)
+                && self.vehicles.get(&vid).is_some_and(|rv| {
+                    rv.veh_ptr == veh_ptr && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
+                })
+            {
+                let entries = unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) };
+                entered = candidate.confirmed_entry(after, target_seat, entries.as_ref());
+            }
             if entered {
                 self.passenger_redirect.record_redirect(veh_ptr, now);
             }

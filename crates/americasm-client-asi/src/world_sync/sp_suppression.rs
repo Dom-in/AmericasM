@@ -330,7 +330,7 @@ pub(crate) struct PassengerRedirectCandidate<'a> {
     pub vid: NetEntityId,
     pub veh_ptr: usize,
     pub veh_flags: u16,
-    pub bag_locked: bool,
+    pub bag_locked: Option<bool>,
     pub seats: &'a [u32; VEH_SEAT_COUNT],
     pub driver_entry: Option<i8>,
     pub remote_players: &'a [(PlayerId, PlayerState)],
@@ -338,6 +338,25 @@ pub(crate) struct PassengerRedirectCandidate<'a> {
     pub local_tasks: Option<&'a [Option<usize>; TASK_TREE_SLOT_COUNT]>,
     pub dead_or_downed: bool,
     pub is_aiming: bool,
+}
+
+impl PassengerRedirectCandidate<'_> {
+    pub(crate) fn confirmed_entry(
+        &self,
+        after: PedSeatState,
+        requested: i8,
+        entries: Option<&[u32; VEH_SEAT_COUNT]>,
+    ) -> bool {
+        let (Some(entries), Some(driver)) = (entries, self.driver_entry) else {
+            return false;
+        };
+        passenger_redirect_entered_vehicle(after, self.veh_ptr)
+            && (1..=PASSENGER_REDIRECT_MAX_SEAT).contains(&requested)
+            && seat_of_handle(entries, self.driver_handle) == Some(driver)
+            && seat_of_handle(entries, self.local_handle).is_some_and(|idx| {
+                super::vehicle_seats::observed_seat_number(idx, driver) == requested
+            })
+    }
 }
 
 /// Pure 8-gate policy planner for redirecting an ordinary on-foot `comp46+0xda0` carjack rising
@@ -393,8 +412,9 @@ pub(crate) fn plan_passenger_redirect(
         }
     }
     select_passenger_redirect_seat(
-        cand.veh_flags,
-        cand.bag_locked,
+        // Resolve the authoritative lock once, exactly as the native visuals do.
+        effective_vehicle_visual_flags(cand.veh_flags, cand.bag_locked),
+        false,
         cand.seats,
         cand.driver_entry,
         cand.driver_handle,
@@ -1410,7 +1430,7 @@ mod tests {
             vid,
             veh_ptr: VEH,
             veh_flags: 0,
-            bag_locked: false,
+            bag_locked: None,
             seats: &seats,
             driver_entry: Some(2),
             remote_players: &remote_players,
@@ -1425,6 +1445,33 @@ mod tests {
             plan_passenger_redirect(&redirect, &fence, world, &base_cand, t0),
             Some(1)
         );
+
+        // An authoritative unlock must clear a stale locked visual or snapshot bit.
+        assert_eq!(
+            plan_passenger_redirect(
+                &redirect,
+                &fence,
+                world,
+                &PassengerRedirectCandidate {
+                    veh_flags: vehicle_flags::LOCKED,
+                    bag_locked: Some(false),
+                    ..base_cand
+                },
+                t0
+            ),
+            Some(1)
+        );
+
+        // Entering a different seat in the right car cannot arm the success cooldown.
+        let after = PedSeatState::InVehicle { veh: VEH, comp: 0x1000 };
+        let mut landed = seats;
+        landed[3] = seat_entry_of_handle(local_h);
+        assert!(base_cand.confirmed_entry(after, 1, Some(&landed)));
+        assert!(!base_cand.confirmed_entry(after, 2, Some(&landed)));
+        assert!(!base_cand.confirmed_entry(after, 1, None));
+        assert!(!base_cand.confirmed_entry(after, 1, Some(&seats)));
+        landed[2] = HANDLE_INDEX_MASK;
+        assert!(!base_cand.confirmed_entry(after, 1, Some(&landed)));
 
         // Front passenger occupied (raw slot 3 = driver_slot + 1) -> skips to rear seat 2.
         let mut seats_front_taken = seats;
@@ -1515,7 +1562,7 @@ mod tests {
                 &fence,
                 world,
                 &PassengerRedirectCandidate {
-                    bag_locked: true,
+                    bag_locked: Some(true),
                     ..base_cand
                 },
                 t0
