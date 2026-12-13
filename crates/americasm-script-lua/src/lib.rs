@@ -327,6 +327,11 @@ struct BridgeState {
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
+    presentation_bridge: Option<Arc<dyn americasm_scripting::PresentationBridge>>,
+    player_block_query: Option<Arc<dyn americasm_scripting::PlayerBlockQueryBridge>>,
+    instance_env_ops: Vec<(Arc<str>, americasm_scripting::instance_world_api::InstanceEnvOp)>,
+    instance_var_ops: Vec<(Arc<str>, americasm_scripting::instance_world_api::InstanceVarOp)>,
+    instance_vars_cache: BTreeMap<(u32, String), BagValue>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
@@ -398,6 +403,11 @@ impl Default for BridgeState {
             http_bridge: None,
             economy_bridge: None,
             persistent_task_bridge: None,
+            presentation_bridge: None,
+            player_block_query: None,
+            instance_env_ops: Vec::new(),
+            instance_var_ops: Vec::new(),
+            instance_vars_cache: BTreeMap::new(),
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             screen_effects: None,
@@ -519,6 +529,12 @@ impl BridgeState {
         }
         if let Some(tasks) = host.persistent_task_bridge() {
             self.persistent_task_bridge = Some(tasks);
+        }
+        if let Some(pres) = host.presentation_bridge() {
+            self.presentation_bridge = Some(pres);
+        }
+        if let Some(pb) = host.player_block_query() {
+            self.player_block_query = Some(pb);
         }
         self.next_blip_id = self.next_blip_id.max(host.next_blip_id_hint().max(1));
         self.next_marker_id = self
@@ -713,6 +729,8 @@ impl BridgeState {
             && self.client_world_ops.is_empty()
             && self.hud_notices.is_empty()
             && self.routing_bucket_ops.is_empty()
+            && self.instance_env_ops.is_empty()
+            && self.instance_var_ops.is_empty()
             && self.world_ops.is_empty()
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
@@ -837,6 +855,12 @@ impl BridgeState {
                     host.set_entity_routing_bucket(&res, nid, bucket)?;
                 }
             }
+        }
+        for (res, op) in self.instance_env_ops.drain(..) {
+            let _ = host.push_instance_env_op(&res, op)?;
+        }
+        for (res, op) in self.instance_var_ops.drain(..) {
+            let _ = host.push_instance_var_op(&res, op)?;
         }
         for (res, op) in self.world_ops.drain(..) {
             match op {
@@ -2205,6 +2229,498 @@ impl LuaScriptRuntime {
                             .map(americasm_scripting::JobInspectionView::to_script_value)
                             .collect();
                         script_to_lua_value(lua, &ScriptValue::Array(arr))
+                    })?,
+                )?;
+            }
+
+            // F09: Per-instance environment overrides (SetInstanceWeather/Time/Clock/Scale/Reset/Destroy).
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceWeather",
+                    lua.create_function(
+                        move |_, (bucket, weather, transition_secs): (u32, String, Option<f32>)| {
+                            wd.check_budget()?;
+                            let hash = americasm_proto::instance_state::canonical_weather_hash(&weather)
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(format!("unknown weather '{weather}'"))
+                                })?;
+                            let secs = transition_secs.unwrap_or(0.0).clamp(0.0, 3600.0);
+                            let mut g = br.lock_recover();
+                            if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                                g.instance_env_ops.push((
+                                    Arc::clone(&res),
+                                    americasm_scripting::instance_world_api::InstanceEnvOp::SetWeather {
+                                        bucket,
+                                        weather_hash: hash,
+                                        transition_secs: secs,
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceWeather",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearWeather { bucket },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceTime",
+                    lua.create_function(
+                        move |_, (bucket, hour, minute, second): (u32, u8, u8, Option<u8>)| {
+                            wd.check_budget()?;
+                            if hour > 23 || minute > 59 || second.unwrap_or(0) > 59 {
+                                return Err(mlua::Error::RuntimeError(
+                                    "invalid time (expected 0..23, 0..59, 0..59)".to_owned(),
+                                ));
+                            }
+                            let mut g = br.lock_recover();
+                            if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                                g.instance_env_ops.push((
+                                    Arc::clone(&res),
+                                    americasm_scripting::instance_world_api::InstanceEnvOp::SetTime {
+                                        bucket,
+                                        hour,
+                                        minute,
+                                        second: second.unwrap_or(0),
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceTime",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearTime { bucket },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceClockFrozen",
+                    lua.create_function(move |_, (bucket, frozen): (u32, bool)| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::SetFreezeClock {
+                                    bucket,
+                                    frozen,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceClockFrozen",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearFreezeClock {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceTimeScale",
+                    lua.create_function(move |_, (bucket, scale): (u32, f32)| {
+                        wd.check_budget()?;
+                        if !scale.is_finite() || !(0.0..=60.0).contains(&scale) {
+                            return Err(mlua::Error::RuntimeError(
+                                "time scale must be finite in 0.0..=60.0".to_owned(),
+                            ));
+                        }
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::SetTimeScale {
+                                    bucket,
+                                    scale,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ResetInstanceEnvironment",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ResetEnvironment {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "DestroyInstance",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        if g.instance_env_ops.len() < MAX_PENDING_OPS {
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::DestroyInstance {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+
+            // F10: Per-instance shared variables (GetInstanceVar/SetInstanceVar/RemoveInstanceVar/ClearInstanceVars).
+            {
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "GetInstanceVar",
+                    lua.create_function(move |lua, (bucket, key): (u32, String)| {
+                        wd.check_budget()?;
+                        let val = br
+                            .lock_recover()
+                            .instance_vars_cache
+                            .get(&(bucket, key))
+                            .cloned();
+                        match val {
+                            Some(v) => bag_to_lua_value(lua, &v),
+                            None => Ok(Value::Nil),
+                        }
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstanceVar",
+                    lua.create_function(move |_, (bucket, key, val): (u32, String, Value)| {
+                        wd.check_budget()?;
+                        let bv = lua_to_bag_value(val)?;
+                        let mut g = br.lock_recover();
+                        if matches!(bv, BagValue::Null) {
+                            g.instance_vars_cache.remove(&(bucket, key.clone()));
+                        } else {
+                            g.instance_vars_cache
+                                .insert((bucket, key.clone()), bv.clone());
+                        }
+                        if g.instance_var_ops.len() < MAX_PENDING_OPS {
+                            g.instance_var_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceVarOp::Set {
+                                    bucket,
+                                    key,
+                                    value: bv,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "RemoveInstanceVar",
+                    lua.create_function(move |_, (bucket, key): (u32, String)| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        g.instance_vars_cache.remove(&(bucket, key.clone()));
+                        if g.instance_var_ops.len() < MAX_PENDING_OPS {
+                            g.instance_var_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceVarOp::Remove {
+                                    bucket,
+                                    key,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ClearInstanceVars",
+                    lua.create_function(move |_, bucket: u32| {
+                        wd.check_budget()?;
+                        let mut g = br.lock_recover();
+                        g.instance_vars_cache.retain(|(b, _), _| *b != bucket);
+                        if g.instance_var_ops.len() < MAX_PENDING_OPS {
+                            g.instance_var_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceVarOp::ClearBucket {
+                                    bucket,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+
+            // F11: Synchronized Presentation Events (Schedule/Pause/Resume/Seek/Cancel).
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SchedulePresentationEvent",
+                    lua.create_function(
+                        move |_,
+                              (cue_id, duration_ms, start_delay_ms, bucket): (
+                            String,
+                            u32,
+                            Option<u64>,
+                            Option<u32>,
+                        )| {
+                            wd.check_budget()?;
+                            let pbridge = br
+                                .lock_recover()
+                                .presentation_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "presentation bridge unavailable".to_owned(),
+                                    )
+                                })?;
+                            let target = match bucket {
+                                Some(b) => americasm_scripting::ScriptPresentationTarget::Bucket(b),
+                                None => americasm_scripting::ScriptPresentationTarget::All,
+                            };
+                            let id = pbridge
+                                .schedule_presentation(
+                                    &res,
+                                    start_delay_ms.unwrap_or(0),
+                                    duration_ms,
+                                    americasm_proto::PresentationKind::CinematicCue {
+                                        cue_tag: cue_id,
+                                        metadata: Vec::new(),
+                                    },
+                                    americasm_proto::LateArrivalPolicy::SeekToLive,
+                                    target,
+                                )
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            Ok(id)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "PausePresentationEvent",
+                    lua.create_function(move |_, event_id: u64| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .pause_presentation(&res, event_id)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "ResumePresentationEvent",
+                    lua.create_function(move |_, (event_id, start_delay_ms): (u64, Option<u64>)| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .resume_presentation(&res, event_id, start_delay_ms.unwrap_or(0))
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SeekPresentationEvent",
+                    lua.create_function(move |_, (event_id, target_media_ms): (u64, u32)| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .seek_presentation(&res, event_id, target_media_ms)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "CancelPresentationEvent",
+                    lua.create_function(move |_, event_id: u64| {
+                        wd.check_budget()?;
+                        let pbridge = br
+                            .lock_recover()
+                            .presentation_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "presentation bridge unavailable".to_owned(),
+                                )
+                            })?;
+                        pbridge
+                            .cancel_presentation(&res, event_id)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+
+            // F06: Read-only player-blocking query helpers.
+            {
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "IsPlayerVoiceBlocked",
+                    lua.create_function(move |_, (listener, speaker): (u16, u16)| {
+                        wd.check_budget()?;
+                        let blocked = br
+                            .lock_recover()
+                            .player_block_query
+                            .as_ref()
+                            .is_some_and(|q| q.is_voice_blocked(PlayerId(listener), PlayerId(speaker)));
+                        Ok(blocked)
+                    })?,
+                )?;
+            }
+            {
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "IsPlayerTextBlocked",
+                    lua.create_function(move |_, (listener, sender): (u16, u16)| {
+                        wd.check_budget()?;
+                        let blocked = br
+                            .lock_recover()
+                            .player_block_query
+                            .as_ref()
+                            .is_some_and(|q| {
+                                q.is_text_blocked(
+                                    PlayerId(listener),
+                                    americasm_proto::MessageOrigin::Player(PlayerId(sender)),
+                                )
+                            });
+                        Ok(blocked)
                     })?,
                 )?;
             }
