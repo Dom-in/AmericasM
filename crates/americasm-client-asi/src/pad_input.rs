@@ -212,6 +212,29 @@ static CLICK_VERDICT: AtomicU8 = AtomicU8::new(VERDICT_PENDING);
 const VERDICT_PENDING: u8 = 0;
 const VERDICT_PRESS: u8 = 1;
 const VERDICT_SKIP: u8 = 2;
+/// Maximum time (ms) the pad thread defers a map click press while waiting for `probe_click` on
+/// the script-tick thread to check whether the reticle hovers the current destination (`M3-PR41-02`).
+pub const VERDICT_WAIT_CAP_MS: u64 = 150;
+/// How long a deferred A press is held (ms) once `CLICK_VERDICT` resolves.
+const DEFERRED_A_HOLD_MS: u64 = 80;
+
+/// Decision for a map waypoint press while `CLICK_VERDICT` is resolved on the script-tick thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictDecision {
+    Wait,
+    Press,
+    Skip,
+}
+
+/// Decides whether to wait for `probe_click`, press, or skip given `verdict` and `waited_ms`.
+pub fn resolve_verdict_wait(verdict: u8, waited_ms: u64) -> VerdictDecision {
+    match verdict {
+        VERDICT_SKIP => VerdictDecision::Skip,
+        VERDICT_PRESS => VerdictDecision::Press,
+        _ if waited_ms >= VERDICT_WAIT_CAP_MS => VerdictDecision::Press,
+        _ => VerdictDecision::Wait,
+    }
+}
 /// The destination blip a click last set (its handle), 0 when none is known.
 static DEST_HANDLE: AtomicU32 = AtomicU32::new(0);
 /// [`DestMode`] as set at install.
@@ -399,6 +422,10 @@ struct MouseState {
     settings_was_up: bool,
     /// Generation of the most recent `Event::Click` on the pause map.
     click_gen: u64,
+    /// Deferred waypoint `(click_gen, ready_at_ms)` waiting for `CLICK_VERDICT` on tick hitches.
+    pending_waypoint: Option<(u64, u64)>,
+    /// End timestamp (ms) for a deferred A press once `CLICK_VERDICT` resolved to `Press`.
+    deferred_a_until: Option<u64>,
     /// The current click's A is not pressed (see [`Event::Waypoint`] handling).
     suppress_a: bool,
 }
@@ -663,6 +690,8 @@ fn map_step(
         m.map_was_open = open;
         if !open {
             m.suppress_a = false;
+            m.pending_waypoint = None;
+            m.deferred_a_until = None;
             CLICKED.store(false, Ordering::Release);
             CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
         }
@@ -672,12 +701,34 @@ fn map_step(
     let mut out = m
         .map
         .step(open, sample, dt, (aspect / 2.0, 0.5), &mut events);
+    let fire_waypoint = |m: &mut MouseState, now: u64, deferred: bool| -> String {
+        if dest_mode() == DestMode::SpaceOnly {
+            m.suppress_a = true;
+            if crate::sprint_assist::tap_space_for(DEST_SPACE_MS) {
+                CLICK_SPACE_AT.store(now, Ordering::Release);
+                CLICK_SPACE_GEN.store(m.click_gen, Ordering::Release);
+                "set destination: Space tapped (AMERICASM_MAP_SPACE=1)".into()
+            } else {
+                "set destination: Space skipped (game window not foreground)".into()
+            }
+        } else {
+            m.suppress_a = false;
+            if deferred {
+                m.deferred_a_until = Some(now.saturating_add(DEFERRED_A_HOLD_MS));
+            }
+            CLICK_A_AT.store(now, Ordering::Release);
+            CLICK_A_GEN.store(m.click_gen, Ordering::Release);
+            "set destination: A pressed".into()
+        }
+    };
     for e in events.drain(..) {
         note(match e {
             Event::DragStart => format!("drag from {:.3} {:.3}", sample.x, sample.y),
             Event::DragEnd => format!("drag ended at {:.3} {:.3}", sample.x, sample.y),
             Event::Click(x, y) => {
                 m.suppress_a = false;
+                m.pending_waypoint = None;
+                m.deferred_a_until = None;
                 let click_gen = CLICK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 m.click_gen = click_gen;
                 CLICK_AT.store(now_ms(), Ordering::Release);
@@ -691,31 +742,60 @@ fn map_step(
             }
             Event::Waypoint => {
                 let now = now_ms();
-                if CLICK_VERDICT.load(Ordering::Acquire) == VERDICT_SKIP {
-                    // Pressing again would take the destination away.
-                    m.suppress_a = true;
-                    "set destination: the reticle is on the current destination, nothing pressed"
-                        .into()
-                } else if dest_mode() == DestMode::SpaceOnly {
-                    m.suppress_a = true;
-                    if crate::sprint_assist::tap_space_for(DEST_SPACE_MS) {
-                        CLICK_SPACE_AT.store(now, Ordering::Release);
-                        CLICK_SPACE_GEN.store(m.click_gen, Ordering::Release);
-                        "set destination: Space tapped (AMERICASM_MAP_SPACE=1)".into()
-                    } else {
-                        "set destination: Space skipped (game window not foreground)".into()
+                match resolve_verdict_wait(CLICK_VERDICT.load(Ordering::Acquire), 0) {
+                    VerdictDecision::Skip => {
+                        // Pressing again would take the destination away.
+                        m.suppress_a = true;
+                        "set destination: the reticle is on the current destination, nothing pressed"
+                            .into()
                     }
-                } else {
-                    CLICK_A_AT.store(now, Ordering::Release);
-                    CLICK_A_GEN.store(m.click_gen, Ordering::Release);
-                    "set destination: A pressed".into()
+                    VerdictDecision::Wait => {
+                        // Script tick has not evaluated `on_dest` yet: defer up to VERDICT_WAIT_CAP_MS.
+                        m.suppress_a = true;
+                        m.pending_waypoint = Some((m.click_gen, now));
+                        "set destination: waiting for tick verdict".into()
+                    }
+                    VerdictDecision::Press => fire_waypoint(m, now, false),
                 }
             }
             Event::Zoom(n) => format!("wheel {n:+}"),
             Event::Centre => "middle button: centre on the player".into(),
         });
     }
+    if open
+        && let Some((click_gen, since)) = m.pending_waypoint
+        && click_gen == m.click_gen
+    {
+        let now = now_ms();
+        match resolve_verdict_wait(
+            CLICK_VERDICT.load(Ordering::Acquire),
+            now.saturating_sub(since),
+        ) {
+            VerdictDecision::Wait => {
+                m.suppress_a = true;
+            }
+            VerdictDecision::Skip => {
+                m.pending_waypoint = None;
+                m.suppress_a = true;
+                note(
+                    "set destination: the reticle is on the current destination, nothing pressed"
+                        .into(),
+                );
+            }
+            VerdictDecision::Press => {
+                m.pending_waypoint = None;
+                note(fire_waypoint(m, now, true));
+            }
+        }
+    }
     m.events = events;
+    if let Some(until) = m.deferred_a_until {
+        if open && now_ms() < until {
+            out.accept = true;
+        } else {
+            m.deferred_a_until = None;
+        }
+    }
     if m.suppress_a {
         out.accept = false;
     }
@@ -746,6 +826,8 @@ fn mouse_init() -> MouseState {
         map_was_open: false,
         settings_was_up: false,
         click_gen: 0,
+        pending_waypoint: None,
+        deferred_a_until: None,
         suppress_a: false,
     }
 }
@@ -1252,6 +1334,30 @@ mod tests {
         assert_eq!(
             p.step(1_000 + SPACE_AFTER_MS, Some(1_000), None, &still),
             ProbeStep::TapSpace
+        );
+    }
+
+    #[test]
+    fn verdict_pending_waits_up_to_cap_then_resolves_cleanly() {
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PENDING, 0),
+            VerdictDecision::Wait
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PENDING, VERDICT_WAIT_CAP_MS - 1),
+            VerdictDecision::Wait
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PENDING, VERDICT_WAIT_CAP_MS),
+            VerdictDecision::Press
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_SKIP, 0),
+            VerdictDecision::Skip
+        );
+        assert_eq!(
+            resolve_verdict_wait(VERDICT_PRESS, 0),
+            VerdictDecision::Press
         );
     }
 

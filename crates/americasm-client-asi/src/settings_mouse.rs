@@ -402,15 +402,26 @@ pub fn is_up() -> bool {
             .unwrap_or(false)
 }
 
-/// Whether settings-screen mouse support is enabled given `AMERICASM_SETTINGS_MOUSE`.
-pub fn enabled_from_env(val: Option<&str>) -> bool {
-    val.map(str::trim) != Some("0")
+/// Whether settings-screen mouse support is enabled given `AMERICASM_SETTINGS_MOUSE` and
+/// `AMERICASM_PAUSE_MOUSE`. An explicit `AMERICASM_SETTINGS_MOUSE=1/0` always wins; otherwise
+/// `AMERICASM_PAUSE_MOUSE=0` disables settings mouse too for consistent troubleshooting.
+pub fn enabled_from_env(settings_env: Option<&str>, pause_env: Option<&str>) -> bool {
+    match settings_env.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => pause_env.map(str::trim) != Some("0"),
+    }
 }
 
 fn enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_from_env(std::env::var("AMERICASM_SETTINGS_MOUSE").ok().as_deref()))
+    *ON.get_or_init(|| {
+        enabled_from_env(
+            std::env::var("AMERICASM_SETTINGS_MOUSE").ok().as_deref(),
+            std::env::var("AMERICASM_PAUSE_MOUSE").ok().as_deref(),
+        )
+    })
 }
 
 /// Clears cached screen and UI part state (e.g. on detach).
@@ -1201,9 +1212,11 @@ mod tests {
         );
         assert_eq!(v.taps(hit.unwrap()), Some(vec![BTN_A]));
 
-        assert!(enabled_from_env(None));
-        assert!(enabled_from_env(Some("1")));
-        assert!(!enabled_from_env(Some("0")));
-        assert!(!enabled_from_env(Some(" 0 ")));
+        assert!(enabled_from_env(None, None));
+        assert!(enabled_from_env(Some("1"), None));
+        assert!(!enabled_from_env(Some("0"), None));
+        assert!(!enabled_from_env(Some(" 0 "), None));
+        assert!(!enabled_from_env(None, Some("0")));
+        assert!(enabled_from_env(Some("1"), Some("0")));
     }
 }

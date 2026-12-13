@@ -213,15 +213,26 @@ pub fn sp_data_dir(install_dir: &Path, config: Option<&(PathBuf, String)>) -> Op
     sp_data_dir_full(install_dir, None, None, config, false)
 }
 
-/// Full singleplayer data folder lookup across VODKA's configured `paths.dataDir`, `<game>\data`,
-/// `<host>\data`, `<config>\data`, and `<install>\data`. Only local absolute directories without
-/// parent traversal count.
+/// Full singleplayer data folder lookup across VODKA's configured `paths.dataDir`, inherited
+/// `LARP_DATA_DIR`, `<game>\data`, `<host>\data`, `<config>\data`, and `<install>\data`. Only
+/// local absolute directories without parent traversal count.
 pub fn sp_data_dir_full(
     install_dir: &Path,
     host_dir: Option<&Path>,
     game_dir: Option<&Path>,
     config: Option<&(PathBuf, String)>,
     is_vodka: bool,
+) -> Option<PathBuf> {
+    sp_data_dir_with_env(install_dir, host_dir, game_dir, config, is_vodka, None)
+}
+
+fn sp_data_dir_with_env(
+    install_dir: &Path,
+    host_dir: Option<&Path>,
+    game_dir: Option<&Path>,
+    config: Option<&(PathBuf, String)>,
+    is_vodka: bool,
+    env_larp_data: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some((cfg_dir, text)) = config {
         if let Some(configured) = parse_vodka_field(text, "paths", "dataDir")
@@ -234,6 +245,7 @@ pub fn sp_data_dir_full(
         }
         if is_vodka {
             for candidate in [
+                env_larp_data.map(Path::to_path_buf),
                 game_dir.map(|g| g.join("data")),
                 host_dir.map(|h| h.join("data")),
                 Some(cfg_dir.join("data")),
@@ -253,6 +265,7 @@ pub fn sp_data_dir_full(
         }
     } else if is_vodka {
         for candidate in [
+            env_larp_data.map(Path::to_path_buf),
             game_dir.map(|g| g.join("data")),
             host_dir.map(|h| h.join("data")),
         ]
@@ -487,12 +500,16 @@ pub fn apply(
     let config = vodka
         .then(|| find_vodka_config_for_game(install_dir, host_dir, app_data, game_dir.as_deref()))
         .flatten();
-    let sp = sp_data_dir_full(
+    let env_larp_data = std::env::var_os("LARP_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !same_place(p, mp_data));
+    let sp = sp_data_dir_with_env(
         install_dir,
         host_dir,
         game_dir.as_deref(),
         config.as_ref(),
         vodka,
+        env_larp_data.as_deref(),
     );
     let action = sp.as_ref().map(|sp_dir| {
         let keep = std::env::var(KEEP_ENV).is_ok_and(|v| v.trim() == "1");
