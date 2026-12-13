@@ -2891,3 +2891,11 @@ resolve = "rip_rel32"
 disp_offset = 2
 instr_end_offset = 6
 
+
+# Mouse on the pause map and pause menu (pad_input.rs). Expected rva 0x7A4255: the pad update's
+# `call [rax+0xb0]`, a GameInput reading's GetGamepadState (rcx the reading, rdx the 28-byte state).
+[[signatures]]
+name = "pad_get_gamepad_state_site"
+pattern = "4C 89 E1 48 8D 54 24 30 49 8B 04 24 FF 90 B0 00 00 00 84 C0 74"
+resolve = "direct"
+offset = 12

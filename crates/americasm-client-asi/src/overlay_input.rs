@@ -1135,6 +1135,10 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_MOUSEMOVE && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
         force_unclip_and_show_arrow_cursor();
     }
+    if msg == WM_MOUSEWHEEL {
+        // The pause map zooms with the wheel (read at the next pad reading).
+        crate::pad_input::on_wheel(unpack_wheel_delta(wparam));
+    }
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
     // Hold-to-run taps go straight to the game: they must not type into chat or count as real.

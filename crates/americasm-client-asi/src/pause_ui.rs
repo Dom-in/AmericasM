@@ -1044,6 +1044,26 @@ pub fn pause_menu_visible(base: usize) -> bool {
     is_pause_or_map_ui_context(base) || is_ui_app_active(base, UI_APP_SETTINGS_MENU)
 }
 
+/// Publishes the HUD app table's global for the UI app reads ([`map_open`],
+/// [`pause_menu_visible`]) when the pause UI hooks are not installed (a no-op once they are).
+pub fn publish_ui_hud_mgr(rva: usize) {
+    let _ = RVA_G_UI_HUD_MGR.compare_exchange(0, rva, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Whether the pause map is up (its UI app is active), opened from the menu or on its own.
+pub fn map_open(base: usize) -> bool {
+    base != 0 && is_ui_app_active(base, UI_APP_MAP)
+}
+
+/// Whether the pause menu's first screen (its list of entries) is up: the menu is active and
+/// neither its map nor its settings is.
+pub fn pause_first_screen_open(base: usize) -> bool {
+    base != 0
+        && is_ui_app_active(base, UI_APP_PAUSE_MENU)
+        && !is_ui_app_active(base, UI_APP_MAP)
+        && !is_ui_app_active(base, UI_APP_SETTINGS_MENU)
+}
+
 /// `map_mgr + 0x4BC`: handle (`CBlip + 0x140`) of the blip the pause map cursor rests on, `0`
 /// when none (live read 2026-12-12: set while the ring sits on a blip, cleared off it).
 const MAP_MGR_HOVERED_BLIP_HANDLE: usize = 0x4bc;
