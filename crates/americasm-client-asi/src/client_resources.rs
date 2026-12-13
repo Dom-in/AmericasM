@@ -1061,6 +1061,10 @@ impl ClientResourceManager {
         self.last_auth_manifest.clear();
         self.failed_resources.clear();
         self.last_lua_tick = None;
+        self.runtime.reset_controls();
+        crate::script_controls::publish_blocks(
+            &americasm_script_lua::controls::BlockMasks::default(),
+        );
     }
 
     pub fn poll_and_tick(
@@ -3823,5 +3827,20 @@ mod throttle_retry_tests {
         let _ = mgr.runtime.tick(50, &mgr.host);
         assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 2);
         assert_eq!(mgr.runtime.bag_cache_target_count(), 1);
+    }
+
+    #[test]
+    fn unload_all_clears_control_state_and_block_masks() {
+        let mut mgr = ClientResourceManager::new();
+        let mut frame = americasm_script_lua::controls::ControlFrame::default();
+        frame.set_key(0x51); // Q
+        mgr.feed_control_frame(&frame);
+        let _ = mgr.runtime.tick(50, &mgr.host);
+        // Simulate a published script block on Q (0x51), then disconnect (`unload_all`).
+        let mut masks = americasm_script_lua::controls::BlockMasks::default();
+        masks.vks[0x51 / 64] |= 1 << (0x51 % 64);
+        crate::script_controls::publish_blocks(&masks);
+        mgr.unload_all();
+        assert!(mgr.control_block_masks(Instant::now()).is_empty());
     }
 }

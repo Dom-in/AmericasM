@@ -633,11 +633,13 @@ unsafe extern "system" fn pad_get_state(reading: usize, state: *mut PadState, re
 
 fn on_reading(state: &mut PadState) {
     let now = now_ms();
-    script_reading(state, now);
     let map_open = MAP_OPEN.load(Ordering::Relaxed) && MAP_ENABLED.load(Ordering::Relaxed);
     let pause_up = PAUSE_UP.load(Ordering::Relaxed);
     let first = PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed);
     let settings = crate::settings_mouse::current();
+    // Never let script `DisableControlAction` / `DisableAllControlActions` block pad navigation
+    // inside the pause menu, map, or settings screens.
+    script_reading(state, now, !(pause_up || map_open || settings.is_some()));
     let Ok(mut taps) = TAPS.lock() else { return };
     if !pause_up && !map_open && settings.is_none() {
         taps.clear();
@@ -1328,13 +1330,14 @@ const SCRIPT_READING_MAX_AGE_MS: u64 = 500;
 /// How long a block set holds without being published again.
 const BLOCK_HOLD_MS: u64 = 500;
 
-/// Records the reading for scripts, then hides the buttons scripts disabled.
-fn script_reading(state: &mut PadState, now: u64) {
+/// Records the reading for scripts, then hides the buttons scripts disabled when `apply_blocks`
+/// is true (suppressed while pause/map/settings own the pad so scripts cannot soft-lock menus).
+fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
     SCRIPT_BUTTONS.store(state.buttons, Ordering::Relaxed);
     SCRIPT_LT.store(state.axes[AXIS_LT].to_bits(), Ordering::Relaxed);
     SCRIPT_RT.store(state.axes[AXIS_RT].to_bits(), Ordering::Relaxed);
     SCRIPT_READ_AT.store(now.max(1), Ordering::Relaxed);
-    if now < BLOCK_UNTIL.load(Ordering::Acquire) {
+    if apply_blocks && now < BLOCK_UNTIL.load(Ordering::Acquire) {
         apply_script_block(
             state,
             BLOCK_BUTTONS.load(Ordering::Relaxed),
@@ -1562,6 +1565,30 @@ mod tests {
         assert_eq!(s.axes[AXIS_LT], 0.8);
         assert_eq!(s.axes[AXIS_RT], 0.0);
         assert_eq!(s.axes[AXIS_LX], 0.1);
+    }
+
+    #[test]
+    fn script_reading_skips_blocks_when_menu_owns_pad() {
+        let now = now_ms();
+        set_script_block(BTN_A | 0x0800, true, true);
+        let mut menu_state = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.0, 0.0, 0.0, 0.0],
+        };
+        script_reading(&mut menu_state, now, false);
+        assert_eq!(menu_state.buttons, BTN_A | 0x0800);
+        assert_eq!(menu_state.axes[AXIS_LT], 0.8);
+        assert_eq!(menu_state.axes[AXIS_RT], 0.9);
+
+        let mut play_state = PadState {
+            buttons: BTN_A | 0x0800,
+            axes: [0.8, 0.9, 0.0, 0.0, 0.0, 0.0],
+        };
+        script_reading(&mut play_state, now, true);
+        assert_eq!(play_state.buttons, 0);
+        assert_eq!(play_state.axes[AXIS_LT], 0.0);
+        assert_eq!(play_state.axes[AXIS_RT], 0.0);
+        set_script_block(0, false, false);
     }
 
     #[test]

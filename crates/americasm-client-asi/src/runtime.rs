@@ -5970,6 +5970,9 @@ fn run_script_tick_inner(paused: bool) {
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
         crate::overlay_d3d12::set_game_paused(true);
+        crate::script_controls::publish_blocks(
+            &americasm_script_lua::controls::BlockMasks::default(),
+        );
         crate::pause_ui::sweep_from_tick();
         rt.frame_times.break_interval();
         return;
@@ -8744,9 +8747,14 @@ fn run_script_tick_inner(paused: bool) {
             );
             apply_client_script_flush(rt_ref, lua_flush);
             // `DisableControlAction`: hide the disabled controls' keys and pad buttons from the game.
-            crate::script_controls::publish_blocks(
-                &rt_ref.resources.control_block_masks(Instant::now()),
-            );
+            // Lift game-side script blocks while pause/map/settings, native overlay (incl. `/hudedit`),
+            // or photo mode owns input so scripts cannot soft-lock menus or overlay UI.
+            let block_masks = if force_release_holds {
+                americasm_script_lua::controls::BlockMasks::default()
+            } else {
+                rt_ref.resources.control_block_masks(Instant::now())
+            };
+            crate::script_controls::publish_blocks(&block_masks);
             let picks = rt_ref.transport.server_addr().map(|server| {
                 crate::settings_tabs::server_tabs::saved_file(
                     &rt_ref.data_mp_dir(),

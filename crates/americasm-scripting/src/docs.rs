@@ -2371,7 +2371,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "DisableControlAction",
         category: "Controls",
         side: "client",
-        summary: "Disables a control for the current script tick (call it every tick, as in FiveM). Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.",
+        summary: "Disables a control for the current script tick when `disable` is true or omitted (call it every tick, as in FiveM); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.",
         params: &[
             ApiParamDoc {
                 name: "group",
@@ -2384,9 +2384,9 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
                 description: "Control index 0..360.",
             },
             ApiParamDoc {
-                name: "disableRelated",
+                name: "disable",
                 lua_type: "boolean",
-                description: "Accepted and ignored.",
+                description: "Default true; `false` re-enables the control for this tick.",
             },
         ],
         returns: "nil",

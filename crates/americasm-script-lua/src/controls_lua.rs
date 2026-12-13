@@ -157,9 +157,15 @@ pub fn install(lua: &Lua, side: ScriptSide, controls: &SharedControls) -> mlua::
         g.set(
             "DisableControlAction",
             lua.create_function(
-                move |_, (_group, control, _related): (Value, Value, Value)| {
+                move |_, (_group, control, disable): (Value, Value, Value)| {
                     if let Some(id) = int_arg(&control) {
-                        lock(&c).disable(id);
+                        // FiveM semantics: `DisableControlAction(g, c, false)` re-enables / does
+                        // not disable; `true` or omitted (`nil`) disables for this tick.
+                        if matches!(disable, Value::Boolean(false)) {
+                            lock(&c).enable(id);
+                        } else {
+                            lock(&c).disable(id);
+                        }
                     }
                     Ok(())
                 },
@@ -318,5 +324,50 @@ mod tests {
             .eval()
             .unwrap();
         assert!(ok);
+    }
+
+    #[test]
+    fn disable_control_action_respects_false_flag() {
+        let (lua, c) = vm(ScriptSide::Client);
+        let t0 = Instant::now();
+        {
+            let mut s = lock(&c);
+            let mut f = ControlFrame::default();
+            f.set_key(0x51); // Q = 44
+            f.set_key(0x45); // E = 38 / 51
+            s.feed(&f);
+            s.begin_tick(t0);
+        }
+        let ok: bool = lua
+            .load(
+                r#"
+                -- `false` must NOT disable control 44.
+                DisableControlAction(0, 44, false)
+                assert(IsControlPressed(0, 44) == true)
+
+                -- Disabling 44 then passing `false` re-enables it.
+                DisableControlAction(0, 44, true)
+                assert(IsControlPressed(0, 44) == false)
+                DisableControlAction(0, 44, false)
+                assert(IsControlPressed(0, 44) == true)
+
+                -- Omitted 3rd arg still disables defensively.
+                DisableControlAction(0, 44)
+                assert(IsControlPressed(0, 44) == false)
+
+                -- `DisableControlAction(0, 38, false)` re-enables after `DisableAllControlActions`.
+                DisableAllControlActions(0)
+                assert(IsControlPressed(0, 38) == false)
+                DisableControlAction(0, 38, false)
+                assert(IsControlPressed(0, 38) == true)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+        let masks = lock(&c).block_masks(t0);
+        assert!(!masks.blocks_vk(0x45), "E kept enabled by DisableControlAction(0, 38, false)");
+        assert!(masks.blocks_vk(0x51), "Q still blocked by DisableAllControlActions");
     }
 }

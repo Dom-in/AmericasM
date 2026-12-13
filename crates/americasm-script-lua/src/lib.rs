@@ -1798,6 +1798,11 @@ impl LuaScriptRuntime {
         self.controls.lock_recover().block_masks(now)
     }
 
+    /// Clears live control input and disabled-control state (e.g. on disconnect / unload).
+    pub fn reset_controls(&self) {
+        self.controls.lock_recover().reset();
+    }
+
     /// Returns names of all currently loaded Lua resources.
     pub fn loaded_resources(&self) -> Vec<String> {
         self.vms.lock_recover().keys().cloned().collect()

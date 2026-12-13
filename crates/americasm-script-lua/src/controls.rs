@@ -613,13 +613,31 @@ impl ControlState {
     pub fn enable(&mut self, id: i64) {
         if let Ok(i) = usize::try_from(id) {
             self.disabled.set(i, false);
-            self.enabled.set(i, true);
+            if self.all_disabled {
+                self.enabled.set(i, true);
+            }
         }
     }
 
     pub fn disable_all(&mut self) {
         self.all_disabled = true;
         self.enabled = IdSet::default();
+    }
+
+    /// Clears all live input and disabled-control state (e.g. on server disconnect or full
+    /// resource unload) so no stale blocks or latched inputs carry across sessions.
+    pub fn reset(&mut self) {
+        self.down = InputSet::default();
+        self.latched = InputSet::default();
+        self.rose = InputSet::default();
+        self.fell = InputSet::default();
+        self.view_down = InputSet::default();
+        self.view_rose = InputSet::default();
+        self.view_fell = InputSet::default();
+        self.disabled = IdSet::default();
+        self.enabled = IdSet::default();
+        self.all_disabled = false;
+        self.last_tick = None;
     }
 
     /// The last input came from the keyboard or mouse (not the pad).
@@ -924,5 +942,45 @@ mod tests {
         assert_eq!(h(0.0, 0.0), 0.0);
         let a = game_timer_ms();
         assert!(game_timer_ms() >= a);
+        // Non-finite inputs never panic.
+        assert!(distance([f64::NAN, 0.0, 0.0], [0.0, 0.0, 0.0], true).is_nan());
+        assert!(heading_from_vector_2d(f64::NAN, 1.0).is_nan());
+    }
+
+    #[test]
+    fn enable_without_disable_all_does_not_clobber_sibling_control_on_same_key() {
+        let mut s = ControlState::default();
+        let t0 = Instant::now();
+        s.feed(&frame(&[0x45])); // E -> both 38 (INPUT_PICKUP) and 51 (INPUT_CONTEXT)
+        s.begin_tick(t0);
+        s.disable(38);
+        // Enabling an unrelated control (51) that was never disabled must not unblock 38's key.
+        s.enable(51);
+        assert!(!s.pressed(38));
+        assert!(s.pressed(51));
+        assert!(s.block_masks(t0).blocks_vk(0x45));
+        // Enabling 38 itself does lift the block.
+        s.enable(38);
+        assert!(s.pressed(38));
+        assert!(s.block_masks(t0).is_empty());
+    }
+
+    #[test]
+    fn reset_clears_disabled_controls_latches_and_block_masks() {
+        let mut s = ControlState::default();
+        let t0 = Instant::now();
+        let mut suppressed = frame(&[0x45]);
+        suppressed.suppressed = true;
+        s.feed(&suppressed);
+        s.begin_tick(t0);
+        s.disable_all();
+        assert!(!s.block_masks(t0).is_empty());
+        s.reset();
+        assert!(s.block_masks(t0).is_empty());
+        assert!(!s.is_disabled(38));
+        // Previously latched key counts cleanly on a fresh frame after reset.
+        s.feed(&frame(&[0x45]));
+        s.begin_tick(t0 + Duration::from_millis(50));
+        assert!(s.just_pressed(38));
     }
 }

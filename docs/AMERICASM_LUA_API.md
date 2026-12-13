@@ -300,15 +300,15 @@ Same as `GetControlNormal`, also for disabled controls.
 local fwd = -GetDisabledControlNormal(0, 31)
 ```
 
-### `DisableControlAction(group: integer, control: integer, disableRelated: boolean) -> nil` (`client`)
+### `DisableControlAction(group: integer, control: integer, disable: boolean) -> nil` (`client`)
 
-Disables a control for the current script tick (call it every tick, as in FiveM). Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
+Disables a control for the current script tick when `disable` is true or omitted (call it every tick, as in FiveM); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `group` | `integer` | Input group (ignored). |
 | `control` | `integer` | Control index 0..360. |
-| `disableRelated` | `boolean` | Accepted and ignored. |
+| `disable` | `boolean` | Default true; `false` re-enables the control for this tick. |
 
 ```lua
 CreateThread(function() while true do DisableControlAction(0, 24, true) Wait(0) end end)
