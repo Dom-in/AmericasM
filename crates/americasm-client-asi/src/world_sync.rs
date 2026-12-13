@@ -11,6 +11,41 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) mod local_state;
+pub(crate) mod remote_ped;
+pub(crate) mod vehicle_seats;
+
+pub use self::local_state::{
+    Comp46InteractionState, Comp46Target, Comp46TargetPtr, Comp47SeatState, Comp47VehiclePtr,
+    ENTITY_TYPE_PED, ENTITY_TYPE_VEHICLE, LocalSeat, LocalVehicleInteraction, LocalVehicleSnapshot,
+    PED_IN_VEHICLE_BIT, PedSeatState, classify_ped_seat,
+};
+use self::local_state::{MIN_USER_ADDR, is_plausible_user_ptr};
+pub use self::remote_ped::{
+    GROUND_Z_PRESERVE_THRESHOLD_M, PED_GUARD_SLOTS, PED_HEIGHT_OFF_M, PED_JUMP_UP_SPEED_MPS,
+    PedHeightAction, PedHeightFollow, ped_guard_slot_names, resolve_on_foot_ground_z,
+};
+use self::remote_ped::{
+    PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step, recent_takeoff,
+};
+pub use self::vehicle_seats::{
+    LOCAL_SEAT_YIELD_MAX_SEAT, MAX_VEHICLE_SEAT_IDX, UnseatOutcome, VehicleSeatSnapshot,
+    build_vehicle_seat_occupants, local_seat_yield_target, plan_unseat, seat_entry_of_handle,
+    seat_of_handle, seats_all_empty,
+};
+pub(crate) use self::vehicle_seats::{confirmed_yield_occupancy, occupied_for_yield};
+use self::vehicle_seats::{
+    AvatarDestination, DeferredDestroy, DeferredKind, ExitRetry, HANDLE_INDEX_MASK,
+    SeatChangeFence, SeatTarget, SeatTry, VEH_SEAT_COUNT, observed_seat_number,
+    release_local_occupant, release_remote_occupant, rider_seat_matches, seat_component_address,
+    seat_with_observed_driver, should_log_seat_attempt,
+};
+#[cfg(test)]
+use self::vehicle_seats::{
+    SEAT_CHANGE_FENCE, SEAT_CHANGE_FENCE_TICKS, forget_if_same, local_seat_from_entries,
+    seat_retry_delay,
+};
+
 use crate::process_mem::{ProcessMemory, SelfProcessMemory};
 
 /// Wire flag bit requesting server-side OneSync ambient street vehicle promotion (`owner = NONE`).
@@ -168,12 +203,8 @@ use crate::discovery::{
 };
 use crate::runtime::untag_ptr;
 
-const MIN_USER_ADDR: usize = 0x1_0000;
-const MAX_USER_ADDR: usize = 0x0000_7fff_ffff_ffff;
 const WORLD_SECTOR_SCALE: f32 = 32.0;
 pub const INVALID_MODEL_ID: u32 = 0x003f_ffff;
-pub const ENTITY_TYPE_VEHICLE: u8 = 2;
-pub const ENTITY_TYPE_PED: u8 = 3;
 pub const ENTITY_TYPE_OFF: usize = 0x30;
 pub const ENTITY_HANDLE_OFF: usize = 0x9c;
 pub const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
@@ -181,7 +212,6 @@ pub const PED_COMP_PHYSICS_SLOT: usize = 0x32;
 pub const PED_PHYSICS_VEL_OFF: usize = 0x620;
 pub const PED_COMP_VEHICLE_SLOT: usize = 0x47;
 pub const PED_VEHICLE_FLAGS_OFF: usize = 0x10;
-pub const PED_IN_VEHICLE_BIT: u8 = 0x20;
 pub const PED_VEHICLE_PTR_OFF: usize = 0x898;
 /// Seat-change state in the ped vehicle component (`-1` = none in progress).
 pub const PED_VEHICLE_SEAT_STATE_OFF: usize = 0x910;
@@ -190,7 +220,6 @@ const PED_VEHICLE_COMP_MIN_SIZE: usize = 0x980;
 /// Flags the game passes to `SetPedOutOfVehicle` for an instant warp-out: bit 34 makes the
 /// engine finish the exit inside the call instead of queueing it for a later frame.
 pub const PED_LEAVE_VEHICLE_INSTANT_FLAGS: u64 = 0x4_0004_0038;
-pub const MAX_VEHICLE_SEAT_IDX: i8 = 15;
 pub const PLAYER_SPRINT_SPEED_MPS: f32 = 4.6;
 /// Equip-slot block inside the ped's weapon manager: the engine's own equip request reads the
 /// held weapon from here (2026-12-10 weapon RE).
@@ -213,8 +242,6 @@ const HEALTH_POOLS_MAX_OFF: usize = 56;
 const HEALTH_POOLS_CUR_OFF: usize = 64;
 /// Full health on the server's scale.
 pub const SERVER_HEALTH_FULL: f32 = 100.0;
-/// Highest seat the local player is moved to when another player holds its seat.
-pub const LOCAL_SEAT_YIELD_MAX_SEAT: i8 = 7;
 /// Talking face (2026-12-10 lip-sync RE): the engine's `MoodTalking` facial mood, held with an
 /// owner tag so the engine's per-frame ambient mood cannot replace it while a player talks.
 const MOOD_TALKING: u32 = 0x686A_B158;
@@ -282,11 +309,6 @@ const VEH_SEAT_OCCUPANTS_OFF: usize = 0x84;
 /// The driver's seat index (`i8`) in the same seat component (`veh_get_driver_seat_index` reads it,
 /// rva 0x96C700; RE follow-up 11). Read from the same component base as the occupants.
 const VEH_SEAT_DRIVER_IDX_OFF: usize = 0x40;
-const VEH_SEAT_COUNT: usize = 16;
-/// Pool index bits of an entity handle; all ones means no entity.
-const HANDLE_INDEX_MASK: u32 = 0x1_FFFF;
-/// First generation bit of an entity handle (above the index and the 5 type bits).
-const HANDLE_GENERATION_SHIFT: u32 = 22;
 const MODEL_INFO_TYPE_OFF: usize = 0x99;
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
@@ -1389,10 +1411,6 @@ pub const MAX_PENDING_MODEL_REQUESTS: usize = 16;
 /// Maximum valid world coordinate magnitude accepted from network state (`20 km`).
 pub const MAX_WORLD_COORD_ABS: f32 = 20_000.0;
 
-/// Ground-Z preservation threshold: if live entity Z and network Z differ by `<= 2.5 m`,
-/// keep host engine's grounded Z so remote players stay planted on curbs, slopes, and sidewalks.
-pub const GROUND_Z_PRESERVE_THRESHOLD_M: f32 = 2.5;
-
 /// Portal/occlusion update thresholds for fast `r9b = 0` per-frame ped movement.
 const PED_PORTAL_WARP_DIST_SQ: f32 = 4.0 * 4.0;
 const PED_PORTAL_ACCUM_DIST_SQ: f32 = 1.5 * 1.5;
@@ -1642,95 +1660,19 @@ impl RemoteAvatar {
     }
 }
 
-/// Where a remote ped sits: (vehicle net id, seat, engine vehicle pointer).
-type SeatTarget = (NetEntityId, i8, usize);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AvatarDestination {
-    OnFoot,
-    WaitingForCar,
-    Seat(SeatTarget),
-}
-
-/// The engine can briefly put us in a seat still held by another player.
-/// Keep that physical seat occupied for warp safety even as we yield control.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalSeat {
-    Held(i8),
-    Yielding(i8),
-}
-
-impl From<i8> for LocalSeat {
-    fn from(index: i8) -> Self {
-        Self::Held(index)
-    }
-}
-
-impl LocalSeat {
-    pub(crate) fn index(self) -> i8 {
-        match self {
-            Self::Held(idx) | Self::Yielding(idx) => idx,
-        }
-    }
-
-    pub(crate) fn drives(self) -> bool {
-        matches!(self, Self::Held(0))
-    }
-}
-
-/// A seat warp the engine has not accepted yet.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SeatTry {
-    target: SeatTarget,
-    /// Last source and any previous job that could still attach this ped.
-    attachments: [Option<usize>; 2],
-    /// An engine job has been dispatched for this target.
-    sent: bool,
-    /// Unconfirmed attempts so far.
-    tries: u16,
-    first_at: Instant,
-    next_at: Instant,
-}
-
 impl SeatTry {
-    fn new(target: SeatTarget, now: Instant) -> Self {
-        Self {
-            target,
-            attachments: [None; 2],
-            sent: false,
-            tries: 0,
-            first_at: now,
-            next_at: now,
-        }
-    }
-
+    #[cfg(test)]
     fn blocked(
         &self,
         before: PedSeatState,
         local_seat: Option<(usize, i8)>,
         vehicles: &HashMap<NetEntityId, RemoteVehicle>,
     ) -> bool {
-        // F can transiently give the local ped the seat another peer holds.
-        // Wait for the local seat change before asking the engine to put the
-        // remote ped back. Both warps can otherwise run in the same frame.
-        let (_, seat, car) = self.target;
-        if local_seat == Some((car, seat)) {
-            return true;
-        }
-        // A warp reads the car being left. A failed component read
-        // cannot establish that the ped is on foot or leaving a live car.
-        match before {
-            PedSeatState::Unknown => true,
-            PedSeatState::OnFoot => false,
-            PedSeatState::InVehicle { veh, .. } => {
-                veh != car
-                    && !is_known_live_vehicle(vehicles, &[], local_seat.map(|(ptr, _)| ptr), veh)
-            }
-        }
+        self.blocked_with(before, local_seat, |veh| {
+            is_known_live_vehicle(vehicles, &[], local_seat.map(|(ptr, _)| ptr), veh)
+        })
     }
 
-    /// Blocks a seat warp when `blocked` holds or when a verified engine-state local entry
-    /// transition defers seat-0 recovery (passenger seats `1..=3` are never deferred).
     fn blocked_or_deferred(
         &self,
         before: PedSeatState,
@@ -1738,125 +1680,13 @@ impl SeatTry {
         vehicles: &HashMap<NetEntityId, RemoteVehicle>,
         contended_defer: bool,
     ) -> bool {
-        (contended_defer && self.target.1 == 0) || self.blocked(before, local_seat, vehicles)
+        self.blocked_or_deferred_with(
+            before,
+            local_seat,
+            |veh| is_known_live_vehicle(vehicles, &[], local_seat.map(|(ptr, _)| ptr), veh),
+            contended_defer,
+        )
     }
-
-    /// Recheck a pending seat change without reissuing the same job.
-    /// Only attempt a transfer into a known free slot.
-    fn should_place(
-        &self,
-        before: PedSeatState,
-        driver: Option<i8>,
-        seats: Option<&[u32; VEH_SEAT_COUNT]>,
-        handle: u32,
-    ) -> bool {
-        let (_, seat, car) = self.target;
-        let inside = matches!(before, PedSeatState::InVehicle { veh, .. } if veh == car);
-        if before == PedSeatState::Unknown || (inside && self.sent) {
-            return false;
-        }
-        let Some(driver) = driver else {
-            // The first entry teaches us the layout. Never infer the
-            // driver's slot from a failed transfer inside an unfamiliar car.
-            return !inside;
-        };
-        let Some(entries) = seats else {
-            return false;
-        };
-        if inside && seat_of_handle(entries, handle).is_none() {
-            return false;
-        }
-        occupied_for_yield(entries, Some(driver)).get(usize::from(seat.unsigned_abs()))
-            == Some(&false)
-    }
-
-    /// Interpret a completed seat request using the observed slot and the
-    /// vehicle component. A dispatched request can be refused by the game.
-    fn confirmed(
-        &mut self,
-        after: PedSeatState,
-        dispatched: bool,
-        slot: Option<i8>,
-        driver: &mut Option<i8>,
-    ) -> bool {
-        self.sent |= dispatched;
-        let (_, seat, car) = self.target;
-        if !matches!(after, PedSeatState::InVehicle { veh, .. } if veh == car) {
-            return false;
-        }
-        let Some(slot) = slot else {
-            return false;
-        };
-        if let Some(known) = *driver {
-            return observed_seat_number(slot, known) == seat;
-        }
-        if seat == 0 && self.sent {
-            *driver = Some(slot);
-            return true;
-        }
-        false
-    }
-
-    /// Records a refused attempt and schedules the next one.
-    fn refused(&mut self, now: Instant) {
-        self.tries = self.tries.saturating_add(1);
-        self.next_at = now + seat_retry_delay(self.tries);
-    }
-}
-
-/// Only a positive sighting can move a label. A failed component or table
-/// read must neither imply a confirmed seat nor force a fresh entry.
-fn rider_seat_matches(
-    target: SeatTarget,
-    current: PedSeatState,
-    actual_seat: Option<i8>,
-) -> Option<bool> {
-    match current {
-        PedSeatState::Unknown => None,
-        PedSeatState::InVehicle { veh, .. } if veh == target.2 => {
-            actual_seat.map(|slot| slot == target.1)
-        }
-        _ => Some(false),
-    }
-}
-
-/// Wait after `tries` refused seat warps: every 100 ms for the first 2 s (a new vehicle gets its
-/// seat component within about 1 s), then every 0.5 s for 10 s more, then every 2 s. A refused
-/// warp changes nothing in the engine, so retrying is safe.
-fn seat_retry_delay(tries: u16) -> Duration {
-    match tries {
-        0..=20 => Duration::from_millis(100),
-        21..=40 => Duration::from_millis(500),
-        _ => Duration::from_secs(2),
-    }
-}
-
-/// Seat attempts worth a log line: the first, then every power of two.
-fn should_log_seat_attempt(attempt: u16) -> bool {
-    attempt.is_power_of_two()
-}
-
-/// Frames an entity stays alive after an engine seat change on it. The warp-in and the instant
-/// warp-out both queue a job that reads the ped and its vehicle about one frame later (the
-/// warp-out's is callback 0x2DB4510, queued by 0x78DAA0); deleting either before it ran
-/// crashed the client on `bot clear` (null + 0x3c read under 0x1AC4F50).
-const SEAT_CHANGE_FENCE_TICKS: u64 = 3;
-/// Minimum time for the same, so a slow frame rate still gets the frames.
-const SEAT_CHANGE_FENCE: Duration = Duration::from_millis(150);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeferredKind {
-    Ped,
-    Vehicle,
-}
-
-/// A deletion waiting for the seat-change fence on its entity to end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DeferredDestroy {
-    kind: DeferredKind,
-    ptr: usize,
-    handle: u32,
-    vtable: usize,
 }
 
 impl DeferredDestroy {
@@ -1865,103 +1695,6 @@ impl DeferredDestroy {
             DeferredKind::Ped => is_valid_ped_entity(self.ptr, self.handle, self.vtable),
             DeferredKind::Vehicle => is_valid_vehicle_entity(self.ptr, self.handle, self.vtable),
         }
-    }
-
-    fn may_delete(self, valid: bool, local_vehicle: Option<usize>) -> bool {
-        // The player can enter the car again while the old seat job drains.
-        valid && (self.kind != DeferredKind::Vehicle || local_vehicle != Some(self.ptr))
-    }
-}
-
-/// Keeps a ped and its vehicle alive until the engine's queued seat job has run, and parks
-/// deletions that come in before then.
-#[derive(Debug, Default)]
-struct SeatChangeFence {
-    /// (ped, vehicle, alive through this tick, alive until this time).
-    fences: Vec<(usize, usize, u64, Instant)>,
-    /// Cars whose local seat sample predates a warp in this script frame.
-    local_warps: Vec<(usize, Instant)>,
-    parked: Vec<DeferredDestroy>,
-    /// Preserve related addresses across timer expiry for a two-sided
-    /// vacancy check. Only validated entity bindings can be read.
-    retiring_pairs: Vec<(usize, usize)>,
-}
-
-impl SeatChangeFence {
-    /// An engine seat change just ran on `ped` and `veh`.
-    fn record(&mut self, ped: usize, veh: usize, tick: u64, now: Instant) {
-        self.fences.push((
-            ped,
-            veh,
-            tick.wrapping_add(SEAT_CHANGE_FENCE_TICKS),
-            now + SEAT_CHANGE_FENCE,
-        ));
-    }
-
-    fn seat_try_due(&self, retry: &SeatTry, now: Instant) -> bool {
-        now >= retry.next_at && !self.local_warps.contains(&(retry.target.2, now))
-    }
-
-    /// Ends the fences that have had both their frames and their time.
-    fn expire(&mut self, tick: u64, now: Instant) {
-        self.retiring_pairs
-            .retain(|&(ped, car)| self.parked.iter().any(|d| d.ptr == ped || d.ptr == car));
-        self.fences.retain(|&(ped, car, t, at)| {
-            if tick < t || now < at {
-                return true;
-            }
-            if self.parked.iter().any(|d| d.ptr == ped || d.ptr == car)
-                && !self.retiring_pairs.contains(&(ped, car))
-            {
-                self.retiring_pairs.push((ped, car));
-            }
-            false
-        });
-        self.local_warps.retain(|&(_, frame)| frame == now);
-    }
-
-    fn holds(&self, ptr: usize) -> bool {
-        ptr != 0 && self.fences.iter().any(|&(p, v, _, _)| p == ptr || v == ptr)
-    }
-
-    fn is_parked(&self, ptr: usize) -> bool {
-        self.parked.iter().any(|d| d.ptr == ptr)
-    }
-
-    /// Parks `d` when a fence holds its entity; returns whether it was parked.
-    fn park_if_held(&mut self, d: DeferredDestroy) -> bool {
-        if !self.holds(d.ptr) {
-            return false;
-        }
-        if !self.parked.contains(&d) {
-            self.parked.push(d);
-        }
-        true
-    }
-
-    /// Takes the parked deletions no fence holds any more.
-    fn take_released(&mut self) -> Vec<DeferredDestroy> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.parked.len() {
-            if self.holds(self.parked[i].ptr) {
-                i += 1;
-            } else {
-                out.push(self.parked.swap_remove(i));
-            }
-        }
-        out
-    }
-
-    fn is_idle(&self) -> bool {
-        self.parked.is_empty()
-    }
-
-    fn clear(&mut self) {
-        self.fences.clear();
-        self.local_warps.clear();
-        self.parked.clear();
-        self.retiring_pairs.clear();
     }
 }
 
@@ -3037,9 +2770,7 @@ pub struct StandaloneWorldSync {
     /// The local player's own `/veh` car while it is checked and, if needed, moved out of a
     /// building with the player seated in it.
     own_veh_place: Option<OwnVehPlace>,
-    pending_anims: Vec<AnimSync>,
-    active_anims: HashMap<PlayerId, AnimSync>,
-    interrupted_emotes: Vec<PlayerId>,
+    emotes: RemoteEmoteTracker,
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
@@ -3277,14 +3008,11 @@ impl StandaloneWorldSync {
     /// Queues an inbound or local [`AnimSync`] emote update to apply on the main script tick thread.
     /// Flags of the emote `player` is playing, if any.
     pub fn active_emote_flags(&self, player: PlayerId) -> Option<u32> {
-        self.active_anims.get(&player).map(|a| a.flags)
+        self.emotes.active_flags(player)
     }
 
     pub fn queue_anim_sync(&mut self, anim: AnimSync) {
-        if self.pending_anims.len() >= 256 {
-            self.pending_anims.remove(0);
-        }
-        self.pending_anims.push(anim);
+        self.emotes.queue_anim_sync(anim);
     }
 
     // The polling thread may have already drained the play into this
@@ -3292,16 +3020,11 @@ impl StandaloneWorldSync {
     // the script thread before any replacement clips, even if the
     // bounded play queue fills up in the meantime.
     pub(crate) fn interrupt_emote(&mut self, player_id: PlayerId) {
-        self.pending_anims.retain(|a| a.player_id != player_id);
-        if self.active_anims.remove(&player_id).is_some() {
-            self.interrupted_emotes.push(player_id);
-        }
+        self.emotes.interrupt_emote(player_id);
     }
 
     pub(crate) fn clear_ped_emotes(&mut self, player_id: PlayerId) {
-        self.pending_anims.retain(|a| a.player_id != player_id);
-        self.active_anims.remove(&player_id);
-        self.interrupted_emotes.retain(|&id| id != player_id);
+        self.emotes.clear_ped_emotes(player_id);
     }
 
     fn flush_emote_stops(
@@ -3310,7 +3033,7 @@ impl StandaloneWorldSync {
         local_ped: usize,
         mut stop: impl FnMut(usize),
     ) {
-        for pid in self.interrupted_emotes.drain(..) {
+        for pid in self.emotes.drain_interrupted() {
             if Some(pid) == local_player_id {
                 if local_ped >= MIN_USER_ADDR {
                     stop(local_ped);
@@ -3343,12 +3066,12 @@ impl StandaloneWorldSync {
     pub(crate) fn emote_state_for_test(
         &mut self,
     ) -> (&[AnimSync], &mut HashMap<PlayerId, AnimSync>) {
-        (&self.pending_anims, &mut self.active_anims)
+        self.emotes.state_for_test()
     }
 
     /// Returns the currently tracked active emote for `player_id`, if any.
     pub fn active_anim(&self, player_id: PlayerId) -> Option<&AnimSync> {
-        self.active_anims.get(&player_id)
+        self.emotes.active_anim(player_id)
     }
 
     /// Reconciles client-tracked replicated `WorldProp`s directly from `BagTarget::Entity(id)`
@@ -3664,7 +3387,7 @@ impl StandaloneWorldSync {
                 && av.seat_try.is_none()
                 && av.exit_retry.is_none()
                 && !self.seat_fence.holds(body)
-                && !self.active_anims.contains_key(&pid)
+                && !self.emotes.contains_active(pid)
                 && !av.height.is_jumping()
                 && !av.loco.active_move_task
                 && av.loco.last_gait == crate::locomotion::GaitTier::Idle
@@ -4108,6 +3831,15 @@ impl StandaloneWorldSync {
                 self.remote_outfits.insert(*pid, outfit);
             }
         }
+        let local_snap = if is_plausible_user_ptr(local_ped)
+            && read_u8_safe(local_ped + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_PED)
+            && let Some(local_handle) =
+                read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| is_valid_ped_handle(h))
+        {
+            read_local_vehicle_snapshot(title.base, &ext, local_ped, local_handle)
+        } else {
+            LocalVehicleSnapshot::default()
+        };
         unsafe {
             self.sync_remote_peds(
                 title.base,
@@ -4119,6 +3851,7 @@ impl StandaloneWorldSync {
                 local_ped,
                 local_pos,
                 local_veh_ptr.map(|veh| (veh, local_seat.index())),
+                local_snap,
                 local_veh_net_id,
                 remote_players,
                 player_history,
@@ -4130,6 +3863,7 @@ impl StandaloneWorldSync {
                 &cv,
                 local_player_id,
                 local_ped,
+                local_snap,
                 remote_players,
                 remote_vehicles,
                 state_bags,
@@ -4247,44 +3981,38 @@ impl StandaloneWorldSync {
             // SAFETY: the clip pool is serviced on the script thread.
             let _ = unsafe { crate::emote_clip::stop(ped) };
         });
-        if !self.pending_anims.is_empty() {
-            let anims = std::mem::take(&mut self.pending_anims);
-            for anim in anims {
-                let is_stop = anim.dict_hash == 0 || anim.clip_hash == 0;
-                if is_stop {
-                    self.active_anims.remove(&anim.player_id);
-                } else {
-                    self.active_anims.insert(anim.player_id, anim.clone());
-                }
-                if Some(anim.player_id) == local_player_id {
-                    if local_ped >= MIN_USER_ADDR
-                        && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
-                    {
-                        let ok = unsafe {
-                            engine_apply_ped_anim(title.base, &w3d, &ext, local_ped, handle, &anim)
-                        };
-                        // One line per local emote, so an in-game check shows whether the
-                        // dictionary and clip exist in this game (ok=false: not found).
-                        crate::diag_log::log(
-                            "emote_local",
-                            &format!(
-                                "dict=0x{:08X} clip=0x{:08X} stop={is_stop} ok={ok}",
-                                anim.dict_hash, anim.clip_hash
-                            ),
-                        );
-                    }
-                } else if let Some(av) = self.avatars.get(&anim.player_id)
-                    && av.missing_comps == 0
-                    && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+        let anims = self.emotes.take_pending();
+        for anim in anims {
+            let is_stop = self.emotes.apply_anim_state(&anim);
+            if Some(anim.player_id) == local_player_id {
+                if local_ped >= MIN_USER_ADDR
+                    && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
                 {
-                    let _ = unsafe {
-                        engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
+                    let ok = unsafe {
+                        engine_apply_ped_anim(title.base, &w3d, &ext, local_ped, handle, &anim)
                     };
+                    // One line per local emote, so an in-game check shows whether the
+                    // dictionary and clip exist in this game (ok=false: not found).
+                    crate::diag_log::log(
+                        "emote_local",
+                        &format!(
+                            "dict=0x{:08X} clip=0x{:08X} stop={is_stop} ok={ok}",
+                            anim.dict_hash, anim.clip_hash
+                        ),
+                    );
                 }
+            } else if let Some(av) = self.avatars.get(&anim.player_id)
+                && av.missing_comps == 0
+                && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+            {
+                let _ = unsafe {
+                    engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
+                };
             }
         }
-        self.active_anims
-            .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
+        let avatars = &self.avatars;
+        self.emotes
+            .retain_live(|pid| Some(pid) == local_player_id || avatars.contains_key(&pid));
         // Start emote clips whose set streamed in; keep playing ones updated.
         unsafe { crate::emote_clip::tick(Instant::now()) };
 
@@ -4518,9 +4246,7 @@ impl StandaloneWorldSync {
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
-        self.pending_anims.clear();
-        self.active_anims.clear();
-        self.interrupted_emotes.clear();
+        self.emotes.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -5054,9 +4780,7 @@ impl StandaloneWorldSync {
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
-        self.pending_anims.clear();
-        self.active_anims.clear();
-        self.interrupted_emotes.clear();
+        self.emotes.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -5151,6 +4875,7 @@ impl StandaloneWorldSync {
         cv: &ResolvedCombatVehicleSync,
         local_player_id: Option<PlayerId>,
         local_ped: usize,
+        local_snap: LocalVehicleSnapshot,
         remote_players: &[(PlayerId, PlayerState)],
         remote_vehicles: &[(NetEntityId, VehicleState)],
         state_bags: &StateBagStore,
@@ -5168,20 +4893,18 @@ impl StandaloneWorldSync {
             self.passenger_redirect.reset();
             return;
         };
-        // Drive the state machine strictly from `comp47` (`read_ped_seat_state`) rather than
+        // Drive the state machine strictly from `comp47` (`Comp47SeatState`) rather than
         // `local_veh_ptr` (which falls back to `comp46+0xda0` on approach), so a `comp46`
         // `veh_ptr -> driver_ped` approach transition never swallows the rising edge or falsely
         // arms the 1200 ms exit cooldown.
-        let seat_state = read_ped_seat_state(base, ext, local_ped, local_handle);
-        let Some(comp47_veh) = comp47_vehicle_ptr(seat_state) else {
+        let Some(comp47_veh) = local_snap.comp47_resolved_vehicle() else {
             return;
         };
-        let interaction = read_local_vehicle_interaction(base, ext, local_ped, comp47_veh);
         let Some(target_ped_ptr) = self.passenger_redirect.observe_and_rising_target(
             local_ped,
             local_handle,
-            comp47_veh,
-            interaction.comp46_alt_ptr,
+            comp47_veh.map(Comp47VehiclePtr::as_raw),
+            local_snap.comp46.target_raw(),
             now,
         ) else {
             return;
@@ -5315,16 +5038,16 @@ impl StandaloneWorldSync {
         ext: &ResolvedExtendedSync,
         cv: &ResolvedCombatVehicleSync,
         w3d: &ResolvedWorld3dSync,
-        local_ped: usize,
+        _local_ped: usize,
         local_pos: [f32; 3],
         local_seat: Option<(usize, i8)>,
+        local_snap: LocalVehicleSnapshot,
         local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
         player_history: &BTreeMap<PlayerId, americasm_proto::RemotePlayer>,
         now: Instant,
     ) {
         let local_veh_ptr = local_seat.map(|(veh, _)| veh);
-        let local_interaction = read_local_vehicle_interaction(base, ext, local_ped, local_veh_ptr);
         self.scratch_live_peds.clear();
         for &(id, _) in remote_players {
             self.scratch_live_peds.insert(id);
@@ -5787,7 +5510,7 @@ impl StandaloneWorldSync {
                     let mut t = av.begin_seat_request(target, now);
                     let defer = seat_idx == 0
                         && av.contended_deferral.should_defer(
-                            local_interaction.is_entering_or_contending(veh_ptr, av.ped_ptr),
+                            local_snap.is_entering_or_contending(veh_ptr, av.ped_ptr),
                             now,
                         );
                     if !defer && self.seat_fence.seat_try_due(&t, now) {
@@ -7429,384 +7152,6 @@ fn heading_from_quat(q: [f32; 4]) -> f32 {
     sanitize_f32(siny_cosp.atan2(cosy_cosp))
 }
 
-/// Preserves host engine's grounded Z within `2.5 m` so remote on-foot avatars stay planted on
-/// sidewalks, curbs, and slopes without floating or sinking. Returns `(resolved_z, snapped)`.
-#[inline]
-pub fn resolve_on_foot_ground_z(live_z: f32, net_z: f32) -> (f32, bool) {
-    if !live_z.is_finite() || !net_z.is_finite() {
-        return (sanitize_f32(net_z), true);
-    }
-    if (live_z - net_z).abs() <= GROUND_Z_PRESERVE_THRESHOLD_M {
-        (live_z, false)
-    } else {
-        (net_z, true)
-    }
-}
-
-/// A remote walker whose network height stays this far (m) from where the engine holds it is moved
-/// to the network height: a car roof or a ledge its copy did not climb (v10.17).
-pub const PED_HEIGHT_OFF_M: f32 = 0.45;
-/// How long the height must stay off before the ped is moved.
-const PED_HEIGHT_OFF_FOR: Duration = Duration::from_millis(400);
-/// A second move up this soon after the last one means this client has no surface there (the
-/// engine dropped the ped again) ...
-const PED_HEIGHT_NO_SURFACE_WINDOW: Duration = Duration::from_secs(2);
-/// ... and the ped stays on this client's ground that long. Holding it in the air instead was
-/// tried (live 2026-12-10): the engine plays its fall and lands it in a ragdoll.
-const PED_HEIGHT_NO_SURFACE_HOLD: Duration = Duration::from_secs(10);
-/// A move down (the copy stands on something the sender does not) at most this often: the engine
-/// pushes a ped out of whatever it is placed in.
-const PED_HEIGHT_DOWN_EVERY: Duration = Duration::from_secs(2);
-/// Upward speed (m/s) that marks a jump. Walking up stairs stays well below it. A jump's height
-/// is not copied (written heights made the engine play a fall and a ragdoll landing, live
-/// 2026-12-10). Draw a short arc from local ground instead.
-pub const PED_JUMP_UP_SPEED_MPS: f32 = 2.5;
-/// A jump counts as landed once its vertical speed is this small (m/s) again ...
-const PED_JUMP_LANDED_VZ_MPS: f32 = 0.5;
-/// ... after it fell faster than this (m/s), or once it is this old (a jump onto a ledge barely
-/// falls).
-const PED_JUMP_FELL_VZ_MPS: f32 = -1.0;
-const PED_JUMP_LEDGE_AFTER: Duration = Duration::from_millis(800);
-/// The first frames of a jump can still read a small speed: never landed sooner.
-const PED_JUMP_MIN: Duration = Duration::from_millis(250);
-/// The longest a jump lasts.
-const PED_JUMP_MAX: Duration = Duration::from_millis(1500);
-/// A placed height is written only when the engine has the ped further off than this (m).
-const PED_HEIGHT_WRITE_EPS_M: f32 = 0.03;
-
-/// How a remote walker's height is drawn this frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PedHeightAction {
-    /// Keep the height the engine gives it, so its feet stay on this client's ground.
-    Ground,
-    /// Move it to the network height once (the height stayed off).
-    Place,
-    /// More than [`GROUND_Z_PRESERVE_THRESHOLD_M`] off: snap there (a teleport, a fall).
-    Snap,
-}
-
-/// Height rules for one remote walker (v10.17). The engine keeps a ped on the ground it stands
-/// on here, and our ground rule kept that height up to 2.5 m away from the network one, so a
-/// player standing on a car roof was drawn on the ground beside it.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PedHeightFollow {
-    off_since: Option<Instant>,
-    last_up_place: Option<Instant>,
-    last_down_place: Option<Instant>,
-    /// No surface on this client where the sender stands: no move up until then.
-    up_blocked_until: Option<Instant>,
-    jump: Option<RemoteJump>,
-    last_height: Option<(f32, Instant)>,
-    rise_origin: Option<PedRise>,
-    early_ascent: Option<(f32, Instant, Instant)>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PedRise {
-    origin_z: f32,
-    started: Instant,
-    first_rise: Instant,
-    launch_speed: f32,
-    last_speed: f32,
-    packet_only: bool,
-}
-
-/// Look at completed segments only. An interpolated draw frame may
-/// straddle the fastest part of takeoff even with every packet present.
-fn recent_takeoff(
-    peer: &americasm_proto::RemotePlayer,
-    render_ms: u64,
-    interval_ms: u64,
-) -> Option<f32> {
-    let mut before = None;
-    let mut previous = None;
-    let mut latest = None;
-    for (_, stamp, state) in peer.snapshots_iter() {
-        if stamp > render_ms {
-            break;
-        }
-        before = previous;
-        previous = latest;
-        latest = Some((stamp, state));
-    }
-    let (a_ms, a) = previous?;
-    let (b_ms, b) = latest?;
-    let span = b_ms.checked_sub(a_ms)?;
-    let on_foot = |st: &PlayerState| {
-        st.player_id == peer.player_id
-            && st.ped_model == b.ped_model
-            && !st.veh_net_id.is_valid()
-            && st.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) == 0
-            && st.vel[2].abs() < PED_JUMP_LANDED_VZ_MPS
-    };
-    if span != interval_ms
-        || !(4..=150).contains(&span)
-        || render_ms - b_ms >= span
-        || !on_foot(a)
-        || !on_foot(b)
-    {
-        return None;
-    }
-    let speed = (b.pos[2] - a.pos[2]) * 1000. / span as f32;
-    if (3.0..=6.5).contains(&speed) {
-        return Some(speed);
-    }
-
-    // Each compact endpoint rounds by up to half a position increment.
-    // Accept a borderline rise only after another full, slower climb.
-    // A flat or steady ramp cannot supply this confirmation.
-    const HEIGHT_INCREMENT_M: f32 = 1.0 / 2048.0;
-    let (prev_ms, prev) = before?;
-    if a_ms.checked_sub(prev_ms)? != span || !on_foot(prev) {
-        return None;
-    }
-    let rise = a.pos[2] - prev.pos[2];
-    let initial_speed = rise * 1000. / span as f32;
-    (rise + HEIGHT_INCREMENT_M >= 3.0 * span as f32 / 1000.
-        && initial_speed < 3.0
-        && speed >= PED_JUMP_UP_SPEED_MPS
-        && initial_speed - speed > 0.1)
-        .then_some(initial_speed)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RemoteJump {
-    started: Instant,
-    fell: bool,
-    ground_z: f32,
-    speed: f32,
-}
-
-impl PedHeightFollow {
-    // Movement tasks keep the remote ped grounded even after a velocity impulse.
-    // Draw one short arc relative to its local ground, never chase airborne
-    // packet heights. Return control on a new surface or a stale frame.
-    fn visual_jump_z(&self, engine_z: f32, now: Instant) -> Option<f32> {
-        let jump = self.jump?;
-        let t = now.saturating_duration_since(jump.started).as_secs_f32();
-        if t > 0.7 || !(-0.3..=0.8).contains(&(engine_z - jump.ground_z)) {
-            return None;
-        }
-        let rise = jump.speed.clamp(3.0, 4.0) * t * (1.0 - t / 0.6).max(0.0);
-        Some(jump.ground_z + rise)
-    }
-
-    pub fn is_jumping(&self) -> bool {
-        self.jump.is_some()
-    }
-
-    /// Whether moves up are held off because this client has no surface there.
-    pub fn up_blocked(&self, now: Instant) -> bool {
-        self.up_blocked_until.is_some_and(|t| now < t)
-    }
-
-    /// The height to draw the ped at this frame and how. `engine_z` is where the engine has it,
-    /// `net_z` / `net_vz` the network height and vertical speed.
-    pub fn step(
-        &mut self,
-        engine_z: f32,
-        net_z: f32,
-        net_vz: f32,
-        now: Instant,
-    ) -> (f32, PedHeightAction) {
-        self.step_at_interval(
-            engine_z,
-            net_z,
-            net_vz,
-            now,
-            americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS,
-        )
-    }
-
-    fn step_at_interval(
-        &mut self,
-        engine_z: f32,
-        net_z: f32,
-        net_vz: f32,
-        now: Instant,
-        interval_ms: u64,
-    ) -> (f32, PedHeightAction) {
-        self.step_with_takeoff(engine_z, net_z, net_vz, now, interval_ms, || None)
-    }
-
-    fn step_with_takeoff(
-        &mut self,
-        engine_z: f32,
-        net_z: f32,
-        net_vz: f32,
-        now: Instant,
-        interval_ms: u64,
-        takeoff: impl FnOnce() -> Option<f32>,
-    ) -> (f32, PedHeightAction) {
-        let (ground_z, snapped) = resolve_on_foot_ground_z(engine_z, net_z);
-        if snapped {
-            *self = Self::default();
-            return (ground_z, PedHeightAction::Snap);
-        }
-        // Some physics reads do not report the upward velocity. Require a
-        // sustained rise over multiple samples, never a single step up a curb.
-        let previous = self.last_height.replace((net_z, now));
-        let early = self.early_ascent.take();
-        let rising = previous.and_then(|(z, time)| {
-            let dt = now.saturating_duration_since(time).as_secs_f32();
-            if !(0.004..=0.15).contains(&dt) {
-                return None;
-            }
-            let speed = (net_z - z) / dt;
-            // A missing takeoff packet can compress two ticks of ascent into
-            // one. Keep that steep segment as evidence, never as a launch.
-            let min = if self.rise_origin.is_some() { 1.7 } else { 3.0 };
-            // The first interpolated segment can be shallower than takeoff, and
-            // a borderline rounded takeoff can dip below 2.5 m/s on the frame
-            // where the second confirming packet arrives. Keep the lead-in across
-            // continuous >= 1.7 m/s ascent once started at >= 2.5 m/s.
-            let takeoff_min = if early.is_some() {
-                1.7
-            } else {
-                PED_JUMP_UP_SPEED_MPS
-            };
-            if self.rise_origin.is_none() && (takeoff_min..min).contains(&speed) {
-                self.early_ascent = early
-                    .or_else(|| (speed >= PED_JUMP_UP_SPEED_MPS).then_some((z, time, now)));
-                if net_vz.abs() < PED_JUMP_LANDED_VZ_MPS
-                    && let Some(measured) = takeoff()
-                {
-                    return Some((z, time, measured, true));
-                }
-            }
-            if !(min..=10.0).contains(&speed) {
-                return None;
-            }
-            self.early_ascent = early;
-            Some((z, time, speed, false))
-        });
-        let inferred = match rising {
-            Some((z, time, speed, packet_only)) => {
-                let rise = self.rise_origin.get_or_insert(PedRise {
-                    origin_z: z,
-                    started: time,
-                    first_rise: now,
-                    launch_speed: speed.min(4.0),
-                    last_speed: speed,
-                    packet_only,
-                });
-                if speed >= 3.0 && !packet_only {
-                    rise.packet_only = false;
-                }
-                // A single interpolated step can span several render frames.
-                // Require a full tick between the first and last rising segments,
-                // and a sustained jump pace rather than a curb followed by a ramp.
-                // Keep the 40 ms evidence window on faster servers and before
-                // receiving a clock. A slower server can stretch a single step.
-                let tick = Duration::from_millis(
-                    interval_ms.max(americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS),
-                );
-                // Count the lead-in only once clear of local ground.
-                // The steep segment and >= 22 cm continuous climb stay mandatory.
-                let (origin_z, started, first) = early
-                    .filter(|&(_, _, first_at)| {
-                        net_z - engine_z > PED_HEIGHT_OFF_M
-                            && rise.first_rise.saturating_duration_since(first_at) <= tick * 5
-                    })
-                    .unwrap_or((rise.origin_z, rise.started, rise.first_rise));
-                let height = net_z - origin_z;
-                // Near the apex, require deceleration to distinguish a
-                // slowing jump from a steady uphill pace.
-                let slowing = now.saturating_duration_since(first) >= tick * 2
-                    && rise.last_speed - speed > 0.1
-                    // A late first read omits the fastest part of takeoff.
-                    // An avatar already clear of local ground can still qualify.
-                    && (net_z - engine_z > PED_HEIGHT_OFF_M
-                        || height >= 3.0 * now.saturating_duration_since(started).as_secs_f32());
-                rise.last_speed = speed;
-                let sustained = time.saturating_duration_since(first) >= tick
-                    && (speed > PED_JUMP_UP_SPEED_MPS || slowing);
-                // A long first frame can already cover the entire takeoff. The
-                // next rise must carry the ped beyond the ground tolerance.
-                let long_frame = rise.first_rise.duration_since(rise.started) >= tick * 2
-                    && height > PED_HEIGHT_OFF_M;
-                (z > origin_z
-                    && speed <= 6.5
-                    && height >= 0.22
-                    && (sustained || long_frame)
-                    && (!rise.packet_only || net_z - engine_z > PED_HEIGHT_OFF_M))
-                    .then_some(rise.launch_speed)
-            }
-            None => {
-                self.rise_origin = None;
-                None
-            }
-        };
-        let vz = if net_vz.is_finite() { net_vz } else { 0.0 };
-        let launch = if vz > PED_JUMP_UP_SPEED_MPS && vz <= 6.5 {
-            Some(vz)
-        } else if vz.abs() < PED_JUMP_LANDED_VZ_MPS {
-            inferred
-        } else {
-            None
-        };
-        if let Some(speed) = launch
-            && self.jump.is_none()
-            && (-0.2..=0.85).contains(&(net_z - engine_z))
-        {
-            self.jump = Some(RemoteJump {
-                started: now,
-                fell: false,
-                ground_z: engine_z,
-                speed,
-            });
-        }
-        if let Some(jump) = self.jump.as_mut() {
-            if vz < PED_JUMP_FELL_VZ_MPS {
-                jump.fell = true;
-            }
-            let age = now.saturating_duration_since(jump.started);
-            let landed = age >= PED_JUMP_MIN
-                && vz.abs() < PED_JUMP_LANDED_VZ_MPS
-                && (jump.fell || age >= PED_JUMP_LEDGE_AFTER);
-            if landed || age >= PED_JUMP_MAX {
-                self.jump = None;
-            }
-            self.off_since = None;
-            return (engine_z, PedHeightAction::Ground);
-        }
-
-        let off = net_z - engine_z;
-        if off.abs() <= PED_HEIGHT_OFF_M {
-            self.off_since = None;
-            return (engine_z, PedHeightAction::Ground);
-        }
-        let since = *self.off_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < PED_HEIGHT_OFF_FOR {
-            return (engine_z, PedHeightAction::Ground);
-        }
-        if off > 0.0 {
-            self.off_since = None;
-            if self.up_blocked(now) {
-                return (engine_z, PedHeightAction::Ground);
-            }
-            let again = self
-                .last_up_place
-                .is_some_and(|t| now.saturating_duration_since(t) < PED_HEIGHT_NO_SURFACE_WINDOW);
-            if again {
-                self.up_blocked_until = Some(now + PED_HEIGHT_NO_SURFACE_HOLD);
-                return (engine_z, PedHeightAction::Ground);
-            }
-            self.last_up_place = Some(now);
-            return (net_z, PedHeightAction::Place);
-        }
-        let due = self
-            .last_down_place
-            .is_none_or(|t| now.saturating_duration_since(t) >= PED_HEIGHT_DOWN_EVERY);
-        if due {
-            self.off_since = None;
-            self.last_down_place = Some(now);
-            return (net_z, PedHeightAction::Place);
-        }
-        (engine_z, PedHeightAction::Ground)
-    }
-}
-
 /// Minimum squared distance (`4 m`) from the local player to BOTH the target
 /// and live vehicle positions before a parked angle recovery may run.
 const VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ: f32 = 4.0 * 4.0;
@@ -8417,84 +7762,6 @@ pub fn is_valid_ped_entity(ped_ptr: usize, expected_handle: u32, expected_vtable
         && read_u32_safe(ped_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ExitRetry {
-    tries: u16,
-    next_at: Instant,
-}
-
-impl ExitRetry {
-    /// Only observe while a seat job is in flight or an exit was just refused.
-    /// A pending warp can still attach the ped after a transient on-foot read.
-    fn observe_only(
-        retry: Option<Self>,
-        now: Instant,
-        fenced: bool,
-        entry_pending: bool,
-        observe: impl FnOnce() -> PedSeatState,
-    ) -> Option<UnseatOutcome> {
-        if !fenced && retry.is_none_or(|r| now >= r.next_at) {
-            return None;
-        }
-        Some(match observe() {
-            PedSeatState::OnFoot if !(entry_pending && fenced) => UnseatOutcome::OnFoot,
-            PedSeatState::InVehicle { .. } => UnseatOutcome::StillSeated,
-            _ => UnseatOutcome::Unknown,
-        })
-    }
-
-    fn refused(previous: Option<Self>, now: Instant) -> Self {
-        let tries = previous.map_or(1, |r| r.tries.saturating_add(1));
-        Self {
-            tries,
-            next_at: now + seat_retry_delay(tries),
-        }
-    }
-}
-
-/// Consume a remote occupant's last confirmed or in-flight seat before
-/// running on-foot tasks. Return whether the on-foot update can proceed.
-fn release_remote_occupant(
-    seated: &mut Option<SeatTarget>,
-    pending: &mut Option<SeatTry>,
-    unseat: impl FnOnce(NetEntityId) -> UnseatOutcome,
-) -> bool {
-    let Some((vid, _, _)) = seated.or(pending.map(|t| t.target)) else {
-        return true;
-    };
-    if !matches!(unseat(vid), UnseatOutcome::Unseated | UnseatOutcome::OnFoot) {
-        return false;
-    }
-    *seated = None;
-    *pending = None;
-    true
-}
-
-// Only forget a local seat after the engine confirms the exit. On failure
-// leave the occupied car to the game, just as for a lost driver binding.
-fn release_local_occupant(
-    local: &mut Option<usize>,
-    removed: usize,
-    unseat: impl FnOnce() -> UnseatOutcome,
-) -> bool {
-    if *local != Some(removed) {
-        return true;
-    }
-    if !matches!(unseat(), UnseatOutcome::Unseated | UnseatOutcome::OnFoot) {
-        return false;
-    }
-    forget_if_same(local, removed);
-    true
-}
-
-/// Drops the cached local vehicle pointer when that exact vehicle is about to be destroyed, so
-/// nothing later in the same tick dereferences or warps into the freed `CVehicle`.
-fn forget_if_same(local_veh_ptr: &mut Option<usize>, destroyed: usize) {
-    if *local_veh_ptr == Some(destroyed) {
-        *local_veh_ptr = None;
-    }
-}
-
 /// Upper bound on distinct doors kept in `applied_doors` (same as the transport's door cap).
 pub const MAX_APPLIED_DOORS: usize = 2048;
 
@@ -8993,23 +8260,6 @@ fn write_ped_velocity(
     }
 }
 
-/// Component slots the engine uses without checking in the calls we make on remote peds (atlas
-/// 16.2, vimp item 4): task giving (0x03, 0x40), clearing tasks (0x12), clothing (0x07), health
-/// (0x18: the ped type's slot byte at +0x4D of its entry in the type table, read live) and the
-/// task part behind knock-outs and ragdolls (0x46). Far, simplified peds lack some of them, and
-/// those calls then crash. Live scan 2026-12-10: ambient peds 20-360 m away lacked 0x40 and 0x46
-/// (and physics, 0x32); our avatars had all of them.
-pub const PED_GUARD_SLOTS: [(usize, &str); 6] = [
-    (0x03, "task"),
-    (0x07, "clothing"),
-    (0x12, "clear_tasks"),
-    (0x18, "health"),
-    (0x40, "config"),
-    (0x46, "task_part"),
-];
-/// How often (ticks) each remote ped's guard components are checked.
-const PED_GUARD_EVERY: u64 = 15;
-
 /// Which [`PED_GUARD_SLOTS`] `ped_handle` lacks (bit `i` = slot `i`); `None` when the component
 /// tables are not resolved or not readable (never blocks then).
 fn missing_ped_guard_slots(base: usize, ext: &ResolvedExtendedSync, ped_handle: u32) -> Option<u8> {
@@ -9031,78 +8281,12 @@ fn missing_ped_guard_slots(base: usize, ext: &ResolvedExtendedSync, ped_handle: 
     Some(missing)
 }
 
-/// The names of the guard components in `missing`, for the log.
-pub fn ped_guard_slot_names(missing: u8) -> String {
-    PED_GUARD_SLOTS
-        .iter()
-        .enumerate()
-        .filter(|(bit, _)| missing & (1 << bit) != 0)
-        .map(|(_, (_, name))| *name)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 unsafe fn engine_destroy_ped(base: usize, ws: &ResolvedWorldSync, ped: usize) {
     // An emote clip helper bound to this ped must stop before the ped goes away.
     unsafe { crate::emote_clip::release_for_ped(ped) };
     type DestroyFn = unsafe extern "C" fn(*mut u8);
     let f: DestroyFn = unsafe { std::mem::transmute(base + ws.ped_destroy_wrapper) };
     unsafe { f(ped as *mut u8) };
-}
-
-/// Engine-walk share for one frame: how far the engine moved the ped along the direction its
-/// network position moved since our last write, and how far that network position moved (m).
-/// Only forward progress counts, so collision push-back out of a wall the network path runs
-/// through no longer reads as walking.
-fn engine_walk_step(
-    last_written: [f32; 3],
-    engine_pos: [f32; 3],
-    last_net: [f32; 3],
-    net_pos: [f32; 3],
-) -> (f32, f32) {
-    let net = [net_pos[0] - last_net[0], net_pos[1] - last_net[1]];
-    let eng = [
-        engine_pos[0] - last_written[0],
-        engine_pos[1] - last_written[1],
-    ];
-    let net_step = net[0].hypot(net[1]);
-    if !net_step.is_finite() || net_step < 1e-4 {
-        return (0.0, 0.0);
-    }
-    let forward = ((eng[0] * net[0] + eng[1] * net[1]) / net_step).max(0.0);
-    (if forward.is_finite() { forward } else { 0.0 }, net_step)
-}
-
-/// Where a ped sits, read from its vehicle component (`PED_COMP_VEHICLE_SLOT`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PedSeatState {
-    /// The component could not be read, or it does not belong to this ped.
-    Unknown,
-    OnFoot,
-    /// Seated in `veh`; `comp` is the ped's vehicle component.
-    InVehicle {
-        comp: usize,
-        veh: usize,
-    },
-}
-
-/// Classifies raw ped vehicle-component fields: the back pointer to the ped (`+0x8`), the flags
-/// byte (`+0x10`) and the vehicle pointer (`+0x898`).
-pub fn classify_ped_seat(
-    comp: usize,
-    ped_back_ptr: u64,
-    ped_ptr: usize,
-    flags: u8,
-    veh_raw: u64,
-) -> PedSeatState {
-    if comp < MIN_USER_ADDR || untag_ptr(ped_back_ptr) != ped_ptr {
-        return PedSeatState::Unknown;
-    }
-    let veh = untag_ptr(veh_raw);
-    if flags & PED_IN_VEHICLE_BIT == 0 || veh < MIN_USER_ADDR {
-        return PedSeatState::OnFoot;
-    }
-    PedSeatState::InVehicle { comp, veh }
 }
 
 fn read_ped_seat_state(
@@ -9127,51 +8311,6 @@ fn read_ped_seat_state(
     ) {
         (Some(back), Some(flags), Some(veh)) => classify_ped_seat(comp, back, ped_ptr, flags, veh),
         _ => PedSeatState::Unknown,
-    }
-}
-
-/// What [`engine_unseat_ped_now`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnseatOutcome {
-    /// The ped was not in a vehicle.
-    OnFoot,
-    /// Taken out of its vehicle.
-    Unseated,
-    /// The engine call ran but the ped still sits in the vehicle.
-    StillSeated,
-    /// Seated in a vehicle not known to be alive; left alone, since the call reads the vehicle.
-    VehicleGone,
-    /// The ped's vehicle component could not be read.
-    Unknown,
-    /// `ped_set_out_of_vehicle` is missing from the signatures file.
-    Unavailable,
-}
-
-impl UnseatOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OnFoot => "on_foot",
-            Self::Unseated => "unseated",
-            Self::StillSeated => "still_seated",
-            Self::VehicleGone => "vehicle_gone",
-            Self::Unknown => "unknown",
-            Self::Unavailable => "unavailable",
-        }
-    }
-}
-
-/// Decides whether the instant warp-out may run, returning the ped's vehicle component.
-pub fn plan_unseat(
-    state: PedSeatState,
-    vehicle_alive: bool,
-    have_fn: bool,
-) -> Result<usize, UnseatOutcome> {
-    match state {
-        PedSeatState::Unknown => Err(UnseatOutcome::Unknown),
-        PedSeatState::OnFoot => Err(UnseatOutcome::OnFoot),
-        PedSeatState::InVehicle { .. } if !vehicle_alive => Err(UnseatOutcome::VehicleGone),
-        PedSeatState::InVehicle { .. } if !have_fn => Err(UnseatOutcome::Unavailable),
-        PedSeatState::InVehicle { comp, .. } => Ok(comp),
     }
 }
 
@@ -9263,11 +8402,6 @@ fn is_valid_ped_handle(ped_handle: u32) -> bool {
     ped_handle != 0 && (ped_handle & PED_HANDLE_TYPE_MASK) == PED_HANDLE_TYPE_PED
 }
 
-#[inline]
-fn is_plausible_user_ptr(addr: usize) -> bool {
-    (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&addr)
-}
-
 /// Bounded, non-proximity deferral state for remote-driver recovery while the local ped
 /// executes a verified engine vehicle-entry transition. Bare distance alone must never
 /// activate this guard; once `CONTENDED_ENTRY_DEFER_MAX` elapses, recovery resumes.
@@ -9293,67 +8427,40 @@ impl ContendedSeatDeferral {
     }
 }
 
-/// Engine-pointer-verified view of the local ped's current vehicle / driver interaction.
-/// Strictly derived from live `comp47`/`comp46+0xda0` pointers — never bare world proximity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LocalVehicleInteraction {
-    pub local_veh_ptr: Option<usize>,
-    pub comp46_alt_ptr: Option<usize>,
-}
-
-impl LocalVehicleInteraction {
-    /// Returns `true` when the local ped is inside `veh_ptr` or its `comp46+0xda0` directly
-    /// targets `veh_ptr` or the seated remote driver `driver_ped_ptr`.
-    pub fn touches_shared_driver(&self, veh_ptr: usize, driver_ped_ptr: usize) -> bool {
-        if veh_ptr == 0 {
-            return false;
-        }
-        self.local_veh_ptr == Some(veh_ptr)
-            || self.comp46_alt_ptr == Some(veh_ptr)
-            || (driver_ped_ptr != 0 && self.comp46_alt_ptr == Some(driver_ped_ptr))
-    }
-
-    /// Returns `true` only while the local ped executes a verified engine boarding or
-    /// front-seat contention transition targeting `veh_ptr` or `driver_ped_ptr`.
-    pub fn is_entering_or_contending(&self, veh_ptr: usize, driver_ped_ptr: usize) -> bool {
-        if veh_ptr == 0 {
-            return false;
-        }
-        let targeting_car_on_foot =
-            self.comp46_alt_ptr == Some(veh_ptr) && self.local_veh_ptr != Some(veh_ptr);
-        let targeting_driver = driver_ped_ptr != 0 && self.comp46_alt_ptr == Some(driver_ped_ptr);
-        targeting_car_on_foot || targeting_driver
-    }
-}
-
-fn read_local_vehicle_interaction(
+/// Reads the local ped's authoritative `comp47` seat state and `comp46+0xda0` interaction target
+/// in one pass, keeping the two pointer domains strictly separated by type.
+pub(crate) fn read_local_vehicle_snapshot(
     base: usize,
     ext: &ResolvedExtendedSync,
     local_ped: usize,
-    local_veh_ptr: Option<usize>,
-) -> LocalVehicleInteraction {
-    let comp46_alt_ptr = is_plausible_user_ptr(local_ped)
-        .then(|| read_u32_safe(local_ped + ENTITY_HANDLE_OFF))
-        .flatten()
-        .filter(|&h| is_valid_ped_handle(h))
-        .and_then(|h| {
-            resolve_ped_comp(
-                base,
-                ext,
-                h,
-                PED_COMP_VEH_ALT_SLOT,
-                PED_VEH_ALT_FLAG_OFF + 1,
-            )
-        })
-        .filter(|&comp46| {
-            read_u8_safe(comp46 + PED_VEH_ALT_FLAG_OFF).is_some_and(|flag| (flag & 1) != 0)
-        })
-        .and_then(|comp46| read_u64_safe(comp46 + PED_VEH_ALT_PTR_OFF).map(untag_ptr))
-        .filter(|&ptr| is_plausible_user_ptr(ptr));
-    LocalVehicleInteraction {
-        local_veh_ptr,
-        comp46_alt_ptr,
-    }
+    local_handle: u32,
+) -> LocalVehicleSnapshot {
+    let comp47 = Comp47SeatState::from_ped_seat_state(read_ped_seat_state(
+        base,
+        ext,
+        local_ped,
+        local_handle,
+    ));
+    let comp46 = resolve_ped_comp(
+        base,
+        ext,
+        local_handle,
+        PED_COMP_VEH_ALT_SLOT,
+        PED_VEH_ALT_FLAG_OFF + 1,
+    )
+    .and_then(|comp46| {
+        let flag = read_u8_safe(comp46 + PED_VEH_ALT_FLAG_OFF)?;
+        let raw_ptr = read_u64_safe(comp46 + PED_VEH_ALT_PTR_OFF)?;
+        let ptr = untag_ptr(raw_ptr);
+        let entity_type = if (flag & 1) != 0 && is_plausible_user_ptr(ptr) {
+            read_u8_safe(ptr + ENTITY_TYPE_OFF)
+        } else {
+            None
+        };
+        Some(Comp46InteractionState::classify(flag, raw_ptr, entity_type))
+    })
+    .unwrap_or_else(Comp46InteractionState::empty);
+    LocalVehicleSnapshot::new(comp47, comp46)
 }
 
 /// Per-client rising-edge and cooldown tracker for redirecting ordinary `Y`/`F` carjack attempts
@@ -9428,6 +8535,7 @@ impl PassengerRedirectState {
 }
 
 /// Maps live `comp47` seat state to `Some(Option<veh_ptr>)`, failing closed (`None`) on `Unknown`.
+#[cfg(test)]
 #[inline]
 fn comp47_vehicle_ptr(state: PedSeatState) -> Option<Option<usize>> {
     match state {
@@ -10580,39 +9688,6 @@ pub fn detect_ped_seat_in_array(seat_peds: &[usize], target_ped: usize) -> Optio
     None
 }
 
-/// How a car's seat entries list the ped with entity handle `ped_handle`.
-pub fn seat_entry_of_handle(ped_handle: u32) -> u32 {
-    ((ped_handle >> HANDLE_GENERATION_SHIFT) << HANDLE_INDEX_MASK.count_ones())
-        | (ped_handle & HANDLE_INDEX_MASK)
-}
-
-/// The seat a ped with entity handle `ped_handle` holds in a car's seat entries, if any.
-pub fn seat_of_handle(seats: &[u32], ped_handle: u32) -> Option<i8> {
-    if ped_handle & HANDLE_INDEX_MASK == HANDLE_INDEX_MASK {
-        return None;
-    }
-    let needle = seat_entry_of_handle(ped_handle);
-    seats
-        .iter()
-        .take((MAX_VEHICLE_SEAT_IDX as usize) + 1)
-        .position(|&s| s == needle)
-        .and_then(|i| i8::try_from(i).ok())
-}
-
-/// Whether no seat of a car holds anyone.
-pub fn seats_all_empty(seats: &[u32]) -> bool {
-    seats
-        .iter()
-        .all(|&s| s & HANDLE_INDEX_MASK == HANDLE_INDEX_MASK)
-}
-
-// The seat getter returns components aligned to eight bytes. Clearing bit 3
-// shifts both fields back eight bytes on some cars. A Sultan then reported
-// its driver in slot 2 and its two rear passengers in slots 4 and 5.
-fn seat_component_address(component: *const u8) -> usize {
-    component.addr() & !0x7
-}
-
 /// The seat entries of `veh_ptr`, or `None` when its seat component cannot be read.
 ///
 /// # Safety
@@ -10640,36 +9715,6 @@ unsafe fn read_vehicle_seat_occupants(
         *seat = read_u32_safe(comp + VEH_SEAT_OCCUPANTS_OFF + i * 4)?;
     }
     Some(seats)
-}
-
-/// Builds a deterministic, sorted, deduplicated `(seat_idx, PlayerId)` list for a vehicle from
-/// the local player and remote players currently synced inside `veh_net_id`.
-pub fn build_vehicle_seat_occupants(
-    veh_net_id: NetEntityId,
-    local_pid: PlayerId,
-    local_seat: i8,
-    remote_players: &[(PlayerId, PlayerState)],
-) -> Vec<(i8, PlayerId)> {
-    let mut seats: Vec<(i8, PlayerId)> = Vec::new();
-    if local_pid.is_valid() && (0..=MAX_VEHICLE_SEAT_IDX).contains(&local_seat) {
-        seats.push((local_seat, local_pid));
-    }
-    if veh_net_id.is_valid() {
-        for &(pid, ref st) in remote_players {
-            if pid == local_pid || !pid.is_valid() {
-                continue;
-            }
-            if (st.flags & player_flags::IN_VEHICLE) != 0
-                && st.veh_net_id == veh_net_id
-                && (0..=MAX_VEHICLE_SEAT_IDX).contains(&st.seat_idx)
-                && !seats.iter().any(|&(s, _)| s == st.seat_idx)
-            {
-                seats.push((st.seat_idx, pid));
-            }
-        }
-    }
-    seats.sort_by_key(|&(seat, _)| seat);
-    seats
 }
 
 /// Parses a packed RGB color from a replicated Entity State Bag value (`Int(0xRRGGBB)` or
@@ -12548,21 +11593,6 @@ pub unsafe fn engine_fire_cosmetic_shot(
     Some(fired != 0)
 }
 
-/// The seat to move the local player to when another player holds the one the game put it in
-/// (pressing F at a car someone drives makes the game pull them out on this screen, while the
-/// server keeps them in the seat): the `attempt`-th passenger seat that no other player holds
-/// and the car's seat list does not show taken. `None` once none is left.
-pub fn local_seat_yield_target(
-    held_by_others: &[i8],
-    occupied: &[bool],
-    attempt: u8,
-) -> Option<i8> {
-    (1..=LOCAL_SEAT_YIELD_MAX_SEAT)
-        .filter(|s| !held_by_others.contains(s))
-        .filter(|&s| occupied.get(s as usize) == Some(&false))
-        .nth(usize::from(attempt))
-}
-
 /// Runs the engine's own revive on `ped` (health refilled, dead bits cleared, default task
 /// restored) and gives it the get-up task the engine builds. A plain health write leaves the
 /// dead bits of a ped that has been engine-dead for a while set.
@@ -12742,111 +11772,6 @@ unsafe fn read_vehicle_driver_seat_index(
     }
     let idx = (read_u32_safe(comp + VEH_SEAT_DRIVER_IDX_OFF)? & 0xFF) as u8 as i8;
     (0..VEH_SEAT_COUNT as i8).contains(&idx).then_some(idx)
-}
-
-/// A component can still point at a car while the ped is leaving it.
-/// Only a current listing of this ped authorizes a forced seat change.
-pub(crate) fn confirmed_yield_occupancy(
-    entries: Option<&[u32; VEH_SEAT_COUNT]>,
-    handle: Option<u32>,
-    current: i8,
-    driver: Option<i8>,
-) -> Option<[bool; VEH_SEAT_COUNT]> {
-    let entries = entries?;
-    let raw = seat_of_handle(entries, handle?)?;
-    let (here, rest) = entries[usize::from(raw.unsigned_abs())..].split_first()?;
-    // A transfer can temporarily list both seats. Neither is a safe source.
-    if rest.contains(here) {
-        return None;
-    }
-    if let Some(slot) = driver {
-        if observed_seat_number(raw, slot) != current {
-            return None;
-        }
-    } else {
-        // With no learned layout, raw 1 may be a rear seat while raw 3
-        // holds the front passenger. Only the sole-occupant driver fallback
-        // has no other body to displace. Wait for evidence in a shared car.
-        if current != 0
-            || entries
-                .iter()
-                .filter(|&&s| s & HANDLE_INDEX_MASK != HANDLE_INDEX_MASK)
-                .count()
-                != 1
-        {
-            return None;
-        }
-    }
-    Some(occupied_for_yield(entries, driver))
-}
-
-pub(crate) fn occupied_for_yield(
-    seats: &[u32; VEH_SEAT_COUNT],
-    observed: Option<i8>,
-) -> [bool; VEH_SEAT_COUNT] {
-    let driver = observed
-        .filter(|v| (0..=MAX_VEHICLE_SEAT_IDX).contains(v))
-        .unwrap_or(0);
-    let mut occupied = [false; VEH_SEAT_COUNT];
-    for (idx, &entry) in (0..=MAX_VEHICLE_SEAT_IDX).zip(seats) {
-        let seat = observed_seat_number(idx, driver);
-        occupied[usize::from(seat.unsigned_abs())] = entry & HANDLE_INDEX_MASK != HANDLE_INDEX_MASK;
-    }
-    occupied
-}
-
-// An occupied vehicle has a stronger signal than a model guess. A driver
-// actually placed at the wheel establishes the reference for that car.
-// Keep the mapping when the driver disconnects.
-// The adjacent front passenger is 1. Leave other passengers in list order.
-fn observed_seat_number(idx: i8, driver: i8) -> i8 {
-    if idx == driver {
-        0
-    } else if idx == driver + 1 {
-        1
-    } else if idx < driver {
-        idx + if driver < MAX_VEHICLE_SEAT_IDX { 2 } else { 1 }
-    } else {
-        idx
-    }
-}
-
-fn seat_with_observed_driver(
-    seats: &[u32],
-    ped_handle: u32,
-    driver_idx: Option<i8>,
-    observed: Option<i8>,
-) -> i8 {
-    if let Some(driver) = observed
-        && let Some(idx) = seat_of_handle(seats, ped_handle)
-    {
-        return observed_seat_number(idx, driver);
-    }
-    local_seat_from_entries(seats, ped_handle, driver_idx)
-}
-
-/// The local player's seat (`0` = driver) from a car's seat entries and the index of its driver's
-/// seat in them (`driver_idx`, read from the car).
-///
-/// A list index alone cannot establish who sits at the wheel. The player drives when
-/// listed in the driver's seat, or when alone in the car (F takes the driver's seat whenever it
-/// is free; no passenger key is bound). Otherwise a passenger, never seat 0. Not listed yet
-/// (getting in or out): the driver's seat when nobody else is in, else a passenger seat, so a
-/// passenger never drives the car.
-fn local_seat_from_entries(seats: &[u32], ped_handle: u32, driver_idx: Option<i8>) -> i8 {
-    let occupants = seats
-        .iter()
-        .filter(|&&s| s & HANDLE_INDEX_MASK != HANDLE_INDEX_MASK)
-        .count();
-    match seat_of_handle(seats, ped_handle) {
-        Some(idx) if occupants == 1 || driver_idx == Some(idx) => 0,
-        // Number passengers in list order, reserving zero for the driver.
-        // Count empty slots too, so another passenger leaving cannot renumber us.
-        Some(idx) if driver_idx.is_some_and(|driver| idx < driver) => idx + 1,
-        Some(idx) => idx,
-        None if occupants == 0 => 0,
-        None => 1,
-    }
 }
 
 /// Warps a remote ped into authoritative `seat_idx` (`0..=15`) of `veh_ptr` via AOB-resolved
@@ -18071,7 +16996,7 @@ mod layout_tests {
             speed: 1.,
             flags: 0,
         };
-        world.active_anims.insert(local, anim.clone());
+        world.emote_state_for_test().1.insert(local, anim.clone());
         world.interrupt_emote(local);
         world.interrupt_emote(local);
         anim.player_id = PlayerId(2);
@@ -18083,10 +17008,10 @@ mod layout_tests {
             world.flush_emote_stops(Some(local), MIN_USER_ADDR, |ped| stops.push(ped));
         }
         assert_eq!(stops, [MIN_USER_ADDR]);
-        assert_eq!(world.pending_anims.len(), 256);
+        assert_eq!(world.emote_state_for_test().0.len(), 256);
         anim.player_id = local;
         for leave in [false, true] {
-            world.active_anims.insert(local, anim.clone());
+            world.emote_state_for_test().1.insert(local, anim.clone());
             world.interrupt_emote(local);
             if leave {
                 world.peer_left(local);
@@ -18110,17 +17035,27 @@ mod layout_tests {
             speed: 1.,
             flags: 0,
         };
-        world.active_anims.insert(respawned, emote(respawned, 10));
-        world.active_anims.insert(bystander, emote(bystander, 11));
+        world
+            .emote_state_for_test()
+            .1
+            .insert(respawned, emote(respawned, 10));
+        world
+            .emote_state_for_test()
+            .1
+            .insert(bystander, emote(bystander, 11));
         world.interrupt_emote(respawned);
         world.queue_anim_sync(emote(respawned, 12));
         world.queue_anim_sync(emote(bystander, 13));
-        world.active_anims.insert(respawned, emote(respawned, 14));
+        world
+            .emote_state_for_test()
+            .1
+            .insert(respawned, emote(respawned, 14));
         world.clear_ped_emotes(respawned);
         assert!(world.active_anim(respawned).is_none());
         assert_eq!(world.active_anim(bystander).unwrap().clip_hash, 11);
         let pending_clips: Vec<_> = world
-            .pending_anims
+            .emote_state_for_test()
+            .0
             .iter()
             .map(|a| (a.player_id, a.clip_hash))
             .collect();

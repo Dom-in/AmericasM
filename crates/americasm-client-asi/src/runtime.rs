@@ -55,8 +55,7 @@ use crate::stability_hooks::StabilityHooks;
 use crate::story_purge::StoryPurgeHooks;
 use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
-    PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
-    PED_VEHICLE_PTR_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
+    PED_PHYSICS_VEL_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
     compute_local_player_flags, detect_seat_with_driver, engine_create_coord_blip,
     engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs,
     engine_read_ped_health, engine_read_ped_weapon_hash, engine_remove_native_blip,
@@ -96,25 +95,7 @@ enum LocalVehicleReport {
     Skip,
 }
 
-/// The local player sits in a seat another player holds (see
-/// [`crate::world_sync::local_seat_yield_target`]).
-#[derive(Clone, Copy, Debug)]
-struct LocalSeatYield {
-    veh: usize,
-    seat: i8,
-    /// Free seats tried so far.
-    attempt: u8,
-    next_at: Instant,
-    /// No free seat was left and the player was taken out of the car.
-    gave_up: bool,
-}
-/// How long a seat conflict lasts before the local player moves: another player's state can lag
-/// their exit by a packet or two.
-const SEAT_YIELD_AFTER: Duration = Duration::from_millis(300);
-/// Wait between two moves while the engine refuses one.
-const SEAT_YIELD_RETRY: Duration = Duration::from_millis(500);
-/// Free seats tried before the local player is taken out of the car instead.
-const SEAT_YIELD_MAX_ATTEMPTS: u8 = 4;
+use crate::world_sync::vehicle_seats::LocalSeatYield;
 
 /// host engine world sector scale (`32.0f` per sector).
 const WORLD_SECTOR_SCALE: f32 = 32.0;
@@ -188,9 +169,6 @@ static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
 const PROTAGONIST_JASON_HASH: u64 = 0xfbf1_dae4_1545_b75d;
 #[allow(dead_code)]
 const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
-const PED_COMP_VEH_ALT_SLOT: usize = 0x46;
-const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
-const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
 
 /// Lock-free counter bumped by the optional AOB-resolved `weapon_fire_event_site` hook.
 static PENDING_LOCAL_SHOTS: AtomicU32 = AtomicU32::new(0);
@@ -5453,17 +5431,8 @@ fn run_script_tick_inner(paused: bool) {
             held.contains(&seat).then_some((veh, seat, held))
         });
     if let Some((veh, seat, held)) = held_seat {
-        let mut y = match rt.seat_yield {
-            Some(y) if y.veh == veh && y.seat == seat => y,
-            _ => LocalSeatYield {
-                veh,
-                seat,
-                attempt: 0,
-                next_at: now + SEAT_YIELD_AFTER,
-                gave_up: false,
-            },
-        };
-        if !y.gave_up && now >= y.next_at {
+        let mut y = LocalSeatYield::for_conflict(rt.seat_yield, veh, seat, now);
+        if y.is_due(now) {
             let entries = unsafe {
                 crate::world_sync::debug_vehicle_seat_entries(
                     title.base,
@@ -5483,8 +5452,8 @@ fn run_script_tick_inner(paused: bool) {
             if occupied.is_none() {
                 // A missing actor or table is not evidence that the car is full.
                 // Keep yielding control while the engine finishes the transition.
-                y.next_at = now + SEAT_YIELD_RETRY;
-            } else if let Some(to) = target.filter(|_| y.attempt < SEAT_YIELD_MAX_ATTEMPTS) {
+                y.schedule_retry(now);
+            } else if let Some(to) = target.filter(|_| y.can_try_more()) {
                 let ok = unsafe {
                     crate::world_sync::engine_warp_ped_into_vehicle_seat(
                         title.base,
@@ -5504,8 +5473,7 @@ fn run_script_tick_inner(paused: bool) {
                         y.attempt
                     ),
                 );
-                y.attempt += 1;
-                y.next_at = now + SEAT_YIELD_RETRY;
+                y.record_attempt(now);
             } else {
                 let outcome = unsafe {
                     rt.world_sync.unseat_local_ped(
@@ -5525,7 +5493,7 @@ fn run_script_tick_inner(paused: bool) {
                         outcome.as_str()
                     ),
                 );
-                y.gave_up = true;
+                y.mark_gave_up();
             }
         }
         rt.seat_yield = Some(y);
@@ -8312,38 +8280,14 @@ fn read_local_player_state_with_vehicle(
             state.weapon_hash = gadget;
         }
 
-        // 3. Multi-seat vehicle occupancy (`PED_IN_VEHICLE_BIT = 0x20` at `[comp47 + 0x10]`, `veh_ptr` at `+0x898`)
-        //    with fallback to `PED_COMP_VEH_ALT_SLOT = 0x46` (`+0xdb2` flag, `+0xda0` ptr).
-        let mut seated_veh: Option<usize> = None;
-        if let Some(comp47) = read_ped_component_ptr(
-            base,
-            ext,
-            handle,
-            PED_COMP_VEHICLE_SLOT,
-            PED_VEHICLE_PTR_OFF + 8,
-        ) && read_u8_safe(comp47 + PED_VEHICLE_FLAGS_OFF)
-            .is_some_and(|flags| (flags & PED_IN_VEHICLE_BIT) != 0)
-            && let Some(veh_ptr) = read_u64_safe(comp47 + PED_VEHICLE_PTR_OFF).map(untag_ptr)
-            && veh_ptr != 0
-            && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
-        {
-            seated_veh = Some(veh_ptr);
-        }
-        if seated_veh.is_none()
-            && let Some(comp46) = read_ped_component_ptr(
-                base,
-                ext,
-                handle,
-                PED_COMP_VEH_ALT_SLOT,
-                PED_VEH_ALT_FLAG_OFF + 1,
-            )
-            && read_u8_safe(comp46 + PED_VEH_ALT_FLAG_OFF).is_some_and(|flag| (flag & 1) != 0)
-            && let Some(veh_ptr) = read_u64_safe(comp46 + PED_VEH_ALT_PTR_OFF).map(untag_ptr)
-            && veh_ptr != 0
-            && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
-        {
-            seated_veh = Some(veh_ptr);
-        }
+        // 3. Multi-seat vehicle occupancy via typed `LocalVehicleSnapshot`: prefers authoritative
+        //    `comp47` (`PED_COMP_VEHICLE = 0x47`, verified `ENTITY_TYPE_VEHICLE`), with explicit
+        //    telemetry-only fallback to `comp46` (`PED_COMP_VEH_ALT = 0x46`) when targeting a vehicle.
+        let local_snap =
+            crate::world_sync::read_local_vehicle_snapshot(base, ext, ped, handle);
+        let seated_veh = local_snap.telemetry_vehicle_ptr_checked(|veh_ptr| {
+            read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
+        });
         if let Some(veh_ptr) = seated_veh
             && let Some(veh_st) = read_local_player_state(veh_ptr)
             && veh_st.ped_model != 0
