@@ -30,6 +30,7 @@ pub mod metaped_wardrobe;
 pub mod minimap;
 pub mod mouse_sens;
 pub mod native_invoker;
+pub mod native_notify;
 pub mod net_feel;
 pub mod netdump;
 pub mod outfit_collection;
