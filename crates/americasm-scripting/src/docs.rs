@@ -281,6 +281,48 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local gz = GetGroundZAt(x, y)",
     },
     ApiDocEntry {
+        name: "GetScreenEffects",
+        category: "Screen Effects",
+        side: "client",
+        summary: "Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.",
+        params: &[],
+        returns: "table[]?",
+        example: "for _, e in ipairs(GetScreenEffects() or {}) do print(('0x%08x'):format(e.hash), e.group) end",
+    },
+    ApiDocEntry {
+        name: "StopScreenEffect",
+        category: "Screen Effects",
+        side: "client",
+        summary: "Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts.",
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Effect hash, a \"0x...\" string, or the effect's name (e.g. \"Player_HealthLow\").",
+            },
+            ApiParamDoc {
+                name: "group",
+                lua_type: "integer?",
+                description: "Only the effect played by this group (from `GetScreenEffects`).",
+            },
+        ],
+        returns: "integer",
+        example: "StopScreenEffect('Player_HealthLow')",
+    },
+    ApiDocEntry {
+        name: "SetGameDeathScreenEnabled",
+        category: "Screen Effects",
+        side: "client",
+        summary: "Lets the game's own death look (the red low-health filter) play while the player is dead or downed. Off by default: the client stops it, during the death and for 3 s after the respawn.",
+        params: &[ApiParamDoc {
+            name: "enabled",
+            lua_type: "boolean",
+            description: "true to keep the game's death look.",
+        }],
+        returns: "nil",
+        example: "SetGameDeathScreenEnabled(true)",
+    },
+    ApiDocEntry {
         name: "GetResourceState",
         category: "Resources",
         side: "shared",

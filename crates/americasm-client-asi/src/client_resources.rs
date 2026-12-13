@@ -277,6 +277,8 @@ pub struct ClientResourceManager {
     host: InMemoryHostApi,
     /// Which engine ground probe `GetGroundZAt` uses (see `ensure_ground_probe`).
     ground_probe_key: Option<(usize, usize)>,
+    /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
+    screen_effects_key: Option<crate::screen_effects::ScreenEffectAddrs>,
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
@@ -332,6 +334,7 @@ impl ClientResourceManager {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
             ground_probe_key: None,
+            screen_effects_key: None,
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
@@ -763,6 +766,18 @@ impl ClientResourceManager {
         }
         self.ground_probe_key = Some(key);
         self.runtime.set_ground_probe(Some(Arc::new(probe)));
+    }
+
+    /// Attaches the game's screen effects behind client `GetScreenEffects`, `StopScreenEffect`
+    /// and `SetGameDeathScreenEnabled` once per set of addresses.
+    pub fn ensure_screen_effects(&mut self, addrs: crate::screen_effects::ScreenEffectAddrs) {
+        if self.screen_effects_key == Some(addrs) {
+            return;
+        }
+        self.screen_effects_key = Some(addrs);
+        self.runtime.set_screen_effect_host(Some(Arc::new(
+            crate::screen_effects::GameScreenEffects(addrs),
+        )));
     }
 
     pub fn configure_kvp_dir(&mut self, kvp_dir: PathBuf) {

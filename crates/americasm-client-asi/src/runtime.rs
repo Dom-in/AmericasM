@@ -5773,6 +5773,7 @@ fn run_script_tick_inner(paused: bool) {
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
             }
             rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
+            crate::local_action::settle(now);
             crate::diag_log::log(
                 "server_respawn_exec",
                 &format!(
@@ -5840,6 +5841,19 @@ fn run_script_tick_inner(paused: bool) {
                     ),
                 ),
             }
+        }
+
+        // The game's death look (red filter): stopped while dead or downed and just after the
+        // respawn, unless a resource wants it (`SetGameDeathScreenEnabled`).
+        if let Some(addrs) =
+            crate::screen_effects::ScreenEffectAddrs::new(title.base, &title.world_3d_sync)
+        {
+            let dead = rt.local_downed
+                || local_state
+                    .as_ref()
+                    .is_some_and(|lp| (lp.flags & player_flags::DEAD) != 0);
+            // SAFETY: main script tick thread, addresses resolved from this title.
+            unsafe { crate::screen_effects::tick(addrs, dead, now) };
         }
 
         // First-login RP Character Creator + automatic swap off SP protagonist (Jason/Lucia).
@@ -7040,6 +7054,11 @@ fn run_script_tick_inner(paused: bool) {
                         (gz.is_finite() && gz > -200.0 && gz < 2000.0).then_some(gz)
                     });
             }
+            if let Some(addrs) =
+                crate::screen_effects::ScreenEffectAddrs::new(title.base, &title.world_3d_sync)
+            {
+                rt_ref.resources.ensure_screen_effects(addrs);
+            }
             let lua_started = Instant::now();
             let lua_flush = rt_ref.resources.poll_and_tick(
                 now,
@@ -7816,6 +7835,8 @@ fn start_landing_guard(
     // SAFETY: main script tick thread with a valid `title`.
     let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
     rt.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+    // The drop onto the ground after it is no jump or fall.
+    crate::local_action::settle(now);
 }
 
 fn read_local_player_state_with_vehicle(
@@ -7924,6 +7945,19 @@ fn read_local_player_state_with_vehicle(
         is_aiming,
         is_crouching,
         local_downed || engine_dead,
+    );
+    // Jumps, falls, vaults and climbs from the game's own movement state.
+    let motion = match (ext.ped_comp_motion_data, ped_handle) {
+        // SAFETY: main script tick thread; the local ped's live handle.
+        (Some(rva), Some(handle)) => unsafe { crate::local_action::read_motion(base, rva, handle) },
+        _ => None,
+    };
+    state.flags |= crate::local_action::observe(
+        motion,
+        state.pos,
+        state.vel[2],
+        !in_vehicle && !(local_downed || engine_dead),
+        Instant::now(),
     );
     (Some(state), veh_ptr_out)
 }

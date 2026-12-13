@@ -262,6 +262,26 @@ impl Drop for ExportDepthGuard {
 /// thread that runs the VM.
 pub type GroundProbe = Arc<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>;
 
+/// One running screen effect, as client `GetScreenEffects` lists it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenEffectInfo {
+    pub hash: u32,
+    pub group: u32,
+    pub strength: f32,
+    pub stopping: bool,
+}
+
+/// Host access to the game's full-screen effects (client `GetScreenEffects`,
+/// `StopScreenEffect`, `SetGameDeathScreenEnabled`), called on the thread that runs the VM.
+pub trait ScreenEffectHost: Send + Sync {
+    /// The effects running now; `None` when the game's list cannot be read.
+    fn running(&self) -> Option<Vec<ScreenEffectInfo>>;
+    /// Stops the running effects with `hash` (in `group` only, when given); how many it stopped.
+    fn stop(&self, hash: u32, group: Option<u32>) -> usize;
+    /// Whether the game's own death look (red filter) may play.
+    fn set_death_look_wanted(&self, wanted: bool);
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -293,6 +313,7 @@ struct BridgeState {
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
+    screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
@@ -357,6 +378,7 @@ impl Default for BridgeState {
             economy_bridge: None,
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
+            screen_effects: None,
             kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),
@@ -1112,6 +1134,12 @@ impl LuaScriptRuntime {
     /// Attaches (or clears) the host's ground probe behind client `GetGroundZAt`.
     pub fn set_ground_probe(&self, probe: Option<GroundProbe>) {
         self.bridge.lock_recover().ground_probe = probe;
+    }
+
+    /// Attaches (or clears) the host's screen effects behind client `GetScreenEffects`,
+    /// `StopScreenEffect` and `SetGameDeathScreenEnabled`.
+    pub fn set_screen_effect_host(&self, host: Option<Arc<dyn ScreenEffectHost>>) {
+        self.bridge.lock_recover().screen_effects = host;
     }
 
     /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
@@ -2327,6 +2355,66 @@ impl LuaScriptRuntime {
                         return Ok(None);
                     }
                     Ok(probe.and_then(|f| f(x, y)).map(f64::from))
+                })?,
+            )?;
+        }
+        // `GetScreenEffects()` -> `{ {hash, group, strength, stopping}, ... }` for the game's
+        // running full-screen effects, or nil where they cannot be read (or server side).
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetScreenEffects",
+                lua.create_function(move |lua, ()| {
+                    let host = bridge.lock_recover().screen_effects.clone();
+                    let Some(list) = host.and_then(|h| h.running()) else {
+                        return Ok(None);
+                    };
+                    let tbl = lua.create_table_with_capacity(list.len(), 0)?;
+                    for (idx, e) in list.iter().enumerate() {
+                        let row = lua.create_table_with_capacity(0, 4)?;
+                        row.set("hash", i64::from(e.hash))?;
+                        row.set("group", i64::from(e.group))?;
+                        row.set("strength", f64::from(e.strength))?;
+                        row.set("stopping", e.stopping)?;
+                        tbl.set(idx + 1, row)?;
+                    }
+                    Ok(Some(tbl))
+                })?,
+            )?;
+        }
+        // `StopScreenEffect(hash, group?)` -> how many running effects were stopped.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "StopScreenEffect",
+                lua.create_function(move |_, (raw, group): (Value, Option<i64>)| {
+                    let Some(hash) = parse_lua_hash_u32(raw) else {
+                        return Ok(0i64);
+                    };
+                    let group = match group {
+                        Some(g) => match u32::try_from(g) {
+                            Ok(g) => Some(g),
+                            Err(_) => return Ok(0),
+                        },
+                        None => None,
+                    };
+                    let host = bridge.lock_recover().screen_effects.clone();
+                    Ok(host.map_or(0, |h| h.stop(hash, group) as i64))
+                })?,
+            )?;
+        }
+        // `SetGameDeathScreenEnabled(enabled)`: let the game's own death look (red filter)
+        // play; by default the client stops it while the player is dead or downed.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetGameDeathScreenEnabled",
+                lua.create_function(move |_, enabled: bool| {
+                    let host = bridge.lock_recover().screen_effects.clone();
+                    if let Some(h) = host {
+                        h.set_death_look_wanted(enabled);
+                    }
+                    Ok(())
                 })?,
             )?;
         }

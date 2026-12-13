@@ -1020,6 +1020,41 @@ Schedules a one-shot callback to run after delayMs milliseconds inside a watchdo
 SetTimeout(2000, function() print('2s elapsed') end)
 ```
 
+## Screen Effects
+
+### `GetScreenEffects() -> table[]?` (`client`)
+
+Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.
+
+```lua
+for _, e in ipairs(GetScreenEffects() or {}) do print(('0x%08x'):format(e.hash), e.group) end
+```
+
+### `StopScreenEffect(hash: integer|string, group: integer?) -> integer` (`client`)
+
+Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `hash` | `integer|string` | Effect hash, a "0x..." string, or the effect's name (e.g. "Player_HealthLow"). |
+| `group` | `integer?` | Only the effect played by this group (from `GetScreenEffects`). |
+
+```lua
+StopScreenEffect('Player_HealthLow')
+```
+
+### `SetGameDeathScreenEnabled(enabled: boolean) -> nil` (`client`)
+
+Lets the game's own death look (the red low-health filter) play while the player is dead or downed. Off by default: the client stops it, during the death and for 3 s after the respawn.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `enabled` | `boolean` | true to keep the game's death look. |
+
+```lua
+SetGameDeathScreenEnabled(true)
+```
+
 ## StateBags
 
 ### `GetStateBag(bagName: string, key: string) -> any` (`shared`)
