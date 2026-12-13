@@ -947,6 +947,13 @@ impl EnergyZcrVad {
     pub fn reset(&mut self) {
         self.hangover_left = 0;
     }
+
+    /// How loud (RMS, 0 to 1) a frame must be to count as speech.
+    pub fn set_energy_threshold(&mut self, rms: f32) {
+        if rms.is_finite() {
+            self.energy_threshold = rms.clamp(0.0005, 1.0);
+        }
+    }
 }
 
 /// Smooth attack/release noise gate that attenuates signals below `threshold` cleanly without clicks.

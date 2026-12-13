@@ -1,53 +1,55 @@
-//! The words our settings tabs show, in English, and in other languages from the player's own
-//! files.
+//! The words our settings tabs show: built in for twelve languages (`languages/<code>.txt`, the
+//! translations of AmericanM's settings pages), and the player's own files over them.
 //!
-//! `<data-mp>\languages\<code>.txt` (for example `pl.txt`, `de.txt`) holds `key = text` lines
-//! over the English words; `#` starts a comment. It is used while the game shows its text in
-//! that language (the game's language id is the joaat hash of the code).
+//! `<data-mp>\languages\<code>.txt` (for example `pl.txt`, `de.txt`) holds `key = text` lines;
+//! `#` starts a comment. It is used while the game shows its text in that language (the game's
+//! language id is the joaat hash of the code), over the built-in words of that language, which
+//! are over the English ones.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// The English words.
-const ENGLISH: &[(&str, &str)] = &[
-    ("voice.tab", "Voice"),
-    ("voice.chat", "Voice chat"),
-    ("voice.mode", "Talk with"),
+/// The English words, under every language.
+const ENGLISH: &str = include_str!("languages/en.txt");
+
+/// The built-in languages: the codes the game may name each by, and its words.
+const BUILT_IN: &[(&[&str], &str)] = &[
+    (&["en", "en-us", "en-gb"], ENGLISH),
+    (&["pl", "pl-pl"], include_str!("languages/pl.txt")),
+    (&["de", "de-de"], include_str!("languages/de.txt")),
+    (&["fr", "fr-fr"], include_str!("languages/fr.txt")),
+    (&["it", "it-it"], include_str!("languages/it.txt")),
     (
-        "voice.mode_about",
-        "Push-to-talk sends your voice while you hold its key (Key Binds tab). Open mic sends it whenever you speak. Off turns voice chat off.",
+        &["es", "es-es", "es-mx", "es-419"],
+        include_str!("languages/es.txt"),
     ),
-    ("voice.mode.push_to_talk", "Push-to-talk"),
-    ("voice.mode.open_mic", "Open mic"),
-    ("voice.mode.off", "Off"),
-    ("voice.range", "Range"),
+    (&["pt", "pt-br", "pt-pt"], include_str!("languages/pt.txt")),
+    (&["ru", "ru-ru"], include_str!("languages/ru.txt")),
+    (&["ja", "ja-jp"], include_str!("languages/ja.txt")),
+    (&["ko", "ko-kr"], include_str!("languages/ko.txt")),
     (
-        "voice.range_about",
-        "How far your voice carries. A server can change it.",
-    ),
-    ("voice.range.whisper", "Whisper"),
-    ("voice.range.normal", "Normal"),
-    ("voice.range.shout", "Shout"),
-    ("voice.test", "Test sound"),
-    (
-        "voice.test_about",
-        "Plays a short tone in your headphones or speakers.",
-    ),
-    ("binds.tab", "Key Binds"),
-    ("binds.section.core", "AmericasM"),
-    (
-        "binds.row_about",
-        "Press Enter, then the new key. Esc keeps the key.",
+        &["zh", "zh-cn", "zh-hans", "zh-chs"],
+        include_str!("languages/zh-hans.txt"),
     ),
     (
-        "binds.server_about",
-        "The server's command {command}. Press Enter, then the new key. Esc keeps the key.",
+        &["zh-tw", "zh-hk", "zh-hant", "zh-cht"],
+        include_str!("languages/zh-hant.txt"),
     ),
-    ("binds.press", "Press a key"),
-    ("tabs.off", "Off"),
-    ("tabs.on", "On"),
 ];
+
+/// The built-in words of the language the game names `id` (none: English alone).
+fn built_in(id: u32) -> HashMap<String, String> {
+    BUILT_IN
+        .iter()
+        .find(|(codes, _)| {
+            codes
+                .iter()
+                .any(|c| crate::metaped_wardrobe::joaat(c) == id)
+        })
+        .map(|(_, text)| parse(text))
+        .unwrap_or_default()
+}
 
 /// `key = text` lines; anything else is left out.
 pub fn parse(text: &str) -> HashMap<String, String> {
@@ -70,10 +72,7 @@ pub struct Words {
 impl Words {
     /// English, with `over` over it.
     pub fn new(over: HashMap<String, String>) -> Self {
-        let mut texts: HashMap<String, String> = ENGLISH
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        let mut texts = parse(ENGLISH);
         texts.extend(over);
         Self { texts }
     }
@@ -117,7 +116,9 @@ pub fn for_language(id: u32) -> Arc<Words> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| parse(&t))
         .unwrap_or_default();
-    let w = Arc::new(Words::new(over));
+    let mut words = built_in(id);
+    words.extend(over);
+    let w = Arc::new(Words::new(words));
     cache.push((id, w.clone()));
     w
 }
@@ -139,16 +140,45 @@ mod tests {
 
     #[test]
     fn english_has_every_word_once_and_labels_fit() {
-        let mut keys: Vec<&str> = ENGLISH.iter().map(|(k, _)| *k).collect();
+        let lines: Vec<(&str, &str)> = ENGLISH
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .filter_map(|l| l.split_once(" = "))
+            .collect();
+        let mut keys: Vec<&str> = lines.iter().map(|(k, _)| *k).collect();
         keys.sort_unstable();
         let n = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), n);
-        for (k, v) in ENGLISH {
+        for (k, v) in lines {
             if !k.ends_with("_about") {
                 assert!(v.chars().count() <= 30, "{k}: {v}");
             }
         }
+    }
+
+    #[test]
+    fn every_built_in_language_has_every_english_word() {
+        let en = parse(ENGLISH);
+        for (codes, text) in BUILT_IN {
+            let words = parse(text);
+            for k in en.keys() {
+                assert!(words.contains_key(k), "{}: {k}", codes[0]);
+            }
+            let placeholder = words
+                .get("binds.server_about")
+                .is_some_and(|t| t.contains("{command}"));
+            assert!(placeholder, "{}: {{command}}", codes[0]);
+        }
+    }
+
+    #[test]
+    fn the_games_language_brings_its_built_in_words() {
+        let pl = built_in(crate::metaped_wardrobe::joaat("pl"));
+        let w = Words::new(pl);
+        assert_eq!(w.get("voice.tab"), "Głos");
+        assert_eq!(w.get("voice.range.shout"), "Krzyk");
+        assert!(built_in(0).is_empty());
     }
 
     #[test]

@@ -141,6 +141,20 @@ impl Drop for WasapiBackend {
     }
 }
 
+/// The names of the active microphones and speakers, as Windows shows them (for
+/// [`crate::tuning::set_input_device`] and [`crate::tuning::set_output_device`]). Empty off
+/// Windows.
+pub fn device_names() -> (Vec<String>, Vec<String>) {
+    #[cfg(windows)]
+    {
+        win_wasapi::device_names()
+    }
+    #[cfg(not(windows))]
+    {
+        (Vec::new(), Vec::new())
+    }
+}
+
 /// Linearly resamples mono PCM16 from `src_rate` to `dst_rate` into `out` (reusing allocation).
 pub(crate) fn resample_mono_i16(src: &[i16], src_rate: u32, dst_rate: u32, out: &mut Vec<i16>) {
     out.clear();
@@ -222,11 +236,14 @@ mod win_wasapi {
     use std::thread;
     use std::time::Duration;
 
+    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient, IAudioClient,
-        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-        eCapture, eCommunications, eConsole, eRender,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE,
+        IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVEFORMATEX, eCapture, eCommunications, eConsole, eRender,
     };
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
@@ -235,6 +252,15 @@ mod win_wasapi {
 
     use super::{OPUS_SAMPLE_RATE_HZ, resample_mono_i16, resample_stereo_i16};
     use crate::ring::SpscPcmRing;
+    use crate::tuning;
+
+    /// `PKEY_Device_FriendlyName`: an endpoint's name as Windows shows it.
+    const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    /// How long a device that would not open waits before it is tried again.
+    const RETRY: Duration = Duration::from_secs(3);
 
     /// Requested WASAPI shared-mode buffer duration: 60 ms (600,000 × 100 ns).
     const WASAPI_BUFFER_HNS: i64 = 600_000;
@@ -319,6 +345,75 @@ mod win_wasapi {
         }
     }
 
+    /// The active endpoints of one direction, with their names.
+    unsafe fn endpoints(capture: bool) -> windows::core::Result<Vec<(String, IMMDevice)>> {
+        // SAFETY: COM is initialized on this thread; the name is freed after it is copied.
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let flow = if capture { eCapture } else { eRender };
+            let list = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+            let mut out = Vec::new();
+            for i in 0..list.GetCount()? {
+                let Ok(device) = list.Item(i) else { continue };
+                let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+                    continue;
+                };
+                let Ok(value) = store.GetValue(&FRIENDLY_NAME) else {
+                    continue;
+                };
+                let Ok(text) = PropVariantToStringAlloc(&value) else {
+                    continue;
+                };
+                let name = text.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(text.0.cast()));
+                if !name.is_empty() {
+                    out.push((name, device));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// The endpoint named `name`, else the default one.
+    unsafe fn endpoint(capture: bool, name: &str) -> windows::core::Result<IMMDevice> {
+        // SAFETY: COM is initialized on this thread.
+        unsafe {
+            if !name.is_empty()
+                && let Ok(list) = endpoints(capture)
+                && let Some((_, d)) = list.into_iter().find(|(n, _)| n == name)
+            {
+                return Ok(d);
+            }
+            default_endpoint(capture)
+        }
+    }
+
+    /// The names of the active microphones and speakers.
+    pub fn device_names() -> (Vec<String>, Vec<String>) {
+        let Some(_com) = ComGuard::init() else {
+            return (Vec::new(), Vec::new());
+        };
+        // SAFETY: COM initialized above on this thread.
+        let names = |capture| unsafe {
+            endpoints(capture)
+                .map(|l| l.into_iter().map(|(n, _)| n).collect())
+                .unwrap_or_default()
+        };
+        (names(true), names(false))
+    }
+
+    /// Waits until `stop`, a newer device choice (`generation` differs from `seen`) or [`RETRY`].
+    fn wait_for_retry(stop: &AtomicBool, generation: fn() -> u64, seen: u64) {
+        let until = std::time::Instant::now() + RETRY;
+        while std::time::Instant::now() < until
+            && !stop.load(Ordering::Acquire)
+            && generation() == seen
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     struct TimePeriodGuard(u32);
 
     impl TimePeriodGuard {
@@ -361,13 +456,24 @@ mod win_wasapi {
         };
         let _timer = TimePeriodGuard::new(1);
 
-        // SAFETY: COM initialized above; all WASAPI pointers are released before exit.
-        let res = unsafe { capture_session(&ring, &stop, &active) };
-        active.store(false, Ordering::Release);
-        if let Err(err) = res
-            && !stop.load(Ordering::Acquire)
-        {
-            tracing::info!(error = %err, "americasm-voice: WASAPI mic unavailable; running headless");
+        // A session ends on `stop`, on a new device choice (opened at once) or on an error (the
+        // device is tried again a little later: it may be plugged in).
+        let mut warned = false;
+        while !stop.load(Ordering::Acquire) {
+            let generation = tuning::input_generation();
+            // SAFETY: COM initialized above; all WASAPI pointers are released before return.
+            let res = unsafe { capture_session(&ring, &stop, &active, generation) };
+            active.store(false, Ordering::Release);
+            tuning::note_mic_level(0.0);
+            if let Err(err) = res {
+                if !stop.load(Ordering::Acquire) && !warned {
+                    tracing::info!(error = %err, "americasm-voice: WASAPI mic unavailable; trying again");
+                    warned = true;
+                }
+                wait_for_retry(&stop, tuning::input_generation, generation);
+            } else {
+                warned = false;
+            }
         }
     }
 
@@ -375,10 +481,11 @@ mod win_wasapi {
         ring: &SpscPcmRing,
         stop: &AtomicBool,
         active: &AtomicBool,
+        generation: u64,
     ) -> windows::core::Result<()> {
         // SAFETY: COM is active on this thread; buffers are only read between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
-            let device = default_endpoint(true)?;
+            let device = endpoint(true, &tuning::input_device())?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let mix_ptr = client.GetMixFormat()?;
             let info = parse_mix_format(mix_ptr);
@@ -403,7 +510,7 @@ mod win_wasapi {
             let mut mono_native = Vec::with_capacity(2048);
             let mut mono_48k = Vec::with_capacity(2048);
 
-            while !stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) && tuning::input_generation() == generation {
                 let mut pkt_frames = capture.GetNextPacketSize()?;
                 while pkt_frames > 0 && !stop.load(Ordering::Acquire) {
                     let mut data_ptr = std::ptr::null_mut();
@@ -448,6 +555,8 @@ mod win_wasapi {
                         u32::from(OPUS_SAMPLE_RATE_HZ),
                         &mut mono_48k,
                     );
+                    tuning::scale_i16(&mut mono_48k, tuning::mic_gain());
+                    tuning::note_mic_level(tuning::rms_i16(&mono_48k));
                     ring.push_slice(&mono_48k);
                     pkt_frames = capture.GetNextPacketSize()?;
                 }
@@ -472,13 +581,21 @@ mod win_wasapi {
         };
         let _timer = TimePeriodGuard::new(1);
 
-        // SAFETY: COM initialized above; all WASAPI pointers are released before exit.
-        let res = unsafe { playback_session(&ring, &stop, &active) };
-        active.store(false, Ordering::Release);
-        if let Err(err) = res
-            && !stop.load(Ordering::Acquire)
-        {
-            tracing::info!(error = %err, "americasm-voice: WASAPI speaker unavailable; running headless");
+        let mut warned = false;
+        while !stop.load(Ordering::Acquire) {
+            let generation = tuning::output_generation();
+            // SAFETY: COM initialized above; all WASAPI pointers are released before return.
+            let res = unsafe { playback_session(&ring, &stop, &active, generation) };
+            active.store(false, Ordering::Release);
+            if let Err(err) = res {
+                if !stop.load(Ordering::Acquire) && !warned {
+                    tracing::info!(error = %err, "americasm-voice: WASAPI speaker unavailable; trying again");
+                    warned = true;
+                }
+                wait_for_retry(&stop, tuning::output_generation, generation);
+            } else {
+                warned = false;
+            }
         }
     }
 
@@ -486,10 +603,11 @@ mod win_wasapi {
         ring: &SpscPcmRing,
         stop: &AtomicBool,
         active: &AtomicBool,
+        generation: u64,
     ) -> windows::core::Result<()> {
         // SAFETY: COM is active on this thread; render buffer is only written between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
-            let device = default_endpoint(false)?;
+            let device = endpoint(false, &tuning::output_device())?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let mix_ptr = client.GetMixFormat()?;
             let info = parse_mix_format(mix_ptr);
@@ -515,7 +633,7 @@ mod win_wasapi {
             let mut stereo_48k = Vec::with_capacity(4096);
             let mut stereo_dev = Vec::with_capacity(4096);
 
-            while !stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) && tuning::output_generation() == generation {
                 let padding = client.GetCurrentPadding()? as usize;
                 let avail_dev_frames = buf_frames.saturating_sub(padding);
                 if avail_dev_frames > 0 {
@@ -525,6 +643,7 @@ mod win_wasapi {
                     .max(1) as usize;
                     stereo_48k.resize(needed_48k_frames * 2, 0);
                     ring.pop_or_silence(&mut stereo_48k);
+                    tuning::scale_i16(&mut stereo_48k, tuning::output_volume());
 
                     resample_stereo_i16(
                         &stereo_48k,
