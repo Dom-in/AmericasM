@@ -12852,7 +12852,13 @@ impl Server {
     fn drain_pending_join_msgs(&mut self, now: Instant) {
         let mut to_send: Vec<(PlayerId, ReliableMsg)> = Vec::new();
         for c in self.clients.values_mut() {
-            if c.pending_join_msgs.is_empty() {
+            // A join baseline can wait for ACKs. Keep at least half the reliable
+            // window free at batch start for gameplay and the next bounded burst.
+            // A stalled joiner must not consume another player's capacity.
+            if c.pending_join_msgs.is_empty()
+                || c.reliable.in_flight_bytes() >= americasm_proto::MAX_IN_FLIGHT_BYTES / 2
+                || c.reliable.in_flight_count() >= americasm_proto::MAX_IN_FLIGHT / 2
+            {
                 continue;
             }
             for _ in 0..JOIN_DRAIN_PER_TICK {
@@ -15716,6 +15722,59 @@ mod tests {
             blake3_root: [0; 32],
             files: Vec::new(),
         })
+    }
+
+    #[test]
+    fn deferred_join_waits_for_reliable_capacity_without_losing_the_tail() {
+        use americasm_proto::{MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES};
+
+        let mut server = review_server();
+        let (pid, _peer) = review_connect(&mut server);
+        let now = Instant::now();
+        for byte_bound in [true, false] {
+            let client = server.clients.get_mut(&pid).unwrap();
+            client.reliable.reset();
+            let message = if byte_bound {
+                ReliableMsg::Chat {
+                    sender_id: PlayerId::SERVER,
+                    sender_name: String::new(),
+                    message: "x".repeat(1000),
+                }
+            } else {
+                ReliableMsg::Ping {
+                    nonce: 1,
+                    client_time_ms: 0,
+                }
+            };
+            let count = if byte_bound {
+                MAX_IN_FLIGHT_BYTES / 1024
+            } else {
+                MAX_IN_FLIGHT
+            };
+            for _ in 0..count {
+                client
+                    .reliable
+                    .try_queue_reliable_on_lane(ReliableLane::Resources, message.clone(), now)
+                    .unwrap();
+            }
+            client.pending_join_msgs = VecDeque::from([test_join_manifest("map")]);
+            server.drain_pending_join_msgs(now);
+            let client = server
+                .clients
+                .get_mut(&pid)
+                .expect("join evicted a live peer");
+            assert_eq!(client.pending_join_msgs.len(), 1);
+            // Free the reliable window. The sole deferred item must be sent exactly once.
+            client.reliable.reset();
+            server.drain_pending_join_msgs(now);
+            server.drain_pending_join_msgs(now);
+            let client = server.clients.get(&pid).unwrap();
+            assert!(client.pending_join_msgs.is_empty());
+            assert_eq!(
+                client.reliable.in_flight_count_lane(ReliableLane::Resources),
+                1
+            );
+        }
     }
 
     #[test]
