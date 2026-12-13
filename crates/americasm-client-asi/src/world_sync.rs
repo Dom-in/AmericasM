@@ -5183,12 +5183,15 @@ impl StandaloneWorldSync {
             return;
         };
 
-        // Gate 1: world / UI / swap state clean.
-        if self.env.creator_lit
-            || self.pending_local_swap.is_some()
-            || self.own_veh_place.is_some()
-            || crate::overlay_d3d12::is_gameplay_input_suppressed()
-        {
+        // Gate 1: world / pause / swap state clean. Uses `is_game_paused()` rather than
+        // `is_gameplay_input_suppressed()` because `comp46+0xda0` is already a live engine
+        // boarding action (e.g. gamepad `Y` bypasses NUI keyboard focus such as `americasm-welcome`).
+        if !passenger_redirect_world_allows(
+            self.env.creator_lit,
+            self.pending_local_swap.is_some(),
+            self.own_veh_place.is_some(),
+            crate::overlay_d3d12::is_game_paused(),
+        ) {
             return;
         }
         // Gate 2: local ped strictly on foot in live engine seat state.
@@ -9417,6 +9420,19 @@ impl PassengerRedirectState {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// World/pause gate for passenger boarding redirect. Intentionally excludes NUI keyboard focus
+/// (`nui_focus`) because `comp46+0xda0` is already a live engine boarding transition accepted by
+/// RAGE9 (e.g. gamepad `Y` while a non-blocking welcome HUD holds NUI focus).
+#[inline]
+pub fn passenger_redirect_world_allows(
+    creator_lit: bool,
+    pending_local_swap: bool,
+    own_veh_place: bool,
+    game_paused: bool,
+) -> bool {
+    !creator_lit && !pending_local_swap && !own_veh_place && !game_paused
 }
 
 /// Fail-closed combat/ragdoll/aiming/death gate for passenger boarding redirect.
@@ -16799,6 +16815,17 @@ mod layout_tests {
             PlayerId(2),
             NetEntityId(10)
         ));
+    }
+
+    #[test]
+    fn passenger_redirect_world_gate_blocks_pause_creator_swap_but_not_nui_focus() {
+        // Active gameplay (even when NUI focus like americasm-welcome is open) is allowed.
+        assert!(passenger_redirect_world_allows(false, false, false, false));
+        // Creator stage, pending ped swap, own-vehicle placement, or native pause menu all block.
+        assert!(!passenger_redirect_world_allows(true, false, false, false));
+        assert!(!passenger_redirect_world_allows(false, true, false, false));
+        assert!(!passenger_redirect_world_allows(false, false, true, false));
+        assert!(!passenger_redirect_world_allows(false, false, false, true));
     }
 
     #[test]
