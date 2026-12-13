@@ -473,6 +473,16 @@ impl AntiCheatEngine {
         track.snapback_noncompliant = false;
     }
 
+    /// Marks the active snapback window non-compliant when an upstream `ClientGuard` drops an
+    /// off-target packet during `PendingSnapBack`, preserving `snapbacks_ignored` kick progression.
+    pub fn mark_snapback_noncompliant(&mut self, player_id: PlayerId, now: Instant) {
+        if let Some(track) = self.players.get_mut(&player_id)
+            && track.snapback_anchor.is_some_and(|(_, until)| now < until)
+        {
+            track.snapback_noncompliant = true;
+        }
+    }
+
     /// Grants a ragdoll/knockback grace window so explosion launches or falls never trigger false positives.
     pub fn grant_ragdoll_grace(&mut self, player_id: PlayerId, now: Instant, duration: Duration) {
         let track = self.players.entry(player_id).or_default();

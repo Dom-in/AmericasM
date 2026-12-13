@@ -10134,6 +10134,12 @@ impl Server {
                 )
             {
                 if violation == AnticheatViolation::PendingSnapBack {
+                    // Forward noncompliance to anticheat_v2 while its snapback window is active
+                    // so a cheater ignoring ForceTeleport still increments `snapbacks_ignored`
+                    // and gets kicked once the window expires.
+                    if self.config.anticheat.enabled {
+                        self.anticheat_v2.mark_snapback_noncompliant(client_id, now);
+                    }
                     // Drop stale in-flight UDP packet without mutating state or piling up strikes.
                     return;
                 }
