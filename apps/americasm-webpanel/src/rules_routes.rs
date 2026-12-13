@@ -9,7 +9,7 @@ use crate::audit::AuditBuffer;
 use crate::auth::{AdminIdentity, AdminRole};
 use crate::http::{
     build_json_response, escape_json_str, parse_json_bool, parse_json_str, parse_json_u64,
-    upstream_http_request,
+    upstream_http_request_with_headers,
 };
 use crate::DEFAULT_API_PORT;
 
@@ -54,6 +54,18 @@ pub fn handle_rules_api(
     identity: &AdminIdentity,
     req: &RulesApiRequest<'_>,
 ) -> Option<Vec<u8>> {
+    handle_rules_api_with_headers(api_url, api_token, audit, identity, req, &[])
+}
+
+/// Same as [`handle_rules_api`] while forwarding delegated `X-AmericasM-*` headers upstream.
+pub fn handle_rules_api_with_headers(
+    api_url: &str,
+    api_token: &str,
+    audit: &mut AuditBuffer,
+    identity: &AdminIdentity,
+    req: &RulesApiRequest<'_>,
+    extra_headers: &[(&str, &str)],
+) -> Option<Vec<u8>> {
     let actor = identity.username.as_str();
     let role = identity.role.as_str();
     let method = req.method;
@@ -62,12 +74,14 @@ pub fn handle_rules_api(
     let body = req.body;
 
     match (method, path) {
-        ("GET", "/api/rules") => Some(proxy_json(api_url, api_token, "GET", "/v1/rules", None).1),
+        ("GET", "/api/rules") => Some(
+            proxy_json(api_url, api_token, "GET", "/v1/rules", None, extra_headers).1,
+        ),
         ("GET", "/api/rules/history") => Some(
-            proxy_json(api_url, api_token, "GET", "/v1/rules/history", None).1,
+            proxy_json(api_url, api_token, "GET", "/v1/rules/history", None, extra_headers).1,
         ),
         ("GET", "/api/rules/acceptances") => Some(
-            proxy_json(api_url, api_token, "GET", "/v1/rules/acceptances", None).1,
+            proxy_json(api_url, api_token, "GET", "/v1/rules/acceptances", None, extra_headers).1,
         ),
         ("GET", "/api/rules/diff") => {
             let from = query.and_then(|q| parse_query_u64(q, "from")).unwrap_or(0);
@@ -81,7 +95,7 @@ pub fn handle_rules_api(
                 ));
             };
             let upstream_path = format!("/v1/rules/diff?from={from}&to={to}");
-            Some(proxy_json(api_url, api_token, "GET", &upstream_path, None).1)
+            Some(proxy_json(api_url, api_token, "GET", &upstream_path, None, extra_headers).1)
         }
         ("POST", "/api/rules/config") => {
             let mut fields = Vec::new();
@@ -134,6 +148,7 @@ pub fn handle_rules_api(
                 "POST",
                 "/v1/rules/config",
                 Some(&payload),
+                extra_headers,
             );
             if (200..=299).contains(&status) {
                 audit.record_as(
@@ -153,8 +168,14 @@ pub fn handle_rules_api(
                     &format!(r#"{{"error":"{}"}}"#, escape_json_str(err)),
                 ));
             }
-            let (status, resp) =
-                proxy_json(api_url, api_token, "POST", "/v1/rules/publish", Some(body));
+            let (status, resp) = proxy_json(
+                api_url,
+                api_token,
+                "POST",
+                "/v1/rules/publish",
+                Some(body),
+                extra_headers,
+            );
             if (200..=299).contains(&status) {
                 let summary = parse_json_str(body, "summary")
                     .map(|s| s.trim().to_owned())
@@ -184,6 +205,7 @@ pub fn handle_rules_api(
                 "POST",
                 "/v1/rules/revoke",
                 Some(&payload),
+                extra_headers,
             );
             if (200..=299).contains(&status) {
                 audit.record_as(
@@ -206,13 +228,15 @@ fn proxy_json(
     method: &str,
     upstream_path: &str,
     body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> (u16, Vec<u8>) {
-    match upstream_http_request(
+    match upstream_http_request_with_headers(
         api_url,
         DEFAULT_API_PORT,
         method,
         upstream_path,
         Some(api_token),
+        extra_headers,
         body,
     ) {
         Ok((status, resp_body)) => {

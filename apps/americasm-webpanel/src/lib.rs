@@ -20,7 +20,7 @@ pub mod ops_features_routes;
 pub mod rules_routes;
 pub mod whitelist_routes;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -29,14 +29,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::audit::{AuditBuffer, encode_audit_json, redact_secrets};
 pub use crate::auth::{AdminIdentity, AdminRole, read_token_file};
 use crate::auth::{
-    AuthManager, SESSION_COOKIE_NAME, SESSION_TTL, extract_bearer_token, extract_session_cookie,
+    AuthManager, SESSION_COOKIE_NAME, SESSION_TTL, ct_eq_32, extract_bearer_token,
+    extract_session_cookie,
 };
 use crate::http::{
     build_binary_http_response, build_http_response, build_json_response,
     build_json_response_with_headers, escape_json_str, has_json_field, is_valid_resource_name,
     parse_content_length, parse_json_bool, parse_json_str, parse_json_u16, upstream_http_request,
     upstream_http_request_with_headers, upstream_http_request_with_headers_and_timeout,
-    upstream_http_request_with_timeout,
 };
 
 /// Maximum aggregate wall-clock time spent applying a multi-resource preset (`SEC-26`).
@@ -99,11 +99,18 @@ pub struct WebPanelConfig {
     /// Optional private digest store. Use one file per panel.
     pub accounts_file: Option<PathBuf>,
     pub admin_accounts: Vec<(String, AdminRole, String)>,
+    /// Optional delegation secret authenticating `X-AmericasM-*` headers to `americasm-server`
+    /// (`X-AmericasM-Delegation-Token`). Auto-loaded from `AMERICASM_WEBPANEL_DELEGATION_TOKEN`.
+    pub delegation_token: Option<String>,
 }
 
 impl WebPanelConfig {
     pub fn new(api_url: impl Into<String>, api_token: impl Into<String>) -> Self {
         let token = api_token.into();
+        let delegation_token = std::env::var("AMERICASM_WEBPANEL_DELEGATION_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             bind: DEFAULT_WEBPANEL_BIND.to_owned(),
             api_url: api_url.into(),
@@ -114,7 +121,15 @@ impl WebPanelConfig {
             conn_deadline: DEFAULT_CONN_DEADLINE,
             accounts_file: None,
             admin_accounts: Vec::new(),
+            delegation_token,
         }
+    }
+
+    /// Builder helper to configure a dedicated `X-AmericasM-Delegation-Token` shared with `americasm-server`.
+    pub fn with_delegation_token(mut self, tok: impl Into<String>) -> Self {
+        let trimmed = tok.into().trim().to_owned();
+        self.delegation_token = (!trimmed.is_empty()).then_some(trimmed);
+        self
     }
 
     /// Builder helper to pre-configure a multi-admin RBAC account.
@@ -289,6 +304,12 @@ pub struct WebPanelServer {
     world: WorldControlState,
     authz_features: authz_features_routes::AuthzFeaturesState,
     active_upstream_headers: Vec<(&'static str, String)>,
+    /// Ephemeral in-memory vault holding pending `modify_admin_account` plaintext tokens keyed by
+    /// opaque CSPRNG `secret_ref` alongside their domain-separated BLAKE3 digest, so plaintext
+    /// tokens NEVER enter F18 approval proposals, JSON API responses, or disk stores (`SEC-HIGH-08`).
+    pending_account_secrets: HashMap<String, (String, [u8; 32])>,
+    /// Tracks the last authoritative `/v1/approvals/policy` enabled state so upstream stalls fail closed.
+    last_known_upstream_policy_enabled: Option<bool>,
     clock_override: Option<u64>,
     pending: Vec<PendingConn>,
 }
@@ -334,6 +355,8 @@ impl WebPanelServer {
             world: WorldControlState::default(),
             authz_features: authz_features_routes::AuthzFeaturesState::new(),
             active_upstream_headers: Vec::new(),
+            pending_account_secrets: HashMap::new(),
+            last_known_upstream_policy_enabled: None,
             clock_override: None,
             pending: Vec::with_capacity(MAX_PENDING_CONNS),
         })
@@ -654,7 +677,7 @@ impl WebPanelServer {
                     r#"{"status":"ok","service":"americasm-webpanel"}"#,
                 );
             }
-            ("POST", "/api/login") => return self.handle_login(body_str, ip, now),
+            ("POST", "/api/login") => return self.handle_login(header_str, body_str, ip, now),
             ("POST", "/api/logout") => return self.handle_logout(header_str),
             _ => {}
         }
@@ -685,7 +708,7 @@ impl WebPanelServer {
             // 12-hour `cta_session` cookie. Queries authoritative `americasm-server`
             // `/v1/temp-permissions/check` first (eliminating WebPanel/server split-brain!) and
             // falls back to local `AuthzFeaturesState` only if upstream returns 404/unreachable.
-            let (effective_role, upstream_perm_allowed) = self
+            let (effective_role, upstream_perm_allowed, explicitly_denied) = self
                 .query_authoritative_temp_shift(
                     &identity,
                     required,
@@ -693,7 +716,9 @@ impl WebPanelServer {
                     now_unix,
                 );
             let is_perm_only = authz_features_routes::is_permanent_only_governance_route(method, path);
-            let allowed = if is_perm_only {
+            let allowed = if explicitly_denied {
+                false
+            } else if is_perm_only {
                 identity.role.allows(required)
             } else {
                 effective_role.allows(required) || upstream_perm_allowed
@@ -710,9 +735,10 @@ impl WebPanelServer {
                     "rbac_denied",
                     path,
                     &format!(
-                        "required={} current={}",
+                        "required={} current={} ace_denied={}",
                         required.as_str(),
-                        reported_role.as_str()
+                        reported_role.as_str(),
+                        explicitly_denied,
                     ),
                 );
                 return build_json_response(
@@ -724,6 +750,19 @@ impl WebPanelServer {
                     ),
                 );
             }
+            // SEC-HIGH-05: Superadmin-tier F18 actions (`console_command`, `modify_admin_account`,
+            // `modify_approval_policy`, `modify_permissions`) MUST require PERMANENT `Superadmin` rank!
+            if method == "POST"
+                && (path == "/api/approvals/propose" || path == "/api/approvals/amend")
+                && parse_json_str(body_str, "action")
+                    .is_some_and(|a| authz_features_routes::is_superadmin_approval_action(&a))
+                && identity.role < AdminRole::Superadmin
+            {
+                return build_json_response(
+                    403,
+                    r#"{"error":"forbidden: permanent superadmin role required for this approval action"}"#,
+                );
+            }
             let effective_identity = AdminIdentity {
                 username: identity.username.clone(),
                 role: effective_role,
@@ -731,14 +770,22 @@ impl WebPanelServer {
             let proposal_id_hdr = extract_request_header(header_str, "x-americasm-proposal-id")
                 .map(str::to_owned)
                 .or_else(|| parse_json_str(body_str, "proposal_id"));
+            let account_cred_fp = self.auth.credential_fingerprint_for(&identity.username);
             self.active_upstream_headers = build_actor_upstream_headers(
                 &identity,
                 effective_role,
                 required,
+                required_perm,
                 bearer,
                 session_cookie,
+                account_cred_fp,
                 proposal_id_hdr.as_deref(),
+                self.config.delegation_token.as_deref(),
             );
+            // SEC-HIGH-08: Strip plaintext `"token"` out of `modify_admin_account` proposals BEFORE
+            // forwarding to upstream or storing locally, replacing it with `(secret_ref, token_blake3)`.
+            let sanitized_authz_body = self.scrub_modify_admin_account_secret(method, path, body_str);
+            let effective_body = sanitized_authz_body.as_deref().unwrap_or(body_str);
             let before = self.audit.sequence();
             // 1. F18 & F20 routes: proxy to authoritative `americasm-server` `/v1/approvals/*` &
             //    `/v1/temp-permissions/*` first so WebPanel & game server share ONE source of truth!
@@ -751,7 +798,7 @@ impl WebPanelServer {
                 authz_identity,
                 method,
                 path,
-                body_str,
+                effective_body,
             ) {
                 resp
             } else if let Some(resp) = {
@@ -759,6 +806,7 @@ impl WebPanelServer {
                 let auth = &mut self.auth;
                 let world = &mut self.world;
                 let audit = &mut self.audit;
+                let secrets = &mut self.pending_account_secrets;
                 let exec_actor = effective_identity.clone();
                 let fwd_hdrs = self.active_upstream_headers.clone();
                 self.authz_features.handle_route_with_executor(
@@ -768,13 +816,14 @@ impl WebPanelServer {
                     audit,
                     method,
                     path,
-                    body_str,
+                    effective_body,
                     now_unix,
                     |action, target, params| {
                         execute_approved_panel_action(
                             cfg,
                             auth,
                             world,
+                            secrets,
                             &exec_actor,
                             &fwd_hdrs,
                             action,
@@ -787,59 +836,72 @@ impl WebPanelServer {
                 resp
             } else if let Some(gated_action) =
                 authz_features_routes::required_approval_action_for_route(method, path, body_str)
-                && self.is_action_approval_required(gated_action)
-            {
-                // F18 dual-control enforcement across EVERY privileged WebPanel entry point:
-                // when enabled for this action, direct unapproved execution is strictly refused!
-                self.audit.record_as(
-                    &effective_identity.username,
-                    effective_identity.role.as_str(),
-                    "approval_gate_blocked",
+                && let Some(block_resp) = self.enforce_webpanel_approval_gate(
+                    &effective_identity,
                     path,
-                    &format!("action={gated_action} requires dual approval"),
-                );
-                build_json_response(
-                    409,
-                    &format!(
-                        r#"{{"error":"dual approval required: submit a proposal via /api/approvals/propose and execute via /api/approvals/execute after second-admin approval","requires_approval":true,"action":"{}"}}"#,
-                        escape_json_str(gated_action)
-                    ),
+                    gated_action,
                 )
-            } else if let Some(resp) = whitelist_routes::handle_route(
-                &self.config.api_url,
-                &self.config.api_token,
-                &mut self.audit,
-                &effective_identity,
-                whitelist_routes::WhitelistRouteRequest {
+            {
+                block_resp
+            } else if let Some(resp) = {
+                let extra: Vec<(&str, &str)> = self
+                    .active_upstream_headers
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                whitelist_routes::handle_route_with_headers(
+                    &self.config.api_url,
+                    &self.config.api_token,
+                    &mut self.audit,
+                    &effective_identity,
+                    whitelist_routes::WhitelistRouteRequest {
+                        method,
+                        path,
+                        query,
+                        body: body_str,
+                    },
+                    &extra,
+                )
+            } {
+                resp
+            } else if let Some(resp) = {
+                let extra: Vec<(&str, &str)> = self
+                    .active_upstream_headers
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                rules_routes::handle_rules_api_with_headers(
+                    &self.config.api_url,
+                    &self.config.api_token,
+                    &mut self.audit,
+                    &effective_identity,
+                    &rules_routes::RulesApiRequest {
+                        method,
+                        path,
+                        query,
+                        body: body_str,
+                    },
+                    &extra,
+                )
+            } {
+                resp
+            } else if let Some(resp) = {
+                let extra: Vec<(&str, &str)> = self
+                    .active_upstream_headers
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                ops_features_routes::handle_ops_api_with_headers(
+                    &self.config,
+                    &mut self.audit,
+                    &effective_identity,
                     method,
                     path,
                     query,
-                    body: body_str,
-                },
-            ) {
-                resp
-            } else if let Some(resp) = rules_routes::handle_rules_api(
-                &self.config.api_url,
-                &self.config.api_token,
-                &mut self.audit,
-                &effective_identity,
-                &rules_routes::RulesApiRequest {
-                    method,
-                    path,
-                    query,
-                    body: body_str,
-                },
-            ) {
-                resp
-            } else if let Some(resp) = ops_features_routes::handle_ops_api(
-                &self.config,
-                &mut self.audit,
-                &effective_identity,
-                method,
-                path,
-                query,
-                body_str,
-            ) {
+                    body_str,
+                    &extra,
+                )
+            } {
                 resp
             } else {
                 self.handle_authed_api(
@@ -948,7 +1010,7 @@ impl WebPanelServer {
         true
     }
 
-    fn handle_login(&mut self, body: &str, ip: IpAddr, now: Instant) -> Vec<u8> {
+    fn handle_login(&mut self, headers: &str, body: &str, ip: IpAddr, now: Instant) -> Vec<u8> {
         if !self.auth.can_attempt_auth(ip, now) {
             return build_json_response(429, r#"{"error":"too many login attempts"}"#);
         }
@@ -967,8 +1029,13 @@ impl WebPanelServer {
         let Some(session_token) = self.auth.create_session_for(identity.clone(), now) else {
             return build_json_response(500, r#"{"error":"failed to allocate session"}"#);
         };
+        let secure_attr = if is_https_request(headers) {
+            "; Secure"
+        } else {
+            ""
+        };
         let cookie = format!(
-            "{SESSION_COOKIE_NAME}={session_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+            "{SESSION_COOKIE_NAME}={session_token}; HttpOnly; SameSite=Strict{secure_attr}; Path=/; Max-Age={}",
             SESSION_TTL.as_secs()
         );
         self.audit.record_as(
@@ -994,7 +1061,14 @@ impl WebPanelServer {
         if let Some(sess) = extract_session_cookie(headers) {
             self.auth.revoke_session(sess);
         }
-        let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+        let secure_attr = if is_https_request(headers) {
+            "; Secure"
+        } else {
+            ""
+        };
+        let clear = format!(
+            "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict{secure_attr}; Path=/; Max-Age=0"
+        );
         build_json_response_with_headers(200, r#"{"ok":true}"#, &[("Set-Cookie", &clear)])
     }
 
@@ -1164,12 +1238,18 @@ impl WebPanelServer {
                     );
                 };
                 let payload = format!(r#"{{"message":"{}"}}"#, escape_json_str(&msg));
-                let delivered = match upstream_http_request(
+                let extra: Vec<(&str, &str)> = self
+                    .active_upstream_headers
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                let delivered = match upstream_http_request_with_headers(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "POST",
                     "/v1/announce",
                     Some(&self.config.api_token),
+                    &extra,
                     Some(&payload),
                 ) {
                     Ok((200, _)) => "upstream",
@@ -1208,12 +1288,18 @@ impl WebPanelServer {
                 let q_str = query.and_then(|q| parse_query_str_param(q, "q"));
                 let action = query.and_then(|q| parse_query_str_param(q, "action"));
                 let actor_q = query.and_then(|q| parse_query_str_param(q, "actor"));
-                let upstream = upstream_http_request(
+                let extra: Vec<(&str, &str)> = self
+                    .active_upstream_headers
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                let upstream = upstream_http_request_with_headers(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "GET",
                     "/v1/audit?limit=500",
                     Some(&self.config.api_token),
+                    &extra,
                     None,
                 );
                 let entries = self.audit.collect_filtered(
@@ -1550,12 +1636,18 @@ impl WebPanelServer {
     }
 
     fn handle_world_get(&mut self) -> Vec<u8> {
-        match upstream_http_request(
+        let extra: Vec<(&str, &str)> = self
+            .active_upstream_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        match upstream_http_request_with_headers(
             &self.config.api_url,
             DEFAULT_API_PORT,
             "GET",
             "/v1/world-policy",
             Some(&self.config.api_token),
+            &extra,
             None,
         ) {
             Ok((200, resp_body)) => {
@@ -1689,12 +1781,18 @@ impl WebPanelServer {
         }
 
         let patch_payload = format!("{{{}}}", patch_fields.join(","));
-        match upstream_http_request(
+        let extra: Vec<(&str, &str)> = self
+            .active_upstream_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        match upstream_http_request_with_headers(
             &self.config.api_url,
             DEFAULT_API_PORT,
             "POST",
             "/v1/world-policy",
             Some(&self.config.api_token),
+            &extra,
             Some(&patch_payload),
         ) {
             Ok((200, resp_body)) => {
@@ -1732,12 +1830,13 @@ impl WebPanelServer {
                 let mut succeeded_steps = 0usize;
                 let mut failed_steps: Vec<&'static str> = Vec::new();
 
-                match upstream_http_request(
+                match upstream_http_request_with_headers(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "POST",
                     "/v1/switches",
                     Some(&self.config.api_token),
+                    &extra,
                     Some(&sw_payload),
                 ) {
                     Ok((200, _)) => succeeded_steps += 1,
@@ -1745,12 +1844,13 @@ impl WebPanelServer {
                 }
                 if time_changed {
                     let cmd = format!(r#"{{"command":"time {} {}"}}"#, next.hour, next.minute);
-                    match upstream_http_request(
+                    match upstream_http_request_with_headers(
                         &self.config.api_url,
                         DEFAULT_API_PORT,
                         "POST",
                         "/v1/console",
                         Some(&self.config.api_token),
+                        &extra,
                         Some(&cmd),
                     ) {
                         Ok((200, _)) => succeeded_steps += 1,
@@ -1759,12 +1859,13 @@ impl WebPanelServer {
                 }
                 if weather_changed {
                     let cmd = format!(r#"{{"command":"weather {}"}}"#, next.weather);
-                    match upstream_http_request(
+                    match upstream_http_request_with_headers(
                         &self.config.api_url,
                         DEFAULT_API_PORT,
                         "POST",
                         "/v1/console",
                         Some(&self.config.api_token),
+                        &extra,
                         Some(&cmd),
                     ) {
                         Ok((200, _)) => succeeded_steps += 1,
@@ -1947,14 +2048,20 @@ impl WebPanelServer {
             }
         };
 
+        let extra: Vec<(&str, &str)> = self
+            .active_upstream_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
         let switches_ok = step_timeout(deadline).is_some_and(|t| {
             matches!(
-                upstream_http_request_with_timeout(
+                upstream_http_request_with_headers_and_timeout(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "POST",
                     "/v1/switches",
                     Some(&self.config.api_token),
+                    &extra,
                     Some(sw_payload),
                     t,
                 ),
@@ -1969,12 +2076,13 @@ impl WebPanelServer {
             };
             let payload = format!(r#"{{"resource":"{res}"}}"#);
             if matches!(
-                upstream_http_request_with_timeout(
+                upstream_http_request_with_headers_and_timeout(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "POST",
                     "/v1/resource/start",
                     Some(&self.config.api_token),
+                    &extra,
                     Some(&payload),
                     t,
                 ),
@@ -1991,12 +2099,13 @@ impl WebPanelServer {
             };
             let payload = format!(r#"{{"resource":"{res}"}}"#);
             if matches!(
-                upstream_http_request_with_timeout(
+                upstream_http_request_with_headers_and_timeout(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "POST",
                     "/v1/resource/stop",
                     Some(&self.config.api_token),
+                    &extra,
                     Some(&payload),
                     t,
                 ),
@@ -2101,16 +2210,17 @@ impl WebPanelServer {
     }
 
     /// Queries `americasm-server`'s authoritative `/v1/temp-permissions/check` for live UTC F20
-    /// elevation, falling back to local `AuthzFeaturesState` only if upstream returns 404 or is unreachable.
+    /// elevation and explicit ACE `deny` precedence, falling back to local `AuthzFeaturesState`
+    /// only if upstream returns 404 or is unreachable.
     fn query_authoritative_temp_shift(
         &mut self,
         identity: &AdminIdentity,
         required: AdminRole,
         required_perm: Option<&str>,
         now_unix: u64,
-    ) -> (AdminRole, bool) {
-        if identity.role == AdminRole::Superadmin {
-            return (AdminRole::Superadmin, true);
+    ) -> (AdminRole, bool, bool) {
+        if identity.role == AdminRole::Superadmin && required_perm.is_none() {
+            return (AdminRole::Superadmin, true, false);
         }
         let perm_field = required_perm
             .map(|p| format!(r#","permission":"{}""#, escape_json_str(p)))
@@ -2133,15 +2243,20 @@ impl WebPanelServer {
         ) && let Some(role_name) = parse_json_str(&body, "effective_role_name")
             && let Some(eff_role) = AdminRole::parse_role(&role_name)
         {
-            let perm_ok = parse_json_bool(&body, "permission_allowed").unwrap_or(false);
-            return (eff_role.max(identity.role), perm_ok);
+            let explicitly_denied = parse_json_bool(&body, "explicitly_denied").unwrap_or(false);
+            let perm_ok = !explicitly_denied
+                && parse_json_bool(&body, "permission_allowed").unwrap_or(false);
+            return (eff_role.max(identity.role), perm_ok, explicitly_denied);
         }
 
+        if identity.role == AdminRole::Superadmin {
+            return (AdminRole::Superadmin, true, false);
+        }
         let eff = self.authz_features.effective_role_for(identity, now_unix);
         let perm_ok = self
             .authz_features
             .is_route_allowed_at(identity, required, required_perm, now_unix);
-        (eff, perm_ok)
+        (eff, perm_ok, false)
     }
 
     /// Proxies `/api/approvals*` and `/api/temp-permissions*` directly to `americasm-server`'s
@@ -2236,17 +2351,78 @@ impl WebPanelServer {
         }
         let role_str = parse_json_str(resp_body, "role")?;
         let role = AdminRole::parse_role(&role_str)?;
-        let token = parse_json_str(resp_body, "token")?;
+        let secret_ref = parse_json_str(resp_body, "secret_ref")
+            .ok_or_else(|| "missing secret_ref for delegated modify_admin_account".to_owned());
+        let secret_ref = match secret_ref {
+            Ok(r) => r,
+            Err(e) => return Some(e),
+        };
+        let token_blake3 = parse_json_str(resp_body, "token_blake3");
+        let token = match resolve_pending_account_secret(
+            &mut self.pending_account_secrets,
+            &secret_ref,
+            token_blake3.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return Some(e),
+        };
         if let Err(e) = self.auth.upsert_account(&username, role, &token) {
             return Some(e.to_owned());
         }
         None
     }
 
-    /// Checks whether `action` currently requires F18 dual approval under `americasm-server`'s
-    /// authoritative `/v1/approvals/policy` (falling back to local `authz_features` policy on 404).
-    fn is_action_approval_required(&self, action: &str) -> bool {
-        if let Ok((200, body)) = upstream_http_request_with_headers_and_timeout(
+    /// Strips plaintext `"token"` out of `modify_admin_account` proposal/amend payloads BEFORE
+    /// forwarding or storing in the F18 approval queue, replacing it with an opaque CSPRNG
+    /// `secret_ref` and a domain-separated `token_blake3` commitment (`SEC-HIGH-08`).
+    fn scrub_modify_admin_account_secret(
+        &mut self,
+        method: &str,
+        path: &str,
+        body_str: &str,
+    ) -> Option<String> {
+        if method != "POST"
+            || (path != "/api/approvals/propose" && path != "/api/approvals/amend")
+        {
+            return None;
+        }
+        let is_acct = parse_json_str(body_str, "action").is_some_and(|a| {
+            let l = a.trim().to_ascii_lowercase();
+            l == "modify_admin_account" || l == "admin_account"
+        });
+        if !is_acct && path == "/api/approvals/propose" {
+            return None;
+        }
+        let params_obj = extract_top_level_json_object_panel(body_str, "params")?;
+        let plaintext_token = parse_json_str(&params_obj, "token")?;
+        let token_digest = hash_account_proposal_token(&plaintext_token);
+        let token_digest_hex = hex_encode_32(&token_digest);
+        let mut raw_id = [0u8; 16];
+        getrandom::fill(&mut raw_id).ok()?;
+        let secret_ref = format!("sec_{}", hex_encode_16(&raw_id));
+        if self.pending_account_secrets.len() >= 64
+            && let Some(oldest) = self.pending_account_secrets.keys().next().cloned()
+        {
+            self.pending_account_secrets.remove(&oldest);
+        }
+        self.pending_account_secrets
+            .insert(secret_ref.clone(), (plaintext_token, token_digest));
+
+        // Rebuild `"params"` without `"token"`, inserting `"secret_ref"` and `"token_blake3"`.
+        let scrubbed_params = rebuild_params_without_token(&params_obj, &secret_ref, &token_digest_hex);
+        Some(body_str.replacen(&params_obj, &scrubbed_params, 1))
+    }
+
+    /// Enforces F18 dual-control gating at the WebPanel edge, failing closed on upstream policy
+    /// outages for local mutations (`/api/admins*`) or whenever upstream F18 was known active (`SEC-HIGH-06`).
+    fn enforce_webpanel_approval_gate(
+        &mut self,
+        effective_identity: &AdminIdentity,
+        path: &str,
+        gated_action: &str,
+    ) -> Option<Vec<u8>> {
+        let is_local_only = path == "/api/admins" || path == "/api/admins/delete";
+        let decision = match upstream_http_request_with_headers_and_timeout(
             &self.config.api_url,
             DEFAULT_API_PORT,
             "GET",
@@ -2255,18 +2431,81 @@ impl WebPanelServer {
             &[],
             None,
             Duration::from_millis(300),
-        ) && let Some(enabled) = parse_json_bool(&body, "enabled")
-        {
-            if !enabled {
-                return false;
+        ) {
+            Ok((200, body)) => {
+                if let Some(enabled) = parse_json_bool(&body, "enabled") {
+                    self.last_known_upstream_policy_enabled = Some(enabled);
+                    if !enabled {
+                        ApprovalPolicyDecision::NotRequired
+                    } else {
+                        let action_quoted = format!(r#""{}""#, escape_json_str(gated_action));
+                        if body.contains(&action_quoted) && body.contains(r#""webpanel""#) {
+                            ApprovalPolicyDecision::Required
+                        } else {
+                            ApprovalPolicyDecision::NotRequired
+                        }
+                    }
+                } else {
+                    ApprovalPolicyDecision::UpstreamUnavailable
+                }
             }
-            let action_quoted = format!(r#""{}""#, escape_json_str(action));
-            return body.contains(&action_quoted)
-                && body.contains(r#""webpanel""#);
+            // Explicit 404: older/mock upstream does not expose `/v1/approvals/policy` -> use local policy.
+            Ok((404, _)) => {
+                if self
+                    .authz_features
+                    .policy()
+                    .requires_approval(gated_action, "webpanel")
+                {
+                    ApprovalPolicyDecision::Required
+                } else {
+                    ApprovalPolicyDecision::NotRequired
+                }
+            }
+            // Timeout, network error, 5xx, 401/403 -> UpstreamUnavailable.
+            Ok(_) | Err(_) => ApprovalPolicyDecision::UpstreamUnavailable,
+        };
+
+        match decision {
+            ApprovalPolicyDecision::NotRequired => None,
+            ApprovalPolicyDecision::Required => {
+                self.audit.record_as(
+                    &effective_identity.username,
+                    effective_identity.role.as_str(),
+                    "approval_gate_blocked",
+                    path,
+                    &format!("action={gated_action} requires dual approval"),
+                );
+                Some(build_json_response(
+                    409,
+                    &format!(
+                        r#"{{"error":"dual approval required: submit a proposal via /api/approvals/propose and execute via /api/approvals/execute after second-admin approval","requires_approval":true,"action":"{}"}}"#,
+                        escape_json_str(gated_action)
+                    ),
+                ))
+            }
+            ApprovalPolicyDecision::UpstreamUnavailable => {
+                if is_local_only || self.last_known_upstream_policy_enabled == Some(true) {
+                    self.audit.record_as(
+                        &effective_identity.username,
+                        effective_identity.role.as_str(),
+                        "approval_gate_fail_closed",
+                        path,
+                        &format!("action={gated_action} blocked: upstream approval policy unreachable"),
+                    );
+                    Some(build_json_response(
+                        503,
+                        &format!(
+                            r#"{{"error":"dual approval policy could not be verified: upstream server unavailable","requires_approval":true,"action":"{}"}}"#,
+                            escape_json_str(gated_action)
+                        ),
+                    ))
+                } else {
+                    // Upstream-proxied route while server has never been observed enabled: let the
+                    // upstream handler attempt the call and surface honest 502 {"offline":true}.
+                    None
+                }
+            }
         }
-        self.authz_features
-            .policy()
-            .requires_approval(action, "webpanel")
     }
 
     fn handle_masterlist_status(&self) -> Vec<u8> {
@@ -2559,16 +2798,154 @@ fn extract_request_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApprovalPolicyDecision {
+    NotRequired,
+    Required,
+    UpstreamUnavailable,
+}
+
+fn is_https_request(headers: &str) -> bool {
+    if let Some(proto) = extract_request_header(headers, "x-forwarded-proto")
+        && proto
+            .split(',')
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    if let Some(fwd) = extract_request_header(headers, "forwarded")
+        && fwd
+            .to_ascii_lowercase()
+            .split([';', ','])
+            .any(|part| part.trim() == "proto=https")
+    {
+        return true;
+    }
+    false
+}
+
+fn hash_account_proposal_token(token: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"americasm-f18-acct-tok-v1\0");
+    h.update(token.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_encode_16(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let s = hex.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn resolve_pending_account_secret(
+    vault: &mut HashMap<String, (String, [u8; 32])>,
+    secret_ref: &str,
+    expected_blake3_hex: Option<&str>,
+) -> Result<String, String> {
+    let Some((plaintext, stored_digest)) = vault.remove(secret_ref.trim()) else {
+        return Err("pending admin account secret_ref not found or already consumed".to_owned());
+    };
+    if let Some(hex) = expected_blake3_hex {
+        let Some(expected) = decode_hex_32(hex) else {
+            return Err("invalid token_blake3 commitment in modify_admin_account proposal".to_owned());
+        };
+        if !ct_eq_32(&stored_digest, &expected) {
+            return Err("token_blake3 mismatch for pending modify_admin_account secret".to_owned());
+        }
+    }
+    Ok(plaintext)
+}
+
+fn extract_top_level_json_object_panel(body: &str, field_name: &str) -> Option<String> {
+    let needle = format!(r#""{field_name}""#);
+    let idx = body.find(&needle)?;
+    let rest = &body[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('{') {
+        return None;
+    }
+    let bytes = after.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(after[..=i].to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn rebuild_params_without_token(params_obj: &str, secret_ref: &str, token_blake3: &str) -> String {
+    let mut kept = Vec::new();
+    for key in ["op", "username", "role", "reason"] {
+        if let Some(val) = parse_json_str(params_obj, key) {
+            kept.push(format!(r#""{key}":"{}""#, escape_json_str(&val)));
+        }
+    }
+    kept.push(format!(r#""secret_ref":"{}""#, escape_json_str(secret_ref)));
+    kept.push(format!(r#""token_blake3":"{}""#, escape_json_str(token_blake3)));
+    format!("{{{}}}", kept.join(","))
+}
+
 /// Builds authenticated `X-AmericasM-*` identity/role/session/credential fingerprint headers
 /// forwarded from `WebPanelServer` to `AdminHttpServer` (raw cookies/tokens are NEVER forwarded;
 /// only BLAKE3 hashes are sent for anti-self-approval fingerprinting).
+#[allow(clippy::too_many_arguments)]
 fn build_actor_upstream_headers(
     permanent: &AdminIdentity,
     effective_role: AdminRole,
     required_role: AdminRole,
+    required_perm: Option<&str>,
     bearer: Option<&str>,
     session_cookie: Option<&str>,
+    account_cred_fp: [u8; 32],
     proposal_id: Option<&str>,
+    delegation_token: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     let mut hdrs = vec![
         ("X-AmericasM-Actor", permanent.username.clone()),
@@ -2583,20 +2960,31 @@ fn build_actor_upstream_headers(
         ),
         ("X-AmericasM-Interface", "webpanel".to_owned()),
     ];
+    if let Some(perm) = required_perm.filter(|s| !s.is_empty()) {
+        hdrs.push(("X-AmericasM-Required-Perm", perm.to_owned()));
+    }
     if let Some(sess) = session_cookie.filter(|s| !s.is_empty()) {
         let mut h = blake3::Hasher::new();
         h.update(b"americasm-webpanel-sess-v1\0");
         h.update(sess.as_bytes());
         hdrs.push(("X-AmericasM-Session", h.finalize().to_hex().to_string()));
     }
-    if let Some(tok) = bearer.filter(|s| !s.is_empty()) {
+    // ALWAYS emit a deterministic account-bound `X-AmericasM-Cred-Fp` (even for cookie sessions)
+    // so the server's anti-self-approval check binds across both Bearer & cookie logins!
+    let cred_fp_hex = if let Some(tok) = bearer.filter(|s| !s.is_empty()) {
         let mut h = blake3::Hasher::new();
         h.update(b"americasm-webpanel-cred-v1\0");
         h.update(tok.as_bytes());
-        hdrs.push(("X-AmericasM-Cred-Fp", h.finalize().to_hex().to_string()));
-    }
+        h.finalize().to_hex().to_string()
+    } else {
+        hex_encode_32(&account_cred_fp)
+    };
+    hdrs.push(("X-AmericasM-Cred-Fp", cred_fp_hex));
     if let Some(pid) = proposal_id.map(str::trim).filter(|s| !s.is_empty()) {
         hdrs.push(("X-AmericasM-Proposal-Id", pid.to_owned()));
+    }
+    if let Some(del_tok) = delegation_token.map(str::trim).filter(|s| !s.is_empty()) {
+        hdrs.push(("X-AmericasM-Delegation-Token", del_tok.to_owned()));
     }
     hdrs
 }
@@ -2632,6 +3020,7 @@ fn execute_approved_panel_action(
     config: &WebPanelConfig,
     auth: &mut AuthManager,
     world: &mut WorldControlState,
+    pending_secrets: &mut HashMap<String, (String, [u8; 32])>,
     executor: &AdminIdentity,
     extra_headers: &[(&'static str, String)],
     action: &str,
@@ -2829,12 +3218,20 @@ fn execute_approved_panel_action(
                     .ok_or_else(|| "missing role param for modify_admin_account".to_owned())?;
                 let role = AdminRole::parse_role(role_str)
                     .ok_or_else(|| format!("invalid role '{role_str}'"))?;
-                let token = params
-                    .get("token")
-                    .map(String::as_str)
-                    .ok_or_else(|| "missing token param for modify_admin_account".to_owned())?;
+                let token = if let Some(secret_ref) = params.get("secret_ref") {
+                    resolve_pending_account_secret(
+                        pending_secrets,
+                        secret_ref,
+                        params.get("token_blake3").map(String::as_str),
+                    )?
+                } else {
+                    return Err(
+                        "missing secret_ref for modify_admin_account (plaintext token params are forbidden)"
+                            .to_owned(),
+                    );
+                };
                 let info = auth
-                    .upsert_account(username, role, token)
+                    .upsert_account(username, role, &token)
                     .map_err(str::to_owned)?;
                 Ok(format!(
                     "upserted admin account '{}' ({})",

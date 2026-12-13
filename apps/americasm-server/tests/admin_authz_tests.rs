@@ -1516,6 +1516,7 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
     use americasm_server::{AdminApiRequest, AdminHttpServer};
 
     let mut http = AdminHttpServer::bind("127.0.0.1:0", "authz-srv-token").unwrap();
+    http.configure_webpanel_delegation("webpanel-delegation-secret-42");
     http.set_clock_override(Some(1_700_000_000));
     let host = http.local_addr().to_string();
     let ban_count = Arc::new(AtomicUsize::new(0));
@@ -1528,7 +1529,7 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
                 bans: &Arc<AtomicUsize>|
      -> (u16, String) {
         let raw = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer authz-srv-token\r\n{extra_hdrs}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer authz-srv-token\r\nX-AmericasM-Delegation-Token: webpanel-delegation-secret-42\r\n{extra_hdrs}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let resp = http.dispatch_in_process(
@@ -1556,10 +1557,10 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
         (status, b.to_owned())
     };
 
-    let owner_hdrs = "X-AmericasM-Actor: owner\r\nX-AmericasM-Permanent-Role: superadmin\r\nX-AmericasM-Actor-Role: superadmin\r\nX-AmericasM-Interface: webpanel\r\n";
-    let alice_s1 = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-a1\r\n";
-    let alice_s2 = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-a2\r\n";
-    let bob_hdrs = "X-AmericasM-Actor: bob\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-b1\r\n";
+    let owner_hdrs = "X-AmericasM-Actor: owner\r\nX-AmericasM-Permanent-Role: superadmin\r\nX-AmericasM-Actor-Role: superadmin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Cred-Fp: 0000000000000000000000000000000000000000000000000000000000000001\r\n";
+    let alice_s1 = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-a1\r\nX-AmericasM-Cred-Fp: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
+    let alice_s2 = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-a2\r\nX-AmericasM-Cred-Fp: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
+    let bob_hdrs = "X-AmericasM-Actor: bob\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-b1\r\nX-AmericasM-Cred-Fp: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n";
 
     // 1. Enable F18 via authoritative POST /v1/approvals/policy.
     let (st, body) = call(
@@ -1757,4 +1758,520 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
         .lock()
         .unwrap()
         .check_role_at("dana", 1, 2, 1_700_000_200));
+}
+
+// ============================================================================
+// xhigh-qa-security TDD Red-Team Regression Tests (SEC-CRIT-04/05, SEC-HIGH-05..08)
+// ============================================================================
+
+#[test]
+fn sec_crit_04_f18_payload_swap_blocked_for_switches_world_upload_and_feature_routes() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use americasm_server::{AdminApiRequest, AdminHttpServer};
+
+    let mut policy = ApprovalPolicyConfig::default_enabled();
+    policy.required_actions.insert(SensitiveAction::ModifyServerPolicy);
+    policy.required_actions.insert(SensitiveAction::UploadResource);
+    let approvals = Arc::new(SharedApprovalManager::new(ApprovalManager::new(policy)));
+
+    let mut http = AdminHttpServer::bind("127.0.0.1:0", "crit04-token").unwrap();
+    http.configure_approvals(Arc::clone(&approvals));
+    http.set_clock_override(Some(1_700_000_000));
+    let host = http.local_addr().to_string();
+    let executed = Arc::new(AtomicUsize::new(0));
+
+    let alice = actor("alice", 3, AdminInterface::AdminHttp, Some("s-a"), Some("t-a"));
+    let bob = actor("bob", 3, AdminInterface::AdminHttp, Some("s-b"), Some("t-b"));
+
+    // 1. Approve benign SetWorldPolicy (empty params in unpatched code!) -> attempt payload swap to POST /v1/switches!
+    let mut benign_world = BTreeMap::new();
+    benign_world.insert("operation".to_owned(), "set_world_policy".to_owned());
+    benign_world.insert("weather".to_owned(), "CLEAR".to_owned());
+    let prop_world = approvals
+        .lock()
+        .create_proposal(
+            &alice,
+            ApprovalProposalSpec::new(
+                SensitiveAction::ModifyServerPolicy,
+                "server",
+                benign_world,
+                "clear weather",
+            )
+            .unwrap(),
+            1_700_000_000,
+        )
+        .unwrap();
+    approvals
+        .lock()
+        .approve_proposal(
+            &prop_world.id,
+            &bob,
+            Some(&prop_world.proposal_hash_hex),
+            "ok",
+            1_700_000_001,
+        )
+        .unwrap();
+
+    // Also create a legacy empty-params proposal (the exact exploit from SEC-CRIT-04!).
+    let prop_empty = approvals
+        .lock()
+        .create_proposal(
+            &alice,
+            ApprovalProposalSpec::new(
+                SensitiveAction::ModifyServerPolicy,
+                "server",
+                BTreeMap::new(),
+                "benign",
+            )
+            .unwrap(),
+            1_700_000_000,
+        )
+        .unwrap();
+    approvals
+        .lock()
+        .approve_proposal(
+            &prop_empty.id,
+            &bob,
+            Some(&prop_empty.proposal_hash_hex),
+            "ok",
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let send_raw = |http: &mut AdminHttpServer,
+                    path: &str,
+                    prop_id: &str,
+                    body: &[u8],
+                    ct: &str,
+                    exec: &Arc<AtomicUsize>|
+     -> (u16, String) {
+        let mut raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer crit04-token\r\nX-AmericasM-Actor: alice\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Proposal-Id: {prop_id}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        let resp = http.dispatch_in_process(
+            &raw,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Instant::now(),
+            &mut |req| {
+                if !matches!(req, AdminApiRequest::Status) {
+                    exec.fetch_add(1, Ordering::SeqCst);
+                }
+                (200, r#"{"ok":true}"#.to_owned())
+            },
+        );
+        let text = String::from_utf8(resp).unwrap();
+        let (head, b) = text.split_once("\r\n\r\n").unwrap();
+        let st = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (st, b.to_owned())
+    };
+
+    // Swapping benign empty/world proposal onto POST /v1/switches MUST return 409!
+    let (st, resp) = send_raw(
+        &mut http,
+        "/v1/switches",
+        &prop_empty.id,
+        br#"{"disable_wanted":true,"reason":"benign"}"#,
+        "application/json",
+        &executed,
+    );
+    assert_eq!(st, 409, "SEC-CRIT-04: empty-params proposal must NOT execute /v1/switches: {resp}");
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+
+    // 2. UploadResource: approving `{"resource":"demo"}` (without pack content digest) MUST NOT upload arbitrary files!
+    let mut upload_only_name = BTreeMap::new();
+    upload_only_name.insert("resource".to_owned(), "demo".to_owned());
+    let prop_upload = approvals
+        .lock()
+        .create_proposal(
+            &alice,
+            ApprovalProposalSpec::new(
+                SensitiveAction::UploadResource,
+                "demo",
+                upload_only_name,
+                "Admin HTTP upload_resource",
+            )
+            .unwrap(),
+            1_700_000_000,
+        )
+        .unwrap();
+    approvals
+        .lock()
+        .approve_proposal(
+            &prop_upload.id,
+            &bob,
+            Some(&prop_upload.proposal_hash_hex),
+            "ok",
+            1_700_000_001,
+        )
+        .unwrap();
+
+    // Build a valid AMPACK1 pack for resource "demo" with resource.toml + malicious server.lua
+    let ampack = b"AMPACK1\nname demo\noverwrite 1\nstart 1\nfile 12 resource.toml\nname=\"demo\"\nfile 15 server.lua\nprint('pwned')\nend\n".to_vec();
+
+    let (st, resp) = send_raw(
+        &mut http,
+        "/v1/resources/upload",
+        &prop_upload.id,
+        &ampack,
+        "application/octet-stream",
+        &executed,
+    );
+    assert_eq!(st, 409, "SEC-CRIT-04: name-only upload proposal must NOT accept arbitrary pack bytes: {resp}");
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+
+    // 3. Feature POST route: approving `{"route":"/v1/rules/config"}` without body digest MUST NOT accept swapped body!
+    let mut feat_only_route = BTreeMap::new();
+    feat_only_route.insert("route".to_owned(), "/v1/rules/config".to_owned());
+    let prop_feat = approvals
+        .lock()
+        .create_proposal(
+            &alice,
+            ApprovalProposalSpec::new(
+                SensitiveAction::ModifyServerPolicy,
+                "/v1/rules/config",
+                feat_only_route,
+                "Admin HTTP modify_server_policy",
+            )
+            .unwrap(),
+            1_700_000_000,
+        )
+        .unwrap();
+    approvals
+        .lock()
+        .approve_proposal(
+            &prop_feat.id,
+            &bob,
+            Some(&prop_feat.proposal_hash_hex),
+            "ok",
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let (st, resp) = send_raw(
+        &mut http,
+        "/v1/rules/config",
+        &prop_feat.id,
+        br#"{"enabled":false,"require_acceptance_before_spawn":false}"#,
+        "application/json",
+        &executed,
+    );
+    assert_eq!(st, 409, "SEC-CRIT-04: route-only feature proposal must NOT accept swapped body: {resp}");
+}
+
+#[test]
+fn sec_crit_05_direct_admin_http_single_token_self_approval_and_default_superadmin_blocked() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    use americasm_server::AdminHttpServer;
+
+    let mut http = AdminHttpServer::bind("127.0.0.1:0", "single-shared-secret").unwrap();
+    http.set_clock_override(Some(1_700_000_000));
+    let host = http.local_addr().to_string();
+
+    // Pre-enable F18 directly in store.
+    http.approvals().lock().bootstrap_policy(ApprovalPolicyConfig::default_enabled());
+
+    let call = |http: &mut AdminHttpServer, method: &str, path: &str, extra: &str, body: &str| -> (u16, String) {
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer single-shared-secret\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http.dispatch_in_process(
+            raw.as_bytes(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Instant::now(),
+            &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+        );
+        let text = String::from_utf8(resp).unwrap();
+        let (head, b) = text.split_once("\r\n\r\n").unwrap();
+        let st = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        (st, b.to_owned())
+    };
+
+    // 1. Missing role headers MUST NOT default to Superadmin (4) on policy update!
+    let (st, body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/policy",
+        "",
+        r#"{"actor":"attacker","enabled":false,"reason":"disable"}"#,
+    );
+    assert_eq!(st, 403, "SEC-CRIT-05: missing role headers must NOT default to Superadmin: {body}");
+
+    // 2. Single-token holder proposing as "alice" and approving as "bob" (even with forged X-AmericasM-Interface: webpanel + fake Cred-Fp!) MUST be rejected!
+    let (st, prop_body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/propose",
+        "X-AmericasM-Actor: alice\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Cred-Fp: 1111111111111111111111111111111111111111111111111111111111111111\r\n",
+        r#"{"action":"ban_permanent","target":"player:7","reason":"cheat","params":{"player_id":"7"}}"#,
+    );
+    assert_eq!(st, 202, "direct propose failed: {prop_body}");
+    let pid_start = prop_body.find(r#""proposal_id":""#).unwrap() + 15;
+    let prop_id = prop_body[pid_start..].split('"').next().unwrap().to_owned();
+
+    let (st, app_body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/approve",
+        "X-AmericasM-Actor: bob\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Cred-Fp: 2222222222222222222222222222222222222222222222222222222222222222\r\n",
+        &format!(r#"{{"proposal_id":"{prop_id}"}}"#),
+    );
+    assert_eq!(st, 403, "SEC-CRIT-05: single bearer token must NEVER self-approve even with forged actor/cred-fp headers: {app_body}");
+}
+
+#[test]
+fn sec_high_05_console_command_requires_superadmin_not_admin() {
+    assert_eq!(
+        SensitiveAction::ConsoleCommand.min_actor_role(),
+        4,
+        "SEC-HIGH-05: ConsoleCommand must require Superadmin (4)"
+    );
+    let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
+    let admin_alice = actor("alice", 3, AdminInterface::WebPanel, Some("s1"), Some("t1"));
+    let admin_bob = actor("bob", 3, AdminInterface::WebPanel, Some("s2"), Some("t2"));
+    let owner_a = actor("owner", 4, AdminInterface::WebPanel, Some("s3"), Some("t3"));
+
+    let spec = ApprovalProposalSpec::new(
+        SensitiveAction::ConsoleCommand,
+        "server",
+        BTreeMap::from([("command".to_owned(), "add_ace identifier.x command.ban allow".to_owned())]),
+        "escalate",
+    )
+    .unwrap();
+
+    // Tier-3 Admin MUST NOT be able to propose ConsoleCommand!
+    assert!(matches!(
+        mgr.create_proposal(&admin_alice, spec.clone(), 1_700_000_000),
+        Err(ApprovalError::InsufficientRole { required: 4, actual: 3 })
+    ));
+
+    // Even if a Superadmin proposes ConsoleCommand, a tier-3 Admin MUST NOT be able to approve it!
+    let prop = mgr.create_proposal(&owner_a, spec, 1_700_000_000).unwrap();
+    assert!(matches!(
+        mgr.approve_proposal(&prop.id, &admin_bob, Some(&prop.proposal_hash_hex), "lgtm", 1_700_000_005),
+        Err(ApprovalError::InsufficientRole { required: 4, actual: 3 })
+    ));
+}
+
+#[test]
+fn sec_high_06_ungated_whitelist_review_supervisor_stage_starter_and_long_ban_blocked() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use americasm_server::AdminHttpServer;
+
+    let mut http = AdminHttpServer::bind("127.0.0.1:0", "high06-token").unwrap();
+    http.set_clock_override(Some(1_700_000_000));
+    http.approvals().lock().bootstrap_policy(ApprovalPolicyConfig::default_enabled());
+    let host = http.local_addr().to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let post = |http: &mut AdminHttpServer, path: &str, body: &str, c: &Arc<AtomicUsize>| -> (u16, String) {
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer high06-token\r\nX-AmericasM-Actor: alice\r\nX-AmericasM-Actor-Role: superadmin\r\nX-AmericasM-Permanent-Role: superadmin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http.dispatch_in_process(
+            raw.as_bytes(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Instant::now(),
+            &mut |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                (200, r#"{"ok":true}"#.to_owned())
+            },
+        );
+        let text = String::from_utf8(resp).unwrap();
+        let (head, b) = text.split_once("\r\n\r\n").unwrap();
+        let st = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        (st, b.to_owned())
+    };
+
+    // 1. Whitelist review accept MUST be gated with 409!
+    let (st, body) = post(
+        &mut http,
+        "/v1/whitelist/applications/review",
+        r#"{"application_id":"app_1","decision":"accept","note":"welcome"}"#,
+        &calls,
+    );
+    assert_eq!(st, 409, "SEC-HIGH-06: whitelist review accept must be gated: {body}");
+
+    // 2. POST /v1/supervisor MUST be gated with 409!
+    let (st, body) = post(&mut http, "/v1/supervisor", r#"{"enabled":false}"#, &calls);
+    assert_eq!(st, 409, "SEC-HIGH-06: /v1/supervisor must be gated: {body}");
+
+    // 3. POST /v1/setup with starter (StageStarter) MUST be gated with 409!
+    let (st, body) = post(&mut http, "/v1/setup", r#"{"starter":"freeroam"}"#, &calls);
+    assert_eq!(st, 409, "SEC-HIGH-06: StageStarter must be gated: {body}");
+
+    // 4. Effectively-permanent ban (minutes=525600 = 1 year) MUST be gated with 409!
+    let (st, body) = post(
+        &mut http,
+        "/v1/ban",
+        r#"{"player_id":7,"reason":"bypass","minutes":525600}"#,
+        &calls,
+    );
+    assert_eq!(st, 409, "SEC-HIGH-06: 1-year ban must be gated as PermanentBan: {body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn sec_high_08_approval_record_to_json_unconditionally_redacts_sensitive_param_keys() {
+    let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
+    let owner = actor("owner", 4, AdminInterface::WebPanel, Some("s1"), Some("t1"));
+    let mut params = BTreeMap::new();
+    params.insert("username".to_owned(), "new_admin".to_owned());
+    params.insert("role".to_owned(), "admin".to_owned());
+    params.insert("token".to_owned(), "raw-plaintext-secret-xyz-999".to_owned());
+    params.insert("webhook_url".to_owned(), "https://discord.com/api/webhooks/123/secret".to_owned());
+    params.insert(
+        "token_blake3".to_owned(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+    );
+    let spec = ApprovalProposalSpec::new(
+        SensitiveAction::ModifyAdminAccount,
+        "new_admin",
+        params,
+        "create admin",
+    )
+    .unwrap();
+    let rec = mgr.create_proposal(&owner, spec, 1_700_000_000).unwrap();
+    let json = rec.to_json();
+    assert!(
+        !json.contains("raw-plaintext-secret-xyz-999"),
+        "SEC-HIGH-08: plaintext token leaked in to_json(): {json}"
+    );
+    assert!(
+        !json.contains("discord.com/api/webhooks/123/secret"),
+        "SEC-HIGH-08: webhook_url leaked in to_json(): {json}"
+    );
+    assert!(
+        json.contains(r#""token":"[REDACTED]""#),
+        "SEC-HIGH-08: token param must serialize as [REDACTED]: {json}"
+    );
+    assert!(
+        json.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        "safe hash metadata (token_blake3) should remain visible: {json}"
+    );
+}
+
+#[test]
+fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admin_http() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use americasm_server::AdminHttpServer;
+
+    let mut ace = AceEngine::new();
+    // Explicit ACE deny on `command.kick` for `dana`!
+    ace.add_ace("dana", "command.kick", false, None).unwrap();
+    // Permanent Admin `alice` holds `command.kick` in ACE (but NOT `command.ban`).
+    ace.add_ace("alice", "command.kick", true, None).unwrap();
+
+    let mut http = AdminHttpServer::bind("127.0.0.1:0", "high07-token").unwrap();
+    http.configure_ace(Arc::new(Mutex::new(ace)));
+    http.set_clock_override(Some(1_700_000_200));
+    let host = http.local_addr().to_string();
+
+    let call = |http: &mut AdminHttpServer, method: &str, path: &str, extra: &str, body: &str| -> (u16, String) {
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer high07-token\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http.dispatch_in_process(
+            raw.as_bytes(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Instant::now(),
+            &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+        );
+        let text = String::from_utf8(resp).unwrap();
+        let (head, b) = text.split_once("\r\n\r\n").unwrap();
+        let st = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        (st, b.to_owned())
+    };
+
+    let owner_hdrs = "X-AmericasM-Actor: owner\r\nX-AmericasM-Permanent-Role: superadmin\r\nX-AmericasM-Actor-Role: superadmin\r\n";
+    let alice_hdrs = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\n";
+
+    // 1. Grant temporary `Moderator` role AND temporary `command.kick` to `dana` (who has explicit ACE deny on `command.kick`).
+    let (st, b) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/grant",
+        owner_hdrs,
+        r#"{"grantee":"dana","kind":"role","value":"moderator","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"shift"}"#,
+    );
+    assert_eq!(st, 200, "grant role to dana failed: {b}");
+
+    // 2. Permanent Admin `alice` (who holds `command.kick` in ACE) CAN grant `command.kick` to `erin`,
+    //    but MUST be rejected (403) when trying to grant `command.ban` (which `alice` does NOT hold!).
+    let (st, b) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/grant",
+        alice_hdrs,
+        r#"{"grantee":"erin","kind":"permission","value":"command.kick","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"event"}"#,
+    );
+    assert_eq!(st, 200, "SEC-HIGH-07: permanent Admin holding ACE perm must be able to grant it: {b}");
+
+    let (st, b) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/grant",
+        alice_hdrs,
+        r#"{"grantee":"erin","kind":"permission","value":"command.ban","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"escalate"}"#,
+    );
+    assert_eq!(st, 403, "SEC-HIGH-07: permanent Admin without ACE perm must NOT grant it: {b}");
+
+    // 3. `/v1/temp-permissions/check` for `dana` on `command.kick` MUST enforce explicit ACE `deny` (`allowed:false`, `explicitly_denied:true`)!
+    let (st, chk) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/check",
+        owner_hdrs,
+        r#"{"subject":"dana","permanent_role":"viewer","required_role":"moderator","permission":"command.kick"}"#,
+    );
+    assert_eq!(st, 200);
+    assert!(chk.contains(r#""explicitly_denied":true"#), "SEC-HIGH-07: explicit ACE deny not surfaced: {chk}");
+    assert!(chk.contains(r#""allowed":false"#), "SEC-HIGH-07: explicit ACE deny must override temp role: {chk}");
+
+    // 4. `POST /v1/kick` with `X-AmericasM-Required-Perm: command.kick`:
+    //    - `dana` (explicitly ACE denied) -> 403!
+    //    - `erin` (Viewer with valid granular temp `command.kick` grant, no ACE deny) -> 200!
+    let (st, resp) = call(
+        &mut http,
+        "POST",
+        "/v1/kick",
+        "X-AmericasM-Actor: dana\r\nX-AmericasM-Permanent-Role: viewer\r\nX-AmericasM-Required-Role: moderator\r\nX-AmericasM-Required-Perm: command.kick\r\n",
+        r#"{"player_id":5,"reason":"test"}"#,
+    );
+    assert_eq!(st, 403, "SEC-HIGH-07: explicit ACE deny must block /v1/kick: {resp}");
+
+    let (st, resp) = call(
+        &mut http,
+        "POST",
+        "/v1/kick",
+        "X-AmericasM-Actor: erin\r\nX-AmericasM-Permanent-Role: viewer\r\nX-AmericasM-Required-Role: moderator\r\nX-AmericasM-Required-Perm: command.kick\r\n",
+        r#"{"player_id":5,"reason":"test"}"#,
+    );
+    assert_eq!(st, 200, "SEC-HIGH-07: granular temp permission grant must authorize /v1/kick: {resp}");
 }

@@ -26,10 +26,12 @@ use americasm_browser::whitelist_client::{
 };
 use americasm_proto::{MAX_STRING_LEN, PlayerId, SpDisableSwitches};
 use americasm_resources::{ConfigAdminRole, ConfigValue};
+use americasm_scripting::AceEngine;
 
 use crate::admin_approval::{
     ActorContext, AdminInterface, ApprovalError, ApprovalManager, ApprovalPolicyConfig,
-    ApprovalProposalSpec, GateOutcome, SensitiveAction, SharedApprovalManager,
+    ApprovalProposalSpec, GateOutcome, SensitiveAction, SharedApprovalManager, ct_eq_hex_32,
+    is_sensitive_param_key,
 };
 use crate::resource_config_store::{
     ConfigActor, ConfigStoreError, ResourceConfigStore, parse_config_patch_json,
@@ -437,6 +439,7 @@ struct AdminFeatureHost {
     approvals: Arc<SharedApprovalManager>,
     pending_policy_updates: HashMap<String, ApprovalPolicyConfig>,
     temp_permissions: Arc<Mutex<TempPermissionManager>>,
+    ace: Option<Arc<Mutex<AceEngine>>>,
     clock_override: Option<u64>,
 }
 
@@ -469,6 +472,7 @@ impl AdminFeatureHost {
             ))),
             pending_policy_updates: HashMap::new(),
             temp_permissions: Arc::new(Mutex::new(TempPermissionManager::new())),
+            ace: None,
             clock_override: None,
         }
     }
@@ -512,6 +516,7 @@ pub struct AdminHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     token_hash: [u8; 32],
+    webpanel_delegation_hash: Option<[u8; 32]>,
     serve_web_ui: bool,
     allowed_origins: Vec<ParsedOrigin>,
     trusted_proxies: Vec<IpAddr>,
@@ -544,6 +549,11 @@ impl AdminHttpServer {
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
         let token_hash = *blake3::hash(token.as_bytes()).as_bytes();
+        let webpanel_delegation_hash = std::env::var("AMERICASM_WEBPANEL_DELEGATION_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
         let allowed_origins = std::env::var("AMERICASM_ADMIN_ALLOWED_ORIGINS")
             .ok()
             .map(|raw| {
@@ -565,6 +575,7 @@ impl AdminHttpServer {
             listener,
             local_addr,
             token_hash,
+            webpanel_delegation_hash,
             serve_web_ui,
             allowed_origins,
             trusted_proxies,
@@ -661,6 +672,30 @@ impl AdminHttpServer {
     /// Returns a shared handle to the F20 [`TempPermissionManager`].
     pub fn temp_permissions(&self) -> Arc<Mutex<TempPermissionManager>> {
         Arc::clone(&self.features.temp_permissions)
+    }
+
+    /// Attaches the server's native [`AceEngine`] so F20 checks enforce explicit ACE `deny`
+    /// precedence and permanent Admin permission-grant validation.
+    pub fn configure_ace(&mut self, ace: Arc<Mutex<AceEngine>>) {
+        self.features.ace = Some(ace);
+    }
+
+    /// Returns the attached [`AceEngine`] if configured.
+    pub fn ace(&self) -> Option<Arc<Mutex<AceEngine>>> {
+        self.features.ace.as_ref().map(Arc::clone)
+    }
+
+    /// Configures a dedicated secret authenticating delegated `X-AmericasM-*` operator identity
+    /// headers from `americasm-webpanel` (`X-AmericasM-Delegation-Token`). Without this secret,
+    /// direct `AdminHttpServer` requests are ALWAYS pinned to `blake3(provided_token)` so a single
+    /// `admin_api_token` holder can never self-approve F18 proposals.
+    pub fn configure_webpanel_delegation(&mut self, delegation_token: &str) {
+        let trimmed = delegation_token.trim();
+        self.webpanel_delegation_hash = if trimmed.is_empty() {
+            None
+        } else {
+            Some(*blake3::hash(trimmed.as_bytes()).as_bytes())
+        };
     }
 
     /// Overrides the UTC wall clock used by feature stores (deterministic test helper).
@@ -1242,7 +1277,9 @@ impl AdminHttpServer {
             return build_json_response(401, r#"{"error":"unauthorized"}"#);
         }
 
-        // F20 per-request live UTC shift verification when delegated operator headers are present.
+        let caller = self.resolve_caller(ip, header_str, provided_token);
+
+        // F20 per-request live UTC shift & explicit ACE deny verification when delegated operator headers are present.
         if let Some(err_resp) = self.check_temp_shift_headers(header_str) {
             return err_resp;
         }
@@ -1250,7 +1287,7 @@ impl AdminHttpServer {
         // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks,
         // and authoritative F18 approvals / F20 temp-permissions).
         if let Some((status, resp_body)) = self.try_handle_feature_admin_route(
-            method, path, query, body_str, header_str, handler,
+            &caller, method, path, query, body_str, header_str, handler,
         ) {
             return build_json_response(status, &resp_body);
         }
@@ -1566,7 +1603,8 @@ impl AdminHttpServer {
             AdminApiRequest::RestartResource { resource } => Some(resource.clone()),
             _ => None,
         };
-        let (status, body) = self.execute_with_approval_gate(header_str, body_str, req, handler);
+        let (status, body) =
+            self.execute_with_approval_gate(&caller, header_str, body_str, req, handler);
         if status == 200
             && let Some(resource) = restarted_resource
             && let Ok(mut cfg_store) = self.features.resource_configs.lock()
@@ -1580,8 +1618,56 @@ impl AdminHttpServer {
         }
     }
 
+    fn resolve_caller(&self, ip: IpAddr, header_str: &str, provided_token: &str) -> ResolvedCaller {
+        let bearer_cred_fp = *blake3::hash(provided_token.as_bytes()).as_bytes();
+        let canonical_ip = crate::bans::canonicalize_ip(ip);
+        let trusted_origin =
+            canonical_ip.is_loopback() || self.trusted_proxies.contains(&canonical_ip);
+        let delegation_ok = self.webpanel_delegation_hash.as_ref().is_some_and(|expected| {
+            extract_header(header_str, "x-americasm-delegation-token")
+                .is_some_and(|tok| verify_token_hash_ct(expected, tok))
+        });
+        let trusted_webpanel = trusted_origin
+            && delegation_ok
+            && extract_header(header_str, "x-americasm-interface")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("webpanel"))
+            && extract_header(header_str, "x-americasm-actor")
+                .is_some_and(|s| !s.trim().is_empty())
+            && parse_effective_role_level(header_str).is_some()
+            && parse_permanent_role_level(header_str).is_some()
+            && parse_cred_fp_header(header_str).is_some();
+        ResolvedCaller {
+            trusted_webpanel,
+            bearer_cred_fp,
+        }
+    }
+
     fn check_temp_shift_headers(&self, header_str: &str) -> Option<Vec<u8>> {
         let actor = extract_header(header_str, "x-americasm-actor")?;
+        let required_perm = extract_header(header_str, "x-americasm-required-perm")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ace_guard = self
+            .features
+            .ace
+            .as_ref()
+            .and_then(|a| a.lock().ok());
+        let mgr = self
+            .features
+            .temp_permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Explicit ACE `deny` ALWAYS takes precedence over both permanent roles and F20 temporary grants.
+        if let (Some(perm), Some(engine)) = (required_perm, ace_guard.as_deref())
+            && mgr.is_explicitly_denied(actor, engine, perm)
+        {
+            return Some(build_json_response(
+                403,
+                r#"{"error":"forbidden: explicitly denied by ACE policy"}"#,
+            ));
+        }
+
         let req_role_str = extract_header(header_str, "x-americasm-required-role")?;
         let perm_role_str = extract_header(header_str, "x-americasm-permanent-role")?;
         let required_level = parse_role_level(req_role_str)?;
@@ -1590,13 +1676,11 @@ impl AdminHttpServer {
             return None;
         }
         let now_unix = self.features.now_unix();
-        let allowed = self
-            .features
-            .temp_permissions
-            .lock()
-            .map(|mgr| mgr.check_role_at(actor, permanent_level, required_level, now_unix))
-            .unwrap_or(false);
-        if allowed {
+        let role_ok = mgr.check_role_at(actor, permanent_level, required_level, now_unix);
+        let perm_ok = required_perm.is_some_and(|p| {
+            mgr.check_permission_at(actor, permanent_level, ace_guard.as_deref(), p, now_unix)
+        });
+        if role_ok || perm_ok {
             None
         } else {
             Some(build_json_response(
@@ -1725,8 +1809,10 @@ impl AdminHttpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_handle_feature_admin_route<F>(
         &mut self,
+        caller: &ResolvedCaller,
         method: &str,
         path: &str,
         query: Option<&str>,
@@ -1739,14 +1825,14 @@ impl AdminHttpServer {
     {
         // Authoritative F18 approvals & F20 temporary permissions endpoints (single source of truth).
         if let Some(res) =
-            self.try_handle_authz_route(method, path, body_str, header_str, handler)
+            self.try_handle_authz_route(caller, method, path, body_str, header_str, handler)
         {
             return Some(res);
         }
 
         // Enforce F18 dual-control gate on ALL mutating feature POST routes before executing!
-        if let Some(gated_action) = feature_route_sensitive_action(method, path) {
-            let iface = parse_admin_interface(header_str);
+        if let Some(gated_action) = feature_route_sensitive_action(method, path, body_str) {
+            let iface = resolved_interface(caller);
             let requires = self
                 .features
                 .approvals
@@ -1766,13 +1852,24 @@ impl AdminHttpServer {
                         ),
                     ));
                 };
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, perm_role) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
+                if gated_action.min_actor_role() >= 4 && perm_role < 4 {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: permanent superadmin role required"),
+                    ));
+                }
                 let mut params = BTreeMap::new();
                 params.insert("route".to_owned(), path.to_owned());
+                params.insert(
+                    "payload_blake3".to_owned(),
+                    canonical_payload_digest_hex(body_str),
+                );
                 let target = parse_json_str(body_str, "resource")
+                    .or_else(|| parse_json_str(body_str, "application_id"))
                     .unwrap_or_else(|| path.to_owned());
                 let reason = parse_json_str(body_str, "reason")
                     .unwrap_or_else(|| format!("Admin HTTP {}", gated_action.as_str()));
@@ -2188,6 +2285,7 @@ impl AdminHttpServer {
 
     fn execute_with_approval_gate<F>(
         &self,
+        caller: &ResolvedCaller,
         header_str: &str,
         body_str: &str,
         req: AdminApiRequest,
@@ -2199,7 +2297,7 @@ impl AdminHttpServer {
         let Some((action, target, params)) = sensitive_action_for_request(&req) else {
             return handler(req);
         };
-        let iface = parse_admin_interface(header_str);
+        let iface = resolved_interface(caller);
         let requires = self
             .features
             .approvals
@@ -2222,14 +2320,20 @@ impl AdminHttpServer {
                 ),
             );
         };
+        let (actor, perm_role) = match extract_actor_context(caller, header_str) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
+        };
+        if action.min_actor_role() >= 4 && perm_role < 4 {
+            return (
+                403,
+                encode_error_json("forbidden: permanent superadmin role required"),
+            );
+        }
         let reason = parse_json_str(body_str, "reason")
             .unwrap_or_else(|| format!("Admin HTTP {}", action.as_str()));
         let spec = match ApprovalProposalSpec::new(action, target, params, reason) {
             Ok(s) => s,
-            Err(e) => return (400, encode_error_json(&e.to_string())),
-        };
-        let actor = match extract_actor_context(header_str, body_str) {
-            Ok(a) => a,
             Err(e) => return (400, encode_error_json(&e.to_string())),
         };
         let now_unix = self.features.now_unix();
@@ -2258,6 +2362,7 @@ impl AdminHttpServer {
 
     fn try_handle_authz_route<F>(
         &mut self,
+        caller: &ResolvedCaller,
         method: &str,
         path: &str,
         body_str: &str,
@@ -2275,7 +2380,14 @@ impl AdminHttpServer {
                 Some((200, json))
             }
             ("POST", "/v1/approvals/policy") => {
-                let perm_role = parse_permanent_role_level(header_str, body_str);
+                let Some(perm_role) = parse_permanent_role_level(header_str) else {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: explicit X-AmericasM-Permanent-Role superadmin header required",
+                        ),
+                    ));
+                };
                 if perm_role < 4 {
                     return Some((
                         403,
@@ -2284,9 +2396,9 @@ impl AdminHttpServer {
                         ),
                     ));
                 }
-                let actor = match extract_actor_context_with_role(header_str, body_str, perm_role) {
+                let actor = match extract_actor_context_with_role(caller, header_str, perm_role) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let mut next = self.features.approvals.lock().policy().clone();
                 if let Some(enabled) = parse_json_bool(body_str, "enabled") {
@@ -2355,7 +2467,7 @@ impl AdminHttpServer {
                 })
             }
             ("GET", "/v1/approvals") => {
-                let role = parse_effective_role_level(header_str, body_str);
+                let role = parse_effective_role_level(header_str).unwrap_or(0);
                 if role < 2 {
                     return Some((
                         403,
@@ -2372,9 +2484,9 @@ impl AdminHttpServer {
                 Some((200, format!("[{}]", items.join(","))))
             }
             ("POST", "/v1/approvals/propose") => {
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, perm_role) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let Some(raw_action) = parse_json_str(body_str, "action") else {
                     return Some((400, encode_error_json("missing action")));
@@ -2383,12 +2495,30 @@ impl AdminHttpServer {
                     Ok(a) => a,
                     Err(e) => return Some((400, encode_error_json(&e.to_string()))),
                 };
+                if action.min_actor_role() >= 4 && perm_role < 4 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent superadmin role required to propose this action",
+                        ),
+                    ));
+                }
                 let Some(target) = parse_json_str(body_str, "target").filter(|t| !t.trim().is_empty())
                 else {
                     return Some((400, encode_error_json("missing valid target")));
                 };
                 let reason = parse_json_str(body_str, "reason").unwrap_or_default();
                 let params = parse_flat_json_params(body_str);
+                if action == SensitiveAction::ModifyAdminAccount
+                    && params.keys().any(|k| is_sensitive_param_key(k))
+                {
+                    return Some((
+                        400,
+                        encode_error_json(
+                            "plaintext secret/token parameters are forbidden in modify_admin_account proposals; pass token_blake3 and secret_ref instead",
+                        ),
+                    ));
+                }
                 let spec = match ApprovalProposalSpec::new(action.clone(), target.clone(), params, reason)
                 {
                     Ok(s) => s,
@@ -2426,13 +2556,27 @@ impl AdminHttpServer {
                 })
             }
             ("POST", "/v1/approvals/approve") => {
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, perm_role) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
                     return Some((400, encode_error_json("missing proposal_id")));
                 };
+                let existing_min_role = self
+                    .features
+                    .approvals
+                    .lock()
+                    .get_proposal(&proposal_id, now_unix)
+                    .map(|p| p.spec.action.min_actor_role());
+                if existing_min_role.is_some_and(|r| r >= 4) && perm_role < 4 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent superadmin role required to approve this action",
+                        ),
+                    ));
+                }
                 let expected_hash = parse_json_str(body_str, "proposal_hash");
                 let note = parse_json_str(body_str, "note").unwrap_or_default();
                 let res = self.features.approvals.lock().approve_proposal(
@@ -2448,9 +2592,9 @@ impl AdminHttpServer {
                 })
             }
             ("POST", "/v1/approvals/deny") => {
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, _) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
                     return Some((400, encode_error_json("missing proposal_id")));
@@ -2469,9 +2613,9 @@ impl AdminHttpServer {
                 })
             }
             ("POST", "/v1/approvals/cancel") => {
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, _) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
                     return Some((400, encode_error_json("missing proposal_id")));
@@ -2490,9 +2634,9 @@ impl AdminHttpServer {
                 })
             }
             ("POST", "/v1/approvals/amend") => {
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, perm_role) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
                     return Some((400, encode_error_json("missing proposal_id")));
@@ -2507,6 +2651,14 @@ impl AdminHttpServer {
                         None => return Some((404, encode_error_json("approval proposal not found"))),
                     }
                 };
+                if existing.spec.action.min_actor_role() >= 4 && perm_role < 4 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent superadmin role required to amend this action",
+                        ),
+                    ));
+                }
                 let next_target = parse_json_str(body_str, "target")
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| existing.spec.target.clone());
@@ -2517,6 +2669,16 @@ impl AdminHttpServer {
                 } else {
                     existing.spec.params.clone()
                 };
+                if existing.spec.action == SensitiveAction::ModifyAdminAccount
+                    && next_params.keys().any(|k| is_sensitive_param_key(k))
+                {
+                    return Some((
+                        400,
+                        encode_error_json(
+                            "plaintext secret/token parameters are forbidden in modify_admin_account proposals; pass token_blake3 and secret_ref instead",
+                        ),
+                    ));
+                }
                 let new_spec = match ApprovalProposalSpec::new(
                     existing.spec.action.clone(),
                     next_target,
@@ -2544,9 +2706,9 @@ impl AdminHttpServer {
                 })
             }
             ("POST", "/v1/approvals/execute") => {
-                let actor = match extract_actor_context(header_str, body_str) {
+                let (actor, perm_role) = match extract_actor_context(caller, header_str) {
                     Ok(a) => a,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    Err(err_resp) => return Some(err_resp),
                 };
                 let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
                     return Some((400, encode_error_json("missing proposal_id")));
@@ -2564,10 +2726,15 @@ impl AdminHttpServer {
                         None => return Some((404, encode_error_json("approval proposal not found"))),
                     }
                 };
-                if !existing
-                    .proposal_hash_hex
-                    .eq_ignore_ascii_case(expected_hash_hex.trim())
-                {
+                if existing.spec.action.min_actor_role() >= 4 && perm_role < 4 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent superadmin role required to execute this action",
+                        ),
+                    ));
+                }
+                if !ct_eq_hex_32(&existing.proposal_hash, &expected_hash_hex) {
                     return Some((
                         409,
                         encode_error_json("proposal hash mismatch: execution rejected"),
@@ -2657,7 +2824,7 @@ impl AdminHttpServer {
                 })
             }
             ("GET", "/v1/approvals/audit") => {
-                let role = parse_effective_role_level(header_str, body_str);
+                let role = parse_effective_role_level(header_str).unwrap_or(0);
                 if role < 3 {
                     return Some((
                         403,
@@ -2685,26 +2852,24 @@ impl AdminHttpServer {
                 Some((200, format!("[{}]", items.join(","))))
             }
             ("POST", "/v1/temp-permissions/grant") => {
-                let perm_role = parse_permanent_role_level(header_str, body_str);
-                let eff_role = parse_effective_role_level(header_str, body_str);
-                let actor_name = extract_header(header_str, "x-americasm-actor")
-                    .map(str::to_owned)
-                    .or_else(|| parse_json_str(body_str, "actor"))
-                    .unwrap_or_else(|| "owner".to_owned());
-                let granter = if perm_role < 3 {
+                let Some(perm_role) = parse_permanent_role_level(header_str) else {
                     return Some((
                         403,
                         encode_error_json(
-                            "forbidden: permanent admin or superadmin role required to grant temporary permissions",
+                            "forbidden: explicit X-AmericasM-Permanent-Role header required",
                         ),
                     ));
-                } else if eff_role > perm_role {
-                    GranterAuthority::from_temporary_session(&actor_name, perm_role, eff_role)
-                } else {
-                    match GranterAuthority::permanent(&actor_name, perm_role, std::collections::BTreeSet::new()) {
-                        Ok(g) => g,
-                        Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
-                    }
+                };
+                let eff_role = parse_effective_role_level(header_str).unwrap_or(perm_role);
+                let Some(actor_name) = extract_header(header_str, "x-americasm-actor")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: explicit X-AmericasM-Actor header required"),
+                    ));
                 };
                 let Some(grantee) = parse_json_str(body_str, "grantee").filter(|s| !s.trim().is_empty())
                 else {
@@ -2722,6 +2887,38 @@ impl AdminHttpServer {
                     },
                     "permission" | "perm" => TempGrantKind::Permission(val_raw),
                     _ => return Some((400, encode_error_json("kind must be 'role' or 'permission'"))),
+                };
+                let granter = if perm_role < 3 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent admin or superadmin role required to grant temporary permissions",
+                        ),
+                    ));
+                } else if eff_role > perm_role {
+                    GranterAuthority::from_temporary_session(&actor_name, perm_role, eff_role)
+                } else {
+                    let mut perm_set = std::collections::BTreeSet::new();
+                    if perm_role == 3
+                        && let TempGrantKind::Permission(ref requested_perm) = kind
+                        && let Some(ace_arc) = self.features.ace.as_ref()
+                        && let Ok(ace_guard) = ace_arc.lock()
+                    {
+                        let mgr_ro = self
+                            .features
+                            .temp_permissions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !mgr_ro.is_explicitly_denied(&actor_name, &ace_guard, requested_perm)
+                            && ace_guard.is_identity_allowed(&actor_name, requested_perm)
+                        {
+                            perm_set.insert(requested_perm.clone());
+                        }
+                    }
+                    match GranterAuthority::permanent(&actor_name, perm_role, perm_set) {
+                        Ok(g) => g,
+                        Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                    }
                 };
                 let Some(starts_at) = parse_json_u64(body_str, "starts_at_unix_secs") else {
                     return Some((400, encode_error_json("missing starts_at_unix_secs")));
@@ -2766,7 +2963,14 @@ impl AdminHttpServer {
                 })
             }
             ("POST", "/v1/temp-permissions/revoke") => {
-                let perm_role = parse_permanent_role_level(header_str, body_str);
+                let Some(perm_role) = parse_permanent_role_level(header_str) else {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: explicit X-AmericasM-Permanent-Role header required",
+                        ),
+                    ));
+                };
                 if perm_role < 3 {
                     return Some((
                         403,
@@ -2775,10 +2979,16 @@ impl AdminHttpServer {
                         ),
                     ));
                 }
-                let actor_name = extract_header(header_str, "x-americasm-actor")
+                let Some(actor_name) = extract_header(header_str, "x-americasm-actor")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| parse_json_str(body_str, "actor"))
-                    .unwrap_or_else(|| "owner".to_owned());
+                else {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: explicit X-AmericasM-Actor header required"),
+                    ));
+                };
                 let revoker = match GranterAuthority::permanent(
                     &actor_name,
                     perm_role,
@@ -2822,34 +3032,43 @@ impl AdminHttpServer {
                     .or_else(|| parse_json_u64(body_str, "required_role").map(|n| n.min(4) as u8))
                     .unwrap_or(1);
                 let perm_name = parse_json_str(body_str, "permission").filter(|s| !s.trim().is_empty());
+                let ace_guard = self.features.ace.as_ref().and_then(|a| a.lock().ok());
                 let mgr = self
                     .features
                     .temp_permissions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let explicitly_denied = perm_name.as_deref().is_some_and(|p| {
+                    ace_guard
+                        .as_deref()
+                        .is_some_and(|e| mgr.is_explicitly_denied(&subject, e, p))
+                });
                 let eff_role = mgr.effective_role_at(&subject, perm_role, now_unix);
-                let role_allowed = mgr.check_role_at(&subject, perm_role, req_role, now_unix);
-                let perm_allowed = perm_name
-                    .as_deref()
-                    .is_some_and(|p| mgr.check_permission_at(&subject, perm_role, None, p, now_unix));
-                let allowed = role_allowed || perm_allowed;
+                let role_allowed =
+                    !explicitly_denied && mgr.check_role_at(&subject, perm_role, req_role, now_unix);
+                let perm_allowed = !explicitly_denied
+                    && perm_name.as_deref().is_some_and(|p| {
+                        mgr.check_permission_at(&subject, perm_role, ace_guard.as_deref(), p, now_unix)
+                    });
+                let allowed = !explicitly_denied && (role_allowed || perm_allowed);
                 Some((
                     200,
                     format!(
-                        r#"{{"subject":"{}","permanent_role":{},"effective_role":{},"effective_role_name":"{}","role_allowed":{},"permission_allowed":{},"allowed":{},"temporary_elevated":{}}}"#,
+                        r#"{{"subject":"{}","permanent_role":{},"effective_role":{},"effective_role_name":"{}","role_allowed":{},"permission_allowed":{},"explicitly_denied":{},"allowed":{},"temporary_elevated":{}}}"#,
                         json_escape_min(&subject),
                         perm_role,
                         eff_role,
                         role_level_name(eff_role),
                         role_allowed,
                         perm_allowed,
+                        explicitly_denied,
                         allowed,
                         eff_role > perm_role
                     ),
                 ))
             }
             ("GET", "/v1/temp-permissions/audit") => {
-                let perm_role = parse_permanent_role_level(header_str, body_str);
+                let perm_role = parse_permanent_role_level(header_str).unwrap_or(0);
                 if perm_role < 3 {
                     return Some((
                         403,
@@ -3075,7 +3294,28 @@ where
     }
 }
 
-fn feature_route_sensitive_action(method: &str, path: &str) -> Option<SensitiveAction> {
+/// Ban duration threshold (`30 days`) at or above which timed bans are gated as `PermanentBan`
+/// under F18 dual-approval so ultra-long timed bans (e.g. `minutes: 525600`) cannot bypass approval.
+const LONG_BAN_APPROVAL_THRESHOLD_MINUTES: u64 = 43_200;
+
+struct ResolvedCaller {
+    trusted_webpanel: bool,
+    bearer_cred_fp: [u8; 32],
+}
+
+fn resolved_interface(caller: &ResolvedCaller) -> AdminInterface {
+    if caller.trusted_webpanel {
+        AdminInterface::WebPanel
+    } else {
+        AdminInterface::AdminHttp
+    }
+}
+
+fn feature_route_sensitive_action(
+    method: &str,
+    path: &str,
+    body_str: &str,
+) -> Option<SensitiveAction> {
     if method != "POST" {
         return None;
     }
@@ -3083,6 +3323,15 @@ fn feature_route_sensitive_action(method: &str, path: &str) -> Option<SensitiveA
         "/v1/whitelist/applications/config"
         | "/v1/whitelist/applications/delete"
         | "/v1/whitelist/applications/purge" => Some(SensitiveAction::ModifyWhitelist),
+        "/v1/whitelist/applications/review" => {
+            let admits = parse_json_str(body_str, "decision").is_some_and(|d| {
+                matches!(
+                    d.trim().to_ascii_lowercase().as_str(),
+                    "accept" | "accepted" | "approve" | "approved"
+                )
+            });
+            admits.then_some(SensitiveAction::ModifyWhitelist)
+        }
         "/v1/rules/config"
         | "/v1/rules/publish"
         | "/v1/ops/resource-config/apply"
@@ -3092,24 +3341,12 @@ fn feature_route_sensitive_action(method: &str, path: &str) -> Option<SensitiveA
     }
 }
 
-fn parse_admin_interface(header_str: &str) -> AdminInterface {
-    extract_header(header_str, "x-americasm-interface")
-        .and_then(|s| AdminInterface::parse(s).ok())
-        .unwrap_or(AdminInterface::AdminHttp)
+fn parse_effective_role_level(header_str: &str) -> Option<u8> {
+    extract_header(header_str, "x-americasm-actor-role").and_then(parse_role_level)
 }
 
-fn parse_effective_role_level(header_str: &str, body_str: &str) -> u8 {
-    extract_header(header_str, "x-americasm-actor-role")
-        .and_then(parse_role_level)
-        .or_else(|| parse_json_str(body_str, "actor_role").and_then(|s| parse_role_level(&s)))
-        .unwrap_or(4)
-}
-
-fn parse_permanent_role_level(header_str: &str, body_str: &str) -> u8 {
-    extract_header(header_str, "x-americasm-permanent-role")
-        .and_then(parse_role_level)
-        .or_else(|| parse_json_str(body_str, "permanent_role").and_then(|s| parse_role_level(&s)))
-        .unwrap_or_else(|| parse_effective_role_level(header_str, body_str))
+fn parse_permanent_role_level(header_str: &str) -> Option<u8> {
+    extract_header(header_str, "x-americasm-permanent-role").and_then(parse_role_level)
 }
 
 fn parse_cred_fp_header(header_str: &str) -> Option<[u8; 32]> {
@@ -3124,26 +3361,49 @@ fn parse_cred_fp_header(header_str: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn extract_actor_context(header_str: &str, body_str: &str) -> Result<ActorContext, ApprovalError> {
-    let role = parse_effective_role_level(header_str, body_str);
-    extract_actor_context_with_role(header_str, body_str, role)
+fn extract_actor_context(
+    caller: &ResolvedCaller,
+    header_str: &str,
+) -> Result<(ActorContext, u8), (u16, String)> {
+    let Some(eff_role) = parse_effective_role_level(header_str) else {
+        return Err((
+            403,
+            encode_error_json("forbidden: explicit X-AmericasM-Actor-Role header required"),
+        ));
+    };
+    let perm_role = parse_permanent_role_level(header_str).unwrap_or(eff_role);
+    let actor = extract_actor_context_with_role(caller, header_str, eff_role)?;
+    Ok((actor, perm_role))
 }
 
 fn extract_actor_context_with_role(
+    caller: &ResolvedCaller,
     header_str: &str,
-    body_str: &str,
     role: u8,
-) -> Result<ActorContext, ApprovalError> {
-    let actor_name = extract_header(header_str, "x-americasm-actor")
-        .map(str::to_owned)
-        .or_else(|| parse_json_str(body_str, "actor"))
-        .unwrap_or_else(|| "admin_http".to_owned());
-    let iface = parse_admin_interface(header_str);
+) -> Result<ActorContext, (u16, String)> {
+    let Some(actor_name) = extract_header(header_str, "x-americasm-actor")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            403,
+            encode_error_json("forbidden: explicit X-AmericasM-Actor header required"),
+        ));
+    };
+    let iface = resolved_interface(caller);
     let sess = extract_header(header_str, "x-americasm-session")
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let cred_fp = parse_cred_fp_header(header_str);
-    ActorContext::new(&actor_name, role, iface, sess, cred_fp)
+    // On direct AdminHttpServer calls (not passing the authenticated WebPanel delegation boundary),
+    // ALWAYS pin credential_fingerprint to `blake3(provided_token)` so a single token holder can
+    // never self-approve by spoofing actor/session/cred-fp headers.
+    let cred_fp = if caller.trusted_webpanel {
+        parse_cred_fp_header(header_str)
+    } else {
+        Some(caller.bearer_cred_fp)
+    };
+    ActorContext::new(actor_name, role, iface, sess, cred_fp)
+        .map_err(|e| (400, encode_error_json(&e.to_string())))
 }
 
 fn role_level_name(level: u8) -> &'static str {
@@ -3334,6 +3594,117 @@ fn approval_err_status(err: &ApprovalError) -> u16 {
     }
 }
 
+fn canonical_payload_digest_hex(payload: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"americasm-f18-payload-v1\0");
+    h.update(payload.trim().as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn upload_pack_digest_hex(pack: &UploadedPack) -> String {
+    let mut files: Vec<(&str, blake3::Hash)> = pack
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), blake3::hash(&f.data)))
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(b.0));
+    let mut h = blake3::Hasher::new();
+    h.update(b"americasm-f18-upload-pack-v1\0");
+    h.update(&(pack.name.len() as u64).to_le_bytes());
+    h.update(pack.name.as_bytes());
+    h.update(&[u8::from(pack.overwrite), u8::from(pack.start)]);
+    h.update(&(files.len() as u64).to_le_bytes());
+    for (rel, digest) in files {
+        h.update(&(rel.len() as u64).to_le_bytes());
+        h.update(rel.as_bytes());
+        h.update(digest.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
+    let fields: [(&str, Option<bool>); 21] = [
+        ("disable_story_missions", p.disable_story_missions),
+        ("disable_cutscenes", p.disable_cutscenes),
+        ("disable_intro_prologue", p.disable_intro_prologue),
+        ("disable_sp_autosave", p.disable_sp_autosave),
+        ("disable_character_switch", p.disable_character_switch),
+        ("disable_story_phone_sms", p.disable_story_phone_sms),
+        ("disable_mission_markers_blips", p.disable_mission_markers_blips),
+        ("disable_sp_random_events", p.disable_sp_random_events),
+        ("disable_sp_criminal_profile", p.disable_sp_criminal_profile),
+        ("disable_sp_story_hud", p.disable_sp_story_hud),
+        ("disable_pause_on_menu_or_focus", p.disable_pause_on_menu_or_focus),
+        ("disable_slowmo_special_ability", p.disable_slowmo_special_ability),
+        ("disable_wanted", p.disable_wanted),
+        ("disable_sp_economy", p.disable_sp_economy),
+        ("disable_sp_shops_garages", p.disable_sp_shops_garages),
+        ("disable_sp_stats", p.disable_sp_stats),
+        ("server_controls_respawn", p.server_controls_respawn),
+        ("disable_achievements", p.disable_achievements),
+        ("block_platform_online", p.block_platform_online),
+        ("server_controls_time_weather", p.server_controls_time_weather),
+        ("server_controls_population", p.server_controls_population),
+    ];
+    let mut h = blake3::Hasher::new();
+    h.update(b"americasm-f18-switches-v1\0");
+    for (k, v) in fields {
+        h.update(k.as_bytes());
+        h.update(&[match v {
+            None => 0u8,
+            Some(false) => 1u8,
+            Some(true) => 2u8,
+        }]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn loading_screen_patch_digest_hex(p: &LoadingScreenPatch) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"americasm-f18-loading-screen-v1\0");
+    let hash_opt_str = |h: &mut blake3::Hasher, k: &str, v: &Option<String>| {
+        h.update(k.as_bytes());
+        match v {
+            None => {
+                h.update(&[0u8]);
+            }
+            Some(s) => {
+                h.update(&[1u8]);
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        }
+    };
+    h.update(&[match p.enabled {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    }]);
+    hash_opt_str(&mut h, "title", &p.title);
+    hash_opt_str(&mut h, "subtitle", &p.subtitle);
+    hash_opt_str(&mut h, "accent_hex", &p.accent_hex);
+    hash_opt_str(&mut h, "bg_hex", &p.bg_hex);
+    hash_opt_str(&mut h, "discord_url", &p.discord_url);
+    hash_opt_str(&mut h, "website_url", &p.website_url);
+    for (k, list) in [("tips", &p.tips), ("rules", &p.rules)] {
+        h.update(k.as_bytes());
+        match list {
+            None => {
+                h.update(&[0u8]);
+            }
+            Some(items) => {
+                h.update(&[1u8]);
+                h.update(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    h.update(&(item.len() as u64).to_le_bytes());
+                    h.update(item.as_bytes());
+                }
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
 fn sensitive_action_for_request(
     req: &AdminApiRequest,
 ) -> Option<(SensitiveAction, String, BTreeMap<String, String>)> {
@@ -3341,10 +3712,15 @@ fn sensitive_action_for_request(
     match req {
         AdminApiRequest::Ban {
             player_id,
-            minutes: None,
+            minutes,
             ..
-        } => {
+        } if minutes.is_none()
+            || minutes.is_some_and(|m| u64::from(m) >= LONG_BAN_APPROVAL_THRESHOLD_MINUTES) =>
+        {
             params.insert("player_id".to_owned(), player_id.raw().to_string());
+            if let Some(m) = minutes {
+                params.insert("minutes".to_owned(), m.to_string());
+            }
             Some((
                 SensitiveAction::PermanentBan,
                 format!("player:{}", player_id.raw()),
@@ -3361,6 +3737,10 @@ fn sensitive_action_for_request(
         }
         AdminApiRequest::UploadResource { pack } => {
             params.insert("resource".to_owned(), pack.name.clone());
+            params.insert("overwrite".to_owned(), pack.overwrite.to_string());
+            params.insert("start".to_owned(), pack.start.to_string());
+            params.insert("file_count".to_owned(), pack.files.len().to_string());
+            params.insert("pack_blake3".to_owned(), upload_pack_digest_hex(pack));
             Some((SensitiveAction::UploadResource, pack.name.clone(), params))
         }
         AdminApiRequest::Console { command } => {
@@ -3379,10 +3759,75 @@ fn sensitive_action_for_request(
             }
             Some((SensitiveAction::ModifyWhitelist, "whitelist".to_owned(), params))
         }
-        AdminApiRequest::SetSwitches { .. }
-        | AdminApiRequest::SetWorldPolicy { .. }
-        | AdminApiRequest::SetLoadingScreen { .. }
-        | AdminApiRequest::SaveSetup { .. } => {
+        AdminApiRequest::SetSwitches { patch } => {
+            params.insert("operation".to_owned(), "set_switches".to_owned());
+            params.insert("patch_blake3".to_owned(), switches_patch_digest_hex(patch));
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
+        AdminApiRequest::SetWorldPolicy { patch } => {
+            params.insert("operation".to_owned(), "set_world_policy".to_owned());
+            if let Some(v) = patch.traffic_density {
+                params.insert("traffic_density".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.ped_density {
+                params.insert("ped_density".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.enable_police {
+                params.insert("enable_police".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.purge_story {
+                params.insert("purge_story".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.disable_sp_economy {
+                params.insert("disable_sp_economy".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.pvp_friendly_fire {
+                params.insert("pvp_friendly_fire".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.clock_frozen {
+                params.insert("clock_frozen".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.clock_hour {
+                params.insert("clock_hour".to_owned(), v.to_string());
+            }
+            if let Some(v) = patch.clock_minute {
+                params.insert("clock_minute".to_owned(), v.to_string());
+            }
+            if let Some(ref w) = patch.weather {
+                params.insert("weather".to_owned(), w.clone());
+            }
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
+        AdminApiRequest::SetLoadingScreen { patch } => {
+            params.insert("operation".to_owned(), "set_loading_screen".to_owned());
+            params.insert("patch_blake3".to_owned(), loading_screen_patch_digest_hex(patch));
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
+        AdminApiRequest::SaveSetup { patch } => {
+            params.insert("operation".to_owned(), "save_setup".to_owned());
+            if let Some(ref v) = patch.name {
+                params.insert("name".to_owned(), v.clone());
+            }
+            if let Some(ref v) = patch.preset {
+                params.insert("preset".to_owned(), v.clone());
+            }
+            if let Some(v) = patch.max_players {
+                params.insert("max_players".to_owned(), v.to_string());
+            }
+            if let Some(ref v) = patch.visibility {
+                params.insert("visibility".to_owned(), v.clone());
+            }
+            if let Some(ref v) = patch.bind {
+                params.insert("bind".to_owned(), v.clone());
+            }
+            if let Some(ref v) = patch.onesync_population_mode {
+                params.insert("onesync_population_mode".to_owned(), v.clone());
+            }
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
+        AdminApiRequest::StageStarter(mode) => {
+            params.insert("operation".to_owned(), "stage_starter".to_owned());
+            params.insert("starter".to_owned(), format!("{mode:?}"));
             Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
         }
         AdminApiRequest::Backup => {
@@ -3390,8 +3835,20 @@ fn sensitive_action_for_request(
         }
         AdminApiRequest::Maintenance {
             supervisor: false,
-            body: Some(_),
-        } => Some((SensitiveAction::ScheduleRestart, "server".to_owned(), params)),
+            body: Some(payload),
+        } => {
+            params.insert("operation".to_owned(), "schedule".to_owned());
+            params.insert("payload_blake3".to_owned(), canonical_payload_digest_hex(payload));
+            Some((SensitiveAction::ScheduleRestart, "server".to_owned(), params))
+        }
+        AdminApiRequest::Maintenance {
+            supervisor: true,
+            body: Some(payload),
+        } => {
+            params.insert("operation".to_owned(), "supervisor".to_owned());
+            params.insert("payload_blake3".to_owned(), canonical_payload_digest_hex(payload));
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
         _ => None,
     }
 }

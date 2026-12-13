@@ -278,6 +278,26 @@ impl AuthManager {
         }
     }
 
+    /// Returns a domain-separated non-secret credential fingerprint bound to `username`'s stored
+    /// token hash (deterministic across both Bearer and cookie sessions for the same account,
+    /// distinct across different accounts, and never exposing plaintext tokens or raw hashes).
+    pub fn credential_fingerprint_for(&self, username: &str) -> [u8; 32] {
+        let norm = username.trim().to_ascii_lowercase();
+        let stored_hash = if norm == "owner" || norm == "superadmin" {
+            self.token_hash
+        } else {
+            self.accounts
+                .iter()
+                .find(|a| a.username == norm)
+                .map(|a| a.token_hash)
+                .unwrap_or_else(|| *blake3::hash(norm.as_bytes()).as_bytes())
+        };
+        let mut h = blake3::Hasher::new();
+        h.update(b"americasm-webpanel-cred-fp-v1\0");
+        h.update(&stored_hash);
+        *h.finalize().as_bytes()
+    }
+
     /// Load a single panel's account store before accepting connections.
     pub fn use_accounts_file(&mut self, path: &Path) -> io::Result<()> {
         self.accounts = accounts::load(path, &self.token_hash)?;

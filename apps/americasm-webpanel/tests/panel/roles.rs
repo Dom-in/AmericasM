@@ -46,6 +46,7 @@ fn rbac_roles_enforce_least_privilege_and_return_403_on_denial() {
         ("POST", "/v1/admins") | ("POST", "/v1/admins/delete") => {
             (200, r#"{"ok":true}"#.to_owned())
         }
+        ("GET", "/v1/approvals/policy") => (404, r#"{"error":"not found"}"#.to_owned()),
         _ => (200, r#"{"ok":true}"#.to_owned()),
     });
 

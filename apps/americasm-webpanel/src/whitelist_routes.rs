@@ -12,7 +12,7 @@ use crate::audit::AuditBuffer;
 use crate::auth::{AdminIdentity, AdminRole};
 use crate::http::{
     build_json_response, escape_json_str, parse_json_bool, parse_json_str, parse_json_u64,
-    upstream_http_request,
+    upstream_http_request_with_headers,
 };
 
 /// Embedded strict-CSP frontend controller (`GET /whitelist_apps.js`).
@@ -55,6 +55,18 @@ pub fn handle_route(
     identity: &AdminIdentity,
     req: WhitelistRouteRequest<'_>,
 ) -> Option<Vec<u8>> {
+    handle_route_with_headers(api_url, api_token, audit, identity, req, &[])
+}
+
+/// Same as [`handle_route`] while forwarding delegated `X-AmericasM-*` headers upstream.
+pub fn handle_route_with_headers(
+    api_url: &str,
+    api_token: &str,
+    audit: &mut AuditBuffer,
+    identity: &AdminIdentity,
+    req: WhitelistRouteRequest<'_>,
+    extra_headers: &[(&str, &str)],
+) -> Option<Vec<u8>> {
     let actor = identity.username.as_str();
     let role = identity.role.as_str();
     let WhitelistRouteRequest {
@@ -67,7 +79,7 @@ pub fn handle_route(
     match (method, path) {
         ("GET", "/api/whitelist/applications") => {
             let upstream = build_list_upstream_path(query);
-            Some(proxy_json(api_url, api_token, "GET", &upstream, None))
+            Some(proxy_json(api_url, api_token, "GET", &upstream, None, extra_headers))
         }
         ("GET", "/api/whitelist/applications/config") => Some(proxy_json(
             api_url,
@@ -75,6 +87,7 @@ pub fn handle_route(
             "GET",
             "/v1/whitelist/applications/config",
             None,
+            extra_headers,
         )),
         ("POST", "/api/whitelist/applications/config") => {
             let trimmed = body.trim();
@@ -91,6 +104,7 @@ pub fn handle_route(
                 "POST",
                 "/v1/whitelist/applications/config",
                 Some(&payload),
+                extra_headers,
             );
             let enabled = parse_json_bool(trimmed, "enabled")
                 .map(|b| format!("enabled={b}"))
@@ -160,6 +174,7 @@ pub fn handle_route(
                 "POST",
                 "/v1/whitelist/applications/review",
                 Some(&payload),
+                extra_headers,
             );
             audit.record_as(
                 actor,
@@ -213,6 +228,7 @@ pub fn handle_route(
                 "POST",
                 "/v1/whitelist/applications/delete",
                 Some(&payload),
+                extra_headers,
             );
             audit.record_as(actor, role, "whitelist_app_delete", &target, detail);
             Some(resp)
@@ -229,6 +245,7 @@ pub fn handle_route(
                 "POST",
                 "/v1/whitelist/applications/purge",
                 Some(&payload),
+                extra_headers,
             );
             audit.record_as(
                 actor,
@@ -574,13 +591,15 @@ fn proxy_json(
     method: &str,
     upstream_path: &str,
     body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
-    match upstream_http_request(
+    match upstream_http_request_with_headers(
         api_url,
         DEFAULT_API_PORT,
         method,
         upstream_path,
         Some(api_token),
+        extra_headers,
         body,
     ) {
         Ok((status, resp_body)) => {

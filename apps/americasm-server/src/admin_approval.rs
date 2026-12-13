@@ -173,11 +173,13 @@ impl SensitiveAction {
     /// this action (enforced unconditionally on both propose and execute).
     pub fn min_actor_role(&self) -> u8 {
         match self {
-            Self::ModifyApprovalPolicy | Self::ModifyAdminAccount | Self::ModifyPermissions => 4,
+            Self::ModifyApprovalPolicy
+            | Self::ModifyAdminAccount
+            | Self::ModifyPermissions
+            | Self::ConsoleCommand => 4,
             Self::PermanentBan | Self::Unban | Self::MassKick => 2,
             Self::StopResource
             | Self::UploadResource
-            | Self::ConsoleCommand
             | Self::ModifyWhitelist
             | Self::ModifyServerPolicy
             | Self::TriggerBackup
@@ -740,10 +742,15 @@ impl ApprovalRecord {
             .params
             .iter()
             .map(|(k, v)| {
+                let safe_val = if is_sensitive_param_key(k) {
+                    "[REDACTED]".to_owned()
+                } else {
+                    redact_secrets(v)
+                };
                 format!(
                     r#""{}":"{}""#,
                     escape_json(k),
-                    escape_json(&redact_secrets(v))
+                    escape_json(&safe_val)
                 )
             })
             .collect();
@@ -1165,7 +1172,7 @@ impl ApprovalManager {
             created_unix_secs: now_unix_secs,
             expires_unix_secs: now_unix_secs.saturating_add(ttl),
             required_approvals: rule.min_approvals,
-            required_approver_role: rule.required_approver_role,
+            required_approver_role: rule.required_approver_role.max(min_role),
             require_distinct_interfaces: rule.require_distinct_interfaces,
             approvals: Vec::new(),
             state: ApprovalState::Pending,
@@ -2537,6 +2544,40 @@ fn unescape_tsv(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// Returns `true` if a proposal parameter key represents a secret/credential whose value MUST
+/// unconditionally serialize as `"[REDACTED]"` in API/UI JSON output (except safe non-secret
+/// metadata keys ending in `_blake3`, `_hash`, `_sha256`, `_ref`, `_fp`, `_id`, `_digest`).
+pub fn is_sensitive_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    const SAFE_SUFFIXES: &[&str] = &[
+        "_blake3", "_hash", "_sha256", "_ref", "_fp", "_id", "_digest",
+    ];
+    if SAFE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return false;
+    }
+    const SENSITIVE_PARTS: &[&str] = &[
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "webhook",
+        "credential",
+        "authorization",
+        "cookie",
+        "session",
+        "private_key",
+        "bearer",
+    ];
+    SENSITIVE_PARTS.iter().any(|p| lower.contains(p))
+}
+
+/// Constant-time comparison between a 32-byte digest and a 64-char hex string.
+pub(crate) fn ct_eq_hex_32(expected: &[u8; 32], hex_candidate: &str) -> bool {
+    hex_decode_32(hex_candidate.trim()).is_some_and(|cand| ct_eq_32(expected, &cand))
+}
+
 /// Redacts common secret key/value pairs and bearer tokens before emitting audit or UI detail.
 pub fn redact_secrets(input: &str) -> String {
     const KEYS: &[&str] = &[
@@ -2626,7 +2667,7 @@ mod tests {
         policy.max_pending_requests = 2;
         policy.default_ttl_secs = 60;
         let mut mgr = ApprovalManager::new(policy);
-        let alice = ActorContext::new("alice", 3, AdminInterface::WebPanel, None, None).unwrap();
+        let alice = ActorContext::new("alice", 4, AdminInterface::WebPanel, None, None).unwrap();
 
         let mk = |n: usize| {
             ApprovalProposalSpec::new(
