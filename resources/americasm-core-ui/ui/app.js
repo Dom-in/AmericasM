@@ -14,6 +14,7 @@
     favorites: new Set(),
     orbitDragging: false,
     orbitLastX: 0,
+    lastScoreboard: null,
   };
 
   function postNui(callbackName, payload) {
@@ -246,6 +247,7 @@
   }
 
   function renderScoreboard(data) {
+    state.lastScoreboard = data;
     showView("view-scoreboard");
     byId("scoreboard-title").textContent = String(data.serverName || "AmericasM Server");
     const players = Array.isArray(data.players) ? data.players : [];
@@ -529,6 +531,24 @@
         break;
       case "scoreboard:open":
         renderScoreboard(msg);
+        break;
+      case "blocks:state":
+        if (state.activeView === "view-scoreboard" && state.lastScoreboard && Array.isArray(state.lastScoreboard.players)) {
+          const byPid = new Map();
+          if (Array.isArray(msg.entries)) {
+            for (const entry of msg.entries) {
+              if (entry && entry.onlinePlayerId != null) {
+                byPid.set(Number(entry.onlinePlayerId), entry);
+              }
+            }
+          }
+          for (const p of state.lastScoreboard.players) {
+            const entry = byPid.get(Number(p.id));
+            p.voiceBlocked = Boolean(entry && entry.voice);
+            p.textBlocked = Boolean(entry && entry.text);
+          }
+          renderScoreboard(state.lastScoreboard);
+        }
         break;
       case "character:openCreator":
         if (!state.characterLocked) {

@@ -815,6 +815,13 @@ impl ClientBlockManager {
         &self.store
     }
 
+    /// Records the local player's numeric `PlayerId` even if the server's `ServerBlockScope`
+    /// arrives slightly later in the initial `EVENT_PLAYER_BLOCK_ROSTER` snapshot.
+    #[inline]
+    pub fn set_local_player_id(&mut self, local_player_id: PlayerId) {
+        self.local_player_id = local_player_id;
+    }
+
     /// Transitions the manager into a newly connected server session, clearing any transient
     /// numeric `PlayerId` bindings from prior sessions.
     pub fn on_connected(&mut self, server_scope: ServerBlockScope, local_player_id: PlayerId) {

@@ -2685,6 +2685,7 @@ impl AsiRuntime {
         // V04: mute session audio on disconnect even when overlay/HUD is disabled.
         crate::process_audio::set_muted(true);
         self.player_blocks.on_disconnected();
+        crate::settings_tabs::pages::set_page(self.player_blocks.build_settings_page());
         self.pending_rules_prompt = None;
         self.presentation_events_buf.clear();
         self.resources.unload_all();
@@ -2953,6 +2954,7 @@ impl AsiRuntime {
             eng.set_range(self.voice_range);
             eng.set_radio_freq(self.voice_radio_freq);
             eng.set_vad_enabled(self.voice_open_mic);
+            self.player_blocks.sync_voice_engine_all(&mut eng);
             self.voice = Some(eng);
         }
     }
@@ -4740,8 +4742,126 @@ fn drain_overlay_commands() {
                     }
                 }
             }
+            OverlayCommand::PlayerBlockConsole { cmd, args } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    handle_player_block_console_command(&mut rt, &cmd, &args);
+                } else {
+                    requeue_overlay_command(OverlayCommand::PlayerBlockConsole { cmd, args });
+                }
+            }
         }
     }
+}
+
+fn player_blocks_unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn push_player_blocks_nui_state(rt: &mut AsiRuntime) {
+    let json = rt.player_blocks.build_settings_nui_json();
+    let _ = rt
+        .resources
+        .nui_mut()
+        .send_nui_message_to("americasm-core-ui", &json);
+}
+
+fn init_player_blocks_on_connect(rt: &mut AsiRuntime, local_player_id: PlayerId) {
+    let data_mp_dir = rt.data_mp_dir();
+    let (mut blocks, _report) =
+        crate::player_blocks::ClientBlockManager::load_or_default(&data_mp_dir);
+    blocks.set_local_player_id(local_player_id);
+    if let Some(pk) = rt.transport.server_ed_pub() {
+        let scope = americasm_proto::ServerBlockScope::from_server_pubkey(&pk);
+        blocks.on_connected(scope, local_player_id);
+    }
+    if let Some(voice) = &mut rt.voice {
+        blocks.sync_voice_engine_all(voice);
+    }
+    rt.player_blocks = blocks;
+    crate::settings_tabs::pages::set_page(rt.player_blocks.build_settings_page());
+    push_player_blocks_nui_state(rt);
+}
+
+fn handle_player_block_console_command(rt: &mut AsiRuntime, cmd: &str, args: &str) {
+    let now_unix = player_blocks_unix_secs_now();
+    let outcome = rt
+        .player_blocks
+        .execute_console_command(cmd, args, rt.voice.as_mut(), now_unix);
+    for line in outcome.lines {
+        crate::overlay_d3d12::push_console_log(line);
+    }
+    if let Some(wire_update) = outcome.wire_update {
+        let _ = rt
+            .transport
+            .send_net_event(americasm_proto::EVENT_PLAYER_BLOCK_UPDATE, &wire_update);
+    }
+    for chunk in outcome.wire_sync_chunks {
+        let _ = rt
+            .transport
+            .send_net_event(americasm_proto::EVENT_PLAYER_BLOCK_SYNC, &chunk);
+    }
+    if outcome.refresh_settings_page {
+        crate::settings_tabs::pages::set_page(rt.player_blocks.build_settings_page());
+        push_player_blocks_nui_state(rt);
+    }
+}
+
+fn handle_player_block_nui_callback(
+    rt: &mut AsiRuntime,
+    callback_name: &str,
+    target_pid: PlayerId,
+) {
+    let now_unix = player_blocks_unix_secs_now();
+    if let Ok(Some(mutation)) = rt.player_blocks.handle_scoreboard_nui_callback(
+        callback_name,
+        target_pid,
+        rt.voice.as_mut(),
+        now_unix,
+    ) {
+        let _ = rt.transport.send_net_event(
+            americasm_proto::EVENT_PLAYER_BLOCK_UPDATE,
+            &mutation.wire_update,
+        );
+        crate::settings_tabs::pages::set_page(rt.player_blocks.build_settings_page());
+        push_player_blocks_nui_state(rt);
+    }
+}
+
+fn drain_player_block_settings_changes(rt: &mut AsiRuntime) {
+    let raw = crate::settings_tabs::pages::changes(|p| {
+        p == crate::player_blocks::BLOCKED_PLAYERS_SETTINGS_PAGE_ID
+    });
+    if raw.is_empty() {
+        return;
+    }
+    let changes: Vec<(String, u32)> = raw.into_iter().map(|(_, row, value)| (row, value)).collect();
+    let now_unix = player_blocks_unix_secs_now();
+    let res = rt
+        .player_blocks
+        .apply_settings_page_changes(&changes, now_unix);
+    if let Some(voice) = &mut rt.voice {
+        for &pid in &res.changed_voice_pids {
+            if rt.player_blocks.should_block_voice(pid) {
+                voice.remove_speaker(pid, false);
+            }
+            rt.player_blocks.sync_voice_engine_peer(voice, pid);
+        }
+    }
+    for mutation in &res.mutations {
+        let _ = rt.transport.send_net_event(
+            americasm_proto::EVENT_PLAYER_BLOCK_UPDATE,
+            &mutation.wire_update,
+        );
+    }
+    for chunk in &res.cleared_all_sync_chunks {
+        let _ = rt
+            .transport
+            .send_net_event(americasm_proto::EVENT_PLAYER_BLOCK_SYNC, chunk);
+    }
+    crate::settings_tabs::pages::set_page(rt.player_blocks.build_settings_page());
+    push_player_blocks_nui_state(rt);
 }
 
 fn split_character_name(raw: &str) -> (String, String) {
@@ -4896,6 +5016,9 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
             focus.has_cursor,
             focus.keep_input,
         );
+    }
+    for (callback_name, target_pid) in flush.player_block_nui_callbacks {
+        handle_player_block_nui_callback(rt, &callback_name, target_pid);
     }
     let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
     for op in flush.client_world_ops {
@@ -5079,6 +5202,9 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 let data_mp_dir = rt.data_mp_dir();
                 rt.keybinds.configure_storage_dir(&data_mp_dir);
                 crate::overlay_input::sync_bound_vks(&rt.keybinds);
+                // F06: load persisted `<data-mp>\player_blocks.json`, bind active server scope,
+                // and populate Pause Menu > Settings > Blocked Players.
+                init_player_blocks_on_connect(rt, local_player_id);
                 // Advertise V3 LMP3 capabilities over the encrypted LMP2 channel.
                 // Legacy V2 servers ignore this event cleanly, keeping the client in LMP2 mode.
                 let hello_payload = encode_lmp3_hello_payload(Lmp3Capabilities::IMPLEMENTED);
@@ -5120,7 +5246,13 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.world_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
                 if let Some(voice) = &mut rt.voice {
-                    voice.remove_speaker(player_id, reason == "routing_bucket");
+                    rt.player_blocks.on_peer_left_with_voice(
+                        player_id,
+                        reason == "routing_bucket",
+                        voice,
+                    );
+                } else if reason != "routing_bucket" {
+                    rt.player_blocks.on_peer_left(player_id);
                 }
             }
             ClientEvent::ModelChanged { player_id, .. } => {
@@ -5194,30 +5326,43 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 if sender_id == PlayerId::SERVER
                     && name == americasm_proto::EVENT_PLAYER_BLOCK_ROSTER
                 {
-                    let now_unix = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    if rt.player_blocks.apply_roster_payload(&payload, now_unix).is_ok() {
+                    let now_unix = player_blocks_unix_secs_now();
+                    if let Ok(touched) = rt.player_blocks.apply_roster_payload(&payload, now_unix) {
+                        if let Some(voice) = &mut rt.voice {
+                            for pid in touched {
+                                rt.player_blocks.sync_voice_engine_peer(voice, pid);
+                            }
+                        }
+                        for chunk in rt.player_blocks.take_initial_sync_chunks() {
+                            let _ = rt.transport.send_net_event(
+                                americasm_proto::EVENT_PLAYER_BLOCK_SYNC,
+                                &chunk,
+                            );
+                        }
                         crate::settings_tabs::pages::set_page(
                             rt.player_blocks.build_settings_page(),
                         );
+                        push_player_blocks_nui_state(rt);
                     }
                     continue;
                 }
                 if sender_id == PlayerId::SERVER
                     && name == americasm_proto::EVENT_PLAYER_BLOCK_SYNC
                 {
-                    let now_unix = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    if rt
+                    let now_unix = player_blocks_unix_secs_now();
+                    if let Ok(touched) = rt
                         .player_blocks
                         .apply_server_sync_payload(&payload, now_unix)
-                        .is_ok()
                     {
+                        if let Some(voice) = &mut rt.voice {
+                            for pid in touched {
+                                rt.player_blocks.sync_voice_engine_peer(voice, pid);
+                            }
+                        }
                         crate::settings_tabs::pages::set_page(
                             rt.player_blocks.build_settings_page(),
                         );
+                        push_player_blocks_nui_state(rt);
                     }
                     continue;
                 }
@@ -5758,6 +5903,7 @@ fn run_script_tick_inner(paused: bool) {
     // A disconnect seen by this poll is released on this same game-thread tick.
     release_pending_native_blips(&mut rt, &title);
     sync_voice_channel_from_bags(&mut rt);
+    drain_player_block_settings_changes(&mut rt);
 
     let now = Instant::now();
     rt.frame_times.tick(now);
@@ -12722,5 +12868,306 @@ mod pin_tests {
     fn pin_self_module_pins_once_and_stays_pinned() {
         assert!(super::pin_self_module());
         assert!(super::pin_self_module());
+    }
+}
+
+#[cfg(test)]
+mod f06_production_wiring_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn fresh_f06_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-f06-rt-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn f06_f8_console_scoreboard_nui_settings_page_disk_persistence_and_peer_left_end_to_end() {
+        // 1. F8 console routes `block` / `unblock` / `blocks` to `OverlayCommand::PlayerBlockConsole`
+        //    (never falling through to `SendChat("/block ...")`).
+        let mut ui = crate::overlay_ui::StandaloneOverlayUi::new("");
+        assert_eq!(
+            ui.execute_console_command("block 2 voice"),
+            Some(OverlayCommand::PlayerBlockConsole {
+                cmd: "block".to_owned(),
+                args: "2 voice".to_owned(),
+            })
+        );
+        assert_eq!(
+            ui.execute_console_command("unblock Bob"),
+            Some(OverlayCommand::PlayerBlockConsole {
+                cmd: "unblock".to_owned(),
+                args: "Bob".to_owned(),
+            })
+        );
+        assert_eq!(
+            ui.execute_console_command("blocks clear"),
+            Some(OverlayCommand::PlayerBlockConsole {
+                cmd: "blocks".to_owned(),
+                args: "clear".to_owned(),
+            })
+        );
+
+        // 2. Connect lifecycle loads `<data-mp>\player_blocks.json` via `load_or_default` and binds
+        //    `local_player_id` + server scope on roster arrival.
+        let data_dir = fresh_f06_temp_dir("e2e");
+        let mut rt = AsiRuntime::new();
+        rt.config_path = Some(data_dir.join("multiplayer.ini"));
+        rt.voice = Some(LiveAudioEngine::headless());
+
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::Connected {
+                local_player_id: PlayerId(1),
+                server_info: americasm_proto::ServerInfo::default(),
+            }],
+        );
+        let expected_store_path = data_dir.join(crate::player_blocks::PLAYER_BLOCKS_FILENAME);
+        assert_eq!(
+            rt.player_blocks.storage_path(),
+            Some(expected_store_path.as_path()),
+            "Connected must configure persistent <data-mp>\\player_blocks.json via load_or_default"
+        );
+
+        let server_pk = [0x42u8; 32];
+        let scope = americasm_proto::ServerBlockScope::from_server_pubkey(&server_pk);
+        let secret = americasm_proto::ServerBlockSecret::generate().expect("csprng secret");
+        let alice_id = americasm_proto::PlayerIdentity::generate().unwrap();
+        let bob_id = americasm_proto::PlayerIdentity::generate().unwrap();
+        let charlie_id = americasm_proto::PlayerIdentity::generate().unwrap();
+        let alice_oid = secret.derive_opaque_id(alice_id.id());
+        let bob_oid = secret.derive_opaque_id(bob_id.id());
+        let charlie_oid = secret.derive_opaque_id(charlie_id.id());
+
+        let roster_chunks = americasm_proto::encode_block_roster_chunks(
+            true,
+            scope,
+            &[
+                americasm_proto::BlockRosterPeer {
+                    player_id: PlayerId(1),
+                    opaque_id: alice_oid,
+                    display_name: "Alice".to_owned(),
+                },
+                americasm_proto::BlockRosterPeer {
+                    player_id: PlayerId(2),
+                    opaque_id: bob_oid,
+                    display_name: "Bob".to_owned(),
+                },
+            ],
+        );
+        for chunk in roster_chunks {
+            handle_client_events(
+                &mut rt,
+                vec![ClientEvent::NetEvent {
+                    sender_id: PlayerId::SERVER,
+                    name: americasm_proto::EVENT_PLAYER_BLOCK_ROSTER.to_owned(),
+                    payload: chunk,
+                }],
+            );
+        }
+
+        // 3. F8 console `block 2 voice` mutates ClientBlockManager, mutes LiveAudioEngine, and writes disk!
+        handle_player_block_console_command(&mut rt, "block", "2 voice");
+        assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(!rt.player_blocks.should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2))));
+        assert_eq!(
+            rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)),
+            0.0
+        );
+        assert!(
+            expected_store_path.exists(),
+            "F8 block command must persist <data-mp>\\player_blocks.json to disk"
+        );
+
+        // 4. Scoreboard NUI `blocks:toggleText` flows through ClientResourceManager::poll_and_tick
+        //    -> ClientScriptFlush::player_block_nui_callbacks -> apply_client_script_flush!
+        let _ = rt.resources.nui_mut().mount_frame(
+            "americasm-core-ui",
+            "https://americasm-nui.local/americasm-core-ui/ui/index.html",
+            americasm_nui::NuiLayer::Modal,
+        );
+        rt.resources
+            .nui_mut()
+            .enqueue_inbound_callback(americasm_nui::NuiCallbackRequest {
+                resource: "americasm-core-ui".to_owned(),
+                callback: "blocks:toggleText".to_owned(),
+                req_id: 42,
+                payload_json: r#"{"playerId":2}"#.to_owned(),
+            })
+            .expect("enqueue scoreboard NUI callback");
+        let flush = rt.resources.poll_and_tick(
+            Instant::now(),
+            std::collections::BTreeMap::new(),
+            rt.transport.state_bags(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            flush.player_block_nui_callbacks,
+            vec![("blocks:toggleText".to_owned(), PlayerId(2))]
+        );
+        apply_client_script_flush(&mut rt, flush);
+        assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(
+            rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
+        let outbound_nui = rt.resources.nui_mut().drain_outbound_resource_messages();
+        assert!(
+            outbound_nui
+                .iter()
+                .any(|(res, msg)| res == "americasm-core-ui" && msg.contains("\"type\":\"blocks:state\"")),
+            "scoreboard NUI toggle must push refreshed blocks:state back to americasm-core-ui"
+        );
+
+        // 5. Pause Menu > Settings > "Blocked Players" edit drains via `drain_player_block_settings_changes`
+        //    and immediately unblocks + unmutes Bob!
+        let row_id = format!(
+            "{}{}",
+            crate::player_blocks::SETTINGS_ROW_ENTRY_PREFIX,
+            bob_oid.to_prefixed_string()
+        );
+        let cell = crate::settings_tabs::pages::cell(
+            crate::player_blocks::BLOCKED_PLAYERS_SETTINGS_PAGE_ID,
+            &row_id,
+        )
+        .expect("Blocked Players settings row must be registered");
+        cell.store(0, Ordering::Relaxed); // 0 == Unblock
+        drain_player_block_settings_changes(&mut rt);
+        assert!(!rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(
+            !rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
+        assert!(
+            rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)) > 0.0
+        );
+
+        // 6. Re-block Bob by name via F8, then disconnect PlayerId(2) (`ClientEvent::PlayerLeft`):
+        //    `on_peer_left_with_voice` scrubs numeric slot 2 so unrelated Charlie reusing slot 2 is NOT blocked!
+        handle_player_block_console_command(&mut rt, "block", "Bob both");
+        assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::PlayerLeft {
+                player_id: PlayerId(2),
+                reason: "disconnected".to_owned(),
+            }],
+        );
+        assert!(!rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(
+            rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)) > 0.0
+        );
+
+        let charlie_roster = americasm_proto::encode_block_roster_chunks(
+            false,
+            scope,
+            &[americasm_proto::BlockRosterPeer {
+                player_id: PlayerId(2),
+                opaque_id: charlie_oid,
+                display_name: "Charlie".to_owned(),
+            }],
+        );
+        for chunk in charlie_roster {
+            handle_client_events(
+                &mut rt,
+                vec![ClientEvent::NetEvent {
+                    sender_id: PlayerId::SERVER,
+                    name: americasm_proto::EVENT_PLAYER_BLOCK_ROSTER.to_owned(),
+                    payload: chunk,
+                }],
+            );
+        }
+        assert!(
+            !rt.player_blocks.should_block_voice(PlayerId(2)),
+            "unrelated peer Charlie reusing PlayerId(2) MUST NOT inherit Bob's voice block"
+        );
+        assert!(
+            !rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2))),
+            "unrelated peer Charlie reusing PlayerId(2) MUST NOT inherit Bob's text block"
+        );
+
+        // 7. Reconnect reloads persisted `<data-mp>\player_blocks.json` from disk cleanly!
+        let (reloaded, report) = crate::player_blocks::ClientBlockManager::load_or_default(&data_dir);
+        assert_eq!(report.loaded_entries, 1);
+        assert_eq!(
+            reloaded
+                .store()
+                .entries_for_server(scope)
+                .map_or(0, std::collections::BTreeMap::len),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn f06_client_mutations_settings_clear_all_and_nui_parser_work_end_to_end() {
+        let data_dir = fresh_f06_temp_dir("clear-all");
+        let mut rt = AsiRuntime::new();
+        rt.config_path = Some(data_dir.join("multiplayer.ini"));
+        rt.voice = Some(LiveAudioEngine::headless());
+
+        let server_pk = [0x99u8; 32];
+        let scope = americasm_proto::ServerBlockScope::from_server_pubkey(&server_pk);
+        let secret = americasm_proto::ServerBlockSecret::generate().unwrap();
+        let alice_oid = secret.derive_opaque_id(americasm_proto::PlayerIdentity::generate().unwrap().id());
+        let bob_oid = secret.derive_opaque_id(americasm_proto::PlayerIdentity::generate().unwrap().id());
+
+        let (mut mgr, _) = crate::player_blocks::ClientBlockManager::load_or_default(&data_dir);
+        mgr.on_connected(scope, PlayerId(1));
+        mgr.on_peer_joined(PlayerId(1), alice_oid, "Alice", 10);
+        mgr.on_peer_joined(PlayerId(2), bob_oid, "Bob", 10);
+        rt.player_blocks = mgr;
+
+        // Exercise all three real production dispatchers (`F8`, `Scoreboard NUI`, `Settings`).
+        handle_player_block_console_command(&mut rt, "block", "2 voice");
+        assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert_eq!(rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)), 0.0);
+
+        handle_player_block_nui_callback(&mut rt, "blocks:toggleText", PlayerId(2));
+        assert!(
+            rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
+
+        let clear_cell = crate::settings_tabs::pages::cell(
+            crate::player_blocks::BLOCKED_PLAYERS_SETTINGS_PAGE_ID,
+            crate::player_blocks::SETTINGS_ROW_CLEAR_ALL,
+        )
+        .expect("Clear All settings button must be registered");
+        clear_cell.fetch_add(1, Ordering::Relaxed);
+        drain_player_block_settings_changes(&mut rt);
+        assert!(!rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(!rt.player_blocks.should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2))));
+        assert!(rt.voice.as_ref().unwrap().player_effective_gain(PlayerId(2)) > 0.0);
+
+        // Verify NUI playerId JSON parser handles int, string, snake_case, and rejects invalid/0.
+        assert_eq!(
+            crate::client_resources::parse_nui_player_id(r#"{"playerId":7}"#),
+            Some(PlayerId(7))
+        );
+        assert_eq!(
+            crate::client_resources::parse_nui_player_id(r#"{"player_id": "12"}"#),
+            Some(PlayerId(12))
+        );
+        assert_eq!(
+            crate::client_resources::parse_nui_player_id(r#"{"playerId":0}"#),
+            None
+        );
+        assert_eq!(
+            crate::client_resources::parse_nui_player_id(r#"{"other":7}"#),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
