@@ -1603,6 +1603,8 @@ struct RemoteAvatar {
     height: PedHeightFollow,
     /// The sender's movement flags last tick (`player_flags::ACTIONS`), for the log.
     last_action_flags: u32,
+    /// Jumps to play (`remote_actions`).
+    actions: crate::remote_actions::RemoteActions,
     /// Guard components the ped lacks (bits of [`PED_GUARD_SLOTS`]; v10.18). While any is
     /// missing no engine call is made on it.
     missing_comps: u8,
@@ -4492,6 +4494,7 @@ impl StandaloneWorldSync {
                             ),
                             height: PedHeightFollow::default(),
                             last_action_flags: 0,
+                            actions: crate::remote_actions::RemoteActions::default(),
                             missing_comps: 0,
                             anim_graph_loco: AnimGraphLocoState::new(),
                             spawned_at: now,
@@ -4867,6 +4870,14 @@ impl StandaloneWorldSync {
                 .ped_max_height_off_m
                 .max((st.pos[2] - final_z).abs());
             let jumped = !was_jumping && av.height.is_jumping();
+            let action = av.actions.step(
+                crate::remote_actions::RemoteMotion {
+                    flags: st.flags,
+                    vel: st.vel,
+                    busy: z_snapped,
+                },
+                now,
+            );
             let no_surface = !was_blocked && av.height.up_blocked(now);
             if jumped {
                 self.feel.ped_jumps = self.feel.ped_jumps.saturating_add(1);
@@ -4919,6 +4930,24 @@ impl StandaloneWorldSync {
                 av.last_pos = engine_pos;
                 av.loco.track_vel_xy = [0.0; 2];
                 continue;
+            }
+
+            if let Some(action) = action {
+                // Played with the game's own jump request; see `remote_actions`.
+                let heading = read_entity_heading(av.ped_ptr).unwrap_or(st.heading);
+                let played = ext.ped_comp_motion_data.is_some_and(|rva| {
+                    unsafe { crate::locomotion::engine_get_ped_comp(base, rva, av.handle) }
+                        .is_some_and(|m| unsafe {
+                            crate::remote_actions::play_jump(m as usize, engine_pos, heading)
+                        })
+                });
+                crate::remote_actions::log_start(
+                    pid.raw(),
+                    action,
+                    av.actions.jumps(),
+                    engine_pos,
+                    played,
+                );
             }
 
             // Compute FiveM `NetBlenderPedNetworkVelocity` preserving live engine `curVel.z`
