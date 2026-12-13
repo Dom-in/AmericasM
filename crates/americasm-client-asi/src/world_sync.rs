@@ -3715,6 +3715,7 @@ impl StandaloneWorldSync {
         local_seat: impl Into<LocalSeat>,
         local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
+        player_history: &BTreeMap<PlayerId, americasm_proto::RemotePlayer>,
         remote_vehicles: &[(NetEntityId, VehicleState)],
         state_bags: &StateBagStore,
         control_env: bool,
@@ -3877,6 +3878,7 @@ impl StandaloneWorldSync {
                 local_veh_ptr.map(|veh| (veh, local_seat.index())),
                 local_veh_net_id,
                 remote_players,
+                player_history,
                 now,
             );
         }
@@ -4741,6 +4743,7 @@ impl StandaloneWorldSync {
         local_seat: Option<(usize, i8)>,
         local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
+        player_history: &BTreeMap<PlayerId, americasm_proto::RemotePlayer>,
         now: Instant,
     ) {
         let local_veh_ptr = local_seat.map(|(veh, _)| veh);
@@ -5271,12 +5274,20 @@ impl StandaloneWorldSync {
             let engine_pos = read_entity_pos(av.ped_ptr).unwrap_or(av.last_pos);
             let was_jumping = av.height.is_jumping();
             let was_blocked = av.height.up_blocked(now);
-            let (final_z, height_action) = av.height.step_at_interval(
+            let interval_ms = self.veh_timeline.interval_ms;
+            let (final_z, height_action) = av.height.step_with_takeoff(
                 engine_pos[2],
                 st.pos[2],
                 st.vel[2],
                 now,
-                self.veh_timeline.interval_ms,
+                interval_ms,
+                || {
+                    recent_takeoff(
+                        player_history.get(&pid)?,
+                        self.veh_timeline.render_ms?,
+                        interval_ms,
+                    )
+                },
             );
             let jump_z = av.height.visual_jump_z(final_z, now);
             let final_z = jump_z.unwrap_or(final_z);
@@ -6818,6 +6829,45 @@ struct PedRise {
     first_rise: Instant,
     launch_speed: f32,
     last_speed: f32,
+    packet_only: bool,
+}
+
+/// When the first fast climb straddles two draw frames, use the last
+/// completed network segment to corroborate it. A future pose, old climb,
+/// missing sample or vehicle transition is not evidence of takeoff.
+fn recent_takeoff(
+    peer: &americasm_proto::RemotePlayer,
+    render_ms: u64,
+    interval_ms: u64,
+) -> Option<f32> {
+    let mut previous = None;
+    let mut latest = None;
+    for (_, stamp, state) in peer.snapshots_iter() {
+        if stamp > render_ms {
+            break;
+        }
+        previous = latest;
+        latest = Some((stamp, state));
+    }
+    let (a_ms, a) = previous?;
+    let (b_ms, b) = latest?;
+    let span = b_ms.checked_sub(a_ms)?;
+    if span != interval_ms
+        || !(4..=150).contains(&span)
+        || render_ms - b_ms >= span
+        || a.ped_model != b.ped_model
+        || [a, b].iter().any(|st| {
+            st.player_id != peer.player_id
+                || !st.vel[2].is_finite()
+                || st.veh_net_id.is_valid()
+                || st.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                || st.vel[2].abs() >= PED_JUMP_LANDED_VZ_MPS
+        })
+    {
+        return None;
+    }
+    let speed = (b.pos[2] - a.pos[2]) * 1000. / span as f32;
+    (3.0..=6.5).contains(&speed).then_some(speed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -6877,6 +6927,18 @@ impl PedHeightFollow {
         now: Instant,
         interval_ms: u64,
     ) -> (f32, PedHeightAction) {
+        self.step_with_takeoff(engine_z, net_z, net_vz, now, interval_ms, || None)
+    }
+
+    fn step_with_takeoff(
+        &mut self,
+        engine_z: f32,
+        net_z: f32,
+        net_vz: f32,
+        now: Instant,
+        interval_ms: u64,
+        takeoff: impl FnOnce() -> Option<f32>,
+    ) -> (f32, PedHeightAction) {
         let (ground_z, snapped) = resolve_on_foot_ground_z(engine_z, net_z);
         if snapped {
             *self = Self::default();
@@ -6899,22 +6961,31 @@ impl PedHeightFollow {
             // takeoff. Remember its time only across a continuous rise.
             if self.rise_origin.is_none() && (PED_JUMP_UP_SPEED_MPS..min).contains(&speed) {
                 self.early_ascent = early.or(Some(now));
+                if net_vz.abs() < PED_JUMP_LANDED_VZ_MPS
+                    && let Some(measured) = takeoff()
+                {
+                    return Some((z, time, measured, true));
+                }
             }
             if !(min..=10.0).contains(&speed) {
                 return None;
             }
             self.early_ascent = early;
-            Some((z, time, speed))
+            Some((z, time, speed, false))
         });
         let inferred = match rising {
-            Some((z, time, speed)) => {
+            Some((z, time, speed, packet_only)) => {
                 let rise = self.rise_origin.get_or_insert(PedRise {
                     origin_z: z,
                     started: time,
                     first_rise: now,
                     launch_speed: speed.min(4.0),
                     last_speed: speed,
+                    packet_only,
                 });
+                if speed >= 3.0 && !packet_only {
+                    rise.packet_only = false;
+                }
                 // A single interpolated step can span several render frames.
                 // Require a full tick between the first and last rising segments,
                 // and a sustained jump pace rather than a curb followed by a ramp.
@@ -6947,7 +7018,11 @@ impl PedHeightFollow {
                 // next rise must carry the ped beyond the ground tolerance.
                 let long_frame = rise.first_rise.duration_since(rise.started) >= tick * 2
                     && height > PED_HEIGHT_OFF_M;
-                (z > rise.origin_z && speed <= 6.5 && height >= 0.22 && (sustained || long_frame))
+                (z > rise.origin_z
+                    && speed <= 6.5
+                    && height >= 0.22
+                    && (sustained || long_frame)
+                    && (!rise.packet_only || net_z - engine_z > PED_HEIGHT_OFF_M))
                     .then_some(rise.launch_speed)
             }
             None => {
@@ -15046,6 +15121,96 @@ mod layout_tests {
                 assert!(!height.is_jumping());
                 z += 0.04 * if frame < 5 { 2.7 } else { end_speed };
             }
+        }
+    }
+
+    #[test]
+    fn a_render_frame_straddling_takeoff_keeps_the_measured_climb() {
+        // Original 25 Hz snapshots, viewed at 30 FPS. The first 120.6 mm
+        // rise took 40 ms, but its final 5 ms fell between render samples.
+        let start = Instant::now();
+        let mut peer = americasm_proto::RemotePlayer::new(PlayerId(7), "runner", 9);
+        for (i, z) in [
+            66.75, 66.75, 66.870605, 66.97705, 67.07959, 67.16504, 67.23926, 67.35547, 67.39697,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = 86720 + i as u64 * 40;
+            peer.push_snapshot_with_server_time(
+                PlayerState {
+                    player_id: PlayerId(7),
+                    ped_model: 9,
+                    pos: [0., 0., z],
+                    seat_idx: -1,
+                    ..PlayerState::default()
+                },
+                time,
+                time,
+            );
+        }
+        for grounded in [true, false] {
+            let mut height = PedHeightFollow::default();
+            for (us, ms, ground) in [
+                (0, 86739, 66.73312),
+                (31698, 86770, 66.73312),
+                (66441, 86805, 66.73312),
+                (100378, 86839, 66.73312),
+                (131537, 86870, 66.73312),
+                (165686, 86904, 66.732544),
+                (198470, 86937, 66.73153),
+                (233254, 86972, 66.730095),
+            ] {
+                let sampled = peer.sample_at_server_time(ms).unwrap();
+                let engine = if grounded {
+                    sampled.pos[2] - 0.02
+                } else {
+                    ground
+                };
+                let now = start + Duration::from_micros(us);
+                height.step_with_takeoff(engine, sampled.pos[2], sampled.vel[2], now, 40, || {
+                    recent_takeoff(&peer, ms, 40)
+                });
+                if grounded || us < 165686 {
+                    assert!(!height.is_jumping(), "grounded or early at {ms}");
+                }
+            }
+            assert_eq!(height.is_jumping(), !grounded, "missing measured ascent");
+        }
+    }
+
+    #[test]
+    fn only_a_recent_unbroken_on_foot_segment_can_confirm_takeoff() {
+        let pair = |change: fn(&mut PlayerState), span: u64| {
+            let mut peer = americasm_proto::RemotePlayer::new(PlayerId(7), "runner", 9);
+            let mut st = PlayerState {
+                player_id: PlayerId(7),
+                ped_model: 9,
+                seat_idx: -1,
+                ..PlayerState::default()
+            };
+            peer.push_snapshot_with_server_time(st.clone(), 100, 100);
+            st.pos[2] = 0.125;
+            change(&mut st);
+            peer.push_snapshot_with_server_time(st, 100 + span, 100 + span);
+            peer
+        };
+        let ok = pair(|_| {}, 40);
+        assert_eq!(recent_takeoff(&ok, 139, 40), None);
+        assert_eq!(recent_takeoff(&ok, 145, 40), Some(3.125));
+        assert_eq!(recent_takeoff(&ok, 180, 40), None);
+        assert_eq!(recent_takeoff(&pair(|_| {}, 80), 181, 40), None);
+        let interruptions: [fn(&mut PlayerState); 7] = [
+            |st| st.player_id = PlayerId(4),
+            |st| st.ped_model = 10,
+            |st| st.flags = player_flags::DEAD,
+            |st| st.flags = player_flags::IN_VEHICLE,
+            |st| st.veh_net_id = NetEntityId(9),
+            |st| st.vel[2] = f32::NAN,
+            |st| st.vel[2] = -2.0,
+        ];
+        for change in interruptions {
+            assert_eq!(recent_takeoff(&pair(change, 40), 145, 40), None);
         }
     }
 

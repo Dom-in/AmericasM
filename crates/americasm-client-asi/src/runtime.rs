@@ -7441,6 +7441,7 @@ fn run_script_tick_inner(paused: bool) {
                     rt_ref.world_seat(local_veh_ptr, lp.seat_idx),
                     lp.veh_net_id,
                     &rt_ref.scratch_remote_peds,
+                    rt_ref.transport.remote_players(),
                     &rt_ref.scratch_remote_vehs,
                     rt_ref.transport.state_bags(),
                     control_env,
