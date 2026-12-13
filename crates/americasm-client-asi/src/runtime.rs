@@ -8507,12 +8507,11 @@ fn read_local_player_state_with_vehicle(
             state.weapon_hash = gadget;
         }
 
-        // 3. Multi-seat vehicle occupancy via typed `LocalVehicleSnapshot`: prefers authoritative
-        //    `comp47` (`PED_COMP_VEHICLE = 0x47`, verified `ENTITY_TYPE_VEHICLE`), with explicit
-        //    telemetry-only fallback to `comp46` (`PED_COMP_VEH_ALT = 0x46`) when targeting a vehicle.
+        // 3. Only a confirmed seat may suppress on-foot movement. The comp46 interaction
+        //    target can point at a car while the player is still walking towards it.
         let local_snap =
             crate::world_sync::read_local_vehicle_snapshot(base, ext, ped, handle);
-        let seated_veh = local_snap.telemetry_vehicle_ptr_checked(|veh_ptr| {
+        let seated_veh = local_snap.outbound_vehicle_ptr(|veh_ptr| {
             read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
         });
         if let Some(veh_ptr) = seated_veh

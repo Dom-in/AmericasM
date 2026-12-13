@@ -299,7 +299,7 @@ impl LocalVehicleSnapshot {
         matches!(self.comp47, Comp47SeatState::OnFoot)
     }
 
-    /// Explicit opt-in telemetry fallback for `runtime.rs`: prefers `comp47`, falling back to
+    /// Explicit opt-in telemetry fallback for diagnostics: prefers `comp47`, falling back to
     /// `comp46` ONLY when `comp46` targets a `CVehicle`. Never use for seat-authority guards.
     #[inline]
     pub const fn telemetry_vehicle_ptr(&self) -> Option<usize> {
@@ -309,19 +309,11 @@ impl LocalVehicleSnapshot {
         }
     }
 
-    /// Telemetry fallback that additionally verifies a `comp47` vehicle pointer with `is_vehicle`
-    /// (preserving `runtime.rs`'s `ENTITY_TYPE_VEHICLE` guard before accepting `comp47`).
+    /// A boarding target is not a seat. Recheck the entity type at the authoritative
+    /// address before sending vehicle state, even if the interaction target matches.
     #[inline]
-    pub fn telemetry_vehicle_ptr_checked(
-        &self,
-        is_vehicle: impl FnOnce(usize) -> bool,
-    ) -> Option<usize> {
-        if let Some(veh) = self.comp47.vehicle_raw()
-            && is_vehicle(veh)
-        {
-            return Some(veh);
-        }
-        self.comp46.vehicle_raw()
+    pub fn outbound_vehicle_ptr(&self, is_vehicle: impl FnOnce(usize) -> bool) -> Option<usize> {
+        self.authoritative_vehicle_raw().filter(|&veh| is_vehicle(veh))
     }
 
     /// Returns `true` when the local ped is authoritatively inside `veh_ptr` (`comp47`) or its
@@ -479,7 +471,22 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_vehicle_ptr_checked_preserves_entity_type_guard_on_comp47() {
+    fn outbound_seat_excludes_approach_targets_and_reused_vehicle_addresses() {
+        let target = Comp46InteractionState::classify(1, VEH as u64, Some(ENTITY_TYPE_VEHICLE));
+        for seat in [Comp47SeatState::OnFoot, Comp47SeatState::Unknown] {
+            let snap = LocalVehicleSnapshot::new(seat, target);
+            assert!(snap.is_entering_or_contending(VEH, DRIVER));
+            assert_eq!(snap.outbound_vehicle_ptr(|_| true), None);
+        }
+
+        let seated = Comp47SeatState::classify(COMP47, PED as u64, PED, PED_IN_VEHICLE_BIT, VEH as u64);
+        let snap = LocalVehicleSnapshot::new(seated, target);
+        assert_eq!(snap.outbound_vehicle_ptr(|_| false), None);
+        assert_eq!(snap.outbound_vehicle_ptr(|ptr| ptr == VEH), Some(VEH));
+    }
+
+    #[test]
+    fn outbound_vehicle_ptr_preserves_entity_type_guard_on_comp47() {
         let comp47 = Comp47SeatState::classify(
             COMP47,
             PED as u64,
@@ -489,9 +496,9 @@ mod tests {
         );
         let snap = LocalVehicleSnapshot::new(comp47, Comp46InteractionState::empty());
         assert_eq!(snap.authoritative_vehicle_raw(), Some(VEH));
-        assert_eq!(snap.telemetry_vehicle_ptr_checked(|v| v == VEH), Some(VEH));
-        // Non-vehicle entity at comp47 pointer is rejected by the runtime.rs:8328 check.
-        assert_eq!(snap.telemetry_vehicle_ptr_checked(|_| false), None);
+        assert_eq!(snap.outbound_vehicle_ptr(|v| v == VEH), Some(VEH));
+        // A non-vehicle entity at the old comp47 pointer must be rejected.
+        assert_eq!(snap.outbound_vehicle_ptr(|_| false), None);
         // Once authoritatively seated in VEH, targeting VEH via comp46 is NOT on-foot approach.
         let seated_snap = LocalVehicleSnapshot::new(
             comp47,
