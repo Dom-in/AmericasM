@@ -313,6 +313,41 @@ fn webpanel_to_server_e2e_bans_console_and_story_purge_switches() {
 }
 
 #[test]
+fn webpanel_world_policy_starts_with_configured_pvp() {
+    for (setting, expected) in [
+        ("", true),
+        ("enable_pvp = true", true),
+        ("enable_pvp = false", false),
+    ] {
+        let token = format!("policy-test-{}", std::process::id());
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            admin_api_bind: "127.0.0.1:0".to_owned(),
+            admin_api_token: Some(token.clone()),
+            ..ServerConfig::parse_toml(&format!("[world]\n{setting}\n"))
+        })
+        .expect("bind isolated policy server");
+        let addr = server.admin_http_addr().expect("admin address");
+        let worker = thread::spawn(move || {
+            admin_http_request(addr, "GET", "/v1/world-policy", Some(&token), None)
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !worker.is_finished() && Instant::now() < deadline {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (status, body) = worker.join().unwrap().expect("read startup policy");
+        server.shutdown();
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains(&format!(r#""pvp_friendly_fire":{expected}"#)),
+            "unexpected policy for {setting:?}: {body}"
+        );
+    }
+}
+
+#[test]
 fn webpanel_world_policy_roundtrip_1_to_1_alignment() {
     let tmp = unique_temp_dir("world_policy_e2e");
     let audit_path = tmp.join("admin_audit.jsonl");
