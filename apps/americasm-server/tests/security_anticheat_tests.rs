@@ -1737,3 +1737,188 @@ fn sec_med_05_06_07_native_ace_deny_ems_revive_cmd_and_creator_escape_blocked() 
         "SEC-MED-05: native ACE explicit deny must override americasm-permissions admin group: {chat:?}"
     );
 }
+
+#[test]
+fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught() {
+    let mut sim = TestSim::new(ServerConfig {
+        enable_anticheat: true,
+        anticheat: AntiCheatConfig {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                movement_speed: AntiCheatAction::Snapback,
+                teleport: AntiCheatAction::Snapback,
+                ..Default::default()
+            },
+        },
+        ..ServerConfig::default()
+    });
+
+    // (a) Bypass A1: In-place zig-zag +9.8 m/s flyhack (`dx = ±1.15 m, dz = +0.49 m` per 50 ms)
+    //     even while spoofing the real GTA V taxi model hash (`0xC703_DB5F`) & matching vel!
+    let zig = sim.join("ZigZagFlyer");
+    let zig_pid = sim.id(zig);
+    let mut zpos = [100.0f32, 100.0, 25.0];
+    for _ in 0..8 {
+        sim.send_pos(zig, zpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for tick in 0..40u32 {
+        let dir = if tick % 2 == 0 { 1.0 } else { -1.0 };
+        zpos[0] += dir * 1.15;
+        zpos[2] += 0.49;
+        sim.seq[zig] = sim.seq[zig].wrapping_add(1);
+        let st = PlayerState {
+            player_id: zig_pid,
+            seq: sim.seq[zig],
+            pos: zpos,
+            vel: [dir * 23.0, 0.0, 9.8],
+            seat_idx: 1,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: zpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[zig].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    assert!(
+        !sim.force_teleports[zig].is_empty(),
+        "SEC-CRIT-02-R2: zig-zag dx=±1.15m dz=+0.49m UntrackedPassenger flyhack must be snapped back"
+    );
+
+    // (b) Bypass A2: Helical spiral +9.8 m/s flyhack (radius 4.0 m circular climb, no abrupt
+    //     single-tick reversal) -> MUST be caught by rolling-window net-horizontal slope / tortuosity!
+    let helix = sim.join("HelixFlyer");
+    let helix_pid = sim.id(helix);
+    let center = [200.0f32, 200.0];
+    let radius = 4.0f32;
+    let mut hpos = [center[0] + radius, center[1], 25.0];
+    for _ in 0..8 {
+        sim.send_pos(helix, hpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for tick in 1..=60u32 {
+        let prev = hpos;
+        let theta = (tick as f32) * (23.0 * 0.05 / radius);
+        hpos[0] = center[0] + radius * theta.cos();
+        hpos[1] = center[1] + radius * theta.sin();
+        hpos[2] += 0.49;
+        let vel = [
+            (hpos[0] - prev[0]) / 0.05,
+            (hpos[1] - prev[1]) / 0.05,
+            9.8,
+        ];
+        sim.seq[helix] = sim.seq[helix].wrapping_add(1);
+        let st = PlayerState {
+            player_id: helix_pid,
+            seq: sim.seq[helix],
+            pos: hpos,
+            vel,
+            seat_idx: 1,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: hpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[helix].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    assert!(
+        !sim.force_teleports[helix].is_empty(),
+        "SEC-CRIT-02-R2: helical spiral +9.8 m/s UntrackedPassenger flyhack must be snapped back"
+    );
+
+    // (c) Bypass B1: Arbitrary non-transit `veh_model = 1` granting 44.9 m/s on-foot speedhack!
+    let spoof_model = sim.join("ArbitraryModelSpeeder");
+    let sm_pid = sim.id(spoof_model);
+    let mut smpos = [300.0f32, 300.0, 25.0];
+    for _ in 0..8 {
+        sim.send_pos(spoof_model, smpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for _ in 0..30 {
+        smpos[0] += 44.5 * 0.05;
+        sim.seq[spoof_model] = sim.seq[spoof_model].wrapping_add(1);
+        let st = PlayerState {
+            player_id: sm_pid,
+            seq: sim.seq[spoof_model],
+            pos: smpos,
+            vel: [44.5, 0.0, 0.0],
+            seat_idx: 1,
+            veh_model: 1,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: smpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[spoof_model].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    assert!(
+        !sim.force_teleports[spoof_model].is_empty(),
+        "SEC-CRIT-02-R2: arbitrary veh_model=1 44.5 m/s speedhack must NOT get UntrackedPassenger envelope"
+    );
+
+    // (d) Bypass B2: Spoofed taxi hash with inconsistent `vel = [0, 0, 0]` moving at 44.5 m/s!
+    let spoof_vel = sim.join("ZeroVelTaxiSpoofer");
+    let sv_pid = sim.id(spoof_vel);
+    let mut svpos = [400.0f32, 400.0, 25.0];
+    for _ in 0..8 {
+        sim.send_pos(spoof_vel, svpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for _ in 0..30 {
+        svpos[0] += 44.5 * 0.05;
+        sim.seq[spoof_vel] = sim.seq[spoof_vel].wrapping_add(1);
+        let st = PlayerState {
+            player_id: sv_pid,
+            seq: sim.seq[spoof_vel],
+            pos: svpos,
+            vel: [0.0, 0.0, 0.0],
+            seat_idx: 1,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: svpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[spoof_vel].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    assert!(
+        !sim.force_teleports[spoof_vel].is_empty(),
+        "SEC-CRIT-02-R2: velocity-inconsistent (vel=0) 44.5 m/s taxi spoof must be snapped back"
+    );
+
+    // (e) Zero-FP regression: Legitimate ambient taxi passenger riding a smooth road + gentle hill!
+    let taxi = sim.join("HonestTaxiRider");
+    let taxi_pid = sim.id(taxi);
+    let mut tpos = [500.0f32, 500.0, 25.0];
+    for _ in 0..8 {
+        sim.send_pos(taxi, tpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    let tvel = [38.0f32, 5.0, 1.5]; // ~38.3 m/s smooth highway climb (~2.2 deg grade)
+    for _ in 0..80 {
+        tpos[0] += tvel[0] * 0.05;
+        tpos[1] += tvel[1] * 0.05;
+        tpos[2] += tvel[2] * 0.05;
+        sim.seq[taxi] = sim.seq[taxi].wrapping_add(1);
+        let st = PlayerState {
+            player_id: taxi_pid,
+            seq: sim.seq[taxi],
+            pos: tpos,
+            vel: tvel,
+            seat_idx: 2,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: tpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[taxi].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    assert_eq!(
+        sim.force_teleports[taxi].len(),
+        0,
+        "SEC-CRIT-02-R2 zero-FP: honest ambient taxi passenger on smooth highway hill must have 0 snapbacks"
+    );
+}
