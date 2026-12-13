@@ -17,6 +17,7 @@ mod state_send;
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
 use americasm_nui::NuiBackendMode;
+use americasm_proto::client::LifeEvent;
 use americasm_proto::combat_sync::{EVENT_REMOTE_SHOT, EVENT_VITALS, RemoteShot, Vitals};
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
@@ -1559,6 +1560,8 @@ pub struct AsiRuntime {
     resources: ClientResourceManager,
     pending_despawn_all: bool,
     pending_respawn: Option<ServerRespawn>,
+    // The respawn still owns placement and seat release even if this life has already ended.
+    downed_after_respawn: bool,
     pending_force_teleport: Option<ForceTeleport>,
     pending_local_health: Option<(f32, bool)>,
     /// Until when a ped from a model swap gets its health back when it reads dead
@@ -1761,6 +1764,168 @@ impl AsiRuntime {
     fn reset_foot_motion(&mut self) {
         self.foot_anchor = None;
         self.foot_blocked_logged = false;
+    }
+
+    fn begin_respawn(&mut self, respawn: &ServerRespawn) -> bool {
+        let was_downed = self.local_downed;
+        self.local_downed = std::mem::take(&mut self.downed_after_respawn);
+        if self.local_downed {
+            self.reset_downed_timers();
+            self.engine_death_revives = 0;
+            self.local_health = 0.;
+            self.pending_local_health = Some((0., true));
+            return was_downed;
+        }
+        self.local_health = if respawn.health.is_finite() {
+            respawn.health.clamp(1.0, 200.0)
+        } else {
+            100.0
+        };
+        was_downed
+    }
+
+    fn queue_respawn(&mut self, respawn: ServerRespawn) {
+        self.pending_respawn = Some(respawn);
+        self.downed_after_respawn = false;
+        self.pending_local_health = None;
+        self.env_death_at = None;
+        self.death_loop_fix = None;
+        self.last_respawn_exec = None;
+        // Match a legacy paired script move before a later teleport changes the destination.
+        self.prepare_downed_update();
+    }
+
+    fn queue_death(&mut self) {
+        self.downed_after_respawn = self.pending_respawn.is_some();
+        self.local_downed = true;
+        self.local_health = 0.;
+        self.pending_local_health = Some((0., true));
+        self.last_respawn_exec = None;
+        self.death_loop_fix = None;
+    }
+
+    fn queue_life_event(&mut self, local_pid: Option<PlayerId>, event: LifeEvent) {
+        match event {
+            LifeEvent::Teleport(tp) => {
+                if is_valid_world_pos(tp.pos) {
+                    crate::diag_log::log(
+                        "force_teleport_queued",
+                        &format!(
+                            "pos=[{:.1},{:.1},{:.1}] reason={}",
+                            tp.pos[0], tp.pos[1], tp.pos[2], tp.reason
+                        ),
+                    );
+                    if let Some(spawn) = &mut self.pending_respawn {
+                        // Keep the revive and on-foot unseat, but place the ped only once.
+                        spawn.pos = tp.pos;
+                        spawn.heading = tp.heading;
+                    } else {
+                        // A later poll can move us while the just-revived body is being
+                        // recreated. Preserve the recovery deadline but never replay the old spot.
+                        for (_, pos, heading) in self
+                            .last_respawn_exec
+                            .iter_mut()
+                            .chain(self.death_loop_fix.iter_mut())
+                        {
+                            *pos = tp.pos;
+                            *heading = tp.heading;
+                        }
+                        self.pending_force_teleport = Some(tp);
+                    }
+                }
+            }
+            LifeEvent::Damage(ack) => {
+                if Some(ack.shooter_id) == local_pid || Some(ack.victim_id) == local_pid {
+                    crate::diag_log::log(
+                        "damage_ack",
+                        &format!(
+                            "role={} seq={} shooter={} victim={} accepted={} damage={:.1} remaining={:.1} lethal={}",
+                            if Some(ack.victim_id) == local_pid {
+                                "victim"
+                            } else {
+                                "shooter"
+                            },
+                            ack.shot_seq,
+                            ack.shooter_id.raw(),
+                            ack.victim_id.raw(),
+                            ack.accepted,
+                            ack.damage,
+                            ack.remaining_health,
+                            ack.lethal
+                        ),
+                    );
+                }
+                if ack.accepted && Some(ack.shooter_id) == local_pid {
+                    crate::overlay_d3d12::notify_hitmarker(ack.lethal);
+                }
+                if ack.accepted && Some(ack.victim_id) == local_pid {
+                    let hp = if ack.remaining_health.is_finite() {
+                        ack.remaining_health.clamp(0.0, 200.0)
+                    } else {
+                        self.local_health
+                    };
+                    if ack.lethal {
+                        self.queue_death();
+                    } else if let Some(spawn) = &mut self.pending_respawn {
+                        if !self.downed_after_respawn && ack.remaining_health.is_finite() {
+                            spawn.health = hp;
+                        }
+                    } else {
+                        self.local_health = hp;
+                        self.pending_local_health = Some((hp, self.local_downed));
+                    }
+                }
+            }
+            LifeEvent::Death(died) => {
+                if Some(died.player_id) == local_pid {
+                    self.queue_death();
+                    crate::diag_log::log(
+                        "local_player_downed",
+                        &format!(
+                            "killer={} weapon=0x{:08x}",
+                            died.killer_id.map_or(0, PlayerId::raw),
+                            died.weapon_hash
+                        ),
+                    );
+                }
+            }
+            LifeEvent::Respawn(respawn) => {
+                // The server sends a respawn to everyone in the player's bucket: only ours moves
+                // us. Taking every one teleported all players to the harbor when one respawned.
+                if !server_respawn_is_ours(local_pid, &respawn) {
+                    return;
+                }
+                if is_valid_world_pos(respawn.pos) {
+                    crate::diag_log::log(
+                        "server_respawn_queued",
+                        &format!(
+                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2} hp={:.1}",
+                            respawn.pos[0],
+                            respawn.pos[1],
+                            respawn.pos[2],
+                            respawn.heading,
+                            respawn.health
+                        ),
+                    );
+                    self.queue_respawn(respawn);
+                }
+            }
+            LifeEvent::ScriptSpawn(payload) => {
+                if let Some(respawn) = parse_lua_server_respawn(&payload) {
+                    crate::diag_log::log(
+                        "server_respawn_queued",
+                        &format!(
+                            "source=lua pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
+                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
+                        ),
+                    );
+                    if lua_server_respawn_is_join(&payload) {
+                        self.server_join_spawn = Some((respawn.pos, respawn.heading));
+                    }
+                    self.queue_respawn(respawn);
+                }
+            }
+        }
     }
 
     /// Older servers send SetPlayerCoords and RevivePlayer together. The
@@ -2087,6 +2252,7 @@ impl AsiRuntime {
     }
 
     fn clear_session_intents(&mut self) {
+        self.downed_after_respawn = false;
         self.reset_local_seat();
         self.reset_body_inventory();
         self.pending_local_weapon = None;
@@ -2190,6 +2356,7 @@ impl AsiRuntime {
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
             pending_respawn: None,
+            downed_after_respawn: false,
             pending_force_teleport: None,
             pending_local_health: None,
             local_swap_health_until: None,
@@ -4144,7 +4311,7 @@ fn flush_pending_console_commands(rt: &mut AsiRuntime) {
 /// entity mutations occur here).
 pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     crate::boot_guard::apply_deferred_marks();
-    let poll_out = rt.transport.poll();
+    let (poll_out, life_events) = rt.transport.poll_with_life_events();
     for ev in poll_out.events {
         match ev {
             ClientEvent::Connected {
@@ -4253,22 +4420,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         &payload,
                     );
                 }
-                if sender_id == PlayerId::SERVER
-                    && name == "cta:spawn:ServerRespawn"
-                    && let Some(respawn) = parse_lua_server_respawn(&payload)
-                {
-                    crate::diag_log::log(
-                        "server_respawn_queued",
-                        &format!(
-                            "source=lua pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
-                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
-                        ),
-                    );
-                    if lua_server_respawn_is_join(&payload) {
-                        rt.server_join_spawn = Some((respawn.pos, respawn.heading));
-                    }
-                    rt.pending_respawn = Some(respawn);
-                } else if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
+                if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
                     if let Ok(args) = decode_script_args(&payload)
                         && let Some(ScriptValue::Int(hash)) = args.first()
                     {
@@ -4398,17 +4550,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         rt.last_loading_theme = None;
         crate::overlay_d3d12::notify_loading_theme(None);
     }
-    for tp in rt.transport.drain_force_teleports() {
-        if is_valid_world_pos(tp.pos) {
-            crate::diag_log::log(
-                "force_teleport_queued",
-                &format!(
-                    "pos=[{:.1},{:.1},{:.1}] reason={}",
-                    tp.pos[0], tp.pos[1], tp.pos[2], tp.reason
-                ),
-            );
-            rt.pending_force_teleport = Some(tp);
-        }
+    for event in life_events {
+        rt.queue_life_event(rt.transport.local_player_id(), event);
     }
     for ev in rt.transport.drain_world_events() {
         match ev {
@@ -4435,85 +4578,11 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     crate::overlay_d3d12::notify_character_error(res.reason);
                 }
             }
-            WorldSyncEvent::DamageAck(ack) => {
-                let local_pid = rt.transport.local_player_id();
-                if Some(ack.shooter_id) == local_pid || Some(ack.victim_id) == local_pid {
-                    crate::diag_log::log(
-                        "damage_ack",
-                        &format!(
-                            "role={} seq={} shooter={} victim={} accepted={} damage={:.1} remaining={:.1} lethal={}",
-                            if Some(ack.victim_id) == local_pid {
-                                "victim"
-                            } else {
-                                "shooter"
-                            },
-                            ack.shot_seq,
-                            ack.shooter_id.raw(),
-                            ack.victim_id.raw(),
-                            ack.accepted,
-                            ack.damage,
-                            ack.remaining_health,
-                            ack.lethal
-                        ),
-                    );
-                }
-                if ack.accepted && Some(ack.shooter_id) == local_pid {
-                    crate::overlay_d3d12::notify_hitmarker(ack.lethal);
-                }
-                if ack.accepted && Some(ack.victim_id) == local_pid {
-                    let hp = if ack.remaining_health.is_finite() {
-                        ack.remaining_health.clamp(0.0, 200.0)
-                    } else {
-                        rt.local_health
-                    };
-                    rt.local_health = hp;
-                    if ack.lethal {
-                        rt.local_downed = true;
-                    }
-                    rt.pending_local_health = Some((hp, ack.lethal || rt.local_downed));
-                }
-            }
-            WorldSyncEvent::PlayerDied(died) => {
-                if Some(died.player_id) == rt.transport.local_player_id() {
-                    rt.local_downed = true;
-                    rt.local_health = 0.0;
-                    rt.pending_local_health = Some((0.0, true));
-                    crate::diag_log::log(
-                        "local_player_downed",
-                        &format!(
-                            "killer={} weapon=0x{:08x}",
-                            died.killer_id.map_or(0, PlayerId::raw),
-                            died.weapon_hash
-                        ),
-                    );
-                }
-            }
             WorldSyncEvent::DoorState(door) => {
                 rt.world_sync.queue_door_state(door);
             }
             WorldSyncEvent::AnimSync(anim) => {
                 rt.world_sync.queue_anim_sync(anim);
-            }
-            WorldSyncEvent::ServerRespawn(respawn) => {
-                // The server sends a respawn to everyone in the player's bucket: only ours moves
-                // us. Taking every one teleported all players to the harbor when one respawned.
-                if !server_respawn_is_ours(rt.transport.local_player_id(), &respawn) {
-                    continue;
-                }
-                if is_valid_world_pos(respawn.pos) {
-                    crate::diag_log::log(
-                        "server_respawn_queued",
-                        &format!(
-                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2} hp={:.1}",
-                            respawn.pos[0],
-                            respawn.pos[1],
-                            respawn.pos[2],
-                            respawn.heading,
-                            respawn.health
-                        ),
-                    );
-                    rt.pending_respawn = Some(respawn);
-                }
             }
             WorldSyncEvent::WorldEnvState(env) => {
                 if rt.config.switches.server_controls_time_weather {
@@ -5382,6 +5451,7 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready
         && !in_creator
         && !rt.local_downed
+        && rt.pending_respawn.is_none()
         && rt.death_loop_fix.is_none()
         && rt.local_swap_health_until.is_none_or(|until| now >= until)
         && rt.transport.status() == ConnectionStatus::Connected
@@ -5999,40 +6069,43 @@ fn run_script_tick_inner(paused: bool) {
             // Clear downed/ragdoll state and restore authoritative health on respawn or in-place medic revive.
             // A downed ped's ragdoll pulls an earlier teleport back to where it fell, so a respawn
             // out of the downed state always places the ped again once it is up.
-            let was_downed = rt.local_downed;
-            rt.local_downed = false;
-            rt.local_health = if respawn.health.is_finite() {
-                respawn.health.clamp(1.0, 200.0)
-            } else {
-                100.0
-            };
-            unsafe {
-                let _ = engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, false);
-                // A downed ped is held in a ragdoll (or is engine-dead): end that and get it up
-                // the engine's way, as a plain health write leaves it lying on the floor.
-                if rt.downed_frozen_ped != 0
-                    || engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
-                {
-                    let revived = crate::world_sync::engine_revive_ped(
+            let was_downed = rt.begin_respawn(&respawn);
+            // A newer death keeps its hold. Never revive that body while the engine is
+            // processing death. The regular downed path applies its health on the next tick.
+            if !rt.local_downed {
+                unsafe {
+                    let _ =
+                        engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, false);
+                    // A downed ped is held in a ragdoll (or is engine-dead): end that and get it up
+                    // the engine's way, as a plain health write leaves it lying on the floor.
+                    if rt.downed_frozen_ped != 0
+                        || engine_is_ped_dead_or_fatal(
+                            title.base,
+                            &title.combat_veh_sync,
+                            local_ped,
+                        )
+                    {
+                        let revived = crate::world_sync::engine_revive_ped(
+                            title.base,
+                            &title.extended_sync,
+                            &title.combat_veh_sync,
+                            local_ped,
+                        );
+                        crate::diag_log::log("local_engine_revive", &format!("ok={revived}"));
+                    }
+                    let _ = engine_set_ped_health(
                         title.base,
-                        &title.extended_sync,
                         &title.combat_veh_sync,
                         local_ped,
+                        rt.local_health,
+                        false,
                     );
-                    crate::diag_log::log("local_engine_revive", &format!("ok={revived}"));
                 }
-                let _ = engine_set_ped_health(
-                    title.base,
-                    &title.combat_veh_sync,
-                    local_ped,
-                    rt.local_health,
-                    false,
-                );
+                rt.health_ref = Some(crate::world_sync::HealthRef::new(
+                    rt.local_health.min(SERVER_FULL_HEALTH),
+                    now,
+                ));
             }
-            rt.health_ref = Some(crate::world_sync::HealthRef::new(
-                rt.local_health.min(SERVER_FULL_HEALTH),
-                now,
-            ));
             // Skip teleport when already within 0.5 m (in-place medic `RevivePlayer`).
             let need_tp = was_downed
                 || local_state.as_ref().is_none_or(|lp| {
@@ -6072,7 +6145,13 @@ fn run_script_tick_inner(paused: bool) {
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
             }
             rt.reset_foot_motion();
-            rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
+            if rt.local_downed {
+                if ok && rt.downed_anchor.is_some() {
+                    rt.downed_anchor = Some((respawn.pos, respawn.heading));
+                }
+            } else {
+                rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
+            }
             crate::diag_log::log(
                 "server_respawn_exec",
                 &format!(
@@ -9449,6 +9528,208 @@ mod tests {
             ped_model: 3,
         });
         rt
+    }
+
+    #[test]
+    fn life_order_script_and_native_spawns_follow_delivery_order() {
+        let join = americasm_scripting::encode_script_args(&[ScriptValue::Map(
+            [
+                ("x".into(), ScriptValue::Float(5.)),
+                ("y".into(), ScriptValue::Float(7.)),
+                ("z".into(), ScriptValue::Float(30.)),
+                ("heading".into(), ScriptValue::Float(1.)),
+                ("reason".into(), ScriptValue::Str("join".into())),
+            ]
+            .into(),
+        )])
+        .unwrap();
+        let mut rt = pending_hospital_arrival();
+        let hospital = rt.pending_respawn.take().unwrap();
+        let me = Some(hospital.player_id);
+        rt.pending_force_teleport = None;
+        rt.queue_life_event(me, LifeEvent::Respawn(hospital.clone()));
+        rt.queue_life_event(me, LifeEvent::ScriptSpawn(join));
+        assert_eq!(rt.server_join_spawn, Some(([5., 7., 30.], 1.)));
+        assert_eq!(rt.pending_respawn.as_ref().unwrap().pos, [5., 7., 30.]);
+        rt.queue_life_event(me, LifeEvent::Respawn(hospital.clone()));
+        rt.queue_life_event(me, LifeEvent::ScriptSpawn(Vec::new()));
+        assert_eq!(rt.pending_respawn, Some(hospital));
+        assert_eq!(rt.server_join_spawn, Some(([5., 7., 30.], 1.)));
+    }
+
+    #[test]
+    fn life_order_new_body_and_disconnect_do_not_inherit_the_wrong_life() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        let me = Some(revive.player_id);
+        let died = LifeEvent::Death(PlayerDied {
+            player_id: revive.player_id,
+            killer_id: None,
+            weapon_hash: 0,
+            pos: revive.pos,
+        });
+        rt.queue_life_event(me, died.clone());
+        rt.on_local_ped_recreated();
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        assert!(!rt.prepare_downed_update());
+        assert!(rt.pending_force_teleport.is_none());
+        let spawn = rt.pending_respawn.take().unwrap();
+        assert!(rt.begin_respawn(&spawn));
+        assert!(!rt.local_downed);
+        assert!(rt.pending_local_health.is_none());
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        rt.queue_life_event(me, died);
+        rt.on_local_ped_recreated();
+        assert!(rt.downed_after_respawn);
+        rt.end_session_state();
+        assert!(!rt.local_downed && !rt.downed_after_respawn);
+        assert!(rt.pending_respawn.is_none() && rt.pending_local_health.is_none());
+        rt.queue_life_event(me, LifeEvent::Respawn(revive));
+        let next = rt.pending_respawn.take().unwrap();
+        assert!(!rt.begin_respawn(&next));
+        assert!(!rt.local_downed);
+    }
+
+    #[test]
+    fn life_order_peer_events_leave_the_drivers_correction_alone() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let me = Some(PlayerId(1));
+        let driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let correction = ForceTeleport {
+            pos: [1., 2., 30.],
+            heading: 1.,
+            reason: "correction".into(),
+        };
+        rt.queue_life_event(me, LifeEvent::Teleport(correction.clone()));
+        for peer in [PlayerId(2), PlayerId(3)] {
+            rt.queue_life_event(
+                me,
+                LifeEvent::Death(PlayerDied {
+                    player_id: peer,
+                    killer_id: None,
+                    weapon_hash: 0,
+                    pos: [3., 4., 30.],
+                }),
+            );
+            rt.queue_life_event(
+                me,
+                LifeEvent::Respawn(ServerRespawn {
+                    player_id: peer,
+                    pos: [8., 9., 30.],
+                    heading: 2.,
+                    health: 50.,
+                    ped_model: 0,
+                }),
+            );
+        }
+        assert_eq!(rt.local_health, 100.);
+        assert!(!rt.local_downed);
+        assert!(rt.pending_respawn.is_none() && rt.pending_local_health.is_none());
+        assert_eq!(rt.pending_force_teleport.as_ref(), Some(&correction));
+        assert_eq!(
+            rt.correction_vehicle(Some(0x5080), Some(&driver), Some(NetEntityId(19))),
+            Some(0x5080)
+        );
+    }
+
+    #[test]
+    fn life_order_later_move_updates_both_stages_of_body_recovery() {
+        let at = Instant::now();
+        let mut rt = AsiRuntime::new();
+        let move_to = ForceTeleport {
+            pos: [2., 9., 33.],
+            heading: 2.,
+            reason: "script".into(),
+        };
+        for recreating in [false, true] {
+            let prior = Some((at, [1., 2., 30.], 0.));
+            if recreating {
+                rt.death_loop_fix = prior;
+            } else {
+                rt.last_respawn_exec = prior;
+            }
+            rt.queue_life_event(Some(PlayerId(3)), LifeEvent::Teleport(move_to.clone()));
+            let target = if recreating {
+                rt.death_loop_fix.take()
+            } else {
+                rt.last_respawn_exec.take()
+            };
+            assert_eq!(target, Some((at, move_to.pos, move_to.heading)));
+        }
+    }
+
+    #[test]
+    fn life_order_damage_after_revive_replaces_only_the_health() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        let me = Some(revive.player_id);
+        let hit = americasm_proto::DamageAck {
+            shot_seq: 5,
+            shooter_id: PlayerId(4),
+            victim_id: revive.player_id,
+            weapon_hash: 0,
+            accepted: true,
+            damage: 25.,
+            remaining_health: 75.,
+            lethal: false,
+            hit_pos: revive.pos,
+        };
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        rt.queue_life_event(me, LifeEvent::Damage(hit));
+        rt.prepare_downed_update();
+        let spawn = rt.pending_respawn.take().unwrap();
+        assert_eq!(spawn.pos, revive.pos);
+        rt.begin_respawn(&spawn);
+        assert!(!rt.local_downed);
+        assert_eq!(rt.local_health, 75.);
+    }
+
+    #[test]
+    fn life_order_revive_then_move_uses_only_the_new_destination() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        let mut station = rt.pending_force_teleport.take().unwrap();
+        station.pos[1] += 50.;
+        station.heading = 2.;
+        let me = Some(revive.player_id);
+        rt.queue_life_event(me, LifeEvent::Respawn(revive));
+        rt.queue_life_event(me, LifeEvent::Teleport(station.clone()));
+        assert!(!rt.prepare_downed_update());
+        let spawn = rt.pending_respawn.take().unwrap();
+        assert_eq!((spawn.pos, spawn.heading), (station.pos, station.heading));
+        assert!(rt.pending_force_teleport.is_none(), "must not move the car");
+        assert!(rt.begin_respawn(&spawn));
+        assert!(!rt.local_downed);
+        assert_eq!(rt.local_health, 100.);
+    }
+
+    #[test]
+    fn life_order_revive_then_death_keeps_the_new_downed_state() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        rt.pending_force_teleport = None;
+        let me = Some(revive.player_id);
+        let died = PlayerDied {
+            player_id: revive.player_id,
+            killer_id: None,
+            weapon_hash: 0,
+            pos: revive.pos,
+        };
+        rt.queue_life_event(me, LifeEvent::Respawn(revive));
+        rt.queue_life_event(me, LifeEvent::Death(died));
+        rt.prepare_downed_update();
+        let spawn = rt.pending_respawn.take().unwrap();
+        rt.begin_respawn(&spawn);
+        assert!(rt.local_downed);
+        assert_eq!(rt.local_health, 0.);
+        assert_eq!(rt.pending_local_health, Some((0., true)));
     }
 
     #[test]
