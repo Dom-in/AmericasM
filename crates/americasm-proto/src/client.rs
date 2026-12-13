@@ -191,6 +191,7 @@ const HISTORY_MS: u64 = 500;
 #[derive(Clone, Debug, PartialEq)]
 struct VehicleReceipt {
     stamp: VehicleStamp,
+    published_ms: Option<u64>,
     received: Instant,
     consumed: bool,
     earlier: Vec<VehicleMotion>,
@@ -200,6 +201,7 @@ impl VehicleReceipt {
     fn new(stamp: VehicleStamp, received: Instant) -> Self {
         Self {
             stamp,
+            published_ms: None,
             received,
             consumed: false,
             earlier: Vec::new(),
@@ -230,6 +232,9 @@ impl VehicleReceipt {
                 self.earlier
                     .push(VehicleMotion::from_state(self.stamp, prev));
             }
+        }
+        if self.stamp.tick != stamp.tick {
+            self.published_ms = None;
         }
         self.stamp = stamp;
         self.received = now;
@@ -1667,7 +1672,10 @@ impl ClientTransport {
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
             self.vehicles.retain(|net_id, _| {
-                let keep = last_seen.get(net_id).is_some_and(|receipt| {
+                let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
+                    // The latest-state view must not report a fresh sample just
+                    // because a matching rider arrived on a subsequent poll.
+                    receipt.published_ms.get_or_insert(receipt.stamp.server_ms);
                     now.saturating_duration_since(receipt.received) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
@@ -2769,11 +2777,13 @@ impl ClientTransport {
         &self.render_clock
     }
 
-    /// Server time (ms) of the snapshot the latest state of vehicle `id` came from.
+    /// Playback time in ms when poll first published this car update.
+    /// Stable for that tick. Interpolators can refine an undisplayed pose
+    /// through [`Self::drain_vehicle_motion`].
     pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
         self.vehicle_last_seen
             .get(&id)
-            .map(|last| last.stamp.server_ms)
+            .map(|last| last.published_ms.unwrap_or(last.stamp.server_ms))
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
@@ -3381,6 +3391,30 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(collect_motion(&mut c), [(5060, [53., 0., 0.])]);
+    }
+
+    #[test]
+    fn vehicle_time_refinement_does_not_publish_a_second_stopped_car_on_a_later_poll() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        c.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_car(101, 1.), now, 4040, &mut Vec::new());
+        let _ = c.poll();
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        c.handle_packet(timed_rider(101, 4070), now, 4070, &mut Vec::new());
+        let _ = c.poll();
+        // An observer of the published latest state must see no new pose.
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        // Playback can still retime a sample it has not displayed.
+        assert_eq!(collect_motion(&mut c), [(4070, [1., 0., 0.])]);
+        c.handle_packet(timed_car(102, 1.2), now, 4080, &mut Vec::new());
+        c.handle_packet(timed_rider(102, 4080), now, 4080, &mut Vec::new());
+        let _ = c.poll();
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4080));
     }
 
     #[test]
