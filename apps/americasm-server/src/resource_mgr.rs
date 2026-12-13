@@ -171,10 +171,30 @@ impl ResourceManager {
     }
 
     fn dispatch_event_all(&mut self, ev: &ScriptEvent) -> Result<(), ScriptError> {
-        let mut first_err: Option<ScriptError> = None;
-        if let Err(e) = self.runtime.dispatch_event(ev, &self.host) {
-            first_err = Some(e);
-        }
+        self.dispatch_event_for_group(ev, None)
+    }
+
+    fn dispatch_event_for_group(
+        &mut self,
+        ev: &ScriptEvent,
+        starting: Option<&[String]>,
+    ) -> Result<(), ScriptError> {
+        // Existing observers still receive lifecycle events, but their errors must neither
+        // veto the new group nor hide an initialization error in another Lua VM.
+        let relevant = |err: &ScriptError| match err {
+            ScriptError::Runtime { resource, .. }
+            | ScriptError::WatchdogTimeout { resource, .. } => {
+                starting.is_none_or(|names| names.contains(resource))
+            }
+            _ => true,
+        };
+        let mut first_err = match self
+            .runtime
+            .dispatch_event_cancellable_detailed(ev, &self.host)
+        {
+            Ok((_, errors)) => errors.into_iter().find(relevant),
+            Err(err) => Some(err),
+        };
 
         {
             let lua_rt = &mut self.runtime;
@@ -208,6 +228,7 @@ impl ResourceManager {
                 .js_runtime
                 .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
                 && first_err.is_none()
+                && relevant(&e)
             {
                 first_err = Some(e);
             }
@@ -245,6 +266,7 @@ impl ResourceManager {
                 self.wasm_runtime
                     .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
                 && first_err.is_none()
+                && relevant(&e)
             {
                 first_err = Some(e);
             }
@@ -458,13 +480,8 @@ impl ResourceManager {
         self.signed_version_floor_path = Some(path);
     }
 
-    /// Refuses a signed bundle older than the highest version already started under signing,
-    /// then raises the floor (audit sig-03).
-    fn check_and_raise_version_floor(
-        &mut self,
-        name: &str,
-        version: &str,
-    ) -> Result<(), ScriptError> {
+    /// Validate without advancing the floor for a group that may still fail to start.
+    fn check_version_floor(&self, name: &str, version: &str) -> Result<(), ScriptError> {
         if !self.require_signed_resources {
             return Ok(());
         }
@@ -481,6 +498,16 @@ impl ResourceManager {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn raise_version_floor(&mut self, name: &str, version: &str) {
+        if !self.require_signed_resources {
+            return;
+        }
+        let Ok(v) = Semver::parse(version) else {
+            return;
+        };
         if self.signed_version_floor.get(name) != Some(&v) {
             self.signed_version_floor.insert(name.to_owned(), v);
             if let Some(path) = &self.signed_version_floor_path {
@@ -492,7 +519,6 @@ impl ResourceManager {
                 let _ = std::fs::write(path, text);
             }
         }
-        Ok(())
     }
 
     pub fn catalog(&self) -> &ResourceCatalog {
@@ -643,46 +669,63 @@ impl ResourceManager {
         self.catalog.refresh()
     }
 
-    /// Starts `name` and any missing dependencies in topological order.
+    fn rollback_started_group(&mut self, started_names: &[String]) {
+        for name in started_names.iter().rev() {
+            if let Err(err) = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.clone())],
+            }) {
+                tracing::warn!(resource = %name, %err, "resource rollback stop hook failed");
+            }
+            self.unload_from_runtime(name);
+        }
+    }
+
+    /// Starts missing dependencies in topological order, publishing only a successful group.
     pub fn start(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
         if !self.catalog.discovered().contains_key(name) {
             let _ = self.catalog.refresh();
         }
-        let bundles = self.catalog.start_with_deps(name)?;
-        let mut started_names = Vec::with_capacity(bundles.len());
-        for bundle in bundles {
+        let staged = self.catalog.stage_start_with_deps(name)?;
+        for bundle in staged.bundles() {
+            let rname = bundle.name();
+            self.check_db_namespace_unique(rname)?;
+            self.verify_bundle_signature(bundle, rname)?;
+            self.check_version_floor(rname, &bundle.manifest.resource.version)?;
+            detect_resource_runtime(bundle)?;
+        }
+
+        let mut started_names = Vec::with_capacity(staged.bundles().len());
+        for bundle in staged.bundles() {
             let rname = bundle.name().to_owned();
-            if let Err(err) = self.check_db_namespace_unique(&rname) {
-                self.catalog.stop(&rname);
-                return Err(err);
-            }
-            if let Err(err) = self.verify_bundle_signature(&bundle, &rname) {
-                self.catalog.stop(&rname);
-                return Err(err);
-            }
-            if let Err(err) =
-                self.check_and_raise_version_floor(&rname, &bundle.manifest.resource.version)
-            {
-                self.catalog.stop(&rname);
-                return Err(err);
-            }
             self.host.register_resource_capabilities(
                 &rname,
                 bundle.manifest.resource.api_version,
                 bundle.manifest.capabilities,
             );
-            if let Err(err) = self.load_into_runtime(&bundle) {
-                let _ = self.host.dispose_resource(&rname);
-                self.catalog.stop(&rname);
+            if let Err(err) = self.load_into_runtime(bundle) {
+                self.unload_from_runtime(&rname);
+                self.rollback_started_group(&started_names);
                 return Err(err);
             }
-            let _ = self.dispatch_event_all(&ScriptEvent {
-                name: "onResourceStart".to_owned(),
-                source: None,
-                args: vec![ScriptValue::Str(rname.clone())],
-            });
-            started_names.push(rname);
+            started_names.push(rname.clone());
+            if let Err(err) = self.dispatch_event_for_group(
+                &ScriptEvent {
+                    name: "onResourceStart".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(rname)],
+                },
+                Some(&started_names),
+            ) {
+                self.rollback_started_group(&started_names);
+                return Err(err);
+            }
         }
+        for bundle in staged.bundles() {
+            self.raise_version_floor(bundle.name(), &bundle.manifest.resource.version);
+        }
+        self.catalog.commit_started_bundles(staged);
         Ok(started_names)
     }
 
@@ -733,12 +776,11 @@ impl ResourceManager {
             self.catalog.stop(name);
             return Err(err);
         }
-        if let Err(err) =
-            self.check_and_raise_version_floor(name, &bundle.manifest.resource.version)
-        {
+        if let Err(err) = self.check_version_floor(name, &bundle.manifest.resource.version) {
             self.catalog.stop(name);
             return Err(err);
         }
+        self.raise_version_floor(name, &bundle.manifest.resource.version);
         self.host.register_resource_capabilities(
             name,
             bundle.manifest.resource.api_version,
@@ -1138,6 +1180,299 @@ mod tests {
         .unwrap();
         std::fs::write(res.join("server/main.lua"), "print('legit')\n").unwrap();
         dir
+    }
+
+    fn write_test_resource(
+        root: &Path,
+        name: &str,
+        deps: &[&str],
+        server_lua: &str,
+        client_lua: Option<&str>,
+    ) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        let mut toml = format!("[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\n");
+        if !deps.is_empty() {
+            let dep_list: Vec<String> = deps.iter().map(|d| format!("\"{d} >=1.0.0\"")).collect();
+            toml.push_str(&format!("dependencies = [{}]\n", dep_list.join(", ")));
+        }
+        toml.push_str("\n[scripts]\nserver = [\"server/main.lua\"]\n");
+        if let Some(clua) = client_lua {
+            std::fs::create_dir_all(dir.join("client")).unwrap();
+            std::fs::write(dir.join("client/main.lua"), clua).unwrap();
+            toml.push_str("client = [\"client/main.lua\"]\n");
+        }
+        std::fs::write(dir.join("resource.toml"), toml).unwrap();
+        std::fs::write(dir.join("server/main.lua"), server_lua).unwrap();
+        dir
+    }
+
+    #[test]
+    fn r01_failed_dependency_rolls_back_only_new_resources_and_assets() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r01_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        write_test_resource(
+            &root,
+            "unrelated",
+            &[],
+            "exports('ping', function() return 'unrelated-ok' end)\n",
+            Some("print('unrelated client')\n"),
+        );
+        write_test_resource(
+            &root,
+            "res_c",
+            &[],
+            r#"
+exports('c_ready', function() return 'c-up' end)
+RegisterServerCallback('c:ping', function(src) return 'c-cb' end)
+AddEventHandler('onResourceStop', function(res)
+    if res == 'res_c' then
+        print('RES_C_CLEANUP_RAN')
+    end
+end)
+"#,
+            Some("print('res_c client')\n"),
+        );
+        write_test_resource(
+            &root,
+            "res_b",
+            &["res_c"],
+            "error('res_b init boom')\n",
+            Some("print('res_b client')\n"),
+        );
+        write_test_resource(
+            &root,
+            "res_a",
+            &["res_b"],
+            "exports('a_ready', function() return 'a-up' end)\n",
+            Some("print('res_a client')\n"),
+        );
+
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let (count, errs) = mgr.refresh();
+        assert_eq!(count, 4);
+        assert!(errs.is_empty());
+
+        let unrelated_hash = mgr.catalog().discovered()["unrelated"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+        let a_hash = mgr.catalog().discovered()["res_a"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+        let b_hash = mgr.catalog().discovered()["res_b"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+        let c_hash = mgr.catalog().discovered()["res_c"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+
+        mgr.start("unrelated").expect("unrelated must start");
+        let _ = mgr.drain_flush();
+
+        let staged = mgr.catalog().stage_start_with_deps("res_a").unwrap();
+        let names: Vec<_> = staged.bundles().iter().map(ResourceBundle::name).collect();
+        assert_eq!(names, ["res_c", "res_b", "res_a"]);
+        assert_eq!(mgr.catalog().running().len(), 1);
+        for hash in [&a_hash, &b_hash, &c_hash] {
+            assert!(mgr.catalog().lookup_client_asset_by_hash(hash).is_none());
+        }
+
+        let err = mgr
+            .start("res_a")
+            .expect_err("starting A->B->C must fail when B init fails");
+        assert!(err.to_string().contains("res_b init boom"), "got {err}");
+
+        // 1. Catalog running state: no advertised-but-unstarted A, no B, and newly-started C rolled back.
+        assert!(
+            !mgr.catalog().is_running("res_a"),
+            "unstarted dependent res_a must NOT be marked running"
+        );
+        assert!(
+            !mgr.catalog().is_running("res_b"),
+            "failed dependency res_b must NOT be marked running"
+        );
+        assert!(
+            !mgr.catalog().is_running("res_c"),
+            "newly-started dependency res_c must be rolled back"
+        );
+        assert!(
+            mgr.catalog().is_running("unrelated"),
+            "preexisting unrelated resource must remain running"
+        );
+
+        // 2. Asset index & client manifest must NOT expose A, B, or rolled-back C, while keeping unrelated.
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&a_hash).is_none());
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&b_hash).is_none());
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&c_hash).is_none());
+        assert!(
+            mgr.catalog()
+                .lookup_client_asset_by_hash(&unrelated_hash)
+                .is_some()
+        );
+        let manifest_json = mgr.catalog().active_client_manifest_json();
+        assert!(!manifest_json.contains("\"res_a\""));
+        assert!(!manifest_json.contains("\"res_b\""));
+        assert!(!manifest_json.contains("\"res_c\""));
+        assert!(manifest_json.contains("\"unrelated\""));
+
+        // 3. Runtime / exports / callbacks: res_c must be unloaded; unrelated still works.
+        assert!(mgr.call_export("res_c", "c_ready", vec![]).is_err());
+        assert!(mgr.call_export("res_a", "a_ready", vec![]).is_err());
+        let (cb_ok, _) = mgr
+            .dispatch_server_callback(PlayerId(1), 1, "c:ping", vec![])
+            .unwrap();
+        assert!(
+            !cb_ok,
+            "rolled-back res_c callback must not remain registered"
+        );
+        assert_eq!(
+            mgr.call_export("unrelated", "ping", vec![]).unwrap(),
+            ScriptValue::Str("unrelated-ok".to_owned())
+        );
+
+        // 4. Cleanup handler for newly-started res_c ran during rollback.
+        let flush = mgr.drain_flush();
+        assert!(
+            flush
+                .logs
+                .iter()
+                .any(|(_, msg)| msg.contains("RES_C_CLEANUP_RAN")),
+            "expected res_c onResourceStop cleanup handler to run on rollback, logs={:?}",
+            flush.logs
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn r01_preexisting_dependency_survives_rollback_and_start_hook_failure_rolls_back() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r01_preexisting_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        write_test_resource(
+            &root,
+            "base_c",
+            &[],
+            r#"
+exports('alive', function() return 'base-ok' end)
+AddEventHandler('onResourceStart', function(res)
+    if res ~= 'base_c' then error('unrelated observer failed') end
+end)
+"#,
+            Some("print('base_c')\n"),
+        );
+        write_test_resource(
+            &root,
+            "mid_b",
+            &["base_c"],
+            r#"
+exports('mid', function() return 'mid-up' end)
+AddEventHandler('onResourceStart', function(res)
+    if res == 'mid_b' then
+        error('mid_b start hook failed')
+    end
+end)
+"#,
+            Some("print('mid_b')\n"),
+        );
+        write_test_resource(
+            &root,
+            "top_a",
+            &["mid_b"],
+            "exports('top', function() return 'top-up' end)\n",
+            Some("print('top_a')\n"),
+        );
+
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        mgr.start("base_c").expect("base_c starts first");
+
+        let err = mgr
+            .start("top_a")
+            .expect_err("mid_b onResourceStart failure must fail top_a start");
+        assert!(
+            err.to_string().contains("mid_b start hook failed"),
+            "got {err}"
+        );
+
+        // Preexisting base_c MUST stay running, while mid_b and top_a are rolled back / never started.
+        assert!(mgr.catalog().is_running("base_c"));
+        assert!(!mgr.catalog().is_running("mid_b"));
+        assert!(!mgr.catalog().is_running("top_a"));
+        assert_eq!(
+            mgr.call_export("base_c", "alive", vec![]).unwrap(),
+            ScriptValue::Str("base-ok".to_owned())
+        );
+        assert!(mgr.call_export("mid_b", "mid", vec![]).is_err());
+
+        // A preexisting listener cannot block a subsequent valid start.
+        std::fs::write(root.join("mid_b/server/main.lua"), "print('ready')").unwrap();
+        assert!(mgr.refresh().1.is_empty());
+        assert_eq!(mgr.start("top_a").unwrap(), ["mid_b", "top_a"]);
+        assert!(mgr.catalog().is_running("base_c"));
+        assert!(mgr.catalog().is_running("mid_b"));
+        assert!(mgr.catalog().is_running("top_a"));
+        assert!(mgr.ensure("top_a").unwrap().is_empty());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn r01_uses_running_dependency_version_even_after_refresh() {
+        let root = make_temp_bundle_root("running_version");
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.start("signed_demo").unwrap();
+        let dep = root.join("signed_demo/resource.toml");
+        let previous = std::fs::read_to_string(&dep).unwrap();
+        std::fs::write(dep, previous.replace("1.0.0", "2.0.0")).unwrap();
+        let app = write_test_resource(&root, "app", &["signed_demo"], "", None);
+        let manifest = app.join("resource.toml");
+        let previous = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(manifest, previous.replace(">=1.0.0", ">=2.0.0")).unwrap();
+        assert!(mgr.refresh().1.is_empty());
+        assert!(matches!(
+            mgr.start("app"),
+            Err(ScriptError::Resource(
+                ResourceError::IncompatibleDependencyVersion { .. }
+            ))
+        ));
+        assert_eq!(mgr.catalog().running().len(), 1);
+        assert!(mgr.resource_runtime_kind("signed_demo").is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r01_failed_signed_group_does_not_raise_version_floor() {
+        let root = make_temp_bundle_root("failed_floor");
+        let failed = write_test_resource(&root, "app", &["signed_demo"], "error('boom')", None);
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        sign_resource_bundle(&root.join("signed_demo"), "1.0.0", &signer).unwrap();
+        sign_resource_bundle(&failed, "1.0.0", &signer).unwrap();
+        let floor = root.join("floor.txt");
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, &[pubkey]);
+        mgr.set_signed_version_floor_file(floor.clone());
+        assert!(mgr.start("app").unwrap_err().to_string().contains("boom"));
+        assert!(mgr.signed_version_floor.is_empty());
+        assert!(!floor.exists());
+        assert!(mgr.catalog().running().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

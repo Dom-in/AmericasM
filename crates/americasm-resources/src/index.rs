@@ -468,6 +468,15 @@ impl ManifestDiff {
     }
 }
 
+/// A dependency-ordered group with resolved imports. Only the catalog constructs it.
+pub struct StagedStart(Vec<ResourceBundle>);
+
+impl StagedStart {
+    pub fn bundles(&self) -> &[ResourceBundle] {
+        &self.0
+    }
+}
+
 /// Scans a `resources/` directory, maintains discovered manifests, active running bundles,
 /// and a strict BLAKE3 hash -> confined disk path lookup table for client asset serving.
 pub struct ResourceCatalog {
@@ -708,14 +717,21 @@ impl ResourceCatalog {
         bundle.resolve_imports_from(&self.discovered)
     }
 
-    /// Marks `name` (and its dependencies in topological order) as running, resolving static
-    /// `@<dep>/<path>` imports strictly against already-loaded dependencies, and returning the
-    /// bundles newly transitioned into the running state.
-    pub fn start_with_deps(&mut self, name: &str) -> Result<Vec<ResourceBundle>, ResourceError> {
-        let order = self.resolve_order(&[name.to_owned()])?;
-        let mut started: Vec<ResourceBundle> = Vec::new();
+    /// Resolve dependencies without changing the running set or client asset index.
+    pub fn stage_start_with_deps(&self, name: &str) -> Result<StagedStart, ResourceError> {
+        // A refresh can discover a different version than the VM still serving imports.
+        let manifests = self
+            .discovered
+            .iter()
+            .chain(&self.running)
+            .map(|(key, bundle)| (key.clone(), bundle.manifest.clone()))
+            .collect();
+        let order = resolve_start_order(&manifests, &[name.to_owned()])?;
+        let mut available = BTreeMap::new();
+        let mut staged = Vec::new();
         for res_name in order {
-            if self.running.contains_key(&res_name) {
+            if let Some(running) = self.running.get(&res_name) {
+                available.insert(res_name, running.clone());
                 continue;
             }
             let mut bundle = self
@@ -723,18 +739,30 @@ impl ResourceCatalog {
                 .get(&res_name)
                 .cloned()
                 .ok_or_else(|| ResourceError::MissingResource(res_name.clone()))?;
-            if let Err(err) = bundle.resolve_imports_from(&self.running) {
-                // Roll back anything started earlier in this batch on failure.
-                for prev in &started {
-                    self.running.remove(prev.name());
-                }
-                self.rebuild_asset_index();
-                return Err(err);
-            }
-            self.running.insert(res_name, bundle.clone());
-            started.push(bundle);
+            bundle.resolve_imports_from(&available)?;
+            available.insert(res_name, bundle.clone());
+            staged.push(bundle);
+        }
+        Ok(StagedStart(staged))
+    }
+
+    /// Publish once all VMs have started. The caller must keep this catalog unchanged between
+    /// staging and commit.
+    pub fn commit_started_bundles(&mut self, staged: StagedStart) {
+        if staged.0.is_empty() {
+            return;
+        }
+        for bundle in staged.0 {
+            self.running.insert(bundle.name().to_owned(), bundle);
         }
         self.rebuild_asset_index();
+    }
+
+    /// Publish the dependency group immediately for callers without a VM initialization phase.
+    pub fn start_with_deps(&mut self, name: &str) -> Result<Vec<ResourceBundle>, ResourceError> {
+        let staged = self.stage_start_with_deps(name)?;
+        let started = staged.0.clone();
+        self.commit_started_bundles(staged);
         Ok(started)
     }
 
