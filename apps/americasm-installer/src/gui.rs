@@ -25,20 +25,19 @@ use americasm_installer::hub::{
 };
 use americasm_installer::{
     AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry,
-    HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
-    WizardMode, WizardOutcome, WizardPage, WizardState,
+    HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
+    SignedInstallState, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
     auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
     build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
     export_redacted_crash_bundle, filter_hub_servers, friendly_error,
-    guard_installer_mp_write_path, inspect_install, is_portable_mode_enabled,
-    known_servers_path_for_target, launch_watch, load_hub_servers, load_saved_install_path,
-    perform_signed_github_update_with_progress, player_id_key_path,
-    prepare_isolated_launch_dirs_with_appdata, program,
-    read_appdata_launcher_config, read_installed_version, read_launcher_config, read_player_id,
-    record_hub_recent_connection, refresh_keeps_shortcut, resolve_active_appdata_for_target,
-    resolve_release_pubkey, restore_player_id, sanitize_direct_connect_addr, save_install_path,
-    set_hub_server_favorite, shortcut_belongs_to, uninstall, write_appdata_launcher_config,
-    write_launcher_config,
+    guard_installer_mp_write_path, inspect_install, inspect_signed_install_state,
+    is_portable_mode_enabled, known_servers_path_for_target, launch_watch, load_hub_servers,
+    load_saved_install_path, perform_signed_github_update_with_progress, player_id_key_path,
+    prepare_isolated_launch_dirs_with_appdata, program, read_appdata_launcher_config,
+    read_launcher_config, read_player_id, record_hub_recent_connection, refresh_keeps_shortcut,
+    resolve_active_appdata_for_target, resolve_release_pubkey, restore_player_id,
+    sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite, shortcut_belongs_to,
+    uninstall, write_appdata_launcher_config, write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -1630,32 +1629,36 @@ impl WizardWindowState {
                         .filter(|spec| create_windows_shortcut(spec).is_ok())
                         .count();
 
-                    let (version, blake3_short, already_up_to_date) = match maybe_report {
+                    let outcome = match maybe_report {
                         Some(rep) => {
                             let short = rep.asi_blake3_hex.chars().take(16).collect();
-                            (rep.installed_version, short, false)
+                            send(WizardWorkerEvent::Progress(
+                                100,
+                                format!("AmericasM {} is ready.", rep.installed_version),
+                            ));
+                            WizardOutcome::Installed {
+                                version: rep.installed_version,
+                                blake3_short: short,
+                                already_up_to_date: false,
+                                shortcuts_created: created,
+                            }
                         }
                         None => {
-                            let ver = read_installed_version(&target_dir);
-                            let short = inspect_install(&target_dir, None)
-                                .ok()
-                                .and_then(|s| s.blake3_hex)
-                                .map(|h| h.chars().take(16).collect())
-                                .unwrap_or_else(|| "verified".to_owned());
-                            (ver, short, true)
+                            let outcome = resolve_wizard_up_to_date_outcome(
+                                &target_dir,
+                                &pubkey,
+                                created,
+                            );
+                            if let WizardOutcome::Installed { ref version, .. } = outcome {
+                                send(WizardWorkerEvent::Progress(
+                                    100,
+                                    format!("AmericasM {version} is ready."),
+                                ));
+                            }
+                            outcome
                         }
                     };
-
-                    send(WizardWorkerEvent::Progress(
-                        100,
-                        format!("AmericasM {version} is ready."),
-                    ));
-                    send(WizardWorkerEvent::Done(WizardOutcome::Installed {
-                        version,
-                        blake3_short,
-                        already_up_to_date,
-                        shortcuts_created: created,
-                    }));
+                    send(WizardWorkerEvent::Done(outcome));
                 }
                 Err(err) => {
                     send(WizardWorkerEvent::Done(WizardOutcome::Failed {
@@ -3634,28 +3637,40 @@ impl SplashState {
 
             let _ = cleanup_stale_old_files(&target_dir);
             let cfg = read_launcher_config(&target_dir).unwrap_or_default();
-            let installed = inspect_install(&target_dir, None)
-                .map(|s| s.installed)
-                .unwrap_or(false);
+            let pubkey_res = resolve_release_pubkey(pubkey_override.as_deref());
+            let signed_state = pubkey_res
+                .as_ref()
+                .ok()
+                .and_then(|pk| inspect_signed_install_state(&target_dir, pk).ok());
+            let installed_verified =
+                matches!(signed_state, Some(SignedInstallState::Current { .. }));
+            let installed_for_offline = installed_verified
+                || (americasm_installer::unverified_launch_allowed()
+                    && inspect_install(&target_dir, None)
+                        .map(|s| s.installed)
+                        .unwrap_or(false));
+            let needs_repair = matches!(signed_state, Some(SignedInstallState::Repairable { .. }));
             let mut updated = false;
-            if !installed || (check_updates && cfg.auto_update_on_launch) {
+            if !installed_for_offline || (check_updates && cfg.auto_update_on_launch) {
                 send(SplashWorkerEvent::Progress(
                     12,
-                    if installed {
+                    if installed_verified {
                         "Checking for updates..."
+                    } else if needs_repair {
+                        "Repairing installed files..."
                     } else {
                         "Downloading AmericasM..."
                     }
                     .to_owned(),
                 ));
-                let res = resolve_release_pubkey(pubkey_override.as_deref())
+                let res = pubkey_res
                     .map_err(|e| (false, format!("Invalid Ed25519 release public key: {e}")))
                     .and_then(|pubkey| {
                         perform_signed_github_update_with_progress(
                             &target_dir,
                             &pubkey,
                             None,
-                            !installed,
+                            !installed_for_offline,
                             |pct, msg| {
                                 let mapped = 12 + ((u16::from(pct) * 70) / 100) as u8;
                                 send(SplashWorkerEvent::Progress(mapped, msg.to_owned()));
@@ -3670,7 +3685,7 @@ impl SplashState {
                     });
                 updated = matches!(res, Ok(true));
                 if let Err((applying, err)) = res {
-                    if installed && !applying {
+                    if installed_for_offline && !applying {
                         // Offline or the download server is down: nothing was changed, and the
                         // installed version is checked again before it starts.
                         send(SplashWorkerEvent::Progress(
@@ -3678,7 +3693,7 @@ impl SplashState {
                             "Couldn't check for updates. Starting your installed version..."
                                 .to_owned(),
                         ));
-                    } else if installed {
+                    } else if installed_for_offline {
                         // The download was fine but installing it failed. The update undoes
                         // itself; the check before the start shows whether the installed
                         // version is whole again.
@@ -5996,3 +6011,101 @@ unsafe extern "system" fn hub_wndproc(
 #[cfg(test)]
 #[path = "hub/paint_tests.rs"]
 mod hub_paint_tests;
+
+/// Builds the wizard completion outcome when the updater reports no newer version was needed.
+/// Uses the full signed installed-state check so a missing/damaged file is never shown as
+/// "verified".
+fn resolve_wizard_up_to_date_outcome(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    shortcuts_created: usize,
+) -> WizardOutcome {
+    match inspect_signed_install_state(target_dir, expected_pubkey_hex) {
+        Ok(SignedInstallState::Current {
+            version,
+            asi_blake3_hex,
+        }) => WizardOutcome::Installed {
+            version,
+            blake3_short: asi_blake3_hex.chars().take(16).collect(),
+            already_up_to_date: true,
+            shortcuts_created,
+        },
+        Ok(SignedInstallState::Repairable { reason, .. })
+        | Ok(SignedInstallState::Unknown { reason }) => WizardOutcome::Failed {
+            message: format!(
+                "Installed AmericasM files failed verification: {reason}. Choose Repair to download a fresh copy."
+            ),
+        },
+        Err(err) => WizardOutcome::Failed {
+            message: format!("{err}"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod gui_setup_tests {
+    use super::*;
+    use americasm_installer::{
+        ASI_FILENAME, MODS_SUBDIR, SIGNATURES_TOML_FILENAME, StagedUpdatePayload,
+        apply_verified_staged_update,
+    };
+    use americasm_proto::{PlayerIdentity, encode_ed25519_pubkey_hex, sign_asi_bytes};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_gui_setup_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn f02_wizard_up_to_date_never_shows_verified_for_missing_or_damaged_asi() {
+        let target = temp_dir("f02_gui");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let asi = b"MZ-VALID-GUI-TEST-ASI";
+        let toml = b"[signatures]\nversion = \"1.5.2\"\n";
+        let payload = StagedUpdatePayload {
+            version: "1.5.2".to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: sign_asi_bytes(asi, ASI_FILENAME, "1.5.2", &signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: Some((
+                toml.to_vec(),
+                sign_asi_bytes(toml, SIGNATURES_TOML_FILENAME, "1.5.2", &signer)
+                    .unwrap()
+                    .to_json(),
+            )),
+            setup_exe: None,
+            load_proxy: None,
+        };
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        // Remove ASI while keeping valid sidecar: must fail, never return "verified".
+        std::fs::remove_file(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap();
+        let missing = resolve_wizard_up_to_date_outcome(&target, &pubkey_hex, 0);
+        assert!(
+            matches!(missing, WizardOutcome::Failed { ref message } if message.contains(ASI_FILENAME)),
+            "missing ASI must fail with artifact name, never show 'verified'; got {missing:?}"
+        );
+
+        // Corrupt ASI while keeping valid sidecar: must fail, never report Installed.
+        std::fs::write(target.join(MODS_SUBDIR).join(ASI_FILENAME), b"TAMPERED").unwrap();
+        let damaged = resolve_wizard_up_to_date_outcome(&target, &pubkey_hex, 0);
+        assert!(
+            matches!(damaged, WizardOutcome::Failed { ref message } if message.contains(ASI_FILENAME)),
+            "damaged ASI must fail with artifact name; got {damaged:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&target);
+    }
+}

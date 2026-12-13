@@ -353,6 +353,88 @@ pub fn cleanup_stale_old_files_with(
     Ok(removed)
 }
 
+/// Decision produced before downloading a GitHub release for `target_dir`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UpdatePlanAction {
+    /// Every installed artifact is cryptographically verified and already at/above the target release.
+    AlreadyCurrent {
+        version: String,
+        asi_blake3_hex: String,
+    },
+    /// A newer release is available or `force` was requested.
+    Update {
+        current_version: String,
+        target_version: String,
+    },
+    /// Existing install is missing or damaged and must be repaired even if the release version matches.
+    Repair {
+        known_version: Option<String>,
+        target_version: String,
+        reason: String,
+    },
+    /// No verified install exists in the target directory yet.
+    Install {
+        target_version: String,
+        reason: String,
+    },
+}
+
+/// Evaluates whether `target_dir` is already current for `latest_release`, or needs an update,
+/// repair, or fresh install, using the full signed install check
+/// ([`crate::inspect_signed_install_state`]).
+pub fn plan_signed_update_for_release(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    latest_release: &GitHubRelease,
+    force: bool,
+) -> Result<UpdatePlanAction, InstallerError> {
+    let install_state = crate::inspect_signed_install_state(target_dir, expected_pubkey_hex)?;
+    Ok(plan_signed_update_from_state(
+        &install_state,
+        latest_release,
+        force,
+    ))
+}
+
+fn plan_signed_update_from_state(
+    install_state: &crate::SignedInstallState,
+    latest_release: &GitHubRelease,
+    force: bool,
+) -> UpdatePlanAction {
+    match install_state {
+        crate::SignedInstallState::Current {
+            version,
+            asi_blake3_hex,
+        } => {
+            let update_available =
+                compare_semver(&latest_release.version, version) == Ordering::Greater;
+            if !force && !update_available {
+                UpdatePlanAction::AlreadyCurrent {
+                    version: version.clone(),
+                    asi_blake3_hex: asi_blake3_hex.clone(),
+                }
+            } else {
+                UpdatePlanAction::Update {
+                    current_version: version.clone(),
+                    target_version: latest_release.version.clone(),
+                }
+            }
+        }
+        crate::SignedInstallState::Repairable {
+            known_version,
+            reason,
+        } => UpdatePlanAction::Repair {
+            known_version: known_version.clone(),
+            target_version: latest_release.version.clone(),
+            reason: reason.clone(),
+        },
+        crate::SignedInstallState::Unknown { reason } => UpdatePlanAction::Install {
+            target_version: latest_release.version.clone(),
+            reason: reason.clone(),
+        },
+    }
+}
+
 /// Queries GitHub Releases (`https://api.github.com/repos/Vonsek/AmericasM/releases/latest` by
 /// default) over strict WinHTTP TLS and compares the latest tag against `current_version`.
 pub fn check_github_latest_release(
@@ -445,25 +527,41 @@ pub fn perform_signed_github_update_with_progress(
     // touched and the error is reported.
     recover_interrupted_update(target_dir)?;
     let _ = cleanup_stale_old_files(target_dir);
-    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
-        .ok_or(InstallerError::InvalidPublicKeyHex)?;
-
-    // The installed version is the newest one a signed file of this release key vouches for.
-    // Without one, an install from before the fresh start is older than every release of this
-    // line.
-    let current_version = match verified_release_floor(target_dir, &pubkey) {
-        Some(v) => v,
-        None if install_is_old_line(target_dir) => "0.0.0".to_owned(),
-        None => read_installed_version(target_dir),
+    // Inspect the actual installed binaries against the release key (not just unsigned version
+    // metadata or sidecars) so damaged or missing artifacts always trigger repair.
+    let install_state = crate::inspect_signed_install_state(target_dir, expected_pubkey_hex)?;
+    let current_version = match &install_state {
+        crate::SignedInstallState::Current { version, .. } => version.clone(),
+        crate::SignedInstallState::Repairable {
+            known_version: Some(v),
+            ..
+        } => v.clone(),
+        crate::SignedInstallState::Repairable {
+            known_version: None,
+            ..
+        }
+        | crate::SignedInstallState::Unknown { .. } => "0.0.0".to_owned(),
     };
     on_progress(18, "Checking for the latest version...");
     let check = check_github_latest_release(&current_version, api_url)?;
-    if !force && !check.update_available {
-        on_progress(
-            90,
-            &format!("Already up to date (version {}).", check.current_version),
-        );
-        return Ok(None);
+    match plan_signed_update_from_state(&install_state, &check.release, force) {
+        UpdatePlanAction::AlreadyCurrent { version, .. } => {
+            on_progress(90, &format!("Already up to date (version {version})."));
+            return Ok(None);
+        }
+        UpdatePlanAction::Repair {
+            reason,
+            target_version,
+            ..
+        } => {
+            on_progress(
+                24,
+                &format!(
+                    "Installed files need repair ({reason}); downloading version {target_version}..."
+                ),
+            );
+        }
+        UpdatePlanAction::Update { .. } | UpdatePlanAction::Install { .. } => {}
     }
 
     let found = match &check.skipped_incomplete_version {
@@ -2126,5 +2224,126 @@ impl<'a> JsonCursor<'a> {
             }
             _ => Err(InstallerError::Manifest("unexpected JSON token".to_owned())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use americasm_proto::{PlayerIdentity, encode_ed25519_pubkey_hex, sign_asi_bytes};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = STAGE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_updater_unit_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_signed_payload(signer: &PlayerIdentity, version: &str, asi: &[u8]) -> StagedUpdatePayload {
+        let toml = format!("[signatures]\nversion = \"{version}\"\n").into_bytes();
+        let asi_sig = sign_asi_bytes(asi, ASI_FILENAME, version, signer)
+            .unwrap()
+            .to_json();
+        let toml_sig = sign_asi_bytes(&toml, SIGNATURES_TOML_FILENAME, version, signer)
+            .unwrap()
+            .to_json();
+        StagedUpdatePayload {
+            version: version.to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: asi_sig,
+            signatures_toml: Some((toml, toml_sig)),
+            setup_exe: None,
+            load_proxy: None,
+        }
+    }
+
+    fn make_release(version: &str) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: format!("v{version}"),
+            version: version.to_owned(),
+            assets: vec![],
+            old_line: false,
+        }
+    }
+
+    #[test]
+    fn f02_missing_or_damaged_asi_with_valid_sidecar_offers_repair() {
+        let target = temp_dir("f02_asi");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let payload = make_signed_payload(&signer, "1.5.2", b"MZ-VALID-ASI-PAYLOAD");
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        let rel = make_release("1.5.2");
+        // Healthy install is AlreadyCurrent with real hash.
+        let healthy = plan_signed_update_for_release(&target, &pubkey_hex, &rel, false).unwrap();
+        assert!(
+            matches!(healthy, UpdatePlanAction::AlreadyCurrent { ref asi_blake3_hex, .. } if asi_blake3_hex.len() == 64),
+            "expected AlreadyCurrent with 64-char hash, got {healthy:?}"
+        );
+
+        // Corrupt ASI bytes while keeping valid current sidecar: MUST offer Repair naming americasm.asi.
+        fs::write(target.join(MODS_SUBDIR).join(ASI_FILENAME), b"CORRUPTED-ASI").unwrap();
+        let damaged = plan_signed_update_for_release(&target, &pubkey_hex, &rel, false).unwrap();
+        assert!(
+            matches!(damaged, UpdatePlanAction::Repair { ref reason, .. } if reason.contains(ASI_FILENAME)),
+            "damaged ASI must trigger Repair naming the artifact, got {damaged:?}"
+        );
+
+        // Remove ASI completely while keeping valid current sidecar: MUST offer Repair.
+        fs::remove_file(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap();
+        let missing = plan_signed_update_for_release(&target, &pubkey_hex, &rel, false).unwrap();
+        assert!(
+            matches!(missing, UpdatePlanAction::Repair { ref reason, .. } if reason.contains(ASI_FILENAME)),
+            "missing ASI must trigger Repair naming the artifact, got {missing:?}"
+        );
+
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f02_damaged_host_copy_with_valid_sidecar_offers_repair() {
+        let target = temp_dir("f02_host_copy");
+        // VODKA in `bin\vodka.exe` loads an extra host copy from `bin\mods\americasm.asi`.
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::write(target.join("bin").join("vodka.exe"), b"MZ").unwrap();
+
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let payload = make_signed_payload(&signer, "1.5.2", b"MZ-VALID-ASI-HOSTCOPY");
+        apply_verified_staged_update(&target, &payload, &pubkey_hex).unwrap();
+
+        let host_copy = target.join("bin").join(MODS_SUBDIR).join(ASI_FILENAME);
+        assert!(host_copy.is_file(), "VODKA host copy should have been installed");
+
+        // Damage the host copy while keeping mods/americasm.asi and sidecar valid.
+        fs::write(&host_copy, b"DAMAGED-HOST-COPY").unwrap();
+        let rel = make_release("1.5.2");
+        let plan = plan_signed_update_for_release(&target, &pubkey_hex, &rel, false).unwrap();
+        assert!(
+            matches!(plan, UpdatePlanAction::Repair { ref reason, .. } if reason.contains("bin")),
+            "damaged host copy must trigger Repair naming the host copy, got {plan:?}"
+        );
+
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f02_fresh_dir_is_install_not_already_current() {
+        let target = temp_dir("f02_fresh");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        let rel = make_release(env!("CARGO_PKG_VERSION"));
+        let plan = plan_signed_update_for_release(&target, &pubkey_hex, &rel, false).unwrap();
+        assert!(
+            matches!(plan, UpdatePlanAction::Install { .. }),
+            "fresh folder must return Install, not AlreadyCurrent, got {plan:?}"
+        );
+        let _ = fs::remove_dir_all(&target);
     }
 }

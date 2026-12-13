@@ -80,13 +80,14 @@ pub use updater::{
     RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, SETUP_EXE_FILENAME,
     SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME, SIGNATURES_TOML_SIG_FILENAME,
     StagedUpdatePayload, UPDATE_JOURNAL_FILENAME, UPDATE_LOCK_FILENAME, UpdateApplyReport,
-    UpdateRecovery, VERSION_FILENAME, apply_verified_staged_update, check_github_latest_release,
-    cleanup_stale_old_files, cleanup_stale_old_files_with, delta_patch_asset_name,
-    install_is_old_line, is_installer_backup, newest_complete_release, parse_github_release_json,
-    parse_github_release_list_json, perform_signed_github_update,
-    perform_signed_github_update_with_progress, read_installed_version, recover_interrupted_update,
-    release_is_complete, release_list_url_for, release_replaces_running_setup,
-    try_delta_update_asi, verified_release_floor,
+    UpdateRecovery, UpdatePlanAction, VERSION_FILENAME, apply_verified_staged_update,
+    check_github_latest_release, cleanup_stale_old_files, cleanup_stale_old_files_with,
+    delta_patch_asset_name, install_is_old_line, is_installer_backup, newest_complete_release,
+    parse_github_release_json, parse_github_release_list_json, perform_signed_github_update,
+    perform_signed_github_update_with_progress, plan_signed_update_for_release,
+    read_installed_version, recover_interrupted_update, release_is_complete,
+    release_list_url_for, release_replaces_running_setup, try_delta_update_asi,
+    verified_release_floor,
 };
 pub use winhttp::{
     GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, ParsedHttpsUrl, UPDATER_USER_AGENT,
@@ -1106,6 +1107,93 @@ pub fn verify_installed_release_with(
         })?;
     }
     Ok(version)
+}
+
+/// Cryptographically verified state of an AmericasM installation under a target directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SignedInstallState {
+    /// Every artifact the game loads (module, profile, host copies, proxy) is present and matches
+    /// a valid signature from the expected release key.
+    Current {
+        version: String,
+        asi_blake3_hex: String,
+    },
+    /// Install artifacts, signed metadata, or an unresolved update journal exist, but at least
+    /// one required installed artifact is missing, damaged, or failed signature verification.
+    Repairable {
+        known_version: Option<String>,
+        reason: String,
+    },
+    /// No AmericasM install artifacts or signed release metadata are present (fresh directory).
+    Unknown { reason: String },
+}
+
+fn has_install_artifacts_or_metadata(target_dir: &Path) -> bool {
+    let mods_dir = target_dir.join(MODS_SUBDIR);
+    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    [
+        target_dir.join(updater::UPDATE_JOURNAL_FILENAME),
+        mods_dir.join(ASI_FILENAME),
+        mods_dir.join(ASI_SIDECAR_FILENAME),
+        target_dir.join(ENABLED_MARKER_FILENAME),
+        target_dir.join(VERSION_FILENAME),
+        target_dir.join(SIGNATURES_TOML_SIG_FILENAME),
+        data_mp_dir.join(INSTALL_RECEIPT_FILENAME),
+        data_mp_dir.join(updater::RELEASE_FLOOR_FILENAME),
+    ]
+    .iter()
+    .any(|p| fs::symlink_metadata(p).is_ok())
+}
+
+/// Inspects `target_dir` using the same full signature check as launch
+/// ([`verify_installed_release`]), distinguishing a verified [`SignedInstallState::Current`]
+/// install from a damaged [`SignedInstallState::Repairable`] install and an empty/uninitialized
+/// [`SignedInstallState::Unknown`] directory.
+pub fn inspect_signed_install_state(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+) -> Result<SignedInstallState, InstallerError> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    inspect_signed_install_state_with(target_dir, expected_pubkey_hex, local_appdata.as_deref())
+}
+
+/// [`inspect_signed_install_state`] with `%LOCALAPPDATA%` passed in.
+pub fn inspect_signed_install_state_with(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    local_appdata: Option<&Path>,
+) -> Result<SignedInstallState, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
+        .ok_or(InstallerError::InvalidPublicKeyHex)?;
+    match verify_installed_release_with(target_dir, expected_pubkey_hex, local_appdata) {
+        Ok(version) => {
+            let sig_path = target_dir.join(MODS_SUBDIR).join(ASI_SIDECAR_FILENAME);
+            let asi_sig = AsiReleaseSignature::load_json(&sig_path).map_err(|e| {
+                InstallerError::Integrity(format!(
+                    "{MODS_SUBDIR}\\{ASI_SIDECAR_FILENAME} could not be read ({e})"
+                ))
+            })?;
+            Ok(SignedInstallState::Current {
+                version,
+                asi_blake3_hex: asi_sig.blake3_hex,
+            })
+        }
+        Err(InstallerError::Integrity(reason)) => {
+            let known_version = updater::verified_release_floor(target_dir, &pubkey);
+            if known_version.is_some() || has_install_artifacts_or_metadata(target_dir) {
+                Ok(SignedInstallState::Repairable {
+                    known_version,
+                    reason,
+                })
+            } else {
+                Ok(SignedInstallState::Unknown { reason })
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Inspects an installation directory and optionally verifies the installed `.asi` against `pubkey_hex`.
