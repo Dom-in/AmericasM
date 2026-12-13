@@ -46,6 +46,7 @@ pub mod runtime;
 pub mod screen_effects;
 pub mod script_keybinds;
 pub mod settings_mirror;
+pub mod settings_tabs;
 pub mod sp_isolation;
 pub mod sprint_assist;
 pub mod stability_hooks;
