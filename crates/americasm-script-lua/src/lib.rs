@@ -3608,14 +3608,25 @@ impl LuaScriptRuntime {
                 let bridge = self.bridge.clone();
                 globals.set(
                     "GetPlayerIdentifier",
-                    lua.create_function(move |lua, raw_pid: Value| {
-                        let Ok(pid) = parse_lua_player_id(raw_pid) else {
+                    lua.create_function(move |lua, (raw_pid, index): (Value, Option<Value>)| {
+                        let Some(pid) = identifier_player(raw_pid) else {
                             return Ok(Value::Nil);
                         };
-                        let id_opt = bridge.lock_recover().player_identifiers.get(&pid).cloned();
-                        match id_opt {
-                            Some(id) if !id.is_empty() => Ok(Value::String(lua.create_string(id)?)),
-                            _ => Ok(Value::Nil),
+                        // FiveM's `GetPlayerIdentifier(src, i)` counts from 0; without `i` it is
+                        // the first, the `cta:<hex>` identity.
+                        let index = match index {
+                            None | Some(Value::Nil) => 0,
+                            Some(v) => match lua_whole(&v) {
+                                Some(i) if i >= 0 => i as usize,
+                                _ => return Ok(Value::Nil),
+                            },
+                        };
+                        let id = identifiers_of(&bridge.lock_recover(), pid)
+                            .into_iter()
+                            .nth(index);
+                        match id {
+                            Some(id) => Ok(Value::String(lua.create_string(id)?)),
+                            None => Ok(Value::Nil),
                         }
                     })?,
                 )?;
@@ -3626,30 +3637,66 @@ impl LuaScriptRuntime {
                     "GetPlayerIdentifiers",
                     lua.create_function(move |lua, raw_pid: Value| {
                         let tbl = lua.create_table()?;
-                        let Ok(pid) = parse_lua_player_id(raw_pid) else {
+                        let Some(pid) = identifier_player(raw_pid) else {
                             return Ok(tbl);
                         };
-                        let ids: Vec<String> = {
-                            let br = bridge.lock_recover();
-                            let mut out = Vec::new();
-                            if let Some(primary) = br.player_identifiers.get(&pid)
-                                && !primary.is_empty()
-                            {
-                                out.push(primary.clone());
-                            }
-                            if let Some(extra) = br.player_federated_identities.get(&pid) {
-                                for tok in extra {
-                                    if !tok.is_empty() && !out.contains(tok) {
-                                        out.push(tok.clone());
-                                    }
-                                }
-                            }
-                            out
-                        };
+                        let ids = identifiers_of(&bridge.lock_recover(), pid);
                         for (idx, id) in ids.into_iter().enumerate() {
                             tbl.set(idx + 1, id)?;
                         }
                         Ok(tbl)
+                    })?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetNumPlayerIdentifiers",
+                    lua.create_function(move |_, raw_pid: Value| {
+                        let Some(pid) = identifier_player(raw_pid) else {
+                            return Ok(0i64);
+                        };
+                        Ok(identifiers_of(&bridge.lock_recover(), pid).len() as i64)
+                    })?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetPlayerIdentifierByType",
+                    lua.create_function(move |lua, (raw_pid, kind): (Value, Option<String>)| {
+                        let (Some(pid), Some(kind)) = (identifier_player(raw_pid), kind) else {
+                            return Ok(Value::Nil);
+                        };
+                        let kind = kind.trim().trim_end_matches(':').to_ascii_lowercase();
+                        if kind.is_empty() {
+                            return Ok(Value::Nil);
+                        }
+                        let ids = identifiers_of(&bridge.lock_recover(), pid);
+                        let of = |t: &str| {
+                            ids.iter()
+                                .find(|id| {
+                                    id.split_once(':')
+                                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(t))
+                                })
+                                .cloned()
+                        };
+                        // FiveM's `license`/`license2` (Rockstar licence) is, here, the player's
+                        // stable `cta:` identity under that name, as the compat resource gives it.
+                        let id = of(&kind).or_else(|| {
+                            matches!(kind.as_str(), "license" | "license2").then(|| {
+                                of("cta").map(|c| {
+                                    let rest = c
+                                        .split_once(':')
+                                        .map_or(c.as_str(), |(_, v)| v);
+                                    format!("{kind}:{rest}")
+                                })
+                            })?
+                        });
+                        match id {
+                            Some(id) => Ok(Value::String(lua.create_string(id)?)),
+                            None => Ok(Value::Nil),
+                        }
                     })?,
                 )?;
             }
@@ -7668,6 +7715,45 @@ fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// Every identifier of a connected player, as `GetPlayerIdentifiers` lists them: the
+/// `cta:<hex>` identity first, then the server's others (verified `discord:`/`steam:`/...
+/// tokens, `ip:`), each once.
+fn identifiers_of(br: &BridgeState, pid: PlayerId) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(primary) = br.player_identifiers.get(&pid)
+        && !primary.is_empty()
+    {
+        out.push(primary.clone());
+    }
+    if let Some(extra) = br.player_federated_identities.get(&pid) {
+        for tok in extra {
+            if !tok.is_empty() && !out.contains(tok) {
+                out.push(tok.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A whole number from Lua: an integer, an integral float, or a string of one.
+fn lua_whole(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(n) => Some(*n),
+        Value::Number(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => {
+            Some(*f as i64)
+        }
+        Value::String(s) => s.to_str().ok()?.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The player an identifier native is asked about: FiveM scripts pass `source` as a number or
+/// as a string of one.
+fn identifier_player(v: Value) -> Option<PlayerId> {
+    let n = lua_whole(&v)?;
+    parse_lua_player_id(Value::Integer(n)).ok()
 }
 
 fn parse_lua_player_id(v: Value) -> Result<PlayerId, String> {

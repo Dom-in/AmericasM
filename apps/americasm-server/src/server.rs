@@ -5090,11 +5090,20 @@ impl Server {
             .values()
             .map(|c| (c.player_id, c.identity_id.as_str().to_owned()))
             .collect();
+        // The verified `discord:`/`steam:`/... tokens, then `ip:` when `script_player_ips` is on
+        // (as FiveM lists it: the address alone, IPv4 for a mapped IPv6), for
+        // `GetPlayerIdentifiers`.
         let federated_identities: BTreeMap<PlayerId, Vec<String>> = self
             .clients
             .values()
-            .filter(|c| !c.federated_identities.is_empty())
-            .map(|c| (c.player_id, c.federated_identities.clone()))
+            .map(|c| {
+                let mut ids = c.federated_identities.clone();
+                if self.config.script_player_ips {
+                    ids.push(format!("ip:{}", canonicalize_ip(c.addr.ip())));
+                }
+                (c.player_id, ids)
+            })
+            .filter(|(_, ids)| !ids.is_empty())
             .collect();
         // Server Lua reads health from here (`GetPlayerHealth(id)`); without it the value was
         // only ever what a script itself last set, so a heal or a check saw no health at all.
