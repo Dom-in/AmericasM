@@ -1967,6 +1967,17 @@ impl AsiRuntime {
                 .is_some_and(|t| now.saturating_duration_since(t) >= ENGINE_DEATH_SETTLE)
     }
 
+    fn record_ped_landing(&mut self, pos: [f32; 3], heading: f32, now: Instant) {
+        self.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+    }
+
+    fn downed_drift_correction(&self, pos: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let (anchor, heading) = self.downed_anchor?;
+        let dx = pos[0] - anchor[0];
+        let dy = pos[1] - anchor[1];
+        (dx * dx + dy * dy > 0.04).then_some((anchor, heading))
+    }
+
     fn needs_downed_ragdoll(&self, now: Instant) -> bool {
         self.downed_anchor.is_none()
             && self
@@ -5904,16 +5915,10 @@ fn run_script_tick_inner(paused: bool) {
                     rt.downed_anchor = Some((lp.pos, lp.heading));
                 }
                 StandaloneWorldSync::zero_local_ped_velocity(title, local_ped);
-                if let Some((anchor, heading)) = rt.downed_anchor {
-                    let dx = lp.pos[0] - anchor[0];
-                    let dy = lp.pos[1] - anchor[1];
-                    if dx * dx + dy * dy > 0.04 {
-                        let _ = unsafe {
-                            StandaloneWorldSync::teleport_local_ped(
-                                title, local_ped, anchor, heading,
-                            )
-                        };
-                    }
+                if let Some((anchor, heading)) = rt.downed_drift_correction(lp.pos) {
+                    let _ = unsafe {
+                        StandaloneWorldSync::teleport_local_ped(title, local_ped, anchor, heading)
+                    };
                 }
             }
         } else if !rt.local_downed && rt.downed_frozen_ped != 0 {
@@ -8244,7 +8249,7 @@ fn start_landing_guard(
 ) {
     // SAFETY: main script tick thread with a valid `title`.
     let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
-    rt.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+    rt.record_ped_landing(pos, heading, now);
 }
 
 fn read_local_player_state_with_vehicle(
@@ -9793,6 +9798,20 @@ mod tests {
         rt.downed_ragdoll_at = None;
         rt.downed_anchor = Some(([1., 2., 3.], 0.));
         assert!(!rt.needs_downed_ragdoll(now));
+    }
+
+    #[test]
+    fn downed_hold_only_corrects_horizontal_drift_from_an_existing_anchor() {
+        let mut rt = AsiRuntime::new();
+        let pos = [10., 2., 3.];
+        rt.local_downed = true;
+        rt.record_ped_landing(pos, 1., Instant::now());
+        assert_eq!(rt.landing_guard.as_ref().unwrap().target, pos);
+        assert!(rt.downed_anchor.is_none());
+        assert_eq!(rt.downed_drift_correction([30., 2., 3.]), None);
+        rt.downed_anchor = Some((pos, 1.));
+        assert_eq!(rt.downed_drift_correction([10.1, 2., 7.]), None);
+        assert_eq!(rt.downed_drift_correction([30., 2., 3.]), Some((pos, 1.)));
     }
 
     fn pending_hospital_arrival() -> AsiRuntime {
