@@ -1629,14 +1629,16 @@ impl ClientResourceManager {
             self.runtime.sync_local_player_snapshot(snap);
         }
 
-        self.runtime.sync_host_cache_if_changed(
+        // SYNC-QA-02: replace the full replicated bag cache when the store epoch changes so
+        // deleted keys are pruned cleanly even while `sync_from_host` skips unchanged ticks.
+        self.runtime.replace_host_cache_full_if_changed(
             player_map,
             state_bags.mutation_epoch(),
             || {
                 state_bags
                     .iter_entries()
                     .filter(|&(_, _, _, _, rep)| rep)
-                    .map(|(t, k, v, _, _)| (t, k.to_owned(), v.clone()))
+                    .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
                     .collect::<Vec<_>>()
             },
         );
@@ -3406,5 +3408,44 @@ mod throttle_retry_tests {
             |_| panic!("no wait for a final answer"),
         );
         assert_eq!((got.unwrap().0, calls), (404, 1));
+    }
+
+    #[test]
+    fn sync_qa_02_client_runtime_prunes_deleted_bags_and_hits_cache_across_ticks() {
+        let mut mgr = ClientResourceManager::new();
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("SUNNY".to_owned()),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Player(PlayerId(7)),
+            "player:job",
+            BagValue::Str("ems".to_owned()),
+            true,
+        );
+        let players = BTreeMap::from([(PlayerId(7), [10.0, 20.0, 30.0])]);
+
+        // Tick 1 populates host + Lua bag cache once.
+        mgr.sync_host_snapshot(players.clone(), &bags, &[], None);
+        let _ = mgr.runtime.tick(50, &mgr.host);
+        assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 1);
+        assert_eq!(mgr.runtime.bag_cache_target_count(), 2);
+
+        // Repeated unchanged ticks hit the epoch cache (0 additional rebuilds).
+        for _ in 0..8 {
+            mgr.sync_host_snapshot(players.clone(), &bags, &[], None);
+            let _ = mgr.runtime.tick(50, &mgr.host);
+        }
+        assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 1);
+
+        // Deleting the player bag prunes the target from the client Lua cache cleanly.
+        bags.apply_authoritative(BagTarget::Player(PlayerId(7)), "player:job", BagValue::Null, true);
+        mgr.sync_host_snapshot(players, &bags, &[], None);
+        let _ = mgr.runtime.tick(50, &mgr.host);
+        assert_eq!(mgr.runtime.bag_cache_rebuild_count(), 2);
+        assert_eq!(mgr.runtime.bag_cache_target_count(), 1);
     }
 }

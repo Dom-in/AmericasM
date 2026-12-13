@@ -874,6 +874,13 @@ pub trait ScriptHostApi: Send + Sync {
         None
     }
 
+    /// Monotonic mutation epoch of the host's synced State Bag snapshot, or `None` if unsynced
+    /// or unsupported by the host implementation (`SYNC-QA-02`). Runtimes whose cache already
+    /// matches this epoch skip `synced_state_bags_snapshot()` completely.
+    fn synced_state_bags_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns a player's verified cryptographic Ed25519 identity (`cta:<32-hex>`), if connected.
     fn player_identifier(&self, _player_id: PlayerId) -> Option<String> {
         None

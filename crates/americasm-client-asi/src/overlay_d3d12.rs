@@ -1787,6 +1787,7 @@ mod d3d12_backend {
                     );
                 }
                 super::clear_overlay_frame_rendered();
+                super::MEASURED_FPS.store(0, std::sync::atomic::Ordering::Relaxed);
                 slot.compositor = None;
                 slot.swapchain_binding.clear();
                 forget_present_queue(&mut slot);

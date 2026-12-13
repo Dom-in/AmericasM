@@ -86,48 +86,6 @@ local function releaseFocus(reason)
     end
 end
 
-local function recordTrace(event, seq, detail)
-    trace[#trace + 1] = {
-        t = nowMs(),
-        event = event,
-        seq = seq or openSeq,
-        detail = detail or "",
-    }
-    if #trace > MAX_TRACE_EVENTS then
-        table.remove(trace, 1)
-    end
-end
-
-local function otherNuiOwnsFocus()
-    if focusOwned then
-        return false
-    end
-    if type(IsNuiFocused) == "function" then
-        local ok, focused = pcall(IsNuiFocused)
-        if ok and focused == true then
-            return true
-        end
-    end
-    if type(GlobalState) == "table" then
-        local owner = GlobalState.nui_focus_owner
-        if type(owner) == "string" and owner ~= "" and owner ~= "americasm-weaponwheel" then
-            return true
-        end
-    end
-    return false
-end
-
-local function releaseFocus(reason)
-    local hadFocus = focusOwned
-    focusOwned = false
-    if type(SetNuiFocus) == "function" and (hadFocus or reason == "resource_stop" or reason == "timeout_close") then
-        pcall(SetNuiFocus, false, false)
-    end
-    if hadFocus or reason == "resource_stop" or reason == "timeout_close" then
-        recordTrace("focus_release", openSeq, reason)
-    end
-end
-
 -- Wheel entries from the game's list: weapons named by group ("Pistol 2" when there are more),
 -- gadgets by their own name, capped so the gadgets always fit.
 local function buildEntries()
