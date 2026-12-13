@@ -2,7 +2,7 @@
 //! pure-Rust JSON codec, and LAN UDP discovery helpers.
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::crypto::{Lmp2Frame, encode_discover_request, generate_random_8, parse_lmp2_frame};
@@ -18,8 +18,65 @@ pub use crate::config::DEFAULT_PUBLIC_MASTERLIST_URL;
 /// Maximum accepted clock skew / replay window for signed heartbeats (seconds).
 pub const HEARTBEAT_MAX_SKEW_SECS: u64 = 120;
 
+/// Maximum accepted length for `icon_url` and `banner_url`.
+pub const MAX_SERVER_IMAGE_URL_LEN: usize = 256;
+/// Maximum accepted length (Unicode scalar values) for plain-text server `description`.
+pub const MAX_SERVER_DESCRIPTION_CHARS: usize = 500;
+/// Maximum accepted length for server `website` URL.
+pub const MAX_SERVER_WEBSITE_URL_LEN: usize = 200;
+/// Maximum accepted length for server `discord` invite URL.
+pub const MAX_SERVER_DISCORD_URL_LEN: usize = 128;
+
+/// Optional owner-authored server showcase metadata carried in 2.0 heartbeats and listings.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerMetadata {
+    pub icon_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub description: Option<String>,
+    pub website: Option<String>,
+    pub discord: Option<String>,
+}
+
+impl ServerMetadata {
+    /// Returns `true` when at least one metadata field is present.
+    pub fn is_any_some(&self) -> bool {
+        self.icon_url.is_some()
+            || self.banner_url.is_some()
+            || self.description.is_some()
+            || self.website.is_some()
+            || self.discord.is_some()
+    }
+
+    /// Returns a strictly sanitized copy, stripping unsafe/invalid/SSRF/oversized URLs
+    /// and scrubbing control/BiDi characters from `description`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            icon_url: self
+                .icon_url
+                .as_deref()
+                .and_then(|u| sanitize_https_public_url(u, MAX_SERVER_IMAGE_URL_LEN)),
+            banner_url: self
+                .banner_url
+                .as_deref()
+                .and_then(|u| sanitize_https_public_url(u, MAX_SERVER_IMAGE_URL_LEN)),
+            description: self
+                .description
+                .as_deref()
+                .and_then(sanitize_server_description),
+            website: self
+                .website
+                .as_deref()
+                .and_then(|u| sanitize_https_public_url(u, MAX_SERVER_WEBSITE_URL_LEN)),
+            discord: self
+                .discord
+                .as_deref()
+                .and_then(sanitize_discord_invite_url),
+        }
+    }
+}
+
 /// Public server listing served by `GET /v1/servers` on `americasm-masterlist`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerListing {
     pub server_id: String,
     pub name: String,
@@ -29,6 +86,11 @@ pub struct ServerListing {
     pub max_players: u16,
     pub tags: Vec<String>,
     pub last_seen_unix: u64,
+    pub icon_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub description: Option<String>,
+    pub website: Option<String>,
+    pub discord: Option<String>,
 }
 
 impl ServerListing {
@@ -53,6 +115,11 @@ pub struct SignedHeartbeat {
     pub tags: Vec<String>,
     pub whitelisted: bool,
     pub timestamp_unix: u64,
+    pub icon_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub description: Option<String>,
+    pub website: Option<String>,
+    pub discord: Option<String>,
     pub signature_hex: String,
 }
 
@@ -105,6 +172,37 @@ impl SignedHeartbeat {
         whitelisted: bool,
         timestamp_unix: u64,
     ) -> Self {
+        Self::sign_with_metadata(
+            identity,
+            name,
+            endpoint,
+            profile,
+            players,
+            max_players,
+            tags,
+            whitelisted,
+            ServerMetadata::default(),
+            timestamp_unix,
+        )
+    }
+
+    /// Builds and signs a heartbeat including `whitelisted` and optional showcase [`ServerMetadata`].
+    ///
+    /// When all metadata fields are `None`, the Ed25519 digest is byte-for-byte identical to
+    /// 1.x heartbeats (`sign` / `sign_with_whitelist`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_metadata(
+        identity: &PlayerIdentity,
+        name: impl Into<String>,
+        endpoint: impl Into<String>,
+        profile: ServerProfile,
+        players: u16,
+        max_players: u16,
+        tags: Vec<String>,
+        whitelisted: bool,
+        metadata: ServerMetadata,
+        timestamp_unix: u64,
+    ) -> Self {
         let pubkey = identity.verifying_key_bytes();
         let server_id = identity.id().as_str().to_owned();
         let ed25519_pub_hex = encode_hex(&pubkey);
@@ -120,6 +218,7 @@ impl SignedHeartbeat {
             max_players,
             &tags,
             whitelisted,
+            &metadata,
             timestamp_unix,
         );
         let sig = identity.sign(&digest);
@@ -134,6 +233,11 @@ impl SignedHeartbeat {
             tags,
             whitelisted,
             timestamp_unix,
+            icon_url: metadata.icon_url,
+            banner_url: metadata.banner_url,
+            description: metadata.description,
+            website: metadata.website,
+            discord: metadata.discord,
             signature_hex: encode_hex(&sig),
         }
     }
@@ -160,6 +264,13 @@ impl SignedHeartbeat {
         if !derived_id.as_str().eq_ignore_ascii_case(&self.server_id) {
             return Err("server_id does not match ed25519 public key");
         }
+        let metadata = ServerMetadata {
+            icon_url: self.icon_url.clone(),
+            banner_url: self.banner_url.clone(),
+            description: self.description.clone(),
+            website: self.website.clone(),
+            discord: self.discord.clone(),
+        };
         let digest = heartbeat_digest(
             derived_id.as_str(),
             &pubkey,
@@ -170,6 +281,7 @@ impl SignedHeartbeat {
             self.max_players,
             &self.tags,
             self.whitelisted,
+            &metadata,
             self.timestamp_unix,
         );
         if !verify_ed25519_strict(&pubkey, &digest, &sig) {
@@ -178,7 +290,8 @@ impl SignedHeartbeat {
         Ok(())
     }
 
-    /// Converts a verified heartbeat into a public [`ServerListing`].
+    /// Converts a verified heartbeat into a public [`ServerListing`], strictly sanitizing
+    /// optional showcase metadata (stripping unsafe/non-HTTPS/SSRF/oversized URLs).
     pub fn to_listing(&self, last_seen_unix: u64) -> ServerListing {
         let mut tags = self.tags.clone();
         if self.whitelisted
@@ -187,6 +300,14 @@ impl SignedHeartbeat {
         {
             tags.push("whitelisted".to_owned());
         }
+        let meta = ServerMetadata {
+            icon_url: self.icon_url.clone(),
+            banner_url: self.banner_url.clone(),
+            description: self.description.clone(),
+            website: self.website.clone(),
+            discord: self.discord.clone(),
+        }
+        .sanitized();
         ServerListing {
             server_id: self.server_id.to_ascii_lowercase(),
             name: self.name.clone(),
@@ -196,6 +317,11 @@ impl SignedHeartbeat {
             max_players: self.max_players,
             tags,
             last_seen_unix,
+            icon_url: meta.icon_url,
+            banner_url: meta.banner_url,
+            description: meta.description,
+            website: meta.website,
+            discord: meta.discord,
         }
     }
 
@@ -219,10 +345,25 @@ impl SignedHeartbeat {
             push_json_str(&mut out, t);
         }
         out.push_str(&format!(
-            "],\"whitelisted\":{},\"timestamp_unix\":{},",
+            "],\"whitelisted\":{},\"timestamp_unix\":{}",
             self.whitelisted, self.timestamp_unix
         ));
-        push_kv_str(&mut out, "signature_hex", &self.signature_hex, true);
+        if let Some(ref v) = self.icon_url {
+            push_kv_str(&mut out, "icon_url", v, false);
+        }
+        if let Some(ref v) = self.banner_url {
+            push_kv_str(&mut out, "banner_url", v, false);
+        }
+        if let Some(ref v) = self.description {
+            push_kv_str(&mut out, "description", v, false);
+        }
+        if let Some(ref v) = self.website {
+            push_kv_str(&mut out, "website", v, false);
+        }
+        if let Some(ref v) = self.discord {
+            push_kv_str(&mut out, "discord", v, false);
+        }
+        push_kv_str(&mut out, "signature_hex", &self.signature_hex, false);
         out.push('}');
         out
     }
@@ -242,6 +383,11 @@ impl SignedHeartbeat {
         let mut tags = Vec::new();
         let mut whitelisted = false;
         let mut timestamp_unix = 0u64;
+        let mut icon_url = None;
+        let mut banner_url = None;
+        let mut description = None;
+        let mut website = None;
+        let mut discord = None;
         let mut signature_hex = String::new();
 
         p.skip_ws();
@@ -272,6 +418,11 @@ impl SignedHeartbeat {
                     "tags" => tags = p.read_string_array()?,
                     "whitelisted" => whitelisted = p.read_bool()?,
                     "timestamp_unix" => timestamp_unix = p.read_u64()?,
+                    "icon_url" => icon_url = p.read_optional_string()?,
+                    "banner_url" => banner_url = p.read_optional_string()?,
+                    "description" => description = p.read_optional_string()?,
+                    "website" => website = p.read_optional_string()?,
+                    "discord" => discord = p.read_optional_string()?,
                     "signature_hex" => signature_hex = p.read_string()?,
                     _ => p.skip_value()?,
                 }
@@ -295,6 +446,11 @@ impl SignedHeartbeat {
             tags,
             whitelisted,
             timestamp_unix,
+            icon_url,
+            banner_url,
+            description,
+            website,
+            discord,
             signature_hex,
         })
     }
@@ -323,10 +479,26 @@ pub fn encode_server_listings_json(servers: &[ServerListing]) -> String {
             push_json_str(&mut out, t);
         }
         out.push_str(&format!(
-            "],\"whitelisted\":{},\"last_seen_unix\":{}}}",
+            "],\"whitelisted\":{},\"last_seen_unix\":{}",
             s.is_whitelisted(),
             s.last_seen_unix
         ));
+        if let Some(ref v) = s.icon_url {
+            push_kv_str(&mut out, "icon_url", v, false);
+        }
+        if let Some(ref v) = s.banner_url {
+            push_kv_str(&mut out, "banner_url", v, false);
+        }
+        if let Some(ref v) = s.description {
+            push_kv_str(&mut out, "description", v, false);
+        }
+        if let Some(ref v) = s.website {
+            push_kv_str(&mut out, "website", v, false);
+        }
+        if let Some(ref v) = s.discord {
+            push_kv_str(&mut out, "discord", v, false);
+        }
+        out.push('}');
     }
     out.push(']');
     out
@@ -355,6 +527,11 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
         let mut tags = Vec::new();
         let mut whitelisted = false;
         let mut last_seen_unix = 0u64;
+        let mut icon_url = None;
+        let mut banner_url = None;
+        let mut description = None;
+        let mut website = None;
+        let mut discord = None;
 
         p.skip_ws();
         if p.peek() != Some('}') {
@@ -383,6 +560,11 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
                     "tags" => tags = p.read_string_array()?,
                     "whitelisted" => whitelisted = p.read_bool()?,
                     "last_seen_unix" => last_seen_unix = p.read_u64()?,
+                    "icon_url" => icon_url = p.read_optional_string()?,
+                    "banner_url" => banner_url = p.read_optional_string()?,
+                    "description" => description = p.read_optional_string()?,
+                    "website" => website = p.read_optional_string()?,
+                    "discord" => discord = p.read_optional_string()?,
                     _ => p.skip_value()?,
                 }
                 p.skip_ws();
@@ -403,6 +585,14 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
         if out.len() >= 4096 {
             return Err("too many server listings".to_owned());
         }
+        let meta = ServerMetadata {
+            icon_url,
+            banner_url,
+            description,
+            website,
+            discord,
+        }
+        .sanitized();
         out.push(ServerListing {
             server_id,
             name,
@@ -412,6 +602,11 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
             max_players,
             tags,
             last_seen_unix,
+            icon_url: meta.icon_url,
+            banner_url: meta.banner_url,
+            description: meta.description,
+            website: meta.website,
+            discord: meta.discord,
         });
         p.skip_ws();
         match p.peek() {
@@ -479,6 +674,247 @@ pub fn discover_lan_servers(
     Ok(found)
 }
 
+/// Validates and sanitizes an optional public `https://` URL (`icon_url`, `banner_url`, `website`).
+///
+/// Rejects non-`https://` schemes (`http:`, `javascript:`, `data:`, etc.), oversized URLs,
+/// control/whitespace/HTML-unsafe characters, userinfo (`@`), and SSRF targets (loopback,
+/// RFC 1918 private, link-local, CGNAT, ULA, IPv4-mapped IPv6, obfuscated numeric IPs,
+/// `localhost`, `.local`, `.internal`, `.lan`, `.arpa`).
+pub fn sanitize_https_public_url(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| {
+        (0x21..=0x7e).contains(&b) && !matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b'\\')
+    }) {
+        return None;
+    }
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let after_scheme = &trimmed[8..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let tail = &after_scheme[authority_end..];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = split_url_host_port(authority)?;
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let num = p.parse::<u16>().ok()?;
+        if num == 0 {
+            return None;
+        }
+    }
+    if !is_public_url_host(host) {
+        return None;
+    }
+    Some(format!("https://{authority}{tail}"))
+}
+
+/// Validates and sanitizes an optional Discord invite URL (`https://discord.gg/<code>` or
+/// `https://discord.com/invite/<code>`, `<= 128` chars).
+pub fn sanitize_discord_invite_url(raw: &str) -> Option<String> {
+    let url = sanitize_https_public_url(raw, MAX_SERVER_DISCORD_URL_LEN)?;
+    let rest = &url[8..];
+    let (authority, path) = rest.split_once('/')?;
+    if path.contains('?') || path.contains('#') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    let trimmed_path = path.trim_end_matches('/');
+    let code = if host == "discord.gg" {
+        trimmed_path
+    } else if host == "discord.com" {
+        trimmed_path.strip_prefix("invite/")?
+    } else {
+        return None;
+    };
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    if host == "discord.gg" {
+        Some(format!("https://discord.gg/{code}"))
+    } else {
+        Some(format!("https://discord.com/invite/{code}"))
+    }
+}
+
+/// Sanitizes an optional plain-text server description (`<= 500` Unicode scalar chars).
+///
+/// Strips control characters and Unicode BiDi/zero-width override markers, collapses newlines/tabs
+/// to spaces, and returns `None` if empty after trimming.
+pub fn sanitize_server_description(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_SERVER_DESCRIPTION_CHARS));
+    let mut count = 0usize;
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if count >= MAX_SERVER_DESCRIPTION_CHARS {
+            break;
+        }
+        if matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' {
+            if !prev_ws {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn split_url_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            Some((authority, None))
+        } else if let Some(port) = tail.strip_prefix(':') {
+            Some((&authority[..=ipv6.len() + 1], Some(port)))
+        } else {
+            None
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        Some((h, Some(p)))
+    } else {
+        Some((authority, None))
+    }
+}
+
+fn is_public_url_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let Ok(v6) = inner.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        return is_globally_routable_ip(IpAddr::V6(v6));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_globally_routable_ip(ip);
+    }
+    let clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || !clean.contains('.') {
+        return false;
+    }
+    if clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+        || clean.ends_with(".internal")
+        || clean.ends_with(".lan")
+        || clean.ends_with(".arpa")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = clean.split('.').collect();
+    if labels.iter().all(|lbl| is_numeric_ip_label(lbl)) {
+        return false;
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    labels.iter().all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_numeric_ip_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        label.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    let canon = match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+    };
+    match canon {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_cgnat
+                || is_benchmark)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_nat64 = (segs[0] == 0x0064 && segs[1] == 0xff9b)
+                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                    || segs[2] == 0x0001);
+            let is_teredo_or_ietf = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0;
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_nat64
+                || is_teredo_or_ietf)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn heartbeat_digest(
     server_id: &str,
@@ -490,6 +926,7 @@ fn heartbeat_digest(
     max_players: u16,
     tags: &[String],
     whitelisted: bool,
+    metadata: &ServerMetadata,
     timestamp_unix: u64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -510,6 +947,28 @@ fn heartbeat_digest(
     }
     h.update(&[u8::from(whitelisted)]);
     h.update(&timestamp_unix.to_le_bytes());
+    // Preserve exact 1.x Ed25519 digest bytes when all optional showcase metadata fields are absent.
+    if metadata.is_any_some() {
+        h.update(b"LMP2-masterlist-meta-v1");
+        for opt in [
+            metadata.icon_url.as_deref(),
+            metadata.banner_url.as_deref(),
+            metadata.description.as_deref(),
+            metadata.website.as_deref(),
+            metadata.discord.as_deref(),
+        ] {
+            match opt {
+                Some(v) => {
+                    h.update(&[1]);
+                    h.update(&(v.len() as u32).to_le_bytes());
+                    h.update(v.as_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+        }
+    }
     *h.finalize().as_bytes()
 }
 
@@ -627,6 +1086,15 @@ impl<'a> JsonReader<'a> {
         } else {
             Err("expected JSON boolean".to_owned())
         }
+    }
+
+    fn read_optional_string(&mut self) -> Result<Option<String>, String> {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(b"null") {
+            self.pos += 4;
+            return Ok(None);
+        }
+        self.read_string().map(Some)
     }
 
     fn read_string(&mut self) -> Result<String, String> {

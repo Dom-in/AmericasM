@@ -581,6 +581,7 @@ mod tests {
             tags: vec!["freeroam".into()],
             server_id: "inet-1".into(),
             last_seen_unix: 100,
+            ..ServerListing::default()
         };
 
         // Pause Internet directory behind a barrier while LAN responds immediately.
@@ -708,6 +709,7 @@ mod tests {
             tags: vec!["rp".into()],
             server_id: "srv-1".into(),
             last_seen_unix: 100,
+            ..ServerListing::default()
         };
         let lan_row = LanDiscoveryEntry {
             addr: "192.168.1.50:30120".parse().unwrap(),
@@ -792,6 +794,7 @@ mod tests {
                     max_players: 64,
                     tags: vec!["freeroam".into()],
                     last_seen_unix: 100,
+                    ..ServerListing::default()
                 })
                 .collect()
         };

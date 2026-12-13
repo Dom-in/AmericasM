@@ -1018,6 +1018,7 @@ fn f07_tests_every_core_screen_launcher_and_proton_fallback_renderer_with_instan
         max_players: 64,
         tags: vec!["rp".to_owned(), "invite:SECRET42".to_owned()],
         last_seen_unix: 1_700_000_000,
+        ..ServerListing::default()
     };
     let mut ui = StandaloneOverlayUi::new("");
     ui.servers = vec![raw_listing.clone()];

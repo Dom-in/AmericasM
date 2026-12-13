@@ -2519,6 +2519,7 @@ fn server_listing_json_accepts_control_char_and_unicode_escapes() {
         max_players: 2,
         tags: vec![],
         last_seen_unix: 3,
+        ..americasm_proto::ServerListing::default()
     };
     let listings = vec![mk("bad\u{1}name\u{8}\u{c}"), mk("ok")];
     let json = encode_server_listings_json(&listings);
@@ -2549,4 +2550,120 @@ fn server_listing_json_skips_unknown_nested_fields() {
     assert!(parse_server_listings_json(r#"[{"x":[[[[[[ "#).is_err());
     let deep = format!(r#"[{{"x":{}}}]"#, "[".repeat(200_000));
     assert!(parse_server_listings_json(&deep).is_err());
+}
+
+#[test]
+fn signed_heartbeat_optional_metadata_backwards_compat_and_sanitization() {
+    use americasm_proto::{
+        MAX_SERVER_DESCRIPTION_CHARS, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
+        ServerMetadata, sanitize_discord_invite_url, sanitize_https_public_url,
+        sanitize_server_description,
+    };
+
+    let srv = PlayerIdentity::generate().unwrap();
+    let now = 1_800_000_500u64;
+
+    // 1. 1.x heartbeat without metadata has identical Ed25519 signature & compact JSON.
+    let hb_v1 = SignedHeartbeat::sign(
+        &srv,
+        "Legacy 1.x Server",
+        "203.0.113.5:30120",
+        ServerProfile::High,
+        8,
+        64,
+        vec!["freeroam".to_owned()],
+        now,
+    );
+    let hb_empty_meta = SignedHeartbeat::sign_with_metadata(
+        &srv,
+        "Legacy 1.x Server",
+        "203.0.113.5:30120",
+        ServerProfile::High,
+        8,
+        64,
+        vec!["freeroam".to_owned()],
+        false,
+        ServerMetadata::default(),
+        now,
+    );
+    assert_eq!(hb_v1.signature_hex, hb_empty_meta.signature_hex);
+    let v1_json = hb_v1.to_json();
+    assert!(!v1_json.contains("icon_url"));
+    assert_eq!(SignedHeartbeat::parse_json(&v1_json).unwrap().verify(now), Ok(()));
+
+    // Injecting metadata onto a signed 1.x heartbeat fails verification.
+    let mut injected = hb_v1.clone();
+    injected.website = Some("https://phishing.example".to_owned());
+    assert!(injected.verify(now).is_err());
+
+    // 2. 2.0 heartbeat with valid showcase metadata signs, verifies, and round-trips cleanly.
+    let meta = ServerMetadata {
+        icon_url: Some("https://cdn.americasm.tech/servers/portwatch-icon.png".to_owned()),
+        banner_url: Some("https://cdn.americasm.tech/servers/portwatch-banner.jpg".to_owned()),
+        description: Some("Serious coastal roleplay with custom jobs & player economy.".to_owned()),
+        website: Some("https://portwatch-rp.example.com".to_owned()),
+        discord: Some("https://discord.gg/portwatch2026".to_owned()),
+    };
+    let hb_v2 = SignedHeartbeat::sign_with_metadata(
+        &srv,
+        "Portwatch RP",
+        "203.0.113.5:30120",
+        ServerProfile::High,
+        42,
+        64,
+        vec!["rp".to_owned()],
+        true,
+        meta.clone(),
+        now,
+    );
+    assert_eq!(hb_v2.verify(now), Ok(()));
+    let parsed = SignedHeartbeat::parse_json(&hb_v2.to_json()).unwrap();
+    assert_eq!(parsed, hb_v2);
+    assert_eq!(parsed.verify(now), Ok(()));
+
+    let listing = parsed.to_listing(now);
+    assert_eq!(listing.icon_url, meta.icon_url);
+    assert_eq!(listing.banner_url, meta.banner_url);
+    assert_eq!(listing.description, meta.description);
+    assert_eq!(listing.website, meta.website);
+    assert_eq!(listing.discord, meta.discord);
+    let encoded = encode_server_listings_json(std::slice::from_ref(&listing));
+    assert_eq!(parse_server_listings_json(&encoded).unwrap(), vec![listing]);
+
+    // 3. Rejects javascript:/http:///SSRF/oversized URLs and bad discord invites.
+    for bad in [
+        "javascript:alert(1)",
+        "http://cdn.example.com/icon.png",
+        "https://127.0.0.1/icon.png",
+        "https://localhost/icon.png",
+        "https://169.254.169.254/latest",
+        "https://[::ffff:127.0.0.1]/icon.png",
+        "https://2130706433/icon.png",
+        "https://0x7f000001/icon.png",
+    ] {
+        assert_eq!(sanitize_https_public_url(bad, MAX_SERVER_IMAGE_URL_LEN), None);
+    }
+    assert_eq!(
+        sanitize_https_public_url(
+            &format!("https://example.com/{}", "a".repeat(MAX_SERVER_WEBSITE_URL_LEN)),
+            MAX_SERVER_WEBSITE_URL_LEN
+        ),
+        None
+    );
+    assert_eq!(
+        sanitize_discord_invite_url("https://discord.com/invite/PortWatch_2"),
+        Some("https://discord.com/invite/PortWatch_2".to_owned())
+    );
+    assert_eq!(sanitize_discord_invite_url("https://discord.com/channels/1/2"), None);
+    assert_eq!(
+        sanitize_server_description("  Hi\u{202E}\x00\nWorld  "),
+        Some("Hi World".to_owned())
+    );
+    assert_eq!(
+        sanitize_server_description(&"x".repeat(MAX_SERVER_DESCRIPTION_CHARS + 20))
+            .unwrap()
+            .chars()
+            .count(),
+        MAX_SERVER_DESCRIPTION_CHARS
+    );
 }

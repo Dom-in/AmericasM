@@ -47,8 +47,11 @@ pub use asi_sign::{
     sign_asi_file, verify_asi_bytes, verify_asi_file_with_sidecar,
 };
 pub use browser::{
-    DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, ServerListing,
-    SignedHeartbeat, discover_lan_servers, encode_server_listings_json, parse_server_listings_json,
+    DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,
+    MAX_SERVER_DISCORD_URL_LEN, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
+    ServerListing, ServerMetadata, SignedHeartbeat, discover_lan_servers,
+    encode_server_listings_json, parse_server_listings_json, sanitize_discord_invite_url,
+    sanitize_https_public_url, sanitize_server_description,
 };
 pub use client::{
     ClientEvent, ClientSession, ClientSummary, ClientTransport, ConnectionStatus,

@@ -104,7 +104,11 @@ pub fn filter_listings(
                 let in_name = s.name.to_ascii_lowercase().contains(&q);
                 let in_endpoint = s.endpoint.to_ascii_lowercase().contains(&q);
                 let in_tags = s.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
-                if !in_name && !in_endpoint && !in_tags {
+                let in_desc = s
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&q));
+                if !in_name && !in_endpoint && !in_tags && !in_desc {
                     return false;
                 }
             }

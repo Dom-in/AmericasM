@@ -778,6 +778,7 @@ mod tests {
             max_players: 64,
             tags: vec!["rp".into()],
             last_seen_unix: 1_750_000_000,
+            ..ServerListing::default()
         }];
         let body_a = encode_server_listings_json(&sample);
         let resp_a = format!("HTTP/1.0 200 OK\r\nETag: \"v-a\"\r\n\r\n{body_a}");

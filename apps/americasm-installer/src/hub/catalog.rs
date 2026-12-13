@@ -418,6 +418,7 @@ mod tests {
             tags: vec!["rp-starter".into(), "whitelisted".into()],
             server_id: "example".into(),
             last_seen_unix: 1,
+            ..ServerListing::default()
         }
     }
 

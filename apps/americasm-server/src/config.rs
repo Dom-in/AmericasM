@@ -9,7 +9,8 @@ use std::str::FromStr;
 
 use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
-    ServerProfile,
+    MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerMetadata, ServerProfile,
+    sanitize_discord_invite_url, sanitize_https_public_url, sanitize_server_description,
 };
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
@@ -1669,6 +1670,16 @@ pub struct ServerConfig {
     pub public_endpoint: Option<String>,
     /// Server discovery tags (e.g. `["freeroam", "high"]`).
     pub tags: Vec<String>,
+    /// Optional public `https://` server icon URL (`<= 256` chars) advertised in masterlist heartbeats.
+    pub icon_url: Option<String>,
+    /// Optional public `https://` server banner URL (`<= 256` chars) advertised in masterlist heartbeats.
+    pub banner_url: Option<String>,
+    /// Optional plain-text server description (`<= 500` chars) advertised in masterlist heartbeats.
+    pub description: Option<String>,
+    /// Optional public `https://` website URL (`<= 200` chars) advertised in masterlist heartbeats.
+    pub website: Option<String>,
+    /// Optional Discord invite URL (`https://discord.gg/...` or `https://discord.com/invite/...`).
+    pub discord: Option<String>,
     /// Explicit resources listed via `ensure <name>` in `server.cfg`.
     pub ensured_resources: Vec<String>,
     /// Server-only (non-replicated) ConVars loaded from `server.toml` `[convars]` or `server.cfg` `set <key> <val>`.
@@ -1885,6 +1896,11 @@ impl Default for ServerConfig {
             masterlist_url: None,
             public_endpoint: None,
             tags: Vec::new(),
+            icon_url: None,
+            banner_url: None,
+            description: None,
+            website: None,
+            discord: None,
             ensured_resources: Vec::new(),
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
@@ -1934,6 +1950,19 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Returns the sanitized optional masterlist showcase metadata (`icon_url`, `banner_url`,
+    /// `description`, `website`, `discord`) configured under `[server]`.
+    pub fn server_metadata(&self) -> ServerMetadata {
+        ServerMetadata {
+            icon_url: self.icon_url.clone(),
+            banner_url: self.banner_url.clone(),
+            description: self.description.clone(),
+            website: self.website.clone(),
+            discord: self.discord.clone(),
+        }
+        .sanitized()
+    }
+
     /// Parses a `server.toml` file (supports `[section]` headers, `#` comments,
     /// single- and multi-line `[...]` arrays, quoted strings, booleans, floats, and integers).
     /// Reads one `[shop_zones]` line: `kind | name | x, y, z | radius`.
@@ -2269,6 +2298,21 @@ impl ServerConfig {
                 }
                 "tags" | "sv_tags" => {
                     cfg.tags = parse_string_list(val);
+                }
+                "icon_url" => {
+                    cfg.icon_url = sanitize_https_public_url(unquoted, MAX_SERVER_IMAGE_URL_LEN);
+                }
+                "banner_url" => {
+                    cfg.banner_url = sanitize_https_public_url(unquoted, MAX_SERVER_IMAGE_URL_LEN);
+                }
+                "description" => {
+                    cfg.description = sanitize_server_description(unquoted);
+                }
+                "website" => {
+                    cfg.website = sanitize_https_public_url(unquoted, MAX_SERVER_WEBSITE_URL_LEN);
+                }
+                "discord" => {
+                    cfg.discord = sanitize_discord_invite_url(unquoted);
                 }
                 // World & AI toggles
                 "preset" | "world_preset" if !unquoted.is_empty() => {
@@ -3818,5 +3862,53 @@ rules = ["No RDM", "No VDM"]
         let reparsed = ServerConfig::parse_toml(&patched);
         assert_eq!(reparsed.ace_rules.len(), 1);
         assert_eq!(reparsed.loading_screen.rules, vec!["Rule Alpha"]);
+    }
+
+    #[test]
+    fn server_toml_parses_and_sanitizes_optional_showcase_metadata() {
+        let valid_toml = r#"
+[server]
+name = "Portwatch RP"
+icon_url = "https://cdn.americasm.tech/portwatch/icon.png"
+banner_url = "https://cdn.americasm.tech/portwatch/banner.jpg"
+description = "Coastal roleplay with custom jobs & housing."
+website = "https://portwatch.example.com"
+discord = "https://discord.gg/portwatch2"
+"#;
+        let cfg = ServerConfig::parse_toml(valid_toml);
+        let meta = cfg.server_metadata();
+        assert_eq!(
+            meta.icon_url.as_deref(),
+            Some("https://cdn.americasm.tech/portwatch/icon.png")
+        );
+        assert_eq!(
+            meta.banner_url.as_deref(),
+            Some("https://cdn.americasm.tech/portwatch/banner.jpg")
+        );
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Coastal roleplay with custom jobs & housing.")
+        );
+        assert_eq!(meta.website.as_deref(), Some("https://portwatch.example.com"));
+        assert_eq!(
+            meta.discord.as_deref(),
+            Some("https://discord.gg/portwatch2")
+        );
+
+        let unsafe_toml = r#"
+[server]
+name = "Unsafe Server"
+icon_url = "javascript:alert(1)"
+banner_url = "https://127.0.0.1/internal.jpg"
+description = "Safe text only"
+website = "http://not-https.example.com"
+discord = "https://discord.com/channels/1/2"
+"#;
+        let bad = ServerConfig::parse_toml(unsafe_toml);
+        assert_eq!(bad.icon_url, None);
+        assert_eq!(bad.banner_url, None);
+        assert_eq!(bad.description.as_deref(), Some("Safe text only"));
+        assert_eq!(bad.website, None);
+        assert_eq!(bad.discord, None);
     }
 }

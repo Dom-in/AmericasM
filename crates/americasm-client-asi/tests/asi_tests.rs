@@ -1478,6 +1478,7 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
         max_players: 64,
         tags: vec!["rp".to_owned()],
         last_seen_unix: 100,
+        ..ServerListing::default()
     });
     ui.render(&mut canvas, &hud);
     let row0_rect = ui
@@ -4538,6 +4539,7 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
         max_players: 64,
         tags: vec!["lan".to_owned()],
         last_seen_unix: 0,
+        ..ServerListing::default()
     }];
     ui.server_pings.insert("192.168.1.50:30120".to_owned(), 7);
     ui.render(&mut canvas, &hud);
