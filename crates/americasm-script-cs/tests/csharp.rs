@@ -15,8 +15,8 @@ use std::sync::Arc;
 use americasm_proto::PlayerId;
 use americasm_resources::ResourceBundle;
 use americasm_script_cs::CsLoader;
-use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
+use americasm_script_lua::{AssemblyLoader, LuaScriptRuntime};
 use americasm_scripting::{
     InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime, ScriptSide, ScriptValue,
 };
@@ -188,8 +188,202 @@ fn csharp_scripts_run_over_the_lua_api() {
         "{ticked:?}"
     );
 
-    // Stopping the resource unloads its C#.
-    rt.unload_resource("cs").unwrap();
+    // PR53-01 regression: 120 ticks at 30 Hz MUST NOT leak delegates into Resource.ids/delegates!
+    let delegates_before = rt.call_export("cs", "delegateCount", vec![], &host).unwrap();
+    let ticks_before = match rt.call_export("cs", "tickCount", vec![], &host).unwrap() {
+        ScriptValue::Int(n) => n,
+        other => panic!("expected tickCount Int, got {other:?}"),
+    };
+    for _ in 0..120 {
+        rt.tick(33, &host).unwrap();
+    }
+    let delegates_after = rt.call_export("cs", "delegateCount", vec![], &host).unwrap();
+    assert_eq!(
+        delegates_before, delegates_after,
+        "PR53-01: ticking C# resource leaked managed delegates ({delegates_before:?} -> {delegates_after:?})"
+    );
+    let ticks_after = match rt.call_export("cs", "tickCount", vec![], &host).unwrap() {
+        ScriptValue::Int(n) => n,
+        other => panic!("expected tickCount Int, got {other:?}"),
+    };
+    assert_eq!(
+        ticks_after - ticks_before,
+        120,
+        "expected exactly 120 C# ticks to run ({ticks_before} -> {ticks_after})"
+    );
+
+    // PR53-03 regression: path traversal / separator characters in transitive assembly names are rejected.
+    for bad_name in ["../outside", "sub/Evil", r"sub\Evil", ".."] {
+        let res = rt
+            .call_export(
+                "cs",
+                "tryLoadUnsafeName",
+                vec![ScriptValue::Str(bad_name.to_owned())],
+                &host,
+            )
+            .unwrap();
+        let ScriptValue::Str(msg) = res else {
+            panic!("expected string error for {bad_name:?}, got {res:?}");
+        };
+        assert!(
+            msg.contains("UnauthorizedAccessException") || msg.contains("FileLoadException"),
+            "PR53-03: unsafe assembly name {bad_name:?} must be rejected, got {msg:?}"
+        );
+    }
+
+    // Stopping the resource via `unload_resource_with_host` unloads its C# cleanly (PR53-02 + unload parity).
+    rt.unload_resource_with_host("cs", &host).unwrap();
     assert!(rt.call_export("bank", "shop", vec![], &host).is_err());
+
+    // PR53-03 regression: a transitive reference `.dll` reachable via symlink/junction outside
+    // the resource's canonical `root_dir` MUST be refused!
+    let escape_root = root.join("cs_escape");
+    let outside_dir = root.join("outside_libs");
+    fs::create_dir_all(&escape_root).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::copy(&fixture, escape_root.join("Fixture.dll")).unwrap();
+    fs::copy(
+        fixture.with_file_name("FixtureLib.dll"),
+        outside_dir.join("FixtureLib.dll"),
+    )
+    .unwrap();
+    let link_path = escape_root.join("FixtureLib.dll");
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_file(
+        outside_dir.join("FixtureLib.dll"),
+        &link_path,
+    )
+    .is_ok();
+    #[cfg(unix)]
+    let link_created =
+        std::os::unix::fs::symlink(outside_dir.join("FixtureLib.dll"), &link_path).is_ok();
+    if link_created {
+        let cs_res = americasm_script_cs::CsResource::new(&mlua::Lua::new()).unwrap();
+        let err = cs_res
+            .load_in_root(&escape_root, &escape_root.join("Fixture.dll"))
+            .expect_err("PR53-03: transitive symlink .dll pointing outside root_dir must be refused");
+        assert!(
+            err.contains("outside resource root")
+                || err.contains("UnauthorizedAccessException")
+                || err.contains("Access is denied"),
+            "unexpected symlink confinement error: {err}"
+        );
+    } else {
+        // Fallback on Windows hosts without symlink privilege: verify directory junction escape!
+        #[cfg(windows)]
+        {
+            let junc_escape = root.join("cs_junc_escape");
+            let junc_bin = junc_escape.join("bin");
+            fs::create_dir_all(&junc_escape).unwrap();
+            let outside_bin = root.join("outside_bin");
+            fs::create_dir_all(&outside_bin).unwrap();
+            fs::copy(&fixture, outside_bin.join("Fixture.dll")).unwrap();
+            fs::copy(
+                fixture.with_file_name("FixtureLib.dll"),
+                outside_bin.join("FixtureLib.dll"),
+            )
+            .unwrap();
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_bin.to_string_lossy(),
+                    &outside_bin.to_string_lossy(),
+                ])
+                .output();
+            if status.is_ok_and(|o| o.status.success()) {
+                let cs_res = americasm_script_cs::CsResource::new(&mlua::Lua::new()).unwrap();
+                let err = cs_res
+                    .load_in_root(&junc_escape, &junc_bin.join("Fixture.dll"))
+                    .expect_err("PR53-03: junction-escaped .dll outside root_dir must be refused");
+                assert!(
+                    err.contains("outside resource root")
+                        || err.contains("UnauthorizedAccessException"),
+                    "unexpected junction confinement error: {err}"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+struct FailingLoader;
+
+impl AssemblyLoader for FailingLoader {
+    fn load(
+        &self,
+        _resource: &str,
+        _root_dir: &Path,
+        _lua: &mlua::Lua,
+        _dlls: &[PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String> {
+        Err("simulated managed load failure".to_owned())
+    }
+}
+
+/// PR53-04 regression (runs offline without .NET 8): if `.dll` loading fails AFTER `server/main.lua`
+/// already executed, every command, net event, export, server callback, and queued outbound event
+/// registered by `server/main.lua` MUST be completely rolled back!
+#[test]
+fn failed_dll_load_rolls_back_lua_commands_events_exports_and_outbound_ops() {
+    let root = std::env::temp_dir().join(format!(
+        "americasm_cs_rollback_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("half_broken");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(dir.join("bin/Broken.dll"), b"not-a-valid-pe").unwrap();
+    let bundle = make_resource(
+        &dir,
+        "half_broken",
+        &["server/main.lua", "bin/Broken.dll"],
+        r#"
+RegisterCommand("ghostcmd", function() end, false)
+RegisterNetEvent("ghost:ev", function() end)
+exports("ghostExport", function() return 123 end)
+RegisterServerCallback("ghost:cb", function() return "leaked" end)
+TriggerClientEvent("ghost:client", -1, "leaked")
+"#,
+    );
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_assembly_loader(Some(Arc::new(FailingLoader)));
+
+    let err = rt
+        .load_resource(&bundle, &host)
+        .expect_err("failing .dll load must fail load_resource");
+    assert!(
+        err.to_string().contains("simulated managed load failure"),
+        "unexpected error: {err}"
+    );
+
+    // Zero leaked commands, events, exports, callbacks, or outbound events!
+    assert!(
+        !rt.dispatch_command(PlayerId::SERVER, "ghostcmd", &[], "ghostcmd", &host)
+            .unwrap(),
+        "PR53-04: command from Lua before failed .dll must be rolled back"
+    );
+    assert!(
+        !rt.has_event_handler("ghost:ev"),
+        "PR53-04: net event handler from Lua before failed .dll must be rolled back"
+    );
+    assert!(
+        rt.call_export("half_broken", "ghostExport", vec![], &host)
+            .is_err(),
+        "PR53-04: export from Lua before failed .dll must be rolled back"
+    );
+    assert!(
+        host.drain_outbound_events().is_empty(),
+        "PR53-04: outbound events queued by Lua before failed .dll must be purged"
+    );
+    assert!(
+        host.commands().is_empty(),
+        "PR53-04: host commands registered by Lua before failed .dll must be purged"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

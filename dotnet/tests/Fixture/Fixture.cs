@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Reflection;
+using System.Runtime.Loader;
 using AmericasM;
 
 public class Fixture : BaseScript
@@ -24,6 +26,26 @@ public class Fixture : BaseScript
             Debug.WriteLine($"bank {(int)bank.balance(4)} {all[0]}");
         });
         Exports.Add("twice", new Func<int, int>(x => x * 2));
+        Exports.Add("tickCount", new Func<int>(() => ticks));
+        Exports.Add("delegateCount", new Func<int>(() =>
+        {
+            var resType = typeof(BaseScript).Assembly.GetType("AmericasM.Resource")!;
+            var current = resType.GetProperty("Current", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+            return (int)resType.GetProperty("DelegateCount", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(current)!;
+        }));
+        Exports.Add("tryLoadUnsafeName", new Func<string, string>(badName =>
+        {
+            var alc = AssemblyLoadContext.GetLoadContext(typeof(Fixture).Assembly)!;
+            try
+            {
+                alc.LoadFromAssemblyName(new AssemblyName(badName));
+                return "allowed";
+            }
+            catch (Exception e)
+            {
+                return e.GetType().Name + ": " + e.Message;
+            }
+        }));
         EventHandlers["cs:throw"] += new Action(() => throw new InvalidOperationException("boom"));
         RegisterCommand("cscmd", (src, args, raw) =>
             Debug.WriteLine($"cmd {src} {args.Count} {raw}"));

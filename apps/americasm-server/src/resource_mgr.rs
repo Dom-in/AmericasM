@@ -138,6 +138,7 @@ impl americasm_script_lua::AssemblyLoader for CsAllowList {
     fn load(
         &self,
         resource: &str,
+        root_dir: &Path,
         lua: &mlua::Lua,
         dlls: &[PathBuf],
     ) -> Result<Box<dyn std::any::Any + Send>, String> {
@@ -146,7 +147,7 @@ impl americasm_script_lua::AssemblyLoader for CsAllowList {
                 "{resource} is not in allow_csharp_resources, so its C# does not run"
             ));
         }
-        self.loader.load(resource, lua, dlls)
+        self.loader.load(resource, root_dir, lua, dlls)
     }
 }
 

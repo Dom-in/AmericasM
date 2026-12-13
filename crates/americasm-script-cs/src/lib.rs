@@ -344,18 +344,32 @@ impl CsResource {
         Ok(Self { handle })
     }
 
-    /// Loads an assembly and starts the scripts in it.
+    /// Loads an assembly and starts the scripts in it, confining transitive assembly resolution to
+    /// `dll`'s parent directory.
     pub fn load(&self, dll: &Path) -> Result<(), String> {
+        let root = dll.parent().unwrap_or_else(|| Path::new("."));
+        self.load_in_root(root, dll)
+    }
+
+    /// Loads an assembly and starts the scripts in it, confining transitive reference `.dll`
+    /// resolution to the resource's canonical `root_dir` (closes PR53-03).
+    pub fn load_in_root(&self, root_dir: &Path, dll: &Path) -> Result<(), String> {
         let m = runtime()?;
-        let path = dll.to_string_lossy().into_owned();
+        let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        let canon_dll = std::fs::canonicalize(dll).unwrap_or_else(|_| dll.to_path_buf());
+        let strip_verbatim = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        };
+        let payload = format!("{}\0{}", strip_verbatim(&canon_root), strip_verbatim(&canon_dll));
         let mut out = std::ptr::null_mut();
         let mut len = 0;
         // SAFETY: the managed entry point with its documented arguments.
         let rc = managed(|| unsafe {
             (m.load)(
                 self.handle,
-                path.as_ptr(),
-                path.len() as i32,
+                payload.as_ptr(),
+                payload.len() as i32,
                 &mut out,
                 &mut len,
             )
@@ -386,6 +400,7 @@ impl AssemblyLoader for CsLoader {
     fn load(
         &self,
         _resource: &str,
+        root_dir: &Path,
         lua: &Lua,
         dlls: &[PathBuf],
     ) -> Result<Box<dyn std::any::Any + Send>, String> {
@@ -396,7 +411,8 @@ impl AssemblyLoader for CsLoader {
         let cs = CsResource::new(lua)?;
         for dll in dlls {
             let name = dll.file_name().unwrap_or_default().to_string_lossy();
-            cs.load(dll).map_err(|e| format!("{name}: {e}"))?;
+            cs.load_in_root(root_dir, dll)
+                .map_err(|e| format!("{name}: {e}"))?;
         }
         Ok(Box::new(cs))
     }
