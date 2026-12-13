@@ -2,16 +2,20 @@
 //! move the map, the wheel to zoom, a click to put a waypoint there.
 //!
 //! The map is the title's own screen and knows only the pad: the left stick
-//! moves the map under a fixed reticle in the middle of the screen, the
-//! triggers zoom (right in, left out), X puts a waypoint at the reticle (or
-//! takes it away when one is there) and the left stick's click centres the
-//! map on the player. So the mouse is turned into those inputs:
+//! moves the map, the triggers zoom (right in, left out), A (the map menu's
+//! accept, Enter on a keyboard: "Set Destination") sets the destination at
+//! the reticle and the left stick's click centres the map on the player. So
+//! the mouse is turned into those inputs:
 //!
 //! - a drag asks the map to move as far as the mouse did; the left stick
 //!   then moves it there at the map's own speed ([`PAN_SPEED`]);
 //! - a wheel notch holds a trigger for [`NOTCH`];
-//! - a click (left without a drag, or right) moves the clicked point under
-//!   the reticle the same way, then presses X;
+//! - a click (left without a drag, or right) presses A once the reticle has
+//!   settled. With larp the reticle already follows the mouse cursor (seen
+//!   on build b99f876b), so the clicked point is under it. Without that
+//!   ([`MapMouse::with_slide`]), the click first moves the clicked point
+//!   under a reticle fixed in the middle of the screen, the same way as a
+//!   drag;
 //! - the middle button centres on the player.
 //!
 //! Positions are in units of the window's client height (0..1 top to
@@ -32,8 +36,11 @@ const PAN_DONE: f32 = 0.002;
 /// Time constant of the pan's ending (seconds): what is left to do is done
 /// at this many times its size per second, up to the top speed.
 const PAN_EASE: f32 = 0.1;
-/// The map's own easing after the stick lets go, before X is pressed.
+/// The map's own easing after the stick lets go, before A is pressed.
 const SETTLE: f32 = 0.25;
+/// The wait after a click before A, when the reticle follows the cursor: one
+/// more pad reading or so for the reticle to be where the click was.
+const CLICK_SETTLE: f32 = 0.15;
 /// How long a button is held for a press, in seconds.
 const PRESS: f32 = 0.1;
 /// Clicks above this (the tab bar) are not on the map.
@@ -66,8 +73,8 @@ pub struct Out {
     /// Left and right trigger.
     pub lt: f32,
     pub rt: f32,
-    /// X (waypoint).
-    pub x: bool,
+    /// A (set the destination at the reticle).
+    pub accept: bool,
     /// The left stick's click (centre on the player).
     pub ls: bool,
 }
@@ -77,9 +84,9 @@ pub struct Out {
 pub enum Event {
     DragStart,
     DragEnd,
-    /// A click: the point (client heights) goes under the reticle.
+    /// A click at a point (client heights).
     Click(f32, f32),
-    /// X pressed for a click's waypoint.
+    /// A pressed for a click's destination.
     Waypoint,
     Zoom(i32),
     Centre,
@@ -87,6 +94,8 @@ pub enum Event {
 
 #[derive(Debug, Default)]
 pub struct MapMouse {
+    /// A click moves the clicked point under a fixed reticle first.
+    slide: bool,
     was_open: bool,
     prev: Option<Sample>,
     /// Where the left button went down, and whether it became a drag.
@@ -101,11 +110,26 @@ pub struct MapMouse {
     zoom: f32,
     /// A click's waypoint waits for the pan, then the map's settling.
     waypoint: Option<f32>,
-    x_hold: f32,
+    a_hold: f32,
     ls_hold: f32,
 }
 
 impl MapMouse {
+    /// Clicks slide the clicked point under a reticle fixed at `centre` (see
+    /// [`Self::step`]) before A, for a map whose reticle does not follow the
+    /// cursor.
+    pub fn with_slide(slide: bool) -> Self {
+        Self {
+            slide,
+            ..Self::default()
+        }
+    }
+
+    /// Whether clicks slide the point under a fixed reticle.
+    pub fn slides(&self) -> bool {
+        self.slide
+    }
+
     /// One pad reading: `open` whether the map is up, `s` the mouse,
     /// `dt` seconds since the last reading, `centre` the reticle (client
     /// heights). Events go to `ev`.
@@ -119,7 +143,7 @@ impl MapMouse {
     ) -> Out {
         let dt = dt.clamp(0.0, 0.1);
         if !open {
-            *self = Self::default();
+            *self = Self::with_slide(self.slide);
             return Out::default();
         }
         if !self.was_open {
@@ -196,7 +220,7 @@ impl MapMouse {
                 *w -= dt;
                 if *w <= 0.0 {
                     self.waypoint = None;
-                    self.x_hold = PRESS;
+                    self.a_hold = PRESS;
                     ev.push(Event::Waypoint);
                 }
             }
@@ -211,9 +235,9 @@ impl MapMouse {
             self.zoom = (self.zoom + dt).min(0.0);
         }
 
-        if self.x_hold > 0.0 {
-            out.x = true;
-            self.x_hold -= dt;
+        if self.a_hold > 0.0 {
+            out.accept = true;
+            self.a_hold -= dt;
         }
         if self.ls_hold > 0.0 {
             out.ls = true;
@@ -229,8 +253,12 @@ impl MapMouse {
 
     fn click(&mut self, x: f32, y: f32, centre: (f32, f32), ev: &mut Vec<Event>) {
         ev.push(Event::Click(x, y));
-        self.add_pan(centre.0 - x, centre.1 - y);
-        self.waypoint = Some(SETTLE);
+        if self.slide {
+            self.add_pan(centre.0 - x, centre.1 - y);
+            self.waypoint = Some(SETTLE);
+        } else {
+            self.waypoint = Some(CLICK_SETTLE);
+        }
     }
 }
 
@@ -379,12 +407,36 @@ mod tests {
         // Dragging right pushes the stick left (the view goes the other way).
         assert!(outs.iter().any(|o| o.lx < -0.5));
         assert_eq!(ev, vec![Event::DragStart, Event::DragEnd]);
-        assert!(!outs.iter().any(|o| o.x), "no waypoint after a drag");
+        assert!(!outs.iter().any(|o| o.accept), "no waypoint after a drag");
     }
 
     #[test]
-    fn a_click_brings_the_point_to_the_reticle_then_presses_x_once() {
+    fn a_click_presses_a_once_where_it_is_without_moving_the_map() {
         let mut m = MapMouse::default();
+        let mut ev = Vec::new();
+        let mut outs = Vec::new();
+        // The game reads the pad about every 100 ms.
+        let dt = 0.1;
+        outs.push(m.step(true, at(1.2, 0.3, false), dt, C, &mut ev));
+        outs.push(m.step(true, at(1.2, 0.3, true), dt, C, &mut ev));
+        outs.push(m.step(true, at(1.2, 0.3, false), dt, C, &mut ev));
+        for _ in 0..20 {
+            outs.push(m.step(true, at(1.2, 0.3, false), dt, C, &mut ev));
+        }
+        assert!(outs.iter().all(|o| o.lx == 0.0 && o.ly == 0.0));
+        let first = outs.iter().position(|o| o.accept).expect("A pressed");
+        assert!(first <= 5, "A soon after the click: {first}");
+        let presses = outs
+            .windows(2)
+            .filter(|w| w[1].accept && !w[0].accept)
+            .count();
+        assert_eq!(presses, 1);
+        assert_eq!(ev, vec![Event::Click(1.2, 0.3), Event::Waypoint]);
+    }
+
+    #[test]
+    fn with_slide_a_click_brings_the_point_to_the_reticle_then_presses_a_once() {
+        let mut m = MapMouse::with_slide(true);
         let mut ev = Vec::new();
         let mut outs = Vec::new();
         outs.push(m.step(true, at(1.2, 0.3, false), DT, C, &mut ev));
@@ -394,13 +446,16 @@ mod tests {
         let (x, y) = travel(&outs);
         assert!((x - (C.0 - 1.2)).abs() < 0.002, "{x}");
         assert!((y - (C.1 - 0.3)).abs() < 0.002, "{y}");
-        let first_x = outs.iter().position(|o| o.x).expect("X pressed");
+        let first_x = outs.iter().position(|o| o.accept).expect("A pressed");
         let last_pan = outs
             .iter()
             .rposition(|o| o.lx != 0.0 || o.ly != 0.0)
             .unwrap();
-        assert!(first_x > last_pan, "X only once the map is there");
-        let presses = outs.windows(2).filter(|w| w[1].x && !w[0].x).count();
+        assert!(first_x > last_pan, "A only once the map is there");
+        let presses = outs
+            .windows(2)
+            .filter(|w| w[1].accept && !w[0].accept)
+            .count();
         assert_eq!(presses, 1);
         assert_eq!(ev, vec![Event::Click(1.2, 0.3), Event::Waypoint]);
     }
@@ -481,6 +536,15 @@ mod tests {
         let o = m.step(true, at(0.5, 0.5, false), DT, C, &mut ev);
         assert_eq!(o, Out::default());
         assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn the_click_mode_survives_the_map_closing() {
+        let mut m = MapMouse::with_slide(true);
+        let mut ev = Vec::new();
+        m.step(true, at(0.5, 0.5, false), DT, C, &mut ev);
+        m.step(false, at(0.5, 0.5, false), DT, C, &mut ev);
+        assert!(m.slides());
     }
 
     #[test]

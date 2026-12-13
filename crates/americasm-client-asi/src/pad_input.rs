@@ -23,7 +23,7 @@
 //! names a file of scripted mouse steps for the map (see [`crate::map_mouse::Script`]), and
 //! `AMERICASM_PAD_TRACE=1` logs the hook's readings every two seconds.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -42,7 +42,7 @@ pub struct PadState {
     pub axes: [f32; 6],
 }
 
-pub const BTN_X: u32 = 0x0010;
+pub const BTN_A: u32 = 0x0004;
 pub const BTN_LS: u32 = 0x1000;
 const AXIS_LT: usize = 0;
 const AXIS_RT: usize = 1;
@@ -148,8 +148,8 @@ pub fn merge_map_out(state: &mut PadState, out: &crate::map_mouse::Out) {
     further(&mut state.axes[AXIS_LY], out.ly);
     further(&mut state.axes[AXIS_LT], out.lt);
     further(&mut state.axes[AXIS_RT], out.rt);
-    if out.x {
-        state.buttons |= BTN_X;
+    if out.accept {
+        state.buttons |= BTN_A;
     }
     if out.ls {
         state.buttons |= BTN_LS;
@@ -177,6 +177,29 @@ static WHEEL: AtomicI32 = AtomicI32::new(0);
 static READINGS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static TRACE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Mouse buttons (left, right, middle) that went down since the last pad reading. The title
+/// reads the pad only about every 100 ms, so a short click can begin and end between two
+/// readings; the window procedure latches each press here ([`on_button_down`]).
+static PRESSED: [AtomicBool; 3] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+/// A map click was seen (pad thread); the tick then notes the blips as they were.
+static CLICKED: AtomicBool = AtomicBool::new(false);
+/// When A was last pressed for a click (ms on [`now_ms`]'s clock).
+static CLICK_A_AT: AtomicU64 = AtomicU64::new(0);
+/// How long after a click the tick looks for the destination blip (ms).
+const PROBE_MS: u64 = 3_000;
+
+/// After a map click: the blips before it, to find the destination blip it makes.
+struct ClickProbe {
+    at_ms: u64,
+    before: HashMap<u32, [f32; 3]>,
+}
+
+static PROBE: Mutex<Option<ClickProbe>> = Mutex::new(None);
 
 /// The thunk's memory, kept for the life of the process.
 static THUNK: Mutex<Option<TrampolineMem>> = Mutex::new(None);
@@ -330,6 +353,9 @@ fn on_reading(state: &mut PadState) {
     let mouse = if map_open || first {
         read_mouse()
     } else {
+        for p in &PRESSED {
+            p.store(false, Ordering::Relaxed);
+        }
         None
     };
     MOUSE_OURS.store(mouse.is_some(), Ordering::Relaxed);
@@ -405,8 +431,18 @@ fn map_step(
         note(match e {
             Event::DragStart => format!("drag from {:.3} {:.3}", sample.x, sample.y),
             Event::DragEnd => format!("drag ended at {:.3} {:.3}", sample.x, sample.y),
-            Event::Click(x, y) => format!("click at {x:.3} {y:.3}: moving it under the reticle"),
-            Event::Waypoint => "waypoint: X pressed".into(),
+            Event::Click(x, y) => {
+                CLICKED.store(true, Ordering::Release);
+                if m.map.slides() {
+                    format!("click at {x:.3} {y:.3}: moving it under the reticle")
+                } else {
+                    format!("click at {x:.3} {y:.3}: reticle under the cursor")
+                }
+            }
+            Event::Waypoint => {
+                CLICK_A_AT.store(now_ms(), Ordering::Release);
+                "set destination: A pressed".into()
+            }
             Event::Zoom(n) => format!("wheel {n:+}"),
             Event::Centre => "middle button: centre on the player".into(),
         });
@@ -430,7 +466,7 @@ fn mouse_init() -> MouseState {
         }
     });
     MouseState {
-        map: MapMouse::default(),
+        map: MapMouse::with_slide(std::env::var("AMERICASM_MAP_CLICK_SLIDE").as_deref() == Ok("1")),
         pause: PauseMouse::default(),
         last: None,
         test,
@@ -492,7 +528,13 @@ fn read_mouse() -> Option<RealMouse> {
     // Whole notches; a fine-scrolling wheel's rest stays for later.
     let notches = WHEEL.load(Ordering::Relaxed) / 120;
     WHEEL.fetch_sub(notches * 120, Ordering::Relaxed);
-    let (left, right, middle) = (down(0x01), down(0x02), down(0x04));
+    // Held now, or pressed since the last reading (a click shorter than the reading interval).
+    let pressed = |i: usize| PRESSED[i].swap(false, Ordering::AcqRel);
+    let (left, right, middle) = (
+        down(0x01) | pressed(0),
+        down(0x02) | pressed(1),
+        down(0x04) | pressed(2),
+    );
     Some(RealMouse {
         sample: Sample {
             x: p.x as f32 / h,
@@ -519,6 +561,17 @@ fn read_mouse() -> Option<RealMouse> {
     None
 }
 
+/// A mouse button went down on the game window (0 left, 1 right, 2 middle): kept for the next
+/// pad reading while the map or the pause menu's first screen is up.
+pub fn on_button_down(button: usize) {
+    if button < PRESSED.len()
+        && INSTALLED.load(Ordering::Relaxed)
+        && (MAP_OPEN.load(Ordering::Relaxed) || PAUSE_FIRST.load(Ordering::Relaxed))
+    {
+        PRESSED[button].store(true, Ordering::Release);
+    }
+}
+
 /// A `WM_MOUSEWHEEL` on the game window (`delta` in `WHEEL_DELTA` units).
 pub fn on_wheel(delta: i32) {
     if MAP_OPEN.load(Ordering::Relaxed) && INSTALLED.load(Ordering::Relaxed) {
@@ -534,12 +587,13 @@ pub fn wants_cursor() -> bool {
             || (PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed)))
 }
 
-/// Runtime tick: which pause screens are up, then what the mouse did since the last tick goes
-/// to the log.
-pub fn sync_from_tick(base: usize) {
+/// Runtime tick: which pause screens are up, what a map click did, then what the mouse did since
+/// the last tick goes to the log. `blip_pool_global` is the address of the blip pool pointer.
+pub fn sync_from_tick(base: usize, blip_pool_global: usize) {
     if !INSTALLED.load(Ordering::Acquire) || !ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    probe_click(base, blip_pool_global);
     let map = crate::pause_ui::map_open(base);
     let up = crate::pause_ui::pause_menu_visible(base) || map;
     let first = crate::pause_ui::pause_first_screen_open(base);
@@ -576,9 +630,153 @@ pub fn sync_from_tick(base: usize) {
     }
 }
 
+/// After a map click: notes the blips as they were, and once A went in, logs the blip that came
+/// or moved (the destination) with its world position, or that none did within [`PROBE_MS`].
+fn probe_click(base: usize, blip_pool_global: usize) {
+    let Ok(mut probe) = PROBE.lock() else { return };
+    let now = now_ms();
+    if CLICKED.swap(false, Ordering::AcqRel) {
+        let hovered = crate::pause_ui::map_hovered_blip_handle(base);
+        let before: HashMap<u32, [f32; 3]> = live_blips(blip_pool_global).into_iter().collect();
+        crate::diag_log::log(
+            "pad_mouse",
+            &format!(
+                "click: reticle on blip {} ({} blips before)",
+                hovered.map_or("none".to_owned(), |h| format!("{h:#x}")),
+                before.len()
+            ),
+        );
+        *probe = Some(ClickProbe { at_ms: now, before });
+        return;
+    }
+    let Some(p) = probe.as_ref() else { return };
+    let a_at = CLICK_A_AT.load(Ordering::Acquire);
+    if a_at >= p.at_ms {
+        let changed = changed_blips(&p.before, &live_blips(blip_pool_global));
+        if !changed.is_empty() {
+            for (h, [x, y, z]) in changed.iter().take(4) {
+                crate::diag_log::log(
+                    "pad_mouse",
+                    &format!(
+                        "destination: blip {h:#x} at world {x:.1} {y:.1} {z:.1} ({} ms after A)",
+                        now.saturating_sub(a_at)
+                    ),
+                );
+            }
+            *probe = None;
+            return;
+        }
+    }
+    if now.saturating_sub(p.at_ms) >= PROBE_MS {
+        crate::diag_log::log(
+            "pad_mouse",
+            &format!(
+                "destination: no blip came or moved within {PROBE_MS} ms of the click (A {})",
+                if a_at >= p.at_ms {
+                    "pressed"
+                } else {
+                    "not pressed"
+                }
+            ),
+        );
+        *probe = None;
+    }
+}
+
+/// Blips that are in `now` but not in `before`, or moved more than 1 m.
+pub fn changed_blips(
+    before: &HashMap<u32, [f32; 3]>,
+    now: &[(u32, [f32; 3])],
+) -> Vec<(u32, [f32; 3])> {
+    now.iter()
+        .filter(|(h, p)| {
+            before.get(h).is_none_or(|b| {
+                let d = (0..3).map(|i| (b[i] - p[i]).powi(2)).sum::<f32>();
+                d > 1.0
+            })
+        })
+        .copied()
+        .collect()
+}
+
+/// Blip slot layout (build b99f876b; the same reads as the story-blip sweep): pool pointer at the
+/// global (low 4 bits tagged), storage +0, stride +8, capacity +0xc, slot flags +0x28, allocated
+/// mask +0x30; in a blip, world position +0xd0, handle +0x140, pending delete +0x14a.
+const BLIP_STRIDE: usize = 0x150;
+const BLIP_POS_OFF: usize = 0xd0;
+const BLIP_HANDLE_OFF: usize = 0x140;
+const BLIP_PENDING_DELETE_OFF: usize = 0x14a;
+
+/// Every live blip: handle and world position.
+fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3])> {
+    use crate::discovery::is_readable_range;
+    let rd64 = |a: usize| {
+        // SAFETY: each caller checks the range first.
+        unsafe { std::ptr::read_unaligned(a as *const u64) as usize & !0xf }
+    };
+    let rd32 = |a: usize| {
+        // SAFETY: each caller checks the range first.
+        unsafe { std::ptr::read_unaligned(a as *const u32) }
+    };
+    let mut out = Vec::new();
+    if !is_readable_range(blip_pool_global, 8) {
+        return out;
+    }
+    let pool = rd64(blip_pool_global);
+    if pool < 0x1_0000 || !is_readable_range(pool, 0x38) {
+        return out;
+    }
+    let (storage, stride, cap) = (
+        rd64(pool),
+        rd32(pool + 8) as usize,
+        rd32(pool + 0xc) as usize,
+    );
+    let (flags, mask) = (rd64(pool + 0x28), rd32(pool + 0x30));
+    if storage == 0
+        || flags == 0
+        || mask == 0
+        || stride != BLIP_STRIDE
+        || cap == 0
+        || cap > 8192
+        || !is_readable_range(flags, cap * 4)
+        || !is_readable_range(storage, cap * BLIP_STRIDE)
+    {
+        return out;
+    }
+    for i in 0..cap {
+        if (!rd32(flags + i * 4)) & mask != 0 {
+            continue;
+        }
+        let b = storage + i * BLIP_STRIDE;
+        // SAFETY: inside the storage range checked above.
+        if unsafe { *((b + BLIP_PENDING_DELETE_OFF) as *const u8) } != 0 {
+            continue;
+        }
+        let pos = [0, 4, 8].map(|o| f32::from_bits(rd32(b + BLIP_POS_OFF + o)));
+        out.push((rd32(b + BLIP_HANDLE_OFF), pos));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_or_moved_blips_count() {
+        let before: HashMap<u32, [f32; 3]> = [(1, [0.0, 0.0, 0.0]), (2, [10.0, 10.0, 0.0])]
+            .into_iter()
+            .collect();
+        let now = [
+            (1, [0.2, 0.0, 0.0]),
+            (2, [50.0, 10.0, 0.0]),
+            (3, [-5.0, 7.0, 1.0]),
+        ];
+        assert_eq!(
+            changed_blips(&before, &now),
+            vec![(2, [50.0, 10.0, 0.0]), (3, [-5.0, 7.0, 1.0])]
+        );
+    }
 
     #[test]
     fn taps_are_held_then_released_one_at_a_time() {
@@ -601,7 +799,7 @@ mod tests {
     #[test]
     fn the_map_output_only_pushes_further() {
         let mut s = PadState {
-            buttons: 0x0004,
+            buttons: 0x0040,
             axes: [0.0, 0.0, 0.9, -0.1, 0.0, 0.0],
         };
         let out = crate::map_mouse::Out {
@@ -609,12 +807,12 @@ mod tests {
             ly: 0.4,
             lt: 0.0,
             rt: 1.0,
-            x: true,
+            accept: true,
             ls: false,
         };
         merge_map_out(&mut s, &out);
         assert_eq!(s.axes, [0.0, 1.0, 0.9, 0.4, 0.0, 0.0]);
-        assert_eq!(s.buttons, 0x0004 | BTN_X);
+        assert_eq!(s.buttons, 0x0040 | BTN_A);
     }
 
     #[test]
