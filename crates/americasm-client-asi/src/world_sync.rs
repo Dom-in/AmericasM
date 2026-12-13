@@ -3071,6 +3071,21 @@ impl StandaloneWorldSync {
         self.pending_anims.push(anim);
     }
 
+    /// Background polls may have drained emotes before a leave and rejoin
+    /// reached the same script tick. Never dispatch those to the next occupant.
+    pub(crate) fn forget_peer_emotes(&mut self, player_id: PlayerId) {
+        self.pending_anims
+            .retain(|anim| anim.player_id != player_id);
+        self.active_anims.remove(&player_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emote_state_for_test(
+        &mut self,
+    ) -> (&[AnimSync], &mut HashMap<PlayerId, AnimSync>) {
+        (&self.pending_anims, &mut self.active_anims)
+    }
+
     /// Returns the currently tracked active emote for `player_id`, if any.
     pub fn active_anim(&self, player_id: PlayerId) -> Option<&AnimSync> {
         self.active_anims.get(&player_id)

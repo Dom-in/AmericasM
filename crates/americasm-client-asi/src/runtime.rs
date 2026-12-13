@@ -4372,6 +4372,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 }
             }
             ClientEvent::PlayerLeft { player_id, reason } => {
+                rt.world_sync.forget_peer_emotes(player_id);
                 rt.active_speakers.remove(&player_id);
                 if let Some(voice) = &mut rt.voice {
                     voice.remove_speaker(player_id, reason == "routing_bucket");
@@ -9538,6 +9539,50 @@ mod tests {
             ped_model: 3,
         });
         rt
+    }
+
+    #[test]
+    fn peer_departure_retires_emotes_drained_during_a_script_stall() {
+        let pid = PlayerId(2);
+        let other = PlayerId(3);
+        let emote = |player_id, clip_hash| AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        for reason in ["routing_bucket", "quit"] {
+            let mut rt = AsiRuntime::new();
+            let (_, active) = rt.world_sync.emote_state_for_test();
+            active.insert(pid, emote(pid, 8));
+            active.insert(other, emote(other, 9));
+            // An earlier background poll already drained these from the transport.
+            rt.world_sync.queue_anim_sync(emote(pid, 10));
+            rt.world_sync.queue_anim_sync(emote(other, 11));
+            handle_client_events(
+                &mut rt,
+                vec![
+                    ClientEvent::PlayerLeft {
+                        player_id: pid,
+                        reason: reason.into(),
+                    },
+                    ClientEvent::PlayerJoined(americasm_proto::PeerInfo {
+                        player_id: pid,
+                        nickname: "Back".into(),
+                        ped_model: 0x1234,
+                    }),
+                ],
+            );
+            // World events for this poll follow its lifecycle events.
+            rt.world_sync.queue_anim_sync(emote(pid, 12));
+            let (pending, active) = rt.world_sync.emote_state_for_test();
+            let clips: Vec<_> = pending.iter().map(|a| a.clip_hash).collect();
+            assert_eq!(clips, [11, 12], "{reason}");
+            assert!(!active.contains_key(&pid), "{reason}");
+            assert_eq!(active[&other].clip_hash, 9);
+        }
     }
 
     #[test]
