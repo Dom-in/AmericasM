@@ -48,6 +48,12 @@ pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = americasm_proto::BOOT_SPAWN_POS
 /// Maximum bounded time spent waiting for world collision streaming before proceeding.
 pub const STREAM_WORLD_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long after `CGame::InitSession` finishes before world streaming is enabled in
+/// `StreamWorld`. Enabling it on the first ticks after the session starts hung the GPU on an
+/// AMD RX 9070 (larp: "device removed" about 1.5 s later, every boot); 500 ms later it never
+/// did in tests, 200 ms later it still did. Twice the safe margin.
+pub const STREAM_ENABLE_SETTLE: Duration = Duration::from_secs(1);
+
 /// Minimum interval between bounded synchronous `LoadAllRequestedObjects()` pumps during `StreamWorld`.
 pub const STREAM_PUMP_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -644,6 +650,10 @@ pub struct SaveFreeBootMachine {
     phase_entered_at: Instant,
     default_spawn_written: bool,
     stream_focus_requested: bool,
+    /// When `StreamWorld` first saw the session started.
+    session_seen_at: Option<Instant>,
+    /// When `StreamWorld` enabled world streaming.
+    stream_enabled_at: Option<Instant>,
     last_stream_pump_at: Option<Instant>,
     dismiss_ticks: u32,
     dismiss_forced: bool,
@@ -668,6 +678,8 @@ impl SaveFreeBootMachine {
             phase_entered_at: now,
             default_spawn_written: false,
             stream_focus_requested: false,
+            session_seen_at: None,
+            stream_enabled_at: None,
             last_stream_pump_at: None,
             dismiss_ticks: 0,
             dismiss_forced: false,
@@ -729,6 +741,8 @@ impl SaveFreeBootMachine {
                 let local_ped = ops.read_local_player();
                 if session_started || local_ped != 0 {
                     self.stream_focus_requested = false;
+                    self.session_seen_at = None;
+                    self.stream_enabled_at = None;
                     self.last_stream_pump_at = None;
                     self.transition(
                         BootPhase::StreamWorld,
@@ -739,10 +753,15 @@ impl SaveFreeBootMachine {
             }
             BootPhase::StreamWorld => {
                 // Enable RAGE9 world streaming (`fn_enable_world_streaming` -> `g_world_streaming_enabled = 1`)
-                // as soon as `CGame::InitSession` finishes (`is_session_started()`), unlocking
-                // `CStreaming`, `CBoxStreamer` collision, `CPopulation`, and `CRenderPhaseGBuf` 3D geometry.
+                // [`STREAM_ENABLE_SETTLE`] after `CGame::InitSession` finishes (`is_session_started()`),
+                // unlocking `CStreaming`, `CBoxStreamer` collision, `CPopulation`, and `CRenderPhaseGBuf`
+                // 3D geometry.
                 if ops.is_session_started() {
-                    let _ = ops.enable_world_streaming();
+                    let seen = *self.session_seen_at.get_or_insert(now);
+                    if now.saturating_duration_since(seen) >= STREAM_ENABLE_SETTLE {
+                        let _ = ops.enable_world_streaming();
+                        self.stream_enabled_at.get_or_insert(now);
+                    }
                 }
                 if !self.stream_focus_requested {
                     self.stream_focus_requested = true;
@@ -765,7 +784,12 @@ impl SaveFreeBootMachine {
                 let elapsed = now.saturating_duration_since(self.phase_entered_at);
                 let col_status =
                     ops.has_collision_loaded_around(self.spawn_pos, STREAM_COLLISION_CHECK_RADIUS);
-                let timed_out = elapsed >= STREAM_WORLD_TIMEOUT;
+                // Collision gets the full timeout once streaming is on; without it (the session
+                // not started) the phase ends after the timeout plus the settle.
+                let timed_out = match self.stream_enabled_at {
+                    Some(t) => now.saturating_duration_since(t) >= STREAM_WORLD_TIMEOUT,
+                    None => elapsed >= STREAM_WORLD_TIMEOUT + STREAM_ENABLE_SETTLE,
+                };
                 let done = match col_status {
                     Some(true) => true,
                     Some(false) => timed_out,
