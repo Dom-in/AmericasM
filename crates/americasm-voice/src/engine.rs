@@ -685,11 +685,11 @@ impl LiveAudioEngine {
                     dst[1] += s * radio_gain;
                 }
                 mixed_any = true;
-            } else {
-                let spk_pos = speaker_positions
-                    .get(&pid)
-                    .copied()
-                    .unwrap_or(listener_pose.pos);
+            } else if radio_freq == 0 {
+                // Consume only this frame. Radio from the same peer needs no world pose.
+                let Some(&spk_pos) = speaker_positions.get(&pid) else {
+                    continue;
+                };
                 let params = self.spatial_mixer.mix_speaker_f32(
                     pid,
                     listener_pose,
@@ -787,6 +787,40 @@ mod tests {
             radio_freq,
             data: vec![1; 640],
         })
+    }
+
+    #[test]
+    fn missing_proximity_pose_skips_only_that_frame_in_a_mixed_queue() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([10., 20., 0.], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        let mut frames = synthetic_speech(1, 0).collect::<Vec<_>>();
+        frames[1].radio_freq = 42;
+        engine.ingest_rx_frames(frames, now);
+        let absent = HashMap::new();
+        assert!(!engine.step_rx_mix(listener, &absent, now));
+        assert_eq!(engine.playback_ring().available(), 0);
+        assert!(engine.step_rx_mix(listener, &absent, now));
+        let near = HashMap::from([(PlayerId(2), [11., 20., 0.])]);
+        assert!(engine.step_rx_mix(listener, &near, now));
+    }
+
+    #[test]
+    fn nonfinite_proximity_positions_produce_no_audio_or_mixer_state() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.ingest_rx_frames(synthetic_speech(1, 0), now);
+        for pos in [
+            [f32::NAN, 0., 0.],
+            [0., f32::INFINITY, 0.],
+            [0., 0., f32::NEG_INFINITY],
+        ] {
+            let positions = HashMap::from([(PlayerId(2), pos)]);
+            assert!(!engine.step_rx_mix(listener, &positions, now));
+            assert_eq!(engine.spatial_mixer.tracked_speakers(), 0);
+        }
     }
 
     #[test]
@@ -893,8 +927,9 @@ mod tests {
         let mut engine = LiveAudioEngine::headless();
         let base = Instant::now();
         let listener = ListenerPose::from_pos_heading([0.0; 3], 0.0);
-        let positions = HashMap::new();
+        let mut positions = HashMap::new();
         for i in 1u16..=120u16 {
+            positions.insert(PlayerId(i), [1., 0., 0.]);
             let now = base + Duration::from_millis(u64::from(i));
             let frames = (1u32..=3).map(|seq| VoiceFrame {
                 speaker_id: PlayerId(i),
@@ -933,7 +968,8 @@ mod tests {
             });
             engine.ingest_rx_frames(frames, now);
             let pose = ListenerPose::from_pos_heading([0.0; 3], 0.0);
-            assert!(engine.step_rx_mix(pose, &HashMap::new(), now));
+            let positions = HashMap::from([(PlayerId(1), [1., 0., 0.])]);
+            assert!(engine.step_rx_mix(pose, &positions, now));
             let mut out = vec![0i16; OPUS_FRAME_SAMPLES * 2];
             engine.pop_playback_pcm(&mut out);
             assert!(out.iter().any(|&s| s != 0));
