@@ -56,6 +56,8 @@ float4 PSMain(VsOut i) : SV_Target {
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CAPTURES_INPUT: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CREATOR_OPEN: AtomicBool = AtomicBool::new(false);
+static STREAMER_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
+static STREAMER_HIDE_UNCLASSIFIED_NUI: AtomicBool = AtomicBool::new(true);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
@@ -274,6 +276,11 @@ pub fn is_gameplay_input_suppressed() -> bool {
 fn sync_overlay_ui_flags(ui: &StandaloneOverlayUi) {
     OVERLAY_CAPTURES_INPUT.store(ui.captures_input(), Ordering::Release);
     OVERLAY_CREATOR_OPEN.store(ui.creator_open, Ordering::Release);
+    STREAMER_MODE_ENABLED.store(ui.streamer_mode.is_enabled(), Ordering::Release);
+    STREAMER_HIDE_UNCLASSIFIED_NUI.store(
+        ui.streamer_mode.config().hide_unclassified_nui,
+        Ordering::Release,
+    );
 }
 
 /// Returns `true` when the standalone D3D12 overlay itself is capturing mouse/keyboard input
@@ -368,16 +375,42 @@ struct SharedOverlayState {
     proton_bridge: ProtonFallbackBridge,
 }
 
+const MAX_PENDING_SCRIPT_COMMANDS: usize = 128;
+
+// Dedicated uncontended privacy-class map (never locked by D3D12 `Present()`), so
+// `should_hide_nui_resource` never fails open under overlay lock contention.
+static NUI_PRIVACY_CLASSES: OnceLock<
+    Mutex<std::collections::BTreeMap<String, americasm_resources::manifest::NuiPrivacyClass>>,
+> = OnceLock::new();
+
+fn nui_privacy_map() -> std::sync::MutexGuard<
+    'static,
+    std::collections::BTreeMap<String, americasm_resources::manifest::NuiPrivacyClass>,
+> {
+    NUI_PRIVACY_CLASSES
+        .get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 // Producers never wait for the renderer. Only the consumer locks both
 // mutexes, always taking the overlay first. Keep the same bounds as the HUD.
 struct PendingMessages {
     chat: std::collections::VecDeque<String>,
     toasts: std::collections::VecDeque<String>,
+    notification_commands:
+        std::collections::VecDeque<crate::notification_center::ScriptNotificationCommand>,
+    streamer_commands: std::collections::VecDeque<crate::streamer_mode::StreamerScriptCommand>,
+    nui_privacy_updates:
+        std::collections::VecDeque<(String, americasm_resources::manifest::NuiPrivacyClass)>,
 }
 
 static PENDING_MESSAGES: Mutex<PendingMessages> = Mutex::new(PendingMessages {
     chat: std::collections::VecDeque::new(),
     toasts: std::collections::VecDeque::new(),
+    notification_commands: std::collections::VecDeque::new(),
+    streamer_commands: std::collections::VecDeque::new(),
+    nui_privacy_updates: std::collections::VecDeque::new(),
 });
 
 fn pending_messages() -> std::sync::MutexGuard<'static, PendingMessages> {
@@ -396,6 +429,41 @@ impl SharedOverlayState {
         }
         for text in pending.toasts.drain(..) {
             self.ui.push_toast(text);
+        }
+        let mut flags_dirty = false;
+        for (resource, class) in pending.nui_privacy_updates.drain(..) {
+            self.ui
+                .streamer_mode
+                .register_nui_resource_privacy(&resource, class);
+            flags_dirty = true;
+        }
+        for cmd in pending.notification_commands.drain(..) {
+            let now_ms = self.ui.monotonic_ms();
+            let utc = crate::notification_center::current_utc_secs();
+            match self
+                .ui
+                .notification_center
+                .apply_script_command(cmd, now_ms, utc)
+            {
+                crate::notification_center::ScriptCommandResult::InboxOpen(open) => {
+                    self.ui.set_notification_inbox_open(open);
+                }
+                crate::notification_center::ScriptCommandResult::ToggleInbox => {
+                    self.ui.toggle_notification_inbox();
+                }
+                _ => {}
+            }
+            flags_dirty = true;
+        }
+        for cmd in pending.streamer_commands.drain(..) {
+            self.ui.streamer_mode.apply_script_command(cmd);
+            if !self.ui.streamer_mode.is_enabled() {
+                self.ui.streamer_ui.panel_open = false;
+            }
+            flags_dirty = true;
+        }
+        if flags_dirty {
+            sync_overlay_ui_flags(&self.ui);
         }
     }
 }
@@ -642,60 +710,99 @@ pub fn push_toast(text: String) {
     }
 }
 
-/// Applies a validated F03 Notification Center scripting command to the overlay UI.
+/// Queues a validated F03 Notification Center scripting command for delivery to the overlay UI
+/// (never dropped under D3D12 `Present()` lock contention).
 pub fn apply_notification_command(cmd: crate::notification_center::ScriptNotificationCommand) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
-        let now_ms = st.ui.monotonic_ms();
-        let utc = crate::notification_center::current_utc_secs();
-        match st.ui.notification_center.apply_script_command(cmd, now_ms, utc) {
-            crate::notification_center::ScriptCommandResult::InboxOpen(open) => {
-                st.ui.set_notification_inbox_open(open);
-            }
-            crate::notification_center::ScriptCommandResult::ToggleInbox => {
-                st.ui.toggle_notification_inbox();
-            }
-            _ => {}
+    {
+        let mut queue = pending_messages();
+        if queue.notification_commands.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.notification_commands.pop_front();
         }
-        sync_overlay_ui_flags(&st.ui);
+        queue.notification_commands.push_back(cmd);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
     }
 }
 
-/// Applies a validated F07 Streamer Mode scripting command to the overlay UI.
+/// Queues a validated F07 Streamer Mode scripting command for delivery to the overlay UI
+/// (never dropped under D3D12 `Present()` lock contention; enabling takes effect fail-closed at once).
 pub fn apply_streamer_command(cmd: crate::streamer_mode::StreamerScriptCommand) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
-        st.ui.streamer_mode.apply_script_command(cmd);
-        if !st.ui.streamer_mode.is_enabled() {
-            st.ui.streamer_ui.panel_open = false;
+    if matches!(cmd, crate::streamer_mode::StreamerScriptCommand::SetEnabled(true)) {
+        STREAMER_MODE_ENABLED.store(true, Ordering::Release);
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.streamer_commands.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.streamer_commands.pop_front();
         }
-        sync_overlay_ui_flags(&st.ui);
+        queue.streamer_commands.push_back(cmd);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
     }
 }
 
-/// Registers a resource's `[nui].privacy` class with the single-owner F07 Streamer Mode controller.
+/// Registers a resource's `[nui].privacy` class with the single-owner F07 Streamer Mode controller
+/// and the uncontended NUI privacy lookup table.
 pub fn register_nui_resource_privacy(
     resource: &str,
     class: americasm_resources::manifest::NuiPrivacyClass,
 ) {
-    if let Ok(mut st) = overlay_state_lock().lock() {
-        st.ui
-            .streamer_mode
-            .register_nui_resource_privacy(resource, class);
+    let key = resource.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    {
+        let mut map = nui_privacy_map();
+        if map.len() < crate::streamer_mode::MAX_SENSITIVE_UI_REGISTRATIONS
+            || map.contains_key(&key)
+        {
+            map.insert(key.clone(), class);
+        }
+    }
+    {
+        let mut queue = pending_messages();
+        if queue.nui_privacy_updates.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.nui_privacy_updates.pop_front();
+        }
+        queue.nui_privacy_updates.push_back((key, class));
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
     }
 }
 
 /// Returns `true` if F07 Streamer Mode is currently active.
+///
+/// Lock-free atomic mirror so D3D12 `Present()` lock contention never fails open.
 pub fn is_streamer_mode_enabled() -> bool {
-    overlay_state_lock()
-        .try_lock()
-        .is_ok_and(|st| st.ui.streamer_mode.is_enabled())
+    let _ = overlay_state_lock();
+    STREAMER_MODE_ENABLED.load(Ordering::Acquire)
 }
 
 /// Returns `true` if `resource`'s normal WebView2/NUI frame should be hidden under active
 /// F07 Streamer Mode (hiding `Sensitive` and, by default, `Unclassified` NUI frames).
+///
+/// Reads lock-free atomics and an uncontended privacy map so D3D12 `Present()` lock contention
+/// never fails open or exposes sensitive/unclassified NUI frames on stream.
 pub fn should_hide_nui_resource(resource: &str) -> bool {
-    overlay_state_lock()
-        .try_lock()
-        .is_ok_and(|st| st.ui.streamer_mode.should_hide_nui_resource(resource))
+    let _ = overlay_state_lock();
+    if !STREAMER_MODE_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    let key = resource.trim().to_ascii_lowercase();
+    let class = nui_privacy_map()
+        .get(&key)
+        .copied()
+        .unwrap_or(americasm_resources::manifest::NuiPrivacyClass::Unclassified);
+    match class {
+        americasm_resources::manifest::NuiPrivacyClass::Safe => false,
+        americasm_resources::manifest::NuiPrivacyClass::Sensitive => true,
+        americasm_resources::manifest::NuiPrivacyClass::Unclassified => {
+            STREAMER_HIDE_UNCLASSIFIED_NUI.load(Ordering::Acquire)
+        }
+    }
 }
 
 /// Updates the client Lua `ShowHelpText` prompt on the in-world HUD.
@@ -2861,5 +2968,93 @@ mod nui_emergency_release_tests {
 
         super::notify_character_ready();
         assert!(!super::is_creator_open());
+    }
+
+    #[test]
+    fn f03_f07_streamer_privacy_never_fails_open_and_commands_survive_present_lock_contention() {
+        use crate::notification_center::{NotificationRequest, ScriptNotificationCommand};
+        use crate::streamer_mode::{SensitiveUiKind, StreamerScriptCommand};
+        use americasm_resources::manifest::NuiPrivacyClass;
+
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        super::notify_entered_world();
+
+        // Register Safe, Unclassified, and Sensitive NUI resources.
+        super::register_nui_resource_privacy("hud-speedo-locktest", NuiPrivacyClass::Safe);
+        super::register_nui_resource_privacy("legacy-phone-locktest", NuiPrivacyClass::Unclassified);
+        super::register_nui_resource_privacy("bank-panel-locktest", NuiPrivacyClass::Sensitive);
+
+        // Hold `overlay_state_lock()` like D3D12 `Present()` rasterizing a dirty frame!
+        let held = overlay_state_lock().lock().expect("overlay lock");
+
+        // 1. Enable Streamer Mode + register sensitive UI + push F03 notice WHILE lock is held.
+        super::apply_streamer_command(StreamerScriptCommand::SetEnabled(true));
+        super::apply_streamer_command(StreamerScriptCommand::RegisterSensitiveUi {
+            resource: "bank-panel-locktest".to_owned(),
+            element_id: "account-number".to_owned(),
+            kind: SensitiveUiKind::PersonalIdentifier,
+            fallback_label: "Hidden Account".to_owned(),
+        });
+        super::apply_notification_command(ScriptNotificationCommand::Push(NotificationRequest {
+            resource: "jobs-locktest".to_owned(),
+            title: "Dispatch".to_owned(),
+            body: "Contention-safe notification delivery".to_owned(),
+            category: crate::notification_center::NotificationCategory::default(),
+            channel_hint: None,
+            priority: crate::notification_center::NotificationPriority::Normal,
+            scope: crate::notification_center::NotificationScope::ServerSession,
+            sensitive: false,
+            group_key: None,
+            duration_ms: None,
+            missed_while_busy: false,
+        }));
+
+        // 2. While `overlay_state_lock()` is STILL held, privacy MUST NOT fail open!
+        assert!(
+            super::is_streamer_mode_enabled(),
+            "is_streamer_mode_enabled must stay true under Present lock contention"
+        );
+        assert!(
+            !super::should_hide_nui_resource("hud-speedo-locktest"),
+            "Safe NUI remains visible under contention"
+        );
+        assert!(
+            super::should_hide_nui_resource("legacy-phone-locktest"),
+            "Unclassified NUI must stay hidden (fail-closed) under Present lock contention"
+        );
+        assert!(
+            super::should_hide_nui_resource("bank-panel-locktest"),
+            "Sensitive NUI must stay hidden (fail-closed) under Present lock contention"
+        );
+        assert!(
+            super::should_hide_nui_resource("unknown-res-locktest"),
+            "Unknown NUI must stay hidden (fail-closed) under Present lock contention"
+        );
+        drop(held);
+
+        // 3. Next HUD update drains queued F03 + F07 commands without dropping any!
+        super::update_hud_snapshot(Default::default());
+        {
+            let st = overlay_state_lock().lock().expect("overlay lock");
+            assert!(st.ui.streamer_mode.is_enabled());
+            assert!(
+                st.ui.streamer_mode.sensitive_ui_count() >= 1,
+                "queued RegisterSensitiveUi command must survive Present lock contention"
+            );
+            assert!(
+                st.ui
+                    .notification_center
+                    .entries()
+                    .iter()
+                    .any(|e| e.body == "Contention-safe notification delivery"),
+                "queued F03 notification command must survive Present lock contention"
+            );
+        }
+
+        // 4. Turning Streamer Mode off restores normal visibility cleanly (clean up global state).
+        super::apply_streamer_command(StreamerScriptCommand::SetEnabled(false));
+        assert!(!super::is_streamer_mode_enabled());
+        assert!(!super::should_hide_nui_resource("legacy-phone-locktest"));
+        assert!(!super::should_hide_nui_resource("bank-panel-locktest"));
     }
 }
