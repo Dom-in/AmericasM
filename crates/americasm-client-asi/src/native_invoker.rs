@@ -29,24 +29,28 @@ pub const MAX_NATIVE_ARGS: usize = 16;
 pub const NATIVE_PROLOGUE_SCAN_LEN: usize = 48;
 
 /// RAGE9 `scrNativeCallContext` passed in `RCX` to every native handler.
+///
+/// Laid out as the script VM builds it on b99f876b, just before `script_vm_native_dispatch_site`
+/// (rva 0x3de7425..0x3de7468, the context at `[rsp+0xa8]`): the argument pointer at +0x00 (the
+/// VM stack top minus `argc * 8`), the return pointer at +0x08 (the stack top, or null when the
+/// native returns nothing), the argument count at +0x10 and the return count at +0x14. A game
+/// test with this layout called `REQUEST_MODEL` with a model name and the model loaded.
 #[repr(C, align(16))]
 #[derive(Debug)]
 pub struct NativeCallContext {
+    pub args: *const u64,
     pub return_value: *mut u64,
     pub arg_count: u32,
-    pub _pad0: u32,
-    pub args: *const u64,
-    pub data_count: i32,
-    pub _pad1: u32,
+    pub return_count: u32,
     pub scratch_ptrs: [usize; 4],
     pub scratch_vecs: [[f32; 4]; 4],
 }
 
 const _: () = assert!(std::mem::align_of::<NativeCallContext>() == 16);
-const _: () = assert!(std::mem::offset_of!(NativeCallContext, return_value) == 0x00);
-const _: () = assert!(std::mem::offset_of!(NativeCallContext, arg_count) == 0x08);
-const _: () = assert!(std::mem::offset_of!(NativeCallContext, args) == 0x10);
-const _: () = assert!(std::mem::offset_of!(NativeCallContext, data_count) == 0x18);
+const _: () = assert!(std::mem::offset_of!(NativeCallContext, args) == 0x00);
+const _: () = assert!(std::mem::offset_of!(NativeCallContext, return_value) == 0x08);
+const _: () = assert!(std::mem::offset_of!(NativeCallContext, arg_count) == 0x10);
+const _: () = assert!(std::mem::offset_of!(NativeCallContext, return_count) == 0x14);
 
 /// Outcome stored in a queued native call's completion slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,12 +237,10 @@ impl NativeCallQueue {
 
             let mut ret_buf = [0u64; 3];
             let mut ctx = NativeCallContext {
+                args: item.args.as_ptr(),
                 return_value: ret_buf.as_mut_ptr(),
                 arg_count: item.arg_count as u32,
-                _pad0: 0,
-                args: item.args.as_ptr(),
-                data_count: 0,
-                _pad1: 0,
+                return_count: 0,
                 scratch_ptrs: [0; 4],
                 scratch_vecs: [[0.0; 4]; 4],
             };
