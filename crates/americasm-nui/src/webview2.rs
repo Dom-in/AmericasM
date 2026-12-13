@@ -388,6 +388,11 @@ pub enum NuiHostCmd {
         width: u32,
         height: u32,
     },
+    /// Mutes or unmutes every page's sound (NUI frames and DUIs), e.g. for streamer mode. The
+    /// game's own sound and voice chat are not affected.
+    SetAudioMuted {
+        muted: bool,
+    },
     Shutdown,
 }
 
@@ -481,7 +486,7 @@ pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             if *has_cursor { "true" } else { "false" },
             json_quote(focus_owner.as_deref().unwrap_or(""))
         )),
-        NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => None,
+        NuiHostCmd::Resize { .. } | NuiHostCmd::SetAudioMuted { .. } | NuiHostCmd::Shutdown => None,
     }
 }
 
@@ -1541,6 +1546,32 @@ mod win_impl {
         remove_download_starting: *const c_void,
     }
 
+    /// `ICoreWebView2_8` `{e9632730-6e1e-43ab-b7b8-7b2c9e62e094}` (sound mute).
+    const IID_ICOREWEBVIEW2_8: Guid = Guid {
+        data1: 0xE963_2730,
+        data2: 0x6E1E,
+        data3: 0x43AB,
+        data4: [0xB7, 0xB8, 0x7B, 0x2C, 0x9E, 0x62, 0xE0, 0x94],
+    };
+
+    /// `ICoreWebView2_8` = `ICoreWebView2_4` + `_5` + `_6` + `_7` + `_8` slots (WebView2.h order).
+    #[repr(C)]
+    struct ICoreWebView2_8Vtbl {
+        base: ICoreWebView2_4Vtbl,
+        // ICoreWebView2_5
+        add_client_certificate_requested: *const c_void,
+        remove_client_certificate_requested: *const c_void,
+        // ICoreWebView2_6
+        open_task_manager_window: *const c_void,
+        // ICoreWebView2_7
+        print_to_pdf: *const c_void,
+        // ICoreWebView2_8
+        add_is_muted_changed: *const c_void,
+        remove_is_muted_changed: *const c_void,
+        get_is_muted: *const c_void,
+        put_is_muted: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
+    }
+
     #[repr(C)]
     struct ICoreWebView2DownloadStartingEventArgsVtbl {
         base: IUnknownVtbl,
@@ -1875,6 +1906,8 @@ mod win_impl {
         shown: bool,
         /// Last screen rect the undocked host was placed at: `[x, y, w, h]`.
         last_place: Option<[i32; 4]>,
+        /// Page sound muted (`SetAudioMuted`); applied again when the webview is created.
+        audio_muted: bool,
     }
 
     impl Drop for StaRuntime {
@@ -2101,6 +2134,26 @@ mod win_impl {
             }
         }
 
+        /// Sets the webview's sound mute to `audio_muted` (`ICoreWebView2_8::put_IsMuted`). A
+        /// runtime without `ICoreWebView2_8` (before WebView2 1.0.1072) keeps its sound.
+        fn apply_audio_muted(&mut self) {
+            if self.webview.is_null() {
+                return;
+            }
+            unsafe {
+                let wv_vtbl = *(self.webview as *const *const ICoreWebView2Vtbl);
+                let mut wv8: *mut c_void = ptr::null_mut();
+                if ((*wv_vtbl).base.query_interface)(self.webview, &IID_ICOREWEBVIEW2_8, &mut wv8)
+                    == S_OK
+                    && !wv8.is_null()
+                {
+                    let wv8_vtbl = *(wv8 as *const *const ICoreWebView2_8Vtbl);
+                    let _ = ((*wv8_vtbl).put_is_muted)(wv8, BOOL::from(self.audio_muted));
+                    com_release(wv8);
+                }
+            }
+        }
+
         fn apply_resize(&mut self, width: u32, height: u32) {
             if self.toplevel && !self.docked {
                 // The undocked host always covers the game window's client area.
@@ -2260,6 +2313,11 @@ mod win_impl {
                 }
                 NuiHostCmd::Resize { width, height } => {
                     self.apply_resize(*width, *height);
+                    return true;
+                }
+                NuiHostCmd::SetAudioMuted { muted } => {
+                    self.audio_muted = *muted;
+                    self.apply_audio_muted();
                     return true;
                 }
                 NuiHostCmd::SetFocus { has_focus, .. } => {
@@ -2475,6 +2533,7 @@ mod win_impl {
                 rt.controller = controller;
                 rt.webview = webview;
                 rt.apply_resize(0, 0);
+                rt.apply_audio_muted();
                 (rt.allow_devtools, Arc::clone(&rt.resolver), rt.cb_tx.clone())
             };
 
@@ -2997,6 +3056,7 @@ mod win_impl {
                     docked: !toplevel,
                     shown: true,
                     last_place: None,
+                    audio_muted: false,
                 }));
                 TLS_STA.with(|cell| {
                     *cell.borrow_mut() = Some(Rc::clone(&rt_rc));
@@ -3422,7 +3482,7 @@ fn estimate_host_cmd_bytes(cmd: &NuiHostCmd) -> usize {
         NuiHostCmd::SetFocus { focus_owner, .. } => {
             40 + focus_owner.as_deref().map_or(0, str::len)
         }
-        NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => 16,
+        NuiHostCmd::Resize { .. } | NuiHostCmd::SetAudioMuted { .. } | NuiHostCmd::Shutdown => 16,
     }
 }
 
@@ -3515,6 +3575,16 @@ impl BoundedNuiCommandQueue {
 
     pub fn push(&mut self, cmd: NuiHostCmd) {
         match &cmd {
+            NuiHostCmd::SetAudioMuted { .. } => {
+                if let Some(idx) = self
+                    .items
+                    .iter()
+                    .rposition(|c| matches!(c, NuiHostCmd::SetAudioMuted { .. }))
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
             NuiHostCmd::Resize { .. } => {
                 if let Some(idx) = self
                     .items
