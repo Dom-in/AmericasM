@@ -164,6 +164,7 @@ For autocomplete, use the [Lua stubs](sdk/), [TypeScript definitions](docs/ameri
 | [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from the source |
 | [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) | Which scripts you can reuse and what needs to change |
 | [Host integration](docs/HOST_INTEGRATION.md) | How the client connects to the game |
+| [Game reference](docs/game/README.md) | Engine facts, natives, vehicles and weapons on the supported game build |
 | [Design system](DESIGN.md) | Colors, typography and interface conventions |
 
 ### Offline reference
