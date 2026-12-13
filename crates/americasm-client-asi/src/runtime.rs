@@ -1773,6 +1773,7 @@ impl AsiRuntime {
             self.reset_downed_timers();
             self.engine_death_revives = 0;
             self.local_health = 0.;
+            self.local_health_server = 0.;
             self.pending_local_health = Some((0., true));
             return was_downed;
         }
@@ -1781,6 +1782,8 @@ impl AsiRuntime {
         } else {
             100.0
         };
+        // A model swap can finish after this tick's health sample and before the next.
+        self.local_health_server = self.local_health.min(SERVER_FULL_HEALTH);
         was_downed
     }
 
@@ -1999,6 +2002,29 @@ impl AsiRuntime {
         // Keep the server's downed spell, including the per-spell revive cap.
         if self.local_downed && self.pending_respawn.is_none() {
             self.pending_local_health = Some((0.0, true));
+        }
+    }
+
+    fn model_swap_health(&self) -> f32 {
+        if self.local_downed {
+            0.0
+        } else if self.local_health_server.is_finite() && self.local_health_server >= 1.0 {
+            self.local_health_server.min(SERVER_FULL_HEALTH)
+        } else {
+            SERVER_FULL_HEALTH
+        }
+    }
+
+    fn complete_local_model_swap(&mut self, now: Instant) {
+        self.on_local_ped_recreated();
+        self.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
+        // Keep the player's health even if the new body starts alive and skips
+        // recovery. Only a reading from the new body can anchor future changes.
+        if !self.local_downed {
+            self.health_ref = Some(crate::world_sync::HealthRef::new(
+                self.model_swap_health(),
+                now,
+            ));
         }
     }
 
@@ -2252,6 +2278,7 @@ impl AsiRuntime {
     }
 
     fn clear_session_intents(&mut self) {
+        self.local_health_server = SERVER_FULL_HEALTH;
         self.downed_after_respawn = false;
         self.reset_local_seat();
         self.reset_body_inventory();
@@ -5048,13 +5075,7 @@ fn run_script_tick_inner(paused: bool) {
         } else if in_play
             && unsafe { engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped) }
         {
-            let server_hp = if rt.local_downed {
-                0.0
-            } else if rt.local_health_server.is_finite() && rt.local_health_server >= 1.0 {
-                rt.local_health_server.min(SERVER_FULL_HEALTH)
-            } else {
-                SERVER_FULL_HEALTH
-            };
+            let server_hp = rt.model_swap_health();
             let written = unsafe {
                 engine_set_ped_health(
                     title.base,
@@ -5580,6 +5601,11 @@ fn run_script_tick_inner(paused: bool) {
                     downed,
                 );
             }
+            rt.local_health_server = if downed {
+                0.0
+            } else {
+                hp.min(SERVER_FULL_HEALTH)
+            };
             rt.health_ref = Some(crate::world_sync::HealthRef::new(hp, now));
             // The write can create the health component, which moves the threshold and the
             // full health: read both again before the write settles.
@@ -6111,7 +6137,7 @@ fn run_script_tick_inner(paused: bool) {
                     );
                 }
                 rt.health_ref = Some(crate::world_sync::HealthRef::new(
-                    rt.local_health.min(SERVER_FULL_HEALTH),
+                    rt.local_health_server,
                     now,
                 ));
             }
@@ -6270,10 +6296,9 @@ fn run_script_tick_inner(paused: bool) {
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
-                rt.on_local_ped_recreated();
+                rt.complete_local_model_swap(now);
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
-                rt.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
                 if creator_open {
                     // The Creator keeps the outfit the new ped wears (a game character's look).
                     let (model, outfit) = rt.world_sync.local_outfit();
@@ -9986,6 +10011,64 @@ mod tests {
         assert_eq!(rt.pending_local_health, None);
         assert!(rt.pending_respawn.is_some());
         assert!(!rt.local_engine_dead);
+    }
+
+    #[test]
+    fn model_swap_health_rebases_the_new_body_without_reusing_an_engine_reading() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.local_health_server = 37.;
+        let mut old = crate::world_sync::HealthRef::new(67., now);
+        old.capture(80., now + crate::world_sync::HealthRef::SETTLE);
+        rt.health_ref = Some(old);
+        rt.complete_local_model_swap(now + Duration::from_secs(1));
+        let fresh = rt
+            .health_ref
+            .as_ref()
+            .expect("replacement starts at the player's HP");
+        assert!(!fresh.captured());
+        assert_eq!(fresh.server_health(100., SERVER_FULL_HEALTH), 37.);
+    }
+
+    #[test]
+    fn model_swap_health_uses_the_revive_applied_after_this_ticks_health_sample() {
+        for (previous, revived, expected) in [(0., 37., 37.), (12., 81., 81.), (13., 150., 100.)] {
+            let mut rt = pending_hospital_arrival();
+            rt.local_health_server = previous;
+            let mut spawn = rt.pending_respawn.take().unwrap();
+            spawn.health = revived;
+            rt.begin_respawn(&spawn);
+            rt.complete_local_model_swap(Instant::now());
+            assert_eq!(rt.local_health_server, expected);
+            assert_eq!(rt.model_swap_health(), expected);
+        }
+    }
+
+    #[test]
+    fn model_swap_health_keeps_a_newer_death_downed() {
+        let mut rt = pending_hospital_arrival();
+        rt.queue_death();
+        let spawn = rt.pending_respawn.take().unwrap();
+        rt.begin_respawn(&spawn);
+        rt.complete_local_model_swap(Instant::now());
+        assert_eq!(rt.model_swap_health(), 0.);
+        assert_eq!(rt.pending_local_health, Some((0., true)));
+        assert!(rt.health_ref.is_none());
+    }
+
+    #[test]
+    fn model_swap_health_does_not_restore_the_previous_servers_value() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        rt.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
+        rt.local_health_server = 19.;
+        rt.end_session_state();
+        // Keep protecting the just-created ped, but the old session no longer owns its HP.
+        assert_eq!(
+            rt.local_swap_health_until,
+            Some(now + LOCAL_SWAP_HEALTH_WINDOW)
+        );
+        assert_eq!(rt.local_health_server, SERVER_FULL_HEALTH);
     }
 
     #[test]
