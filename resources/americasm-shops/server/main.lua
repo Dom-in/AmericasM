@@ -327,6 +327,8 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
     end
     order.committed = true
     pendingStyling[pid] = nil
+    -- Always revoke the single-use server-only styling authorization token when the order ends.
+    SetStateBag("player:" .. tostring(pid), "shop:styling_paid", nil, false)
     local failure = reason
     if applied then
         if resolvePlayerCta(pid) ~= order.ownerCtaId then
@@ -365,8 +367,7 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
         end
         failure = string.format("Payment declined ($%d): %s", order.price, tostring(remainingOrErr))
         print("[americasm-shops] styling change applied but payment declined player=" .. tostring(pid) .. " item=" .. order.item.id .. ": " .. tostring(remainingOrErr))
-        -- P0 free-styling race guard: revert appearance back to pre-order baseline if debit failed
-        -- after the client committed the styling change (e.g. cash transferred away mid-window).
+        -- P0 free-styling race guard: revert appearance back to pre-order baseline if debit failed.
         if order.baseline ~= nil then
             SetStateBag("player:" .. tostring(pid), "character:appearance", order.baseline, true)
         end
@@ -497,7 +498,9 @@ local function processPurchase(playerId, itemId, rawQty)
     end
 
     if styling then
-        -- Charged later, when the intended orderId/change is confirmed once.
+        -- Charged once when the intended orderId/change is confirmed (D04), while issuing a
+        -- single-use server-only State Bag token checked & consumed by Rust `ShopAppearance`
+        -- (closing raw-packet and mid-window free-styling bypasses — `SEC-HIGH-02`).
         if not playerCanAfford(pid, totalCost) then
             return false, string.format("Payment declined ($%d): insufficient funds", totalCost)
         end
@@ -513,6 +516,12 @@ local function processPurchase(playerId, itemId, rawQty)
             committed = false,
         }
         pendingStyling[pid] = order
+        SetStateBag(
+            "player:" .. tostring(pid),
+            "shop:styling_paid",
+            tostring(zone.id) .. ":" .. tostring(item.kind) .. ":" .. tostring(totalCost),
+            false
+        )
         TriggerClientEvent("cta:shops:purchaseResult", pid, {
             ok = true,
             pending = true,
@@ -567,8 +576,12 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
-    -- 5b. Grant authoritative weapon loadout if weaponHash is configured; persist & verify refund on failure.
-    if item.kind == "weapon" and item.weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
+    -- 5b. Grant authoritative weapon loadout if weaponHash is configured; fail closed & refund if
+    --     the weapon grant native is unavailable or fails (`SEC-MED-08`).
+    if item.kind == "weapon" and item.weaponHash ~= nil then
+        if type(GivePlayerWeapon) ~= "function" then
+            return compensateFailedGrant("Weapon grant service unavailable")
+        end
         local okWep, wepRes = pcall(GivePlayerWeapon, pid, item.weaponHash, 60 * qty)
         if not okWep or wepRes == false then
             return compensateFailedGrant("Weapon grant failed")
@@ -699,8 +712,9 @@ AddEventHandler("playerDropped", function(playerId)
     if pid ~= nil then
         local order = pendingStyling[pid]
         if order ~= nil then
-            order.committed = true
-            pendingStyling[pid] = nil
+            finishStylingOrder(pid, order, false, "player disconnected before styling completed", false)
+        else
+            SetStateBag("player:" .. tostring(pid), "shop:styling_paid", nil, false)
         end
     end
 end)

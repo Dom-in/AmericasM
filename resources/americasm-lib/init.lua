@@ -301,6 +301,13 @@ function lib.isAllowed(playerId, perm)
     if pid == nil or pid ~= pid or pid < 1 or floor(pid) ~= pid or type(perm) ~= "string" or perm == "" then
         return false
     end
+    -- Native AceEngine explicit `deny` ALWAYS overrides Lua-side group grants (`SEC-MED-05`).
+    if type(IsPlayerAceDenied) == "function" then
+        local okDeny, denied = pcall(IsPlayerAceDenied, pid, perm)
+        if okDeny and denied == true then
+            return false
+        end
+    end
     local ok, allowed = pcall(function()
         return exports["americasm-permissions"]:IsAllowed(pid, perm)
     end)

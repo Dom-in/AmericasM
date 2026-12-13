@@ -687,17 +687,35 @@ function Compat.HandleClientAppearance(src, patch)
 end
 
 -- Only the compat resource itself listens, so resources that import this file do not apply a
--- request twice.
+-- request twice. Throttle per-player writes to prevent SQLite spam (`SEC-LOW-01`).
 if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "americasm-compat-fivem"
     and type(RegisterNetEvent) == "function" and type(AddEventHandler) == "function" then
+    local lastAppearanceAt = {}
     RegisterNetEvent(Compat.APPEARANCE_EVENT)
     AddEventHandler(Compat.APPEARANCE_EVENT, function(patch)
-        Compat.HandleClientAppearance(source, patch)
+        local pid = toPlayerId(source)
+        if pid == nil then
+            return
+        end
+        if type(lib) == "table" and type(lib.throttle) == "function" then
+            if not lib.throttle("compat:appearance", pid, 3, 0.5) then
+                return
+            end
+        elseif type(os) == "table" and type(os.clock) == "function" then
+            local now = os.clock()
+            local prev = lastAppearanceAt[pid]
+            if prev ~= nil and (now - prev) < 1.0 then
+                return
+            end
+            lastAppearanceAt[pid] = now
+        end
+        Compat.HandleClientAppearance(pid, patch)
     end)
     AddEventHandler("playerDropped", function()
         local pid = toPlayerId(source)
         if pid ~= nil then
             refusedLookWarned[pid] = nil
+            lastAppearanceAt[pid] = nil
         end
     end)
 end

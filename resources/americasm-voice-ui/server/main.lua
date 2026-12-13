@@ -196,6 +196,9 @@ end, false)
 RegisterNetEvent("cta:voice:setRange", function(rangeId)
     local pid = parsePlayerId(source)
     if pid ~= nil then
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("voice:range", pid, 6, 2) then
+            return
+        end
         setPlayerRange(pid, rangeId, true)
     end
 end)
@@ -216,6 +219,9 @@ end)
 RegisterNetEvent("cta:voice:requestSync", function()
     local pid = parsePlayerId(source)
     if pid ~= nil then
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("voice:sync", pid, 4, 1) then
+            return
+        end
         syncPlayerVoice(pid)
     end
 end)
@@ -275,6 +281,10 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.voice_ui_enabled = VoiceUiConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:voice:setRadio", function(src, freq)
+                local pid = parsePlayerId(src)
+                if pid ~= nil and not lib.throttle("voice:radio", pid, 6, 2) then
+                    return { ok = false, message = "Slow down — wait before changing radio channel." }
+                end
                 local ok, msg = setPlayerRadio(src, freq, true)
                 return { ok = ok, message = msg }
             end)

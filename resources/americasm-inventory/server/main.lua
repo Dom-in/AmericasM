@@ -399,13 +399,15 @@ local function transferItem(fromPlayerId, toPlayerId, rawItemId, rawQty)
     if type(GetPlayerCoords) == "function" then
         local fx, fy, fz = GetPlayerCoords(fromPid)
         local tx, ty, tz = GetPlayerCoords(toPid)
-        if isFiniteNumber(fx) and isFiniteNumber(fy) and isFiniteNumber(fz)
-            and isFiniteNumber(tx) and isFiniteNumber(ty) and isFiniteNumber(tz)
+        if not (isFiniteNumber(fx) and isFiniteNumber(fy) and isFiniteNumber(fz)
+            and isFiniteNumber(tx) and isFiniteNumber(ty) and isFiniteNumber(tz))
         then
-            local dx, dy, dz = fx - tx, fy - ty, fz - tz
-            if (dx * dx + dy * dy + dz * dz) > (10.0 * 10.0) then
-                return false, "recipient must be within 10m to transfer items"
-            end
+            -- Fail closed when coordinates are unavailable so players cannot bypass proximity (`SEC-MED-08`).
+            return false, "player coordinates unavailable"
+        end
+        local dx, dy, dz = fx - tx, fy - ty, fz - tz
+        if (dx * dx + dy * dy + dz * dz) > (10.0 * 10.0) then
+            return false, "recipient must be within 10m to transfer items"
         end
     end
     local fromCur = fromInv[itemId] or 0
