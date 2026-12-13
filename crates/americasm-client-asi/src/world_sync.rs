@@ -3352,8 +3352,10 @@ impl StandaloneWorldSync {
         let mut probed = 0usize;
         let mut probed_hashes = [0u32; MAX_DOOR_PROBES_PER_TICK];
 
-        // 1. Prioritize newly received / dirty doors first.
-        let mut retry_later = Vec::new();
+        // 1. Prioritize newly received / dirty doors first. Failed (unstreamed) doors are NOT
+        //    re-inserted into `dirty_doors` — removing any stale `applied_doors` entry hands them
+        //    to Step 2's round-robin cursor so >= 16 unstreamed low-hash doors never starve
+        //    higher-hash streamed doors.
         while probed < MAX_DOOR_PROBES_PER_TICK
             && let Some(hash) = self.dirty_doors.pop_first()
         {
@@ -3365,11 +3367,8 @@ impl StandaloneWorldSync {
             if apply(&door) {
                 record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
             } else {
-                retry_later.push(hash);
+                self.applied_doors.remove(&hash);
             }
-        }
-        for hash in retry_later {
-            self.dirty_doors.insert(hash);
         }
 
         // 2. Use remaining budget to retry unapplied / restreamed doors round-robin.
@@ -14235,12 +14234,71 @@ mod layout_tests {
             ws.applied_door(1).is_none(),
             "failed door must not be marked applied"
         );
-        // Once chunk streams in, door 1 is retried on the next tick and applied!
+        // Once chunk streams in, remaining dirty doors drain first and Step 2 round-robin retries
+        // door 1 so all 300 doors (including previously unstreamed door 1) apply cleanly!
         chunk_streamed = true;
-        let _ = ws.step_desired_doors(|d| d.door_hash != 1 || chunk_streamed);
+        for _ in 0..22 {
+            let _ = ws.step_desired_doors(|d| d.door_hash != 1 || chunk_streamed);
+        }
         assert_eq!(
             ws.applied_door(1).map(|d| (d.locked, d.open_ratio)),
             Some((false, 0.5))
+        );
+        assert!(ws.applied_door(300).is_some());
+    }
+
+    #[test]
+    fn s09_unstreamed_low_hash_doors_never_starve_streamed_high_hash_door() {
+        let mut ws = StandaloneWorldSync::new();
+        // 20 permanently unstreamed low-hash doors (> MAX_DOOR_PROBES_PER_TICK = 16).
+        for hash in 1..=20u32 {
+            ws.queue_door_state(DoorState {
+                door_hash: hash,
+                locked: true,
+                open_ratio: 0.0,
+            });
+        }
+        // High-hash door right next to the player (already streamed) + another streaming in later.
+        ws.queue_door_state(DoorState {
+            door_hash: 999,
+            locked: true,
+            open_ratio: 0.0,
+        });
+        ws.queue_door_state(DoorState {
+            door_hash: 1_000,
+            locked: false,
+            open_ratio: 0.75,
+        });
+
+        let mut door_1000_streamed = false;
+        // Tick 1 probes dirty doors 1..=16 (all fail, NOT re-inserted into dirty_doors).
+        assert_eq!(
+            ws.step_desired_doors(|d| d.door_hash == 999 || (d.door_hash == 1_000 && door_1000_streamed)),
+            MAX_DOOR_PROBES_PER_TICK
+        );
+        // Tick 2 drains remaining dirty doors (17..=20, 999, 1000): door 999 MUST apply immediately!
+        let _ = ws.step_desired_doors(|d| {
+            d.door_hash == 999 || (d.door_hash == 1_000 && door_1000_streamed)
+        });
+        assert_eq!(
+            ws.applied_door(999).map(|d| d.locked),
+            Some(true),
+            "20 unstreamed low-hash doors starved streamed high-hash door 999"
+        );
+        assert!(ws.applied_door(1_000).is_none());
+
+        // Later, door 1000's interior streams in while all 20 low-hash doors stay unstreamed:
+        // Step 2 round-robin cursor MUST reach and apply door 1000 within 2 ticks!
+        door_1000_streamed = true;
+        for _ in 0..3 {
+            let _ = ws.step_desired_doors(|d| {
+                d.door_hash == 999 || (d.door_hash == 1_000 && door_1000_streamed)
+            });
+        }
+        assert_eq!(
+            ws.applied_door(1_000).map(|d| (d.locked, d.open_ratio)),
+            Some((false, 0.75)),
+            "Step 2 round-robin failed to reach restreamed high-hash door 1000"
         );
     }
 
