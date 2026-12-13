@@ -153,6 +153,15 @@ const MAX_RECENTLY_LEFT: usize = 1024;
 /// `(server_tick, server_time_ms)` pairs kept to stamp vehicle snapshots on the server timeline.
 const TICK_TIME_RING: usize = 16;
 
+/// Timing belongs to one accepted vehicle update. A rider packet for that
+/// same tick can replace the provisional time without refreshing the TTL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VehicleReceipt {
+    tick: u32,
+    received: Instant,
+    server_ms: u64,
+}
+
 /// Remote-player interpolation counters accumulated by
 /// [`ClientTransport::sample_remote_players`] (read and reset with `take_interp_stats`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -408,7 +417,7 @@ pub struct ClientTransport {
     vehicles: BTreeMap<NetEntityId, VehicleState>,
     /// Last accepted broadcast tick and local receipt time for each car.
     /// Vehicles are spread over independent datagrams and update cadences.
-    vehicle_last_seen: BTreeMap<NetEntityId, (u32, Instant)>,
+    vehicle_last_seen: BTreeMap<NetEntityId, VehicleReceipt>,
     /// Vehicles the server deleted: server tick of the deletion and when we heard. A reordered
     /// snapshot from before the deletion cannot bring them back while the entry lasts.
     removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
@@ -453,10 +462,8 @@ pub struct ClientTransport {
     /// packets are read only when the game polls, so each waited up to that long in the socket.
     last_poll_ms: Option<u64>,
     poll_gap_ms: u64,
-    /// Server time (ms) of the newest snapshot each vehicle came from.
-    vehicle_server_ms: BTreeMap<NetEntityId, u64>,
     /// Recent `(server_tick, server_time_ms)` pairs from player snapshots, for stamping vehicles.
-    tick_times: [(u32, u64); TICK_TIME_RING],
+    tick_times: [Option<(u32, u64)>; TICK_TIME_RING],
     tick_times_head: usize,
     interp_stats: InterpStats,
     rtt_ms: u32,
@@ -543,8 +550,7 @@ impl ClientTransport {
             render_clock: RenderClock::default(),
             last_poll_ms: None,
             poll_gap_ms: 0,
-            vehicle_server_ms: BTreeMap::new(),
-            tick_times: [(0, 0); TICK_TIME_RING],
+            tick_times: [None; TICK_TIME_RING],
             tick_times_head: 0,
             interp_stats: InterpStats::default(),
             rtt_ms: 0,
@@ -1055,7 +1061,7 @@ impl ClientTransport {
         // The two unreliable streams can arrive in either order. The server's
         // seat table wins ties. Only a newer pose may replace a rider or show
         // that they got out. Compare ticks, not the projected render clock.
-        let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.0);
+        let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.tick);
         let newer_pose = move |peer: &RemotePlayer| {
             car_tick.is_none_or(|tick| {
                 peer.last_snapshot_tick
@@ -1559,14 +1565,12 @@ impl ClientTransport {
         // 7. Evict stale vehicles that have not received a snapshot within TTL.
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
-            let stamps = &mut self.vehicle_server_ms;
             self.vehicles.retain(|net_id, _| {
-                let keep = last_seen.get(net_id).is_some_and(|&(_, ts)| {
-                    now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL
+                let keep = last_seen.get(net_id).is_some_and(|receipt| {
+                    now.saturating_duration_since(receipt.received) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
                     last_seen.remove(net_id);
-                    stamps.remove(net_id);
                 }
                 keep
             });
@@ -2054,7 +2058,7 @@ impl ClientTransport {
                     if self
                         .vehicle_last_seen
                         .get(&vehicle.net_id)
-                        .is_some_and(|&(tick, _)| (server_tick.wrapping_sub(tick) as i32) < 0)
+                        .is_some_and(|last| (server_tick.wrapping_sub(last.tick) as i32) < 0)
                     {
                         // Only the first sync and periodic refresh carry the model.
                         if vehicle.model != 0
@@ -2084,11 +2088,15 @@ impl ClientTransport {
                             vehicle.owner = PlayerId::NONE;
                         }
                     }
-                    self.vehicle_last_seen
-                        .insert(vehicle.net_id, (server_tick, now));
+                    self.vehicle_last_seen.insert(
+                        vehicle.net_id,
+                        VehicleReceipt {
+                            tick: server_tick,
+                            received: now,
+                            server_ms: vehicle_ms,
+                        },
+                    );
                     count += 1;
-                    let stamp = self.vehicle_server_ms.entry(vehicle.net_id).or_insert(0);
-                    *stamp = (*stamp).max(vehicle_ms);
                     self.vehicles.insert(vehicle.net_id, vehicle);
                 }
                 if count > 0 {
@@ -2139,11 +2147,10 @@ impl ClientTransport {
             if self
                 .vehicle_last_seen
                 .get(&id)
-                .is_none_or(|&(tick, _)| (server_tick.wrapping_sub(tick) as i32) >= 0)
+                .is_none_or(|last| (server_tick.wrapping_sub(last.tick) as i32) >= 0)
             {
                 self.vehicles.remove(&id);
                 self.vehicle_last_seen.remove(&id);
-                self.vehicle_server_ms.remove(&id);
             }
             if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
                 || self.removed_vehicles.contains_key(&id)
@@ -2590,8 +2597,7 @@ impl ClientTransport {
 
     fn reset_net_timelines(&mut self) {
         self.render_clock.reset();
-        self.vehicle_server_ms.clear();
-        self.tick_times = [(0, 0); TICK_TIME_RING];
+        self.tick_times = [None; TICK_TIME_RING];
         self.tick_times_head = 0;
         self.interp_stats = InterpStats::default();
     }
@@ -2605,14 +2611,18 @@ impl ClientTransport {
     }
 
     fn record_tick_time(&mut self, tick: u32, server_ms: u64) {
-        if tick == 0 {
+        if self.tick_times.iter().flatten().any(|&(t, _)| t == tick) {
             return;
         }
-        let newest = self.tick_times[(self.tick_times_head + TICK_TIME_RING - 1) % TICK_TIME_RING];
-        if newest.0 == tick {
-            return;
+        // The server normally sends cars first. A late broadcast followed by
+        // a catch-up is not spaced at the nominal tick interval. Repair only
+        // the matching tick, once per broadcast even for chunked snapshots.
+        for receipt in self.vehicle_last_seen.values_mut() {
+            if receipt.tick == tick {
+                receipt.server_ms = server_ms;
+            }
         }
-        self.tick_times[self.tick_times_head] = (tick, server_ms);
+        self.tick_times[self.tick_times_head] = Some((tick, server_ms));
         self.tick_times_head = (self.tick_times_head + 1) % TICK_TIME_RING;
     }
 
@@ -2621,10 +2631,7 @@ impl ClientTransport {
     fn server_ms_for_tick(&self, tick: u32, fallback_ms: u64) -> u64 {
         let interval = self.snapshot_interval_ms() as i64;
         let mut best: Option<(i64, u64)> = None;
-        for &(t, ms) in &self.tick_times {
-            if t == 0 {
-                continue;
-            }
+        for &(t, ms) in self.tick_times.iter().flatten() {
             let d = tick.wrapping_sub(t) as i32 as i64;
             if d == 0 {
                 return ms;
@@ -2653,7 +2660,7 @@ impl ClientTransport {
 
     /// Server time (ms) of the snapshot the latest state of vehicle `id` came from.
     pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
-        self.vehicle_server_ms.get(&id).copied()
+        self.vehicle_last_seen.get(&id).map(|last| last.server_ms)
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
@@ -3119,6 +3126,105 @@ mod tests {
                 vehicles,
             }),
         }
+    }
+
+    fn timed_rider(tick: u32, at: u32) -> Packet {
+        let mut pkt = seat_peer_packet(tick, 2, 1, 0);
+        pkt.header.seq = tick.wrapping_mul(2).wrapping_add(1);
+        let PacketPayload::Unreliable(UnreliableMsg::StateSnapshot { server_time_ms, .. }) =
+            &mut pkt.payload
+        else {
+            unreachable!();
+        };
+        *server_time_ms = at;
+        pkt
+    }
+
+    fn timed_car(tick: u32, x: f32) -> Packet {
+        let car = VehicleState {
+            net_id: NetEntityId(19),
+            owner: PlayerId(2),
+            seat_occupants: vec![(0, PlayerId(2))],
+            pos: [x, 0., 0.],
+            model: 42,
+            ..Default::default()
+        };
+        let mut pkt = vehicle_update(tick, vec![car]);
+        pkt.header.seq = tick.wrapping_mul(2);
+        pkt
+    }
+
+    #[test]
+    fn vehicle_time_matches_its_rider_after_a_late_tick_and_catch_up_in_either_order() {
+        let now = Instant::now();
+        let stamps = |car_first: bool| {
+            let mut c = connected_client_with_peers(&[2]);
+            c.server_info.tick_rate_hz = 25;
+            let mut times = Vec::new();
+            for (tick, ms) in [(100, 4000), (101, 4070), (102, 4080)] {
+                let mut packets = [
+                    timed_car(tick, (ms - 4000) as f32 * 0.018),
+                    timed_rider(tick, ms),
+                ];
+                if !car_first {
+                    packets.reverse();
+                }
+                for packet in packets {
+                    c.handle_packet(packet, now, u64::from(ms), &mut Vec::new());
+                }
+                times.push(c.vehicle_server_time_ms(NetEntityId(19)));
+            }
+            times
+        };
+        let actor_first = stamps(false);
+        let car_first = stamps(true);
+        assert_eq!(actor_first, [Some(4000), Some(4070), Some(4080)]);
+        assert_eq!(car_first, actor_first);
+    }
+
+    #[test]
+    fn vehicle_time_does_not_wait_for_a_missing_player_update_or_refresh_a_stale_car() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_car(101, 1.), now, 4040, &mut Vec::new());
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        c.handle_packet(timed_rider(102, 4090), now, 4090, &mut Vec::new());
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        c.handle_packet(
+            timed_rider(101, 4060),
+            now + Duration::from_secs(1),
+            5050,
+            &mut Vec::new(),
+        );
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4060));
+        assert_eq!(c.vehicle_last_seen[&id].received, now);
+    }
+
+    #[test]
+    fn vehicle_time_accepts_tick_zero_and_never_uses_an_older_riders_stamp() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut send = |pkt| c.handle_packet(pkt, now, 5000, &mut Vec::new());
+        send(timed_rider(u32::MAX, 4000));
+        send(timed_car(0, 1.));
+        send(timed_rider(0, 4055));
+        send(timed_rider(u32::MAX, 4000));
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4055));
+        for tick in 1..=24 {
+            c.handle_packet(
+                timed_rider(tick, 4055 + tick * 40),
+                now,
+                5200,
+                &mut Vec::new(),
+            );
+        }
+        // The exact stamp must survive eviction from the tick ring.
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4055));
     }
 
     #[test]
