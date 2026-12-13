@@ -83,11 +83,12 @@ pub use updater::{
     UPDATE_LOCK_FILENAME, UpdateApplyReport, UpdatePlanAction, UpdateRecovery, VERSION_FILENAME,
     apply_verified_staged_update, check_github_latest_release, cleanup_stale_old_files,
     cleanup_stale_old_files_with, delta_patch_asset_name, ensure_update_recovered_for,
-    install_is_old_line, is_installer_backup, newest_complete_release, parse_github_release_json,
-    parse_github_release_list_json, perform_signed_github_update,
-    perform_signed_github_update_with_progress, plan_signed_update_for_release,
-    read_installed_version, recover_interrupted_update, release_is_complete,
-    release_list_url_for, release_replaces_running_setup, try_delta_update_asi,
+    fetch_verified_asi_for_release, install_is_old_line, is_installer_backup,
+    newest_complete_release, parse_github_release_json, parse_github_release_list_json,
+    perform_signed_github_update, perform_signed_github_update_with_progress,
+    plan_signed_update_for_release, read_installed_version, recover_interrupted_update,
+    release_is_complete, release_list_url_for, release_replaces_running_setup,
+    resolve_github_release_check, try_delta_update_asi, try_delta_update_asi_for_sidecar,
     try_recover_interrupted_update, verified_release_floor,
 };
 pub use winhttp::{

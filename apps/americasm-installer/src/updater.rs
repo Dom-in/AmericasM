@@ -442,25 +442,63 @@ pub fn check_github_latest_release(
     api_url: Option<&str>,
 ) -> Result<GitHubUpdateCheck, InstallerError> {
     let url = api_url.unwrap_or(DEFAULT_GITHUB_RELEASES_URL);
-    let mut release = parse_github_release_json(&fetch_release_json(url)?)?;
+    let latest_raw = fetch_release_json(url)?;
+    resolve_github_release_check(current_version, &latest_raw, || match release_list_url_for(url) {
+        Some(list_url) => fetch_release_json(&list_url),
+        None => Err(InstallerError::Manifest(
+            "release list fallback URL is unavailable for this endpoint".to_owned(),
+        )),
+    })
+}
+
+/// Pure, testable core of [`check_github_latest_release`]: parses the `/releases/latest` JSON and
+/// consults `fetch_list` if fallback to `/releases` is needed.
+///
+/// Guarantees:
+/// - Never selects an `old_line` release or an incomplete (partial) release tag as an install
+///   target, and never mistakes unavailable/incomplete assets for "already current".
+/// - When the newest release is incomplete or from the old line, falls back to the newest
+///   complete release of [`RELEASE_LINE`] from the release list; if none exists (or listing fails),
+///   returns an explicit `InstallerError::Manifest` error.
+pub fn resolve_github_release_check(
+    current_version: &str,
+    latest_raw: &str,
+    mut fetch_list: impl FnMut() -> Result<String, InstallerError>,
+) -> Result<GitHubUpdateCheck, InstallerError> {
+    let mut release = parse_github_release_json(latest_raw)?;
     let mut skipped_incomplete_version = None;
+    let mut list_error: Option<String> = None;
     // A release published without its signed files (only an archive, say) cannot be installed.
     // Fall back to the newest release that has the full signed set instead of failing.
-    if (!release_is_complete(&release) || release.old_line)
-        && let Some(list_url) = release_list_url_for(url)
-        && let Ok(list_raw) = fetch_release_json(&list_url)
-        && let Ok(list) = parse_github_release_list_json(&list_raw)
-        && let Some(best) = newest_complete_release(&list)
-    {
-        if !release.old_line {
-            skipped_incomplete_version = Some(release.version.clone());
+    if !release_is_complete(&release) || release.old_line {
+        match fetch_list().and_then(|list_raw| parse_github_release_list_json(&list_raw)) {
+            Ok(list) => {
+                if let Some(best) = newest_complete_release(&list) {
+                    if !release.old_line {
+                        skipped_incomplete_version = Some(release.version.clone());
+                    }
+                    release = best.clone();
+                }
+            }
+            Err(err) => {
+                list_error = Some(err.to_string());
+            }
         }
-        release = best.clone();
     }
     if release.old_line {
         // Only releases from before the fresh start exist: nothing of this line to install.
         return Err(InstallerError::Manifest(format!(
             "GitHub release is missing required americasm.asi asset of release line {RELEASE_LINE} (newest is v{} from before the fresh start)",
+            release.version
+        )));
+    }
+    if !release_is_complete(&release) {
+        let detail = match list_error {
+            Some(err) => format!("; fallback release list lookup failed: {err}"),
+            None => "; no complete fallback release is available".to_owned(),
+        };
+        return Err(InstallerError::Manifest(format!(
+            "GitHub release v{} is incomplete (missing required signed release assets){detail}",
             release.version
         )));
     }
@@ -671,12 +709,14 @@ pub fn perform_signed_github_update_with_progress(
     // Download into an isolated staging temp dir; RAII guard deletes staging on all exit paths.
     let stage = StageDirGuard::create()?;
 
-    // Small signed delta first (only the changes since the installed version); any problem with
-    // it falls back to the full download. The rebuilt file is then checked against the release
-    // signature exactly like a full download.
-    let delta = try_delta_update_asi(
+    // Fetch the chosen release's signed ASI sidecar FIRST, then try signed delta bound to that
+    // exact sidecar (retrying full once on any mismatch), verifying the full payload BEFORE any
+    // write to staging or target_dir.
+    let (asi_bytes, asi_sig_json, _used_delta) = fetch_verified_asi_for_release(
         target_dir,
-        &check.release.assets,
+        &check.release,
+        asi_asset,
+        asi_sig_asset,
         expected_pubkey_hex,
         |url, max| {
             https_get_bytes(
@@ -688,30 +728,7 @@ pub fn perform_signed_github_update_with_progress(
             )
         },
         &mut on_progress,
-    );
-    let asi_bytes = match delta {
-        Some(bytes) => bytes,
-        None => {
-            on_progress(40, "Downloading AmericasM...");
-            https_get_bytes(
-                &asi_asset.browser_download_url,
-                GITHUB_ASSET_ALLOWED_HOSTS,
-                "application/octet-stream",
-                MAX_ASI_BYTES as usize,
-                Duration::from_secs(30),
-            )?
-        }
-    };
-    let asi_sig_raw = https_get_bytes(
-        &asi_sig_asset.browser_download_url,
-        GITHUB_ASSET_ALLOWED_HOSTS,
-        "application/octet-stream",
-        MAX_SIG_FILE_BYTES,
-        Duration::from_secs(15),
     )?;
-    let asi_sig_json = String::from_utf8(asi_sig_raw).map_err(|_| {
-        InstallerError::Manifest("ASI signature file is not valid UTF-8".to_owned())
-    })?;
     fs::write(stage.path().join(&asi_asset.name), &asi_bytes)?;
     fs::write(stage.path().join(&asi_sig_asset.name), &asi_sig_json)?;
 
@@ -880,6 +897,142 @@ pub fn try_delta_update_asi(
             None
         }
     }
+}
+
+/// Like [`try_delta_update_asi`], but binds the reconstructed bytes to the chosen release's
+/// signed detached sidecar (`asi_sig`, `asi_asset_name`, `expected_version`) BEFORE reporting
+/// bandwidth savings or returning `Some`. Returns `None` on any mismatch so the caller retries
+/// the full download once. Never writes anything.
+pub fn try_delta_update_asi_for_sidecar(
+    target_dir: &Path,
+    assets: &[GitHubReleaseAsset],
+    expected_pubkey_hex: &str,
+    expected_version: &str,
+    asi_asset_name: &str,
+    asi_sig: &AsiReleaseSignature,
+    mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, InstallerError>,
+    on_progress: &mut impl FnMut(u8, &str),
+) -> Option<Vec<u8>> {
+    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())?;
+    let installed = target_dir.join(MODS_SUBDIR).join(ASI_FILENAME);
+    let meta = fs::symlink_metadata(&installed).ok()?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_ASI_BYTES {
+        return None;
+    }
+    let old_bytes = fs::read(&installed).ok()?;
+    let pre_hex = blake3::hash(&old_bytes).to_hex().to_string();
+    let wanted = delta_patch_asset_name(&pre_hex);
+    let asset = assets.iter().find(|a| a.name == wanted)?;
+    validate_allowed_https_url(&asset.browser_download_url, GITHUB_ASSET_ALLOWED_HOSTS).ok()?;
+    on_progress(40, "Downloading only what changed...");
+    let patch = match fetch(&asset.browser_download_url, MAX_ASI_BYTES as usize) {
+        Ok(p) => p,
+        Err(_) => {
+            on_progress(
+                40,
+                "The small update could not be downloaded; getting the full file...",
+            );
+            return None;
+        }
+    };
+    match crate::delta_patch::verify_and_apply_delta_patch(&old_bytes, &patch, &pubkey) {
+        Ok((new_bytes, _ops)) => {
+            if verify_asi_bytes(
+                &new_bytes,
+                asi_asset_name,
+                Some(expected_version),
+                asi_sig,
+                &pubkey,
+            )
+            .is_err()
+            {
+                on_progress(
+                    40,
+                    "The small update targeted a different release; getting the full file...",
+                );
+                return None;
+            }
+            on_progress(
+                52,
+                &format!(
+                    "Downloaded {} KB instead of {} KB.",
+                    patch.len().div_ceil(1024),
+                    new_bytes.len().div_ceil(1024)
+                ),
+            );
+            Some(new_bytes)
+        }
+        Err(_) => {
+            on_progress(
+                40,
+                "The small update did not fit this install; getting the full file...",
+            );
+            None
+        }
+    }
+}
+
+/// Downloads `americasm.asi` and its detached signature sidecar for `release`:
+/// 1. Fetches and authenticates the chosen release's detached ASI sidecar first.
+/// 2. Attempts signed delta reconstruction bound to that exact sidecar (never reporting savings
+///    unless the reconstructed bytes pass `verify_asi_bytes` against the chosen sidecar).
+/// 3. Retries the full ASI download once if no delta applies or if the delta targets a different
+///    build, and verifies the full payload against the signed sidecar BEFORE returning.
+pub fn fetch_verified_asi_for_release(
+    target_dir: &Path,
+    release: &GitHubRelease,
+    asi_asset: &GitHubReleaseAsset,
+    asi_sig_asset: &GitHubReleaseAsset,
+    expected_pubkey_hex: &str,
+    mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, InstallerError>,
+    on_progress: &mut impl FnMut(u8, &str),
+) -> Result<(Vec<u8>, String, bool), InstallerError> {
+    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
+        .ok_or(InstallerError::InvalidPublicKeyHex)?;
+    let asi_sig_raw = fetch(&asi_sig_asset.browser_download_url, MAX_SIG_FILE_BYTES)?;
+    let asi_sig_json = String::from_utf8(asi_sig_raw).map_err(|_| {
+        InstallerError::Manifest("ASI signature file is not valid UTF-8".to_owned())
+    })?;
+    let asi_sig = AsiReleaseSignature::from_json(&asi_sig_json)?;
+    if !sidecar_is_authentic(&asi_sig, &asi_asset.name, &pubkey) {
+        return Err(InstallerError::Manifest(format!(
+            "detached signature for '{}' is not authentic for the expected release key",
+            asi_asset.name
+        )));
+    }
+    if asi_sig.version != release.version {
+        return Err(InstallerError::Manifest(format!(
+            "detached signature version '{}' does not match selected release '{}'",
+            asi_sig.version, release.version
+        )));
+    }
+
+    if let Some(rebuilt) = try_delta_update_asi_for_sidecar(
+        target_dir,
+        &release.assets,
+        expected_pubkey_hex,
+        &release.version,
+        &asi_asset.name,
+        &asi_sig,
+        &mut fetch,
+        on_progress,
+    ) {
+        return Ok((rebuilt, asi_sig_json, true));
+    }
+
+    on_progress(40, "Downloading AmericasM...");
+    let full_bytes = fetch(&asi_asset.browser_download_url, MAX_ASI_BYTES as usize)?;
+    if full_bytes.len() as u64 > MAX_ASI_BYTES {
+        return Err(InstallerError::AsiTooLarge);
+    }
+    verify_asi_bytes(
+        &full_bytes,
+        &asi_asset.name,
+        Some(&release.version),
+        &asi_sig,
+        &pubkey,
+    )?;
+    Ok((full_bytes, asi_sig_json, false))
 }
 
 /// Cryptographically verifies EVERY artifact in `payload` (Ed25519 + BLAKE3 + version + filename)
@@ -2512,6 +2665,306 @@ mod tests {
         assert_eq!(fs::read(&asi_path).unwrap(), working_asi);
         assert!(!journal_path.exists());
 
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    fn complete_release_json(tag: &str, published_at: &str) -> String {
+        format!(
+            r#"{{
+                "tag_name": "{tag}",
+                "published_at": "{published_at}",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {{"name": "americasm.asi", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm.asi"}},
+                    {{"name": "americasm.asi.sig.json", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm.asi.sig.json"}},
+                    {{"name": "americasm-signatures.toml", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm-signatures.toml"}},
+                    {{"name": "americasm-signatures.toml.sig.json", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm-signatures.toml.sig.json"}},
+                    {{"name": "americasm_proxy.dll", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm_proxy.dll"}},
+                    {{"name": "americasm_proxy.dll.sig.json", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm_proxy.dll.sig.json"}}
+                ]
+            }}"#
+        )
+    }
+
+    fn partial_release_json(tag: &str, published_at: &str) -> String {
+        // Half-uploaded release: has americasm.asi, missing its signature and profile/proxy.
+        format!(
+            r#"{{
+                "tag_name": "{tag}",
+                "published_at": "{published_at}",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {{"name": "americasm.asi", "browser_download_url": "https://github.com/Vonsek/AmericasM/releases/download/{tag}/americasm.asi"}}
+                ]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn f04_half_uploaded_newest_without_complete_fallback_errors_never_selects_partial_or_current() {
+        let partial_latest = partial_release_json("v1.6.0", "2026-12-13T12:00:00Z");
+        // Release list only contains the same partial release and an old-line release.
+        let list_json = format!(
+            "[{}, {}]",
+            partial_latest,
+            complete_release_json("v2.0.0", "2026-12-09T12:00:00Z")
+        );
+
+        // Even when current_version == 1.6.0, must report unavailable assets error, NOT Ok(already current).
+        let res_same = resolve_github_release_check("1.6.0", &partial_latest, || Ok(list_json.clone()));
+        assert!(
+            res_same.is_err(),
+            "incomplete release with no complete fallback must error (unavailable assets), not return already current; got {res_same:?}"
+        );
+
+        // When current_version == 1.5.2, must NEVER select partial tag v1.6.0 as an install target.
+        let res_older = resolve_github_release_check("1.5.2", &partial_latest, || Ok(list_json.clone()));
+        assert!(
+            res_older.is_err(),
+            "incomplete release with no complete fallback must never select partial tag v1.6.0; got {res_older:?}"
+        );
+
+        // When release listing itself fails, must also error instead of returning partial v1.6.0.
+        let res_list_err = resolve_github_release_check("1.5.2", &partial_latest, || {
+            Err(InstallerError::Manifest("simulated release list outage".to_owned()))
+        });
+        assert!(
+            res_list_err.is_err(),
+            "failed release listing must not fall through to incomplete v1.6.0; got {res_list_err:?}"
+        );
+
+        // When a complete older new-line release exists in the list, fallback picks it and records skipped_incomplete_version.
+        let list_with_fallback = format!(
+            "[{}, {}]",
+            partial_latest,
+            complete_release_json("v1.5.2", "2026-12-12T12:00:00Z")
+        );
+        let fallback = resolve_github_release_check("1.5.1", &partial_latest, || {
+            Ok(list_with_fallback.clone())
+        })
+        .expect("complete fallback release should succeed");
+        assert_eq!(fallback.latest_version, "1.5.2");
+        assert_eq!(fallback.skipped_incomplete_version.as_deref(), Some("1.6.0"));
+        assert!(fallback.update_available);
+    }
+
+    #[test]
+    fn f05_wrong_target_signed_delta_does_not_report_savings_and_retries_full_once() {
+        let target = temp_dir("f05_wrong_target_delta");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+        // Install v1.5.1 on disk.
+        let old_asi = b"MZ-OLD-ASI-BUILD-1-5-1-CONTENT-0000000000";
+        let v1 = make_signed_payload(&signer, "1.5.1", old_asi);
+        apply_verified_staged_update(&target, &v1, &pubkey_hex).unwrap();
+
+        // Target release is v1.5.2 with new_asi_real, signed with the same key.
+        let new_asi_real = b"MZ-REAL-TARGET-BUILD-1-5-2-CONTENT-ABCDEF";
+        let real_sig_json = sign_asi_bytes(new_asi_real, ASI_FILENAME, "1.5.2", &signer)
+            .unwrap()
+            .to_json();
+
+        // Build a VALID signed delta patch from old_asi -> WRONG target build!
+        let wrong_target_asi = b"MZ-WRONG-TARGET-BUILD-1-5-1-HOTFIX-999999";
+        let wrong_delta = crate::delta_patch::create_delta_patch(old_asi, wrong_target_asi, &signer)
+            .unwrap();
+
+        let pre_hex = blake3::hash(old_asi).to_hex().to_string();
+        let delta_name = delta_patch_asset_name(&pre_hex);
+        let delta_url = format!("https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/{delta_name}");
+        let full_url = "https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/americasm.asi".to_owned();
+        let sig_url = "https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/americasm.asi.sig.json".to_owned();
+
+        let asi_asset = GitHubReleaseAsset {
+            name: ASI_FILENAME.to_owned(),
+            browser_download_url: full_url.clone(),
+        };
+        let asi_sig_asset = GitHubReleaseAsset {
+            name: ASI_SIDECAR_FILENAME.to_owned(),
+            browser_download_url: sig_url.clone(),
+        };
+        let release = GitHubRelease {
+            tag_name: "v1.5.2".to_owned(),
+            version: "1.5.2".to_owned(),
+            old_line: false,
+            assets: vec![
+                asi_asset.clone(),
+                asi_sig_asset.clone(),
+                GitHubReleaseAsset {
+                    name: delta_name,
+                    browser_download_url: delta_url.clone(),
+                },
+            ],
+        };
+
+        let mut full_fetches = 0usize;
+        let mut progress_msgs: Vec<String> = Vec::new();
+        let (bytes, _sig_json, used_delta) = fetch_verified_asi_for_release(
+            &target,
+            &release,
+            &asi_asset,
+            &asi_sig_asset,
+            &pubkey_hex,
+            |url, _max| {
+                if url == sig_url {
+                    Ok(real_sig_json.as_bytes().to_vec())
+                } else if url == delta_url {
+                    Ok(wrong_delta.clone())
+                } else if url == full_url {
+                    full_fetches += 1;
+                    Ok(new_asi_real.to_vec())
+                } else {
+                    Err(InstallerError::Manifest(format!("unexpected url {url}")))
+                }
+            },
+            &mut |_pct, msg| progress_msgs.push(msg.to_owned()),
+        )
+        .expect("should fall back to full download once when delta targets wrong build");
+
+        assert!(
+            !used_delta,
+            "wrong-target delta must NOT be accepted as used_delta"
+        );
+        assert_eq!(
+            full_fetches, 1,
+            "must retry full download exactly once on delta target mismatch"
+        );
+        assert_eq!(
+            bytes, new_asi_real,
+            "returned bytes must match the signed target release, not wrong-target delta output"
+        );
+        assert!(
+            !progress_msgs.iter().any(|m| m.contains("instead of")),
+            "must NOT report delta bandwidth savings before binding to chosen signed sidecar; msgs={progress_msgs:?}"
+        );
+
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f05_corrupt_full_payload_is_rejected_before_returning() {
+        let target = temp_dir("f05_corrupt_full");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+        let new_asi_real = b"MZ-REAL-TARGET-BUILD-1-5-2";
+        let real_sig_json = sign_asi_bytes(new_asi_real, ASI_FILENAME, "1.5.2", &signer)
+            .unwrap()
+            .to_json();
+        let full_url = "https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/americasm.asi".to_owned();
+        let sig_url = "https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/americasm.asi.sig.json".to_owned();
+        let asi_asset = GitHubReleaseAsset {
+            name: ASI_FILENAME.to_owned(),
+            browser_download_url: full_url.clone(),
+        };
+        let asi_sig_asset = GitHubReleaseAsset {
+            name: ASI_SIDECAR_FILENAME.to_owned(),
+            browser_download_url: sig_url.clone(),
+        };
+        let release = GitHubRelease {
+            tag_name: "v1.5.2".to_owned(),
+            version: "1.5.2".to_owned(),
+            old_line: false,
+            assets: vec![asi_asset.clone(), asi_sig_asset.clone()],
+        };
+
+        let res = fetch_verified_asi_for_release(
+            &target,
+            &release,
+            &asi_asset,
+            &asi_sig_asset,
+            &pubkey_hex,
+            |url, _max| {
+                if url == sig_url {
+                    Ok(real_sig_json.as_bytes().to_vec())
+                } else {
+                    Ok(b"MZ-CORRUPTED-FULL-PAYLOAD".to_vec())
+                }
+            },
+            &mut |_, _| {},
+        );
+        assert!(
+            res.is_err(),
+            "corrupted full download must fail signature verification before any staging write; got {res:?}"
+        );
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn f05_matching_signed_delta_verifies_against_sidecar_and_reports_savings() {
+        let target = temp_dir("f05_matching_delta");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+        let old_asi = vec![b'A'; 16 * 1024];
+        let v1 = make_signed_payload(&signer, "1.5.1", &old_asi);
+        apply_verified_staged_update(&target, &v1, &pubkey_hex).unwrap();
+
+        let mut new_asi = old_asi.clone();
+        new_asi[0..8].copy_from_slice(b"V152-NEW");
+        let real_sig_json = sign_asi_bytes(&new_asi, ASI_FILENAME, "1.5.2", &signer)
+            .unwrap()
+            .to_json();
+        let good_delta =
+            crate::delta_patch::create_delta_patch(&old_asi, &new_asi, &signer).unwrap();
+
+        let pre_hex = blake3::hash(&old_asi).to_hex().to_string();
+        let delta_name = delta_patch_asset_name(&pre_hex);
+        let delta_url = format!("https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/{delta_name}");
+        let full_url = "https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/americasm.asi".to_owned();
+        let sig_url = "https://github.com/Vonsek/AmericasM/releases/download/v1.5.2/americasm.asi.sig.json".to_owned();
+
+        let asi_asset = GitHubReleaseAsset {
+            name: ASI_FILENAME.to_owned(),
+            browser_download_url: full_url.clone(),
+        };
+        let asi_sig_asset = GitHubReleaseAsset {
+            name: ASI_SIDECAR_FILENAME.to_owned(),
+            browser_download_url: sig_url.clone(),
+        };
+        let release = GitHubRelease {
+            tag_name: "v1.5.2".to_owned(),
+            version: "1.5.2".to_owned(),
+            old_line: false,
+            assets: vec![
+                asi_asset.clone(),
+                asi_sig_asset.clone(),
+                GitHubReleaseAsset {
+                    name: delta_name,
+                    browser_download_url: delta_url.clone(),
+                },
+            ],
+        };
+
+        let mut progress_msgs = Vec::new();
+        let (bytes, _sig, used_delta) = fetch_verified_asi_for_release(
+            &target,
+            &release,
+            &asi_asset,
+            &asi_sig_asset,
+            &pubkey_hex,
+            |url, _max| {
+                if url == sig_url {
+                    Ok(real_sig_json.as_bytes().to_vec())
+                } else if url == delta_url {
+                    Ok(good_delta.clone())
+                } else {
+                    panic!("full download must not be called when matching delta verifies: {url}")
+                }
+            },
+            &mut |_pct, msg| progress_msgs.push(msg.to_owned()),
+        )
+        .expect("matching signed delta should succeed");
+
+        assert!(used_delta);
+        assert_eq!(bytes, new_asi);
+        assert!(
+            progress_msgs.iter().any(|m| m.contains("instead of")),
+            "verified matching delta should report bandwidth savings"
+        );
         let _ = fs::remove_dir_all(&target);
     }
 }
