@@ -2454,6 +2454,8 @@ impl ClientTransport {
                     PeerDeparture::RoutingBucket
                 } else {
                     self.state_bags.remove_player(player_id);
+                    self.pending_bag_deltas
+                        .retain(|delta| delta.target != BagTarget::Player(player_id));
                     PeerDeparture::Disconnected
                 };
                 // A rejoin can arrive before the next game tick drains either queue.
@@ -4139,6 +4141,144 @@ mod tests {
         );
         assert_eq!(c.vehicles()[&v.net_id].owner, PlayerId(3));
         assert!(c.drain_world_events().is_empty());
+    }
+
+    fn departure_bag_delta(id: u16, revision: u64) -> StateBagDelta {
+        StateBagDelta {
+            target: BagTarget::Player(PlayerId(id)),
+            key: "world:pop_owner".into(),
+            value: BagValue::Bool(revision > 1),
+            revision,
+            replicated: true,
+        }
+    }
+
+    fn departure_bag_case(batch: bool, late: bool, reason: &str) {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut sender = ReliableChannel::new();
+        let mut events = Vec::new();
+        let old = departure_bag_delta(2, 1);
+        let baseline = sender.queue_reliable(ReliableMsg::StateBagDelta(old.clone()), now);
+        c.handle_packet(baseline, now, 101, &mut events);
+        assert_eq!(c.drain_state_bag_deltas(), vec![old]);
+        let player = departure_bag_delta(2, 2);
+        let other = departure_bag_delta(3, 3);
+        let data = if batch {
+            ReliableMsg::StateBagBatch(vec![player.clone(), other.clone()])
+        } else {
+            ReliableMsg::StateBagDelta(player.clone())
+        };
+        let update = sender.queue_reliable(data, now);
+        let leave = sender.queue_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: reason.into(),
+            },
+            now,
+        );
+        assert_ne!(
+            ReliableLane::from_flag_bits(update.header.flags),
+            ReliableLane::from_flag_bits(leave.header.flags)
+        );
+        let ordered = if late {
+            [leave, update]
+        } else {
+            [update, leave]
+        };
+        for (i, packet) in ordered.into_iter().enumerate() {
+            c.handle_packet(packet, now, 102 + i as u64, &mut events);
+        }
+        assert!(c.remote_player(PlayerId(2)).is_none());
+        let retained = c.get_state_bag(player.target, &player.key).cloned();
+        let pending = c.drain_state_bag_deltas();
+        if batch {
+            assert_eq!(
+                c.get_state_bag(other.target, &other.key),
+                Some(&other.value)
+            );
+            assert!(pending.contains(&other));
+        }
+        let visible = reason == "routing_bucket";
+        assert_eq!(
+            (retained, pending.contains(&player)),
+            (visible.then_some(player.value), visible),
+            "batch={batch} late={late} reason={reason}"
+        );
+    }
+
+    #[test]
+    fn departure_bag_queued_single() {
+        departure_bag_case(false, false, "quit");
+    }
+    #[test]
+    fn departure_bag_queued_batch() {
+        departure_bag_case(true, false, "quit");
+    }
+    #[test]
+    fn departure_bag_bucket_controls() {
+        for batch in [false, true] {
+            for late in [false, true] {
+                departure_bag_case(batch, late, "routing_bucket");
+            }
+        }
+    }
+
+    fn departure_bag_join_case(leave: Option<&str>, early: bool) {
+        let mut c = connected_client_with_peers(if leave.is_some() { &[2] } else { &[] });
+        let mut sender = ReliableChannel::new();
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let player = departure_bag_delta(2, 2);
+        if let Some(reason) = leave {
+            let leave = sender.queue_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: PlayerId(2),
+                    reason: reason.into(),
+                },
+                now,
+            );
+            c.handle_packet(leave, now, 100, &mut events);
+        }
+        let join = sender.queue_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Back".into(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+        );
+        let baseline = sender.queue_reliable(ReliableMsg::StateBagDelta(player.clone()), now);
+        let ordered = if early {
+            [baseline, join]
+        } else {
+            [join, baseline]
+        };
+        for (i, packet) in ordered.into_iter().enumerate() {
+            c.handle_packet(packet, now, 101 + i as u64, &mut events);
+        }
+        assert!(c.remote_player(PlayerId(2)).is_some());
+        assert_eq!(
+            c.get_state_bag(player.target, &player.key),
+            Some(&player.value)
+        );
+        assert_eq!(c.drain_state_bag_deltas(), vec![player]);
+    }
+
+    #[test]
+    fn departure_bag_baseline_before_join() {
+        departure_bag_join_case(None, true);
+        departure_bag_join_case(Some("routing_bucket"), true);
+        departure_bag_join_case(Some("quit"), false);
+    }
+
+    // Characterization only. Without a generation, a post-quit baseline racing
+    // ahead of same-ID PlayerJoin has the same prefix as a late prior update.
+    #[test]
+    fn departure_bag_reused_id_early_baseline() {
+        departure_bag_join_case(Some("quit"), true);
     }
 
     #[test]
