@@ -696,6 +696,8 @@ fn refresh_update_wan_ping_disabled_server_does_not_false_flap_offline() {
 
     // Fresh directory heartbeat establishes OnlineOpen baseline.
     let discovered = Update::Discovered {
+        generation: 1,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![make_listing(20, 50_000)],
         local: vec![],
         directory_failed: false,
@@ -724,6 +726,8 @@ fn refresh_update_wan_ping_disabled_server_does_not_false_flap_offline() {
 
     // Next fresh directory listing does NOT produce a bogus ServerCameOnline alert.
     let discovered_2 = Update::Discovered {
+        generation: 2,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![make_listing(22, 50_060)],
         local: vec![],
         directory_failed: false,
@@ -769,6 +773,8 @@ fn refresh_update_directory_outage_keeps_baselines_and_processes_lan() {
 
     // Directory outage with fresh LAN discovery (2 confirmations).
     let outage_1 = Update::Discovered {
+        generation: 1,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![],
         local: vec![lan_entry.clone()],
         directory_failed: true,
@@ -776,6 +782,8 @@ fn refresh_update_directory_outage_keeps_baselines_and_processes_lan() {
     };
     assert!(tracker.ingest_refresh_update(&outage_1, 60_030).is_empty());
     let outage_2 = Update::Discovered {
+        generation: 2,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![],
         local: vec![lan_entry],
         directory_failed: true,
@@ -1022,6 +1030,8 @@ fn single_refresh_cycle_discovered_plus_udp_status_counts_as_one_confirmation() 
     // Refresh cycle #1: Discovered (63/64) + follow-up UDP Status(Ok(63/64)) + Finished.
     // MUST count as at most 1 confirmation and fire ZERO alerts!
     let discovered_1 = Update::Discovered {
+        generation: 1,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![listing_open(100_025)],
         local: vec![],
         directory_failed: false,
@@ -1044,6 +1054,8 @@ fn single_refresh_cycle_discovered_plus_udp_status_counts_as_one_confirmation() 
 
     // Refresh cycle #2 with a NEW heartbeat confirms -> fires SlotAvailable once.
     let discovered_2 = Update::Discovered {
+        generation: 2,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![listing_open(100_055)],
         local: vec![],
         directory_failed: false,
@@ -1077,6 +1089,8 @@ fn single_refresh_cycle_disagreeing_udp_probe_resets_pending_confirmation_streak
 
     // Refresh cycle #1: Directory reports 63/64, but live UDP probe 50ms later sees 64/64 (full)!
     let discovered = Update::Discovered {
+        generation: 1,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![ServerListing {
             server_id: "fast-refill".to_owned(),
             name: "Fast Refill RP".to_owned(),

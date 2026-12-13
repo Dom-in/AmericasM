@@ -828,7 +828,7 @@ where
                 tracker.skip_next_char = false;
                 let opener_vk = if ui.console_open {
                     BOUND_VK_CONSOLE.load(Ordering::Relaxed)
-                } else if ui.is_palette_open() {
+                } else if ui.palette_state.is_open() {
                     BOUND_VK_PALETTE.load(Ordering::Relaxed)
                 } else {
                     BOUND_VK_CHAT.load(Ordering::Relaxed)

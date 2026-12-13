@@ -1742,7 +1742,7 @@ mod d3d12_backend {
             };
             let hwnd_val = full_desc.OutputWindow.0 as isize;
             if hwnd_val == 0 {
-                return;
+                return true;
             }
 
             let Ok(device): Result<ID3D12Device, _> = sc3.GetDevice() else {
@@ -1784,7 +1784,7 @@ mod d3d12_backend {
                     .as_bool()
                 });
             if chain_action == super::PresentChainAction::IgnoreSecondary {
-                return;
+                return true;
             }
             super::CAPTURED_GAME_HWND.store(hwnd_val, std::sync::atomic::Ordering::Release);
             let _ = ensure_wndproc_hooked(hwnd_val);

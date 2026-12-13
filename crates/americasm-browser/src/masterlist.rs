@@ -298,10 +298,9 @@ fn load_cache(path: &Path) -> Option<Cache> {
             c.fetched_unix = Some(v.parse::<u64>().ok()?);
         } else if let Some(v) = l.strip_prefix("etag: ") {
             c.etag = Some(v.to_owned());
-        } else if let Some(v) = l.strip_prefix("last-modified: ") {
-            c.last_modified = Some(v.to_owned());
         } else {
-            return None;
+            let v = l.strip_prefix("last-modified: ")?;
+            c.last_modified = Some(v.to_owned());
         }
     }
     Some(c)

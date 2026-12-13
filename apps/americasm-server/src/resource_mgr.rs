@@ -877,12 +877,15 @@ impl ResourceManager {
             self.catalog.stop(name);
             return Err(err);
         }
-        if let Err(err) = self.dispatch_event_all(&ScriptEvent {
-            name: "onResourceStart".to_owned(),
-            source: None,
-            args: vec![ScriptValue::Str(name.to_owned())],
-        }) && Self::error_belongs_to_resource(&err, name)
-        {
+        let restart_group = [name.to_owned()];
+        if let Err(err) = self.dispatch_event_for_group(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            },
+            Some(&restart_group),
+        ) {
             let _ = self.dispatch_event_all(&ScriptEvent {
                 name: "onResourceStop".to_owned(),
                 source: None,
