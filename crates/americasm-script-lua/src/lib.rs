@@ -17,6 +17,7 @@ pub mod controls;
 mod controls_lua;
 pub mod convert;
 pub mod sandbox;
+mod dui_lua;
 mod settings_tab_lua;
 mod world_env_lua;
 
@@ -376,6 +377,8 @@ struct BridgeState {
     hud_notices: Vec<(Arc<str>, HudNotice, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
     world_ops: Vec<(Arc<str>, ServerWorldOp)>,
+    /// Client scripts' DUI changes (`CreateDui` and friends), see [`dui_lua`].
+    dui_ops: Vec<(Arc<str>, americasm_scripting::DuiOp)>,
     deferral_actions: Vec<DeferralAction>,
     ace_ops: Vec<AceOp>,
     server_callback_regs: Vec<(Arc<str>, String)>,
@@ -453,6 +456,7 @@ impl Default for BridgeState {
             hud_notices: Vec::new(),
             routing_bucket_ops: Vec::new(),
             world_ops: Vec::new(),
+            dui_ops: Vec::new(),
             deferral_actions: Vec::new(),
             ace_ops: Vec::new(),
             server_callback_regs: Vec::new(),
@@ -714,6 +718,7 @@ impl BridgeState {
             && self.routing_bucket_ops.is_empty()
             && self.instance_env_ops.is_empty()
             && self.instance_var_ops.is_empty()
+            && self.dui_ops.is_empty()
             && self.world_ops.is_empty()
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
@@ -836,6 +841,9 @@ impl BridgeState {
             } else {
                 host.show_notice(&res, &notice)?;
             }
+        }
+        for (res, op) in self.dui_ops.drain(..) {
+            host.dui_op(&res, op);
         }
         for (res, op) in self.routing_bucket_ops.drain(..) {
             match op {
@@ -3214,6 +3222,9 @@ impl LuaScriptRuntime {
         //     `RemoveSettingsTab`, `GetSettingsValue`, `SetSettingsValue`.
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
+            // 8c. DUI pages (client only): `CreateDui`, `SendDuiMessage`, `DrawSprite` of a DUI
+            //     texture, and the world quad extension.
+            self.install_dui(&globals, lua, &res_arc)?;
         }
         // 8c. The world clock and weather (server only): `SetWorldTime`, `SetWorldWeather`,
         //     `FreezeWorldTime`, `GetWorldTime`, `GetWorldWeather`.

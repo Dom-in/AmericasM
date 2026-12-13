@@ -295,6 +295,8 @@ pub struct ClientResourceManager {
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
+    /// Client scripts' DUIs (`CreateDui`) and where they are placed.
+    duis: crate::dui_place::DuiPlacer,
     nui_attached_hwnd: usize,
     nui_attached_dir: Option<PathBuf>,
     /// The last failed attach (window, profile dir, when to try again, failures so far). Only a
@@ -356,6 +358,7 @@ impl ClientResourceManager {
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
+            duis: Default::default(),
             nui_attached_hwnd: 0,
             nui_attached_dir: None,
             nui_attach_retry: None,
@@ -757,6 +760,9 @@ impl ClientResourceManager {
     /// Unloads a single client resource cleanly: fires `onClientResourceStop`, disposes all
     /// `ResourceOwnershipRegistry` handles, unmounts VFS, and unregisters its NUI frame/focus lease.
     pub fn unload_resource(&mut self, name: &str) {
+        for cmd in self.duis.drop_resource(name) {
+            self.nui.send_dui_cmd(cmd);
+        }
         let _ = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: "onClientResourceStop".to_owned(),
@@ -1047,7 +1053,18 @@ impl ClientResourceManager {
         }
     }
 
+    /// Places the DUIs for this tick (see [`crate::dui_place`]) with the live camera, if any.
+    pub fn place_duis(&mut self, camera: Option<&crate::overlay_ui::CameraProjectionSnapshot>) {
+        let cmds = self.duis.place(|p| camera.and_then(|c| crate::dui_place::project_with(c, p)));
+        for cmd in cmds {
+            self.nui.send_dui_cmd(cmd);
+        }
+    }
+
     pub fn unload_all(&mut self) {
+        for cmd in self.duis.drop_all() {
+            self.nui.send_dui_cmd(cmd);
+        }
         self.pending_sync.clear();
         self.generation = self.generation.wrapping_add(1);
         self.syncing = false;
@@ -1848,6 +1865,13 @@ impl ClientResourceManager {
         // or focus grants so unclassified/sensitive frames stay hidden fail-closed.
         self.sync_streamer_nui_visibility();
 
+        // Script DUI changes (`CreateDui` and friends) go to the NUI host; placement follows in
+        // `place_duis`.
+        for (res, op) in self.host.drain_dui_ops() {
+            for cmd in self.duis.apply(&res, op) {
+                self.nui.send_dui_cmd(cmd);
+            }
+        }
         // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.
         for msg in self.host.drain_nui_messages() {
             if crate::overlay_d3d12::should_hide_nui_resource(&msg.resource) {

@@ -172,6 +172,27 @@ pub struct WorldEnvPatch {
     pub frozen: Option<bool>,
 }
 
+/// A client script's DUI change (`CreateDui` and friends), queued for the client mod.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DuiOp {
+    /// A new DUI `id` showing `url` (already mapped to the NUI host) at `w` x `h`.
+    Create { id: u32, url: String, w: u32, h: u32 },
+    Destroy { id: u32 },
+    SetUrl { id: u32, url: String },
+    /// A JSON message to the page (`SendDuiMessage`).
+    Message { id: u32, json: String },
+    /// Show the DUI this tick as a 2D sprite: centre `x, y`, size `w, h` (0..1 of the screen,
+    /// the `DrawSprite` convention) turned by `heading` degrees.
+    Sprite {
+        id: u32,
+        rect: [f32; 4],
+        heading: f32,
+    },
+    /// Show the DUI on a world quad: top-left, top-right, bottom-right, bottom-left corners.
+    World { id: u32, corners: [[f32; 3]; 4] },
+    ClearWorld { id: u32 },
+}
+
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalPlayerSnapshot {
@@ -715,6 +736,7 @@ struct HostState {
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
     world_env: Option<WorldEnvView>,
+    dui_ops: Vec<(String, DuiOp)>,
     blips: BTreeMap<u32, ScriptBlip>,
     next_blip_id: u32,
     world_markers: BTreeMap<u32, ScriptWorldMarker>,
@@ -793,6 +815,7 @@ impl InMemoryHostApi {
                 deferral_actions: Vec::new(),
                 local_player: None,
                 world_env: None,
+                dui_ops: Vec::new(),
                 blips: BTreeMap::new(),
                 next_blip_id: 1,
                 world_markers: BTreeMap::new(),
@@ -1123,6 +1146,11 @@ impl InMemoryHostApi {
     /// Replaces the world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
     pub fn set_world_env_snapshot(&self, env: WorldEnvView) {
         self.inner.lock().expect("host lock").world_env = Some(env);
+    }
+
+    /// Takes the DUI changes client scripts made since the last call, with their resource.
+    pub fn drain_dui_ops(&self) -> Vec<(String, DuiOp)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").dui_ops)
     }
 
     /// Replaces the connected `PlayerId -> cta:<hex>` identity map exposed to server Lua `GetPlayerIdentifier`.
@@ -1573,6 +1601,13 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn dui_op(&self, resource: &str, op: DuiOp) {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.dui_ops.len() < 4096 {
+            st.dui_ops.push((resource.to_owned(), op));
+        }
     }
 
     fn player_heading(&self, player_id: PlayerId) -> Option<f32> {

@@ -58,7 +58,7 @@ pub use host::{
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, WorldEnvPatch, WorldEnvView, normalize_control_name,
+    SpawnWorldPropOpts, DuiOp, WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -316,6 +316,9 @@ pub trait ScriptHostApi: Send + Sync {
     fn set_world_env(&self, _resource: &str, _patch: WorldEnvPatch) -> Result<bool, ScriptError> {
         Ok(false)
     }
+
+    /// Queues a client script's DUI change for the client mod (client-side runtime).
+    fn dui_op(&self, _resource: &str, _op: DuiOp) {}
 
     /// Returns a player's heading in radians, if known.
     fn player_heading(&self, _player_id: PlayerId) -> Option<f32> {
