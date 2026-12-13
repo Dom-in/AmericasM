@@ -1480,6 +1480,61 @@ fn hub_write_guards_fail_closed_on_dangling_junction() {
 /// launch environment uses the variable names of the detected host, and a fork nobody listed is
 /// handled by its profile file or by what its program contains.
 #[test]
+fn upscaler_paths_follow_the_host_program_folder() {
+    use americasm_installer::wizard::build_game_launch_spec;
+
+    let base = std::env::temp_dir().join(format!("americasm-upscaler-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let game = base.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe_rel: &str| {
+        let root = base.join(name);
+        let exe = root.join(exe_rel);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        root
+    };
+    let env_path = |spec: &americasm_installer::GameLaunchSpec, key: &str| {
+        spec.env.get(key).map(std::path::PathBuf::from)
+    };
+
+    // larp keeps its program and the upscaler folders in `bin\`.
+    let larp = make("larp", "bin/larp.exe");
+    let spec = build_game_launch_spec(&larp).unwrap();
+    assert_eq!(
+        env_path(&spec, "LARP_DLSS_PATH"),
+        Some(larp.join("bin").join("dlss"))
+    );
+    assert_eq!(
+        env_path(&spec, "LARP_FSR_PATH"),
+        Some(larp.join("bin").join("fsr"))
+    );
+
+    // VODKA's zip puts `vodka.exe`, `dlss\` and `fsr\` at the folder root: no `bin\`.
+    let vodka = make("vodka", "vodka.exe");
+    let spec = build_game_launch_spec(&vodka).unwrap();
+    assert_eq!(spec.larp_exe, vodka.join("vodka.exe"));
+    assert_eq!(env_path(&spec, "LARP_DLSS_PATH"), Some(vodka.join("dlss")));
+    assert_eq!(env_path(&spec, "LARP_FSR_PATH"), Some(vodka.join("fsr")));
+
+    // A host with its own prefix gets the folders under it and, as before, under the `LARP_`
+    // names.
+    let ocean = make("ocean", "victory.exe");
+    let spec = build_game_launch_spec(&ocean).unwrap();
+    for name in ["VICTORY_DLSS_PATH", "LARP_DLSS_PATH"] {
+        assert_eq!(env_path(&spec, name), Some(ocean.join("dlss")), "{name}");
+    }
+    for name in ["VICTORY_FSR_PATH", "LARP_FSR_PATH"] {
+        assert_eq!(env_path(&spec, name), Some(ocean.join("fsr")), "{name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn host_forks_get_the_mod_where_they_load_it_and_their_own_launch_env() {
     use americasm_installer::host::{ASI_AS_DLL_FILENAME, HostSource, detect_host_in};
     use americasm_installer::install_host_mod_copy_with;

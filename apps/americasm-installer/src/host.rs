@@ -728,8 +728,12 @@ impl HostProfile {
         env.insert(format!("{prefix}_DATA_DIR"), data_mp);
         env.insert(format!("{prefix}_CACHE_DIR"), text(cache_dir.to_path_buf()));
         env.insert(format!("{prefix}_FRAME_RATE"), frame_rate.to_owned());
-        env.insert(format!("{prefix}_DLSS_PATH"), text(bin_dir.join("dlss")));
-        env.insert(format!("{prefix}_FSR_PATH"), text(bin_dir.join("fsr")));
+        // The upscaler folders sit next to the host program: `bin\` for larp, the folder root
+        // for VODKA. The `LARP_` names stay for every host, as they always were.
+        for name in [prefix.as_str(), "LARP"] {
+            env.insert(format!("{name}_DLSS_PATH"), text(bin_dir.join("dlss")));
+            env.insert(format!("{name}_FSR_PATH"), text(bin_dir.join("fsr")));
+        }
         // Hosts with a mods-folder variable (VODKA and its forks) also read this folder, so the
         // standard install location works there even when no profile names the right one.
         env.insert(
