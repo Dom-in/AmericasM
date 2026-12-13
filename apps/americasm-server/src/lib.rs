@@ -13,11 +13,15 @@ pub mod config;
 pub mod db;
 pub mod economy;
 pub mod entity_authority;
+pub mod instance_env;
+pub mod instance_state;
 pub mod interest;
 pub mod lag_comp;
 pub mod log_buffer;
 pub mod pg_mirror;
 pub mod pg_wire;
+pub mod player_blocks;
+pub mod presentation_events;
 pub mod rcon;
 pub mod resource_config_store;
 pub mod resource_mgr;
@@ -79,6 +83,7 @@ pub use entity_authority::{
     OWNERSHIP_MIGRATION_DISTANCE_M, SERVER_PED_META_BAG_KEY, ServerPed, VehicleAuthError,
     WORLD_PROP_META_BAG_KEY, WorldProp,
 };
+pub use instance_state::Lmp3HelloGuard;
 pub use interest::{
     CREATOR_ROUTING_BUCKET_BASE, DEFAULT_MAX_SCOPED_PEDS, DEFAULT_MAX_SCOPED_PROPS,
     DEFAULT_MAX_SCOPED_VEHICLES, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
@@ -96,6 +101,17 @@ pub use lag_comp::{
 };
 pub use log_buffer::{
     LogEntry, LogRingBuffer, LogRingLayer, MAX_LOG_RING_ENTRIES, global_log_buffer,
+};
+pub use player_blocks::{
+    MAX_SERVER_TRACKED_BLOCKERS, MAX_SQLITE_BLOCK_ROWS, ServerBlockLoadStats, ServerBlockRecord,
+    ServerBlockRegistry, ensure_player_blocks_schema, load_or_init_block_secret_sqlite,
+    save_blocker_records_sqlite,
+};
+pub use presentation_events::{
+    DEFAULT_CLOCK_SYNC_INTERVAL_MS, MAX_ACTIVE_SERVER_PRESENTATIONS, MAX_EXPLICIT_RECIPIENTS,
+    MAX_PRESENTATIONS_PER_RESOURCE, PresentationDelivery, PresentationPeer, PresentationScheduler,
+    PresentationSchedulerError, PresentationTarget, SNAP_TO_END_GRACE_MS,
+    SchedulePresentationRequest,
 };
 pub use rcon::{
     DEFAULT_RCON_BIND, RconClient, RconServer, compute_rcon_frame_mac, compute_rcon_mac,

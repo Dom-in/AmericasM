@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame};
 
+use crate::player_blocks::ServerBlockRegistry;
 use crate::security::TokenBucket;
 
 /// Default sustained voice bandwidth cap per speaker (16 KB/s ≈ 128 kbps — generous for
@@ -158,6 +159,57 @@ impl VoiceRouter {
         Ok(())
     }
 
+    /// Bucket-aware voice recipient routing with integrated F06 personal voice-block suppression
+    /// (`M2-F06-01..04`).
+    ///
+    /// Computes proximity or radio recipients into `out`, then filters out any listener who has
+    /// `speaker_id` voice-blocked in `blocks` in O(1) per recipient with zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_recipients_in_bucket_filtered_into(
+        &mut self,
+        speaker_id: PlayerId,
+        speaker_pos: Option<[f32; 3]>,
+        speaker_bucket: u32,
+        frame: &VoiceFrame,
+        listeners: &[(PlayerId, Option<[f32; 3]>, u32)],
+        now: Instant,
+        blocks: Option<&ServerBlockRegistry>,
+        out: &mut Vec<PlayerId>,
+    ) -> Result<(), VoiceDropReason> {
+        self.route_recipients_in_bucket_into(
+            speaker_id,
+            speaker_pos,
+            speaker_bucket,
+            frame,
+            listeners,
+            now,
+            out,
+        )?;
+        if let Some(registry) = blocks {
+            registry.filter_voice_recipients(speaker_id, out);
+        }
+        Ok(())
+    }
+
+    /// Computes authorized recipient `PlayerId`s for `frame` with optional F06 voice-block
+    /// suppression (all players assumed in default routing bucket `0`).
+    pub fn route_recipients_filtered(
+        &mut self,
+        speaker_id: PlayerId,
+        speaker_pos: Option<[f32; 3]>,
+        frame: &VoiceFrame,
+        listeners: &[(PlayerId, Option<[f32; 3]>)],
+        now: Instant,
+        blocks: Option<&ServerBlockRegistry>,
+    ) -> Result<Vec<PlayerId>, VoiceDropReason> {
+        let mut out = Vec::new();
+        self.route_recipients_into(speaker_id, speaker_pos, frame, listeners, now, &mut out)?;
+        if let Some(registry) = blocks {
+            registry.filter_voice_recipients(speaker_id, &mut out);
+        }
+        Ok(out)
+    }
+
     /// Computes authorized recipient `PlayerId`s for `frame` into `out` (clearing `out` first)
     /// assuming all players are in default routing bucket `0`.
     pub fn route_recipients_into(
@@ -269,5 +321,110 @@ mod tests {
             router.route_recipients(PlayerId(1), Some([0.0; 3]), &big, &listeners, now),
             Err(VoiceDropReason::RateLimited)
         );
+    }
+
+    #[test]
+    fn suppresses_blocked_listeners_on_proximity_and_radio_voice() {
+        use americasm_proto::{BlockChannels, PlayerIdentity, ServerBlockSecret};
+
+        let mut router = VoiceRouter::default();
+        let now = Instant::now();
+        let server_pk = [0x42u8; 32];
+        let secret = ServerBlockSecret::generate().expect("csprng secret");
+        let mut blocks = ServerBlockRegistry::new(&server_pk, secret);
+
+        let speaker = PlayerIdentity::generate().unwrap();
+        let blocked_voice = PlayerIdentity::generate().unwrap();
+        let blocked_text_only = PlayerIdentity::generate().unwrap();
+        let unblocked = PlayerIdentity::generate().unwrap();
+        let speaker_id = speaker.id().clone();
+        let blocked_voice_id = blocked_voice.id().clone();
+        let blocked_text_only_id = blocked_text_only.id().clone();
+        let unblocked_id = unblocked.id().clone();
+
+        let speaker_opaque = blocks
+            .on_player_joined(PlayerId(1), speaker_id, "Speaker")
+            .unwrap();
+        blocks
+            .on_player_joined(PlayerId(2), blocked_voice_id.clone(), "VoiceBlocker")
+            .unwrap();
+        blocks
+            .on_player_joined(PlayerId(3), blocked_text_only_id.clone(), "TextOnlyBlocker")
+            .unwrap();
+        blocks
+            .on_player_joined(PlayerId(4), unblocked_id, "Unblocked")
+            .unwrap();
+
+        blocks
+            .set_block_for_identity(
+                &blocked_voice_id,
+                speaker_opaque,
+                BlockChannels::VOICE,
+                "Speaker",
+                100,
+            )
+            .unwrap();
+        blocks
+            .set_block_for_identity(
+                &blocked_text_only_id,
+                speaker_opaque,
+                BlockChannels::TEXT,
+                "Speaker",
+                100,
+            )
+            .unwrap();
+
+        let listeners = [
+            (PlayerId(1), Some([0.0, 0.0, 0.0]), 0),
+            (PlayerId(2), Some([2.0, 0.0, 0.0]), 0),
+            (PlayerId(3), Some([3.0, 0.0, 0.0]), 0),
+            (PlayerId(4), Some([4.0, 0.0, 0.0]), 0),
+        ];
+        let prox = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![7; 64],
+        };
+        let mut out = Vec::new();
+        router
+            .route_recipients_in_bucket_filtered_into(
+                PlayerId(1),
+                Some([0.0; 3]),
+                0,
+                &prox,
+                &listeners,
+                now,
+                Some(&blocks),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, vec![PlayerId(3), PlayerId(4)]);
+
+        // Radio channel also suppresses voice-blocked listener (PlayerId(2)) even across buckets!
+        router.set_radio_freq(PlayerId(1), 911);
+        router.set_radio_freq(PlayerId(2), 911);
+        router.set_radio_freq(PlayerId(4), 911);
+        let radio = VoiceFrame {
+            radio_freq: 911,
+            ..prox
+        };
+        router
+            .route_recipients_in_bucket_filtered_into(
+                PlayerId(1),
+                Some([0.0; 3]),
+                0,
+                &radio,
+                &listeners,
+                now,
+                Some(&blocks),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, vec![PlayerId(4)]);
     }
 }
