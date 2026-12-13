@@ -468,12 +468,15 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
                 .take_while(|(a, b)| a == b)
                 .count();
             // Kestrel Next (`KN_`) and VI-AIO (`VI_`) use two-letter prefixes for both paths.
-            // Keep the three-character minimum for other suffixes unless a matching folder
-            // mod-loader variable (`<PREFIX>_NO_MODS`, `<PREFIX>_HOST_NAME`, `<PREFIX>_MODS_DIR`)
-            // confirms a real two-letter uppercase host prefix.
+            // Keep the three-character minimum for other suffixes unless at least one run is a
+            // standalone two-letter uppercase prefix confirmed by a left-bounded folder mod-loader
+            // variable (`<PREFIX>_NO_MODS`, `<PREFIX>_HOST_NAME`, `<PREFIX>_MODS_DIR`), so two
+            // longer prefixes sharing a two-letter tail (e.g. `GODFATHER` + `SHADER` -> `ER`)
+            // can never hijack save isolation.
             let prefix = &d[d.len() - common..];
             if common < 3
                 && !(common == 2
+                    && !(d.len() > 2 && c.len() > 2)
                     && prefix.iter().all(|b| b.is_ascii_uppercase())
                     && has_folder_mod_loader_marker(bytes, prefix))
             {
@@ -484,7 +487,10 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
             }
             let mut name = prefix.to_vec();
             name.push(b'_');
-            let uses = count(bytes, &name);
+            let uses = count_left_bounded(bytes, &name);
+            if uses == 0 {
+                continue;
+            }
             if best.is_none_or(|(n, p)| uses > n || (uses == n && prefix.len() < p.len())) {
                 best = Some((uses, prefix));
             }
@@ -499,9 +505,29 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
     })
 }
 
+/// Whether `b` is part of an uppercase environment-variable identifier (`[A-Z0-9_]`), so a
+/// candidate prefix immediately preceded by `b` is actually the tail of a longer identifier.
+fn is_env_ident_byte(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+}
+
+/// Counts occurrences of `needle` in `haystack` whose preceding byte is not `[A-Z0-9_]`.
+fn count_left_bounded(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|&(i, w)| w == needle && (i == 0 || !is_env_ident_byte(haystack[i - 1])))
+        .count()
+}
+
 /// Whether `bytes` carries a folder-based mod loader variable for `prefix`:
 /// `<PREFIX>_NO_MODS` (larp and most forks), `<PREFIX>_HOST_NAME` (delphinium, VI-AIO, ReVIve,
-/// sixmoon), or `<PREFIX>_MODS_DIR` (VODKA, Hyperport).
+/// sixmoon), or `<PREFIX>_MODS_DIR` (VODKA, Hyperport). Two-letter prefixes require a left
+/// boundary so a suffix like `ER_NO_MODS` cannot match inside `GODFATHER_NO_MODS`, while
+/// longer resolved prefixes still match back-to-back `.rdata` string constants.
 fn has_folder_mod_loader_marker(bytes: &[u8], prefix: &[u8]) -> bool {
     [b"_NO_MODS".as_slice(), b"_HOST_NAME", b"_MODS_DIR"]
         .iter()
@@ -509,7 +535,11 @@ fn has_folder_mod_loader_marker(bytes: &[u8], prefix: &[u8]) -> bool {
             let mut needle = Vec::with_capacity(prefix.len() + suffix.len());
             needle.extend_from_slice(prefix);
             needle.extend_from_slice(suffix);
-            find(bytes, &needle).is_some()
+            if prefix.len() == 2 {
+                count_left_bounded(bytes, &needle) > 0
+            } else {
+                find(bytes, &needle).is_some()
+            }
         })
 }
 
@@ -610,13 +640,6 @@ pub(crate) fn run_flags(exe: &Path) -> RunFlags {
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn count(haystack: &[u8], needle: &[u8]) -> usize {
-    haystack
-        .windows(needle.len())
-        .filter(|w| *w == needle)
-        .count()
 }
 
 /// The spec a detected program gets. A folder-based loader (the larp line) reads `.asi` files
@@ -1476,6 +1499,35 @@ mod tests {
 
         // Unrelated two-letter prefix without a folder mod-loader marker is still rejected.
         assert_eq!(scan_host_program(&program("XY", 40, false)), None);
+
+        // Two longer prefixes sharing a two-letter tail (e.g. `GODFATHER` + `SHADER` -> `ER`,
+        // `PALMLINE` + `ENGINE` -> `NE`, `VIGILANTE` + `STATE` -> `TE`) must NEVER hijack
+        // save isolation to the two-letter tail even with many matching `*ER_` strings or a
+        // standalone `ER_CACHE_DIR`.
+        for (fork, decoy_cache, extra_decoy) in [
+            ("GODFATHER", "SHADER_CACHE_DIR", "RENDER_MODE BUFFER_SIZE DRIVER_VER"),
+            ("PALMLINE", "ENGINE_CACHE_DIR", "PIPELINE_MODE SCENE_OPT"),
+            ("VIGILANTE", "STATE_CACHE_DIR", "UPDATE_MODE WRITE_MASK"),
+        ] {
+            let mut bytes = program(fork, 30, true);
+            bytes.extend_from_slice(format!(" {decoy_cache} ").as_bytes());
+            for _ in 0..20 {
+                bytes.extend_from_slice(format!(" {extra_decoy} ").as_bytes());
+            }
+            let traits = scan_host_program(&bytes).unwrap();
+            assert_eq!(traits.env_prefix, fork, "tail hijacked {fork}");
+            assert!(traits.folder_mod_loader);
+        }
+
+        // Even with a standalone `ER_CACHE_DIR` beside `GODFATHER_DATA_DIR` and
+        // `GODFATHER_NO_MODS`, `ER_NO_MODS` must not match inside `GODFATHER_NO_MODS`.
+        let mut bounded = program("GODFATHER", 30, true);
+        bounded.extend_from_slice(b" ER_CACHE_DIR ");
+        for _ in 0..40 {
+            bounded.extend_from_slice(b" RENDER_MODE SHADER_OPT ");
+        }
+        let bounded_traits = scan_host_program(&bounded).unwrap();
+        assert_eq!(bounded_traits.env_prefix, "GODFATHER");
 
         // Delphinium (`delphinium.exe`) has `DELPHINIUM_HOST_NAME` in `mods.rs` without `NO_MODS`.
         let mut delph_bytes = program("DELPHINIUM", 40, false);
