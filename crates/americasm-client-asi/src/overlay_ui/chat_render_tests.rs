@@ -184,3 +184,22 @@ fn closed_chat_shows_sender_and_tail_of_a_single_wide_message() {
         );
     }
 }
+
+#[test]
+fn newest_message_exceeding_twelve_wrapped_rows_keeps_the_sender() {
+    // At 4K one 29-character group measures just over the row width.
+    let body = vec!["@".repeat(29); 6].join(" ");
+    assert_eq!(body.chars().count(), 179);
+    for open in [false, true] {
+        let draw = |sender: &str| {
+            let mut ui = chat_ui();
+            ui.chat_open = open;
+            ui.push_chat_line(format!("{sender}: {body}"));
+            frame(&mut ui, (3840, 2160))
+        };
+        assert!(
+            draw("Linn Astrom") != draw("Maja Ostman"),
+            "sender outside visible rows with open={open}"
+        );
+    }
+}
