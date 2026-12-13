@@ -5845,6 +5845,19 @@ fn run_script_tick_inner(paused: bool) {
             }
         }
 
+        // The game's death look (red filter): stopped while dead or downed and just after the
+        // respawn, unless a resource wants it (`SetGameDeathScreenEnabled`).
+        if let Some(addrs) =
+            crate::screen_effects::ScreenEffectAddrs::new(title.base, &title.world_3d_sync)
+        {
+            let dead = rt.local_downed
+                || local_state
+                    .as_ref()
+                    .is_some_and(|lp| (lp.flags & player_flags::DEAD) != 0);
+            // SAFETY: main script tick thread, addresses resolved from this title.
+            unsafe { crate::screen_effects::tick(addrs, dead, now) };
+        }
+
         // First-login RP Character Creator + automatic swap off SP protagonist (Jason/Lucia).
         if rt.transport.status() == ConnectionStatus::Connected
             && let Some(ref lp) = local_state
@@ -7042,6 +7055,11 @@ fn run_script_tick_inner(paused: bool) {
                         let gz = unsafe { f(x, y) };
                         (gz.is_finite() && gz > -200.0 && gz < 2000.0).then_some(gz)
                     });
+            }
+            if let Some(addrs) =
+                crate::screen_effects::ScreenEffectAddrs::new(title.base, &title.world_3d_sync)
+            {
+                rt_ref.resources.ensure_screen_effects(addrs);
             }
             let lua_started = Instant::now();
             let lua_flush = rt_ref.resources.poll_and_tick(

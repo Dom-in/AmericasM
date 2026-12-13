@@ -1347,6 +1347,32 @@ resolve = "rip_rel32"
 disp_offset = 10
 instr_end_offset = 14
 
+# Running screen effects (red death look, story filters): a linked list, next at +0x108. The
+# game's own walk of it (rva 0x5DDD20) loads the first entry and the end address.
+# Expected on b99f876b: list head rva 0xAB76268, end sentinel rva 0xAB76270.
+[[signatures]]
+name = "screen_effect_list_head"
+pattern = "56 48 83 EC 20 48 85 C9 74 ?? 48 89 CE E8 ?? ?? ?? ?? 85 C0 7E ?? 48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 39 C1 74 ?? 48 39 F1 74 ?? 48 8B 89 08 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 25
+instr_end_offset = 29
+
+[[signatures]]
+name = "screen_effect_list_end"
+pattern = "56 48 83 EC 20 48 85 C9 74 ?? 48 89 CE E8 ?? ?? ?? ?? 85 C0 7E ?? 48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 39 C1 74 ?? 48 39 F1 74 ?? 48 8B 89 08 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 32
+instr_end_offset = 36
+
+# Stop a screen effect: fn(hash: u32, group: u32), queued for the next effect update. Its body
+# has two exact copies, so it is found through a call that stops effect 0xBA6F5E18 in group 0x14
+# (rva 0x3C24909). Expected on b99f876b: rva 0xB2C820.
+[[signatures]]
+name = "screen_effect_stop"
+pattern = "B9 18 5E 6F BA BA 14 00 00 00 E8 ?? ?? ?? ?? B9 03 00 00 00 48 83 C4 28 E9"
+resolve = "call_rel32"
+call_offset = 10
+
 [[signatures]]
 name = "anim_manager"
 pattern = "48 8B 05 ?? ?? ?? ?? C5 FA 10 B4 24 50 01 00 00 44 8A A4 24 58 01 00 00 44 8A AC 24 48 01 00 00"
