@@ -8742,7 +8742,9 @@ impl Server {
 
         // FiveM-style `playerJoining`: refresh the script snapshot first so GetPlayers,
         // GetPlayerIdentifier and friends already see the new player inside the handlers.
-        self.sync_script_snapshot();
+        if !self.resource_mgr.catalog().running().is_empty() {
+            self.sync_script_snapshot();
+        }
         self.resource_mgr
             .dispatch_player_joining(player_id, &nickname);
         self.flush_script_outputs(now);

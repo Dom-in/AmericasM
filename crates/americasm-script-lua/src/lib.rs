@@ -1348,6 +1348,71 @@ impl LuaScriptRuntime {
         br.bag_cache.retain(|_, map| !map.is_empty());
     }
 
+    /// Replaces the entire Lua State Bag cache (both replicated and server-private entries) from
+    /// an authoritative full snapshot, pruning deleted keys and departed player targets while
+    /// preserving local-player `__cta_lp_*` global keys.
+    pub fn replace_host_cache_full(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
+            BTreeMap::new();
+        if let Some(global_map) = br.bag_cache.get(&BagTarget::Global) {
+            for (k, v) in global_map {
+                if k.starts_with("__cta_lp_") {
+                    next_cache
+                        .entry(BagTarget::Global)
+                        .or_default()
+                        .insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut changed_entries = Vec::new();
+        for (t, k, v, rep) in bags {
+            if !matches!(v, BagValue::Null) {
+                let changed = br
+                    .bag_cache
+                    .get(&t)
+                    .and_then(|m| m.get(&k))
+                    .is_none_or(|(old_v, _)| old_v != &v);
+                if changed {
+                    changed_entries.push((t, k.clone(), v.clone(), rep));
+                }
+                next_cache.entry(t).or_default().insert(k, (v, rep));
+            }
+        }
+        let mut removed_entries = Vec::new();
+        for (&target, old_map) in &br.bag_cache {
+            for (old_k, (_, old_rep)) in old_map {
+                if old_k.starts_with("__cta_lp_") {
+                    continue;
+                }
+                if !next_cache
+                    .get(&target)
+                    .is_some_and(|m| m.contains_key(old_k))
+                {
+                    removed_entries.push((target, old_k.clone(), *old_rep));
+                }
+            }
+        }
+        br.bag_cache = next_cache;
+        for (t, k, v, rep) in changed_entries {
+            br.record_bag_change(t, &k, v, rep);
+        }
+        for (t, k, rep) in removed_entries {
+            br.record_bag_change(t, &k, BagValue::Null, rep);
+        }
+    }
+
+    /// Number of distinct [`BagTarget`] entries currently held in `BridgeState::bag_cache`.
+    pub fn bag_cache_target_count(&self) -> usize {
+        self.bridge.lock_recover().bag_cache.len()
+    }
+
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
         self.bridge.lock().expect("bridge lock").player_healths = healths;
@@ -7354,5 +7419,65 @@ mod watchdog_strike_tests {
         assert!(rt.bridge.is_poisoned());
         rt.set_db_bridge(None);
         rt.set_kvp_bridge(None);
+    }
+
+    #[test]
+    fn replace_host_cache_full_prunes_departed_targets_and_preserves_flags_and_lp() {
+        let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        {
+            let mut br = rt.bridge.lock_recover();
+            br.bag_cache.entry(BagTarget::Global).or_default().insert(
+                "__cta_lp_health".to_owned(),
+                (BagValue::Int(100), false),
+            );
+        }
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            rt.replace_host_cache_full(
+                HashMap::from([(pid, [0.0, 0.0, 30.0])]),
+                vec![
+                    (
+                        BagTarget::Global,
+                        "srv:secret".to_owned(),
+                        BagValue::Str("keep".to_owned()),
+                        false,
+                    ),
+                    (
+                        BagTarget::Player(pid),
+                        "economy:balance".to_owned(),
+                        BagValue::Int(250),
+                        true,
+                    ),
+                    (
+                        BagTarget::Player(pid),
+                        "srv:priv".to_owned(),
+                        BagValue::Bool(true),
+                        false,
+                    ),
+                ],
+            );
+            assert_eq!(rt.bag_cache_target_count(), 2);
+            // Departed player absent from next full snapshot must be completely pruned.
+            rt.replace_host_cache_full(
+                HashMap::new(),
+                vec![(
+                    BagTarget::Global,
+                    "srv:secret".to_owned(),
+                    BagValue::Str("keep".to_owned()),
+                    false,
+                )],
+            );
+            assert_eq!(rt.bag_cache_target_count(), 1);
+        }
+        let br = rt.bridge.lock_recover();
+        let global = br.bag_cache.get(&BagTarget::Global).unwrap();
+        assert_eq!(
+            global.get("__cta_lp_health"),
+            Some(&(BagValue::Int(100), false))
+        );
+        assert_eq!(
+            global.get("srv:secret"),
+            Some(&(BagValue::Str("keep".to_owned()), false))
+        );
     }
 }

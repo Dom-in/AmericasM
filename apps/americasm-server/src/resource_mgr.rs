@@ -774,15 +774,21 @@ impl ResourceManager {
         self.host.set_shop_zones(shop_zones);
         self.host.sync_state_bags_from(state_bags);
 
-        // Sync ALL State Bags (including `replicated == false` server-private bags) so server Lua VMs
-        // never lose private state on tick refresh (`P1-02`).
-        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
+        // Sync ALL State Bags (including `replicated == false` server-private bags) from the full
+        // authoritative snapshot so server Lua VMs keep private state (`P1-02`) while pruning
+        // deleted keys and departed player targets.
+        let bag_entries: Vec<(BagTarget, String, BagValue, bool)> = state_bags
             .all_entries_snapshot()
             .into_iter()
-            .map(|d| (d.target, d.key, d.value))
+            .map(|d| (d.target, d.key, d.value, d.replicated))
             .collect();
-        self.runtime.sync_host_cache(player_map, bag_entries);
+        self.runtime.replace_host_cache_full(player_map, bag_entries);
         self.runtime.sync_routing_buckets(bucket_map);
+    }
+
+    /// Number of distinct [`BagTarget`] keys currently held in the Lua bridge State Bag cache.
+    pub fn lua_bag_cache_target_count(&self) -> usize {
+        self.runtime.bag_cache_target_count()
     }
 
     /// Synchronizes each connected player's server-authoritative health for `GetPlayerHealth(id)`.
@@ -1393,5 +1399,51 @@ mod tests {
         assert!(mgr2.start("signed_demo").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_snapshot_prunes_departed_players_over_1200_reconnect_cycles() {
+        let root = std::env::temp_dir().join(format!(
+            "am_resmgr_bag_cache_soak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("CLEAR".to_owned()),
+            true,
+        );
+
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "economy:balance",
+                BagValue::Int(500),
+                true,
+            );
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "server:private_note",
+                BagValue::Bool(true),
+                false,
+            );
+            let players = BTreeMap::from([(pid, [1.0, 2.0, 30.0])]);
+            let buckets = BTreeMap::from([(pid, 0u32)]);
+            mgr.sync_snapshot(players, buckets, &bags, Vec::new());
+            // Player disconnects and server clears their StateBagStore entries.
+            bags.remove_player(pid);
+            mgr.sync_snapshot(BTreeMap::new(), BTreeMap::new(), &bags, Vec::new());
+        }
+
+        let targets = mgr.lua_bag_cache_target_count();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            targets <= 1,
+            "departed player entries leaked in Lua bag_cache: {targets} targets after 1,200 cycles"
+        );
     }
 }
