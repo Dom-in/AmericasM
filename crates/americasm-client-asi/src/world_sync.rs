@@ -11024,7 +11024,7 @@ pub fn local_seat_yield_target(
 ) -> Option<i8> {
     (1..=LOCAL_SEAT_YIELD_MAX_SEAT)
         .filter(|s| !held_by_others.contains(s))
-        .filter(|&s| !occupied.get(s as usize).copied().unwrap_or(false))
+        .filter(|&s| occupied.get(s as usize) == Some(&false))
         .nth(usize::from(attempt))
 }
 
@@ -11203,6 +11203,24 @@ unsafe fn read_vehicle_driver_seat_index(
     }
     let idx = (read_u32_safe(comp + VEH_SEAT_DRIVER_IDX_OFF)? & 0xFF) as u8 as i8;
     (0..VEH_SEAT_COUNT as i8).contains(&idx).then_some(idx)
+}
+
+/// A component can still point at a car while the ped is leaving it.
+/// Only a current listing of this ped authorizes a forced seat change.
+pub(crate) fn confirmed_yield_occupancy(
+    entries: Option<&[u32; VEH_SEAT_COUNT]>,
+    handle: Option<u32>,
+    current: i8,
+    driver: Option<i8>,
+) -> Option<[bool; VEH_SEAT_COUNT]> {
+    let entries = entries?;
+    let raw = seat_of_handle(entries, handle?)?;
+    if let Some(slot) = driver
+        && observed_seat_number(raw, slot) != current
+    {
+        return None;
+    }
+    Some(occupied_for_yield(entries, driver))
 }
 
 pub(crate) fn occupied_for_yield(
@@ -12801,6 +12819,33 @@ mod layout_tests {
             u32::from_le_bytes(p[0x109..0x10D].try_into().unwrap()),
             0x101
         );
+    }
+
+    #[test]
+    fn yielding_waits_for_the_local_body_in_the_disputed_seat() {
+        let local = 0x0086_0000;
+        let mut entries = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        entries[2] = seat_entry_of_handle(local);
+        let confirm = |list: Option<&[u32; VEH_SEAT_COUNT]>, handle| {
+            confirmed_yield_occupancy(list, handle, 0, Some(2))
+        };
+        assert_eq!(confirm(None, Some(local)), None);
+        assert_eq!(confirm(Some(&entries), None), None);
+        assert_eq!(confirm(Some(&entries), Some(0x00c6_0000)), None);
+        let occupied = confirm(Some(&entries), Some(local)).unwrap();
+        assert_eq!(local_seat_yield_target(&[0], &occupied, 0), Some(1));
+        entries.swap(2, 3);
+        assert_eq!(confirm(Some(&entries), Some(local)), None);
+        entries[3] = HANDLE_INDEX_MASK;
+        assert_eq!(confirm(Some(&entries), Some(local)), None);
+    }
+
+    #[test]
+    fn yielding_cannot_claim_a_seat_the_game_did_not_report() {
+        assert_eq!(local_seat_yield_target(&[0], &[], 0), None);
+        assert_eq!(local_seat_yield_target(&[0], &[true, true], 0), None);
+        assert_eq!(local_seat_yield_target(&[0], &[true, false], 0), Some(1));
+        assert_eq!(local_seat_yield_target(&[0], &[true, false], 1), None);
     }
 
     #[test]

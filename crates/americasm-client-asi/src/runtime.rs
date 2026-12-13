@@ -5339,22 +5339,20 @@ fn run_script_tick_inner(paused: bool) {
                     veh,
                 )
             };
-            let occupied = entries.as_ref().map(|seats| {
-                crate::world_sync::occupied_for_yield(
-                    seats,
-                    rt.world_sync.observed_driver_entry(veh),
-                )
+            let occupied = crate::world_sync::confirmed_yield_occupancy(
+                entries.as_ref(),
+                read_u32_safe(local_ped + crate::world_sync::ENTITY_HANDLE_OFF),
+                seat,
+                rt.world_sync.observed_driver_entry(veh),
+            );
+            let target = occupied.as_ref().and_then(|seats| {
+                crate::world_sync::local_seat_yield_target(&held, seats, y.attempt)
             });
-            let target = if y.attempt < SEAT_YIELD_MAX_ATTEMPTS {
-                crate::world_sync::local_seat_yield_target(
-                    &held,
-                    occupied.as_ref().map_or(&[], |v| v.as_slice()),
-                    y.attempt,
-                )
-            } else {
-                None
-            };
-            if let Some(to) = target {
+            if occupied.is_none() {
+                // A missing actor or table is not evidence that the car is full.
+                // Keep yielding control while the engine finishes the transition.
+                y.next_at = now + SEAT_YIELD_RETRY;
+            } else if let Some(to) = target.filter(|_| y.attempt < SEAT_YIELD_MAX_ATTEMPTS) {
                 let ok = unsafe {
                     crate::world_sync::engine_warp_ped_into_vehicle_seat(
                         title.base,
