@@ -130,8 +130,54 @@ const STEP_PHASES: [&str; 6] = [
     "heartbeat_telemetry",
 ];
 
+/// Deadline diagnostics only. Snapshot timestamps stay on the supplied step clock.
+#[derive(Default)]
+struct PublicationTiming {
+    misses: u64,
+    non_tick_overruns: u64,
+    last_start_us: u64,
+    last_late_us: u64,
+    last_preparation_us: u64,
+    last_scripts_us: u64,
+    last_receive_us: u64,
+    missed: bool,
+}
+
+impl PublicationTiming {
+    fn observe(
+        &mut self,
+        step_uptime: Duration,
+        step_late: Duration,
+        interval: Duration,
+        preparation: Duration,
+        receive_us: u64,
+        scripts: Duration,
+    ) {
+        // Anchor to the supplied simulation clock. Only the time spent
+        // inside this step comes from the monotonic wall clock.
+        let late = step_late.saturating_add(preparation);
+        self.last_start_us = duration_us(step_uptime.saturating_add(preparation));
+        self.last_late_us = duration_us(late);
+        self.last_preparation_us = duration_us(preparation);
+        self.last_receive_us = receive_us;
+        self.last_scripts_us = duration_us(scripts);
+        self.missed = late > interval / 2;
+        self.misses = self.misses.saturating_add(u64::from(self.missed));
+    }
+
+    fn observe_non_tick(&mut self, remaining: Duration, elapsed: Duration) {
+        if elapsed > remaining {
+            self.non_tick_overruns = self.non_tick_overruns.saturating_add(1);
+        }
+    }
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
 fn take_lap_us(lap: &mut Instant) -> u64 {
-    let us = lap.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let us = duration_us(lap.elapsed());
     *lap = Instant::now();
     us
 }
@@ -2387,6 +2433,7 @@ pub struct Server {
     tick_deadline_misses: u64,
     /// How late the last broadcast tick fired relative to its deadline.
     tick_last_late_us: u64,
+    publication: PublicationTiming,
     tick_samples_us: [u64; 64],
     tick_sample_idx: usize,
     tick_sample_count: usize,
@@ -3069,6 +3116,7 @@ impl Server {
             tick_ema_us: 0.0,
             tick_deadline_misses: 0,
             tick_last_late_us: 0,
+            publication: PublicationTiming::default(),
             tick_samples_us: [0u64; 64],
             tick_sample_idx: 0,
             tick_sample_count: 0,
@@ -7075,7 +7123,7 @@ impl Server {
             ran_tick = true;
             // A broadcast more than half a tick past its deadline is a deadline miss.
             let late = now.saturating_duration_since(self.last_broadcast + self.tick_interval);
-            self.tick_last_late_us = late.as_micros().min(u128::from(u64::MAX)) as u64;
+            self.tick_last_late_us = duration_us(late);
             if late > self.tick_interval / 2 {
                 self.tick_deadline_misses = self.tick_deadline_misses.saturating_add(1);
             }
@@ -7087,9 +7135,17 @@ impl Server {
             self.entity_authority
                 .set_current_tick(u64::from(self.server_tick));
             self.update_bots(now);
-            self.step_world_sync(now);
+            let scripts = self.step_world_sync(now);
             self.drain_pending_join_msgs(now);
             self.flush_pending_state_bags(now);
+            self.publication.observe(
+                now.saturating_duration_since(self.started_at),
+                late,
+                self.tick_interval,
+                step_started.elapsed(),
+                phases[0],
+                scripts,
+            );
             self.broadcast_snapshots_and_vehicles(now);
         }
 
@@ -7229,6 +7285,13 @@ impl Server {
                     .max(self.vehicles.len()),
                 tick = self.server_tick,
                 tick_deadline_misses = self.tick_deadline_misses,
+                publication_misses = self.publication.misses,
+                non_tick_overruns = self.publication.non_tick_overruns,
+                publish_start_us = self.publication.last_start_us,
+                publish_late_us = self.publication.last_late_us,
+                pre_publish_us = self.publication.last_preparation_us,
+                receive_us = self.publication.last_receive_us,
+                script_phase_us = self.publication.last_scripts_us,
                 "server heartbeat"
             );
         }
@@ -7237,16 +7300,21 @@ impl Server {
         // housekeeping, the tick itself, retransmits, HTTP, admin and heartbeat work.
         phases[5] = take_lap_us(&mut lap);
         if ran_tick {
-            let elapsed_us = step_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let elapsed_us = duration_us(step_started.elapsed());
             self.record_tick_sample_us(elapsed_us);
             self.report_slow_tick(now, elapsed_us, &phases);
+        } else {
+            // The final lap already sampled the end of this receive-only step.
+            self.publication.observe_non_tick(
+                self.next_broadcast_at().saturating_duration_since(now),
+                lap.saturating_duration_since(step_started),
+            );
         }
     }
 
-    /// Logs the three slowest step phases when a tick took longer than its interval (at most
-    /// once per `SLOW_TICK_LOG_INTERVAL`).
+    /// Rate-limit reports for long steps and late publication starts together.
     fn report_slow_tick(&mut self, now: Instant, elapsed_us: u64, phases: &[u64; STEP_PHASES.len()]) {
-        if elapsed_us <= self.tick_interval.as_micros() as u64
+        if (!self.publication.missed && elapsed_us <= duration_us(self.tick_interval))
             || self
                 .last_slow_tick_log
                 .is_some_and(|t| now.saturating_duration_since(t) < SLOW_TICK_LOG_INTERVAL)
@@ -7258,7 +7326,13 @@ impl Server {
         tracing::warn!(
             tick = self.server_tick,
             elapsed_us,
-            budget_us = self.tick_interval.as_micros() as u64,
+            budget_us = duration_us(self.tick_interval),
+            step_late_us = self.tick_last_late_us,
+            publish_start_us = self.publication.last_start_us,
+            publish_late_us = self.publication.last_late_us,
+            pre_publish_us = self.publication.last_preparation_us,
+            receive_us = self.publication.last_receive_us,
+            script_phase_us = self.publication.last_scripts_us,
             top = %top,
             "slow server tick"
         );
@@ -11991,7 +12065,9 @@ impl Server {
         self.broadcast_reliable_in_bucket(bucket, ReliableMsg::ServerRespawn(respawn), None, now);
     }
 
-    fn step_world_sync(&mut self, now: Instant) {
+    /// Returns the wall time for the scheduled script phase, including
+    /// the host snapshot and flushing edits. Receive handlers are timed separately.
+    fn step_world_sync(&mut self, now: Instant) -> Duration {
         let now_ms = self.elapsed_ms_u32(now);
         self.scratch_player_positions.clear();
         for c in self.clients.values() {
@@ -12069,13 +12145,16 @@ impl Server {
             );
         }
 
-        if !self.resource_mgr.catalog().running().is_empty() {
-            self.sync_script_snapshot();
-            if let Err(err) = self.resource_mgr.tick_fixed(self.config.tick_rate_hz) {
-                tracing::debug!(%err, "Lua resource tick isolated error");
-            }
-            self.flush_script_outputs(now);
+        if self.resource_mgr.catalog().running().is_empty() {
+            return Duration::ZERO;
         }
+        let started = Instant::now();
+        self.sync_script_snapshot();
+        if let Err(err) = self.resource_mgr.tick_fixed(self.config.tick_rate_hz) {
+            tracing::debug!(%err, "Lua resource tick isolated error");
+        }
+        self.flush_script_outputs(now);
+        started.elapsed()
     }
 
     /// Rebuilds the V3 OneSync Infinity 80 m spatial hash grid, computes per-observer
@@ -15086,6 +15165,36 @@ mod tests {
         });
         assert!(server.is_whitelist_only());
         server.shutdown();
+    }
+
+    #[test]
+    fn publication_timing_distinguishes_start_delay_from_work_before_the_snapshot() {
+        let ms = Duration::from_millis;
+        let mut timing = super::PublicationTiming::default();
+        // On-time step, 12 ms receiving and 13 ms running resources.
+        timing.observe(ms(40), ms(0), ms(40), ms(25), 12_000, ms(13));
+        assert_eq!(timing.last_start_us, 65_000);
+        assert_eq!(timing.last_late_us, 25_000);
+        assert_eq!(timing.last_preparation_us, 25_000);
+        assert_eq!(timing.last_receive_us, 12_000);
+        assert_eq!(timing.last_scripts_us, 13_000);
+        assert_eq!(timing.misses, 1);
+        // Same lateness from the caller alone. Count a publication just once.
+        timing.observe(ms(105), ms(25), ms(40), ms(0), 0, ms(0));
+        assert_eq!(timing.last_late_us, 25_000);
+        assert_eq!(timing.misses, 2);
+        // Strict half-interval threshold, even at sub-microsecond precision.
+        for hz in [5, 25, 120] {
+            let period = Duration::from_secs_f64(1.0 / f64::from(hz));
+            timing.observe(ms(0), ms(0), period, period / 2, 0, ms(0));
+            assert!(!timing.missed);
+            timing.observe(ms(0), period / 2, period, Duration::from_nanos(1), 0, ms(0));
+            assert!(timing.missed);
+        }
+        timing.observe_non_tick(ms(1), ms(1));
+        timing.observe_non_tick(ms(1), ms(26));
+        assert_eq!(timing.non_tick_overruns, 1);
+        assert_eq!(timing.misses, 5);
     }
 
     #[test]
