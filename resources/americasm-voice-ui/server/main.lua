@@ -25,6 +25,7 @@ local function ensureVoiceState(playerId)
             rangeId = def.id,
             meters = def.meters,
             radioFreq = 0,
+            carStation = "off",
         }
     end
     return playerVoiceState[pid]
@@ -38,10 +39,12 @@ local function syncPlayerVoice(pid)
     local bag = "player:" .. tostring(pid)
     SetStateBag(bag, "player:voice_mode", st.rangeId, true)
     SetStateBag(bag, "voice:radio_freq", st.radioFreq, true)
+    SetStateBag(bag, "voice:car_station", st.carStation or "off", true)
     TriggerClientEvent("cta:voice:stateUpdated", pid, {
         range_id = st.rangeId,
         meters = st.meters,
         radio_freq = st.radioFreq,
+        car_station = st.carStation or "off",
     })
 end
 
@@ -139,6 +142,23 @@ RegisterNetEvent("cta:voice:setRadio", function(freq)
     end
     local ok, msg = setPlayerRadio(pid, freq, true)
     TriggerClientEvent("cta:voice:radioResult", pid, ok, tostring(msg))
+end)
+
+RegisterNetEvent("cta:voice:setCarStation", function(stationId)
+    local pid = parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("voice:car_station", pid, 8, 2) then
+        return
+    end
+    local station = FindVehicleStationById(stationId)
+    if station == nil or station.action == "comms" then
+        return
+    end
+    local st = ensureVoiceState(pid)
+    st.carStation = station.id
+    syncPlayerVoice(pid)
 end)
 
 AddEventHandler("playerDropped", function(playerId)

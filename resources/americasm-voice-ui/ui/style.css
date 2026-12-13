@@ -1,0 +1,220 @@
+/* Vehicle Radio Wheel: Flat Industrial radial selector matching AmericasM's weapon wheel. */
+
+:root {
+  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --ring: rgba(9, 12, 17, 0.80);
+  --slice: rgba(30, 38, 50, 0.88);
+  --slice-line: rgba(255, 255, 255, 0.10);
+  --slice-hover: rgba(240, 244, 248, 0.94);
+  --text-primary: #F0F4F8;
+  --text-secondary: #9AB0C4;
+  --text-muted: #6B7E91;
+  --text-on-light: #10151C;
+  --accent: #4CA3E8;
+  --bg-surface: #232C39;
+  --bg-inset: #11161E;
+  --border: #2E3A4B;
+  --border-strong: #4A5B72;
+  --wheel-size: min(540px, 72vh);
+}
+
+* {
+  box-sizing: border-box;
+  user-select: none;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  background-color: rgba(6, 8, 12, 0.35);
+}
+
+.backdrop.shown .wheel {
+  animation: rw-open 110ms ease-out;
+}
+
+@keyframes rw-open {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backdrop.shown .wheel {
+    animation: none;
+  }
+}
+
+.wheel {
+  position: relative;
+  width: var(--wheel-size);
+  height: var(--wheel-size);
+}
+
+.wheel-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.ring {
+  fill: var(--ring);
+  stroke: var(--slice-line);
+  stroke-width: 1;
+}
+
+.slice {
+  cursor: pointer;
+}
+
+.slice .slice-bg {
+  fill: var(--slice);
+  stroke: var(--slice-line);
+  stroke-width: 1;
+}
+
+.slice-freq {
+  fill: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  text-anchor: middle;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+}
+
+.slice-name {
+  fill: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+.slice-genre {
+  fill: var(--text-secondary);
+  font-size: 10px;
+  text-anchor: middle;
+  pointer-events: none;
+}
+
+.slice-index {
+  fill: var(--text-muted);
+  font-size: 10px;
+  text-anchor: middle;
+  pointer-events: none;
+}
+
+.slice.active .slice-bg {
+  fill: var(--slice-hover);
+}
+
+.slice.active .slice-freq,
+.slice.active .slice-name,
+.slice.active .slice-genre,
+.slice.active .slice-index {
+  fill: var(--text-on-light);
+}
+
+.slice.tuned .slice-bg {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.hub {
+  cursor: pointer;
+}
+
+.hub-circle {
+  fill: var(--bg-inset);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.hub.active .hub-circle,
+.hub.tuned .hub-circle {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.hub-freq {
+  fill: var(--accent);
+  font-size: 20px;
+  font-weight: 700;
+  text-anchor: middle;
+  letter-spacing: 0.08em;
+}
+
+.hub-label {
+  fill: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.hub-hint {
+  fill: var(--text-muted);
+  font-size: 11px;
+  text-anchor: middle;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.keycap {
+  display: inline-block;
+  min-width: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background-color: var(--bg-inset);
+  color: var(--text-primary);
+  font-size: 11px;
+  text-align: center;
+}
+
+.sep {
+  width: 1px;
+  height: 12px;
+  background-color: var(--border);
+  margin: 0 4px;
+}

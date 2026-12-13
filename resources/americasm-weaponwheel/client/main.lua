@@ -35,7 +35,13 @@ local function nowMs()
             return t
         end
     end
-    return math.floor(os.clock() * 1000)
+    if type(os) == "table" and type(os.clock) == "function" then
+        return math.floor(os.clock() * 1000)
+    end
+    if type(os) == "table" and type(os.time) == "function" then
+        return os.time() * 1000
+    end
+    return 0
 end
 
 local function recordTrace(event, seq, detail)

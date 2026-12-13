@@ -2,8 +2,149 @@
 
 local currentRangeIdx = VoiceUiConfig.defaultRangeIndex
 local activeRadioFreq = 0
+local activeCarStation = "off"
 local pttTalking = false
 local lastRadioError = nil
+
+local carWheelOpen = false
+local carUiReady = false
+local carFocusOwned = false
+local carOpenSeq = 0
+local carRenderedSeq = 0
+local carPendingOpen = nil
+local carClosedAt = -1000000
+local CAR_REOPEN_GUARD_MS = 250
+local CAR_RENDER_ACK_TIMEOUT_MS = 500
+
+local function nowMs()
+    if type(GetGameTimer) == "function" then
+        local ok, t = pcall(GetGameTimer)
+        if ok and type(t) == "number" then
+            return t
+        end
+    end
+    if type(os) == "table" and type(os.clock) == "function" then
+        return math.floor(os.clock() * 1000)
+    end
+    if type(os) == "table" and type(os.time) == "function" then
+        return os.time() * 1000
+    end
+    return 0
+end
+
+local function isInVehicle()
+    if type(IsPlayerInVehicle) ~= "function" then
+        return false
+    end
+    local ok, inside = pcall(IsPlayerInVehicle)
+    return ok and inside == true
+end
+
+local function otherNuiOwnsFocus()
+    if carFocusOwned then
+        return false
+    end
+    if type(IsNuiFocused) == "function" then
+        local ok, focused = pcall(IsNuiFocused)
+        if ok and focused == true then
+            return true
+        end
+    end
+    if type(GlobalState) == "table" then
+        local owner = GlobalState.nui_focus_owner
+        if type(owner) == "string" and owner ~= "" and owner ~= "americasm-voice-ui" then
+            return true
+        end
+    end
+    return false
+end
+
+local function releaseCarRadioFocus(reason)
+    local hadFocus = carFocusOwned
+    carFocusOwned = false
+    if type(SetNuiFocus) == "function" and (hadFocus or reason == "resource_stop" or reason == "timeout_close") then
+        pcall(SetNuiFocus, false, false)
+    end
+end
+
+local function closeCarRadioWheel(reason)
+    local seq = carPendingOpen and carPendingOpen.seq or carOpenSeq
+    if carWheelOpen or carPendingOpen ~= nil or carFocusOwned then
+        carClosedAt = nowMs()
+    end
+    carWheelOpen = false
+    carPendingOpen = nil
+    carRenderedSeq = 0
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, {
+            action = "carRadioClose",
+            seq = seq,
+        })
+    end
+    releaseCarRadioFocus(reason or "close")
+    return false
+end
+
+local function dispatchCarRadioOpen(req)
+    req.sent = true
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, {
+            action = "carRadioOpen",
+            seq = req.seq,
+            stations = req.stations,
+            activeStation = req.activeStation,
+            voiceFreq = req.voiceFreq,
+        })
+    end
+end
+
+local function checkCarRadioTimeout(nowOverride)
+    if carPendingOpen == nil then
+        return false
+    end
+    if carRenderedSeq == carPendingOpen.seq then
+        return false
+    end
+    local now = type(nowOverride) == "number" and nowOverride or nowMs()
+    if now - carPendingOpen.requestedAt >= CAR_RENDER_ACK_TIMEOUT_MS then
+        closeCarRadioWheel("timeout_close")
+        return true
+    end
+    return false
+end
+
+local function openCarRadioWheel()
+    if not isInVehicle() then
+        return false
+    end
+    if otherNuiOwnsFocus() then
+        return false
+    end
+    carOpenSeq = carOpenSeq + 1
+    local req = {
+        seq = carOpenSeq,
+        stations = VoiceUiConfig.vehicleStations or {},
+        activeStation = activeCarStation,
+        voiceFreq = activeRadioFreq,
+        requestedAt = nowMs(),
+        sent = false,
+    }
+    carWheelOpen = true
+    carPendingOpen = req
+    carRenderedSeq = 0
+    if carUiReady then
+        dispatchCarRadioOpen(req)
+    end
+    if type(SetTimeout) == "function" then
+        local expectedSeq = req.seq
+        pcall(SetTimeout, CAR_RENDER_ACK_TIMEOUT_MS, function()
+            if carPendingOpen ~= nil and carPendingOpen.seq == expectedSeq then
+                checkCarRadioTimeout()
+            end
+        end)
+    end
+    return true
+end
 
 local function notify(msg, kind)
     if type(lib) == "table" and type(lib.notify) == "function" then
@@ -114,6 +255,7 @@ end
 
 RegisterKeyMapping("+americasm_voice_range", "Cycle Voice Proximity Range", "keyboard", "F11")
 RegisterKeyMapping("+americasm_radio", "Open Handheld Radio", "keyboard", "P")
+RegisterKeyMapping("+americasm_car_radio", "Vehicle Radio Wheel", "keyboard", VoiceUiConfig.carRadioKey or "Q")
 
 RegisterCommand("+americasm_voice_range", function(_src, _args)
     currentRangeIdx = (currentRangeIdx % #VoiceUiConfig.ranges) + 1
@@ -123,10 +265,131 @@ RegisterCommand("+americasm_voice_range", function(_src, _args)
 end, false)
 
 RegisterCommand("+americasm_radio", function(_src, _args)
+    if carWheelOpen then
+        closeCarRadioWheel("switch_to_comms")
+    end
     openRadioUi()
 end, false)
 
 RegisterCommand("-americasm_radio", function(_src, _args) end, false)
+
+-- Strictly gated on IsPlayerInVehicle(): on-foot Q cover/combat stays 100% untouched.
+RegisterCommand("+americasm_car_radio", function(_src, _args)
+    if not isInVehicle() then
+        return
+    end
+    if not carWheelOpen and nowMs() - carClosedAt >= CAR_REOPEN_GUARD_MS then
+        openCarRadioWheel()
+    end
+end, false)
+
+RegisterCommand("-americasm_car_radio", function(_src, _args)
+    if not carWheelOpen then
+        return
+    end
+    if carPendingOpen ~= nil and carRenderedSeq ~= carPendingOpen.seq then
+        closeCarRadioWheel("release_before_ready")
+        return
+    end
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, { action = "carRadioRelease", seq = carRenderedSeq })
+    end
+end, false)
+
+if type(RegisterNUICallback) == "function" then
+    RegisterNUICallback("carRadioReady", function(_data, cb)
+        carUiReady = true
+        if carPendingOpen ~= nil and not carPendingOpen.sent then
+            if not checkCarRadioTimeout() then
+                dispatchCarRadioOpen(carPendingOpen)
+            end
+        end
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+
+    RegisterNUICallback("carRadioRendered", function(data, cb)
+        local seq = type(data) == "table" and tonumber(data.seq) or 0
+        if carWheelOpen and carPendingOpen ~= nil and carPendingOpen.seq == seq then
+            if not isInVehicle() or otherNuiOwnsFocus() then
+                closeCarRadioWheel("blocked_or_left")
+                if type(cb) == "function" then
+                    cb({ ok = false })
+                end
+                return
+            end
+            carRenderedSeq = seq
+            carPendingOpen = nil
+            if type(SetNuiFocus) == "function" then
+                local okFocus, focused = pcall(SetNuiFocus, true, true)
+                if not okFocus or focused == false then
+                    closeCarRadioWheel("focus_refused")
+                    if type(cb) == "function" then
+                        cb({ ok = false, reason = "focus_refused" })
+                    end
+                    return
+                end
+            end
+            carFocusOwned = true
+            if type(cb) == "function" then
+                cb({ ok = true })
+            end
+        else
+            if type(SendNUIMessage) == "function" then
+                pcall(SendNUIMessage, { action = "carRadioClose", seq = seq })
+            end
+            if type(cb) == "function" then
+                cb({ ok = false, reason = "stale_seq" })
+            end
+        end
+    end)
+
+    RegisterNUICallback("carRadioPick", function(data, cb)
+        local id = type(data) == "table" and tostring(data.id or "") or ""
+        closeCarRadioWheel("pick")
+        if id == "comms_radio" then
+            openRadioUi()
+        else
+            local station = FindVehicleStationById(id)
+            if station ~= nil then
+                activeCarStation = station.id
+                TriggerServerEvent("cta:voice:setCarStation", station.id)
+                if station.id == "off" then
+                    notify("Car Radio: OFF", "info")
+                else
+                    notify("Car Radio: " .. station.label .. " (" .. station.freq .. ")", "success")
+                end
+            end
+        end
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+
+    RegisterNUICallback("carRadioClose", function(_data, cb)
+        closeCarRadioWheel("ui_close")
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+end
+
+if type(OnTick) == "function" then
+    OnTick(function()
+        if carWheelOpen and not isInVehicle() then
+            closeCarRadioWheel("left_vehicle")
+        end
+    end)
+end
+
+if type(AddEventHandler) == "function" then
+    AddEventHandler("onResourceStop", function(resName)
+        if resName == "americasm-voice-ui" then
+            closeCarRadioWheel("resource_stop")
+        end
+    end)
+end
 
 RegisterCommand("radiomenu", function(_src, _args)
     openRadioUi()
@@ -164,6 +427,9 @@ RegisterNetEvent("cta:voice:stateUpdated", function(st)
             notify("Radio OFF (3D Proximity)", "info")
         end
     end
+    if type(st.car_station) == "string" and st.car_station ~= "" then
+        activeCarStation = st.car_station
+    end
 end)
 
 if type(AddStateBagChangeHandler) == "function" then
@@ -184,6 +450,8 @@ exports("GetVoiceHudState", function()
         label = spec.label,
         meters = spec.meters,
         radio_freq = activeRadioFreq,
+        active_car_station = activeCarStation,
+        car_wheel_open = carWheelOpen,
         talking = pttTalking,
         last_radio_error = lastRadioError,
     }
@@ -191,6 +459,6 @@ end)
 
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-voice-ui" then
-        print("americasm-voice-ui client v2 HUD ready (F11 range cycle, P radio menu, /radio)")
+        print("americasm-voice-ui client v2 HUD ready (F11 range cycle, P comms radio, Q in-car radio wheel, /radio)")
     end
 end)
