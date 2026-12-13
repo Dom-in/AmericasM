@@ -1055,6 +1055,62 @@ Lets the game's own death look (the red low-health filter) play while the player
 SetGameDeathScreenEnabled(true)
 ```
 
+## Settings
+
+### `AddSettingsTab(id: string, label: string, sections: table[]) -> nil` (`client`)
+
+Adds a tab of this resource to the game's own Settings screen (pause menu > Settings), or replaces the tab with the same id. Each section has a `title` and `rows`; a row has an `id` (1-32 of `A-Z a-z 0-9 _ -`), a `label`, an optional `description`, a `type` (`switch` with optional `off`/`on` words, `list` with 1-16 `options`, `slider` with `min` (default 0) and `max` up to 1000, or `button`) and a starting `value`. At most 4 tabs a resource, 8 sections a tab, 32 rows a section. When the player changes a row, only this resource hears the client event `americasm:settingChanged(tab, row, value)` (a switch's boolean, a list's option number from 1, a slider's number, `true` for a picked button). The player's picks are saved per server and come back as the same event the next time the tab is added. A tab added while the Settings screen is open shows the next time it opens.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `string` | The tab's id, unique among this resource's tabs. |
+| `label` | `string` | The tab's name on the Settings screen (up to 40 characters). |
+| `sections` | `table[]` | `{ { title = string, rows = { { id, label, description?, type, value?, options?, min?, max?, off?, on? }, ... } }, ... }`. |
+
+```lua
+AddSettingsTab('hud', 'HUD', { { title = 'Display', rows = { { id = 'speed', type = 'switch', label = 'Speedometer', value = true }, { id = 'units', type = 'list', label = 'Units', options = { 'km/h', 'mph' }, value = 1 }, { id = 'size', type = 'slider', label = 'Size', min = 1, max = 10, value = 5 }, { id = 'reset', type = 'button', label = 'Reset HUD' } } } })
+AddEventHandler('americasm:settingChanged', function(tab, row, value) print(tab, row, value) end)
+```
+
+### `RemoveSettingsTab(id: string) -> nil` (`client`)
+
+Takes this resource's settings tab away (a stopped resource's tabs go by themselves).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `string` | The tab's id. |
+
+```lua
+RemoveSettingsTab('hud')
+```
+
+### `GetSettingsValue(tab: string, row: string) -> boolean|integer|nil` (`client`)
+
+A row's value on one of this resource's settings tabs: a switch's boolean, a list's option number (from 1), a slider's number; nil for a button or an unknown row.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `tab` | `string` | The tab's id. |
+| `row` | `string` | The row's id. |
+
+```lua
+local big = GetSettingsValue('hud', 'size') > 5
+```
+
+### `SetSettingsValue(tab: string, row: string, value: boolean|integer|string) -> nil` (`client`)
+
+Sets a row's value on one of this resource's settings tabs (shown at once, even with the screen open; not sent back as `americasm:settingChanged`). A list takes an option's number (from 1) or its text.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `tab` | `string` | The tab's id. |
+| `row` | `string` | The row's id. |
+| `value` | `boolean|integer|string` | A switch's boolean, a list's option, a slider's number. |
+
+```lua
+SetSettingsValue('hud', 'units', 'mph')
+```
+
 ## StateBags
 
 ### `GetStateBag(bagName: string, key: string) -> any` (`shared`)
