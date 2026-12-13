@@ -624,6 +624,8 @@ fn send_pinned_https_via_curl(addr: SocketAddr, job: &WebhookJob) -> Result<u16,
     let mut cmd = Command::new("curl");
     cmd.arg("--silent")
         .arg("--show-error")
+        // A `{a,b}` or `[1-3]` in a script's path goes out as written, not as several requests.
+        .arg("--globoff")
         .arg("--proto")
         .arg("=https")
         .arg("--max-redirs")
