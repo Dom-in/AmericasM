@@ -5542,13 +5542,13 @@ impl StandaloneWorldSync {
                 av.height = PedHeightFollow::default();
                 let (veh_nid, seat_idx, veh_ptr) = target;
                 if av.seated_veh == Some(target) {
-                    // When the local ped sits in or targets this shared car/driver, RAGE9 can
-                    // install a Priority-1 forced-exit task (`CTaskTreePed::m_Tasks[1]`) onto the
-                    // authoritative remote driver. Clear ONLY Priority 1 while Priority 0
-                    // (ragdoll/death) is inactive and the server still confirms seat 0.
+                    // While the server authoritatively confirms this remote ped in seat 0,
+                    // RAGE9 can still install a Priority-1 forced-exit / jacked-out task
+                    // (`CTaskTreePed::m_Tasks[1]`) during front-seat warp or ordinary boarding
+                    // (including frames after `comp46+0xda0` clears to null). Clear ONLY
+                    // Priority 1 while Priority 0 (ragdoll/death) is inactive.
                     if seat_idx == 0
                         && av.missing_comps == 0
-                        && local_interaction.touches_shared_driver(veh_ptr, av.ped_ptr)
                         && let Some(cleared_vt) =
                             unsafe { clear_seated_driver_eject_task(base, ext, av.handle) }
                     {
