@@ -300,6 +300,13 @@ local function spawnVehicleForPlayer(playerId, modelName)
     if not ok or not parseFiniteInt(netId, 1, 0xFFFFFFFF) then
         return nil, "Vehicle spawn failed. Please try again."
     end
+    -- Re-verify routing bucket in case the player switched worlds while the spawn was in flight (D07).
+    if GetPlayerRoutingBucket(pid) ~= bucket then
+        if type(DeleteServerVehicle) == "function" then
+            pcall(DeleteServerVehicle, netId)
+        end
+        return nil, "Vehicle spawn cancelled because your world changed."
+    end
     if prevId then
         despawnVehicle(prevId, "replaced")
     end
