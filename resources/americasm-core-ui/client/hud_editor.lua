@@ -76,38 +76,29 @@ function UnregisterHudWidget(widgetId)
     return true
 end
 
---- Opens the in-game HUD Layout Editor with live preview (no reconnect required).
+--- Opens the native in-game HUD Layout Editor with live preview (never traps NUI focus on index.html).
 function OpenHudEditor()
     hudEditorOpen = true
-    if type(SetNuiFocus) == "function" then
-        SetNuiFocus(true, true)
+    if type(TriggerEvent) == "function" then
+        pcall(TriggerEvent, "americasm:hud:internal", "open", {})
+        pcall(TriggerEvent, "americasm:hud:editorStateChanged", true)
     end
-    if type(SendNUIMessage) == "function" then
-        pcall(SendNUIMessage, {
-            type = "hud:open",
-            resourceWidgets = registeredResourceWidgets,
-        })
-    end
-    TriggerEvent("americasm:hud:editorStateChanged", true)
 end
 
---- Closes the in-game HUD Layout Editor and releases cursor focus cleanly.
+--- Closes the native in-game HUD Layout Editor cleanly.
 function CloseHudEditor()
     hudEditorOpen = false
-    if type(SetNuiFocus) == "function" then
-        SetNuiFocus(false, false)
+    if type(TriggerEvent) == "function" then
+        pcall(TriggerEvent, "americasm:hud:internal", "close", {})
+        pcall(TriggerEvent, "americasm:hud:editorStateChanged", false)
     end
-    if type(SendNUIMessage) == "function" then
-        pcall(SendNUIMessage, { type = "hud:close" })
-    end
-    TriggerEvent("americasm:hud:editorStateChanged", false)
 end
 
 function ToggleHudEditor()
-    if hudEditorOpen then
-        CloseHudEditor()
-    else
-        OpenHudEditor()
+    hudEditorOpen = not hudEditorOpen
+    if type(TriggerEvent) == "function" then
+        pcall(TriggerEvent, "americasm:hud:internal", "toggle", {})
+        pcall(TriggerEvent, "americasm:hud:editorStateChanged", hudEditorOpen)
     end
 end
 
@@ -115,14 +106,10 @@ function GetRegisteredHudWidgets()
     return registeredResourceWidgets
 end
 
-if type(RegisterKeyMapping) == "function" then
-    RegisterKeyMapping("+am_hud_editor", "Toggle HUD Layout Editor", "keyboard", "F12")
-end
+-- Core `keybinds.rs` owns the authoritative `hud_editor` (F12) keybind;
+-- do not register a duplicate `RegisterKeyMapping` here.
 
 if type(RegisterCommand) == "function" then
-    RegisterCommand("+am_hud_editor", function()
-        ToggleHudEditor()
-    end, false)
     RegisterCommand("hudedit", function()
         ToggleHudEditor()
     end, false)

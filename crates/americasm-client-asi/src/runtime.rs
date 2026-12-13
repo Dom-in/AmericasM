@@ -3282,6 +3282,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             );
             let known_path = mp_dir.join("known_servers.json");
             crate::overlay_d3d12::configure_known_servers_path(&known_path);
+            crate::overlay_d3d12::configure_ui_storage_dir(mp_dir);
         }
         crate::overlay_d3d12::set_live_camera_source(Some((title.base, title.world_3d_sync)));
         crate::crash::set_title_span(title.base, title.size);
@@ -5079,6 +5080,12 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 let data_mp_dir = rt.data_mp_dir();
                 rt.keybinds.configure_storage_dir(&data_mp_dir);
                 crate::overlay_input::sync_bound_vks(&rt.keybinds);
+                crate::overlay_d3d12::configure_ui_storage_dir(&data_mp_dir);
+                if let Some(server_addr) = rt.transport.server_addr() {
+                    crate::overlay_d3d12::set_active_server_key(Some(&server_addr.to_string()));
+                } else if !rt.last_connected_endpoint.is_empty() {
+                    crate::overlay_d3d12::set_active_server_key(Some(&rt.last_connected_endpoint));
+                }
                 // Advertise V3 LMP3 capabilities over the encrypted LMP2 channel.
                 // Legacy V2 servers ignore this event cleanly, keeping the client in LMP2 mode.
                 let hello_payload = encode_lmp3_hello_payload(Lmp3Capabilities::IMPLEMENTED);

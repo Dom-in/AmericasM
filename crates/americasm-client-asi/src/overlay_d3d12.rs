@@ -419,6 +419,28 @@ fn nui_privacy_map() -> std::sync::MutexGuard<
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+enum PendingUiBridgeCmd {
+    ToggleCommandPalette,
+    SyncPaletteResourceCommands {
+        resource: String,
+        commands: Vec<americasm_scripting::ScriptCommand>,
+    },
+    StopPaletteResource(String),
+    ApplyPaletteMetadata {
+        resource: String,
+        command: String,
+        patch: crate::command_palette::CommandMetadataPatch,
+    },
+    SetHudEditorOpen(Option<bool>),
+    RegisterManifestHudWidgets {
+        resource: String,
+        widgets: Vec<americasm_resources::manifest::HudWidgetManifest>,
+    },
+    RegisterDynamicHudWidget(crate::hud_layout::HudWidgetSpec),
+    UnregisterDynamicHudWidget(String),
+    UnregisterResourceHudWidgets(String),
+}
+
 // Producers never wait for the renderer. Only the consumer locks both
 // mutexes, always taking the overlay first. Keep the same bounds as the HUD.
 struct PendingMessages {
@@ -430,6 +452,7 @@ struct PendingMessages {
     streamer_commands: std::collections::VecDeque<crate::streamer_mode::StreamerScriptCommand>,
     nui_privacy_updates:
         std::collections::VecDeque<(String, americasm_resources::manifest::NuiPrivacyClass)>,
+    ui_bridge_cmds: std::collections::VecDeque<PendingUiBridgeCmd>,
 }
 
 static PENDING_MESSAGES: Mutex<PendingMessages> = Mutex::new(PendingMessages {
@@ -439,6 +462,7 @@ static PENDING_MESSAGES: Mutex<PendingMessages> = Mutex::new(PendingMessages {
     notification_commands: std::collections::VecDeque::new(),
     streamer_commands: std::collections::VecDeque::new(),
     nui_privacy_updates: std::collections::VecDeque::new(),
+    ui_bridge_cmds: std::collections::VecDeque::new(),
 });
 
 fn pending_messages() -> std::sync::MutexGuard<'static, PendingMessages> {
@@ -525,6 +549,74 @@ impl SharedOverlayState {
                 self.ui.streamer_ui.panel_open = false;
             }
             flags_dirty = true;
+        }
+        for cmd in pending.ui_bridge_cmds.drain(..) {
+            match cmd {
+                PendingUiBridgeCmd::ToggleCommandPalette => {
+                    self.ui.toggle_command_palette();
+                    flags_dirty = true;
+                }
+                PendingUiBridgeCmd::SyncPaletteResourceCommands { resource, commands } => {
+                    let generation = self
+                        .ui
+                        .command_catalog
+                        .resource_generation(&resource)
+                        .unwrap_or_else(|| self.ui.command_catalog.begin_resource_start(&resource));
+                    self.ui.command_catalog.sync_script_commands(
+                        &resource,
+                        generation,
+                        crate::command_palette::CommandScope::Client,
+                        &commands,
+                    );
+                    if !self
+                        .ui
+                        .completion_context
+                        .resources
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(&resource))
+                    {
+                        self.ui.completion_context.resources.push(resource);
+                    }
+                }
+                PendingUiBridgeCmd::StopPaletteResource(resource) => {
+                    self.ui.command_catalog.on_resource_stop(&resource);
+                    self.ui
+                        .completion_context
+                        .resources
+                        .retain(|r| !r.eq_ignore_ascii_case(&resource));
+                }
+                PendingUiBridgeCmd::ApplyPaletteMetadata {
+                    resource,
+                    command,
+                    patch,
+                } => {
+                    if let Some(generation) = self.ui.command_catalog.resource_generation(&resource) {
+                        let _ = self
+                            .ui
+                            .command_catalog
+                            .apply_metadata(&resource, &command, generation, patch);
+                    }
+                }
+                PendingUiBridgeCmd::SetHudEditorOpen(explicit) => {
+                    self.ui.set_hud_editor_open(explicit);
+                    flags_dirty = true;
+                }
+                PendingUiBridgeCmd::RegisterManifestHudWidgets { resource, widgets } => {
+                    let _ = self
+                        .ui
+                        .hud_layout
+                        .register_manifest_widgets(&resource, &widgets);
+                }
+                PendingUiBridgeCmd::RegisterDynamicHudWidget(spec) => {
+                    let _ = self.ui.hud_layout.register_widget(spec);
+                }
+                PendingUiBridgeCmd::UnregisterDynamicHudWidget(id) => {
+                    let _ = self.ui.hud_layout.unregister_widget(&id);
+                }
+                PendingUiBridgeCmd::UnregisterResourceHudWidgets(resource) => {
+                    let _ = self.ui.hud_layout.unregister_resource_widgets(&resource);
+                }
+            }
         }
         if flags_dirty {
             sync_overlay_ui_flags(&self.ui);
@@ -747,6 +839,123 @@ pub fn configure_known_servers_path(path: &Path) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.configure_known_servers_path(path);
     }
+}
+
+/// Configures `<data-mp>\` persistence for F04 HUD layouts (`hud_layouts.json`) and
+/// F01 Command Palette preferences (`command_palette.json`).
+pub fn configure_ui_storage_dir(data_mp_dir: &Path) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.configure_ui_storage_dir(data_mp_dir);
+    }
+}
+
+/// Binds F04 HUD layout profiles to the currently connected server key (or `None` on disconnect).
+pub fn set_active_server_key(server_key: Option<&str>) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.hud_layout.set_active_server(server_key);
+    }
+}
+
+fn enqueue_ui_bridge_cmd(cmd: PendingUiBridgeCmd) {
+    {
+        let mut queue = pending_messages();
+        if queue.ui_bridge_cmds.len() >= MAX_PENDING_SCRIPT_COMMANDS {
+            queue.ui_bridge_cmds.pop_front();
+        }
+        queue.ui_bridge_cmds.push_back(cmd);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
+    }
+}
+
+/// Toggles the native F01 Command Palette (e.g. from `/palette` or `am:palette:toggle`).
+pub fn toggle_command_palette() {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::ToggleCommandPalette);
+}
+
+/// Syncs client Lua `RegisterCommand` entries for `resource` into the live F01 Command Palette.
+pub fn sync_palette_resource_commands(
+    resource: &str,
+    commands: Vec<americasm_scripting::ScriptCommand>,
+) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::SyncPaletteResourceCommands {
+        resource: resource.to_owned(),
+        commands,
+    });
+}
+
+/// Removes stopped/restarted `resource`'s commands from the live F01 Command Palette and advances
+/// its generation so pinned stale selections fail closed.
+pub fn on_palette_resource_stopped(resource: &str) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::StopPaletteResource(resource.to_owned()));
+}
+
+/// Applies F01 `RegisterCommandMetadata` enrichment to an active resource command.
+pub fn apply_palette_command_metadata(
+    resource: &str,
+    command: &str,
+    patch: crate::command_palette::CommandMetadataPatch,
+) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::ApplyPaletteMetadata {
+        resource: resource.to_owned(),
+        command: command.to_owned(),
+        patch,
+    });
+}
+
+/// Opens, closes, or toggles the native F04 HUD Layout Editor (e.g. from `/hudedit`).
+pub fn set_hud_editor_open(explicit: Option<bool>) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::SetHudEditorOpen(explicit));
+}
+
+/// Returns `true` when the native F04 HUD Layout Editor is currently open.
+pub fn is_hud_editor_open() -> bool {
+    overlay_state_lock()
+        .lock()
+        .is_ok_and(|st| st.ui.hud_editor.is_open())
+}
+
+/// Returns a cloned snapshot of a live F01 Command Palette entry, if registered.
+pub fn palette_command_entry(
+    resource: &str,
+    command: &str,
+) -> Option<crate::command_palette::CommandEntry> {
+    overlay_state_lock()
+        .lock()
+        .ok()
+        .and_then(|st| st.ui.command_catalog.get(resource, command).cloned())
+}
+
+/// Registers manifest `[hud].widgets` declarations owned by `resource` into live F04 `hud_layout`.
+pub fn register_manifest_hud_widgets(
+    resource: &str,
+    widgets: &[americasm_resources::manifest::HudWidgetManifest],
+) {
+    if widgets.is_empty() {
+        return;
+    }
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::RegisterManifestHudWidgets {
+        resource: resource.to_owned(),
+        widgets: widgets.to_vec(),
+    });
+}
+
+/// Registers a dynamic Lua `RegisterHudWidget` spec into live F04 `hud_layout`.
+pub fn register_dynamic_hud_widget(spec: crate::hud_layout::HudWidgetSpec) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::RegisterDynamicHudWidget(spec));
+}
+
+/// Unregisters a dynamic Lua HUD widget by id from live F04 `hud_layout`.
+pub fn unregister_dynamic_hud_widget(id: &str) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::UnregisterDynamicHudWidget(id.to_owned()));
+}
+
+/// Unregisters all HUD widgets owned by stopped `resource` from live F04 `hud_layout`.
+pub fn unregister_resource_hud_widgets(resource: &str) {
+    enqueue_ui_bridge_cmd(PendingUiBridgeCmd::UnregisterResourceHudWidgets(
+        resource.to_owned(),
+    ));
 }
 
 /// Appends a line to the `F8` client console log buffer.
