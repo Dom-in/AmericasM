@@ -271,6 +271,10 @@ pub struct ScriptHudNotice {
     pub resource: String,
     pub text: String,
     pub is_help: bool,
+    /// `Notify`'s title (empty: none, and always for help prompts).
+    pub title: String,
+    pub kind: crate::NoticeKind,
+    pub duration_ms: u32,
 }
 
 /// Queued resource-based routing bucket mutation emitted by Lua server scripts.
@@ -1745,6 +1749,28 @@ impl ScriptHostApi for InMemoryHostApi {
                 resource: resource.to_owned(),
                 text: clean.to_owned(),
                 is_help: false,
+                title: String::new(),
+                kind: crate::NoticeKind::Info,
+                duration_ms: crate::notice::DEFAULT_NOTICE_MS,
+            });
+        }
+        Ok(())
+    }
+
+    fn show_notice(&self, resource: &str, notice: &crate::HudNotice) -> Result<(), ScriptError> {
+        let n = crate::HudNotice::new(&notice.title, &notice.body, notice.kind, notice.duration_ms);
+        if n.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.hud_notices.len() < 128 {
+            st.hud_notices.push(ScriptHudNotice {
+                resource: resource.to_owned(),
+                text: n.body,
+                is_help: false,
+                title: n.title,
+                kind: n.kind,
+                duration_ms: n.duration_ms,
             });
         }
         Ok(())
@@ -1761,6 +1787,9 @@ impl ScriptHostApi for InMemoryHostApi {
                 resource: resource.to_owned(),
                 text: clean.to_owned(),
                 is_help: true,
+                title: String::new(),
+                kind: crate::NoticeKind::Info,
+                duration_ms: crate::notice::DEFAULT_NOTICE_MS,
             });
         }
         Ok(())

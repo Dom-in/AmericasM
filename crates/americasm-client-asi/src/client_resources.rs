@@ -32,8 +32,8 @@ use americasm_resources::{
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, InMemoryHostApi,
-    KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
+    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, HudNotice,
+    InMemoryHostApi, KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
     MAX_CLIENT_KVP_KEYS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind,
     OwnedWeapon, ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi,
     ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
@@ -48,6 +48,8 @@ pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 pub const MAX_TOAST_TEXT_CHARS: usize = 180;
 pub const MAX_HELP_TEXT_CHARS: usize = 160;
+/// The longest notice title shown, in characters.
+pub const MAX_TOAST_TITLE_CHARS: usize = 48;
 
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
@@ -265,7 +267,7 @@ pub struct ClientScriptFlush {
     pub server_events: Vec<(String, Vec<u8>)>,
     pub state_bag_writes: Vec<(BagTarget, String, BagValue, bool)>,
     pub logs: Vec<(String, String)>,
-    pub notifications: Vec<String>,
+    pub notifications: Vec<HudNotice>,
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
     pub nui_callbacks_processed: usize,
@@ -304,7 +306,7 @@ pub struct ClientResourceManager {
     last_lua_tick: Option<Instant>,
     downloaded_count: usize,
     cached_hit_count: usize,
-    pending_notifications: Vec<String>,
+    pending_notifications: Vec<HudNotice>,
     pending_help_text: Option<String>,
     /// A stopped resource took the NUI focus with it: the next flush tells the overlay.
     nui_focus_released: bool,
@@ -1540,11 +1542,19 @@ impl ClientResourceManager {
                 MAX_TOAST_TEXT_CHARS
             };
             let clean = sanitize_hud_text(&notice.text, limit);
-            if !clean.is_empty() {
-                if notice.is_help {
+            if notice.is_help {
+                if !clean.is_empty() {
                     flush.help_text = Some(clean);
-                } else {
-                    flush.notifications.push(clean);
+                }
+            } else {
+                let n = HudNotice::new(
+                    &sanitize_hud_text(&notice.title, MAX_TOAST_TITLE_CHARS),
+                    &clean,
+                    notice.kind,
+                    notice.duration_ms,
+                );
+                if !n.is_empty() {
+                    flush.notifications.push(n);
                 }
             }
         }
@@ -1575,11 +1585,19 @@ impl ClientResourceManager {
                 MAX_TOAST_TEXT_CHARS
             };
             let clean = sanitize_hud_text(&notice.text, limit);
-            if !clean.is_empty() {
-                if notice.is_help {
+            if notice.is_help {
+                if !clean.is_empty() {
                     flush.help_text = Some(clean);
-                } else {
-                    flush.notifications.push(clean);
+                }
+            } else {
+                let n = HudNotice::new(
+                    &sanitize_hud_text(&notice.title, MAX_TOAST_TITLE_CHARS),
+                    &clean,
+                    notice.kind,
+                    notice.duration_ms,
+                );
+                if !n.is_empty() {
+                    flush.notifications.push(n);
                 }
             }
         }

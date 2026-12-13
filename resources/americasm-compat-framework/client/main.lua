@@ -31,9 +31,27 @@ local function onJobChanged(job, last)
     lastJob = esxJob
 end
 
-local function onNotify(message, _kind)
-    if type(ShowNotification) == "function" then
-        ShowNotification(tostring(message or ""))
+-- ESX's and QBCore's notification types, as AmericasM's notice types.
+local noticeTypes = {
+    success = "success",
+    error = "error",
+    warning = "warning",
+    primary = "info",
+    info = "info",
+    inform = "info",
+}
+
+local function onNotify(message, kind, length, title)
+    local text = tostring(message or "")
+    if type(Notify) == "function" then
+        Notify({
+            title = title,
+            description = text,
+            type = noticeTypes[tostring(kind or ""):lower()] or "info",
+            duration = tonumber(length),
+        })
+    elseif type(ShowNotification) == "function" then
+        ShowNotification(text)
     end
 end
 
@@ -42,11 +60,13 @@ RegisterNetEvent("amfw:client:jobChanged", onJobChanged)
 RegisterNetEvent("amfw:client:notify", onNotify)
 -- The framework notification events some resources send directly.
 RegisterNetEvent("esx:showNotification", onNotify)
-RegisterNetEvent("QBCore:Notify", function(text, kind)
+RegisterNetEvent("QBCore:Notify", function(text, kind, length)
+    local title = nil
     if type(text) == "table" then
-        text = text.text or text.caption or ""
+        title = text.caption
+        text = text.text or ""
     end
-    onNotify(text, kind)
+    onNotify(text, kind, length, title)
 end)
 
 exports("GetPlayerData", function()

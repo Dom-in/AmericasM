@@ -15,6 +15,7 @@ pub mod docs;
 pub mod host;
 pub mod kvp;
 pub mod mysql_compat;
+pub mod notice;
 pub mod ownership;
 pub mod settings_tabs;
 pub mod value;
@@ -60,6 +61,7 @@ pub use kvp::{
     MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
     validate_kvp_value,
 };
+pub use notice::{EVENT_NOTIFY, HudNotice, NoticeKind};
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use value::{
     BAG_STRUCTURED_MAGIC, MAX_EVENT_ARGS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptValue,
@@ -424,6 +426,12 @@ pub trait ScriptHostApi: Send + Sync {
     /// Queues a bounded client HUD toast notification (`<= MAX_HUD_TEXT_BYTES`).
     fn show_notification(&self, _resource: &str, _text: &str) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    /// Queues a client notice with a title, type and time (`Notify`); a host that shows only
+    /// plain toasts shows its body.
+    fn show_notice(&self, resource: &str, notice: &HudNotice) -> Result<(), ScriptError> {
+        self.show_notification(resource, &notice.body)
     }
 
     /// Queues a bounded client HUD help prompt (`<= MAX_HUD_TEXT_BYTES`).

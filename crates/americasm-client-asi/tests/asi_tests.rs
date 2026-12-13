@@ -2375,7 +2375,7 @@ end)
         flush1
             .notifications
             .iter()
-            .any(|n| n.contains("V2 Client Ready")),
+            .any(|n| n.body.contains("V2 Client Ready")),
         "ShowNotification must drain through real host HUD notice queue"
     );
     assert_eq!(flush1.help_text.as_deref(), Some("Press E to order"));
