@@ -372,6 +372,10 @@ const EVENT_GROUP_COMBAT_REACTION_EXEMPT_BIT: u8 = 0x02;
 const INTEL_TASK_TREE_PED_OFF: usize = 0x650;
 const TASK_TREE_TASKS_ARRAY_OFF: usize = 0x20;
 const TASK_TREE_SLOT_COUNT: usize = 6;
+/// Ped ECS component slot `0x46` (`task_part` / alternate vehicle interaction pointer & flag).
+const PED_COMP_VEH_ALT_SLOT: usize = 0x46;
+const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
+const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
 /// Upper bound on deferring remote-driver recovery while a verified local entry transition runs.
 pub const CONTENDED_ENTRY_DEFER_MAX: Duration = Duration::from_millis(1500);
 const PED_HANDLE_TYPE_MASK: u32 = 0x003e_0000;
@@ -1565,6 +1569,10 @@ struct RemoteAvatar {
     seat_try: Option<SeatTry>,
     /// Back off a refused exit while still observing the seat each tick.
     exit_retry: Option<ExitRetry>,
+    /// Bounded, non-proximity deferral for seat-0 recovery during verified local entry.
+    contended_deferral: ContendedSeatDeferral,
+    /// Power-of-two log counter for cleared Priority-1 forced-exit tasks while seated in seat 0.
+    eject_clears: u16,
     downed: bool,
 }
 
@@ -1585,6 +1593,8 @@ impl RemoteAvatar {
         let mut next = SeatTry::new(target, now);
         next.attachments = self.possible_vehicles();
         self.seated_veh = None;
+        self.contended_deferral.reset();
+        self.eject_clears = 0;
         next
     }
 
@@ -1713,6 +1723,18 @@ impl SeatTry {
                     && !is_known_live_vehicle(vehicles, &[], local_seat.map(|(ptr, _)| ptr), veh)
             }
         }
+    }
+
+    /// Blocks a seat warp when `blocked` holds or when a verified engine-state local entry
+    /// transition defers seat-0 recovery (passenger seats `1..=3` are never deferred).
+    fn blocked_or_deferred(
+        &self,
+        before: PedSeatState,
+        local_seat: Option<(usize, i8)>,
+        vehicles: &HashMap<NetEntityId, RemoteVehicle>,
+        contended_defer: bool,
+    ) -> bool {
+        (contended_defer && self.target.1 == 0) || self.blocked(before, local_seat, vehicles)
     }
 
     /// Recheck a pending seat change without reissuing the same job.
@@ -4088,6 +4110,7 @@ impl StandaloneWorldSync {
                 &ext,
                 &cv,
                 &title.world_3d_sync,
+                local_ped,
                 local_pos,
                 local_veh_ptr.map(|veh| (veh, local_seat.index())),
                 local_veh_net_id,
@@ -5110,6 +5133,7 @@ impl StandaloneWorldSync {
         ext: &ResolvedExtendedSync,
         cv: &ResolvedCombatVehicleSync,
         w3d: &ResolvedWorld3dSync,
+        local_ped: usize,
         local_pos: [f32; 3],
         local_seat: Option<(usize, i8)>,
         local_veh_net_id: NetEntityId,
@@ -5118,6 +5142,7 @@ impl StandaloneWorldSync {
         now: Instant,
     ) {
         let local_veh_ptr = local_seat.map(|(veh, _)| veh);
+        let local_interaction = read_local_vehicle_interaction(base, ext, local_ped, local_veh_ptr);
         self.scratch_live_peds.clear();
         for &(id, _) in remote_players {
             self.scratch_live_peds.insert(id);
@@ -5241,6 +5266,8 @@ impl StandaloneWorldSync {
                             waiting_for_car: false,
                             seat_try: None,
                             exit_retry: None,
+                            contended_deferral: ContendedSeatDeferral::default(),
+                            eject_clears: 0,
                             face_talking: false,
                             face_at: None,
                             downed: false,
@@ -5464,6 +5491,10 @@ impl StandaloneWorldSync {
                 continue;
             }
             av.exit_retry = None;
+            if desired_seat.is_none() {
+                av.contended_deferral.reset();
+                av.eject_clears = 0;
+            }
             if leaving_retired && desired_seat.is_some() && self.seat_fence.holds(av.ped_ptr) {
                 av.last_update = now;
                 continue;
@@ -5511,6 +5542,29 @@ impl StandaloneWorldSync {
                 av.height = PedHeightFollow::default();
                 let (veh_nid, seat_idx, veh_ptr) = target;
                 if av.seated_veh == Some(target) {
+                    // When the local ped sits in or targets this shared car/driver, RAGE9 can
+                    // install a Priority-1 forced-exit task (`CTaskTreePed::m_Tasks[1]`) onto the
+                    // authoritative remote driver. Clear ONLY Priority 1 while Priority 0
+                    // (ragdoll/death) is inactive and the server still confirms seat 0.
+                    if seat_idx == 0
+                        && av.missing_comps == 0
+                        && local_interaction.touches_shared_driver(veh_ptr, av.ped_ptr)
+                        && let Some(cleared_vt) =
+                            unsafe { clear_seated_driver_eject_task(base, ext, av.handle) }
+                    {
+                        av.eject_clears = av.eject_clears.saturating_add(1);
+                        if should_log_seat_attempt(av.eject_clears) {
+                            crate::diag_log::log(
+                                "remote_driver_eject_cleared",
+                                &format!(
+                                    "pid={} vid={} vt=0x{cleared_vt:x} count={}",
+                                    pid.raw(),
+                                    veh_nid.raw(),
+                                    av.eject_clears,
+                                ),
+                            );
+                        }
+                    }
                     // The car already moved this step. Read its rider only when both the
                     // ped's current vehicle and the actual seat agree with this frame.
                     let now_state = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
@@ -5549,9 +5603,14 @@ impl StandaloneWorldSync {
                     }
                 } else {
                     let mut t = av.begin_seat_request(target, now);
+                    let defer = seat_idx == 0
+                        && av.contended_deferral.should_defer(
+                            local_interaction.is_entering_or_contending(veh_ptr, av.ped_ptr),
+                            now,
+                        );
                     if self.seat_fence.seat_try_due(&t, now) {
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
-                        let blocked = t.blocked(before, local_seat, &self.vehicles);
+                        let blocked = t.blocked_or_deferred(before, local_seat, &self.vehicles, defer);
                         let mut driver = self
                             .vehicles
                             .get(&veh_nid)
@@ -5637,7 +5696,8 @@ impl StandaloneWorldSync {
                         }
                         if seated {
                             av.seated_veh = Some(target);
-                        } else {
+                            av.contended_deferral.reset();
+                        } else if !defer {
                             t.refused(now);
                         }
                     }
@@ -9051,6 +9111,69 @@ impl ContendedSeatDeferral {
     }
 }
 
+/// Engine-pointer-verified view of the local ped's current vehicle / driver interaction.
+/// Strictly derived from live `comp47`/`comp46+0xda0` pointers — never bare world proximity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalVehicleInteraction {
+    pub local_veh_ptr: Option<usize>,
+    pub comp46_alt_ptr: Option<usize>,
+}
+
+impl LocalVehicleInteraction {
+    /// Returns `true` when the local ped is inside `veh_ptr` or its `comp46+0xda0` directly
+    /// targets `veh_ptr` or the seated remote driver `driver_ped_ptr`.
+    pub fn touches_shared_driver(&self, veh_ptr: usize, driver_ped_ptr: usize) -> bool {
+        if veh_ptr == 0 {
+            return false;
+        }
+        self.local_veh_ptr == Some(veh_ptr)
+            || self.comp46_alt_ptr == Some(veh_ptr)
+            || (driver_ped_ptr != 0 && self.comp46_alt_ptr == Some(driver_ped_ptr))
+    }
+
+    /// Returns `true` only while the local ped executes a verified engine boarding or
+    /// front-seat contention transition targeting `veh_ptr` or `driver_ped_ptr`.
+    pub fn is_entering_or_contending(&self, veh_ptr: usize, driver_ped_ptr: usize) -> bool {
+        if veh_ptr == 0 {
+            return false;
+        }
+        let targeting_car_on_foot =
+            self.comp46_alt_ptr == Some(veh_ptr) && self.local_veh_ptr != Some(veh_ptr);
+        let targeting_driver = driver_ped_ptr != 0 && self.comp46_alt_ptr == Some(driver_ped_ptr);
+        targeting_car_on_foot || targeting_driver
+    }
+}
+
+fn read_local_vehicle_interaction(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    local_ped: usize,
+    local_veh_ptr: Option<usize>,
+) -> LocalVehicleInteraction {
+    let comp46_alt_ptr = is_plausible_user_ptr(local_ped)
+        .then(|| read_u32_safe(local_ped + ENTITY_HANDLE_OFF))
+        .flatten()
+        .filter(|&h| is_valid_ped_handle(h))
+        .and_then(|h| {
+            resolve_ped_comp(
+                base,
+                ext,
+                h,
+                PED_COMP_VEH_ALT_SLOT,
+                PED_VEH_ALT_FLAG_OFF + 1,
+            )
+        })
+        .filter(|&comp46| {
+            read_u8_safe(comp46 + PED_VEH_ALT_FLAG_OFF).is_some_and(|flag| (flag & 1) != 0)
+        })
+        .and_then(|comp46| read_u64_safe(comp46 + PED_VEH_ALT_PTR_OFF).map(untag_ptr))
+        .filter(|&ptr| is_plausible_user_ptr(ptr));
+    LocalVehicleInteraction {
+        local_veh_ptr,
+        comp46_alt_ptr,
+    }
+}
+
 /// Sets or clears a verified `CPedConfigFlags` bit in `comp40` (`[comp40 + 0x10 + idx/8]`)
 /// via the AOB-resolved `ped_comp_config_flags` getter.
 ///
@@ -9212,6 +9335,67 @@ pub unsafe fn read_ped_task_tree_vtables(
         }
     }
     Some(out)
+}
+
+/// Returns `true` when `CTaskTreePed::m_Tasks` has an active Priority-1 forced-exit /
+/// event-response task while Priority-0 physical response / ragdoll is inactive.
+#[inline]
+pub fn should_clear_seated_driver_eject_task(
+    slots: &[Option<usize>; TASK_TREE_SLOT_COUNT],
+) -> bool {
+    slots[0].is_none() && slots[1].is_some()
+}
+
+/// Clears a Priority-1 forced-exit task (`CTaskTreePed::m_Tasks[1]`) from a confirmed seated
+/// remote driver without touching Priority 0 (ragdoll/death) or Priority 5 (seated driving).
+/// Flushes pending `comp1a` events when AOB-resolved so the jack event does not immediately
+/// re-queue Priority 1. Returns the cleared Priority-1 task vtable RVA if a clear ran.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `ped_handle`.
+pub unsafe fn clear_seated_driver_eject_task(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<usize> {
+    let slots = unsafe { read_ped_task_tree_vtables(base, ext, ped_handle) }?;
+    if !should_clear_seated_driver_eject_task(&slots) {
+        return None;
+    }
+    let (Some(intel_rva), Some(tree_vt_rva), Some(clear_rva)) = (
+        ext.ped_comp_intelligence,
+        ext.vtable_task_tree_ped,
+        ext.clear_task_at_priority,
+    ) else {
+        return None;
+    };
+    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+    type ClearPrioFn = unsafe extern "C" fn(*mut u8, u32);
+    type FlushFn = unsafe extern "C" fn(*mut u8);
+
+    let get_intel: GetCompFn = unsafe { std::mem::transmute(base + intel_rva) };
+    let intel = unsafe { get_intel(ped_handle) } as usize;
+    if !is_plausible_user_ptr(intel) {
+        return None;
+    }
+    let tree = read_usize_safe(intel + INTEL_TASK_TREE_PED_OFF)?;
+    if !is_plausible_user_ptr(tree)
+        || !read_usize_safe(tree).is_some_and(|vt| vt.wrapping_sub(base) == tree_vt_rva)
+    {
+        return None;
+    }
+    if let (Some(ev_group_rva), Some(flush_rva)) = (ext.ped_comp_event_group, ext.flush_all_events)
+    {
+        let get_comp1a: GetCompFn = unsafe { std::mem::transmute(base + ev_group_rva) };
+        let comp1a = unsafe { get_comp1a(ped_handle) };
+        if is_plausible_user_ptr(comp1a as usize) {
+            let flush: FlushFn = unsafe { std::mem::transmute(base + flush_rva) };
+            unsafe { flush(comp1a) };
+        }
+    }
+    let clear_prio: ClearPrioFn = unsafe { std::mem::transmute(base + clear_rva) };
+    unsafe { clear_prio(tree as *mut u8, 1) };
+    slots[1]
 }
 
 /// Returns `true` when `ped_handle` has an active Priority 0 (`PhysicalResponse` / ragdoll) or
@@ -14168,6 +14352,8 @@ mod layout_tests {
             waiting_for_car: false,
             seat_try: Some(pending),
             exit_retry: None,
+            contended_deferral: ContendedSeatDeferral::default(),
+            eject_clears: 0,
             face_talking: false,
             face_at: None,
             downed: false,
@@ -15845,6 +16031,165 @@ mod layout_tests {
         assert!(guard.should_defer(true, t0 + Duration::from_secs(3)));
         guard.reset();
         assert!(guard.should_defer(true, t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn local_vehicle_interaction_uses_engine_pointers_never_proximity() {
+        let veh = 0x2000_1000usize;
+        let other_veh = 0x2000_2000usize;
+        let driver = 0x2000_3000usize;
+
+        // Standing nearby on foot with no engine vehicle/driver pointer must never trigger.
+        let idle = LocalVehicleInteraction::default();
+        assert!(!idle.touches_shared_driver(veh, driver));
+        assert!(!idle.is_entering_or_contending(veh, driver));
+
+        // Targeting a different vehicle must never trigger for `veh`.
+        let other = LocalVehicleInteraction {
+            local_veh_ptr: None,
+            comp46_alt_ptr: Some(other_veh),
+        };
+        assert!(!other.touches_shared_driver(veh, driver));
+        assert!(!other.is_entering_or_contending(veh, driver));
+
+        // Ordinary on-foot boarding targeting `veh` via `comp46+0xda0`.
+        let boarding = LocalVehicleInteraction {
+            local_veh_ptr: None,
+            comp46_alt_ptr: Some(veh),
+        };
+        assert!(boarding.touches_shared_driver(veh, driver));
+        assert!(boarding.is_entering_or_contending(veh, driver));
+
+        // Frame-2 front-seat jack (`comp46+0xda0 == driver_ped` while local is in `veh`).
+        let jacking = LocalVehicleInteraction {
+            local_veh_ptr: Some(veh),
+            comp46_alt_ptr: Some(driver),
+        };
+        assert!(jacking.touches_shared_driver(veh, driver));
+        assert!(jacking.is_entering_or_contending(veh, driver));
+
+        // Seated calmly in `veh` with null `comp46+0xda0`: protects driver against late eject
+        // tasks without triggering on-foot entry deferral.
+        let seated = LocalVehicleInteraction {
+            local_veh_ptr: Some(veh),
+            comp46_alt_ptr: None,
+        };
+        assert!(seated.touches_shared_driver(veh, driver));
+        assert!(!seated.is_entering_or_contending(veh, driver));
+    }
+
+    #[test]
+    fn clear_seated_driver_eject_task_clears_only_priority_1_and_never_touches_prio_0_or_idle() {
+        use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+        static INTEL: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static COMP1A: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static CLEAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_CLEARED_PRIO: AtomicU32 = AtomicU32::new(u32::MAX);
+        static FLUSH_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn get_intel(_handle: u32) -> *mut u8 {
+            INTEL.load(Ordering::Relaxed)
+        }
+        unsafe extern "C" fn get_comp1a(_handle: u32) -> *mut u8 {
+            COMP1A.load(Ordering::Relaxed)
+        }
+        unsafe extern "C" fn clear_prio(_tree: *mut u8, prio: u32) {
+            CLEAR_CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_CLEARED_PRIO.store(prio, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn flush(_comp1a: *mut u8) {
+            FLUSH_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let base = [
+            get_intel as *const () as usize,
+            get_comp1a as *const () as usize,
+            clear_prio as *const () as usize,
+            flush as *const () as usize,
+        ]
+        .into_iter()
+        .min()
+        .unwrap();
+
+        let mut task0 = [base.wrapping_add(0x66d5_7e00usize)];
+        let mut task1 = [base.wrapping_add(0x6665_2d00usize)];
+        let mut task5 = [base.wrapping_add(0x6519_0000usize)];
+        let mut tree = [0usize; 12];
+        tree[0] = base.wrapping_add(0x1234);
+        tree[TASK_TREE_TASKS_ARRAY_OFF / 8 + 5] = task5.as_mut_ptr() as usize;
+
+        let mut intel = vec![0u8; INTEL_TASK_TREE_PED_OFF + 16];
+        intel[INTEL_TASK_TREE_PED_OFF..INTEL_TASK_TREE_PED_OFF + 8]
+            .copy_from_slice(&(tree.as_ptr() as usize).to_ne_bytes());
+        let mut comp1a = [0u8; 64];
+
+        INTEL.store(intel.as_mut_ptr(), Ordering::Relaxed);
+        COMP1A.store(comp1a.as_mut_ptr(), Ordering::Relaxed);
+        CLEAR_CALLS.store(0, Ordering::Relaxed);
+        LAST_CLEARED_PRIO.store(u32::MAX, Ordering::Relaxed);
+        FLUSH_CALLS.store(0, Ordering::Relaxed);
+
+        let ext = ResolvedExtendedSync {
+            ped_comp_intelligence: Some(get_intel as *const () as usize - base),
+            ped_comp_event_group: Some(get_comp1a as *const () as usize - base),
+            vtable_task_tree_ped: Some(0x1234),
+            clear_task_at_priority: Some(clear_prio as *const () as usize - base),
+            flush_all_events: Some(flush as *const () as usize - base),
+            ..Default::default()
+        };
+        let valid_ped = PED_HANDLE_TYPE_PED | 0x09;
+
+        // Baseline seated driver (only slot 5 active): zero engine writes.
+        assert_eq!(
+            unsafe { clear_seated_driver_eject_task(base, &ext, valid_ped) },
+            None
+        );
+        assert_eq!(CLEAR_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(FLUSH_CALLS.load(Ordering::Relaxed), 0);
+
+        // Frame-3 forced-exit task in slot 1: clears ONLY priority 1 and flushes comp1a.
+        tree[TASK_TREE_TASKS_ARRAY_OFF / 8 + 1] = task1.as_mut_ptr() as usize;
+        assert_eq!(
+            unsafe { clear_seated_driver_eject_task(base, &ext, valid_ped) },
+            Some(0x6665_2d00)
+        );
+        assert_eq!(CLEAR_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_CLEARED_PRIO.load(Ordering::Relaxed), 1);
+        assert_eq!(FLUSH_CALLS.load(Ordering::Relaxed), 1);
+
+        // Priority-0 ragdoll/physical response active: fail closed, NEVER touch prio 0 or 1.
+        tree[TASK_TREE_TASKS_ARRAY_OFF / 8] = task0.as_mut_ptr() as usize;
+        assert_eq!(
+            unsafe { clear_seated_driver_eject_task(base, &ext, valid_ped) },
+            None
+        );
+        assert_eq!(CLEAR_CALLS.load(Ordering::Relaxed), 1);
+
+        // Corrupted task-tree vtable: fail closed.
+        tree[TASK_TREE_TASKS_ARRAY_OFF / 8] = 0;
+        unsafe { std::ptr::write_volatile(&mut tree[0], base.wrapping_add(0x9999)) };
+        assert_eq!(
+            unsafe { clear_seated_driver_eject_task(base, &ext, valid_ped) },
+            None
+        );
+        assert_eq!(CLEAR_CALLS.load(Ordering::Relaxed), 1);
+
+        INTEL.store(std::ptr::null_mut(), Ordering::Relaxed);
+        COMP1A.store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn seat_try_blocked_or_deferred_pauses_only_driver_seat_0_and_preserves_passenger_seats() {
+        let now = Instant::now();
+        let vehicles = HashMap::new();
+        let car = 0x2000_4000usize;
+        let driver_try = SeatTry::new((NetEntityId(9), 0, car), now);
+        assert!(!driver_try.blocked_or_deferred(PedSeatState::OnFoot, None, &vehicles, false));
+        assert!(driver_try.blocked_or_deferred(PedSeatState::OnFoot, None, &vehicles, true));
+        for seat in [1i8, 2, 3] {
+            let pax_try = SeatTry::new((NetEntityId(9), seat, car), now);
+            assert!(!pax_try.blocked_or_deferred(PedSeatState::OnFoot, None, &vehicles, true));
+        }
     }
 
     #[test]
