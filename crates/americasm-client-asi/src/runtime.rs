@@ -3441,16 +3441,20 @@ fn sync_voice_channel_from_bags(rt: &mut AsiRuntime) {
     if range == rt.voice_range && freq == rt.voice_radio_freq {
         return;
     }
-    rt.voice_range = range;
-    rt.voice_radio_freq = freq;
-    if let Some(ref mut voice) = rt.voice {
-        voice.set_range(range);
-        voice.set_radio_freq(freq);
-    }
+    apply_voice_channel(rt, range, freq);
     crate::diag_log::log(
         "voice_channel",
         &format!("range={range:?} radio_freq={freq} (from server bags)"),
     );
+}
+
+fn apply_voice_channel(rt: &mut AsiRuntime, range: VoiceRange, radio_freq: u32) {
+    rt.voice_range = range;
+    rt.voice_radio_freq = radio_freq;
+    if let Some(ref mut voice) = rt.voice {
+        voice.set_range(range);
+        voice.set_radio_freq(radio_freq);
+    }
 }
 
 /// Sets proximity voice range (`Whisper` / `Normal` / `Shout`) and optional radio frequency.
@@ -3458,12 +3462,7 @@ pub fn set_voice_channel(range: VoiceRange, radio_freq: u32) -> bool {
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
-    rt.voice_range = range;
-    rt.voice_radio_freq = radio_freq;
-    if let Some(ref mut voice) = rt.voice {
-        voice.set_range(range);
-        voice.set_radio_freq(radio_freq);
-    }
+    apply_voice_channel(&mut rt, range, radio_freq);
     true
 }
 
