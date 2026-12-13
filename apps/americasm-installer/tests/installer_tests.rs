@@ -1534,6 +1534,63 @@ fn upscaler_paths_follow_the_host_program_folder() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The controller options reach every host under its own prefix and, as before, under the
+/// `LARP_` names; the larp-only left-click melee option stays as it was.
+#[test]
+fn controller_options_use_the_prefix_of_the_host() {
+    use americasm_installer::wizard::build_game_launch_spec;
+
+    let base = fresh_temp_dir("controller-prefix");
+    let game = base.join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe_rel: &str, hosts_file: Option<&str>| {
+        let root = base.join(name);
+        let exe = root.join(exe_rel);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+        fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        if let Some(text) = hosts_file {
+            fs::write(root.join("americasm-hosts.toml"), text).unwrap();
+        }
+        root
+    };
+    let value = |spec: &americasm_installer::GameLaunchSpec, key: &str| spec.env.get(key).cloned();
+
+    for (name, exe, hosts_file, prefix) in [
+        ("larp", "bin/larp.exe", None, "LARP"),
+        ("vodka", "vodka.exe", None, "LARP"),
+        ("ocean", "victory.exe", None, "VICTORY"),
+        (
+            "nova",
+            "nova.exe",
+            Some("[[host]]\nexe = \"nova.exe\"\nenv_prefix = \"NOVA\"\n"),
+            "NOVA",
+        ),
+    ] {
+        let spec = build_game_launch_spec(&make(name, exe, hosts_file)).unwrap();
+        assert_eq!(spec.env_prefix, prefix, "{name}");
+        assert_eq!(
+            value(&spec, &format!("{prefix}_DS_TRIGGERS")).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            value(&spec, &format!("{prefix}_PROMPTS")).as_deref(),
+            Some("auto")
+        );
+        // The `LARP_` names stay for every host, as they always were.
+        assert_eq!(value(&spec, "LARP_DS_TRIGGERS").as_deref(), Some("1"));
+        assert_eq!(value(&spec, "LARP_PROMPTS").as_deref(), Some("auto"));
+        assert_eq!(
+            value(&spec, "LARP_LMB_MELEE").as_deref(),
+            Some("1"),
+            "{name}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[test]
 fn host_forks_get_the_mod_where_they_load_it_and_their_own_launch_env() {
     use americasm_installer::host::{ASI_AS_DLL_FILENAME, HostSource, detect_host_in};

@@ -973,11 +973,10 @@ fn build_game_launch_spec_for_console(
         cache_dir.to_string_lossy().into_owned(),
     );
     env.insert("LARP_FRAME_RATE".to_owned(), frame_rate);
-    // The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`) come from
-    // `apply_launch_env`, next to the host program. Hosts keep `dlss\` and `fsr\` there:
-    // `bin\` for larp, the folder root for VODKA, whose zip puts `vodka.exe` at the root.
-    env.insert("LARP_DS_TRIGGERS".to_owned(), "1".to_owned());
-    env.insert("LARP_PROMPTS".to_owned(), "auto".to_owned());
+    // The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`), the controller options
+    // (`<PREFIX>_DS_TRIGGERS`, `<PREFIX>_PROMPTS`) and the host's extra variables come from
+    // `apply_launch_env`, under the host's prefix and the `LARP_` names. The upscaler folders sit next to the host
+    // program: `bin\` for larp, the folder root for VODKA, whose zip puts `vodka.exe` there.
     // Unarmed on foot, left click punches (the emulator default leaves melee unbound).
     env.insert("LARP_LMB_MELEE".to_owned(), "1".to_owned());
 

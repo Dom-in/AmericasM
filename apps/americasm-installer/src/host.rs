@@ -783,6 +783,12 @@ impl HostProfile {
             format!("{prefix}_MODS_DIR"),
             text(target_dir.join(MODS_SUBDIR)),
         );
+        // Controller trigger feedback and button prompts (DualSense-style) go under the host's
+        // own prefix and, as before, under the `LARP_` names for every host.
+        for name in [prefix.as_str(), "LARP"] {
+            env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
+            env.insert(format!("{name}_PROMPTS"), "auto".to_owned());
+        }
         // The host's own extra variables come last, after the standard keys.
         for entry in &self.extra_env {
             if let Some((key, value)) = entry.split_once('=') {
