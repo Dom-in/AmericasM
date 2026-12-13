@@ -1032,6 +1032,11 @@ impl ResourceManager {
             .sync_spawned_vehicles(|id| Some((authority.vehicle(id)?, authority.bucket_of(id))));
     }
 
+    /// The world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
+    pub fn sync_world_env(&self, env: americasm_scripting::WorldEnvView) {
+        self.host.set_world_env_snapshot(env);
+    }
+
     /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
     pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
         self.runtime.sync_entity_owners(owners);

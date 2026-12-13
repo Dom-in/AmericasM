@@ -5693,6 +5693,15 @@ impl Server {
         self.resource_mgr.sync_player_healths(healths);
         self.resource_mgr
             .sync_spawned_vehicles(&self.entity_authority);
+        let env = self.world_state.env();
+        self.resource_mgr
+            .sync_world_env(americasm_scripting::WorldEnvView {
+                hour: env.hour,
+                minute: env.minute,
+                second: env.second,
+                weather: self.weather_name.clone(),
+                frozen: env.freeze_clock,
+            });
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr
@@ -6257,6 +6266,22 @@ impl Server {
             match op {
                 ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
                     self.apply_script_appearance(target_id, &patch, now);
+                }
+                ServerWorldOp::SetWorldEnv(patch) => {
+                    // The same path as the web panel's world policy, with its weather list.
+                    let weather = patch
+                        .weather
+                        .filter(|w| crate::admin_http::VALID_WORLD_WEATHERS.contains(&w.as_str()));
+                    let policy = crate::admin_http::WorldPolicyPatch {
+                        clock_hour: patch.hour,
+                        clock_minute: patch.minute,
+                        clock_frozen: patch.frozen,
+                        weather,
+                        ..Default::default()
+                    };
+                    if !policy.is_empty() {
+                        let _ = self.apply_world_policy_patch(&policy);
+                    }
                 }
                 ServerWorldOp::TeleportPlayer {
                     target_id,
@@ -16143,7 +16168,36 @@ impl Server {
             env.transition_pct = 0.0;
         }
         let updated_env = self.world_state.set_env(env);
-        self.broadcast_reliable(ReliableMsg::WorldEnvState(updated_env), None, now);
+        // Keep F09 `instance_env` global baseline synchronized so both legacy 1.x peers
+        // (`ReliableMsg::WorldEnvState`) and fenced 2.0 `CAP_INSTANCE_STATE` peers
+        // (`EVENT_INSTANCE_ENV_SYNC`) receive `/time`, `/weather`, and world policy changes
+        // without clobbering active per-bucket F09 overrides.
+        self.instance_env.set_global_env(updated_env.clone());
+        let weather_changed = patch.weather.is_some();
+        let time_changed = patch.clock_hour.is_some()
+            || patch.clock_minute.is_some()
+            || patch.clock_frozen.is_some();
+        let other_changed = patch.traffic_density.is_some()
+            || patch.ped_density.is_some()
+            || patch.enable_police.is_some()
+            || (!weather_changed && !time_changed);
+        self.scratch_env_players.clear();
+        for c in self.clients.values() {
+            self.scratch_env_players.push((c.player_id, c.routing_bucket));
+        }
+        self.instance_env.plan_global_broadcasts(
+            weather_changed,
+            time_changed,
+            other_changed,
+            &self.scratch_env_players,
+            &mut self.scratch_env_broadcasts,
+        );
+        let planned = std::mem::take(&mut self.scratch_env_broadcasts);
+        for target in &planned {
+            let frame = target.to_sync_frame();
+            self.send_player_instance_env(target.player_id, &frame, now);
+        }
+        self.scratch_env_broadcasts = planned;
 
         let policy_json = self.world_policy_json(false);
         let delta = self.state_bags.apply_authoritative(
@@ -22711,5 +22765,99 @@ discord = "https://discord.gg/portwatch2"
         let plain_hb = review_server().build_signed_heartbeat();
         assert_eq!(plain_hb.verify(BanList::now_unix_secs()), Ok(()));
         assert!(!plain_hb.to_json().contains("icon_url"));
+    }
+
+    #[test]
+    fn pr56_lua_world_env_natives_update_world_state_and_f09_instance_env() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_pr56_srv_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_dir = root.join("env-test");
+        std::fs::create_dir_all(res_dir.join("server")).unwrap();
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"env-test\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            res_dir.join("server/main.lua"),
+            r#"
+exports("setNightStorm", function()
+    SetWorldTime(21, 45)
+    SetWorldWeather("thunder")
+    FreezeWorldTime(true)
+    -- Unknown weather must be ignored by server VALID_WORLD_WEATHERS check:
+    SetWorldWeather("BOGUS_WEATHER")
+end)
+exports("readWorld", function()
+    local h, m, _, frozen = GetWorldTime()
+    return { h = h, m = m, frozen = frozen, weather = GetWorldWeather() }
+end)
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ServerConfig::parse_toml("[server]\nbind = \"127.0.0.1:0\"\n");
+        cfg.resources_dir = root.clone();
+        let mut server = Server::bind(cfg).expect("bind server");
+        let _ = server.resource_mgr.refresh();
+        server.resource_mgr.start("env-test").unwrap();
+
+        // Bucket 5 has an active F09 weather override ("FOGGY") that must NOT be clobbered.
+        let foggy_hash = joaat_ascii_lower("FOGGY");
+        let _ = server.instance_env.set_instance_weather(5, foggy_hash, 0.0);
+
+        server
+            .resource_mgr
+            .call_export("env-test", "setNightStorm", vec![])
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+
+        // Global world_state AND F09 instance_env baseline (bucket 0) reflect 21:45 THUNDER frozen.
+        let thunder_hash = joaat_ascii_lower("THUNDER");
+        assert_eq!(server.world_state.env().hour, 21);
+        assert_eq!(server.world_state.env().minute, 45);
+        assert!(server.world_state.env().freeze_clock);
+        assert_eq!(server.weather_name, "THUNDER");
+        assert_eq!(server.world_state.env().weather_hash, thunder_hash);
+
+        let b0 = server.instance_env.resolve_env(0);
+        assert_eq!(b0.hour, 21);
+        assert_eq!(b0.minute, 45);
+        assert!(b0.freeze_clock);
+        assert_eq!(b0.weather_hash, thunder_hash);
+
+        // Bucket 5 retains its F09 weather override while inheriting the new global clock!
+        let b5 = server.instance_env.resolve_env(5);
+        assert_eq!(b5.weather_hash, foggy_hash);
+        assert_eq!(b5.hour, 21);
+        assert_eq!(b5.minute, 45);
+
+        // Next snapshot sync exposes the live values to Lua `GetWorldTime()` / `GetWorldWeather()`.
+        server.sync_script_snapshot();
+        let read = server
+            .resource_mgr
+            .call_export("env-test", "readWorld", vec![])
+            .unwrap();
+        let americasm_scripting::ScriptValue::Map(m) = read else {
+            panic!("expected readWorld map");
+        };
+        assert_eq!(m.get("h"), Some(&americasm_scripting::ScriptValue::Int(21)));
+        assert_eq!(m.get("m"), Some(&americasm_scripting::ScriptValue::Int(45)));
+        assert_eq!(
+            m.get("frozen"),
+            Some(&americasm_scripting::ScriptValue::Bool(true))
+        );
+        assert_eq!(
+            m.get("weather"),
+            Some(&americasm_scripting::ScriptValue::Str("THUNDER".to_owned()))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
