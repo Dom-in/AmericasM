@@ -13,7 +13,7 @@ end
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
-    if not isFiniteNumber(n) then
+    if not isFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
     local pid = math.floor(n)
@@ -317,6 +317,10 @@ RegisterCommand("balance", function(src, args)
     if pid == nil then
         return
     end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "[DENIED] Slow down.")
+        return
+    end
     activePlayers[pid] = true
     if args and args[1] then
         local acct = NormalizeAccountName(args[1])
@@ -529,6 +533,9 @@ AddEventHandler("onResourceStart", function(resName)
                 local pid = parsePlayerId(src)
                 if pid == nil then
                     return { ok = false, error = "invalid player" }
+                end
+                if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
+                    return { ok = false, error = "slow down" }
                 end
                 return {
                     ok = true,

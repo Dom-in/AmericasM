@@ -4,8 +4,17 @@ GlobalState.gamemode = FreeroamConfig.mode
 GlobalState.motd = FreeroamConfig.welcomeMessage
 
 RegisterNetEvent("freeroam:requestWelcome", function(playerName)
-    local msg = FreeroamConfig.welcomeMessage .. " (" .. tostring(playerName or "Player") .. ")"
-    TriggerClientEvent("freeroam:welcome", source, msg)
+    local pid = tonumber(source)
+    if type(pid) ~= "number" or pid ~= pid or math.floor(pid) ~= pid or pid < 1 or pid > 65535 then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("freeroam:welcome", pid, 3, 0.5) then
+        return
+    end
+    local safeName = string.gsub(tostring(playerName or "Player"), "[%c]", " ")
+    safeName = string.sub(safeName, 1, 64)
+    local msg = FreeroamConfig.welcomeMessage .. " (" .. safeName .. ")"
+    TriggerClientEvent("freeroam:welcome", pid, msg)
 end)
 
 exports("getWelcomeMessage", function()

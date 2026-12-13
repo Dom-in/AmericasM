@@ -386,7 +386,11 @@ AddEventHandler("onResourceStart", function(resName)
                 }
             end)
             lib.callback.register("americasm:creator:submit", function(src, firstName, lastName, pedModel)
-                local ok, msg = completeCreator(src, firstName, lastName, pedModel)
+                local pid = parsePlayerId(src)
+                if pid == nil or (type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("creator", pid, 3, 0.5)) then
+                    return { ok = false, message = "slow down" }
+                end
+                local ok, msg = completeCreator(pid, firstName, lastName, pedModel)
                 return { ok = ok, message = msg }
             end)
         end

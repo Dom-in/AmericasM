@@ -7,7 +7,7 @@ local auditLog = {}        -- ring buffer of recent staff actions
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
-    if not AdminIsFiniteNumber(n) then
+    if not AdminIsFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
     local pid = math.floor(n)
@@ -15,6 +15,14 @@ local function parsePlayerId(raw)
         return nil
     end
     return pid
+end
+
+local function parseCoordZ(raw)
+    local n = tonumber(raw)
+    if not AdminIsFiniteNumber(n) or n < -500.0 or n > 5000.0 then
+        return nil
+    end
+    return n
 end
 
 local function parseCoord(raw)
@@ -119,9 +127,12 @@ local function executeAdminAction(src, action, args)
         end
         local x = parseCoord(args[1])
         local y = parseCoord(args[2])
-        local z = parseCoord(args[3])
+        local z = parseCoordZ(args[3])
         if x == nil or y == nil or z == nil then
-            return false, "usage: /tpwp <x> <y> <z> (finite coordinates within +/-16000)"
+            return false, "usage: /tpwp <x> <y> <z> (finite coordinates within +/-16000 XY, -500..5000 Z)"
+        end
+        if type(SetPlayerCoords) == "function" then
+            SetPlayerCoords(actorPid, x, y, z)
         end
         TriggerClientEvent("cta:adminmenu:teleport", actorPid, { x = x, y = y, z = z })
         appendAudit(actorPid, "tpwp", string.format("%.1f,%.1f,%.1f", x, y, z))
@@ -160,6 +171,9 @@ local function executeAdminAction(src, action, args)
     if action == "car" then
         if actorPid == nil then
             return false, "car requires an in-game player"
+        end
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("adminmenu:car", actorPid, 2, 0.2) then
+            return false, "vehicle spawn rate limit active"
         end
         local model = AdminSanitizeVehicleModel(args[1])
         if model == nil then
@@ -208,6 +222,9 @@ registerStaffCommand("car")
 RegisterNetEvent("cta:adminmenu:action", function(action, args)
     local pid = parsePlayerId(source)
     if pid == nil or type(action) ~= "string" then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("adminmenu:action", pid, 5, 1) then
         return
     end
     local ok, msg = executeAdminAction(pid, action, args)

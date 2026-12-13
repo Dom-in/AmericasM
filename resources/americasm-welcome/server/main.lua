@@ -6,6 +6,19 @@ local POLL_MS = 2000
 -- 30 minutes waiting for the character creator: a card shown earlier covers the creator.
 local MAX_POLLS = 900
 local online = {}
+local polling = {}
+local lastEventAt = {}
+
+local function allowWelcomeEvent(pid, kind, cooldownSecs)
+    local now = os.time()
+    local key = tostring(pid) .. ":" .. kind
+    local prev = lastEventAt[key] or 0
+    if now - prev < cooldownSecs then
+        return false
+    end
+    lastEventAt[key] = now
+    return true
+end
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
@@ -82,9 +95,11 @@ end
 
 local function waitAndShow(pid, polls)
     if not online[pid] then
+        polling[pid] = nil
         return
     end
     if characterReady(pid) or polls >= MAX_POLLS then
+        polling[pid] = nil
         SetTimeout(WelcomeConfig.showDelayMs, function()
             if online[pid] and enabled() and not alreadySeen(pid) then
                 showTo(pid)
@@ -97,6 +112,14 @@ local function waitAndShow(pid, polls)
     end)
 end
 
+local function startWaitAndShow(pid)
+    if polling[pid] then
+        return
+    end
+    polling[pid] = true
+    waitAndShow(pid, 0)
+end
+
 AddEventHandler("playerJoining", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid == nil then
@@ -104,7 +127,7 @@ AddEventHandler("playerJoining", function(playerId)
     end
     online[pid] = true
     if enabled() then
-        waitAndShow(pid, 0)
+        startWaitAndShow(pid)
     end
 end)
 
@@ -112,13 +135,17 @@ AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
         online[pid] = nil
+        polling[pid] = nil
+        lastEventAt[tostring(pid) .. ":seen"] = nil
+        lastEventAt[tostring(pid) .. ":ready"] = nil
+        lastEventAt[tostring(pid) .. ":request"] = nil
     end
 end)
 
 -- The client closed the card: remember it for this card version.
 RegisterNetEvent("americasm:welcome:seen", function()
     local pid = parsePlayerId(source)
-    if pid == nil then
+    if pid == nil or not allowWelcomeEvent(pid, "seen", 2) then
         return
     end
     local key = seenKey(pid)
@@ -131,15 +158,15 @@ end)
 -- the resources after the server already saw the player join) never reached it, so show it now.
 RegisterNetEvent("americasm:welcome:ready", function()
     local pid = parsePlayerId(source)
-    if pid ~= nil and online[pid] == true and enabled() then
-        waitAndShow(pid, 0)
+    if pid ~= nil and online[pid] == true and enabled() and allowWelcomeEvent(pid, "ready", 2) then
+        startWaitAndShow(pid)
     end
 end)
 
 -- /welcome: show the card again on request.
 RegisterNetEvent("americasm:welcome:request", function()
     local pid = parsePlayerId(source)
-    if pid ~= nil and enabled() then
+    if pid ~= nil and enabled() and allowWelcomeEvent(pid, "request", 2) then
         showTo(pid)
     end
 end)
