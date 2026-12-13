@@ -3316,6 +3316,7 @@ fn garage01_spawned_vehicles_are_ephemeral_and_removed_on_stop() {
         .call_export("americasm-garage", "RegisterVehicle", vec![ScriptValue::Int(1), s("sultan"), s("DUPE-01"), s("harbor_central")], &host)
         .unwrap();
     assert_purchase_ok(&reg, true);
+    rt.sync_routing_buckets([(PlayerId(1), 7)].into());
     let _ = host.drain_world_ops();
     let spawned = rt
         .call_export("americasm-garage", "SpawnVehicle", vec![ScriptValue::Int(1), s("DUPE-01"), s("harbor_central")], &host)
@@ -3327,6 +3328,7 @@ fn garage01_spawned_vehicles_are_ephemeral_and_removed_on_stop() {
         .iter()
         .find_map(|op| match op {
             ServerWorldOp::SpawnServerVehicle { resource, net_id, opts, .. } if resource == "americasm-garage" => {
+                assert_eq!(opts.routing_bucket, 7, "garage car escaped its owner's world");
                 Some((*net_id, opts.persist))
             }
             _ => None,

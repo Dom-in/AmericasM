@@ -404,6 +404,7 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
             plate = veh.plate,
             locked = veh.locked,
             owner_identity = ctaId,
+            routing_bucket = GetPlayerRoutingBucket(pid),
             persist = false,
         })
         if not okSpawn or type(netId) ~= "number" or netId <= 0 then
