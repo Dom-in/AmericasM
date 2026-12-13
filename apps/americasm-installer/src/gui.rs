@@ -107,7 +107,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
     WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_THICKFRAME,
 };
 
 // -----------------------------------------------------------------------------
@@ -1050,17 +1051,361 @@ fn decode_image_bgra(bytes: &[u8]) -> Option<DecodedImage> {
     }
 }
 
-/// Exact Mashup C Hero artwork (`docs/media/portwatch/cover.jpg`) with the AmericasM emblem.
-const HERO_COVER_JPEG: &[u8] = include_bytes!("../../../docs/media/portwatch/cover.jpg");
+/// High-resolution 2000x624 Hero artwork (`docs/media/banner.jpg`, right unobstructed coastal scene).
+const HERO_BANNER_JPEG: &[u8] = include_bytes!("../../../docs/media/banner.jpg");
 
-/// Decodes the embedded Mashup C Hero cover JPEG once per process via GDI+.
+/// Decodes the embedded 2000x624 Hero banner JPEG once per process via GDI+.
 fn hero_cover_image() -> Option<&'static DecodedImage> {
     static HERO: OnceLock<Option<DecodedImage>> = OnceLock::new();
-    HERO.get_or_init(|| decode_image_bgra(HERO_COVER_JPEG)).as_ref()
+    HERO.get_or_init(|| decode_image_bgra(HERO_BANNER_JPEG)).as_ref()
 }
 
-/// Draws a `DecodedImage` into `rect` using high-quality `HALFTONE` scaling with true
-/// aspect-preserving `object-fit: cover` cropping anchored at `(x_focus, y_focus)` in `0.0..=1.0`.
+/// Scales a sub-rectangle `(sx, sy, sw, sh)` of `src` to `(dst_w, dst_h)` using GDI+
+/// `InterpolationModeHighQualityBicubic` (7) and `PixelOffsetModeHighQuality` (4).
+fn scale_image_bicubic_bgra(
+    src: &DecodedImage,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Option<DecodedImage> {
+    if dst_w <= 0 || dst_h <= 0 || sw <= 0 || sh <= 0 || src.width <= 0 || src.height <= 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+    #[repr(C)]
+    struct GpRect {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    }
+    #[repr(C)]
+    struct BitmapData {
+        width: u32,
+        height: u32,
+        stride: i32,
+        pixel_format: i32,
+        scan0: *mut u8,
+        reserved: usize,
+    }
+
+    type FnStartup = unsafe extern "system" fn(
+        *mut usize,
+        *const GdiplusStartupInput,
+        *mut core::ffi::c_void,
+    ) -> i32;
+    type FnShutdown = unsafe extern "system" fn(usize);
+    type FnCreateFromScan0 = unsafe extern "system" fn(
+        i32,
+        i32,
+        i32,
+        i32,
+        *const u8,
+        *mut *mut core::ffi::c_void,
+    ) -> i32;
+    type FnGetGraphics =
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
+    type FnSetMode = unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32;
+    type FnDrawRectRectI = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const core::ffi::c_void,
+        *const core::ffi::c_void,
+        *const core::ffi::c_void,
+    ) -> i32;
+    type FnDeleteGraphics = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
+    type FnLockBits = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GpRect,
+        u32,
+        i32,
+        *mut BitmapData,
+    ) -> i32;
+    type FnUnlockBits =
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut BitmapData) -> i32;
+    type FnDispose = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
+
+    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
+    const INTERPOLATION_HIGH_QUALITY_BICUBIC: i32 = 7;
+    const PIXEL_OFFSET_HIGH_QUALITY: i32 = 4;
+    const UNIT_PIXEL: i32 = 2;
+    const IMAGE_LOCK_MODE_READ: u32 = 1;
+
+    unsafe {
+        let gdiplus = LoadLibraryW(to_wide("gdiplus.dll").as_ptr());
+        if gdiplus.is_null() {
+            return None;
+        }
+        let startup: Option<FnStartup> = GetProcAddress(gdiplus, c"GdiplusStartup".as_ptr().cast())
+            .map(|p| std::mem::transmute(p));
+        let shutdown: Option<FnShutdown> =
+            GetProcAddress(gdiplus, c"GdiplusShutdown".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let create_scan0: Option<FnCreateFromScan0> =
+            GetProcAddress(gdiplus, c"GdipCreateBitmapFromScan0".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let get_gfx: Option<FnGetGraphics> =
+            GetProcAddress(gdiplus, c"GdipGetImageGraphicsContext".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let set_interp: Option<FnSetMode> =
+            GetProcAddress(gdiplus, c"GdipSetInterpolationMode".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let set_offset: Option<FnSetMode> =
+            GetProcAddress(gdiplus, c"GdipSetPixelOffsetMode".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let draw_rr: Option<FnDrawRectRectI> =
+            GetProcAddress(gdiplus, c"GdipDrawImageRectRectI".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let del_gfx: Option<FnDeleteGraphics> =
+            GetProcAddress(gdiplus, c"GdipDeleteGraphics".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let lock_bits: Option<FnLockBits> =
+            GetProcAddress(gdiplus, c"GdipBitmapLockBits".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let unlock_bits: Option<FnUnlockBits> =
+            GetProcAddress(gdiplus, c"GdipBitmapUnlockBits".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+        let dispose: Option<FnDispose> =
+            GetProcAddress(gdiplus, c"GdipDisposeImage".as_ptr().cast())
+                .map(|p| std::mem::transmute(p));
+
+        let (
+            Some(startup),
+            Some(shutdown),
+            Some(create_scan0),
+            Some(get_gfx),
+            Some(set_interp),
+            Some(set_offset),
+            Some(draw_rr),
+            Some(del_gfx),
+            Some(lock_bits),
+            Some(unlock_bits),
+            Some(dispose),
+        ) = (
+            startup,
+            shutdown,
+            create_scan0,
+            get_gfx,
+            set_interp,
+            set_offset,
+            draw_rr,
+            del_gfx,
+            lock_bits,
+            unlock_bits,
+            dispose,
+        )
+        else {
+            FreeLibrary(gdiplus);
+            return None;
+        };
+
+        let mut token: usize = 0;
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        if startup(&raw mut token, &raw const input, null_mut()) != 0 {
+            FreeLibrary(gdiplus);
+            return None;
+        }
+
+        let mut result = None;
+        let mut src_bmp: *mut core::ffi::c_void = null_mut();
+        let mut dst_bmp: *mut core::ffi::c_void = null_mut();
+        if create_scan0(
+            src.width,
+            src.height,
+            src.width * 4,
+            PIXEL_FORMAT_32BPP_ARGB,
+            src.bgra.as_ptr(),
+            &raw mut src_bmp,
+        ) == 0
+            && !src_bmp.is_null()
+            && create_scan0(
+                dst_w,
+                dst_h,
+                0,
+                PIXEL_FORMAT_32BPP_ARGB,
+                null(),
+                &raw mut dst_bmp,
+            ) == 0
+            && !dst_bmp.is_null()
+        {
+            let mut gfx: *mut core::ffi::c_void = null_mut();
+            if get_gfx(dst_bmp, &raw mut gfx) == 0 && !gfx.is_null() {
+                let _ = set_interp(gfx, INTERPOLATION_HIGH_QUALITY_BICUBIC);
+                let _ = set_offset(gfx, PIXEL_OFFSET_HIGH_QUALITY);
+                if draw_rr(
+                    gfx,
+                    src_bmp,
+                    0,
+                    0,
+                    dst_w,
+                    dst_h,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    UNIT_PIXEL,
+                    null(),
+                    null(),
+                    null(),
+                ) == 0
+                {
+                    let rect = GpRect {
+                        x: 0,
+                        y: 0,
+                        width: dst_w,
+                        height: dst_h,
+                    };
+                    let mut bd: BitmapData = std::mem::zeroed();
+                    if lock_bits(
+                        dst_bmp,
+                        &raw const rect,
+                        IMAGE_LOCK_MODE_READ,
+                        PIXEL_FORMAT_32BPP_ARGB,
+                        &raw mut bd,
+                    ) == 0
+                    {
+                        let row_bytes = (dst_w as usize) * 4;
+                        let mut bgra = vec![0u8; row_bytes * (dst_h as usize)];
+                        if !bd.scan0.is_null() && bd.stride != 0 {
+                            for y in 0..(dst_h as usize) {
+                                let row_ptr = if bd.stride > 0 {
+                                    bd.scan0.add(y * (bd.stride as usize))
+                                } else {
+                                    bd.scan0.sub(y * ((-bd.stride) as usize))
+                                };
+                                std::ptr::copy_nonoverlapping(
+                                    row_ptr,
+                                    bgra.as_mut_ptr().add(y * row_bytes),
+                                    row_bytes,
+                                );
+                            }
+                            result = Some(DecodedImage {
+                                width: dst_w,
+                                height: dst_h,
+                                bgra,
+                            });
+                        }
+                        let _ = unlock_bits(dst_bmp, &raw mut bd);
+                    }
+                }
+                let _ = del_gfx(gfx);
+            }
+        }
+        if !dst_bmp.is_null() {
+            let _ = dispose(dst_bmp);
+        }
+        if !src_bmp.is_null() {
+            let _ = dispose(src_bmp);
+        }
+        shutdown(token);
+        FreeLibrary(gdiplus);
+        result
+    }
+}
+
+/// Computes an exact `object-fit: cover` crop inside source `region`.
+fn compute_cover_crop_in_region(
+    region: LayoutRect,
+    dst: (i32, i32),
+    focus: (f32, f32),
+) -> (i32, i32, i32, i32) {
+    let (rx, ry, rw, rh) = (region.left, region.top, region.width(), region.height());
+    let (dst_w, dst_h) = dst;
+    let (x_focus, y_focus) = focus;
+    let (dw, dh) = (i64::from(dst_w.max(1)), i64::from(dst_h.max(1)));
+    let (iw, ih) = (i64::from(rw.max(1)), i64::from(rh.max(1)));
+    if dw * ih > dh * iw {
+        let sw = rw.max(1);
+        let sh = ((iw * dh) / dw).clamp(1, ih) as i32;
+        let max_y = (rh - sh).max(0);
+        let sy = ry + ((max_y as f32) * y_focus.clamp(0.0, 1.0)).round() as i32;
+        (rx, sy.clamp(ry, ry + max_y), sw, sh)
+    } else {
+        let sh = rh.max(1);
+        let sw = ((ih * dw) / dh).clamp(1, iw) as i32;
+        let max_x = (rw - sw).max(0);
+        let sx = rx + ((max_x as f32) * x_focus.clamp(0.0, 1.0)).round() as i32;
+        (sx.clamp(rx, rx + max_x), ry, sw, sh)
+    }
+}
+
+/// Cached pre-scaled `HighQualityBicubic` GDI bitmap for the Hero artwork so 60 FPS hover
+/// animations never re-scale the 2000px banner unless `(dst_w, dst_h)` actually changes.
+struct CachedHeroBitmap {
+    dst_w: i32,
+    dst_h: i32,
+    hbitmap: *mut core::ffi::c_void,
+}
+
+impl Drop for CachedHeroBitmap {
+    fn drop(&mut self) {
+        if !self.hbitmap.is_null() {
+            unsafe {
+                DeleteObject(self.hbitmap);
+            }
+            self.hbitmap = null_mut();
+        }
+    }
+}
+
+/// Builds a 32-bit DIB section `HBITMAP` from a top-down BGRA `DecodedImage`.
+unsafe fn create_hbitmap_from_bgra(
+    hdc: *mut core::ffi::c_void,
+    img: &DecodedImage,
+) -> *mut core::ffi::c_void {
+    if img.width <= 0 || img.height <= 0 {
+        return null_mut();
+    }
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: img.width,
+        biHeight: -img.height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..Default::default()
+    };
+    let mut bits = null_mut();
+    let dib = unsafe {
+        CreateDIBSection(hdc, &raw const bmi, DIB_RGB_COLORS, &raw mut bits, null_mut(), 0)
+    };
+    if !dib.is_null() && !bits.is_null() {
+        let expected = (img.width as usize) * (img.height as usize) * 4;
+        if img.bgra.len() >= expected {
+            unsafe {
+                std::ptr::copy_nonoverlapping(img.bgra.as_ptr(), bits.cast::<u8>(), expected);
+            }
+        }
+    }
+    dib
+}
+
+/// Draws a `DecodedImage` into `rect` using GDI+ `HighQualityBicubic` scaling with true
+/// aspect-preserving `object-fit: cover` cropping (falling back to `HALFTONE` `StretchDIBits`).
 unsafe fn draw_decoded_image_cover(
     hdc: *mut core::ffi::c_void,
     rect: RECT,
@@ -1072,23 +1417,40 @@ unsafe fn draw_decoded_image_cover(
     if w <= 0 || h <= 0 || img.width <= 0 || img.height <= 0 {
         return false;
     }
-    let (dw, dh) = (i64::from(w), i64::from(h));
-    let (iw, ih) = (i64::from(img.width), i64::from(img.height));
-    let (sx, sy, sw, sh) = if dw * ih > dh * iw {
-        // Destination is wider than source: keep full width, crop vertically at `y_focus`.
-        let sw = img.width;
-        let sh = ((iw * dh) / dw).clamp(1, ih) as i32;
-        let max_y = (img.height - sh).max(0);
-        let sy = ((max_y as f32) * y_focus.clamp(0.0, 1.0)).round() as i32;
-        (0, sy.clamp(0, max_y), sw, sh)
-    } else {
-        // Destination is taller/narrower than source: keep full height, crop horizontally at `x_focus`.
-        let sh = img.height;
-        let sw = ((ih * dw) / dh).clamp(1, iw) as i32;
-        let max_x = (img.width - sw).max(0);
-        let sx = ((max_x as f32) * x_focus.clamp(0.0, 1.0)).round() as i32;
-        (sx.clamp(0, max_x), 0, sw, sh)
-    };
+    let (sx, sy, sw, sh) = compute_cover_crop_in_region(
+        LayoutRect::new(0, 0, img.width, img.height),
+        (w, h),
+        (x_focus, y_focus),
+    );
+    if let Some(scaled) = scale_image_bicubic_bgra(img, sx, sy, sw, sh, w, h) {
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: scaled.width,
+            biHeight: -scaled.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        };
+        return unsafe {
+            StretchDIBits(
+                hdc,
+                rect.left,
+                rect.top,
+                w,
+                h,
+                0,
+                0,
+                scaled.width,
+                scaled.height,
+                scaled.bgra.as_ptr().cast(),
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            ) != 0
+        };
+    }
 
     let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
     bmi.bmiHeader = BITMAPINFOHEADER {
@@ -1170,24 +1532,28 @@ unsafe fn paint_alpha_scrim(
             for i in 0..count {
                 let t = i as f32 / (count.saturating_sub(1).max(1) as f32);
                 let alpha = if horizontal {
-                    // Exact Mashup C left-to-right scrim: alpha 235 -> 165 -> 70 -> 20 across 58%.
-                    let a255 = if t < 0.24 {
-                        235.0 - (t / 0.24) * 70.0
-                    } else if t < 0.44 {
-                        165.0 - ((t - 0.24) / 0.20) * 95.0
-                    } else if t < 0.58 {
-                        70.0 - ((t - 0.44) / 0.14) * 50.0
+                    // Solid-to-transparent left scrim: 100% solid behind left Hero text/buttons
+                    // (0%..34%), melting smoothly across the coastal seam to 0% transparent by 60%
+                    // so the 2000px orange car, white car, palms, and skyline shine razor-sharp.
+                    let a255 = if t < 0.34 {
+                        255.0
+                    } else if t < 0.48 {
+                        let u = (t - 0.34) / 0.14;
+                        255.0 - u * 155.0
+                    } else if t < 0.62 {
+                        let u = (t - 0.48) / 0.14;
+                        100.0 - u * 100.0
                     } else {
-                        20.0
+                        0.0
                     };
                     a255 / 255.0
                 } else {
                     // Subtle bottom vignette grounding Hero / Server Banner edges cleanly.
-                    if t < 0.55 {
-                        0.06
+                    if t < 0.60 {
+                        0.0
                     } else {
-                        let u = (t - 0.55) / 0.45;
-                        0.06 + u * u * 0.44
+                        let u = (t - 0.60) / 0.40;
+                        u * u * 0.38
                     }
                 };
                 let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -1333,27 +1699,21 @@ fn to_rect(r: LayoutRect) -> RECT {
     }
 }
 
-/// Embedded Outfit TTF weights (SIL OFL 1.1) registered in-memory via `AddFontMemResourceEx`.
-const OUTFIT_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Outfit-Regular.ttf");
-const OUTFIT_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Outfit-Medium.ttf");
-const OUTFIT_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Outfit-SemiBold.ttf");
-const OUTFIT_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Outfit-Bold.ttf");
+/// Embedded Inter TTF weights (SIL OFL 1.1) registered in-memory via `AddFontMemResourceEx`.
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 
-/// RAII handle for in-memory Outfit font registration (`AddFontMemResourceEx` /
+/// RAII handle for in-memory Inter font registration (`AddFontMemResourceEx` /
 /// `RemoveFontMemResourceEx`). Never installs anything system-wide and cleans up on Drop.
-struct OutfitFontPack {
+struct InterFontPack {
     handles: Vec<HANDLE>,
 }
 
-impl OutfitFontPack {
+impl InterFontPack {
     fn load() -> Self {
-        let mut handles = Vec::with_capacity(4);
-        for bytes in [
-            OUTFIT_REGULAR_TTF,
-            OUTFIT_MEDIUM_TTF,
-            OUTFIT_SEMIBOLD_TTF,
-            OUTFIT_BOLD_TTF,
-        ] {
+        let mut handles = Vec::with_capacity(3);
+        for bytes in [INTER_REGULAR_TTF, INTER_MEDIUM_TTF, INTER_SEMIBOLD_TTF] {
             let mut installed = 0u32;
             let h = unsafe {
                 AddFontMemResourceEx(
@@ -1374,12 +1734,12 @@ impl OutfitFontPack {
         if self.handles.is_empty() {
             "Segoe UI"
         } else {
-            "Outfit"
+            "Inter"
         }
     }
 }
 
-impl Drop for OutfitFontPack {
+impl Drop for InterFontPack {
     fn drop(&mut self) {
         for h in self.handles.drain(..) {
             if !h.is_null() {
@@ -1392,7 +1752,7 @@ impl Drop for OutfitFontPack {
 }
 
 struct FontSet {
-    _outfit: OutfitFontPack,
+    _inter: InterFontPack,
     #[cfg(test)]
     ui_face: &'static str,
     hero: HFONT,
@@ -1410,8 +1770,8 @@ struct FontSet {
 
 impl FontSet {
     fn create(dpi: u32) -> Self {
-        let outfit = OutfitFontPack::load();
-        let ui_face = outfit.face_name();
+        let inter = InterFontPack::load();
+        let ui_face = inter.face_name();
         let make = |face: &str, px: i32, weight: i32| -> HFONT {
             let face_w = to_wide(face);
             unsafe {
@@ -1434,7 +1794,7 @@ impl FontSet {
             }
         };
         Self {
-            _outfit: outfit,
+            _inter: inter,
             #[cfg(test)]
             ui_face,
             hero: make(ui_face, 30, 700),
@@ -5065,8 +5425,13 @@ const EDIT_HUB_SEARCH_ID: i32 = 2001;
 const EDIT_HUB_DIRECT_ID: i32 = 2002;
 const HUB_CLIENT_W: i32 = theme::LAUNCHER_CLIENT_W;
 const HUB_CLIENT_H: i32 = theme::LAUNCHER_CLIENT_H;
-const HUB_WINDOW_STYLE: u32 =
-    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+const HUB_WINDOW_STYLE: u32 = WS_OVERLAPPED
+    | WS_CAPTION
+    | WS_SYSMENU
+    | WS_MINIMIZEBOX
+    | WS_MAXIMIZEBOX
+    | WS_THICKFRAME
+    | WS_CLIPCHILDREN;
 const HUB_ROW_H: i32 = 58;
 const HUB_VISIBLE_ROWS: usize = 5;
 const HUB_DIRECT_VISIBLE_RECENTS: usize = 5;
@@ -5234,6 +5599,8 @@ struct HubWindowState {
     last_anim_tick: Option<Instant>,
     /// Endpoints currently watched for open slots (F05 seam).
     watched_endpoints: Vec<String>,
+    /// Pre-scaled GDI+ HighQualityBicubic Hero artwork cache keyed by `(dst_w, dst_h)`.
+    cached_hero_bmp: Option<CachedHeroBitmap>,
 }
 
 impl HubWindowState {
@@ -6855,12 +7222,18 @@ impl HubWindowState {
         let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
 
         unsafe {
-            // 1. Mashup C Breathing Full-Bleed Hero Banner (`docs/media/portwatch/cover.jpg` w/
-            // AmericasM emblem, true object-fit: cover at 52% Y, smooth left+bottom scrims, 8px radius)
+            // 1. Mashup C Breathing Hero Banner (`docs/media/banner.jpg` 2000x624 unobstructed right
+            // coastal scene, cached GDI+ HighQualityBicubic HBITMAP, solid-to-transparent left scrim, 8px radius)
             let hero = to_rect(home.hero_card);
             let rad = self.s(8);
             draw_rounded_box(hdc, &hero, COL_BG_INSET, COL_BORDER, rad);
             let art_r = to_rect(home.hero_artwork);
+            let art_w = (art_r.right - art_r.left).max(1);
+            let art_h = (art_r.bottom - art_r.top).max(1);
+            // Position the unobstructed right coastal art (`x = 900..2000` of 2000x624) on the right
+            // ~68% of the banner so it is ALWAYS downsampled and never collides with left Hero copy.
+            let scene_left = art_r.left + (art_w * 32) / 100;
+            let scene_w = (art_r.right - scene_left).max(1);
             let saved_hero = SaveDC(hdc);
             let rgn = CreateRoundRectRgn(
                 hero.left + 1,
@@ -6873,9 +7246,51 @@ impl HubWindowState {
             if !rgn.is_null() {
                 SelectClipRgn(hdc, rgn);
             }
-            let drew_hero = hero_cover_image()
-                .is_some_and(|img| draw_decoded_image_cover(hdc, art_r, img, 0.50, 0.52))
-                || cover::draw(hdc, art_r);
+            fill_solid(hdc, &art_r, theme::COL_HERO_SCRIM);
+            let cache_hit = self
+                .cached_hero_bmp
+                .as_ref()
+                .is_some_and(|c| c.dst_w == scene_w && c.dst_h == art_h && !c.hbitmap.is_null());
+            if !cache_hit
+                && let Some(src) = hero_cover_image()
+            {
+                // Unobstructed coastal artwork starts right after the baked-in left logo panel (`x >= 900`).
+                let region_x = ((src.width * 45) / 100).min(src.width.saturating_sub(1));
+                let region_w = (src.width - region_x).max(1);
+                let (sx, sy, sw, sh) = compute_cover_crop_in_region(
+                    LayoutRect::new(region_x, 0, region_w, src.height),
+                    (scene_w, art_h),
+                    (0.50, 0.52),
+                );
+                if let Some(scaled) = scale_image_bicubic_bgra(src, sx, sy, sw, sh, scene_w, art_h) {
+                    let hbmp = create_hbitmap_from_bgra(hdc, &scaled);
+                    if !hbmp.is_null() {
+                        self.cached_hero_bmp = Some(CachedHeroBitmap {
+                            dst_w: scene_w,
+                            dst_h: art_h,
+                            hbitmap: hbmp,
+                        });
+                    }
+                }
+            }
+            let drew_hero = if let Some(ref cached) = self.cached_hero_bmp
+                && cached.dst_w == scene_w
+                && cached.dst_h == art_h
+                && !cached.hbitmap.is_null()
+            {
+                let mem = CreateCompatibleDC(hdc);
+                if !mem.is_null() {
+                    let old = SelectObject(mem, cached.hbitmap);
+                    let ok = BitBlt(hdc, scene_left, art_r.top, scene_w, art_h, mem, 0, 0, SRCCOPY) != 0;
+                    SelectObject(mem, old);
+                    DeleteDC(mem);
+                    ok
+                } else {
+                    false
+                }
+            } else {
+                cover::draw(hdc, art_r)
+            };
             if drew_hero {
                 paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, true);
                 paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, false);
@@ -7041,13 +7456,18 @@ impl HubWindowState {
                 } else {
                     item.tag.as_str()
                 };
-                let tw = (measure_text(hdc, self.fonts.small, lbl) + self.s(20)).max(self.s(48));
+                let selected = idx == self.selected_news;
+                let tab_font = if selected {
+                    self.fonts.body_bold
+                } else {
+                    self.fonts.small
+                };
+                let tw = (measure_text(hdc, tab_font, lbl) + self.s(22)).max(self.s(52));
                 if right_x - tw < left_x + self.s(6) {
                     continue;
                 }
                 let tr = mk_rect(right_x - tw, tab_y, tw, tab_h);
                 let id = HubControlId::NewsCard(idx);
-                let selected = idx == self.selected_news;
                 let hovered = self.hovered == Some(id);
                 if selected {
                     draw_flat_box(hdc, &tr, COL_BG_INSET, COL_BORDER);
@@ -8779,6 +9199,7 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             anim_timer_running: false,
             last_anim_tick: None,
             watched_endpoints: Vec::new(),
+            cached_hero_bmp: None,
         });
         state.refresh_filtered();
         let state_ptr = Box::into_raw(state);
