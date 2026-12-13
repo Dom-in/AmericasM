@@ -898,6 +898,7 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
 fn build_game_launch_spec_for_console(
     target_dir: &Path,
     series_s_mode: bool,
+    appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<(GameLaunchSpec, crate::host::HostProfile), InstallerError> {
     validate_target_dir(target_dir)?;
 
@@ -962,13 +963,22 @@ fn build_game_launch_spec_for_console(
         }
     }
 
-    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    // Pick the save root before the host derives its aliases and per-user folders.
+    // The shader cache remains shared with the runtime in both layouts.
+    let (data_mp_dir, log_file) = if let Some(layout) = appdata_layout {
+        let play_log = layout.play_log_path();
+        crate::guard_installer_mp_write_path(&layout.data_mp_dir.join(".probe"))?;
+        crate::guard_installer_mp_write_path(&play_log)?;
+        (layout.data_mp_dir.clone(), play_log)
+    } else {
+        let data_mp = target_dir.join(DATA_MP_SUBDIR);
+        let logs = target_dir.join("logs");
+        ensure_outside_sp_data(target_dir, &data_mp)?;
+        ensure_outside_sp_data(target_dir, &logs)?;
+        (data_mp, logs.join("americasm-play.log"))
+    };
     let cache_dir = target_dir.join("cache");
-    let logs_dir = target_dir.join("logs");
-    let log_file = logs_dir.join("americasm-play.log");
-    ensure_outside_sp_data(target_dir, &data_mp_dir)?;
     ensure_outside_sp_data(target_dir, &cache_dir)?;
-    ensure_outside_sp_data(target_dir, &logs_dir)?;
 
     let data_mp_str = data_mp_dir.to_string_lossy().into_owned();
     let mut env = BTreeMap::new();
@@ -1055,26 +1065,8 @@ pub fn build_game_launch_spec_with_appdata(
     series_s_mode: bool,
     appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<GameLaunchSpec, InstallerError> {
-    let (mut spec, host) = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
-    if let Some(layout) = appdata_layout {
-        let data_mp_probe = layout.data_mp_dir.join(".probe");
-        let play_log = layout.play_log_path();
-        crate::guard_installer_mp_write_path(&data_mp_probe)?;
-        crate::guard_installer_mp_write_path(&play_log)?;
-
-        let data_mp_str = layout.data_mp_dir.to_string_lossy().into_owned();
-        // Keep the host's own data-dir variable (`VICTORY_DATA_DIR`, ...) in step.
-        for (key, value) in spec.env.iter_mut() {
-            if key.ends_with("_DATA_DIR") {
-                value.clone_from(&data_mp_str);
-            }
-        }
-        spec.env
-            .insert("LARP_DATA_DIR".to_owned(), data_mp_str.clone());
-        spec.env
-            .insert("AMERICASM_DATA_DIR".to_owned(), data_mp_str);
-        spec.log_file = play_log;
-    }
+    let (mut spec, host) =
+        build_game_launch_spec_for_console(target_dir, series_s_mode, appdata_layout)?;
     if let Some(target) = connect_target {
         spec.env.insert(
             crate::AMERICASM_SERVER_ENV.to_owned(),
