@@ -307,6 +307,20 @@ function Compat.GetPlayerIdentifierByType(src, idType)
     return nil
 end
 
+--- `GetPlayerEndpoint(src)`: the player's address, from its `ip:` identifier. Nil unless the
+--- server sets `script_player_ips = true`.
+function Compat.GetPlayerEndpoint(src)
+    local pid = toPlayerId(src)
+    if pid == nil or type(GetPlayerIdentifierByType) ~= "function" then
+        return nil
+    end
+    local ip = GetPlayerIdentifierByType(pid, "ip")
+    if type(ip) ~= "string" then
+        return nil
+    end
+    return (ip:gsub("^ip:", ""))
+end
+
 function Compat.GetNumPlayerIdentifiers(src)
     local pid = toPlayerId(src)
     if pid == nil or type(GetPlayerIdentifiers) ~= "function" then
@@ -793,7 +807,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntityRoutingBucket", Compat.GetEntityRoutingBucket },
         { "ExecuteCommand", Compat.ExecuteCommand },
         { "GetPlayerPing", function() return 0 end },
-        { "GetPlayerEndpoint", Compat.UnsupportedStub("GetPlayerEndpoint", nil, "player IPs are not exposed to scripts") },
+        { "GetPlayerEndpoint", Compat.GetPlayerEndpoint },
         { "GetPlayerToken", Compat.UnsupportedStub("GetPlayerToken", nil) },
         { "GetNumPlayerTokens", function() return 0 end },
         { "SetRoutingBucketPopulationEnabled", Compat.UnsupportedStub("SetRoutingBucketPopulationEnabled", nil, "population is set per server in server.toml [world]") },

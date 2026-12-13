@@ -129,6 +129,10 @@ americasm-cli sign-resource resources\my-script --key resource-signing.key
 
 `sign-resource` writes `resource.toml.sig.json` next to `resource.toml` and prints the `public_key_hex` to add to `resource_signing_pubkeys`. Sign again after every change. With signing on, the bundled `americasm-*` resources need a signature as well.
 
+### Player identifiers in scripts
+
+`GetPlayerIdentifiers(source)` lists a player's `cta:<hex>` identity first, then any verified `discord:`/`steam:`/`github:`/`sso:` tokens. Set `script_player_ips = true` in `server.toml` to add `ip:<address>` as well. It is off by default, so scripts never see player addresses unless you turn it on. `GetPlayerIdentifierByType(source, "discord")`, `GetNumPlayerIdentifiers(source)` and `GetPlayerIdentifier(source, index)` (from 0) read the same list.
+
 ## 7. Discord and other webhooks
 
 To use `PerformHttpRequest`, allow the resource in `allow_http_resources` and the destination in `webhook_allowed_hosts`. In `server.cfg`, the matching settings are `sv_allow_http_resources "my-logs"` and `sv_webhook_allowed_hosts "discord.com"`. The server refuses requests to private, loopback and cloud metadata addresses. For HTTPS webhooks, check that `curl` is installed on the host.

@@ -632,6 +632,10 @@ end)
     );
     assert!(joined.contains("discord:12345678901234567"));
     assert!(joined.contains("steam:11000010abcdef12"));
+    assert!(
+        !joined.contains("ip:"),
+        "player addresses stay out of scripts unless script_player_ips is set: {joined}"
+    );
 
     // 4. Masterlist v2 SignedServerHeartbeat verification.
     let hb_v2 = server
@@ -643,6 +647,86 @@ end)
     assert_eq!(hb_v2.payload.players, 1);
     assert_eq!(hb_v2.payload.region, "US");
     assert_eq!(hb_v2.payload.language, "en");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn script_player_ips_opt_in_exposes_canonical_ip_identifier_to_server_lua() {
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_v3_script_player_ips_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_dir = tmp.join("resources");
+    let probe = res_dir.join("ip_probe");
+    fs::create_dir_all(probe.join("server")).unwrap();
+    fs::write(
+        probe.join("resource.toml"),
+        r#"[resource]
+api_version = 2
+name = "ip_probe"
+version = "1.0.0"
+
+[scripts]
+server = ["server/main.lua"]
+
+[exports]
+server = ["InspectIds"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        probe.join("server/main.lua"),
+        r#"exports("InspectIds", function(pid)
+    local all = table.concat(GetPlayerIdentifiers(pid), ",")
+    local ip = GetPlayerIdentifierByType(pid, "ip") or ""
+    local count = GetNumPlayerIdentifiers(pid)
+    return all .. "|" .. ip .. "|" .. tostring(count)
+end)
+"#,
+    )
+    .unwrap();
+
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        resources_dir: res_dir,
+        script_player_ips: true,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server with script_player_ips=true");
+    let (start_out, _) = server.execute_command(ServerCommand::Start("ip_probe".to_owned()));
+    assert!(
+        start_out.contains("Started"),
+        "ip_probe must start cleanly: {start_out}"
+    );
+    let addr = server.local_addr();
+    let c1 = connect_client(&mut server, addr, "IpOptInUser");
+    let p1 = c1.local_player_id().expect("p1");
+
+    let res = server
+        .resource_manager_mut()
+        .call_export(
+            "ip_probe",
+            "InspectIds",
+            vec![ScriptValue::Int(i64::from(p1.raw()))],
+        )
+        .expect("call InspectIds");
+    let ScriptValue::Str(summary) = res else {
+        panic!("expected string from InspectIds, got {res:?}");
+    };
+    let parts: Vec<&str> = summary.split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected summary: {summary}");
+    assert!(parts[0].starts_with("cta:"), "missing cta id: {summary}");
+    assert!(
+        parts[0].contains("ip:127.0.0.1"),
+        "expected ip:127.0.0.1 when script_player_ips=true: {summary}"
+    );
+    assert_eq!(parts[1], "ip:127.0.0.1");
+    assert_eq!(parts[2], "2");
 
     let _ = fs::remove_dir_all(&tmp);
 }

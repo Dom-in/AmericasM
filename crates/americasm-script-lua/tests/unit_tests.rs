@@ -2219,6 +2219,227 @@ GlobalState.ev_cap_ok = (not ok_129th_ev)
 }
 
 #[test]
+fn player_identifiers_read_as_in_fivem() {
+    let (dir, bundle) = make_resource(
+        "fivem_ids",
+        "fivem-ids",
+        r#"
+AddEventHandler("check:ids", function()
+    local ids = GetPlayerIdentifiers("1")
+    GlobalState.all = table.concat(ids, ",")
+    GlobalState.count = GetNumPlayerIdentifiers(1)
+    GlobalState.first = GetPlayerIdentifier(1)
+    GlobalState.zero_idx = GetPlayerIdentifier(1, 0)
+    GlobalState.second = GetPlayerIdentifier(1, 1)
+    GlobalState.third = GetPlayerIdentifier(1, "2")
+    GlobalState.past_end = (GetPlayerIdentifier(1, 3) == nil)
+    GlobalState.negative = (GetPlayerIdentifier(1, -1) == nil)
+    GlobalState.frac_idx = (GetPlayerIdentifier(1, 1.5) == nil)
+    GlobalState.zero_pid = (GetPlayerIdentifier(0, 0) == nil)
+    GlobalState.discord = GetPlayerIdentifierByType(1, "Discord")
+    GlobalState.discord_colon = GetPlayerIdentifierByType(1, "discord:")
+    GlobalState.ip = GetPlayerIdentifierByType(1.0, "ip")
+    GlobalState.license = GetPlayerIdentifierByType(1, "license")
+    GlobalState.license2 = GetPlayerIdentifierByType(1, "license2")
+    GlobalState.empty_type = (GetPlayerIdentifierByType(1, "") == nil)
+    GlobalState.colon_only_type = (GetPlayerIdentifierByType(1, ":::") == nil)
+    GlobalState.steam_nil = (GetPlayerIdentifierByType(1, "steam") == nil)
+    GlobalState.unknown_count = GetNumPlayerIdentifiers(999)
+    GlobalState.unknown_nil = (GetPlayerIdentifierByType(999, "ip") == nil)
+    GlobalState.bad_nil = (GetPlayerIdentifier("x") == nil)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_player_identifier(PlayerId(1), "cta:00ff".to_owned());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.sync_player_federated_identities(
+        [(
+            PlayerId(1),
+            vec!["discord:42".to_owned(), "ip:127.0.0.1".to_owned()],
+        )]
+        .into_iter()
+        .collect(),
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "check:ids".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let get = |k: &str| host.get_state_bag(BagTarget::Global, k);
+    let text = |v: &str| Some(BagValue::Str(v.to_owned()));
+    assert_eq!(get("all"), text("cta:00ff,discord:42,ip:127.0.0.1"));
+    assert_eq!(get("count"), Some(BagValue::Int(3)));
+    assert_eq!(get("first"), text("cta:00ff"));
+    assert_eq!(get("zero_idx"), text("cta:00ff"));
+    assert_eq!(get("second"), text("discord:42"));
+    assert_eq!(get("third"), text("ip:127.0.0.1"));
+    assert_eq!(get("discord"), text("discord:42"));
+    assert_eq!(get("discord_colon"), text("discord:42"));
+    assert_eq!(get("ip"), text("ip:127.0.0.1"));
+    assert_eq!(get("license"), text("license:00ff"));
+    assert_eq!(get("license2"), text("license2:00ff"));
+    assert_eq!(get("unknown_count"), Some(BagValue::Int(0)));
+    for k in [
+        "past_end",
+        "negative",
+        "frac_idx",
+        "zero_pid",
+        "empty_type",
+        "colon_only_type",
+        "steam_nil",
+        "unknown_nil",
+        "bad_nil",
+    ] {
+        assert_eq!(get(k), Some(BagValue::Bool(true)), "{k}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn player_identifier_natives_are_server_only_and_compat_endpoint_honors_ip_opt_in() {
+    // 1. Client side must NOT expose any player identifier native.
+    let cdir = std::env::temp_dir().join(format!(
+        "cta_lua_test_client_id_gate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(cdir.join("client")).unwrap();
+    fs::write(
+        cdir.join("resource.toml"),
+        "[resource]\nname = \"client-id-gate\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        cdir.join("client/main.lua"),
+        r#"
+AddEventHandler("check:client_gate", function()
+    GlobalState.id_nil = (GetPlayerIdentifier == nil)
+    GlobalState.ids_nil = (GetPlayerIdentifiers == nil)
+    GlobalState.num_nil = (GetNumPlayerIdentifiers == nil)
+    GlobalState.by_type_nil = (GetPlayerIdentifierByType == nil)
+end)
+"#,
+    )
+    .unwrap();
+    let cbundle = ResourceBundle::load_from_dir(&cdir).unwrap();
+    let chost = InMemoryHostApi::new();
+    let mut crt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    crt.load_resource(&cbundle, &chost).unwrap();
+    crt.dispatch_event(
+        &ScriptEvent {
+            name: "check:client_gate".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &chost,
+    )
+    .unwrap();
+    for k in ["id_nil", "ids_nil", "num_nil", "by_type_nil"] {
+        assert_eq!(
+            chost.get_state_bag(BagTarget::Global, k),
+            Some(BagValue::Bool(true)),
+            "client Lua must not expose server-only player identifier native ({k})"
+        );
+    }
+    let _ = fs::remove_dir_all(&cdir);
+
+    // 2. Compat `GetPlayerEndpoint` returns nil when `ip:` is absent and strips `ip:` when opted in.
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let compat_dir = repo_root.join("resources/americasm-compat-fivem");
+    let sdir = std::env::temp_dir().join(format!(
+        "cta_lua_test_endpoint_probe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(sdir.join("server")).unwrap();
+    fs::write(
+        sdir.join("resource.toml"),
+        "[resource]\nname = \"endpoint-probe\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/shared_compat.lua\", \"server/server_compat.lua\", \"server/install.lua\", \"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::copy(
+        compat_dir.join("shared/compat.lua"),
+        sdir.join("server/shared_compat.lua"),
+    )
+    .unwrap();
+    fs::copy(
+        compat_dir.join("server/compat.lua"),
+        sdir.join("server/server_compat.lua"),
+    )
+    .unwrap();
+    fs::copy(
+        compat_dir.join("server/install.lua"),
+        sdir.join("server/install.lua"),
+    )
+    .unwrap();
+    fs::write(
+        sdir.join("server/main.lua"),
+        r#"
+AddEventHandler("check:ep", function()
+    GlobalState.ep_off = (GetPlayerEndpoint(1) == nil)
+    GlobalState.ep_v4 = GetPlayerEndpoint("2")
+    GlobalState.ep_v6 = GetPlayerEndpoint(3)
+end)
+"#,
+    )
+    .unwrap();
+    let probe_bundle = ResourceBundle::load_from_dir(&sdir).unwrap();
+    let shost = InMemoryHostApi::new();
+    shost.set_player_identifier(PlayerId(1), "cta:aaaa".to_owned());
+    shost.set_player_identifier(PlayerId(2), "cta:bbbb".to_owned());
+    shost.set_player_identifier(PlayerId(3), "cta:cccc".to_owned());
+    let mut srt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    srt.load_resource(&probe_bundle, &shost).unwrap();
+    srt.sync_player_federated_identities(
+        [
+            (PlayerId(1), vec!["discord:1".to_owned()]),
+            (PlayerId(2), vec!["ip:127.0.0.1".to_owned()]),
+            (PlayerId(3), vec!["ip:2001:db8::1".to_owned()]),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    srt.dispatch_event(
+        &ScriptEvent {
+            name: "check:ep".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &shost,
+    )
+    .unwrap();
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "ep_off"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "ep_v4"),
+        Some(BagValue::Str("127.0.0.1".to_owned()))
+    );
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "ep_v6"),
+        Some(BagValue::Str("2001:db8::1".to_owned()))
+    );
+    let _ = fs::remove_dir_all(&sdir);
+}
+
+#[test]
 fn sec05_sec07_sec25_player_identifier_restricted_commands_and_client_gating() {
     let (dir, bundle) = make_resource(
         "sec05_07_25",
