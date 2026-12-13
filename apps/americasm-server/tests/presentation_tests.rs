@@ -43,7 +43,8 @@ fn legacy_200_lmp3_peer(id: u16, bucket: u32) -> PresentationPeer {
     PresentationPeer {
         player_id: PlayerId(id),
         routing_bucket: bucket,
-        capabilities: Lmp3Capabilities::ALL_KNOWN,
+        // Pre-F11 early-2.0 LMP3 peer (bits 0..=6 only — lacks bit 8 PRESENTATION_SYNC).
+        capabilities: Lmp3Capabilities::from_bits_truncate(0x7F),
     }
 }
 
@@ -626,8 +627,13 @@ fn late_join_policies_bucket_transitions_auto_cancel_and_legacy_isolation() {
     );
     assert!(late_b7.is_empty());
 
-    // Legacy peer joining bucket 9 gets nothing.
-    let late_legacy = sched.on_player_join(PlayerId(21), 9, Lmp3Capabilities::ALL_KNOWN, 2_000);
+    // Legacy pre-F11 peer joining bucket 9 gets nothing.
+    let late_legacy = sched.on_player_join(
+        PlayerId(21),
+        9,
+        Lmp3Capabilities::from_bits_truncate(0x7F),
+        2_000,
+    );
     assert!(late_legacy.is_empty());
 
     // Player 1 moves from bucket 7 -> bucket 9 at server_ms = 3500:
@@ -1104,13 +1110,13 @@ fn same_frame_cancel_and_reschedule_stays_alive_at_live_position() {
 
 #[test]
 fn capability_bit_is_distinct_bit_8_and_play_from_start_zeros_nonzero_initial_offset() {
-    // Bit 8 (1 << 8) does not collide with LMP3 ALL_KNOWN (bits 0..=6) or F09/F10 bit 7 (1 << 7).
+    // Bit 8 (1 << 8) does not collide with early LMP3 bits 0..=6 or F09/F10 bit 7 (1 << 7),
+    // and is registered in Lmp3Capabilities::ALL_KNOWN & IMPLEMENTED.
     assert_eq!(CAP_PRESENTATION_SYNC.bits(), 1u64 << 8);
     assert_eq!(CAP_PRESENTATION_SYNC.bits() & (1u64 << 7), 0);
-    assert_eq!(
-        CAP_PRESENTATION_SYNC.bits() & Lmp3Capabilities::ALL_KNOWN.bits(),
-        0
-    );
+    assert_eq!(CAP_PRESENTATION_SYNC.bits() & 0x7F, 0);
+    assert!(Lmp3Capabilities::ALL_KNOWN.contains(CAP_PRESENTATION_SYNC));
+    assert!(Lmp3Capabilities::IMPLEMENTED.contains(CAP_PRESENTATION_SYNC));
 
     // PlayFromStartIfActive with non-zero initial_media_ms = 800 arriving 500ms late MUST play from 0ms.
     let mut player = PresentationTimelinePlayer::new(40.0);

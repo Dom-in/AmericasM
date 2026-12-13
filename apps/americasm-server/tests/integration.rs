@@ -5217,6 +5217,9 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
     );
 
     // Alice exits driver seat -> seat 0 released -> Bob takes driver seat 0 -> clean ownership handoff!
+    // (Under S12 passenger handoff, exiting while Bob is seated already hands ownership to Bob via
+    // `vehicle_exit_handoff`; otherwise Bob's driver claim emits `driver_seat_handoff`.)
+    let _ = alice.drain_world_events();
     alice
         .send_local_state(&PlayerState {
             pos: [52.0, 2.0, 0.5],
@@ -5235,7 +5238,17 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
             .is_none(),
     ));
 
-    let _ = alice.drain_world_events();
+    let mut saw_handoff = false;
+    for ev in alice.drain_world_events() {
+        if let WorldSyncEvent::OwnershipTransfer(t) = ev
+            && t.net_id == veh_net_id
+            && t.new_owner == bob_id
+            && (t.reason == "driver_seat_handoff" || t.reason == "vehicle_exit_handoff")
+        {
+            saw_handoff = true;
+        }
+    }
+
     bob.send_local_state(&PlayerState {
         pos: [50.0, 0.0, 0.5],
         veh_net_id,
@@ -5245,9 +5258,11 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
         ..PlayerState::default()
     })
     .unwrap();
-    let mut saw_handoff = false;
     let handoff_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < handoff_deadline && !saw_handoff {
+    while Instant::now() < handoff_deadline
+        && (!saw_handoff
+            || server.entity_authority().seat_occupant(veh_net_id, 0) != Some(bob_id))
+    {
         server.step(Instant::now());
         let _ = alice.poll();
         let _ = bob.poll();
@@ -5256,7 +5271,7 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
             if let WorldSyncEvent::OwnershipTransfer(t) = ev
                 && t.net_id == veh_net_id
                 && t.new_owner == bob_id
-                && t.reason == "driver_seat_handoff"
+                && (t.reason == "driver_seat_handoff" || t.reason == "vehicle_exit_handoff")
             {
                 saw_handoff = true;
             }
@@ -5265,7 +5280,7 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
     }
     assert!(
         saw_handoff,
-        "driver seat change must emit OwnershipTransfer(driver_seat_handoff)"
+        "driver seat change must emit OwnershipTransfer(driver_seat_handoff or vehicle_exit_handoff)"
     );
     assert_eq!(server.entity_authority().owner_of(veh_net_id), Some(bob_id));
     assert_eq!(

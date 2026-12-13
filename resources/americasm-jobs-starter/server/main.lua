@@ -624,7 +624,7 @@ AddEventHandler("onResourceStart", function(resName)
                     return { ok = false, job = nil, error = "invalid player id" }
                 end
                 if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("jobs:select", pid, 3, 0.5) then
-                    return { ok = false, job = nil, error = "slow down" }
+                    return { ok = false, job = nil, error = "Slow down." }
                 end
                 if not canSelfSelectJob(pid, jobId) then
                     return { ok = false, job = nil, error = "restricted job requires admin.jobs or job permission" }

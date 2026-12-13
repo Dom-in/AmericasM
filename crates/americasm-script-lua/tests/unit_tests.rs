@@ -5567,6 +5567,12 @@ fn death_ems_cpr_completion_revives_only_the_patient_without_public_chat() {
     assert!(started);
     assert_eq!(requests.len(), 1);
     let (mut rt, host) = ems_session();
+    // Place medic #64 next to patient #1 (within the 8 m CPR proximity guard).
+    let mut positions: std::collections::HashMap<PlayerId, [f32; 3]> =
+        (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.])).collect();
+    positions.insert(PlayerId(64), [10., 2., 2.]);
+    host.set_player_snapshot(positions.iter().map(|(&k, &v)| (k, v)).collect());
+    rt.sync_host_cache(positions, []);
     rt.sync_routing_buckets([(PlayerId(64), 7), (PlayerId(1), 7)].into());
     ems_group(&mut rt, &host, 64, "ems");
     ems_death(&mut rt, &host, 1);

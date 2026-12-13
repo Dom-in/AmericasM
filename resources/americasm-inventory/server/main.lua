@@ -368,6 +368,17 @@ local function getInventory(playerId)
     }
 end
 
+local function playerBucket(pid)
+    if type(GetPlayerRoutingBucket) ~= "function" then
+        return 0
+    end
+    local ok, bucket = pcall(GetPlayerRoutingBucket, pid)
+    if ok and isFiniteNumber(bucket) then
+        return math.floor(bucket)
+    end
+    return 0
+end
+
 local function transferItem(fromPlayerId, toPlayerId, rawItemId, rawQty)
     local fromInv, fromPid, fromCtaId, fromErr = ensureInventory(fromPlayerId)
     if not fromInv then
@@ -608,17 +619,6 @@ local function countWorldDrops()
         n = n + 1
     end
     return n
-end
-
-local function playerBucket(pid)
-    if type(GetPlayerRoutingBucket) ~= "function" then
-        return 0
-    end
-    local ok, bucket = pcall(GetPlayerRoutingBucket, pid)
-    if ok and isFiniteNumber(bucket) then
-        return math.floor(bucket)
-    end
-    return 0
 end
 
 -- Only players in the drop's routing bucket are told about it.

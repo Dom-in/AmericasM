@@ -37,7 +37,7 @@ fn readme_hello_sends_a_chat_line_only_to_the_caller() -> mlua::Result<()> {
 fn validate_and_run_example_vms() {
     let report = americasm_cli::validate_path(&examples(), None).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.resources_checked, 6);
+    assert_eq!(report.resources_checked, 7);
     for entry in std::fs::read_dir(examples()).unwrap() {
         let path = entry.unwrap().path();
         if path.join("resource.toml").is_file() {

@@ -4,13 +4,17 @@
 local last_receipt = nil
 
 RegisterNetEvent("shop:receipt", function(ok, order_id, total_cost, reason)
+    if type(ok) == "table" and type(ok.fields) == "table" then
+        local f = ok.fields
+        ok, order_id, total_cost, reason = f.ok, f.order_id, f.total_cost, f.reason
+    end
     last_receipt = {
         ok = ok,
         order_id = order_id,
         total_cost = total_cost,
         reason = reason,
     }
-    print(string.format("[shop] ok=%s order=%s total=%d (%s)", tostring(ok), tostring(order_id), total_cost, tostring(reason)))
+    print(string.format("[shop] ok=%s order=%s total=%d (%s)", tostring(ok), tostring(order_id), tonumber(total_cost) or 0, tostring(reason)))
 end)
 
 exports("requestPurchase", function(item_id, quantity, payment, shop_id)
