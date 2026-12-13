@@ -1987,6 +1987,9 @@ struct ClientSlot {
     /// Index into the per-tick vehicle table where the next vehicle pass starts: the first
     /// vehicle the last pass could not afford, so a saturated budget rotates through every car.
     vehicle_cursor: usize,
+    /// Tie-break rotation cursor into the per-tick actor table: updated to the first unsent
+    /// actor after successful sends so equal-priority actors share a saturated budget fairly.
+    actor_cursor: usize,
     routing_bucket: u32,
     rpc_bucket: TokenBucket,
     rpc_in_flight: usize,
@@ -3550,62 +3553,57 @@ impl Server {
 
             // 1. Old-bucket peers despawn the departing player.
             for other_id in old_bucket_clients {
-                if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
-                    c.reliable.queue_reliable(
-                        ReliableMsg::PlayerLeave {
-                            player_id,
-                            reason: "routing_bucket".to_owned(),
-                        },
-                        now,
-                    )
-                }) {
-                    self.send_to_client_id(other_id, &pkt);
-                }
+                let _ = self.queue_client_reliable(
+                    other_id,
+                    ReliableLane::Events,
+                    ReliableMsg::PlayerLeave {
+                        player_id,
+                        reason: "routing_bucket".to_owned(),
+                    },
+                    now,
+                );
             }
             // 2. New-bucket peers spawn the arriving player.
             for other_id in new_bucket_clients {
-                if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
-                    c.reliable.queue_reliable(
-                        ReliableMsg::PlayerJoin {
-                            player: peer_info.clone(),
-                        },
-                        now,
-                    )
-                }) {
-                    self.send_to_client_id(other_id, &pkt);
-                }
+                let _ = self.queue_client_reliable(
+                    other_id,
+                    ReliableLane::Events,
+                    ReliableMsg::PlayerJoin {
+                        player: peer_info.clone(),
+                    },
+                    now,
+                );
             }
-            // 3. Moving real client despawns old-bucket peers and spawns new-bucket peers, and
-            //    sees the new bucket's doors.
+            // 3. Moving real client despawns old-bucket peers and spawns new-bucket peers first,
+            //    then paces the new bucket's door deltas through `pending_join_msgs` coalesced by
+            //    `door_hash` so large instance door tables never overflow `ReliableLane::Events`.
             if is_real_client {
-                for door in self.world_state.door_changes_between(prev_bucket, bucket) {
-                    let _ = self.queue_client_reliable(
+                for old_pid in old_bucket_peer_ids {
+                    if !self.queue_client_reliable(
                         player_id,
                         ReliableLane::Events,
-                        ReliableMsg::DoorState(door),
+                        ReliableMsg::PlayerLeave {
+                            player_id: old_pid,
+                            reason: "routing_bucket".to_owned(),
+                        },
                         now,
-                    );
-                }
-                for old_pid in old_bucket_peer_ids {
-                    if let Some(pkt) = self.clients.get_mut(&player_id).map(|c| {
-                        c.reliable.queue_reliable(
-                            ReliableMsg::PlayerLeave {
-                                player_id: old_pid,
-                                reason: "routing_bucket".to_owned(),
-                            },
-                            now,
-                        )
-                    }) {
-                        self.send_to_client_id(player_id, &pkt);
+                    ) {
+                        break;
                     }
                 }
                 for new_peer in new_bucket_peers {
-                    if let Some(pkt) = self.clients.get_mut(&player_id).map(|c| {
-                        c.reliable
-                            .queue_reliable(ReliableMsg::PlayerJoin { player: new_peer }, now)
-                    }) {
-                        self.send_to_client_id(player_id, &pkt);
+                    if !self.queue_client_reliable(
+                        player_id,
+                        ReliableLane::Events,
+                        ReliableMsg::PlayerJoin { player: new_peer },
+                        now,
+                    ) {
+                        break;
                     }
+                }
+                let door_changes = self.world_state.door_changes_between(prev_bucket, bucket);
+                if let Some(client) = self.clients.get_mut(&player_id) {
+                    enqueue_deferred_doors(&mut client.pending_join_msgs, door_changes);
                 }
             }
         }
@@ -5589,12 +5587,13 @@ impl Server {
                     locked,
                     open_ratio,
                 } => {
-                    let canonical = self.world_state.set_door(DoorState {
+                    if let Some(canonical) = self.world_state.set_door(DoorState {
                         door_hash,
                         locked,
                         open_ratio,
-                    });
-                    self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
+                    }) {
+                        self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
+                    }
                 }
                 ServerWorldOp::SpawnWorldProp {
                     resource,
@@ -8664,6 +8663,7 @@ impl Server {
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
                 vehicle_cursor: 0,
+                actor_cursor: 0,
                 routing_bucket: initial_bucket,
                 rpc_bucket: TokenBucket::new(
                     MAX_RPC_REQUESTS_PER_SEC,
@@ -12775,18 +12775,14 @@ impl Server {
                 let Some(msg) = c.pending_join_msgs.pop_front() else {
                     break;
                 };
-                // A move or script may have changed the door since the initial
-                // snapshot. A move already reset doors absent in the new bucket.
+                // Resolve deferred doors against the client's current routing bucket at
+                // delivery time so live/bucket changes win and bucket-exit resets stay intact.
                 let msg = match msg {
-                    ReliableMsg::DoorState(old) => {
-                        let Some(door) = self
-                            .world_state
-                            .door_in_bucket(c.routing_bucket, old.door_hash)
-                        else {
-                            continue;
-                        };
-                        ReliableMsg::DoorState(door.clone())
-                    }
+                    ReliableMsg::DoorState(old) => ReliableMsg::DoorState(resolve_deferred_door(
+                        &self.world_state,
+                        c.routing_bucket,
+                        old.door_hash,
+                    )),
                     msg => msg,
                 };
                 to_send.push((c.player_id, msg));
@@ -14559,13 +14555,16 @@ fn send_compact_snapshots_for_client(
         return;
     }
 
-    // Order highest-priority actors first (deterministic tie-break by actor index).
+    // Order highest-priority actors first, rotating equal-priority ties from `actor_cursor`.
     if max_egress_bps > 0 && candidates.len() > 1 {
-        candidates.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor);
     }
 
     let mut count_offset = 0usize;
     let mut pkt_count = 0usize;
+    let mut pkt_start_idx = 0usize;
+    let mut any_sent = false;
+    let mut stopped_at: Option<usize> = None;
     let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
     let mut budget_exhausted = false;
     // Defer `seen_peers` / `peer_priority` commit until the packet passes egress budget & sends (`P0-11`).
@@ -14605,6 +14604,7 @@ fn send_compact_snapshots_for_client(
         {
             let wire_cost = tx_buf.len() as f64 + overhead;
             if max_egress_bps > 0 && client.egress_budget_bytes < wire_cost {
+                stopped_at = Some(pkt_start_idx);
                 budget_exhausted = true;
                 break;
             }
@@ -14619,26 +14619,30 @@ fn send_compact_snapshots_for_client(
                 overhead,
             ) {
                 // Not sent: these peers keep their priority and first-sync state.
+                stopped_at = Some(pkt_start_idx);
                 budget_exhausted = true;
                 break;
             }
             commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            any_sent = true;
             pkt_count = 0;
         }
 
         if pkt_count == 0 {
             let min_pkt_cost = (PACKET_HEADER_SIZE + 9 + record.len()) as f64 + overhead;
             if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+                stopped_at = Some(idx);
                 budget_exhausted = true;
                 break;
             }
             let hdr = client.reliable.next_unreliable_header();
             count_offset = begin_compact_state_snapshot(hdr, server_tick, server_time_ms, tx_buf);
+            pkt_start_idx = idx;
         } else if max_egress_bps > 0
             && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
         {
             // Flush what already fits within the client's bandwidth budget, then stop for this tick!
-            if flush_compact_packet(
+            let sent = flush_compact_packet(
                 client,
                 socket,
                 tx_buf,
@@ -14647,9 +14651,12 @@ fn send_compact_snapshots_for_client(
                 count_offset,
                 pkt_count,
                 overhead,
-            ) {
+            );
+            if sent {
                 commit_sent_peers(client, &pkt_peers[..pkt_count]);
+                any_sent = true;
             }
+            stopped_at = Some(if sent { idx } else { pkt_start_idx });
             pkt_count = 0;
             budget_exhausted = true;
             break;
@@ -14675,8 +14682,74 @@ fn send_compact_snapshots_for_client(
             )
         {
             commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            any_sent = true;
+        } else {
+            stopped_at = Some(pkt_start_idx);
         }
     }
+    if any_sent && let Some(cursor) = stopped_at {
+        client.actor_cursor = cursor;
+    }
+}
+
+/// Coalesces deferred `DoorState` updates into `pending` by `door_hash` in O(M + K),
+/// preserving all unrelated messages in order and bounding deferred doors to unique hashes.
+fn enqueue_deferred_doors(pending: &mut VecDeque<ReliableMsg>, doors: Vec<DoorState>) {
+    if doors.is_empty() {
+        return;
+    }
+    let mut existing: HashMap<u32, usize> = HashMap::new();
+    for (idx, msg) in pending.iter().enumerate() {
+        if let ReliableMsg::DoorState(d) = msg {
+            existing.insert(d.door_hash, idx);
+        }
+    }
+    for door in doors {
+        if let Some(&idx) = existing.get(&door.door_hash) {
+            pending[idx] = ReliableMsg::DoorState(door);
+        } else {
+            let idx = pending.len();
+            existing.insert(door.door_hash, idx);
+            pending.push_back(ReliableMsg::DoorState(door));
+        }
+    }
+}
+
+/// Resolves a deferred `DoorState` against `bucket` at delivery time, preserving explicit
+/// closed/unlocked resets for doors absent in both `bucket` and the global table.
+fn resolve_deferred_door(
+    world_state: &WorldStateManager,
+    bucket: u32,
+    door_hash: u32,
+) -> DoorState {
+    world_state
+        .door_in_bucket(bucket, door_hash)
+        .cloned()
+        .unwrap_or(DoorState {
+            door_hash,
+            locked: false,
+            open_ratio: 0.0,
+        })
+}
+
+/// Orders actor snapshot candidates by descending accrued priority, breaking ties from
+/// `cursor % actor_count` so equal-priority actors share a saturated egress budget fairly.
+fn sort_snapshot_candidates(
+    candidates: &mut [(usize, u32, f32, bool, bool)],
+    actor_count: usize,
+    cursor: usize,
+) {
+    if candidates.len() <= 1 || actor_count == 0 {
+        return;
+    }
+    let start = cursor % actor_count;
+    candidates.sort_unstable_by(|a, b| {
+        b.2.total_cmp(&a.2).then_with(|| {
+            let ra = (a.0 + actor_count - start) % actor_count;
+            let rb = (b.0 + actor_count - start) % actor_count;
+            ra.cmp(&rb)
+        })
+    });
 }
 
 /// Finishes the open compact snapshot packet in `tx_buf`, encrypts and sends it, and charges its
@@ -18326,6 +18399,367 @@ mod tests {
     }
 
     #[test]
+    fn actor_cursor_rotates_fairly_across_divisor_and_sub_half_budgets() {
+        use crate::interest::InterestTier;
+
+        // Zero actor_count must not divide by zero.
+        let mut empty: Vec<(usize, u32, f32, bool, bool)> = vec![(0, 1, 12.0, false, true)];
+        sort_snapshot_candidates(&mut empty, 0, 5);
+        assert_eq!(empty[0].0, 0);
+
+        // First-sync priority (1000.0) always outranks rotated ties.
+        let mut mixed = vec![
+            (2, 102, 12.0, false, true),
+            (3, 103, 12.0, false, true),
+            (0, 100, 1000.0, true, true),
+            (1, 101, 12.0, false, true),
+        ];
+        sort_snapshot_candidates(&mut mixed, 4, 2);
+        let order: Vec<usize> = mixed.iter().map(|c| c.0).collect();
+        assert_eq!(order, vec![0, 2, 3, 1]);
+
+        let simulate = |n: usize, k: usize, ticks: u32| -> (Vec<u32>, usize) {
+            let mut peers: Vec<PeerDelivery> = (0..n).map(|_| PeerDelivery::default()).collect();
+            let mut counts = vec![0u32; n];
+            let mut cursor = 0usize;
+            for tick in 1..=ticks {
+                let mut cands = Vec::with_capacity(n);
+                for (idx, p) in peers.iter_mut().enumerate() {
+                    let prio = p
+                        .priority_for_tick(false, true, tick, None, InterestTier::Near, tick)
+                        .unwrap();
+                    cands.push((idx, idx as u32 + 1, prio, false, true));
+                }
+                sort_snapshot_candidates(&mut cands, n, cursor);
+                let sent_n = k.min(cands.len());
+                for &(idx, _, _, _, _) in &cands[..sent_n] {
+                    peers[idx].sent(tick);
+                    counts[idx] += 1;
+                }
+                if sent_n > 0 && sent_n < cands.len() {
+                    cursor = cands[sent_n].0;
+                }
+            }
+            (counts, cursor)
+        };
+
+        // 63 actors, 48 admitted/tick (dense-driver saturation): every index gets 76-77/100.
+        let (dense, _) = simulate(63, 48, 100);
+        assert!(
+            dense.iter().all(|&c| (76..=77).contains(&c)),
+            "unfair dense counts: min={} max={}",
+            dense.iter().min().unwrap(),
+            dense.iter().max().unwrap()
+        );
+
+        // D | N (64 actors, 48 admitted, D=16): exact 75/100 for every actor.
+        let (divides, _) = simulate(64, 48, 100);
+        assert!(
+            divides.iter().all(|&c| c == 75),
+            "unfair D|N counts: min={} max={}",
+            divides.iter().min().unwrap(),
+            divides.iter().max().unwrap()
+        );
+
+        // K < N/2 (64 actors, 20 admitted): uniform 31-32/100 for every actor.
+        let (sub_half, _) = simulate(64, 20, 100);
+        assert!(
+            sub_half.iter().all(|&c| (31..=32).contains(&c)),
+            "unfair K<N/2 counts: min={} max={}",
+            sub_half.iter().min().unwrap(),
+            sub_half.iter().max().unwrap()
+        );
+
+        // Zero-send tick must leave cursor frozen.
+        let (_, cursor_zero) = simulate(16, 0, 10);
+        assert_eq!(cursor_zero, 0);
+    }
+
+    #[test]
+    fn deferred_doors_coalesce_preserve_unrelated_and_resolve_global_or_reset() {
+        let mut ws = WorldStateManager::new();
+        let global_locked = DoorState {
+            door_hash: 1,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        let bucket_open_1 = DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        let bucket_only_2 = DoorState {
+            door_hash: 2,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        assert_eq!(ws.set_door(global_locked.clone()), Some(global_locked.clone()));
+        assert_eq!(
+            ws.validate_and_set_door(bucket_open_1.clone(), None, true, 7),
+            Ok(Some(bucket_open_1.clone()))
+        );
+        assert_eq!(
+            ws.validate_and_set_door(bucket_only_2.clone(), None, true, 7),
+            Ok(Some(bucket_only_2.clone()))
+        );
+
+        let mut bags = StateBagStore::new();
+        let bag_delta = bags.apply_authoritative(
+            BagTarget::Global,
+            "weather:mode",
+            BagValue::Int(3),
+            true,
+        );
+        let env_msg = ReliableMsg::WorldEnvState(WorldEnvState::default());
+        let bag_msg = ReliableMsg::StateBagDelta(bag_delta.clone());
+        let batch_msg = ReliableMsg::StateBagBatch(vec![bag_delta]);
+
+        let mut pending = VecDeque::from([
+            env_msg.clone(),
+            ReliableMsg::DoorState(DoorState {
+                door_hash: 1,
+                locked: false,
+                open_ratio: 0.25,
+            }),
+            bag_msg.clone(),
+            batch_msg.clone(),
+        ]);
+
+        // Switch 0 -> 7 -> 0 -> 7 -> 0 without draining: unrelated items stay intact,
+        // duplicate door hashes coalesce in-place, and queue length stays bounded.
+        for (from, to) in [(0, 7), (7, 0), (0, 7), (7, 0)] {
+            let changes = ws.door_changes_between(from, to);
+            enqueue_deferred_doors(&mut pending, changes);
+            let door_entries = pending
+                .iter()
+                .filter(|m| matches!(m, ReliableMsg::DoorState(_)))
+                .count();
+            assert_eq!(door_entries, 2);
+        }
+
+        // Unrelated entries preserved in exact relative order.
+        let unrelated: Vec<&ReliableMsg> = pending
+            .iter()
+            .filter(|m| !matches!(m, ReliableMsg::DoorState(_)))
+            .collect();
+        assert_eq!(unrelated, vec![&env_msg, &bag_msg, &batch_msg]);
+
+        // At delivery in bucket 0: door 1 restores its global locked state (not default closed),
+        // while bucket-7-only door 2 resolves to the explicit closed/unlocked default reset.
+        assert_eq!(resolve_deferred_door(&ws, 0, 1), global_locked);
+        assert_eq!(
+            resolve_deferred_door(&ws, 0, 2),
+            DoorState {
+                door_hash: 2,
+                locked: false,
+                open_ratio: 0.0,
+            }
+        );
+        // At delivery in bucket 7: both resolve to bucket 7's open overrides.
+        assert_eq!(resolve_deferred_door(&ws, 7, 1), bucket_open_1);
+        assert_eq!(resolve_deferred_door(&ws, 7, 2), bucket_only_2);
+    }
+
+    #[test]
+    fn servernet_dense_drivers_do_not_halve_a_late_runners_cadence() {
+        // One viewer, 62 turning cars and their drivers, one runner. Keep the
+        // runner's ID fixed and move only its insertion point in the actor table.
+        const CARS: usize = 62;
+        const RUNNER: usize = CARS;
+        const ACTORS: usize = CARS + 1;
+        const WARM: u32 = 50;
+        const SAMPLE: u32 = 100;
+        const HZ: usize = 25;
+
+        #[derive(Default)]
+        struct Track {
+            last: u32,
+            count: u32,
+            interval: u32,
+            age: u32,
+            window: u32,
+            min_hz: u32,
+        }
+        impl Track {
+            fn record(&mut self, tick: u32, seen: bool) {
+                if tick > WARM {
+                    self.window = (self.window << 1 | u32::from(seen)) & ((1 << HZ) - 1);
+                    self.count += u32::from(seen);
+                    if tick >= WARM + HZ as u32 {
+                        let n = self.window.count_ones();
+                        self.min_hz = if tick == WARM + HZ as u32 {
+                            n
+                        } else {
+                            self.min_hz.min(n)
+                        };
+                    }
+                    if seen {
+                        self.interval = self.interval.max(tick - self.last);
+                    }
+                }
+                if seen {
+                    self.last = tick;
+                }
+                if tick > WARM {
+                    self.age = self.age.max(tick - self.last);
+                }
+            }
+        }
+
+        let run = |seated: bool, late: bool| {
+            let (mut server, pid, rx, mut peer) = servernet_capture_client();
+            let cap = crate::config::DEFAULT_MAX_EGRESS_BYTES_PER_SEC;
+            let dt = 1.0 / HZ as f64;
+            let c = server.clients.get_mut(&pid).unwrap();
+            // The capture helper starts at zero. Reproduce the normal join burst.
+            c.egress_budget_bytes = f64::from(cap) * 0.25;
+            let mut actors = CompactActorBuffers::default();
+            let mut vehicles = CompactVehicleBuffers::default();
+            let (mut tx, mut wire, mut candidates, mut sent) =
+                (Vec::new(), Vec::new(), Vec::new(), 0u64);
+            let mut people: [Track; ACTORS] = std::array::from_fn(|_| Track::default());
+            let mut cars: [Track; CARS] = std::array::from_fn(|_| Track::default());
+            let mut unpaired = 0usize;
+            let mut start_bytes = 0;
+            for tick in 1..=WARM + SAMPLE {
+                actors.clear();
+                vehicles.clear();
+                let t = tick as f32 * 0.04;
+                let runner = PlayerState {
+                    player_id: PlayerId(563),
+                    pos: [3.0 * t, -10.0, 30.0],
+                    vel: [3.0, 0.0, 0.0],
+                    flags: player_flags::SPRINTING,
+                    ped_model: 0x705E_61F2,
+                    ..PlayerState::default()
+                };
+                if !late {
+                    actors.push_actor(&runner, true, 0, tick);
+                }
+                let a = 0.2 * t;
+                for i in 0..CARS {
+                    let owner = PlayerId(501 + i as u16);
+                    let net_id = NetEntityId(1 + i as u32);
+                    let pos = [
+                        (i % 8) as f32 * 5.0 + 40.0 * a.sin(),
+                        (i / 8) as f32 * 5.0 + 40.0 * (1.0 - a.cos()),
+                        30.0,
+                    ];
+                    let vel = [8.0 * a.cos(), 8.0 * a.sin(), 0.0];
+                    let veh = VehicleState {
+                        net_id,
+                        owner,
+                        pos,
+                        vel,
+                        model: 0x1234,
+                        rot_quat: [0.0, 0.0, (a * 0.5).sin(), (a * 0.5).cos()],
+                        ang_vel: [0.0, 0.0, 0.2],
+                        steer_angle: 0.1,
+                        seat_occupants: vec![(0, owner)],
+                        ..VehicleState::default()
+                    };
+                    vehicles.push_vehicle(&veh, VehicleDelivery::Changed, 0);
+                    // Synthetic encoding control: keep the exact car stream and
+                    // motion, omit only the seated extension on the actor side.
+                    let mut actor = PlayerState {
+                        player_id: owner,
+                        pos,
+                        vel,
+                        heading: a,
+                        flags: player_flags::SPRINTING,
+                        ped_model: 0x705E_61F2,
+                        ..PlayerState::default()
+                    };
+                    if seated {
+                        actor.flags = player_flags::IN_VEHICLE;
+                        actor.veh_net_id = net_id;
+                        actor.veh_model = veh.model;
+                        actor.veh_heading = a;
+                        actor.veh_pos = pos;
+                        actor.seat_idx = 0;
+                    }
+                    actors.push_actor(&actor, true, 0, tick);
+                }
+                if late {
+                    actors.push_actor(&runner, true, 0, tick);
+                }
+                refill_client_egress_budget(c, cap, dt);
+                send_compact_vehicles_for_client(
+                    c,
+                    &vehicles,
+                    &actors,
+                    tick,
+                    cap,
+                    dt,
+                    &server.socket,
+                    &mut tx,
+                    &mut wire,
+                    &mut sent,
+                );
+                send_compact_snapshots_for_client(
+                    c,
+                    &actors,
+                    tick,
+                    tick * 40,
+                    cap,
+                    &server.socket,
+                    &mut tx,
+                    &mut wire,
+                    &mut candidates,
+                    &mut sent,
+                );
+                let (p, v) = servernet_drain(&rx, &mut peer);
+                if tick == WARM {
+                    start_bytes = c.egress_bytes_sent;
+                }
+                for (i, track) in people.iter_mut().enumerate() {
+                    let seen = p.contains(&(501 + i as u16));
+                    track.record(tick, seen);
+                    if let Some(car) = cars.get_mut(i) {
+                        let received = v.contains(&(1 + i as u32));
+                        car.record(tick, received);
+                        if tick > WARM && seen != received {
+                            unpaired += 1;
+                        }
+                    }
+                }
+            }
+            let bytes = c.egress_bytes_sent - start_bytes;
+            let summary = |tracks: &[Track]| {
+                (
+                    tracks.iter().map(|t| t.count).sum::<u32>(),
+                    tracks.iter().map(|t| t.min_hz).min().unwrap(),
+                    tracks.iter().map(|t| t.interval * 40).max().unwrap(),
+                    tracks.iter().map(|t| t.age * 40).max().unwrap(),
+                )
+            };
+            let a = summary(&people);
+            let v = summary(&cars);
+            let r = summary(&people[RUNNER..]);
+            eprintln!(
+                "seated={seated} late={late} bytes={bytes} unpaired={unpaired} \
+                 (total,min rolling Hz,max interval ms,max stale ms) actors={a:?} cars={v:?} runner={r:?}"
+            );
+            assert!(a.1 > 0 && v.1 > 0, "an entity went silent for a full second");
+            (r.0, a.0)
+        };
+
+        let (control, _) = run(false, true);
+        let (early, early_total) = run(true, false);
+        let (late, total) = run(true, true);
+        assert!(
+            control + 1 >= SAMPLE,
+            "unexpected unseated loss: {control}/{SAMPLE}"
+        );
+        // One update of rounding slack. A smaller Near record should get at
+        // least a fair share of admitted actor updates even at the last index.
+        assert!(
+            (late + 1) * ACTORS as u32 >= total && (early + 1) * ACTORS as u32 >= early_total,
+            "runner got {late}/{SAMPLE} vs mean {total}/{ACTORS}, early={early}, unseated={control}"
+        );
+    }
+
+    #[test]
     fn servernet_saturated_motion_budget_keeps_players_and_every_vehicle_moving() {
         // R10: 240 moving cars and 40 moving players all near one recipient at the default
         // 131,072 B/s cap. Before, cars stored first took the whole budget every tick: players
@@ -18457,6 +18891,7 @@ mod tests {
             (Vec::new(), Vec::new(), Vec::new(), 0u64);
         let c = server.clients.get_mut(&pid).unwrap();
         c.addr = "[::1]:9".parse().unwrap();
+        c.actor_cursor = 7;
         refill_client_egress_budget(c, 0, 0.04);
         send_compact_vehicles_for_client(
             c,
@@ -18491,6 +18926,7 @@ mod tests {
                 .is_some_and(|p| p.priority >= 1000.0 && p.last_sent == 0)
         );
         assert_eq!(c.egress_bytes_sent, 0);
+        assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
     }
 
     #[test]
@@ -18846,6 +19282,126 @@ mod tests {
         );
         assert_eq!(seen(144), Some(locked(144)), "destination override");
         assert_eq!(seen(143), Some(locked(143)), "newer global script change");
+    }
+
+    #[test]
+    fn servernet_full_global_door_table_never_broadcasts_rejected_script_writes() {
+        let mut server = review_server();
+        let (_, mut client) = review_connect(&mut server);
+        let cap = u32::try_from(server.world_state.door_usage().2).unwrap();
+        for door_hash in 1..=cap {
+            assert!(
+                server
+                    .world_state
+                    .set_door(DoorState {
+                        door_hash,
+                        locked: false,
+                        open_ratio: 1.,
+                    })
+                    .is_some()
+            );
+        }
+        let lock = |door_hash| ServerWorldOp::SetDoorState {
+            door_hash,
+            locked: true,
+            open_ratio: 0.,
+        };
+        server.process_server_world_ops(vec![lock(cap + 1), lock(cap)], Instant::now());
+        servernet_pump(&mut server, &mut [&mut client]);
+        assert!(server.world_state.door(cap).unwrap().locked);
+        assert_eq!(client.doors().get(&cap), server.world_state.door(cap));
+        assert!(server.world_state.door(cap + 1).is_none());
+        assert!(
+            !client.doors().contains_key(&(cap + 1)),
+            "client got an uncommitted global door"
+        );
+    }
+
+    #[test]
+    fn servernet_full_door_switch_keeps_players_and_delivers_latest_instance() {
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let (other, mut observer) = review_connect(&mut server);
+        assert!(server.set_player_routing_bucket(other, 7));
+        servernet_pump(&mut server, &mut [&mut client, &mut observer]);
+        assert!(!client.remote_players().contains_key(&other));
+        let cap = u32::try_from(server.world_state.door_usage().2).unwrap();
+        for door_hash in 1..=cap {
+            let open = DoorState {
+                door_hash,
+                locked: false,
+                open_ratio: 1.,
+            };
+            assert_eq!(
+                server
+                    .world_state
+                    .validate_and_set_door(open.clone(), None, true, 7),
+                Ok(Some(open))
+            );
+        }
+        // A reliable update is already pending when the script switches worlds.
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetDoorState {
+                door_hash: 1,
+                locked: true,
+                open_ratio: 0.,
+            }],
+            Instant::now(),
+        );
+        // Restore the bucket's distinct value for the same global door.
+        let open = DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 1.,
+        };
+        assert_eq!(
+            server
+                .world_state
+                .validate_and_set_door(open.clone(), None, true, 7),
+            Ok(Some(open))
+        );
+        assert!(server.set_player_routing_bucket(pid, 7));
+        let connection = server
+            .clients
+            .get(&pid)
+            .expect("a legal instance move dropped the viewer");
+        assert!(
+            connection.reliable.in_flight_count_lane(ReliableLane::Events) < 128,
+            "the move filled the event lane"
+        );
+        assert!(join_tail(&server, pid).len() <= cap as usize);
+        servernet_pump(&mut server, &mut [&mut client, &mut observer]);
+        assert!(client.remote_players().contains_key(&other));
+        assert!(observer.remote_players().contains_key(&pid));
+        assert!(client.doors().values().any(|d| d.open_ratio == 1.));
+        // Leave and re-enter before the tail drains, then leave for good.
+        for bucket in [0, 7, 0] {
+            assert!(server.set_player_routing_bucket(pid, bucket));
+            assert!(join_tail(&server, pid).len() <= cap as usize);
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            observer.poll();
+            if join_tail(&server, pid).is_empty()
+                && client.doors().len() == cap as usize
+                && client.doors().values().all(|d| d.open_ratio == 0.)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(join_tail(&server, pid).is_empty());
+        assert!(!client.remote_players().contains_key(&other));
+        assert!(!observer.remote_players().contains_key(&pid));
+        assert_eq!(client.doors().len(), cap as usize);
+        assert!(
+            client
+                .doors()
+                .values()
+                .all(|d| d.open_ratio == 0. && d.locked == (d.door_hash == 1))
+        );
     }
 
     #[test]
