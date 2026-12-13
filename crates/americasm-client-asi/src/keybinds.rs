@@ -59,6 +59,26 @@ impl KeybindRegistry {
             (ACTION_SCOREBOARD, "Hold Player Scoreboard", "Z"),
             (ACTION_CHAT, "Open In-Game Chat", "T"),
             (ACTION_PHOTO_MODE, "Toggle Photo Mode", "F6"),
+            (
+                crate::command_palette::ACTION_COMMAND_PALETTE,
+                "Open Command Palette",
+                crate::command_palette::DEFAULT_PALETTE_KEY,
+            ),
+            (
+                crate::notification_center::ACTION_NOTIFICATION_INBOX,
+                "Toggle Notification Inbox",
+                crate::notification_center::DEFAULT_NOTIFICATION_INBOX_KEY,
+            ),
+            (
+                crate::hud_layout::ACTION_HUD_EDITOR,
+                "Toggle HUD Layout Editor",
+                crate::hud_layout::DEFAULT_HUD_EDITOR_KEY,
+            ),
+            (
+                crate::streamer_mode::ACTION_STREAMER_MODE,
+                "Toggle Streamer Mode",
+                crate::streamer_mode::DEFAULT_STREAMER_MODE_KEY,
+            ),
         ];
         for (action, desc, key) in defaults {
             let _ = reg.register_key_mapping("core", action, desc, key);

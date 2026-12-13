@@ -870,16 +870,13 @@ pub fn load_or_init_block_secret_sqlite(conn: &mut Connection) -> Result<ServerB
     Ok(secret)
 }
 
-/// Atomically replaces all persisted SQLite rows for `blocker_identity`.
-pub fn save_blocker_records_sqlite(
-    conn: &mut Connection,
+/// Atomically replaces all persisted SQLite rows for `blocker_identity` inside an active
+/// SQLite transaction.
+pub fn save_blocker_records_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     blocker_identity: &PlayerIdentityId,
     records: &[ServerBlockRecord],
 ) -> Result<(), String> {
-    ensure_player_blocks_schema(conn)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| format!("begin player_blocks save tx: {e}"))?;
     tx.execute(
         "DELETE FROM player_blocks WHERE blocker_identity = ?1",
         params![blocker_identity.as_str()],
@@ -909,7 +906,20 @@ pub fn save_blocker_records_sqlite(
             .map_err(|e| format!("insert player_blocks row: {e}"))?;
         }
     }
+    Ok(())
+}
 
+/// Atomically replaces all persisted SQLite rows for `blocker_identity`.
+pub fn save_blocker_records_sqlite(
+    conn: &mut Connection,
+    blocker_identity: &PlayerIdentityId,
+    records: &[ServerBlockRecord],
+) -> Result<(), String> {
+    ensure_player_blocks_schema(conn)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("begin player_blocks save tx: {e}"))?;
+    save_blocker_records_in_tx(&tx, blocker_identity, records)?;
     tx.commit()
         .map_err(|e| format!("commit player_blocks save tx: {e}"))
 }

@@ -65,6 +65,10 @@ pub struct ScriptFlush {
     pub world_ops: Vec<ServerWorldOp>,
     pub deferral_actions: Vec<DeferralAction>,
     pub replicated_convars: Vec<(String, String)>,
+    pub instance_env_ops: Vec<americasm_scripting::instance_world_api::QueuedInstanceEnvOp>,
+    pub instance_var_ops: Vec<americasm_scripting::instance_world_api::QueuedInstanceVarOp>,
+    pub presentation_ops: Vec<americasm_scripting::PresentationScriptOp>,
+    pub unloaded_resources: Vec<String>,
     pub logs: Vec<(String, String)>,
 }
 
@@ -146,6 +150,8 @@ pub struct ResourceManager {
     signed_version_floor_path: Option<PathBuf>,
     /// Registry of optional typed network event schemas declared in `resource.toml` (`[events]`).
     typed_events: TypedEventRegistry,
+    /// Resources unloaded since the last `drain_flush()` (used to cancel F11 presentations).
+    unloaded_resources: Vec<String>,
 }
 
 impl ResourceManager {
@@ -165,7 +171,18 @@ impl ResourceManager {
             signed_version_floor: BTreeMap::new(),
             signed_version_floor_path: None,
             typed_events: TypedEventRegistry::new(),
+            unloaded_resources: Vec::new(),
         }
+    }
+
+    /// Updates the read-through F10 instance variable cache exposed to server scripts.
+    pub fn sync_instance_var(&self, bucket: u32, key: &str, value: Option<BagValue>) {
+        self.host.sync_instance_var(bucket, key, value);
+    }
+
+    /// Clears all cached F10 instance variables for `bucket`.
+    pub fn clear_instance_vars_bucket(&self, bucket: u32) {
+        self.host.clear_instance_vars_bucket(bucket);
     }
 
     /// Returns the runtime registry of declared typed network event schemas and validation metrics.
@@ -383,6 +400,9 @@ impl ResourceManager {
     fn unload_from_runtime(&mut self, name: &str) {
         self.typed_events.unregister_resource(name);
         self.js_runtime.unregister_external_typed_events(name);
+        if !self.unloaded_resources.iter().any(|r| r == name) {
+            self.unloaded_resources.push(name.to_owned());
+        }
         let kind = self
             .resource_runtimes
             .remove(name)
@@ -967,8 +987,16 @@ impl ResourceManager {
         if self.catalog.running().is_empty() {
             return Ok(false);
         }
-        self.runtime
-            .dispatch_command_checked(source, is_admin, command, args, raw, &self.host)
+        // M2-F06-01: tag synchronous outbound `cta:ui:chatMessage` emitted inside player commands
+        // with `source` so 2-arg third-party RP scripts cannot bypass personal text blocks.
+        let prev_origin = self
+            .host
+            .set_active_origin_player(source.is_valid().then_some(source));
+        let res = self
+            .runtime
+            .dispatch_command_checked(source, is_admin, command, args, raw, &self.host);
+        self.host.set_active_origin_player(prev_origin);
+        res
     }
 
     /// Dispatches a client->server NetEvent to all loaded VMs listening via `RegisterNetEvent`.
@@ -1017,13 +1045,25 @@ impl ResourceManager {
                     source: Some(sender_id),
                     args: vec![v.to_wire_envelope()],
                 };
-                self.dispatch_event_all_split(&lua_ev, &js_ev)
+                let prev_origin = self
+                    .host
+                    .set_active_origin_player(sender_id.is_valid().then_some(sender_id));
+                let res = self.dispatch_event_all_split(&lua_ev, &js_ev);
+                self.host.set_active_origin_player(prev_origin);
+                res
             }
-            Ok(None) => self.dispatch_event_all(&ScriptEvent {
-                name: name.to_owned(),
-                source: Some(sender_id),
-                args,
-            }),
+            Ok(None) => {
+                let prev_origin = self
+                    .host
+                    .set_active_origin_player(sender_id.is_valid().then_some(sender_id));
+                let res = self.dispatch_event_all(&ScriptEvent {
+                    name: name.to_owned(),
+                    source: Some(sender_id),
+                    args,
+                });
+                self.host.set_active_origin_player(prev_origin);
+                res
+            }
         }
     }
 
@@ -1275,6 +1315,10 @@ impl ResourceManager {
                 other => validated_outbound.push(other),
             }
         }
+        let instance_env_ops = self.host.drain_instance_env_ops();
+        let instance_var_ops = self.host.drain_instance_var_ops();
+        let presentation_ops = self.host.drain_presentation_ops();
+        let unloaded_resources = std::mem::take(&mut self.unloaded_resources);
         ScriptFlush {
             outbound_events: validated_outbound,
             dirty_state_bags,
@@ -1282,6 +1326,10 @@ impl ResourceManager {
             world_ops,
             deferral_actions,
             replicated_convars,
+            instance_env_ops,
+            instance_var_ops,
+            presentation_ops,
+            unloaded_resources,
             logs: all_logs,
         }
     }

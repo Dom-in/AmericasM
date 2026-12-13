@@ -248,6 +248,22 @@ enum DbCommand {
         principals: Vec<(String, String)>,
         rules: Vec<(String, String, bool)>,
     },
+    ReplacePlayerBlocks {
+        blocker_identity: americasm_proto::PlayerIdentityId,
+        records: Vec<crate::player_blocks::ServerBlockRecord>,
+    },
+    LoadPlayerBlocks {
+        server_pubkey: [u8; 32],
+        reply: mpsc::SyncSender<
+            Result<
+                (
+                    crate::player_blocks::ServerBlockRegistry,
+                    crate::player_blocks::ServerBlockLoadStats,
+                ),
+                String,
+            >,
+        >,
+    },
     Flush(mpsc::SyncSender<Result<(), String>>),
     Shutdown(mpsc::SyncSender<Result<(), String>>),
 }
@@ -367,6 +383,47 @@ impl ServerDbHandle {
         rules: Vec<(String, String, bool)>,
     ) {
         self.try_enqueue(DbCommand::ReplaceAce { principals, rules }, "ace");
+    }
+
+    /// Non-blocking off-tick enqueue replacing persisted F06 player block records for one blocker.
+    pub fn enqueue_replace_player_blocks(
+        &self,
+        blocker_identity: americasm_proto::PlayerIdentityId,
+        records: Vec<crate::player_blocks::ServerBlockRecord>,
+    ) {
+        self.try_enqueue(
+            DbCommand::ReplacePlayerBlocks {
+                blocker_identity,
+                records,
+            },
+            "player_blocks",
+        );
+    }
+
+    /// Loads or atomically initializes the F06 per-server block secret and persisted block rows.
+    pub fn load_player_blocks(
+        &self,
+        server_pubkey: &[u8; 32],
+    ) -> Result<
+        (
+            crate::player_blocks::ServerBlockRegistry,
+            crate::player_blocks::ServerBlockLoadStats,
+        ),
+        String,
+    > {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.tx.lock().expect("db tx lock");
+            guard
+                .send(DbCommand::LoadPlayerBlocks {
+                    server_pubkey: *server_pubkey,
+                    reply: reply_tx,
+                })
+                .map_err(|_| "SQLite WAL worker disconnected".to_owned())?;
+        }
+        reply_rx
+            .recv_timeout(FLUSH_DB_TIMEOUT)
+            .map_err(|e| format!("SQLite WAL load_player_blocks wait failed: {e}"))?
     }
 
     fn try_enqueue(&self, cmd: DbCommand, kind: &'static str) {
@@ -850,6 +907,7 @@ impl ServerDb {
             .map_err(|e| format!("failed to open SQLite DB {}: {e}", db_path.display()))?;
         configure_wal_pragmas(&conn)?;
         let schema_version = run_migrations(&mut conn)?;
+        crate::player_blocks::ensure_player_blocks_schema(&conn)?;
         if let Some(cfg) = &postgres {
             let report = crate::pg_mirror::startup_sync(&mut conn, cfg)
                 .map_err(|e| format!("PostgreSQL ({}:{}): {e}", cfg.host, cfg.port))?;
@@ -1028,6 +1086,28 @@ impl ServerDb {
         rules: Vec<(String, String, bool)>,
     ) {
         self.handle.enqueue_replace_ace(principals, rules);
+    }
+
+    pub fn enqueue_replace_player_blocks(
+        &self,
+        blocker_identity: americasm_proto::PlayerIdentityId,
+        records: Vec<crate::player_blocks::ServerBlockRecord>,
+    ) {
+        self.handle
+            .enqueue_replace_player_blocks(blocker_identity, records);
+    }
+
+    pub fn load_player_blocks(
+        &self,
+        server_pubkey: &[u8; 32],
+    ) -> Result<
+        (
+            crate::player_blocks::ServerBlockRegistry,
+            crate::player_blocks::ServerBlockLoadStats,
+        ),
+        String,
+    > {
+        self.handle.load_player_blocks(server_pubkey)
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -1444,6 +1524,7 @@ enum WriteKey {
     WorldVehicles,
     WorldProps,
     Ace,
+    PlayerBlocks(String),
 }
 
 fn write_key(cmd: &DbCommand) -> Option<WriteKey> {
@@ -1456,7 +1537,13 @@ fn write_key(cmd: &DbCommand) -> Option<WriteKey> {
         DbCommand::ReplaceWorldVehicles(_) => WriteKey::WorldVehicles,
         DbCommand::ReplaceWorldProps(_) => WriteKey::WorldProps,
         DbCommand::ReplaceAce { .. } => WriteKey::Ace,
-        DbCommand::TransferEconomy(_) | DbCommand::Flush(_) | DbCommand::Shutdown(_) => {
+        DbCommand::ReplacePlayerBlocks {
+            blocker_identity, ..
+        } => WriteKey::PlayerBlocks(blocker_identity.as_str().to_owned()),
+        DbCommand::TransferEconomy(_)
+        | DbCommand::LoadPlayerBlocks { .. }
+        | DbCommand::Flush(_)
+        | DbCommand::Shutdown(_) => {
             return None;
         }
     })
@@ -1699,7 +1786,8 @@ fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHan
             | DbCommand::ReplaceWorldVehicles(_)
             | DbCommand::ReplaceWorldProps(_)
             | DbCommand::History(_)
-            | DbCommand::ReplaceAce { .. } => {
+            | DbCommand::ReplaceAce { .. }
+            | DbCommand::ReplacePlayerBlocks { .. } => {
                 let mut batch = Vec::with_capacity(8);
                 batch.push(cmd);
                 while batch.len() < MAX_WRITE_BATCH {
@@ -1713,7 +1801,8 @@ fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHan
                             | DbCommand::ReplaceWorldVehicles(_)
                             | DbCommand::ReplaceWorldProps(_)
                             | DbCommand::History(_)
-                            | DbCommand::ReplaceAce { .. }),
+                            | DbCommand::ReplaceAce { .. }
+                            | DbCommand::ReplacePlayerBlocks { .. }),
                         ) => batch.push(next),
                         Ok(other) => {
                             deferred = Some(other);
@@ -1723,6 +1812,17 @@ fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHan
                     }
                 }
                 w.write(batch);
+            }
+            DbCommand::LoadPlayerBlocks {
+                server_pubkey,
+                reply,
+            } => {
+                w.retry();
+                let res = crate::player_blocks::ServerBlockRegistry::open_from_sqlite(
+                    &server_pubkey,
+                    &mut w.conn,
+                );
+                let _ = reply.send(res);
             }
             DbCommand::Flush(reply) => {
                 // A barrier tries kept writes right away instead of waiting for the backoff.
@@ -1997,7 +2097,11 @@ fn mirror_dirty_of(cmd: &DbCommand) -> Vec<crate::pg_mirror::Dirty> {
         DbCommand::ReplaceAce { .. } => {
             vec![Dirty::Table("ace_principals"), Dirty::Table("ace_rules")]
         }
-        DbCommand::History(_) | DbCommand::Flush(_) | DbCommand::Shutdown(_) => Vec::new(),
+        DbCommand::History(_)
+        | DbCommand::ReplacePlayerBlocks { .. }
+        | DbCommand::LoadPlayerBlocks { .. }
+        | DbCommand::Flush(_)
+        | DbCommand::Shutdown(_) => Vec::new(),
     }
 }
 
@@ -2028,6 +2132,12 @@ fn apply_write_batch(
             DbCommand::ReplaceWorldProps(props) => replace_world_props_in_tx(&tx, props, now)?,
             DbCommand::ReplaceAce { principals, rules } => {
                 replace_ace_in_tx(&tx, principals, rules, now)?;
+            }
+            DbCommand::ReplacePlayerBlocks {
+                blocker_identity,
+                records,
+            } => {
+                crate::player_blocks::save_blocker_records_in_tx(&tx, blocker_identity, records)?;
             }
             _ => {}
         }

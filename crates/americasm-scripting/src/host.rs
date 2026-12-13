@@ -713,6 +713,12 @@ struct HostState {
     nui_keep_input_updates: Vec<NuiFocusKeepInputUpdate>,
     state_bag_watchers: BTreeMap<u64, String>,
     current_resource_name: Option<String>,
+    active_origin_player: Option<PlayerId>,
+    instance_env_ops: crate::instance_world_api::InstanceEnvOpQueue,
+    instance_var_ops: crate::instance_world_api::InstanceVarOpQueue,
+    instance_vars: BTreeMap<(u32, String), BagValue>,
+    presentation_bridge: Arc<crate::presentation_api::QueuedPresentationBridge>,
+    player_block_query: Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>>,
 }
 
 /// Thread-safe, pure-Rust [`ScriptHostApi`] implementation used by `americasm-server`,
@@ -783,6 +789,14 @@ impl InMemoryHostApi {
                 nui_keep_input_updates: Vec::new(),
                 state_bag_watchers: BTreeMap::new(),
                 current_resource_name: None,
+                active_origin_player: None,
+                instance_env_ops: crate::instance_world_api::InstanceEnvOpQueue::new(),
+                instance_var_ops: crate::instance_world_api::InstanceVarOpQueue::new(),
+                instance_vars: BTreeMap::new(),
+                presentation_bridge: Arc::new(
+                    crate::presentation_api::QueuedPresentationBridge::new(),
+                ),
+                player_block_query: None,
             }),
         }
     }
@@ -927,6 +941,76 @@ impl InMemoryHostApi {
             .lock()
             .expect("host lock")
             .persistent_task_bridge = bridge;
+    }
+
+    /// Sets the active originating player for synchronous chat attribution (`M2-F06-01`),
+    /// returning the previous value so callers can restore nested contexts cleanly.
+    pub fn set_active_origin_player(&self, origin: Option<PlayerId>) -> Option<PlayerId> {
+        let mut inner = self.inner.lock().expect("host lock");
+        std::mem::replace(&mut inner.active_origin_player, origin)
+    }
+
+    /// Drains queued F09 instance environment mutations emitted by scripts during the tick.
+    pub fn drain_instance_env_ops(&self) -> Vec<crate::instance_world_api::QueuedInstanceEnvOp> {
+        let mut out = Vec::new();
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_env_ops
+            .drain_into(&mut out);
+        out
+    }
+
+    /// Drains queued F10 instance variable mutations emitted by scripts during the tick.
+    pub fn drain_instance_var_ops(&self) -> Vec<crate::instance_world_api::QueuedInstanceVarOp> {
+        let mut out = Vec::new();
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_var_ops
+            .drain_into(&mut out);
+        out
+    }
+
+    /// Updates the read-through F10 instance variable cache visible to `GetInstanceVar`.
+    pub fn sync_instance_var(&self, bucket: u32, key: &str, value: Option<BagValue>) {
+        let mut inner = self.inner.lock().expect("host lock");
+        match value {
+            Some(v) if !matches!(v, BagValue::Null) => {
+                inner.instance_vars.insert((bucket, key.to_owned()), v);
+            }
+            _ => {
+                inner.instance_vars.remove(&(bucket, key.to_owned()));
+            }
+        }
+    }
+
+    /// Clears all cached F10 instance variables for `bucket`.
+    pub fn clear_instance_vars_bucket(&self, bucket: u32) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_vars
+            .retain(|(b, _), _| *b != bucket);
+    }
+
+    /// Drains queued F11 presentation script operations for `PresentationScheduler`.
+    pub fn drain_presentation_ops(&self) -> Vec<crate::presentation_api::PresentationScriptOp> {
+        let bridge = self
+            .inner
+            .lock()
+            .expect("host lock")
+            .presentation_bridge
+            .clone();
+        bridge.drain_ops()
+    }
+
+    /// Attaches (or clears) a read-only F06 [`PlayerBlockQueryBridge`].
+    pub fn set_player_block_query(
+        &self,
+        bridge: Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>>,
+    ) {
+        self.inner.lock().expect("host lock").player_block_query = bridge;
     }
 
     /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`] when `None`).
@@ -1272,19 +1356,21 @@ impl ScriptHostApi for InMemoryHostApi {
         resource: &str,
         name: &str,
         target: EventTarget,
-        args: Vec<ScriptValue>,
+        mut args: Vec<ScriptValue>,
     ) -> Result<(), ScriptError> {
+        let mut inner = self.inner.lock().expect("host lock");
+        crate::player_blocks_api::ensure_chat_message_sender_arg(
+            name,
+            &mut args,
+            inner.active_origin_player,
+        );
         let _ = validate_script_args(&args)?;
-        self.inner
-            .lock()
-            .expect("host lock")
-            .outbound_events
-            .push(OutboundEvent::Client {
-                resource: resource.to_owned(),
-                name: name.to_owned(),
-                target,
-                args,
-            });
+        inner.outbound_events.push(OutboundEvent::Client {
+            resource: resource.to_owned(),
+            name: name.to_owned(),
+            target,
+            args,
+        });
         Ok(())
     }
 
@@ -2381,6 +2467,90 @@ impl ScriptHostApi for InMemoryHostApi {
             .clone()
     }
 
+    fn push_instance_env_op(
+        &self,
+        resource: &str,
+        op: crate::instance_world_api::InstanceEnvOp,
+    ) -> Result<bool, ScriptError> {
+        let mut inner = self.inner.lock().expect("host lock");
+        let (api_version, caps) = inner
+            .resource_capabilities
+            .get(resource)
+            .cloned()
+            .unwrap_or((1, CapabilitiesManifest::default()));
+        let policy = inner.capability_policy.clone();
+        let res_arc: Arc<str> = Arc::from(resource);
+        inner
+            .instance_env_ops
+            .push_checked(&policy, &res_arc, api_version, &caps, op)
+    }
+
+    fn push_instance_var_op(
+        &self,
+        resource: &str,
+        op: crate::instance_world_api::InstanceVarOp,
+    ) -> Result<bool, ScriptError> {
+        let mut inner = self.inner.lock().expect("host lock");
+        let (api_version, caps) = inner
+            .resource_capabilities
+            .get(resource)
+            .cloned()
+            .unwrap_or((1, CapabilitiesManifest::default()));
+        let policy = inner.capability_policy.clone();
+        let res_arc: Arc<str> = Arc::from(resource);
+        let pushed =
+            inner
+                .instance_var_ops
+                .push_checked(&policy, &res_arc, api_version, &caps, op.clone())?;
+        if pushed {
+            match op {
+                crate::instance_world_api::InstanceVarOp::Set { bucket, key, value } => {
+                    if matches!(value, BagValue::Null) {
+                        inner.instance_vars.remove(&(bucket, key));
+                    } else {
+                        inner.instance_vars.insert((bucket, key), value);
+                    }
+                }
+                crate::instance_world_api::InstanceVarOp::Remove { bucket, key } => {
+                    inner.instance_vars.remove(&(bucket, key));
+                }
+                crate::instance_world_api::InstanceVarOp::ClearBucket { bucket } => {
+                    inner.instance_vars.retain(|(b, _), _| *b != bucket);
+                }
+            }
+        }
+        Ok(pushed)
+    }
+
+    fn get_instance_var(&self, bucket: u32, key: &str) -> Option<BagValue> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .instance_vars
+            .get(&(bucket, key.to_owned()))
+            .cloned()
+    }
+
+    fn presentation_bridge(&self) -> Option<Arc<dyn crate::presentation_api::PresentationBridge>> {
+        Some(
+            self.inner
+                .lock()
+                .expect("host lock")
+                .presentation_bridge
+                .clone(),
+        )
+    }
+
+    fn player_block_query(
+        &self,
+    ) -> Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .player_block_query
+            .clone()
+    }
+
     fn push_deferral_action(&self, action: DeferralAction) {
         let mut st = self.inner.lock().expect("host lock");
         if st.deferral_actions.len() < 512 {
@@ -2852,6 +3022,8 @@ impl ScriptHostApi for InMemoryHostApi {
         st.server_callbacks.retain(|_, owner| owner != resource);
         st.nui_callbacks.retain(|_, owner| owner != resource);
         st.state_bag_watchers.retain(|_, owner| owner != resource);
+        st.instance_env_ops.purge_resource(resource);
+        st.instance_var_ops.purge_resource(resource);
         st.kvp_find_handles.clear_resource(resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);

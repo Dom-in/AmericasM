@@ -1243,7 +1243,7 @@ fn is_explicitly_denied_in_ace(ace: &AceEngine, identity: &str, norm_obj: &str) 
         return true;
     };
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (child, parent) in ace.persistent_principals() {
+    for (child, parent, _) in ace.all_principals_with_origin() {
         adj.entry(child).or_default().push(parent);
     }
 
@@ -1279,9 +1279,9 @@ fn is_explicitly_denied_in_ace(ace: &AceEngine, identity: &str, norm_obj: &str) 
         }
     }
 
-    ace.persistent_rules()
+    ace.all_rules_with_origin()
         .into_iter()
-        .any(|(principal, pattern, allow)| {
+        .any(|(principal, pattern, allow, _)| {
             !allow && visited.contains(&principal) && ace_object_matches(&pattern, norm_obj)
         })
 }

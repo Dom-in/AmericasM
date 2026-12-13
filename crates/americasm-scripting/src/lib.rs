@@ -725,6 +725,39 @@ pub trait ScriptHostApi: Send + Sync {
         None
     }
 
+    /// Queues a capability-checked per-instance environment mutation (F09).
+    fn push_instance_env_op(
+        &self,
+        _resource: &str,
+        _op: instance_world_api::InstanceEnvOp,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Queues a capability-checked per-instance variable mutation (F10).
+    fn push_instance_var_op(
+        &self,
+        _resource: &str,
+        _op: instance_world_api::InstanceVarOp,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Reads a cached per-instance variable `(bucket, key)` (F10).
+    fn get_instance_var(&self, _bucket: u32, _key: &str) -> Option<BagValue> {
+        None
+    }
+
+    /// Optional host-supplied F11 synchronized presentation scheduler bridge.
+    fn presentation_bridge(&self) -> Option<Arc<dyn PresentationBridge>> {
+        None
+    }
+
+    /// Optional host-supplied read-only F06 player-blocking query bridge.
+    fn player_block_query(&self) -> Option<Arc<dyn PlayerBlockQueryBridge>> {
+        None
+    }
+
     /// Schedules a named restart-safe persistent task strictly owned by `resource` (F13).
     fn schedule_persistent_task(
         &self,
