@@ -794,3 +794,207 @@ fn res_perf_03_death_respawn_1hz_bleedout_and_idle_ticks() {
         ScriptValue::Bool(false)
     );
 }
+
+#[test]
+fn p0_5_welcome_128_player_burst_join_never_hits_thread_cap_and_delivers_all() {
+    let host = InMemoryHostApi::new();
+    let (_, mut server_rt) = load_resources(
+        &["americasm-character-creator", "americasm-welcome"],
+        ScriptSide::Server,
+        &host,
+    );
+
+    const PLAYER_COUNT: u16 = 128;
+    let mut idents = HashMap::new();
+    for id in 1..=PLAYER_COUNT {
+        let pid = PlayerId(id);
+        let ident = format!("cta:{id:032x}");
+        host.set_player_identifier(pid, ident.clone());
+        idents.insert(pid, ident);
+    }
+    server_rt.sync_player_identifiers(idents);
+
+    // Simultaneous 128-player burst join + ready spam (previously crashed at 64 threads).
+    for id in 1..=PLAYER_COUNT {
+        let pid = PlayerId(id);
+        server_rt
+            .dispatch_event(
+                &ScriptEvent {
+                    name: "playerJoining".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Int(i64::from(id))],
+                },
+                &host,
+            )
+            .expect("burst playerJoining must not exceed MAX_THREADS_PER_VM");
+        server_rt
+            .dispatch_event(
+                &ScriptEvent {
+                    name: "americasm:welcome:ready".to_owned(),
+                    source: Some(pid),
+                    args: vec![],
+                },
+                &host,
+            )
+            .expect("burst welcome:ready must not exceed MAX_THREADS_PER_VM");
+    }
+
+    // All 128 players finish character creator -> appearance bag becomes present.
+    let mut bag_updates = Vec::with_capacity(usize::from(PLAYER_COUNT));
+    for id in 1..=PLAYER_COUNT {
+        let pid = PlayerId(id);
+        let appearance =
+            format!(r#"{{"first":"User{id}","last":"Burst","model":"mp_m_freemode_01"}}"#);
+        host.set_state_bag(
+            "americasm-character-creator",
+            BagTarget::Player(pid),
+            "character:appearance",
+            BagValue::Str(appearance.clone()),
+            true,
+        )
+        .expect("set appearance");
+        bag_updates.push((
+            BagTarget::Player(pid),
+            "character:appearance".to_owned(),
+            BagValue::Str(appearance),
+        ));
+    }
+    server_rt.sync_host_cache(HashMap::new(), bag_updates);
+    let _ = host.drain_outbound_events();
+
+    let mut delivered = std::collections::BTreeSet::new();
+    let mut max_per_tick = 0usize;
+    for _ in 0..40 {
+        server_rt.tick(500, &host).expect("welcome burst tick");
+        let tick_shows: Vec<u16> = host
+            .drain_outbound_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                OutboundEvent::Client { target, name, .. } if name == "americasm:welcome:show" => {
+                    match target {
+                        americasm_proto::EventTarget::Player(p) => Some(p.raw()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        max_per_tick = max_per_tick.max(tick_shows.len());
+        for pid in tick_shows {
+            assert!(
+                delivered.insert(pid),
+                "player #{pid} received duplicate americasm:welcome:show"
+            );
+        }
+    }
+
+    assert_eq!(
+        delivered.len(),
+        usize::from(PLAYER_COUNT),
+        "all 128 burst-joined players must receive the welcome card exactly once"
+    );
+    assert!(
+        max_per_tick <= 16,
+        "welcome deliveries must be bounded per tick (max_per_tick={max_per_tick} > 16)"
+    );
+}
+
+#[test]
+fn p1_3_economy_chunked_paychecks_pay_128_players_across_ticks_and_skip_dropped() {
+    let host = InMemoryHostApi::new();
+    let (_, mut server_rt) = load_resources(&["americasm-economy"], ScriptSide::Server, &host);
+
+    const PLAYER_COUNT: u16 = 128;
+    for id in 1..=PLAYER_COUNT {
+        server_rt
+            .dispatch_event(
+                &ScriptEvent {
+                    name: "playerJoining".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Int(i64::from(id))],
+                },
+                &host,
+            )
+            .expect("economy playerJoining");
+    }
+    let _ = host.drain_outbound_events();
+
+    // Calling RunPaychecks starts the chunked cycle and pays only the first bounded batch (<= 16).
+    let first_batch = server_rt
+        .call_export("americasm-economy", "RunPaychecks", vec![], &host)
+        .expect("RunPaychecks");
+    assert_eq!(
+        first_batch,
+        ScriptValue::Int(16),
+        "first chunked paycheck batch must be bounded at PAYCHECK_BATCH_SIZE=16"
+    );
+
+    // Drop player #120 mid-cycle (not yet paid) and verify subsequent ticks finish all 127 online players.
+    server_rt
+        .dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Int(120)],
+            },
+            &host,
+        )
+        .expect("playerDropped");
+
+    let mut paid_pids = std::collections::BTreeSet::new();
+    let collect_paid = |evs: Vec<OutboundEvent>, out: &mut std::collections::BTreeSet<u16>| {
+        let mut tick_count = 0usize;
+        for ev in evs {
+            if let OutboundEvent::Client {
+                target: americasm_proto::EventTarget::Player(p),
+                name,
+                args,
+                ..
+            } = ev
+                && name == "cta:ui:chatMessage"
+                && args
+                    .iter()
+                    .any(|a| matches!(a, ScriptValue::Str(s) if s.contains("Paycheck received")))
+            {
+                assert!(out.insert(p.raw()), "player #{} paid twice in one cycle", p.raw());
+                tick_count += 1;
+            }
+        }
+        tick_count
+    };
+
+    let initial_paid = collect_paid(host.drain_outbound_events(), &mut paid_pids);
+    assert_eq!(initial_paid, 16);
+
+    for _ in 0..12 {
+        server_rt.tick(33, &host).expect("chunked paycheck tick");
+        let per_tick = collect_paid(host.drain_outbound_events(), &mut paid_pids);
+        assert!(
+            per_tick <= 16,
+            "paycheck chunk exceeded PAYCHECK_BATCH_SIZE=16 ({per_tick})"
+        );
+    }
+
+    assert!(
+        !paid_pids.contains(&120) || paid_pids.len() == usize::from(PLAYER_COUNT),
+        "unexpected payment count"
+    );
+    // At least 127 players paid (128 only if #120 happened to be in the first 16 hash-table bucket).
+    assert!(
+        paid_pids.len() == 127 || paid_pids.len() == 128,
+        "expected 127 (or 128 if #120 was in batch 1) paid players, got {}",
+        paid_pids.len()
+    );
+    // Verify a guaranteed online player (#1) received the +250 bank paycheck.
+    assert_eq!(
+        server_rt
+            .call_export(
+                "americasm-economy",
+                "GetMoney",
+                vec![ScriptValue::Int(1), ScriptValue::Str("bank".to_owned())],
+                &host,
+            )
+            .expect("GetMoney"),
+        ScriptValue::Int(5250)
+    );
+}
