@@ -8,8 +8,10 @@
 //!   each part: `setup` (swapchain, device, queue and compositor checks), `ui` (overlay state
 //!   lock held: dirty check and raster), `copy` (changed pixels into the upload buffer), `gpu`
 //!   (recording, submitting and signalling the overlay commands). `busy_skips` counts frames that
-//!   drew no overlay because the GPU still used the resources the frame needed, `lock_misses`
-//!   frames that drew no overlay because another thread held the overlay state.
+//!   drew no overlay because the GPU still used the resources the frame needed, `upload_defers`
+//!   frames that blended the previous overlay pixels because the next upload buffer was still in
+//!   use (the change shows a frame later), `lock_misses` frames that drew no overlay because
+//!   another thread held the overlay state.
 //! - `overlay`: how often the overlay was re-rasterized and uploaded, how many bytes went to the
 //!   GPU, how many pixels were blended, and how many frames needed no GPU work at all.
 //! - `tick`: time our hook after the game's script update adds to the main thread, with its two
@@ -33,6 +35,7 @@ struct RenderThreadStats {
     part_copy: FrameTimeStats,
     part_gpu: FrameTimeStats,
     busy_skips: u32,
+    upload_defers: u32,
     lock_misses: u32,
     last_present: Option<Instant>,
     renders: u32,
@@ -117,6 +120,11 @@ pub fn record_busy_skip() {
     with_render(|s| s.busy_skips = s.busy_skips.saturating_add(1));
 }
 
+/// The next upload buffer was still in use: this frame blended the previous overlay pixels.
+pub fn record_upload_deferred() {
+    with_render(|s| s.upload_defers = s.upload_defers.saturating_add(1));
+}
+
 /// Another thread held the overlay state, so this frame drew no overlay.
 pub fn record_state_lock_miss() {
     with_render(|s| s.lock_misses = s.lock_misses.saturating_add(1));
@@ -190,15 +198,17 @@ pub fn take_report_line() -> String {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let parts = format!(
-            "present_parts {} {} {} {} busy_skips={} lock_misses={}",
+            "present_parts {} {} {} {} busy_skips={} upload_defers={} lock_misses={}",
             fmt_short("setup", &s.part_setup.take_percentiles()),
             fmt_short("ui", &s.part_ui.take_percentiles()),
             fmt_short("copy", &s.part_copy.take_percentiles()),
             fmt_short("gpu", &s.part_gpu.take_percentiles()),
             s.busy_skips,
+            s.upload_defers,
             s.lock_misses,
         );
         s.busy_skips = 0;
+        s.upload_defers = 0;
         s.lock_misses = 0;
         let out = (
             s.frame.take_percentiles(),
@@ -272,6 +282,7 @@ mod tests {
         record_present_part(PresentPart::Copy, Duration::from_micros(200));
         record_present_part(PresentPart::Gpu, Duration::from_micros(50));
         record_busy_skip();
+        record_upload_deferred();
         record_state_lock_miss();
         record_tick(Duration::from_micros(900));
         record_lua(Duration::from_micros(200));
@@ -285,7 +296,7 @@ mod tests {
             "blends=1 blend_mpx_avg=0.25",
             "idle_frames=1",
             "present_parts setup=0.10/0.10/0.10(1) ui=0.70/0.70/0.70(1)",
-            "copy=0.20/0.20/0.20(1) gpu=0.05/0.05/0.05(1) busy_skips=1 lock_misses=1",
+            "copy=0.20/0.20/0.20(1) gpu=0.05/0.05/0.05(1) busy_skips=1 upload_defers=1 lock_misses=1",
             "tick_ms p50=0.90",
             "lua_ms p50=0.20",
             "wsync_ms p50=0.10",
@@ -296,6 +307,9 @@ mod tests {
         assert!(next.contains("overlay renders=0"), "{next}");
         assert!(next.contains("idle_frames=0"), "{next}");
         assert!(next.contains("ui=0.00/0.00/0.00(0)"), "{next}");
-        assert!(next.contains("busy_skips=0 lock_misses=0"), "{next}");
+        assert!(
+            next.contains("busy_skips=0 upload_defers=0 lock_misses=0"),
+            "{next}"
+        );
     }
 }
