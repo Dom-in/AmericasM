@@ -409,7 +409,7 @@ if WasEventCanceled() then return end
 
 ### `ShowNotification(text: string) -> nil` (`client`)
 
-Displays a transparent toast notification above the minimap (bounded to 256 UTF-8 bytes with auto-fade TTL).
+Shows a line in the game's own notification feed (the ticker), as an info `Notify` does. Falls back to an overlay toast above the minimap when the feed is not available or AMERICASM_NATIVE_NOTIFY=0. Control characters are dropped and the text is cut to 180 characters (and 200 UTF-8 bytes on the game's feed).
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -421,7 +421,7 @@ ShowNotification('Welcome to Harbor City!')
 
 ### `ShowHelpText(text: string) -> nil` (`client`)
 
-Displays a compact contextual help prompt on the HUD (bounded to 256 UTF-8 bytes).
+Shows the text in the game's own hint box for about 3 seconds. Calling it again with the same text while it shows does not post it again, so it can be called every tick. Falls back to the overlay's help prompt when the hint box is not available or AMERICASM_NATIVE_NOTIFY=0. Cut to 160 characters.
 
 | Parameter | Type | Description |
 |---|---|---|

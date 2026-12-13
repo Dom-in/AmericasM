@@ -1557,6 +1557,73 @@ impl ResolvedSettingsTabs {
     ];
 }
 
+/// The game's feed ticker and hint box, posted the way their natives post them
+/// ([`crate::native_notify`]). All or nothing: the feature stays off when any pattern is missing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedNativeNotify {
+    /// The ticker native's handler (`0xDEC439A6D9502CAB`).
+    pub ticker_native: usize,
+    /// The hint native's handler (`0x808D0C83BECE7ACE`).
+    pub hint_native: usize,
+    /// The lock the HUD natives hold while they run, and its take and release.
+    pub feed_lock: usize,
+    pub feed_lock_enter: usize,
+    pub feed_lock_leave: usize,
+    /// The ticker post and the hint post the natives reach (checked at install).
+    pub ticker_post: usize,
+    pub hint_post: usize,
+    /// `get() -> feed manager`.
+    pub feed_manager_get: usize,
+    /// `alloc(size) -> ptr` (16-byte aligned).
+    pub ui_alloc: usize,
+    /// `ctor(msg, &fields, type_info) -> msg`.
+    pub ticker_ctor: usize,
+    pub hint_ctor: usize,
+    /// `post(manager, message_type, msg) -> id` (0 and the message freed when refused).
+    pub feed_post: usize,
+    /// `set(field, const char*)`.
+    pub string_set: usize,
+}
+
+impl ResolvedNativeNotify {
+    /// The feed's addresses, or `None` when any pattern is missing.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |name: &str| map.get(name).copied();
+        Some(Self {
+            ticker_native: get("native_notify_ticker_native")?,
+            hint_native: get("native_notify_hint_native")?,
+            feed_lock: get("native_notify_feed_lock")?,
+            feed_lock_enter: get("native_notify_feed_lock_enter")?,
+            feed_lock_leave: get("native_notify_feed_lock_leave")?,
+            ticker_post: get("native_notify_ticker_post")?,
+            hint_post: get("native_notify_hint_post")?,
+            feed_manager_get: get("native_notify_feed_manager_get")?,
+            ui_alloc: get("native_notify_ui_alloc")?,
+            ticker_ctor: get("native_notify_ticker_ctor")?,
+            hint_ctor: get("native_notify_hint_ctor")?,
+            feed_post: get("native_notify_feed_post")?,
+            string_set: get("native_notify_string_set")?,
+        })
+    }
+
+    /// The pattern names, for a log line naming what is missing.
+    pub const NAMES: [&'static str; 13] = [
+        "native_notify_ticker_native",
+        "native_notify_hint_native",
+        "native_notify_feed_lock",
+        "native_notify_feed_lock_enter",
+        "native_notify_feed_lock_leave",
+        "native_notify_ticker_post",
+        "native_notify_hint_post",
+        "native_notify_feed_manager_get",
+        "native_notify_ui_alloc",
+        "native_notify_ticker_ctor",
+        "native_notify_hint_ctor",
+        "native_notify_feed_post",
+        "native_notify_string_set",
+    ];
+}
+
 /// Custom content entry points: the `fiDevice` mount layer and the loose-file streaming
 /// registrar (resource `stream/` folders). All optional; the feature stays off when any is missing.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1630,6 +1697,7 @@ pub struct DiscoveredTitle {
     pub stability_hooks: ResolvedStabilityHooks,
     pub stream_content: ResolvedStreamContent,
     pub settings_tabs: Option<ResolvedSettingsTabs>,
+    pub native_notify: Option<ResolvedNativeNotify>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2066,6 +2134,15 @@ pub unsafe fn validate_mapped_candidate(
             .collect();
         crate::diag_log::log("settings_tabs_unresolved", &missing.join(","));
     }
+    let native_notify = ResolvedNativeNotify::from_symbol_map(&toml_map);
+    if native_notify.is_none() {
+        let missing: Vec<&str> = ResolvedNativeNotify::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !toml_map.contains_key(*n))
+            .collect();
+        crate::diag_log::log("native_notify_unresolved", &missing.join(","));
+    }
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -2080,6 +2157,7 @@ pub unsafe fn validate_mapped_candidate(
         stability_hooks,
         stream_content,
         settings_tabs,
+        native_notify,
     })
 }
 
