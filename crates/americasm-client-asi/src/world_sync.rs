@@ -5608,7 +5608,7 @@ impl StandaloneWorldSync {
                             local_interaction.is_entering_or_contending(veh_ptr, av.ped_ptr),
                             now,
                         );
-                    if self.seat_fence.seat_try_due(&t, now) {
+                    if !defer && self.seat_fence.seat_try_due(&t, now) {
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
                         let blocked = t.blocked_or_deferred(before, local_seat, &self.vehicles, defer);
                         let mut driver = self
