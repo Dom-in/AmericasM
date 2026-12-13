@@ -847,6 +847,9 @@ pub struct GameLaunchSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub log_file: PathBuf,
+    /// Prefix of the host's own environment variables (`LARP`, `VICTORY`, ...): the one
+    /// [`is_inherited_env_to_strip`] drops from the shell's environment besides `LARP_*`.
+    pub env_prefix: String,
 }
 
 /// Set by a host build that runs its own multiplayer (the old CTA build of larp): AmericasM then
@@ -854,10 +857,16 @@ pub struct GameLaunchSpec {
 pub const HOST_UI_ACTIVE_ENV: &str = "CTA_MP_HOST_UI_ACTIVE";
 
 /// Whether an inherited environment variable is dropped before a multiplayer launch: the shell's
-/// `LARP_*` settings (singleplayer settings never leak into multiplayer) and
-/// [`HOST_UI_ACTIVE_ENV`], which would leave the game with no multiplayer at all.
-pub fn is_inherited_env_to_strip(name: &str) -> bool {
-    name.to_ascii_uppercase().starts_with("LARP_") || name.eq_ignore_ascii_case(HOST_UI_ACTIVE_ENV)
+/// `LARP_*` settings and the host's own `<env_prefix>_*` settings (singleplayer settings never
+/// leak into multiplayer, whatever the host calls its variables) and [`HOST_UI_ACTIVE_ENV`],
+/// which would leave the game with no multiplayer at all.
+pub fn is_inherited_env_to_strip(name: &str, env_prefix: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let host_prefix =
+        (!env_prefix.is_empty()).then(|| format!("{}_", env_prefix.to_ascii_uppercase()));
+    upper.starts_with("LARP_")
+        || host_prefix.is_some_and(|p| upper.starts_with(&p))
+        || name.eq_ignore_ascii_case(HOST_UI_ACTIVE_ENV)
 }
 
 /// Builds the exact command line and isolated MP environment for launching AmericasM standalone
@@ -1008,6 +1017,7 @@ fn build_game_launch_spec_for_console(
         args,
         env,
         log_file,
+        env_prefix: host.env_prefix.clone(),
     })
 }
 

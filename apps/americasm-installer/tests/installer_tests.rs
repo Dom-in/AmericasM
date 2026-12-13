@@ -1812,7 +1812,10 @@ fn own_launchers_never_pass_on_the_host_ui_flag() {
         "LARP_MP",
         "larp_data_dir",
     ] {
-        assert!(is_inherited_env_to_strip(name), "{name} must be dropped");
+        assert!(
+            is_inherited_env_to_strip(name, "LARP"),
+            "{name} must be dropped"
+        );
     }
     for name in [
         "AMERICASM_MP",
@@ -1821,8 +1824,25 @@ fn own_launchers_never_pass_on_the_host_ui_flag() {
         "CTA_MP_HOST_UI",
         "XLARP_MP",
     ] {
-        assert!(!is_inherited_env_to_strip(name), "{name} must be kept");
+        assert!(
+            !is_inherited_env_to_strip(name, "LARP"),
+            "{name} must be kept"
+        );
     }
+    // A host with its own prefix loses its own settings too, and only its own.
+    for name in ["VICTORY_DATA_DIR", "victory_dlss_path", "LARP_MP"] {
+        assert!(
+            is_inherited_env_to_strip(name, "VICTORY"),
+            "{name} must be dropped"
+        );
+    }
+    for name in ["VICTORY_DATA_DIR", "XVICTORY_MP", "VICTORYX"] {
+        assert!(
+            !is_inherited_env_to_strip(name, "LARP"),
+            "{name} must be kept for another host"
+        );
+    }
+    assert!(!is_inherited_env_to_strip("PATH", ""));
 
     let root = fresh_temp_dir("host-ui-flag");
     fs::create_dir_all(root.join("bin")).unwrap();
