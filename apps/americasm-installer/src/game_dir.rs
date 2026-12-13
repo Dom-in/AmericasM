@@ -115,8 +115,8 @@ pub fn inspect_game_dir_file(install_dir: &Path) -> GameDirFile {
 ///
 /// Walks the text once down to the `gameDir` key of the top-level `paths` object. Strings are
 /// stepped over without decoding (an escape this code does not know, in a value it does not
-/// need, must not stop the walk); only the `gameDir` value is decoded, with the manifest
-/// parser's [`crate::parse_json_string`]. Anything that is not that shape, or nests deeper than
+/// need, must not stop the walk); only the `gameDir` value is decoded, including Unicode
+/// escapes. Anything that is not that shape, or nests deeper than
 /// [`MAX_JSON_DEPTH`], gives `None`.
 pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
     let b = json.as_bytes();
@@ -529,6 +529,22 @@ mod tests {
         // Without any config the variable is used.
         let bare = plain(&root, "bare");
         assert_eq!(found(&bare, None, None, &env, None), Some(env_game));
+    }
+
+    #[test]
+    fn escaped_vodka_folder_beats_a_stale_environment_path() {
+        let root = temp_dir("escaped");
+        let install = plain(&root, "vodka");
+        let chosen = game(&root, "Café 🎮");
+        let other = game(&root, "old");
+        let json = config(&chosen).replace("é 🎮", r"\u00e9 \uD83C\uDFAE");
+        fs::write(install.join(VODKA_CONFIG_FILENAME), json).unwrap();
+        let env = env_of(&[("LARP_GAME_DIR", &other)]);
+        assert_eq!(found(&install, None, None, &env, None), Some(chosen));
+        for invalid in [r"\uD83C", r"\uDFAE", r"\uD83C\u0041", r"\u00xz"] {
+            let bad = config(&other).replace("old", invalid);
+            assert_eq!(parse_vodka_game_dir(&bad), None);
+        }
     }
 
     #[test]
