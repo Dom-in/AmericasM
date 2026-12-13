@@ -11,7 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use americasm_nui::security::{audit_nui_asset_csp_for, is_first_party_resource};
-use americasm_resources::{ResourceBundle, ResourceManifest, resolve_start_order};
+use americasm_resources::{
+    ConflictDetectorConfig, ConflictReport, ConflictSeverity, ResourceBundle, ResourceManifest,
+    detect_conflicts_in_dirs, resolve_start_order,
+};
 use mlua::{ChunkMode, Lua};
 
 /// Outcome of validating a resource directory or resources collection.
@@ -23,6 +26,8 @@ pub struct ValidationReport {
     pub errors: Vec<String>,
     /// Problems that do not fail validation (design rules on third-party resources).
     pub warnings: Vec<String>,
+    /// Detailed static & manifest conflict analysis across the validated resource set.
+    pub conflict_report: ConflictReport,
 }
 
 impl ValidationReport {
@@ -287,6 +292,42 @@ pub fn validate_path(
             }
         }
     }
+
+    // Run static & manifest conflict detection across validated targets (+ context pool).
+    let conflict_cfg = ConflictDetectorConfig {
+        extra_pool_dirs: pool_dirs.values().cloned().collect(),
+    };
+    let conflict_report = detect_conflicts_in_dirs(&target_dirs, &conflict_cfg)?;
+    for diag in &conflict_report.diagnostics {
+        let locs: Vec<String> = diag.owners.iter().map(|o| o.location_string()).collect();
+        let loc_suffix = if locs.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", locs.join(", "))
+        };
+        match diag.severity {
+            ConflictSeverity::Error => {
+                report.errors.push(format!(
+                    "[{}] {}: {}{}",
+                    diag.code,
+                    diag.kind.as_str(),
+                    diag.message,
+                    loc_suffix
+                ));
+            }
+            ConflictSeverity::Warning => {
+                report.warnings.push(format!(
+                    "[{}] {}: {}{}",
+                    diag.code,
+                    diag.kind.as_str(),
+                    diag.message,
+                    loc_suffix
+                ));
+            }
+            ConflictSeverity::Unknown | ConflictSeverity::Info => {}
+        }
+    }
+    report.conflict_report = conflict_report;
 
     Ok(report)
 }

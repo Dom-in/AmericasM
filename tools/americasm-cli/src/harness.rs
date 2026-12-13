@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{EventTarget, PlayerId};
-use americasm_resources::{ResourceBundle, ResourceManifest, resolve_start_order};
+use americasm_resources::{
+    ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceManifest,
+    detect_conflicts_in_dirs, resolve_start_order,
+};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
@@ -41,6 +44,7 @@ pub struct TestRunReport {
     pub server_leaked_handles: usize,
     pub client_leaked_handles: usize,
     pub quarantined_resources: Vec<String>,
+    pub conflict_report: ConflictReport,
 }
 
 /// In-memory SQLite [`DbBridge`] enforcing strict `validate_resource_sql` isolation.
@@ -540,6 +544,26 @@ pub fn run_resource_tests(
     let load_order = resolve_start_order(&manifests, std::slice::from_ref(&target_name))
         .map_err(|e| format!("dependency resolution failed: {e}"))?;
 
+    // Static & manifest conflict preflight across the target resource and its dependency closure,
+    // using the full discovered pool for optional cross-resource export resolution.
+    let closure_dirs: Vec<PathBuf> = load_order
+        .iter()
+        .filter_map(|name| pool.get(name).map(|b| b.root_dir.clone()))
+        .collect();
+    let pool_dirs: Vec<PathBuf> = pool.values().map(|b| b.root_dir.clone()).collect();
+    let conflict_report = detect_conflicts_in_dirs(
+        &closure_dirs,
+        &ConflictDetectorConfig {
+            extra_pool_dirs: pool_dirs,
+        },
+    )?;
+    if conflict_report.has_conflicts() {
+        return Err(format!(
+            "resource conflict preflight failed:\n{}",
+            conflict_report.format_human(false)
+        ));
+    }
+
     // Resolve static @<dep>/<path> imports in topological order.
     let mut loaded_bundles: BTreeMap<String, ResourceBundle> = BTreeMap::new();
     let mut ordered_bundles: Vec<ResourceBundle> = Vec::with_capacity(load_order.len());
@@ -673,6 +697,7 @@ pub fn run_resource_tests(
         server_leaked_handles: server_leaks,
         client_leaked_handles: client_leaks,
         quarantined_resources: quarantined,
+        conflict_report,
     })
 }
 

@@ -6,12 +6,20 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle_tree;
+pub mod conflict_detector;
 pub mod fxmanifest;
 pub mod graph;
 pub mod index;
 pub mod manifest;
 
 use thiserror::Error;
+
+pub use conflict_detector::{
+    CONFLICT_REPORT_SCHEMA_VERSION, ConflictDetectorConfig, ConflictDiagnostic, ConflictExitCode,
+    ConflictKind, ConflictOwner, ConflictReport, ConflictSeverity, ConflictSide,
+    MAX_SCANNED_SCRIPT_BYTES, SharedEventSummary, detect_conflicts_in_dirs,
+    detect_conflicts_in_path,
+};
 
 pub use fxmanifest::{
     FxConversion, FxManifest, convert_fxmanifest_dir, has_fxmanifest, import_fxmanifest_dir,

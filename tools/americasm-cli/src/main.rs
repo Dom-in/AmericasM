@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use americasm_cli::{
-    DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M, DEFAULT_SNAPBACK_THRESHOLD_M,
-    DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS, DEFAULT_STRESS_DURATION_SECS,
-    DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ, DevWatchConfig, ImportOutcome, StressConfig,
-    TemplateKind, check_assets, generate_docs, import_fivem, run_dev_watch, run_resource_tests,
+    ConflictsCliOptions, DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M,
+    DEFAULT_SNAPBACK_THRESHOLD_M, DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS,
+    DEFAULT_STRESS_DURATION_SECS, DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ, DevWatchConfig,
+    ImportOutcome, StressConfig, TemplateKind, check_assets, evaluate_conflicts_exit_code,
+    generate_docs, import_fivem, run_conflicts_check, run_dev_watch, run_resource_tests,
     run_stress_test, scaffold_resource, validate_path, verify_signatures,
 };
 use clap::{Parser, Subcommand};
@@ -44,6 +45,26 @@ enum Commands {
         /// Optional additional resources directory used to resolve external dependencies & @dep imports.
         #[arg(long)]
         resources_dir: Option<PathBuf>,
+    },
+    /// Detect resource conflicts (commands, keybinds, callbacks, exports, deps, names, NUI) with CI exit codes.
+    Conflicts {
+        /// Path to a resource directory or collection directory.
+        path: PathBuf,
+        /// Optional additional resources directory used to resolve external dependencies & exports.
+        #[arg(long)]
+        resources_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Return non-zero exit code (3) if dynamically unresolved (UNKNOWN) registrations are found.
+        #[arg(long, default_value_t = false)]
+        strict_unknown: bool,
+        /// Return non-zero exit code (3) if warning diagnostics are found.
+        #[arg(long, default_value_t = false)]
+        fail_on_warnings: bool,
+        /// Include legitimate multi-resource shared event listeners in human-readable output.
+        #[arg(long, default_value_t = false)]
+        include_shared_events: bool,
     },
     /// Offline health checks for a server directory (limits, symlinks, duplicates, dependency graph, globs).
     Doctor {
@@ -183,6 +204,37 @@ fn main() -> ExitCode {
             } else {
                 println!("OK: no errors found");
                 ExitCode::SUCCESS
+            }
+        }
+        Commands::Conflicts {
+            path,
+            resources_dir,
+            json,
+            strict_unknown,
+            fail_on_warnings,
+            include_shared_events,
+        } => {
+            let opts = ConflictsCliOptions {
+                resources_dir,
+                json,
+                strict_unknown,
+                fail_on_warnings,
+                include_shared_events,
+            };
+            match run_conflicts_check(&path, opts.resources_dir.as_deref()) {
+                Ok(report) => {
+                    if opts.json {
+                        println!("{}", report.to_json());
+                    } else {
+                        print!("{}", report.format_human(opts.include_shared_events));
+                    }
+                    let code = evaluate_conflicts_exit_code(&report, &opts);
+                    ExitCode::from(code.as_u8())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(americasm_cli::ConflictExitCode::OperationalError.as_u8())
+                }
             }
         }
         Commands::Validate {

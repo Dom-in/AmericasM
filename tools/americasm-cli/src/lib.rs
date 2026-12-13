@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod asset_check;
+pub mod conflicts;
 pub mod dev;
 pub mod doctor;
 pub mod harness;
@@ -14,6 +15,11 @@ pub mod validate;
 
 pub use americasm_api_docgen::{DocgenReport, generate_docs};
 pub use asset_check::{AssetCheckFileOutcome, AssetCheckReport, check_assets};
+pub use conflicts::{
+    CONFLICT_REPORT_SCHEMA_VERSION, ConflictDetectorConfig, ConflictDiagnostic, ConflictExitCode,
+    ConflictKind, ConflictOwner, ConflictReport, ConflictSeverity, ConflictSide,
+    ConflictsCliOptions, SharedEventSummary, evaluate_conflicts_exit_code, run_conflicts_check,
+};
 pub use dev::{
     DEFAULT_DEV_POLL_INTERVAL_MS, DevWatchConfig, DevWatchReport, DirectorySnapshot, FileStamp,
     read_admin_token, resolve_resource_name, run_dev_watch, trigger_resource_restart,
