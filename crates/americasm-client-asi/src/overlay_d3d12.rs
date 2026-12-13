@@ -1926,6 +1926,8 @@ mod d3d12_backend {
         entry: PresentEntryKind,
         stack_addr: usize,
     ) -> bool {
+        use crate::perf_stats::{PresentPart, record_present_part};
+        let hook_started = std::time::Instant::now();
         let Some(_reentrancy) = try_enter_present_guard() else {
             return false;
         };
@@ -2100,6 +2102,7 @@ mod d3d12_backend {
             // Nonblocking per-backbuffer slot check (U06): NEVER stall `Present()` on a 5-second
             // fence wait! Reap retired uploads whose fences have completed, recover any failed
             // prior signal, and immediately skip occupied slots until the GPU finishes them.
+            record_present_part(PresentPart::Setup, hook_started.elapsed());
             let completed_fence = comp.fence.GetCompletedValue();
             match comp
                 .slots
@@ -2122,10 +2125,15 @@ mod d3d12_backend {
                         false,
                     ) != super::SlotPollDecision::Ready
                     {
+                        crate::perf_stats::record_busy_skip();
                         return true;
                     }
                 }
-                super::SlotPollDecision::BusySkip | super::SlotPollDecision::InvalidSlot => {
+                super::SlotPollDecision::BusySkip => {
+                    crate::perf_stats::record_busy_skip();
+                    return true;
+                }
+                super::SlotPollDecision::InvalidSlot => {
                     return true;
                 }
             }
@@ -2166,8 +2174,10 @@ mod d3d12_backend {
             // Render Design #2 software canvas ONLY when eligible and the UI dirty-fingerprint
             // changed; check eligibility BEFORE cloning any HUD text/arrays, and keep CPU-to-GPU
             // upload copies completely OUTSIDE `overlay_state_lock()` (U07).
+            let ui_started = std::time::Instant::now();
             let (want_cursor, is_inworld) = {
                 let Ok(mut st) = overlay_state_lock().try_lock() else {
+                    crate::perf_stats::record_state_lock_miss();
                     return true;
                 };
                 st.drain_messages();
@@ -2206,6 +2216,7 @@ mod d3d12_backend {
                     ui.screen == crate::overlay_ui::OverlayScreen::InWorld,
                 )
             };
+            record_present_part(PresentPart::Ui, ui_started.elapsed());
 
             // CPU-to-upload-buffer copy runs strictly OUTSIDE `overlay_state_lock()` (U07).
             let mut upload_rect = None;
@@ -2226,6 +2237,7 @@ mod d3d12_backend {
                 {
                     // Only the changed boxes, at the same place in the buffer, so the GPU
                     // copies below can take each box out of the full footprint.
+                    let copy_started = std::time::Instant::now();
                     for r in pending.as_slice() {
                         let col_off = r.x0 as usize * 4;
                         let span = r.width() as usize * 4;
@@ -2237,6 +2249,7 @@ mod d3d12_backend {
                             );
                         }
                     }
+                    record_present_part(PresentPart::Copy, copy_started.elapsed());
                     render_canvas.ack_upload();
                     crate::perf_stats::record_overlay_upload(pending.area() * 4);
                     upload_rect = Some(pending);
@@ -2270,6 +2283,7 @@ mod d3d12_backend {
                 return true;
             }
             crate::perf_stats::record_overlay_blend(draw_rects.area());
+            let gpu_started = std::time::Instant::now();
 
             let bb = &comp.backbuffers[bb_idx];
             let cmd_alloc = &comp.cmd_allocs[bb_idx];
@@ -2499,7 +2513,9 @@ mod d3d12_backend {
 
             // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
             let fence_val = comp.slots.next_fence_value();
-            if queue.Signal(&comp.fence, fence_val).is_err() {
+            let signalled = queue.Signal(&comp.fence, fence_val).is_ok();
+            record_present_part(PresentPart::Gpu, gpu_started.elapsed());
+            if !signalled {
                 comp.slots.record_submit_signal_failed();
                 crate::diag_log::log(
                     "overlay_gpu_signal",

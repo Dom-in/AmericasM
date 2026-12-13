@@ -4,6 +4,12 @@
 //! - `frame`: time between two `Present` calls (the game's real frame time, as the player sees it).
 //! - `present_hook`: time our `Present` hook adds to the render thread (overlay raster, copy, GPU
 //!   commands).
+//! - `present_parts`: where that time goes, as `p50/p95/max(n)` in ms over the frames that reached
+//!   each part: `setup` (swapchain, device, queue and compositor checks), `ui` (overlay state
+//!   lock held: dirty check and raster), `copy` (changed pixels into the upload buffer), `gpu`
+//!   (recording, submitting and signalling the overlay commands). `busy_skips` counts frames that
+//!   drew no overlay because the GPU still used the resources the frame needed, `lock_misses`
+//!   frames that drew no overlay because another thread held the overlay state.
 //! - `overlay`: how often the overlay was re-rasterized and uploaded, how many bytes went to the
 //!   GPU, how many pixels were blended, and how many frames needed no GPU work at all.
 //! - `tick`: time our hook after the game's script update adds to the main thread, with its two
@@ -22,6 +28,12 @@ struct RenderThreadStats {
     frame: FrameTimeStats,
     present_hook: FrameTimeStats,
     raster: FrameTimeStats,
+    part_setup: FrameTimeStats,
+    part_ui: FrameTimeStats,
+    part_copy: FrameTimeStats,
+    part_gpu: FrameTimeStats,
+    busy_skips: u32,
+    lock_misses: u32,
     last_present: Option<Instant>,
     renders: u32,
     uploads: u32,
@@ -78,6 +90,38 @@ pub fn record_present_hook(entered: Instant, spent: Duration) {
     });
 }
 
+/// One part of a `Present` hook (see the module docs, `present_parts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentPart {
+    Setup,
+    Ui,
+    Copy,
+    Gpu,
+}
+
+/// `part` of the current `Present` hook took `spent`.
+pub fn record_present_part(part: PresentPart, spent: Duration) {
+    with_render(|s| {
+        let stats = match part {
+            PresentPart::Setup => &mut s.part_setup,
+            PresentPart::Ui => &mut s.part_ui,
+            PresentPart::Copy => &mut s.part_copy,
+            PresentPart::Gpu => &mut s.part_gpu,
+        };
+        stats.record_ms(ms(spent));
+    });
+}
+
+/// The GPU still used the resources this frame needed, so the frame drew no overlay.
+pub fn record_busy_skip() {
+    with_render(|s| s.busy_skips = s.busy_skips.saturating_add(1));
+}
+
+/// Another thread held the overlay state, so this frame drew no overlay.
+pub fn record_state_lock_miss() {
+    with_render(|s| s.lock_misses = s.lock_misses.saturating_add(1));
+}
+
 /// The overlay canvas was re-rasterized in `spent`.
 pub fn record_overlay_raster(spent: Duration) {
     with_render(|s| {
@@ -131,12 +175,31 @@ fn fmt_pct(name: &str, p: &FramePercentiles) -> String {
     )
 }
 
+/// `name=p50/p95/max(n)` in ms.
+fn fmt_short(name: &str, p: &FramePercentiles) -> String {
+    format!(
+        "{name}={:.2}/{:.2}/{:.2}({})",
+        p.p50_ms, p.p95_ms, p.max_ms, p.frames
+    )
+}
+
 /// Everything recorded since the last report as one log line, and starts a new period.
 pub fn take_report_line() -> String {
-    let (frame, present, raster, renders, uploads, upload_bytes, blends, blend_px, idle) = {
+    let (frame, present, raster, renders, uploads, upload_bytes, blends, blend_px, idle, parts) = {
         let mut s = render_stats()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let parts = format!(
+            "present_parts {} {} {} {} busy_skips={} lock_misses={}",
+            fmt_short("setup", &s.part_setup.take_percentiles()),
+            fmt_short("ui", &s.part_ui.take_percentiles()),
+            fmt_short("copy", &s.part_copy.take_percentiles()),
+            fmt_short("gpu", &s.part_gpu.take_percentiles()),
+            s.busy_skips,
+            s.lock_misses,
+        );
+        s.busy_skips = 0;
+        s.lock_misses = 0;
         let out = (
             s.frame.take_percentiles(),
             s.present_hook.take_percentiles(),
@@ -147,6 +210,7 @@ pub fn take_report_line() -> String {
             s.blends,
             s.blend_pixels,
             s.idle_frames,
+            parts,
         );
         s.renders = 0;
         s.uploads = 0;
@@ -178,7 +242,7 @@ pub fn take_report_line() -> String {
         0.0
     };
     format!(
-        "{} hitches={} | {} | overlay renders={renders} {} uploads={uploads} upload_mb={:.1} blends={blends} blend_mpx_avg={avg_blend_mpx:.2} idle_frames={idle} | {} | {} | {} | page_misses={page_misses}",
+        "{} hitches={} | {} | {parts} | overlay renders={renders} {} uploads={uploads} upload_mb={:.1} blends={blends} blend_mpx_avg={avg_blend_mpx:.2} idle_frames={idle} | {} | {} | {} | page_misses={page_misses}",
         fmt_pct("frame", &frame),
         frame.hitches,
         fmt_pct("present_hook", &present),
@@ -203,6 +267,12 @@ mod tests {
         record_overlay_upload(4 * 1024 * 1024);
         record_overlay_blend(250_000);
         record_overlay_idle_frame();
+        record_present_part(PresentPart::Setup, Duration::from_micros(100));
+        record_present_part(PresentPart::Ui, Duration::from_micros(700));
+        record_present_part(PresentPart::Copy, Duration::from_micros(200));
+        record_present_part(PresentPart::Gpu, Duration::from_micros(50));
+        record_busy_skip();
+        record_state_lock_miss();
         record_tick(Duration::from_micros(900));
         record_lua(Duration::from_micros(200));
         record_world_sync(Duration::from_micros(100));
@@ -214,6 +284,8 @@ mod tests {
             "uploads=1 upload_mb=4.0",
             "blends=1 blend_mpx_avg=0.25",
             "idle_frames=1",
+            "present_parts setup=0.10/0.10/0.10(1) ui=0.70/0.70/0.70(1)",
+            "copy=0.20/0.20/0.20(1) gpu=0.05/0.05/0.05(1) busy_skips=1 lock_misses=1",
             "tick_ms p50=0.90",
             "lua_ms p50=0.20",
             "wsync_ms p50=0.10",
@@ -223,5 +295,7 @@ mod tests {
         let next = take_report_line();
         assert!(next.contains("overlay renders=0"), "{next}");
         assert!(next.contains("idle_frames=0"), "{next}");
+        assert!(next.contains("ui=0.00/0.00/0.00(0)"), "{next}");
+        assert!(next.contains("busy_skips=0 lock_misses=0"), "{next}");
     }
 }
