@@ -13,9 +13,12 @@ pub mod convars;
 pub mod db;
 pub mod docs;
 pub mod host;
+pub mod instance_world_api;
 pub mod kvp;
 pub mod mysql_compat;
 pub mod ownership;
+pub mod player_blocks_api;
+pub mod presentation_api;
 pub mod settings_tabs;
 pub mod value;
 
@@ -61,6 +64,14 @@ pub use kvp::{
     validate_kvp_value,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
+pub use player_blocks_api::{
+    PLAYER_BLOCKS_API_DOCS, PlayerBlockQueryBridge, ensure_chat_message_sender_arg,
+    resolve_outbound_script_chat_origin,
+};
+pub use presentation_api::{
+    MAX_PRESENTATION_OPS_PER_TICK, PRESENTATION_API_DOCS, PresentationBridge, PresentationScriptOp,
+    QueuedPresentationBridge, ScriptPresentationTarget,
+};
 pub use value::{
     BAG_STRUCTURED_MAGIC, MAX_EVENT_ARGS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptValue,
     decode_script_args, decode_script_value, encode_script_args, encode_script_value,

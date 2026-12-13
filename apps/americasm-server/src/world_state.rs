@@ -65,6 +65,15 @@ impl WorldStateManager {
         &self.env
     }
 
+    /// Returns the global [`WorldEnvState`] sanitized for wire delivery to a peer, forcing
+    /// `enable_wanted_police = false` for pre-2.0 (`1.1.x`) strict-EOF decoders (`M2-F09-03`).
+    pub fn env_for_peer(&self, peer_supports_2_0_env: bool) -> WorldEnvState {
+        americasm_proto::instance_state::sanitize_world_env_for_peer(
+            self.env.clone(),
+            peer_supports_2_0_env,
+        )
+    }
+
     pub fn set_env(&mut self, mut env: WorldEnvState) -> WorldEnvState {
         env.hour %= 24;
         env.minute %= 60;
