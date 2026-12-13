@@ -358,6 +358,16 @@ pub enum ClientEvent {
     },
 }
 
+/// Life and placement changes on the ordered Events lane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LifeEvent {
+    Teleport(ForceTeleport),
+    Respawn(ServerRespawn),
+    Death(PlayerDied),
+    Damage(DamageAck),
+    ScriptSpawn(Vec<u8>),
+}
+
 /// World-sync, combat, environment, and RP character events drained via
 /// [`ClientTransport::drain_world_events`] (kept separate from [`ClientEvent`] for source compatibility).
 #[derive(Clone, Debug, PartialEq)]
@@ -512,6 +522,9 @@ pub struct ClientTransport {
     authenticated_manifests: BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>,
     manifest_meta: BTreeMap<String, ManifestAssemblyMeta>,
     pending_force_teleports: Vec<ForceTeleport>,
+    // Present only while polling the ordered API. The per-poll receive limit and
+    // reorder window bound this batch. Never evict an earlier revive mid-batch.
+    life_batch: Option<Vec<LifeEvent>>,
 
     started_at: Instant,
     connect_started: Instant,
@@ -611,6 +624,7 @@ impl ClientTransport {
             authenticated_manifests: BTreeMap::new(),
             manifest_meta: BTreeMap::new(),
             pending_force_teleports: Vec::new(),
+            life_batch: None,
             started_at: now,
             connect_started: now,
             last_heard: now,
@@ -903,6 +917,7 @@ impl ClientTransport {
         self.authenticated_manifests.clear();
         self.manifest_meta.clear();
         self.pending_force_teleports.clear();
+        self.life_batch = None;
         self.started_at = now;
         self.connect_started = now;
         self.last_heard = now;
@@ -1493,6 +1508,22 @@ impl ClientTransport {
             .reliable
             .queue_reliable(ReliableMsg::ShopAppearance(req.clone()), Instant::now());
         self.send_packet(&pkt)
+    }
+
+    /// As [`Self::poll`], but route this poll's placement, damage, death and
+    /// respawn directives to one ordered batch instead of two separate drains.
+    /// Script notifications still reach [`PollOutput`]. A disconnect cancels the batch.
+    pub fn poll_with_life_events(&mut self) -> (PollOutput, Vec<LifeEvent>) {
+        self.collect_life_events(Self::poll)
+    }
+
+    fn collect_life_events<T>(
+        &mut self,
+        receive: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<LifeEvent>) {
+        self.life_batch = Some(Vec::new());
+        let out = receive(self);
+        (out, self.life_batch.take().unwrap_or_default())
     }
 
     /// Non-blocking poll: drains UDP socket, advances LMP2 handshake / decrypts AEAD packets,
@@ -2418,8 +2449,15 @@ impl ClientTransport {
                 sender_id,
                 name,
                 payload,
-                ..
+                target,
             } => {
+                if sender_id == PlayerId::SERVER
+                    && name == "cta:spawn:ServerRespawn"
+                    && matches!(target, EventTarget::Player(id) if Some(id) == self.local_player_id)
+                    && let Some(batch) = &mut self.life_batch
+                {
+                    batch.push(LifeEvent::ScriptSpawn(payload.clone()));
+                }
                 if name == EVENT_COMPAT_BUILD {
                     // Engine-internal: only the server may describe itself.
                     if sender_id == PlayerId::SERVER {
@@ -2480,6 +2518,10 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::DamageAck(ack) => {
+                if let Some(batch) = &mut self.life_batch {
+                    batch.push(LifeEvent::Damage(ack));
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::DamageAck(ack),
@@ -2487,6 +2529,10 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::PlayerDied(died) => {
+                if let Some(batch) = &mut self.life_batch {
+                    batch.push(LifeEvent::Death(died));
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::PlayerDied(died),
@@ -2494,6 +2540,10 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::ServerRespawn(respawn) => {
+                if let Some(batch) = &mut self.life_batch {
+                    batch.push(LifeEvent::Respawn(respawn));
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::ServerRespawn(respawn),
@@ -2615,9 +2665,12 @@ impl ClientTransport {
                     tp.pos[0], tp.pos[1], tp.pos[2], tp.heading
                 )
                 .into_bytes();
-                push_bounded_vec(&mut self.pending_force_teleports, tp, 64);
-                // Read-only notification event; `pending_force_teleports` is the single
-                // authoritative warp trigger (do NOT emit `"admin:tp"` command event).
+                if let Some(batch) = &mut self.life_batch {
+                    batch.push(LifeEvent::Teleport(tp));
+                } else {
+                    push_bounded_vec(&mut self.pending_force_teleports, tp, 64);
+                }
+                // Read-only notification: never execute this movement a second time.
                 events.push(ClientEvent::NetEvent {
                     sender_id: PlayerId::SERVER,
                     name: "cta:teleported".to_owned(),
@@ -2829,6 +2882,7 @@ impl ClientTransport {
         self.authenticated_manifests.clear();
         self.manifest_meta.clear();
         self.pending_force_teleports.clear();
+        self.life_batch = None;
         self.last_rx_snapshot_tick = 0;
         self.rx_tick_bits = 0;
         self.first_unreliable_seq = 0;
@@ -4238,6 +4292,167 @@ mod tests {
             format!("127.0.0.1:{DEFAULT_PORT}")
         );
         live.disconnect("test cleanup");
+    }
+
+    #[test]
+    fn life_order_script_spawn_stays_between_moves_and_ignores_peer_payloads() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let spawn = |sender_id| ReliableMsg::NetEvent {
+            sender_id,
+            name: "cta:spawn:ServerRespawn".into(),
+            target: EventTarget::Player(PlayerId(1)),
+            payload: vec![42],
+        };
+        let tp = ForceTeleport {
+            pos: [1., 2., 3.],
+            heading: 1.,
+            reason: "script".into(),
+        };
+        let (_, changes) = client.collect_life_events(|c| {
+            c.handle_reliable(
+                ReliableMsg::ForceTeleport(tp.clone()),
+                now,
+                101,
+                &mut events,
+            );
+            c.handle_reliable(spawn(PlayerId(2)), now, 102, &mut events);
+            c.handle_reliable(spawn(PlayerId::SERVER), now, 103, &mut events);
+            c.handle_reliable(
+                ReliableMsg::ForceTeleport(tp.clone()),
+                now,
+                104,
+                &mut events,
+            );
+        });
+        assert_eq!(events.len(), 4, "keep script notifications");
+        assert_eq!(
+            changes,
+            [
+                LifeEvent::Teleport(tp.clone()),
+                LifeEvent::ScriptSpawn(vec![42]),
+                LifeEvent::Teleport(tp),
+            ]
+        );
+    }
+
+    #[test]
+    fn life_order_disconnect_drops_this_polls_changes_and_preserves_legacy_drains() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let died = PlayerDied {
+            player_id: PlayerId(1),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [1., 2., 3.],
+        };
+        let (_, changes) = client.collect_life_events(|c| {
+            c.handle_reliable(ReliableMsg::PlayerDied(died.clone()), now, 101, &mut events);
+            c.reset_disconnected(None);
+        });
+        assert!(changes.is_empty());
+        client.handle_reliable(ReliableMsg::PlayerDied(died.clone()), now, 102, &mut events);
+        assert_eq!(
+            client.drain_world_events(),
+            [WorldSyncEvent::PlayerDied(died)]
+        );
+    }
+
+    #[test]
+    fn life_order_split_polls_preserve_both_directions_and_local_script_target() {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let died = PlayerDied {
+            player_id: PlayerId(1),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [1., 2., 3.],
+        };
+        let revive = ServerRespawn {
+            player_id: PlayerId(1),
+            pos: [8., 9., 30.],
+            heading: 1.,
+            health: 85.,
+            ped_model: 0,
+        };
+        let moved = ForceTeleport {
+            pos: [15., 22., 30.],
+            heading: 2.,
+            reason: "correction".into(),
+        };
+        let messages = [
+            ReliableMsg::ForceTeleport(moved.clone()),
+            ReliableMsg::ServerRespawn(revive.clone()),
+            ReliableMsg::PlayerDied(died.clone()),
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "cta:spawn:ServerRespawn".into(),
+                target: EventTarget::Player(PlayerId(2)),
+                payload: vec![42],
+            },
+            ReliableMsg::ServerRespawn(revive.clone()),
+            ReliableMsg::ForceTeleport(moved.clone()),
+        ];
+        let expected = [
+            LifeEvent::Teleport(moved.clone()),
+            LifeEvent::Respawn(revive.clone()),
+            LifeEvent::Death(died),
+            LifeEvent::Respawn(revive),
+            LifeEvent::Teleport(moved),
+        ];
+        for split in 0..=messages.len() {
+            let mut client = connected_client_with_peers(&[2]);
+            let mut sender = ReliableChannel::new();
+            let mut changes = Vec::new();
+            for batch in [&messages[..split], &messages[split..]] {
+                let (_, part) = client.collect_life_events(|c| {
+                    for message in batch {
+                        let packet = sender.queue_reliable(message.clone(), now);
+                        c.handle_packet(packet, now, 101, &mut events);
+                    }
+                });
+                changes.extend(part);
+            }
+            assert_eq!(changes, expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn life_order_gap_recovery_keeps_a_newer_move_after_the_revive() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut sender = ReliableChannel::new();
+        let revive = ServerRespawn {
+            player_id: PlayerId(1),
+            pos: [1., 2., 30.],
+            heading: 1.,
+            health: 85.,
+            ped_model: 0,
+        };
+        let station = ForceTeleport {
+            pos: [8., 9., 31.],
+            heading: 2.,
+            reason: "script".into(),
+        };
+        let first = sender.queue_reliable(ReliableMsg::ServerRespawn(revive.clone()), now);
+        let next = sender.queue_reliable(ReliableMsg::ForceTeleport(station.clone()), now);
+        let mut events = Vec::new();
+        let (_, changes) = client.collect_life_events(|c| {
+            c.handle_packet(next.clone(), now, 101, &mut events);
+            c.handle_packet(first, now, 102, &mut events);
+            c.handle_packet(next, now, 103, &mut events);
+        });
+        assert_eq!(
+            changes,
+            [LifeEvent::Respawn(revive), LifeEvent::Teleport(station)]
+        );
+        assert!(client.drain_force_teleports().is_empty());
+        assert!(client.drain_world_events().is_empty());
+        assert!(
+            matches!(events.as_slice(), [ClientEvent::NetEvent { name, .. }] if name == "cta:teleported")
+        );
     }
 
     fn chat_packet(seq: u32, message: &str) -> Packet {
