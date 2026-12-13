@@ -235,15 +235,15 @@ fn pick_folder_titled(owner: HWND, initial_dir: Option<&Path>, title: &str) -> O
 /// player cancels. The boxes belong to `owner` (the window that started the game), which stays
 /// disabled meanwhile, so nothing stacks up behind them.
 fn ask_for_game_folder(owner: HWND) -> Option<PathBuf> {
-    let mut text = "Setup could not find your game. Choose the folder that holds \
+    let mut text = "Setup could not find your game files. Choose the folder that holds \
                     game_scarlett_master.exe."
         .to_owned();
     loop {
-        show_info_box_owned(owner, "AmericasM needs your game folder", &text);
+        show_info_box_owned(owner, "AmericasM needs your game files folder", &text);
         let chosen = pick_folder_titled(
             owner,
             None,
-            "Select your game folder (it holds game_scarlett_master.exe)",
+            "Select your game files folder (holds game_scarlett_master.exe)",
         )?;
         if americasm_installer::game_dir::is_game_dir(&chosen) {
             return Some(chosen);

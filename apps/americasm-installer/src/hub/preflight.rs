@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use crate::appdata::{NUI_CACHE_SUBDIR, RESOURCE_CACHE_SUBDIR, STREAM_CACHE_SUBDIR};
-use crate::game_dir::{GameDirFile, inspect_game_dir_file};
+use crate::game_dir::{GameDirFile, discover_game_dir_in_system, inspect_game_dir_file};
 use crate::host::{check_host_runtimes, detect_host};
 use crate::{
     AppDataLayout, DATA_MP_SUBDIR, host_display_name, inspect_install,
@@ -59,6 +59,7 @@ pub struct PreflightCheck {
 pub struct PreflightReport {
     pub checks: Vec<PreflightCheck>,
     pub host_name: Option<String>,
+    pub game_dir: Option<PathBuf>,
     pub installed_version: Option<String>,
     pub auto_update_enabled: bool,
     pub is_checking: bool,
@@ -100,6 +101,7 @@ impl PreflightReport {
                 },
             ],
             host_name: None,
+            game_dir: None,
             installed_version: None,
             auto_update_enabled: true,
             is_checking: true,
@@ -215,6 +217,7 @@ pub fn evaluate_preflight(
                 },
             ],
             host_name: None,
+            game_dir: None,
             installed_version: None,
             auto_update_enabled: true,
             is_checking: false,
@@ -263,6 +266,11 @@ pub fn evaluate_preflight(
         .and_then(|s| s.version.clone())
         .or_else(|| installed.then(|| read_installed_version(dir)));
     let game_dir_state = inspect_game_dir_file(dir);
+    let game_dir = match &game_dir_state {
+        GameDirFile::Valid(p) => Some(p.clone()),
+        GameDirFile::Missing => discover_game_dir_in_system(dir),
+        GameDirFile::Invalid => None,
+    };
 
     let files_check = match (installed, &game_dir_state) {
         (true, GameDirFile::Valid(_)) => PreflightCheck {
@@ -355,6 +363,7 @@ pub fn evaluate_preflight(
     PreflightReport {
         checks: vec![host_check, files_check, cache_check, updates_check],
         host_name,
+        game_dir,
         installed_version,
         auto_update_enabled,
         is_checking: false,

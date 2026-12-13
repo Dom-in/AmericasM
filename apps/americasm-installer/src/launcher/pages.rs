@@ -542,12 +542,253 @@ fn home(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let (x, cw) = content_column(st, HOME_MAX_W);
     let mut y = y0 + hero_h + 8.0;
     y += alert_banner(st, g, R::new(x - 24.0, y - 14.0, cw + 48.0, 0.0));
+    y += onboarding_card(st, g, R::new(x, y + 6.0, cw, 0.0));
     y += if cw >= 980.0 {
         news_split(st, g, R::new(x, y + 8.0, cw, 0.0))
     } else {
         news(st, g, R::new(x, y + 8.0, cw, 0.0), true)
     } + 8.0;
     y + 40.0 - y0
+}
+
+fn onboarding_card(st: &mut State, g: &mut Gfx, r: R) -> f32 {
+    if !st.show_onboarding_card() {
+        return 0.0;
+    }
+    let (s1, s2, s3) = st.onboarding_steps();
+    let done_count = usize::from(s1) + usize::from(s2) + usize::from(s3);
+    let next_step = if !s1 {
+        Some(0)
+    } else if !s2 {
+        Some(1)
+    } else if !s3 {
+        Some(2)
+    } else {
+        None
+    };
+
+    let pad_x = 22.0;
+    let pad_y = 18.0;
+    let inner_w = (r.w - pad_x * 2.0).max(200.0);
+    let three_col = r.w >= 760.0;
+    let header_h = 58.0;
+    let gap = 12.0;
+    let step_h = if three_col { 142.0 } else { 126.0 };
+    let grid_h = if three_col {
+        step_h
+    } else {
+        step_h * 3.0 + gap * 2.0
+    };
+    let card_h = pad_y + header_h + 12.0 + grid_h + pad_y;
+    let card = R::new(r.x, r.y, r.w, card_h);
+
+    g.round(card, 16.0, BG_SURFACE);
+    g.round_stroke(card, 16.0, C::rgb(255, 255, 255).a(0.07), 1.0);
+
+    let hx = card.x + pad_x;
+    let hy = card.y + pad_y;
+    let all_done = done_count == 3;
+    let _dismiss_left = if all_done {
+        button_rtl(
+            st,
+            g,
+            Id::DismissOnboarding,
+            card.right() - pad_x,
+            hy - 2.0,
+            34.0,
+            "Continue",
+            Some(Icon::Check),
+            BtnKind::Primary,
+        )
+    } else {
+        button_rtl(
+            st,
+            g,
+            Id::DismissOnboarding,
+            card.right() - pad_x,
+            hy - 2.0,
+            32.0,
+            "Dismiss",
+            Some(Icon::Close),
+            BtnKind::Ghost,
+        )
+    };
+    let title = "Get ready to play";
+    let title_t = T::new(18.0, Weight::Semi);
+    let (tw, _) = g.measure(title, title_t, 400.0);
+    g.text(title, R::new(hx, hy, tw + 8.0, 24.0), left(title_t), TEXT);
+
+    let progress = if all_done {
+        "All set · 3 of 3".to_owned()
+    } else {
+        format!("{done_count} of 3 done")
+    };
+    let (pfg, pbg) = if all_done {
+        (OK, OK.a(0.16))
+    } else {
+        (GREEN_LIGHT, GREEN.a(0.18))
+    };
+    ui::chip(g, &progress, hx + tw + 12.0, hy + 1.0, pfg, pbg);
+
+    let subtitle = if all_done {
+        "Everything is in place. Click Continue whenever you're ready to jump in."
+    } else {
+        "Complete these three quick steps once. Singleplayer saves are never touched."
+    };
+    g.text(
+        subtitle,
+        R::new(hx, hy + 34.0, inner_w, 22.0),
+        left(ts::SMALL),
+        TEXT_2,
+    );
+
+    let step1_sub = if s1 {
+        let dir = st
+            .target_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        match &st.preflight.host_name {
+            Some(name) if !dir.is_empty() => format!("{name} · {dir}"),
+            Some(name) => format!("{name} detected"),
+            None => dir,
+        }
+    } else {
+        "Pick your larp, VODKA, or fork folder.".to_owned()
+    };
+    let step2_sub = if s2 {
+        st.game_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "Game files linked".to_owned())
+    } else {
+        "Pick the folder with game_scarlett_master.exe.".to_owned()
+    };
+    let step3_sub = if s3 {
+        st.preflight
+            .installed_version
+            .as_deref()
+            .map_or_else(|| "AmericasM ready".to_owned(), |v| format!("v{v} ready"))
+    } else {
+        "Verify isolated MP files & jump straight in.".to_owned()
+    };
+
+    let steps: [(bool, &str, &str, bool, Id, &str, Icon); 3] = [
+        (
+            s1,
+            "Choose host build",
+            &step1_sub,
+            s1,
+            Id::ChangeFolder,
+            if s1 { "Change" } else { "Choose folder" },
+            Icon::Folder,
+        ),
+        (
+            s2,
+            "Choose game files",
+            &step2_sub,
+            s2,
+            Id::ChangeGameFiles,
+            if s2 { "Change" } else { "Choose folder" },
+            Icon::Folder,
+        ),
+        (
+            s3,
+            "Install AmericasM",
+            &step3_sub,
+            false,
+            Id::Repair,
+            if s3 { "Verify & repair" } else { "Install now" },
+            Icon::Shield,
+        ),
+    ];
+
+    let grid_y = hy + header_h + 12.0;
+    let col_w = if three_col {
+        (inner_w - gap * 2.0) / 3.0
+    } else {
+        inner_w
+    };
+
+    for (idx, (done, heading, sub, mono_sub, id, btn_label, ic)) in steps.into_iter().enumerate() {
+        let sr = if three_col {
+            R::new(hx + (col_w + gap) * idx as f32, grid_y, col_w, step_h)
+        } else {
+            R::new(hx, grid_y + (step_h + gap) * idx as f32, col_w, step_h)
+        };
+        let is_next = next_step == Some(idx);
+        g.round(sr, 12.0, BG_INSET);
+        let stroke = if done {
+            OK.a(0.32)
+        } else if is_next {
+            GREEN.a(0.42)
+        } else {
+            C::rgb(255, 255, 255).a(0.06)
+        };
+        g.round_stroke(sr, 12.0, stroke, 1.0);
+
+        let sx = sr.x + 16.0;
+        let sy = sr.y + 14.0;
+        let badge_r = 12.0;
+        let badge_cx = sx + badge_r;
+        let badge_cy = sy + badge_r;
+        if done {
+            g.circle(badge_cx, badge_cy, badge_r, OK.a(0.18));
+            icon(g, Icon::Check, sx + 5.0, sy + 5.0, 14.0, OK);
+        } else {
+            let (bg, fg) = if is_next {
+                (GREEN.a(0.22), GREEN_LIGHT)
+            } else {
+                (C::rgb(255, 255, 255).a(0.08), TEXT_2)
+            };
+            g.circle(badge_cx, badge_cy, badge_r, bg);
+            let num = (idx + 1).to_string();
+            g.text(
+                &num,
+                R::new(sx, sy + 2.0, badge_r * 2.0, 20.0),
+                T::new(12.5, Weight::Semi).center(),
+                fg,
+            );
+        }
+
+        g.text(
+            heading,
+            R::new(sx + 34.0, sy + 1.0, sr.w - 50.0, 22.0),
+            left(ts::BODY_M),
+            TEXT,
+        );
+
+        let sub_r = R::new(
+            sx,
+            sy + 32.0,
+            sr.w - 32.0,
+            if three_col { 42.0 } else { 32.0 },
+        );
+        let sub_t = if mono_sub {
+            left(T::new(12.5, Weight::Regular).mono())
+        } else {
+            T::new(13.0, Weight::Regular).wrap(1.45)
+        };
+        g.text(sub, sub_r, sub_t, if done { TEXT_2 } else { TEXT_3 });
+
+        let bh = 34.0;
+        let bw = ui::button_width(g, btn_label, true)
+            .clamp(112.0, sr.w - 32.0);
+        let kind = if is_next {
+            BtnKind::Primary
+        } else {
+            BtnKind::Secondary
+        };
+        button(
+            st,
+            g,
+            id,
+            R::new(sx, sr.bottom() - bh - 14.0, bw, bh),
+            btn_label,
+            Some(ic),
+            kind,
+        );
+    }
+
+    card_h + 18.0
 }
 
 fn hero(st: &mut State, g: &mut Gfx, r: R) {
@@ -2292,13 +2533,13 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let rr = R::new(x, y, w, 84.0);
     row_card(g, rr);
     g.text(
-        "Game folder",
-        R::new(rr.x + 22.0, rr.y + 16.0, 200.0, 22.0),
+        "Host build folder",
+        R::new(rr.x + 22.0, rr.y + 16.0, 220.0, 22.0),
         left(ts::BODY_M),
         TEXT,
     );
     if let Some(h) = &host {
-        let (lw, _) = g.measure("Game folder", ts::BODY_M, 300.0);
+        let (lw, _) = g.measure("Host build folder", ts::BODY_M, 300.0);
         let (c, b) = if h.tone == PreflightTone::Ready {
             (OK, OK.a(0.14))
         } else {
@@ -2326,6 +2567,57 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         &folder,
         R::new(rr.x + 22.0, rr.y + 44.0, bl - rr.x - 40.0, 22.0),
         left(T::new(13.5, Weight::Regular).mono()),
+        TEXT_2,
+    );
+    y += rr.h + 10.0;
+
+    let rr = R::new(x, y, w, 84.0);
+    row_card(g, rr);
+    g.text(
+        "Game files folder",
+        R::new(rr.x + 22.0, rr.y + 16.0, 220.0, 22.0),
+        left(ts::BODY_M),
+        TEXT,
+    );
+    let (lw, _) = g.measure("Game files folder", ts::BODY_M, 300.0);
+    let (game_chip, game_fg, game_bg, game_sub, game_mono) = match st.game_dir() {
+        Some(dir) => ("Found", OK, OK.a(0.14), dir.display().to_string(), true),
+        None => (
+            "Not set",
+            WARN,
+            WARN.a(0.14),
+            "Select the folder holding game_scarlett_master.exe".to_owned(),
+            false,
+        ),
+    };
+    ui::chip(
+        g,
+        game_chip,
+        rr.x + 22.0 + lw + 12.0,
+        rr.y + 16.0,
+        game_fg,
+        game_bg,
+    );
+    let bl = button_rtl(
+        st,
+        g,
+        Id::ChangeGameFiles,
+        rr.right() - 20.0,
+        rr.cy() - 20.0,
+        40.0,
+        "Change",
+        Some(Icon::Folder),
+        BtnKind::Secondary,
+    );
+    let game_sub_style = if game_mono {
+        left(T::new(13.5, Weight::Regular).mono())
+    } else {
+        left(ts::SMALL)
+    };
+    g.text(
+        &game_sub,
+        R::new(rr.x + 22.0, rr.y + 44.0, bl - rr.x - 40.0, 22.0),
+        game_sub_style,
         TEXT_2,
     );
     y += rr.h + 10.0;
@@ -2471,6 +2763,27 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         rr,
         "Logs & crash reports",
         "Open the log folder, or save a report without personal details for support.",
+        rr.right() - bl + 10.0,
+    );
+    y += rr.h + 10.0;
+    let rr = R::new(x, y, w, 84.0);
+    row_card(g, rr);
+    let bl = button_rtl(
+        st,
+        g,
+        Id::ShowSetupGuide,
+        rr.right() - 20.0,
+        rr.cy() - 20.0,
+        40.0,
+        "Setup guide",
+        Some(Icon::Check),
+        BtnKind::Secondary,
+    );
+    row_text(
+        g,
+        rr,
+        "Setup guide",
+        "Re-open the 3-step setup checklist on the Home screen.",
         rr.right() - bl + 10.0,
     );
     y += rr.h + 28.0;

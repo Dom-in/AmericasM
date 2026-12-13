@@ -228,6 +228,7 @@ pub struct AppDataLauncherConfig {
     pub target_runtime_dir: Option<PathBuf>,
     pub auto_update_on_launch: bool,
     pub series_s_mode: bool,
+    pub onboarding_dismissed: bool,
 }
 
 impl Default for AppDataLauncherConfig {
@@ -236,6 +237,7 @@ impl Default for AppDataLauncherConfig {
             target_runtime_dir: None,
             auto_update_on_launch: true,
             series_s_mode: false,
+            onboarding_dismissed: false,
         }
     }
 }
@@ -341,6 +343,9 @@ pub fn read_appdata_launcher_config(
     if let Some(v) = fields.get("series_s_mode") {
         cfg.series_s_mode = is_truthy(v);
     }
+    if let Some(v) = fields.get("onboarding_dismissed") {
+        cfg.onboarding_dismissed = is_truthy(v);
+    }
     Ok(cfg)
 }
 
@@ -361,7 +366,7 @@ pub fn write_appdata_launcher_config(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let json = format!(
-        "{{\n  \"target_runtime_dir\": \"{}\",\n  \"auto_update_on_launch\": \"{}\",\n  \"series_s_mode\": \"{}\"\n}}\n",
+        "{{\n  \"target_runtime_dir\": \"{}\",\n  \"auto_update_on_launch\": \"{}\",\n  \"series_s_mode\": \"{}\",\n  \"onboarding_dismissed\": \"{}\"\n}}\n",
         escape_json(&target_str),
         if cfg.auto_update_on_launch {
             "true"
@@ -369,6 +374,11 @@ pub fn write_appdata_launcher_config(
             "false"
         },
         if cfg.series_s_mode { "true" } else { "false" },
+        if cfg.onboarding_dismissed {
+            "true"
+        } else {
+            "false"
+        },
     );
     atomic_write(&path, json.as_bytes())?;
     Ok(path)
@@ -677,6 +687,7 @@ mod tests {
                 target_runtime_dir: Some(target.clone()),
                 auto_update_on_launch: false,
                 series_s_mode: true,
+                onboarding_dismissed: false,
             },
         )
         .unwrap();
