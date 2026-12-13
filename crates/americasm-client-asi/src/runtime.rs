@@ -1288,7 +1288,12 @@ const ASSET_PORT_BAG_WAIT: Duration = Duration::from_millis(1500);
 const RESMON_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
 /// How long a connected session waits for the first game script tick before giving up.
-const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(45);
+///
+/// On a host without a tick callback (plain larp) the script tick only starts once the title
+/// runs its scripts, after the account picker and the boot screens. An auto-join connects at
+/// attach, so this has to cover a whole cold boot: on an RTX laptop at ~14 fps while loading the
+/// first tick came 105 s after the connect (2026-12-13), so 45 s threw the player out mid-load.
+const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(240);
 
 /// How long the game may go without a script tick before the network poll thread steps in.
 const SCRIPT_TICK_STALL: Duration = Duration::from_millis(80);
@@ -5018,10 +5023,39 @@ fn run_script_tick_inner(paused: bool) {
         && (lp.flags & player_flags::DEAD) != 0
         && let Some(local_pid) = rt.transport.local_player_id()
     {
+        // The game's own last-damage record says what killed us when the death went through its
+        // damage path: a remote player's avatar maps to their id, and the cause is the weapon's
+        // spec hash. A fatal fall while the health is held here leaves it empty (tested
+        // 2026-12-13: source 0x1ffff, cause 0), and then the report stays as before.
+        let mem = crate::process_mem::SelfProcessMemory::new();
+        let own_handle = crate::process_mem::ProcessMemory::read_u32(
+            &mem,
+            local_ped + crate::world_sync::ENTITY_HANDLE_OFF,
+        )
+        .unwrap_or(0);
+        let read = crate::world_sync::read_ped_ecs_damage_record(
+            &mem,
+            title.base,
+            &title.extended_sync,
+            own_handle,
+        );
+        let damage = read.unwrap_or_default();
+        let killer_id = damage
+            .other_source(own_handle)
+            .and_then(|h| rt.world_sync.player_for_ped_handle(h));
+        let weapon_hash = damage.cause_hash.unwrap_or(0);
+        crate::diag_log::log(
+            "local_death_cause",
+            &format!(
+                "readable={} own=0x{own_handle:08x} source={:?} cause=0x{weapon_hash:08x} killer={killer_id:?}",
+                read.is_some(),
+                damage.source_handle
+            ),
+        );
         let _ = rt.transport.send_player_died(&PlayerDied {
             player_id: local_pid,
-            killer_id: None,
-            weapon_hash: 0,
+            killer_id,
+            weapon_hash,
             pos: lp.pos,
         });
         // Engine health at the moment of death tells a real death (at or below the threshold)
@@ -6576,6 +6610,7 @@ fn run_script_tick_inner(paused: bool) {
                             sb.pos,
                             sb.sprite,
                             sb.color,
+                            &sb.label,
                         )
                     } {
                         mp_blip_allowlist_insert(native_h);

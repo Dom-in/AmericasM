@@ -744,6 +744,11 @@ pub struct ResolvedWorld3dSync {
     pub vtable_blip_target_coord: Option<usize>,
     pub blip_style_table_ptr: Option<usize>,
     pub blip_style_lookup: Option<usize>,
+    /// The game's blip name functions, as its own blip-name natives call them: make a name
+    /// value (&value, text, keep the text), name a blip (blip, &value), free the value (&value).
+    pub blip_name_value_make: Option<usize>,
+    pub blip_set_name: Option<usize>,
+    pub blip_name_drop: Option<usize>,
     // Group 4.3: Emotes / Anim & Task Dispatch Primitives.
     pub anim_manager: Option<usize>,
     pub anim_dict_lookup: Option<usize>,
@@ -975,6 +980,9 @@ impl ResolvedWorld3dSync {
             vtable_blip_target_coord: get(&["vtable_blip_target_coord"]),
             blip_style_table_ptr: get(&["blip_style_table_ptr"]),
             blip_style_lookup: get(&["blip_style_lookup"]),
+            blip_name_value_make: get(&["blip_name_value_make"]),
+            blip_set_name: get(&["blip_set_name"]),
+            blip_name_drop: get(&["blip_name_drop"]),
             anim_manager: get(&["anim_manager"]),
             anim_dict_lookup: get(&["anim_dict_lookup"]),
             ped_script_task_give: get(&["ped_script_task_give"]),
