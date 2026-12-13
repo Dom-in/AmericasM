@@ -1329,6 +1329,8 @@ impl ResolvedSaveFreeBoot {
 pub struct ResolvedStabilityHooks {
     pub prune_ped_slots_site: Option<usize>,
     pub prune_ent2_slots_site: Option<usize>,
+    /// Call site of the engine's `CPed*` array scan (see `stability_hooks`).
+    pub ped_ptr_array_scan_site: Option<usize>,
     pub fwtimer_update_lock_site: Option<usize>,
     pub g_fwtimer_scales: Option<usize>,
     pub g_effective_timescale: Option<usize>,
@@ -1353,6 +1355,7 @@ impl ResolvedStabilityHooks {
         Self {
             prune_ped_slots_site: get("prune_ped_slots_site"),
             prune_ent2_slots_site: get("prune_ent2_slots_site"),
+            ped_ptr_array_scan_site: get("ped_ptr_array_scan_site"),
             fwtimer_update_lock_site: get("fwtimer_update_lock_site"),
             g_fwtimer_scales: get("g_fwtimer_scales"),
             g_effective_timescale: get("g_effective_timescale"),
@@ -1375,11 +1378,12 @@ impl ResolvedStabilityHooks {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 15 stability, non-freezing MP pause, & controller-popup symbols resolved cleanly.
+    /// Counts how many of the 16 stability, non-freezing MP pause, & controller-popup symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 15] = [
+        let opts: [Option<usize>; 16] = [
             self.prune_ped_slots_site,
             self.prune_ent2_slots_site,
+            self.ped_ptr_array_scan_site,
             self.fwtimer_update_lock_site,
             self.g_fwtimer_scales,
             self.g_effective_timescale,
