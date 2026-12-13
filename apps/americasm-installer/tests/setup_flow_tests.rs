@@ -56,6 +56,27 @@ fn a_tool_folder_with_data_and_a_program_is_not_a_game() {
 }
 
 #[test]
+fn a_known_host_at_the_root_with_game_dir_txt_is_a_game_folder() {
+    let root = temp_dir("root-host");
+    // VODKA's zip puts vodka.exe at the root, with no bin\ and no data\.
+    let vodka = root.join("Vodka");
+    fs::create_dir_all(&vodka).unwrap();
+    fs::write(vodka.join("vodka.exe"), b"MZ").unwrap();
+    assert!(!is_likely_host_runtime_dir(&vodka));
+    fs::write(vodka.join("game-dir.txt"), "C:\\Game\n").unwrap();
+    assert!(is_likely_host_runtime_dir(&vodka));
+
+    // The path file alone, or an unknown program with it, is still not enough.
+    let other = root.join("Other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("game-dir.txt"), "C:\\Game\n").unwrap();
+    assert!(!is_likely_host_runtime_dir(&other));
+    fs::write(other.join("Recorder.exe"), b"MZ").unwrap();
+    assert!(!is_likely_host_runtime_dir(&other));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn ranking_puts_the_folder_setup_runs_from_first_then_installs_then_configured_games() {
     let root = temp_dir("rank");
     let plain = root.join("Plain");

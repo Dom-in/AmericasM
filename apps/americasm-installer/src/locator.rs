@@ -192,11 +192,16 @@ pub fn is_likely_host_runtime_dir(dir: &Path) -> bool {
 
     // 4. Host `.exe` alongside `data/` (single-folder emulator build layout). Same rule as 3: a
     //    known host program, or any program plus `game-dir.txt`. Any program next to a `data`
-    //    folder alone also matches ordinary tools (screen recorders, launchers).
+    //    folder alone also matches ordinary tools (screen recorders, launchers). A known host
+    //    program at the root with `game-dir.txt` counts without `data/` too (VODKA's zip puts
+    //    `vodka.exe` at the root).
     if has_data
         && (dir_has_known_host_exe(dir)
             || (dir.join("game-dir.txt").is_file() && dir_has_host_exe(dir)))
     {
+        return true;
+    }
+    if dir_has_known_host_exe(dir) && dir.join("game-dir.txt").is_file() {
         return true;
     }
 
