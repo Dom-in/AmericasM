@@ -1641,7 +1641,8 @@ impl SeatTry {
             PedSeatState::Unknown => true,
             PedSeatState::OnFoot => false,
             PedSeatState::InVehicle { veh, .. } => {
-                veh != car && !is_known_live_vehicle(vehicles, local_seat.map(|(ptr, _)| ptr), veh)
+                veh != car
+                    && !is_known_live_vehicle(vehicles, &[], local_seat.map(|(ptr, _)| ptr), veh)
             }
         }
     }
@@ -4671,6 +4672,21 @@ impl StandaloneWorldSync {
         for (d, allowed) in releasing.into_iter().zip(ready) {
             let alive = d.live();
             let released = allowed && alive;
+            if !allowed
+                && alive
+                && d.kind == DeferredKind::Vehicle
+                && local_veh_ptr != Some(d.ptr)
+                && self.avatars.values().any(|av| {
+                    av.possible_vehicle() == Some(d.ptr)
+                        && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+                })
+            {
+                // Keep the original handle and vtable through a failed release.
+                // An active rider still needs this binding for its exit. A
+                // disconnect drains avatars and cannot keep cleanup waiting.
+                self.seat_fence.parked.push(d);
+                continue;
+            }
             if released {
                 match d.kind {
                     DeferredKind::Ped => unsafe { engine_destroy_ped(base, ws, d.ptr) },
@@ -4736,7 +4752,7 @@ impl StandaloneWorldSync {
         }
         let (outcome, from_veh) = unsafe {
             engine_unseat_ped_now(base, ext, cv, av.ped_ptr, av.handle, |veh| {
-                is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh)
+                is_known_live_vehicle(&self.vehicles, &self.seat_fence.parked, local_veh_ptr, veh)
             })
         };
         let protect = if from_veh != 0 {
@@ -5194,7 +5210,12 @@ impl StandaloneWorldSync {
             // Out of the vehicle (or the vehicle is gone here): take the ped out at once, or it
             // stays in the seat while its on-foot movement is applied.
             let entry_pending = av.seat_try.is_some_and(|t| t.sent);
-            if desired_seat.is_none()
+            // A replacement may already be in scope while this rider is
+            // still tied to a retired source. Finish that exit first.
+            let leaving_retired = av
+                .possible_vehicle()
+                .is_some_and(|p| self.seat_fence.is_parked(p));
+            if (desired_seat.is_none() || leaving_retired)
                 && !release_remote_occupant(&mut av.seated_veh, &mut av.seat_try, |vid| {
                     if let Some(observed) = ExitRetry::observe_only(
                         av.exit_retry,
@@ -5207,7 +5228,12 @@ impl StandaloneWorldSync {
                     }
                     let (outcome, from_veh) = unsafe {
                         engine_unseat_ped_now(base, ext, cv, av.ped_ptr, av.handle, |veh| {
-                            is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh)
+                            is_known_live_vehicle(
+                                &self.vehicles,
+                                &self.seat_fence.parked,
+                                local_veh_ptr,
+                                veh,
+                            )
                         })
                     };
                     if from_veh != 0 {
@@ -5236,6 +5262,10 @@ impl StandaloneWorldSync {
                 continue;
             }
             av.exit_retry = None;
+            if leaving_retired && desired_seat.is_some() && self.seat_fence.holds(av.ped_ptr) {
+                av.last_update = now;
+                continue;
+            }
 
             // Mirror remote downed/dead state cleanly.
             let is_dead = (st.flags & player_flags::DEAD) != 0;
@@ -8628,9 +8658,11 @@ fn log_remote_veh_despawn(
 }
 
 /// Whether `veh_ptr` is a vehicle this client knows is alive right now: a tracked remote vehicle
-/// that passes its handle/vtable check, or the local player's vehicle.
+/// that passes its handle/vtable check, a validated vehicle awaiting
+/// cleanup during an exit, or the local player's vehicle.
 fn is_known_live_vehicle(
     vehicles: &HashMap<NetEntityId, RemoteVehicle>,
+    parked: &[DeferredDestroy],
     local_veh_ptr: Option<usize>,
     veh_ptr: usize,
 ) -> bool {
@@ -8638,7 +8670,10 @@ fn is_known_live_vehicle(
         && (local_veh_ptr == Some(veh_ptr)
             || vehicles.values().any(|rv| {
                 rv.veh_ptr == veh_ptr && is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
-            }))
+            })
+            || parked
+                .iter()
+                .any(|d| d.kind == DeferredKind::Vehicle && d.ptr == veh_ptr && d.live()))
 }
 
 #[inline]
@@ -14689,6 +14724,53 @@ mod layout_tests {
             assert!(world.seat_fence.is_parked(av.ped_ptr));
             assert!(world.seat_fence.holds(target.2));
         }
+    }
+
+    #[test]
+    fn retired_car_is_a_checked_exit_source_while_its_rider_is_active() {
+        let now = Instant::now();
+        let mut world = StandaloneWorldSync::new();
+        let id = NetEntityId(9);
+        let mut body = [0u8; 256];
+        bind_test_vehicle(&mut world, id, &mut body, 0x0044_002c);
+        let car = world.vehicles.remove(&id).unwrap();
+        let target = (id, 1, car.veh_ptr);
+        let mut ped = [0u8; 256];
+        let pid = PlayerId(2);
+        let av = attached_avatar(now, &mut ped, target, true);
+        world.avatars.insert(pid, av);
+        let ext = ResolvedExtendedSync::default();
+        let cv = ResolvedCombatVehicleSync::default();
+        // SAFETY: all fields are usize RVAs. No real engine functions are used.
+        let ws: ResolvedWorldSync = unsafe { std::mem::zeroed() };
+        unsafe extern "C" fn delete(_ptr: *mut u8, _flag: u8) {}
+        let base = delete as *const () as usize;
+        // SAFETY: valid test objects, unresolved components and only a stub destructor.
+        unsafe {
+            world.unseat_avatars_from(base, &ext, &cv, id, car.veh_ptr, now);
+            world.destroy_vehicle_fenced(base, &ws, &car);
+            world.tick_counter = SEAT_CHANGE_FENCE_TICKS;
+            world.flush_seat_fence(base, &ws, &ext, &cv, None, now + SEAT_CHANGE_FENCE);
+        }
+        assert!(
+            world.seat_fence.is_parked(car.veh_ptr),
+            "orphaned a seated avatar"
+        );
+        let known = |w: &StandaloneWorldSync| {
+            is_known_live_vehicle(&w.vehicles, &w.seat_fence.parked, None, car.veh_ptr)
+        };
+        assert!(
+            known(&world),
+            "cannot finish leaving the now readable vehicle"
+        );
+        // A new car at the same address must not authorize the old exit.
+        body[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4]
+            .copy_from_slice(&(car.handle + 1).to_ne_bytes());
+        assert!(!known(&world));
+        world.tick_counter += 1;
+        // SAFETY: the previous handle is stale, so no destructor may run.
+        unsafe { world.flush_seat_fence(base, &ws, &ext, &cv, None, now + SEAT_CHANGE_FENCE) };
+        assert!(world.seat_fence.is_idle());
     }
 
     #[test]
