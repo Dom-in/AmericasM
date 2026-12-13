@@ -1968,6 +1968,11 @@ impl AsiRuntime {
     }
 
     fn record_ped_landing(&mut self, pos: [f32; 3], heading: f32, now: Instant) {
+        // The next downed tick must hold the new spot after a successful on-foot move.
+        // Never start a freeze for a body that is still in ragdoll.
+        if self.local_downed && self.downed_anchor.is_some() {
+            self.downed_anchor = Some((pos, heading));
+        }
         self.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
     }
 
@@ -6269,7 +6274,7 @@ fn run_script_tick_inner(paused: bool) {
             }
             rt.reset_foot_motion();
             if rt.local_downed {
-                if ok && rt.downed_anchor.is_some() {
+                if !need_tp && rt.downed_anchor.is_some() {
                     rt.downed_anchor = Some((respawn.pos, respawn.heading));
                 }
             } else {
@@ -9812,6 +9817,30 @@ mod tests {
         rt.downed_anchor = Some((pos, 1.));
         assert_eq!(rt.downed_drift_correction([10.1, 2., 7.]), None);
         assert_eq!(rt.downed_drift_correction([30., 2., 3.]), Some((pos, 1.)));
+    }
+
+    #[test]
+    fn downed_hold_follows_a_successful_bring_instead_of_undoing_it_next_tick() {
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.downed_anchor = Some(([10., 2., 3.], 0.));
+        let pos = [30., 2., 3.];
+        rt.queue_life_event(
+            Some(PlayerId(7)),
+            LifeEvent::Teleport(ForceTeleport {
+                pos,
+                heading: 1.5,
+                reason: "script".into(),
+            }),
+        );
+        let tp = rt.pending_force_teleport.take().unwrap();
+        // Queueing alone must leave a failed move or a driver correction untouched.
+        assert_eq!(rt.downed_drift_correction(pos), Some(([10., 2., 3.], 0.)));
+        rt.record_ped_landing(tp.pos, tp.heading, Instant::now());
+        assert_eq!(rt.downed_drift_correction(pos), None);
+        assert_eq!(rt.downed_drift_correction([31., 2., 3.]), Some((pos, 1.5)));
+        assert!(rt.local_downed);
+        assert_eq!(rt.landing_guard.as_ref().unwrap().target, pos);
     }
 
     fn pending_hospital_arrival() -> AsiRuntime {
