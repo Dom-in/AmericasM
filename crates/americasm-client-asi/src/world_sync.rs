@@ -1555,6 +1555,8 @@ struct RemoteAvatar {
     /// Seat warp still being retried: a new vehicle gets its seat component only 75–800 ms after
     /// it is created, and the engine refuses the warp until then.
     seat_try: Option<SeatTry>,
+    /// Back off a refused exit while still observing the seat each tick.
+    exit_retry: Option<ExitRetry>,
     downed: bool,
 }
 
@@ -4859,6 +4861,7 @@ impl StandaloneWorldSync {
                             weapon_comps: false,
                             seated_veh: None,
                             seat_try: None,
+                            exit_retry: None,
                             face_talking: false,
                             face_at: None,
                             downed: false,
@@ -5040,8 +5043,18 @@ impl StandaloneWorldSync {
 
             // Out of the vehicle (or the vehicle is gone here): take the ped out at once, or it
             // stays in the seat while its on-foot movement is applied.
+            let entry_pending = av.seat_try.is_some_and(|t| t.sent);
             if desired_seat.is_none()
                 && !release_remote_occupant(&mut av.seated_veh, &mut av.seat_try, |vid| {
+                    if let Some(observed) = ExitRetry::observe_only(
+                        av.exit_retry,
+                        now,
+                        self.seat_fence.holds(av.ped_ptr),
+                        entry_pending,
+                        || read_ped_seat_state(base, ext, av.ped_ptr, av.handle),
+                    ) {
+                        return observed;
+                    }
                     let (outcome, from_veh) = unsafe {
                         engine_unseat_ped_now(base, ext, cv, av.ped_ptr, av.handle, |veh| {
                             is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh)
@@ -5051,21 +5064,28 @@ impl StandaloneWorldSync {
                         self.seat_fence
                             .record(av.ped_ptr, from_veh, self.tick_counter, now);
                     }
-                    crate::diag_log::log(
-                        "remote_ped_unseat",
-                        &format!(
-                            "pid={} vid={} reason=left_vehicle outcome={}",
-                            pid.raw(),
-                            vid.raw(),
-                            outcome.as_str()
-                        ),
-                    );
+                    let retry = ExitRetry::refused(av.exit_retry, now);
+                    if matches!(outcome, UnseatOutcome::OnFoot | UnseatOutcome::Unseated)
+                        || should_log_seat_attempt(retry.tries)
+                    {
+                        crate::diag_log::log(
+                            "remote_ped_unseat",
+                            &format!(
+                                "pid={} vid={} reason=left_vehicle outcome={}",
+                                pid.raw(),
+                                vid.raw(),
+                                outcome.as_str()
+                            ),
+                        );
+                    }
+                    av.exit_retry = Some(retry);
                     outcome
                 })
             {
                 av.last_update = now;
                 continue;
             }
+            av.exit_retry = None;
 
             // Mirror remote downed/dead state cleanly.
             let is_dead = (st.flags & player_flags::DEAD) != 0;
@@ -7635,6 +7655,41 @@ pub fn is_valid_ped_entity(ped_ptr: usize, expected_handle: u32, expected_vtable
         && read_u32_safe(ped_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ExitRetry {
+    tries: u16,
+    next_at: Instant,
+}
+
+impl ExitRetry {
+    /// Only observe while a seat job is in flight or an exit was just refused.
+    /// A pending warp can still attach the ped after a transient on-foot read.
+    fn observe_only(
+        retry: Option<Self>,
+        now: Instant,
+        fenced: bool,
+        entry_pending: bool,
+        observe: impl FnOnce() -> PedSeatState,
+    ) -> Option<UnseatOutcome> {
+        if !fenced && retry.is_none_or(|r| now >= r.next_at) {
+            return None;
+        }
+        Some(match observe() {
+            PedSeatState::OnFoot if !(entry_pending && fenced) => UnseatOutcome::OnFoot,
+            PedSeatState::InVehicle { .. } => UnseatOutcome::StillSeated,
+            _ => UnseatOutcome::Unknown,
+        })
+    }
+
+    fn refused(previous: Option<Self>, now: Instant) -> Self {
+        let tries = previous.map_or(1, |r| r.tries.saturating_add(1));
+        Self {
+            tries,
+            next_at: now + seat_retry_delay(tries),
+        }
+    }
+}
+
 /// Consume a remote occupant's last confirmed or in-flight seat before
 /// running on-foot tasks. Return whether the on-foot update can proceed.
 fn release_remote_occupant(
@@ -7642,9 +7697,14 @@ fn release_remote_occupant(
     pending: &mut Option<SeatTry>,
     unseat: impl FnOnce(NetEntityId) -> UnseatOutcome,
 ) -> bool {
-    if let Some((vid, _, _)) = seated.take().or(pending.take().map(|t| t.target)) {
-        let _ = unseat(vid);
+    let Some((vid, _, _)) = seated.or(pending.map(|t| t.target)) else {
+        return true;
+    };
+    if !matches!(unseat(vid), UnseatOutcome::Unseated | UnseatOutcome::OnFoot) {
+        return false;
     }
+    *seated = None;
+    *pending = None;
     true
 }
 
@@ -13404,6 +13464,7 @@ mod layout_tests {
                 weapon_comps: false,
                 seated_veh: None,
                 seat_try: Some(pending),
+                exit_retry: None,
                 face_talking: false,
                 face_at: None,
                 downed: false,
@@ -14285,6 +14346,70 @@ mod layout_tests {
             [d(DeferredKind::Ped, ped), d(DeferredKind::Vehicle, veh)]
         );
         assert!(f.is_idle() && !f.holds(veh));
+    }
+
+    #[test]
+    fn remote_exit_waits_for_a_real_departure_before_on_foot_writes() {
+        let target = (NetEntityId(7), 2, 0x300000);
+        for outcome in [
+            UnseatOutcome::StillSeated,
+            UnseatOutcome::Unknown,
+            UnseatOutcome::Unavailable,
+            UnseatOutcome::VehicleGone,
+        ] {
+            for confirmed in [true, false] {
+                let mut seated = confirmed.then_some(target);
+                let mut pending = (!confirmed).then(|| SeatTry::new(target, Instant::now()));
+                let walk = release_remote_occupant(&mut seated, &mut pending, |_| outcome);
+                assert!(!walk, "started walking after {outcome:?}");
+                let mut observed = false;
+                assert!(release_remote_occupant(&mut seated, &mut pending, |id| {
+                    assert_eq!(id, target.0);
+                    observed = true;
+                    UnseatOutcome::OnFoot
+                }));
+                assert!(observed, "the previous exit was forgotten");
+                assert!(seated.is_none() && pending.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn remote_exit_observes_during_backoff_and_defers_an_unfinished_entry() {
+        let now = Instant::now();
+        let retry = ExitRetry::refused(None, now);
+        let next = now + Duration::from_millis(16);
+        let seated = || PedSeatState::InVehicle {
+            veh: 0x300000,
+            comp: 0x400000,
+        };
+        let on_foot = || PedSeatState::OnFoot;
+        assert_eq!(
+            ExitRetry::observe_only(Some(retry), next, false, false, seated),
+            Some(UnseatOutcome::StillSeated)
+        );
+        assert_eq!(
+            ExitRetry::observe_only(Some(retry), next, true, false, on_foot),
+            Some(UnseatOutcome::OnFoot)
+        );
+        assert_eq!(
+            ExitRetry::observe_only(None, next, true, true, on_foot),
+            Some(UnseatOutcome::Unknown)
+        );
+        assert_eq!(
+            ExitRetry::observe_only(Some(retry), next, false, true, on_foot),
+            Some(UnseatOutcome::OnFoot)
+        );
+        assert_eq!(
+            ExitRetry::observe_only(Some(retry), retry.next_at, false, false, || panic!(
+                "duplicate read"
+            )),
+            None
+        );
+        assert_eq!(
+            ExitRetry::observe_only(Some(retry), retry.next_at, true, false, seated),
+            Some(UnseatOutcome::StillSeated)
+        );
     }
 
     #[test]
