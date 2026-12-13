@@ -5337,7 +5337,7 @@ impl StandaloneWorldSync {
                 force_snap,
                 now,
             );
-            let turn_step = av.loco.moving_heading_step();
+            let turn_step = av.loco.heading_step();
             let apply_heading = |desired: f32| {
                 // Both paths operate on the avatar validated for this script tick.
                 let accepted = unsafe {
@@ -5484,7 +5484,7 @@ impl StandaloneWorldSync {
                     av.last_heading = heading;
                 }
                 crate::locomotion::LocomotionCommand::AchieveHeading { heading, snap } => {
-                    if snap {
+                    if snap && turn_step.is_none() {
                         unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, heading) };
                         let n = AVATAR_TURN_SNAPS.fetch_add(1, Ordering::Relaxed) + 1;
                         if n <= 20 || n.is_multiple_of(50) {
@@ -5501,16 +5501,19 @@ impl StandaloneWorldSync {
                         crate::locomotion::issue_achieve_heading_task(base, ext, av.handle, heading)
                     };
                     if ok {
-                        let _ = unsafe {
-                            crate::locomotion::set_ped_desired_heading(
-                                base, ext, av.handle, heading,
+                        apply_heading(heading);
+                    } else {
+                        unsafe {
+                            engine_set_ped_heading(
+                                base,
+                                ws,
+                                av.ped_ptr,
+                                turn_step.unwrap_or(heading),
                             )
                         };
-                    } else {
-                        unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, heading) };
                     }
                     av.last_pos = engine_pos;
-                    av.last_heading = heading;
+                    av.last_heading = turn_step.unwrap_or(heading);
                 }
                 crate::locomotion::LocomotionCommand::HoldNativeTask {
                     desired_heading,
@@ -5536,7 +5539,7 @@ impl StandaloneWorldSync {
                     }
                     if update_heading {
                         apply_heading(desired_heading);
-                        av.last_heading = desired_heading;
+                        av.last_heading = turn_step.unwrap_or(desired_heading);
                     }
                 }
             }

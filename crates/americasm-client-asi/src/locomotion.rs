@@ -178,28 +178,27 @@ struct MovingSample {
     steered: Option<f32>,
 }
 
-impl MovingSample {
-    // A native task may keep steering back to an old goal before each
-    // script tick. Continue the rendered turn from our last correction,
-    // unless the engine itself has already advanced farther.
-    fn steer(previous: Option<Self>, measured: f32, desired: f32, dt: f32) -> Option<f32> {
-        let last = previous.and_then(|step| step.steered);
-        let error = angle_delta_rad(desired, measured).abs();
-        let tolerance = if last.is_some() {
-            0.05
-        } else {
-            LOCO_HEADING_TURN_RAD
-        };
-        if !measured.is_finite() || error < tolerance {
-            return None;
-        }
-        let from = last
-            .filter(|yaw| angle_delta_rad(desired, *yaw).abs() < error)
-            .unwrap_or(measured);
-        let next = slerp_heading(from, desired, dt.min(0.05));
-        Some(angle_delta_rad(next, 0.0))
+// A native task may keep steering back to an old goal before each
+// script tick. Continue the rendered turn from our last correction,
+// unless the engine itself has already advanced farther.
+fn steer(last: Option<f32>, measured: f32, desired: f32, dt: f32) -> Option<f32> {
+    let error = angle_delta_rad(desired, measured).abs();
+    let tolerance = if last.is_some() {
+        0.05
+    } else {
+        LOCO_HEADING_TURN_RAD
+    };
+    if !measured.is_finite() || error < tolerance {
+        return None;
     }
+    let from = last
+        .filter(|yaw| angle_delta_rad(desired, *yaw).abs() < error)
+        .unwrap_or(measured);
+    let next = slerp_heading(from, desired, dt.min(0.05));
+    Some(angle_delta_rad(next, 0.0))
+}
 
+impl MovingSample {
     /// A missing physics read also lowers the interpolated velocities on
     /// either side of it. Coast briefly along the measured stride only while
     /// positions independently confirm forward travel at a comparable speed.
@@ -331,6 +330,7 @@ pub struct RemotePedLocoState {
     pub track_vel_xy: [f32; 2],
     pub active_move_task: bool,
     moving: Option<MovingSample>,
+    idle_turn: Option<(Instant, f32)>,
     braking: Option<BrakingPose>,
     /// Turn tasks given since the standing ped last faced the right way.
     pub turn_tries: u8,
@@ -352,14 +352,17 @@ impl RemotePedLocoState {
         self.last_gait = GaitTier::Idle;
         self.track_vel_xy = [0.0; 2];
         self.moving = None;
+        self.idle_turn = None;
         self.braking = None;
         self.active_move_task = false;
         self.turn_tries = 0;
     }
 
     /// One authoritative turn step, only for a diverging native task.
-    pub fn moving_heading_step(&self) -> Option<f32> {
-        self.moving.and_then(|sample| sample.steered)
+    pub fn heading_step(&self) -> Option<f32> {
+        self.moving
+            .and_then(|sample| sample.steered)
+            .or_else(|| self.idle_turn.map(|(_, heading)| heading))
     }
 
     /// Horizontal position while native root motion is winding down.
@@ -651,6 +654,7 @@ pub fn plan_remote_ped_locomotion(
     // Keep the shortest turn, but do not accumulate full turns in the
     // native motion packet when a runner circles the observer.
     let smooth_hdg = angle_delta_rad(slerp_heading(state.smoothed_heading, target_hdg, dt_s), 0.0);
+    let idle_turn = state.idle_turn.take();
     let braking = state.braking.take();
     let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
         // Only use the live engine position to start tracking. Switching back to
@@ -672,7 +676,12 @@ pub fn plan_remote_ped_locomotion(
             velocity: [vx, vy],
             time: now,
             last_confirmed,
-            steered: MovingSample::steer(previous, current_heading, smooth_hdg, dt),
+            steered: steer(
+                previous.and_then(|step| step.steered),
+                current_heading,
+                smooth_hdg,
+                dt,
+            ),
         });
         state.track_vel_xy = [vx, vy];
         (Some(shown), Some([vx, vy]), horiz_speed)
@@ -763,7 +772,7 @@ pub fn plan_remote_ped_locomotion(
         }
 
         let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02
-            || state.moving_heading_step().is_some();
+            || state.heading_step().is_some();
         if update_heading {
             state.last_applied_heading = smooth_hdg;
         }
@@ -792,6 +801,15 @@ pub fn plan_remote_ped_locomotion(
         };
     }
 
+    // A native turn can leave a stationary body facing the old goal
+    // through every retry. Advance the visible yaw between tasks too.
+    // Never carry that override across a pause, walk, snap or jump.
+    if vz.abs() < 0.5 {
+        let last = idle_turn
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= Duration::from_millis(150))
+            .map(|(_, yaw)| yaw);
+        state.idle_turn = steer(last, current_heading, target_hdg, dt).map(|yaw| (now, yaw));
+    }
     let hdg_delta = angle_delta_rad(target_hdg, sanitize_f32(current_heading)).abs();
     let hdg_due = state
         .last_heading_task_at
@@ -813,7 +831,8 @@ pub fn plan_remote_ped_locomotion(
         };
     }
 
-    let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02;
+    let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02
+        || state.idle_turn.is_some();
     if update_heading {
         state.last_applied_heading = smooth_hdg;
     }

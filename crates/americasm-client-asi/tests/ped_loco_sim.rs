@@ -755,7 +755,7 @@ fn an_active_runner_facing_away_retries_without_restarting_the_move_task() {
             panic!("must keep the running task {cmd:?}")
         };
         assert_eq!(update_heading, i < 3, "frame {i} engine facing {actual}");
-        let steer = st.moving_heading_step();
+        let steer = st.heading_step();
         if i < 3 {
             let next = steer.expect("the stale native heading needs a direct turn step");
             let turn = americasm::world_sync::angle_delta_rad(next, actual);
@@ -792,7 +792,7 @@ fn repeated_native_turns_towards_an_old_goal_do_not_cancel_the_rendered_turn() {
                 false,
                 start + Duration::from_secs_f32(at),
             );
-            let shown = st.moving_heading_step().unwrap_or(-1.58);
+            let shown = st.heading_step().unwrap_or(-1.58);
             assert!(delta(shown, last).abs() <= 6.5 * dt + 0.0001);
             last = shown;
         }
@@ -800,7 +800,7 @@ fn repeated_native_turns_towards_an_old_goal_do_not_cancel_the_rendered_turn() {
         println!("{fps} Hz residual yaw {:.1} deg", error.to_degrees());
         assert!(error < 0.05);
         st.reset_after_snap();
-        assert_eq!(st.moving_heading_step(), None);
+        assert_eq!(st.heading_step(), None);
     }
 }
 
@@ -822,7 +822,7 @@ fn unavailable_native_tasks_do_not_drop_placed_strides() {
     assert!(matches!(first, LocomotionCommand::GoToPoint { .. }));
     // The fallback still places the actor and sets heading directly.
     st.rollback_failed_move_task();
-    assert_eq!(st.moving_heading_step(), None);
+    assert_eq!(st.heading_step(), None);
     let next = plan_remote_ped_locomotion(
         &mut st,
         [0.; 3],
@@ -1125,4 +1125,110 @@ fn idle_peers_do_not_chase_small_independent_physics_drifts() {
         );
         assert_eq!(st.settling_xy(), None);
     }
+}
+
+#[test]
+fn idle_pivots_finish_in_bounded_steps_even_when_native_turns_are_ignored() {
+    // At 30 Hz a body stayed at 0 through four turns, snapped to 90
+    // after 1.33 s, then turned back while the target stayed at 90.
+    for fps in [20, 30, 60, 120] {
+        let start = Instant::now();
+        let dt = 1.0 / fps as f32;
+        let mut st = RemotePedLocoState::with_initial_heading(0.);
+        let mut engine = 0.0;
+        let mut worst = 0.0_f32;
+        let mut stalled = 0;
+        let mut settled = 0;
+        let goal = std::f32::consts::FRAC_PI_2;
+        for i in 0..(2 * fps) {
+            let time = i as f32 * dt;
+            let target = goal * (time / 0.20).min(1.0);
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                [0.; 3],
+                engine,
+                [0.; 3],
+                target,
+                [0.; 3],
+                dt,
+                false,
+                start + Duration::from_secs_f32(time),
+            );
+            let next = match cmd {
+                LocomotionCommand::AchieveHeading { heading, snap } => st
+                    .heading_step()
+                    .unwrap_or(if snap { heading } else { engine }),
+                LocomotionCommand::HoldNativeTask {
+                    update_heading: true,
+                    ..
+                } => st.heading_step().unwrap_or(engine),
+                LocomotionCommand::HoldNativeTask { .. } => engine,
+                _ => panic!("a standing turn must leave the feet in place"),
+            };
+            if time >= 0.4 && (target - next).abs() > 0.05 {
+                stalled += 1;
+            }
+            if time > 1.0 && st.heading_step().is_none() {
+                settled += 1;
+            }
+            worst = worst.max((next - engine).abs());
+            engine = next;
+        }
+        println!(
+            "{fps} Hz, stalled frames {stalled}, max step {:.1} deg",
+            worst.to_degrees()
+        );
+        assert_eq!(stalled, 0);
+        assert!(worst <= 6.5 * dt + 0.001);
+        assert!(settled > fps / 2);
+    }
+}
+
+#[test]
+fn resting_turns_cross_pi_and_forget_assistance_after_an_interruption() {
+    let now = Instant::now();
+    let delta = americasm::world_sync::angle_delta_rad;
+    let pos = [0.; 3];
+    let dt = 0.033;
+    let plan = |st: &mut RemotePedLocoState, ms, vel, force| {
+        plan_remote_ped_locomotion(
+            st,
+            pos,
+            3.0,
+            pos,
+            -1.6,
+            vel,
+            dt,
+            force,
+            now + Duration::from_millis(ms),
+        )
+    };
+    let mut baseline = RemotePedLocoState::with_initial_heading(3.);
+    let mut last = 3.0;
+    for i in 0..10 {
+        let cmd = plan(&mut baseline, 33 * i, [0.; 3], false);
+        assert!(matches!(
+            cmd,
+            LocomotionCommand::AchieveHeading { .. }
+                | LocomotionCommand::HoldNativeTask {
+                    update_heading: true,
+                    ..
+                }
+        ));
+        let shown = baseline.heading_step().unwrap();
+        assert!((-0.0001..=6.5 * dt + 0.0001).contains(&delta(shown, last)));
+        last = shown;
+    }
+    assert!(delta(last, -1.6).abs() < 0.05);
+
+    let mut paused = baseline.clone();
+    plan(&mut paused, 520, [0.; 3], false);
+    assert!((delta(paused.heading_step().unwrap(), 3.) - 6.5 * dt).abs() < 0.001);
+    for (vel, force) in [([0., 0., 2.], false), ([0.; 3], true)] {
+        let mut st = baseline.clone();
+        plan(&mut st, 330, vel, force);
+        assert_eq!(st.heading_step(), None);
+    }
+    plan(&mut baseline, 330, [3., 0., 0.], false);
+    assert!((delta(baseline.heading_step().unwrap(), 3.) - 6.5 * dt).abs() < 0.001);
 }
