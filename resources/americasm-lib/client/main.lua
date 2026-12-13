@@ -1,9 +1,147 @@
 -- Client-side developer toolkit: async TriggerCallback, [E] interaction zones, and toast/help wrappers.
 
 local nextReqId = 1
+local clockMs = 0
+local MAX_PENDING_CALLBACKS = 256
+local MAX_COMPLETED_RESULTS = 256
+local DEFAULT_CALLBACK_TIMEOUT_MS = 10000
+
 local pendingCallbacks = {}
+local pendingOrder = {}
+local pendingHead = 1
+local pendingTail = 0
+local pendingCount = 0
+
 local completedResults = {}
+local completedOrder = {}
+local completedHead = 1
+local completedTail = 0
+local completedCount = 0
+
 local interactZones = {}
+
+local function getCallbackTimeoutMs()
+    local configured = CtaLibConfig and tonumber(CtaLibConfig.callbackTimeoutMs) or DEFAULT_CALLBACK_TIMEOUT_MS
+    if configured < 100 then
+        return 100
+    end
+    return math.floor(configured)
+end
+
+local function getResultTtlMs()
+    local configured = CtaLibConfig and tonumber(CtaLibConfig.callbackResultTtlMs) or getCallbackTimeoutMs()
+    if configured < 100 then
+        return 100
+    end
+    return math.floor(configured)
+end
+
+local function compactPendingQueue()
+    if pendingCount <= 0 then
+        pendingOrder = {}
+        pendingHead = 1
+        pendingTail = 0
+        pendingCount = 0
+    end
+end
+
+local function compactCompletedQueue()
+    if completedCount <= 0 then
+        completedOrder = {}
+        completedHead = 1
+        completedTail = 0
+        completedCount = 0
+    end
+end
+
+local function evictOldestPending()
+    while pendingHead <= pendingTail do
+        local oldId = pendingOrder[pendingHead]
+        pendingOrder[pendingHead] = nil
+        pendingHead = pendingHead + 1
+        if oldId ~= nil and pendingCallbacks[oldId] ~= nil then
+            pendingCallbacks[oldId] = nil
+            pendingCount = pendingCount - 1
+            break
+        end
+    end
+    compactPendingQueue()
+end
+
+local function evictOldestCompleted()
+    while completedHead <= completedTail do
+        local oldId = completedOrder[completedHead]
+        completedOrder[completedHead] = nil
+        completedHead = completedHead + 1
+        if oldId ~= nil and completedResults[oldId] ~= nil then
+            completedResults[oldId] = nil
+            completedCount = completedCount - 1
+            break
+        end
+    end
+    compactCompletedQueue()
+end
+
+local function pruneCallbacks(now)
+    while pendingHead <= pendingTail do
+        local id = pendingOrder[pendingHead]
+        local entry = id ~= nil and pendingCallbacks[id] or nil
+        if entry == nil then
+            pendingOrder[pendingHead] = nil
+            pendingHead = pendingHead + 1
+        elseif now >= entry.expiresAtMs then
+            pendingOrder[pendingHead] = nil
+            pendingHead = pendingHead + 1
+            pendingCallbacks[id] = nil
+            pendingCount = pendingCount - 1
+        else
+            break
+        end
+    end
+    compactPendingQueue()
+
+    while completedHead <= completedTail do
+        local id = completedOrder[completedHead]
+        local entry = id ~= nil and completedResults[id] or nil
+        if entry == nil then
+            completedOrder[completedHead] = nil
+            completedHead = completedHead + 1
+        elseif now >= entry.expiresAtMs then
+            completedOrder[completedHead] = nil
+            completedHead = completedHead + 1
+            completedResults[id] = nil
+            completedCount = completedCount - 1
+        else
+            break
+        end
+    end
+    compactCompletedQueue()
+end
+
+local function clearCallbacks()
+    pendingCallbacks = {}
+    pendingOrder = {}
+    pendingHead = 1
+    pendingTail = 0
+    pendingCount = 0
+    completedResults = {}
+    completedOrder = {}
+    completedHead = 1
+    completedTail = 0
+    completedCount = 0
+end
+
+if type(OnTick) == "function" then
+    OnTick(function(dtMs)
+        local delta = tonumber(dtMs) or 0
+        if delta > 0 then
+            clockMs = clockMs + delta
+        end
+        if pendingCount > 0 or completedCount > 0 then
+            pruneCallbacks(clockMs)
+        end
+    end)
+end
 
 local function notifyClient(text)
     local msg = CtaLib.Trim(tostring(text or ""))
@@ -33,13 +171,21 @@ local function triggerCallback(name, ...)
     if key == "" then
         return 0
     end
+    pruneCallbacks(clockMs)
+    while pendingCount >= MAX_PENDING_CALLBACKS do
+        evictOldestPending()
+    end
     local reqId = nextReqId
     nextReqId = nextReqId + 1
     local args = { ... }
     pendingCallbacks[reqId] = {
         name = key,
-        createdAt = os.time(),
+        createdAtMs = clockMs,
+        expiresAtMs = clockMs + getCallbackTimeoutMs(),
     }
+    pendingTail = pendingTail + 1
+    pendingOrder[pendingTail] = reqId
+    pendingCount = pendingCount + 1
     TriggerServerEvent("cta:lib:callbackRequest", reqId, key, args)
     return reqId
 end
@@ -94,12 +240,26 @@ RegisterCommand("+cta_lib_interact", function(src, args)
 end, false)
 
 RegisterNetEvent("cta:lib:callbackResponse", function(reqId, ok, result)
-    local id = tonumber(reqId) or 0
+    pruneCallbacks(clockMs)
+    local id = tonumber(reqId)
+    if id == nil or id <= 0 or pendingCallbacks[id] == nil then
+        return
+    end
     pendingCallbacks[id] = nil
+    pendingCount = pendingCount - 1
+    compactPendingQueue()
+    while completedCount >= MAX_COMPLETED_RESULTS do
+        evictOldestCompleted()
+    end
     completedResults[id] = {
         ok = (ok == true),
         result = result,
+        completedAtMs = clockMs,
+        expiresAtMs = clockMs + getResultTtlMs(),
     }
+    completedTail = completedTail + 1
+    completedOrder[completedTail] = id
+    completedCount = completedCount + 1
 end)
 
 RegisterNetEvent("cta:lib:notify", function(text)
@@ -199,7 +359,30 @@ exports("TriggerCallback", function(name, ...)
 end)
 
 exports("GetCallbackResult", function(reqId)
-    return completedResults[tonumber(reqId) or 0]
+    pruneCallbacks(clockMs)
+    local id = tonumber(reqId)
+    if id == nil or id <= 0 then
+        return nil
+    end
+    local entry = completedResults[id]
+    if entry == nil then
+        return nil
+    end
+    completedResults[id] = nil
+    completedCount = completedCount - 1
+    compactCompletedQueue()
+    return {
+        ok = entry.ok,
+        result = entry.result,
+    }
+end)
+
+exports("GetCallbackStats", function()
+    pruneCallbacks(clockMs)
+    return {
+        pending = pendingCount,
+        completed = completedCount,
+    }
 end)
 
 exports("RegisterInteractZone", function(id, x, y, z, radius, prompt, eventName)
@@ -230,5 +413,12 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-lib" then
         print("americasm-lib client toolkit ready")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-lib" then
+        clearCallbacks()
+        interactZones = {}
     end
 end)

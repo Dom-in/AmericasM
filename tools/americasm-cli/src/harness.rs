@@ -1082,3 +1082,134 @@ fn script_value_to_lua(lua: &Lua, v: &ScriptValue) -> mlua::Result<Value> {
         }
     }
 }
+
+#[cfg(test)]
+mod r08_client_tests {
+    use super::*;
+
+    fn stats_counts(v: &ScriptValue) -> (i64, i64) {
+        let ScriptValue::Map(m) = v else {
+            panic!("expected stats map, got {v:?}");
+        };
+        let p = match m.get("pending") {
+            Some(ScriptValue::Int(i)) => *i,
+            other => panic!("expected int pending, got {other:?}"),
+        };
+        let c = match m.get("completed") {
+            Some(ScriptValue::Int(i)) => *i,
+            other => panic!("expected int completed, got {other:?}"),
+        };
+        (p, c)
+    }
+
+    #[test]
+    fn r08_client_callbacks_bound_lost_pending_expire_to_zero_and_ignore_late_replies() {
+        let lib_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/americasm-lib");
+        let bundle = ResourceBundle::load_from_dir(&lib_dir).expect("load americasm-lib");
+        let host = InMemoryHostApi::new();
+        host.register_resource_capabilities(
+            bundle.name(),
+            bundle.manifest.resource.api_version,
+            bundle.manifest.capabilities,
+        );
+        let mut rt = LuaScriptRuntime::new(
+            ScriptSide::Client,
+            LuaSandboxConfig {
+                hard_budget_us: 250_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        rt.load_resource(&bundle, &host).expect("load client lib");
+
+        // 1. Trigger 400 callbacks with zero server replies -> pending strictly capped at 256.
+        let mut last_lost_id = 0i64;
+        for i in 0..400 {
+            let id = rt
+                .call_export(
+                    "americasm-lib",
+                    "TriggerCallback",
+                    vec![ScriptValue::Str("test:lost".to_owned()), ScriptValue::Int(i)],
+                    &host,
+                )
+                .unwrap();
+            if let ScriptValue::Int(n) = id {
+                last_lost_id = n;
+            }
+        }
+        let _ = host.drain_outbound_events();
+        let (pending, completed) = stats_counts(
+            &rt.call_export("americasm-lib", "GetCallbackStats", vec![], &host)
+                .unwrap(),
+        );
+        assert_eq!(pending, 256, "pendingCallbacks must cap at 256");
+        assert_eq!(completed, 0);
+
+        // 2. Advance ticks past 10s timeout -> pending returns to 0/0 baseline.
+        for _ in 0..25 {
+            rt.tick(500, &host).unwrap();
+        }
+        let (pending, completed) = stats_counts(
+            &rt.call_export("americasm-lib", "GetCallbackStats", vec![], &host)
+                .unwrap(),
+        );
+        assert_eq!((pending, completed), (0, 0), "expired pending must return to 0/0");
+
+        // 3. Trigger a fresh request, then send a late reply for the expired request -> ignored!
+        let fresh_id = match rt
+            .call_export(
+                "americasm-lib",
+                "TriggerCallback",
+                vec![ScriptValue::Str("test:fresh".to_owned())],
+                &host,
+            )
+            .unwrap()
+        {
+            ScriptValue::Int(n) => n,
+            other => panic!("expected int id, got {other:?}"),
+        };
+        assert!(fresh_id > last_lost_id);
+
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "cta:lib:callbackResponse".to_owned(),
+                source: Some(PlayerId(0)),
+                args: vec![
+                    ScriptValue::Int(last_lost_id),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Str("stale".to_owned()),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.call_export(
+                "americasm-lib",
+                "GetCallbackResult",
+                vec![ScriptValue::Int(last_lost_id)],
+                &host,
+            )
+            .unwrap(),
+            ScriptValue::Null,
+            "late reply for expired reqId must not resolve"
+        );
+        assert_eq!(
+            rt.call_export(
+                "americasm-lib",
+                "GetCallbackResult",
+                vec![ScriptValue::Int(fresh_id)],
+                &host,
+            )
+            .unwrap(),
+            ScriptValue::Null,
+            "old reply must never resolve newer pending request"
+        );
+
+        // 4. Full dual-VM Lua test suite inside resources/americasm-lib/tests/ passes cleanly.
+        let rep = run_resource_tests(&lib_dir, lib_dir.parent()).expect("americasm-lib tests");
+        assert_eq!(rep.test_files_executed, 1);
+        assert_eq!(rep.server_leaked_handles, 0);
+        assert_eq!(rep.client_leaked_handles, 0);
+    }
+}
