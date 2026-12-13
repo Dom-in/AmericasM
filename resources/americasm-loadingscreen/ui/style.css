@@ -9,6 +9,8 @@
   --ls-blue: #4CA3E8;
   --ls-text: #E6ECF5;
   --ls-muted: #8B99AD;
+  --ui-text-scale: 1;
+  --ui-safe-inset: 0px;
 }
 
 * {
@@ -24,7 +26,7 @@ body {
   background-color: transparent;
   color: var(--ls-text);
   font-family: "Outfit", "Segoe UI", system-ui, sans-serif;
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-text-scale));
   line-height: 1.45;
   overflow: hidden;
 }
@@ -35,7 +37,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: calc(24px + var(--ui-safe-inset));
   background-color: var(--ls-bg);
 }
 
@@ -219,4 +221,27 @@ body {
 
 @media (prefers-reduced-motion: no-preference) {
   .ls-bar-fill { transition: width 160ms linear; }
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] .ls-bar-fill {
+  transition: none !important;
+  animation: none !important;
+}
+
+[data-high-contrast="true"] {
+  --ls-border: #8FA8C8;
+  --ls-muted: #C2D0E3;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --ls-border: #8FA8C8;
+    --ls-muted: #C2D0E3;
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--ls-blue);
+  outline-offset: 2px;
 }

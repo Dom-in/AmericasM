@@ -2059,9 +2059,90 @@ impl DirectoryFetchSlot {
     }
 }
 
+/// Shared UI accessibility profile across native DX12 overlay and HTML NUI surfaces (U20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiAccessibilityProfile {
+    /// Text scale multiplier (`0.85..=1.50`, default `1.0`).
+    pub text_scale: f32,
+    /// Safe-area margin inset in logical pixels (`0..=64`, default `0`).
+    pub safe_area_inset_px: i32,
+    /// High-contrast borders and muted text for readability.
+    pub high_contrast: bool,
+    /// Suppress non-essential UI animations/transitions.
+    pub reduced_motion: bool,
+}
+
+impl Default for UiAccessibilityProfile {
+    fn default() -> Self {
+        Self {
+            text_scale: 1.0,
+            safe_area_inset_px: 0,
+            high_contrast: false,
+            reduced_motion: false,
+        }
+    }
+}
+
+impl UiAccessibilityProfile {
+    pub fn normalized(self) -> Self {
+        let text_scale = if self.text_scale.is_finite() {
+            self.text_scale.clamp(0.85, 1.50)
+        } else {
+            1.0
+        };
+        Self {
+            text_scale,
+            safe_area_inset_px: self.safe_area_inset_px.clamp(0, 64),
+            high_contrast: self.high_contrast,
+            reduced_motion: self.reduced_motion,
+        }
+    }
+
+    pub fn scaled_px(self, base_px: u16) -> u16 {
+        let norm = self.normalized();
+        ((f32::from(base_px) * norm.text_scale).round() as u16).clamp(8, 128)
+    }
+
+    pub fn safe_rect(self, width: i32, height: i32) -> (i32, i32, i32, i32) {
+        let max_inset = ((width.min(height) - 1) / 2).max(0);
+        let inset = self.normalized().safe_area_inset_px.min(max_inset);
+        (
+            inset,
+            inset,
+            (width - inset).max(inset + 1),
+            (height - inset).max(inset + 1),
+        )
+    }
+
+    pub fn border_color(self) -> [u8; 4] {
+        if self.high_contrast {
+            [0x8F, 0xA8, 0xC8, 0xFF]
+        } else {
+            COL_BORDER
+        }
+    }
+
+    pub fn muted_text_color(self) -> [u8; 4] {
+        if self.high_contrast {
+            [0xC2, 0xD0, 0xE3, 0xFF]
+        } else {
+            COL_TEXT_MUTED
+        }
+    }
+
+    pub fn to_nui_json(self) -> String {
+        let norm = self.normalized();
+        format!(
+            r#"{{"type":"ui:accessibility","textScale":{:.2},"safeAreaInsetPx":{},"highContrast":{},"reducedMotion":{}}}"#,
+            norm.text_scale, norm.safe_area_inset_px, norm.high_contrast, norm.reduced_motion
+        )
+    }
+}
+
 /// Complete stateful UI controller for the standalone cross-fork Design #2 overlay.
 pub struct StandaloneOverlayUi {
     pub screen: OverlayScreen,
+    pub accessibility: UiAccessibilityProfile,
     pub browser_view: BrowserView,
     pub direct_connect_open: bool,
     pub tab: BrowserTab,
@@ -2172,6 +2253,7 @@ impl StandaloneOverlayUi {
     pub fn new(masterlist_url: impl Into<String>) -> Self {
         Self {
             screen: OverlayScreen::StartupBrowser,
+            accessibility: UiAccessibilityProfile::default(),
             browser_view: BrowserView::Home,
             direct_connect_open: false,
             tab: BrowserTab::All,
@@ -4263,6 +4345,11 @@ impl StandaloneOverlayUi {
         }
     }
 
+    /// Applies a normalized shared accessibility profile (scalable text, safe area, contrast, reduced motion).
+    pub fn set_accessibility(&mut self, profile: UiAccessibilityProfile) {
+        self.accessibility = profile.normalized();
+    }
+
     /// Handles `Enter` to execute `F8` console command, submit Direct Connect, or send Chat.
     pub fn on_enter(&mut self) -> Option<OverlayCommand> {
         if self.console_open {
@@ -4271,6 +4358,13 @@ impl StandaloneOverlayUi {
             return self.execute_console_command(&cmd);
         }
         if self.screen == OverlayScreen::StartupBrowser {
+            if let Some(card) = self.disconnect_card.take() {
+                self.begin_loading(&card.endpoint, &card.server_name);
+                return Some(OverlayCommand::Connect {
+                    endpoint: card.endpoint,
+                    server_name: card.server_name,
+                });
+            }
             return self.submit_connect();
         }
         if self.screen == OverlayScreen::InWorld && self.creator_open {
@@ -4322,6 +4416,10 @@ impl StandaloneOverlayUi {
                 None
             }
             OverlayScreen::StartupBrowser => {
+                if self.disconnect_card.is_some() {
+                    self.disconnect_card = None;
+                    return None;
+                }
                 self.direct_connect_open = false;
                 self.direct_connect_focused = false;
                 self.direct_connect_select_all = false;
@@ -4370,6 +4468,11 @@ impl StandaloneOverlayUi {
             OverlayScreen::InWorld => 3,
         });
         self.hash_streamer_state(&mut h);
+        let a11y = self.accessibility.normalized();
+        h.u16((a11y.text_scale * 100.0).round() as u16);
+        h.u32(a11y.safe_area_inset_px as u32);
+        h.bool(a11y.high_contrast);
+        h.bool(a11y.reduced_motion);
         h.bool(self.console_open);
         if self.console_open {
             h.str(&self.console_input);
@@ -11538,5 +11641,91 @@ mod f09_f11_browser_refresh_tests {
 
         let batch2 = select_ping_probe_endpoints(&many, &HashSet::new(), &HashSet::new(), &[], &mut cursor, 16);
         assert_ne!(batch1[2], batch2[0], "non-favorite/non-visible rows must rotate across refreshes");
+    }
+}
+
+#[cfg(test)]
+mod u20_accessibility_tests {
+    use super::*;
+
+    #[test]
+    fn accessibility_profile_normalizes_safe_rect_and_emits_shared_nui_json() {
+        let clamped = UiAccessibilityProfile {
+            text_scale: 9.0,
+            safe_area_inset_px: 200,
+            high_contrast: true,
+            reduced_motion: true,
+        }
+        .normalized();
+        assert!((clamped.text_scale - 1.5).abs() < 0.001);
+        assert_eq!(clamped.safe_area_inset_px, 64);
+        assert_eq!(clamped.scaled_px(16), 24);
+        // Safe rect at 720p, 4K, ultrawide, and tiny viewports never inverts.
+        assert_eq!(clamped.safe_rect(1280, 720), (64, 64, 1216, 656));
+        assert_eq!(clamped.safe_rect(3840, 2160), (64, 64, 3776, 2096));
+        assert_eq!(clamped.safe_rect(3440, 1440), (64, 64, 3376, 1376));
+        let (l, t, r, b) = clamped.safe_rect(80, 80);
+        assert!(l < r && t < b, "tiny viewport safe rect must stay valid");
+
+        let json = clamped.to_nui_json();
+        assert!(json.contains("\"type\":\"ui:accessibility\""));
+        assert!(json.contains("\"textScale\":1.50"));
+        assert!(json.contains("\"safeAreaInsetPx\":64"));
+        assert!(json.contains("\"highContrast\":true"));
+        assert!(json.contains("\"reducedMotion\":true"));
+
+        let nan_safe = UiAccessibilityProfile {
+            text_scale: f32::NAN,
+            safe_area_inset_px: -10,
+            high_contrast: false,
+            reduced_motion: false,
+        }
+        .normalized();
+        assert!((nan_safe.text_scale - 1.0).abs() < 0.001);
+        assert_eq!(nan_safe.safe_area_inset_px, 0);
+    }
+
+    #[test]
+    fn accessibility_invalidates_fingerprint_and_disconnect_card_is_keyboard_accessible() {
+        let mut ui = StandaloneOverlayUi::new("");
+        let hud = InWorldHudSnapshot::default();
+        let fp_default = ui.compute_ui_fingerprint(1280, 720, &hud);
+        ui.set_accessibility(UiAccessibilityProfile {
+            text_scale: 1.25,
+            safe_area_inset_px: 24,
+            high_contrast: true,
+            reduced_motion: true,
+        });
+        let fp_a11y = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(fp_default, fp_a11y, "accessibility change must invalidate UI fingerprint");
+
+        // Error/disconnect card must support keyboard Enter (retry) and Escape (dismiss).
+        ui.show_disconnect_card(
+            "127.0.0.1:30120".to_owned(),
+            "Test Server".to_owned(),
+            "Connection timed out".to_owned(),
+        );
+        assert!(ui.disconnect_card.is_some());
+        let cmd = ui.on_enter();
+        assert!(matches!(
+            cmd,
+            Some(OverlayCommand::Connect { ref endpoint, .. }) if endpoint == "127.0.0.1:30120"
+        ));
+        assert!(ui.disconnect_card.is_none());
+
+        ui.show_disconnect_card(
+            "127.0.0.1:30120".to_owned(),
+            "Test Server".to_owned(),
+            "Connection timed out".to_owned(),
+        );
+        assert!(ui.disconnect_card.is_some());
+        ui.on_escape();
+        assert!(ui.disconnect_card.is_none(), "Escape must dismiss disconnect error card");
+
+        // Neutral loading stage copy has no location-specific default.
+        for stage in LoadingStage::ALL {
+            let lbl = stage.label().to_ascii_lowercase();
+            assert!(!lbl.contains("vice city") && !lbl.contains("leonida") && !lbl.contains("miami"));
+        }
     }
 }

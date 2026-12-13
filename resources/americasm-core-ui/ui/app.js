@@ -187,6 +187,29 @@
     return out;
   }
 
+  function applyAccessibility(profile) {
+    if (!profile || typeof profile !== "object") {
+      return;
+    }
+    const root = document.documentElement;
+    const rawScale = Number(profile.textScale);
+    const scale = Number.isFinite(rawScale) ? Math.max(0.85, Math.min(1.5, rawScale)) : 1;
+    const rawInset = Number(profile.safeAreaInsetPx);
+    const inset = Number.isFinite(rawInset) ? Math.max(0, Math.min(64, Math.round(rawInset))) : 0;
+    root.style.setProperty("--ui-text-scale", String(scale));
+    root.style.setProperty("--ui-safe-inset", String(inset) + "px");
+    if (profile.highContrast) {
+      root.setAttribute("data-high-contrast", "true");
+    } else {
+      root.removeAttribute("data-high-contrast");
+    }
+    if (profile.reducedMotion) {
+      root.setAttribute("data-reduced-motion", "true");
+    } else {
+      root.removeAttribute("data-reduced-motion");
+    }
+  }
+
   function applyChatOwner(owner) {
     const isNui = owner === "nui";
     state.chatOwner = isNui ? "nui" : "native";
@@ -480,6 +503,9 @@
         state.servers = Array.isArray(msg.servers) ? msg.servers : [];
         showView("view-browser");
         renderServerBrowser();
+        break;
+      case "ui:accessibility":
+        applyAccessibility(msg);
         break;
       case "chat:mode":
         applyChatOwner(msg.owner);
