@@ -8,11 +8,14 @@ use std::process::ExitCode;
 use americasm_cli::{
     ConflictsCliOptions, DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M,
     DEFAULT_SNAPBACK_THRESHOLD_M, DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS,
-    DEFAULT_STRESS_DURATION_SECS, DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ, DevWatchConfig,
-    ImportOutcome, StressConfig, TemplateKind, check_assets, evaluate_conflicts_exit_code,
-    generate_docs, import_fivem, run_conflicts_check, run_dev_watch, run_resource_tests,
-    run_stress_test, scaffold_resource, validate_path, verify_signatures,
+    DEFAULT_STRESS_DURATION_SECS, DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ,
+    DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, StressConfig,
+    TemplateKind, WorkbenchConfig, check_assets, evaluate_conflicts_exit_code,
+    format_extraction_json, generate_docs, import_fivem, run_conflicts_check, run_dev_watch,
+    run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests, run_stress_test,
+    run_workbench, scaffold_resource, validate_path, verify_signatures,
 };
+use americasm_nui::workbench::{DEFAULT_TIMEOUT_MS, LatencyConfig, ViewportConfig, ViewportPreset};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -142,6 +145,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         once: bool,
     },
+    /// Resource translation toolkit for resource authors (`check`, `extract`, `template`).
+    I18n {
+        #[command(subcommand)]
+        action: I18nAction,
+    },
     /// Spawn N independent encrypted LMP2/LMP3 UDP clients to verify throughput, RTT, and zero rubber-banding.
     Stress {
         /// Target server UDP address (`host:port`).
@@ -168,6 +176,99 @@ enum Commands {
         /// Emit only the compact JSON summary line (omit the human-readable table).
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Launch the Visual NUI Workbench to preview and test a resource's NUI without starting the game.
+    Workbench {
+        /// Path to the resource directory containing resource.toml and [nui] assets.
+        resource: PathBuf,
+        /// Loopback HTTP port for the Workbench UI (127.0.0.1:<port>).
+        #[arg(long, default_value_t = DEFAULT_WORKBENCH_PORT)]
+        port: u16,
+        /// Viewport preset (720p, 1080p, 1440p, 4k, 21:9, 21:9-fhd, 32:9, or WxH).
+        #[arg(long, default_value = "1080p")]
+        viewport: String,
+        /// Viewport DPI scale factor (0.5..=4.0).
+        #[arg(long, default_value_t = 1.0)]
+        dpi: f32,
+        /// Default simulated callback round-trip latency in milliseconds.
+        #[arg(long, default_value_t = 0)]
+        latency_ms: u64,
+        /// Simulated callback timeout threshold in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u64,
+        /// Deterministic simulated callback latency jitter in milliseconds.
+        #[arg(long, default_value_t = 0)]
+        jitter_ms: u64,
+        /// Optional path to a JSON file containing mock callback rules.
+        #[arg(long)]
+        mock_file: Option<PathBuf>,
+        /// Optional initial SendNUIMessage JSON payload(s) to send on startup.
+        #[arg(long = "send")]
+        send: Vec<String>,
+        /// File-change live-reload poll interval in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_WORKBENCH_POLL_MS)]
+        poll_ms: u64,
+        /// Disable automatic file-change live reload watcher.
+        #[arg(long, default_value_t = false)]
+        no_watch: bool,
+        /// Audit/simulate once and exit immediately without starting the HTTP server.
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Fail with non-zero exit code in --once mode if any NUI asset violates strict CSP.
+        #[arg(long, default_value_t = false)]
+        strict_csp: bool,
+        /// Emit full JSON state snapshot in --once mode.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Optional Win32 parent HWND to attach live WebView2 directly.
+        #[arg(long)]
+        webview2_hwnd: Option<usize>,
+        /// Optional isolated WebView2 user-data folder when attaching live WebView2.
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum I18nAction {
+    /// Validate translation catalogs, placeholders, missing keys, and unused keys.
+    Check {
+        /// Resource directory or resources collection directory.
+        path: PathBuf,
+        /// Base/source locale tag (default: "en").
+        #[arg(long, default_value = "en")]
+        base: String,
+        /// Treat warnings (unused keys, empty translations, dynamic sites) as errors.
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+        /// Emit compact JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Statically extract translation keys and source file:line references from Lua/JS files.
+    Extract {
+        /// Resource directory to scan.
+        path: PathBuf,
+        /// Optional output JSON file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Generate an annotated translator template (or flat catalog) for a target locale.
+    Template {
+        /// Resource directory.
+        path: PathBuf,
+        /// Target BCP-47 locale tag (e.g. "pt-BR", "es", "fr").
+        #[arg(long)]
+        lang: String,
+        /// Base/source locale tag (default: "en").
+        #[arg(long, default_value = "en")]
+        base: String,
+        /// Emit a flat runtime-ready locales/<lang>.json instead of annotated translator metadata.
+        #[arg(long, default_value_t = false)]
+        flat: bool,
+        /// Optional output file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -487,6 +588,172 @@ fn main() -> ExitCode {
                     } else {
                         ExitCode::FAILURE
                     }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::I18n { action } => match action {
+            I18nAction::Check {
+                path,
+                base,
+                strict,
+                json,
+            } => match run_i18n_check(&path, Some(&base)) {
+                Ok(summary) => {
+                    if json {
+                        println!("{}", summary.to_json());
+                    } else {
+                        for rep in &summary.reports {
+                            for diag in &rep.diagnostics {
+                                println!("{diag}");
+                            }
+                        }
+                        if summary.passed(strict) {
+                            println!(
+                                "PASS: checked {} resource(s) ({} error(s), {} warning(s))",
+                                summary.reports.len(),
+                                summary.total_errors(),
+                                summary.total_warnings()
+                            );
+                        } else {
+                            eprintln!(
+                                "FAIL: checked {} resource(s) ({} error(s), {} warning(s))",
+                                summary.reports.len(),
+                                summary.total_errors(),
+                                summary.total_warnings()
+                            );
+                        }
+                    }
+                    if summary.passed(strict) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            I18nAction::Extract { path, out } => match run_i18n_extract(&path) {
+                Ok((res_name, report)) => {
+                    let rendered = format_extraction_json(&res_name, &report);
+                    if let Some(out_path) = out {
+                        if let Some(parent) = out_path.parent()
+                            && !parent.as_os_str().is_empty()
+                            && let Err(err) = std::fs::create_dir_all(parent)
+                        {
+                            eprintln!("error: failed to create output directory: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                        if let Err(err) = std::fs::write(&out_path, &rendered) {
+                            eprintln!("error: failed to write {}: {err}", out_path.display());
+                            return ExitCode::FAILURE;
+                        }
+                        println!(
+                            "Extracted {} key(s) from {} file(s) -> {}",
+                            report.keys.len(),
+                            report.files_scanned,
+                            out_path.display()
+                        );
+                    } else {
+                        print!("{rendered}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            I18nAction::Template {
+                path,
+                lang,
+                base,
+                flat,
+                out,
+            } => match run_i18n_template(&path, &lang, Some(&base), flat, out.as_deref()) {
+                Ok((tpl, rendered)) => {
+                    if let Some(out_path) = out {
+                        println!(
+                            "Generated {} template ({} entries) -> {}",
+                            tpl.target_locale,
+                            tpl.entries.len(),
+                            out_path.display()
+                        );
+                    } else {
+                        print!("{rendered}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
+        Commands::Workbench {
+            resource,
+            port,
+            viewport,
+            dpi,
+            latency_ms,
+            timeout_ms,
+            jitter_ms,
+            mock_file,
+            send,
+            poll_ms,
+            no_watch,
+            once,
+            strict_csp,
+            json,
+            webview2_hwnd,
+            profile_dir,
+        } => {
+            let preset = match ViewportPreset::parse(&viewport) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let viewport_cfg = match ViewportConfig::new(preset, dpi) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let cfg = WorkbenchConfig {
+                resource_dir: resource,
+                port,
+                viewport: viewport_cfg,
+                latency: LatencyConfig {
+                    default_latency_ms: latency_ms,
+                    default_timeout_ms: timeout_ms,
+                    jitter_ms,
+                },
+                mock_file,
+                initial_messages: send,
+                poll_interval_ms: poll_ms,
+                watch: !no_watch,
+                once,
+                json,
+                strict_csp,
+                webview2_hwnd,
+                profile_dir,
+            };
+            match run_workbench(&cfg) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", report.snapshot_json);
+                    } else {
+                        print!("{}", report.summary_text);
+                    }
+                    ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("error: {err}");

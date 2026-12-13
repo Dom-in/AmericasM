@@ -7,11 +7,13 @@ pub mod conflicts;
 pub mod dev;
 pub mod doctor;
 pub mod harness;
+pub mod i18n;
 pub mod import_fivem;
 pub mod scaffold;
 pub mod sig_verify;
 pub mod stress;
 pub mod validate;
+pub mod workbench;
 
 pub use americasm_api_docgen::{DocgenReport, generate_docs};
 pub use asset_check::{AssetCheckFileOutcome, AssetCheckReport, check_assets};
@@ -27,6 +29,10 @@ pub use dev::{
 };
 pub use doctor::{Finding, Severity, has_errors, run_doctor};
 pub use harness::{TestRunReport, run_resource_tests};
+pub use i18n::{
+    I18nCheckSummary, format_extraction_json, resolve_i18n_resource_name, run_i18n_check,
+    run_i18n_extract, run_i18n_template,
+};
 pub use import_fivem::{ImportFivemReport, ImportOutcome, ImportedResource, import_fivem};
 pub use scaffold::{ScaffoldReport, TemplateKind, scaffold_resource};
 pub use sig_verify::{SigCheckOutcome, SigVerifyReport, verify_profile_against_pe_bytes, verify_signatures};
@@ -37,3 +43,9 @@ pub use stress::{
     circular_motion_state, compute_rtt_percentiles, run_stress_test,
 };
 pub use validate::{ValidationReport, lint_flat_industrial_css, validate_path};
+pub use workbench::{
+    DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, WORKBENCH_CSS, WORKBENCH_HTML,
+    WORKBENCH_JS, WORKBENCH_PROBE_JS, WORKBENCH_SHELL_CSP, WORKBENCH_SVG_PREVIEW_CSP,
+    WorkbenchConfig, WorkbenchRunReport, WorkbenchServerHandle, build_configured_session,
+    run_workbench, run_workbench_until, workbench_frame_preview_csp,
+};

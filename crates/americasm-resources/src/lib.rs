@@ -10,6 +10,7 @@ pub mod conflict_detector;
 pub mod fxmanifest;
 pub mod graph;
 pub mod index;
+pub mod locale;
 pub mod manifest;
 
 use thiserror::Error;
