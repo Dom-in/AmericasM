@@ -24,7 +24,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | NUI | Works | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, `SetNuiFocusKeepInput`. FiveM-style pages (`fetch("https://<resource>/cb")`, `GetParentResourceName()`) work through one script include. Any visual style is allowed in your own pages. |
 | Key bindings | Works | `RegisterKeyMapping` (`+cmd` / `-cmd`), saved per player, rebindable in F8. |
 | Controls (`IsControlPressed`) | Partial | `IsControlPressed` / `JustPressed` / `JustReleased` / `Released` with FiveM control ids, the `IsDisabledControl*` reads, `GetControlNormal`, `DisableControlAction`, `EnableControlAction`, `DisableAllControlActions`, `IsUsingKeyboard`, `IsInputDisabled`, `GetFrameTime`, `GetFrameCount`, plus `GetDistanceBetweenCoords`, `Vdist`, `Vdist2`, `GetHeadingFromVector_2d`. Mouse look and stick axes read 0. See [Controls](#controls). |
-| Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor` and `DrawMarker`. See [Player looks](#player-looks) and [Markers](#markers) for what they map to. |
+| Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor`, `DrawMarker` and the blip setters (sprite, colour, scale, name, entity and radius blips). See [Player looks](#player-looks), [Blips](#blips) and [Markers](#markers) for what they map to. |
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
 | Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; other `data_file` types are not loaded yet. |
@@ -88,6 +88,16 @@ add_ace group.vip americasm.appearance allow   # these players may always change
 ```
 
 `auto` keeps roleplay servers (where looks change at clothing and barber shops) as they are, and lets freeroam servers use FiveM clothing menus.
+
+## Blips
+
+Client scripts make blips the FiveM way, and they show on the pause map and the minimap as the game's own blips: `AddBlipForCoord`, `AddBlipForEntity` (player peds; it follows the player), `AddBlipForRadius`, `RemoveBlip` (takes the id, as Lua has no references), `DoesBlipExist`, `SetBlipSprite`, `SetBlipColour`, `SetBlipScale`, `SetBlipAlpha`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCoords`, `GetBlipCoords`, and the name text command (`BeginTextCommandSetBlipName("STRING")`, `AddTextComponentString` / `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
+
+- **Sprites:** this game names its blip icons with styles (`BLIP_STYLE_*` hashes), not GTA V's numbers. Common FiveM sprite ids map to the closest style: 1 plain, 8 waypoint, 40 safehouse, 50 and 357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas station, 446 spray shop. Other ids (police 60, hospital 61, ...) have no known match: they pass through raw and the icon stays as it was. `SetBlipSpriteRaw(blip, "BLIP_STYLE_...")` sets a style directly.
+- **Colours:** FiveM colour ids 0 to 85 map to RGB; values above 255 are `0xRRGGBB`.
+- **Display:** modes 0 and 1 hide the blip; the other modes show it on both the pause map and the minimap.
+- **Short range:** shown within 400 m.
+- **Kept only:** `SetBlipRoute`, `SetBlipRouteColour` (no GPS route yet) and `SetBlipCategory`.
 
 ## Markers
 
@@ -214,3 +224,4 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.
 - JavaScript server scripts (Lua 5.4 only). C# server scripts run on .NET 8 when the server allows them: see [CSHARP.md](CSHARP.md).
+- GPS routes to blips (`SetBlipRoute`); blips for vehicles and objects (`AddBlipForEntity` takes player peds).

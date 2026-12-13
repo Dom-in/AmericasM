@@ -1250,64 +1250,131 @@ pub unsafe fn engine_apply_ped_anim(
 /// Creates a real native minimap + pause map coordinate blip using AOB-resolved `CBlipManager`
 /// primitives (`v2_aobs_report.md` §4.2). Returns the native blip handle (`[blip + 0x140]`) on success.
 ///
+/// The blip is made with the game's default style; `script_blips` gives it a script's style
+/// afterwards.
+///
 /// # Safety
 /// Must run on the game's main script tick thread while `base` is valid.
 pub unsafe fn engine_create_coord_blip(
     base: usize,
     w3d: &ResolvedWorld3dSync,
     pos: [f32; 3],
-    sprite: u32,
-    _color: u32,
     label: &str,
 ) -> Option<u32> {
     if !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) {
         return None;
     }
-    let alloc_rva = w3d.rage_alloc?;
     let vt_coord_rva = w3d.vtable_blip_target_coord?;
-    let mgr_rva = w3d.blip_manager?;
-    let create_rva = w3d.blip_mgr_alloc_and_create?;
-    let default_style_rva = w3d.default_ped_blip_style_hash?;
-
-    let mgr = read_u64_safe(base + mgr_rva).map(untag_ptr)?;
-    if !is_plausible_user_ptr(mgr) {
-        return None;
-    }
-    let style_hash = read_u32_safe(base + default_style_rva).filter(|&h| h != 0)?;
-
-    type RageAllocFn = unsafe extern "C" fn(usize) -> *mut u8;
-    type BlipCreateFn = unsafe extern "C" fn(*mut u8, u32, *mut *mut u8) -> *mut u8;
-    let rage_alloc: RageAllocFn = unsafe { std::mem::transmute(base + alloc_rva) };
-    let blip_create: BlipCreateFn = unsafe { std::mem::transmute(base + create_rva) };
-
-    let target = unsafe { rage_alloc(0x20) };
-    let target_addr = untag_ptr(target as u64);
-    if !is_plausible_user_ptr(target_addr) || !is_writable_range(target_addr, 0x20) {
-        return None;
-    }
+    // The target as the game builds one for a place: vtable, 0x168 at +0x08, the place at +0x10.
+    let target_addr = unsafe { alloc_blip_target(base, w3d, 0x20)? };
     unsafe {
-        std::ptr::write_bytes(target_addr as *mut u8, 0, 0x20);
         std::ptr::write_unaligned(target_addr as *mut u64, (base + vt_coord_rva) as u64);
         std::ptr::write_unaligned((target_addr + 0x08) as *mut u16, 0x168u16);
         std::ptr::write_unaligned(
             (target_addr + 0x10) as *mut [f32; 4],
             [pos[0], pos[1], pos[2], 0.0],
         );
+        engine_create_blip_for_target(base, w3d, target_addr, label)
     }
+}
 
+/// Creates a native blip for an area: a place with a radius in metres, the target the game's
+/// own "add a blip for a place" native builds (`vtable_blip_target_area`, 0x50 bytes).
+///
+/// # Safety
+/// Must run on the game's main script tick thread while `base` is valid.
+pub unsafe fn engine_create_area_blip(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    pos: [f32; 3],
+    radius: f32,
+    label: &str,
+) -> Option<u32> {
+    if !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) || !radius.is_finite() {
+        return None;
+    }
+    let vt_area_rva = w3d.vtable_blip_target_area?;
+    let target_addr = unsafe { alloc_blip_target(base, w3d, 0x50)? };
+    // As the native fills it: vtable, 0 at +0x08, 1 << 32 at +0x10, a flag at +0x18 (the
+    // native's last argument, 0 here), the place at +0x20, the radius four times at +0x30,
+    // 0x168 at +0x40 and 2 at +0x42.
+    unsafe {
+        std::ptr::write_unaligned(target_addr as *mut u64, (base + vt_area_rva) as u64);
+        std::ptr::write_unaligned((target_addr + 0x10) as *mut u64, 1u64 << 32);
+        std::ptr::write_unaligned(
+            (target_addr + 0x20) as *mut [f32; 4],
+            [pos[0], pos[1], pos[2], 0.0],
+        );
+        std::ptr::write_unaligned((target_addr + 0x30) as *mut [f32; 4], [radius; 4]);
+        std::ptr::write_unaligned((target_addr + 0x40) as *mut u16, 0x168u16);
+        *((target_addr + 0x42) as *mut u8) = 2;
+        engine_create_blip_for_target(base, w3d, target_addr, label)
+    }
+}
+
+/// A zeroed blip target of `size` bytes from the game's allocator (16-aligned).
+///
+/// # Safety
+/// Must run on the game's main script tick thread while `base` is valid.
+unsafe fn alloc_blip_target(base: usize, w3d: &ResolvedWorld3dSync, size: usize) -> Option<usize> {
+    let alloc_rva = w3d.rage_alloc?;
+    type RageAllocFn = unsafe extern "C" fn(usize) -> *mut u8;
+    let rage_alloc: RageAllocFn = unsafe { std::mem::transmute(base + alloc_rva) };
+    let target = unsafe { rage_alloc(size) };
+    let target_addr = untag_ptr(target as u64);
+    if !is_plausible_user_ptr(target_addr) || !is_writable_range(target_addr, size) {
+        return None;
+    }
+    unsafe { std::ptr::write_bytes(target_addr as *mut u8, 0, size) };
+    Some(target_addr)
+}
+
+/// Hands a filled target to the blip manager with the default style and sets the blip up to
+/// show on the map; the manager takes the target, or it is freed here.
+///
+/// # Safety
+/// Must run on the game's main script tick thread; `target_addr` from [`alloc_blip_target`].
+unsafe fn engine_create_blip_for_target(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    target_addr: usize,
+    label: &str,
+) -> Option<u32> {
+    let free_target = |addr: usize| {
+        if let Some(vt) = read_u64_safe(addr).map(untag_ptr)
+            && is_plausible_user_ptr(vt)
+            && let Some(dtor_addr) = read_u64_safe(vt + 0x20).map(untag_ptr)
+            && is_plausible_user_ptr(dtor_addr)
+        {
+            type TargetDtorFn = unsafe extern "C" fn(*mut u8, u32);
+            let dtor: TargetDtorFn = unsafe { std::mem::transmute(dtor_addr) };
+            unsafe { dtor(addr as *mut u8, 1) };
+        }
+    };
+    let ready = (|| {
+        let mgr_rva = w3d.blip_manager?;
+        let create_rva = w3d.blip_mgr_alloc_and_create?;
+        let default_style_rva = w3d.default_ped_blip_style_hash?;
+        let mgr = read_u64_safe(base + mgr_rva).map(untag_ptr)?;
+        if !is_plausible_user_ptr(mgr) {
+            return None;
+        }
+        let style_hash = read_u32_safe(base + default_style_rva).filter(|&h| h != 0)?;
+        Some((mgr, create_rva, style_hash))
+    })();
+    let Some((mgr, create_rva, style_hash)) = ready else {
+        free_target(target_addr);
+        return None;
+    };
+
+    type BlipCreateFn = unsafe extern "C" fn(*mut u8, u32, *mut *mut u8) -> *mut u8;
+    let blip_create: BlipCreateFn = unsafe { std::mem::transmute(base + create_rva) };
     let mut target_slot: *mut u8 = target_addr as *mut u8;
     let blip_ptr =
         untag_ptr(unsafe { blip_create(mgr as *mut u8, style_hash, &mut target_slot) } as u64);
     let leftover = untag_ptr(target_slot as u64);
-    if is_plausible_user_ptr(leftover)
-        && let Some(vt) = read_u64_safe(leftover).map(untag_ptr)
-        && is_plausible_user_ptr(vt)
-        && let Some(dtor_addr) = read_u64_safe(vt + 0x20).map(untag_ptr)
-        && is_plausible_user_ptr(dtor_addr)
-    {
-        type TargetDtorFn = unsafe extern "C" fn(*mut u8, u32);
-        let dtor: TargetDtorFn = unsafe { std::mem::transmute(dtor_addr) };
-        unsafe { dtor(leftover as *mut u8, 1) };
+    if is_plausible_user_ptr(leftover) {
+        free_target(leftover);
     }
 
     if !is_plausible_user_ptr(blip_ptr) || !is_writable_range(blip_ptr, 0x150) {
@@ -1315,10 +1382,7 @@ pub unsafe fn engine_create_coord_blip(
     }
     unsafe {
         *((blip_ptr + 0xa9) as *mut u8) = 0x03;
-        if sprite != 0 {
-            std::ptr::write_unaligned((blip_ptr + 0x100) as *mut u32, sprite);
-        }
-        std::ptr::write_unaligned((blip_ptr + 0x10c) as *mut f32, 1.0e12f32);
+        std::ptr::write_unaligned((blip_ptr + BLIP_RANGE_OFF) as *mut f32, BLIP_RANGE_ALWAYS);
         let cur_flags = std::ptr::read_unaligned((blip_ptr + 0x114) as *const u16);
         let next_flags = (cur_flags & !(0x0020 | 0x0080)) | 0x0001 | 0x0200;
         std::ptr::write_unaligned((blip_ptr + 0x114) as *mut u16, next_flags);
@@ -1336,6 +1400,12 @@ pub unsafe fn engine_create_coord_blip(
         (handle != 0).then_some(handle)
     }
 }
+
+/// A blip's visible range (`f32`): the game compares it with the blip's distance each frame
+/// and keeps it to the largest its styles give. Script blips get [`BLIP_RANGE_ALWAYS`].
+pub const BLIP_RANGE_OFF: usize = 0x10c;
+/// A range no blip on the map is out of.
+pub const BLIP_RANGE_ALWAYS: f32 = 1.0e12;
 
 /// Longest blip name handed to the game, in bytes.
 pub const BLIP_NAME_MAX: usize = 64;
