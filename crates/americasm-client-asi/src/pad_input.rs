@@ -3,8 +3,10 @@
 //! The title reads pads only, through GameInput: once a frame its pad update asks each device's
 //! latest reading for a 28-byte gamepad state (`mov rax, [r12]; call [rax+0xb0]`, pattern
 //! `pad_get_gamepad_state_site`) and merges the devices (buttons OR-ed, each axis the larger
-//! magnitude). An entry detour on that call points it at [`pad_get_state`], which makes the real
-//! call and then adds what the mouse means:
+//! magnitude). Those two instructions jump to a small thunk of ours ([`build_thunk`]) that reads
+//! the same vtable slot and calls [`pad_get_state`] with it, with the stack exactly as the title
+//! left it for its own call; [`pad_get_state`] makes the real call and then adds what the mouse
+//! means:
 //!
 //! - on the pause map ([`crate::map_mouse`]): drag to pan (left stick), wheel to zoom
 //!   (triggers), left or right click for a waypoint (the click point goes under the reticle,
@@ -21,13 +23,12 @@
 //! names a file of scripted mouse steps for the map (see [`crate::map_mouse::Script`]), and
 //! `AMERICASM_PAD_TRACE=1` logs the hook's readings every two seconds.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use americasm_hook::{EntryDetour, HookRegs};
+use americasm_hook::trampoline::TrampolineMem;
 
 use crate::map_mouse::{Event, MapMouse, Sample, Script};
 use crate::pause_mouse::{Act, PauseMouse, Pointer};
@@ -48,11 +49,41 @@ const AXIS_RT: usize = 1;
 const AXIS_LX: usize = 2;
 const AXIS_LY: usize = 3;
 
-/// The hooked instruction: `call qword ptr [rax+0xb0]` (the reading's `GetGamepadState`, `rcx`
-/// the reading, `rdx` the state). Checked before the detour goes in.
-const SITE_BYTES: [u8; 6] = [0xFF, 0x90, 0xB0, 0x00, 0x00, 0x00];
-/// The vtable slot that call goes through.
-const GET_STATE_SLOT: usize = 0xB0;
+/// The hooked instructions: `mov rax, [r12]; call qword ptr [rax+0xb0]` (the reading's
+/// `GetGamepadState`, `rcx` the reading, `rdx` the state). Checked before they are patched.
+const SITE_BYTES: [u8; 10] = [0x49, 0x8B, 0x04, 0x24, 0xFF, 0x90, 0xB0, 0x00, 0x00, 0x00];
+
+/// The thunk the site jumps to:
+///
+/// ```text
+/// mov rax, [r12]          ; the reading's vtable, as the title loads it
+/// mov r8, [rax+0xb0]      ; its GetGamepadState
+/// mov rax, imm64          ; pad_get_state(rcx = reading, rdx = state, r8 = real)
+/// call rax
+/// jmp [rip+0] ; dq back   ; the title's next instruction
+/// ```
+///
+/// It is entered by a jump where the title would make its call, so `rsp` is 16-byte aligned with
+/// the title's shadow space above it, exactly as for the call it replaces.
+pub fn build_thunk(target: usize, back: usize) -> Vec<u8> {
+    let mut c = Vec::with_capacity(40);
+    c.extend_from_slice(&SITE_BYTES[..4]);
+    c.extend_from_slice(&[0x4C, 0x8B, 0x80, 0xB0, 0x00, 0x00, 0x00]);
+    c.extend_from_slice(&[0x48, 0xB8]);
+    c.extend_from_slice(&(target as u64).to_le_bytes());
+    c.extend_from_slice(&[0xFF, 0xD0]);
+    c.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    c.extend_from_slice(&(back as u64).to_le_bytes());
+    c
+}
+
+/// The patch over [`SITE_BYTES`]: `jmp rel32` to the thunk, then `nop`s.
+pub fn build_site_patch(disp: i32) -> [u8; 10] {
+    let mut p = [0x90u8; 10];
+    p[0] = 0xE9;
+    p[1..5].copy_from_slice(&disp.to_le_bytes());
+    p
+}
 
 /// How long an injected button is held, and the pause after it (ms): long enough for the title
 /// to see a press and a release between two taps.
@@ -128,7 +159,7 @@ pub fn merge_map_out(state: &mut PadState, out: &crate::map_mouse::Out) {
 // --- Live state ---------------------------------------------------------------------------
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// Cleared on detach: the detour then lets the call through untouched.
+/// Cleared on detach: the hook then only makes the real call.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_ENABLED: AtomicBool = AtomicBool::new(true);
 static PAUSE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -147,7 +178,8 @@ static READINGS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static TRACE_AT: AtomicU64 = AtomicU64::new(0);
 
-static DETOUR: Mutex<Option<EntryDetour>> = Mutex::new(None);
+/// The thunk's memory, kept for the life of the process.
+static THUNK: Mutex<Option<TrampolineMem>> = Mutex::new(None);
 static TAPS: Mutex<TapQueue> = Mutex::new(TapQueue {
     queue: VecDeque::new(),
     current: None,
@@ -166,16 +198,8 @@ struct MouseState {
 
 static MOUSE: Mutex<Option<MouseState>> = Mutex::new(None);
 
-thread_local! {
-    /// The reading's real `GetGamepadState`, set by the detour just before the call.
-    static REAL_GET_STATE: Cell<usize> = const { Cell::new(0) };
-}
-
 type GetStateFn = unsafe extern "system" fn(usize, *mut PadState) -> bool;
-
-/// What the detoured call goes through: every slot is [`pad_get_state`], so
-/// `[FAKE_VTABLE + 0xb0]` is too.
-static FAKE_VTABLE: [GetStateFn; GET_STATE_SLOT / 8 + 1] = [pad_get_state; GET_STATE_SLOT / 8 + 1];
+type PadGetStateFn = unsafe extern "system" fn(usize, *mut PadState, usize) -> bool;
 
 fn now_ms() -> u64 {
     use std::sync::OnceLock;
@@ -205,7 +229,7 @@ pub fn readings() -> u64 {
     READINGS.load(Ordering::Relaxed)
 }
 
-/// Puts the detour on the pad update's `GetGamepadState` call at `base + site_rva`.
+/// Points the pad update's `GetGamepadState` call at `base + site_rva` through the thunk.
 pub fn install(base: usize, site_rva: usize) -> Result<(), String> {
     if env_off("AMERICASM_PAD_HOOK") {
         return Err("off (AMERICASM_PAD_HOOK=0)".into());
@@ -237,15 +261,25 @@ pub fn install(base: usize, site_rva: usize) -> Result<(), String> {
     {
         ROWS.store(n, Ordering::Relaxed);
     }
-    // SAFETY: `site` is the 6-byte position-independent `call [rax+0xb0]` checked above; the
-    // detour runs before it and only rewrites `rax`.
-    let detour =
-        unsafe { EntryDetour::install_safe(site, "asi::pad_get_gamepad_state", on_site, 0) }
-            .map_err(|e| format!("{e:?}"))?;
-    if let Ok(mut d) = DETOUR.lock() {
-        *d = Some(detour);
-    }
+    let code = build_thunk(
+        pad_get_state as PadGetStateFn as usize,
+        site + SITE_BYTES.len(),
+    );
+    let thunk = TrampolineMem::allocate_and_seal(site, &code).map_err(|e| format!("{e:?}"))?;
+    let disp =
+        americasm_hook::trampoline::rel32(site + 5, thunk.addr()).map_err(|e| format!("{e:?}"))?;
+    // Active before the jump goes in: the thunk may run as soon as it is written.
     ACTIVE.store(true, Ordering::Release);
+    // SAFETY: `site` holds the 10 checked bytes (two whole instructions, nothing jumps between
+    // them); `patch_code` suspends the other threads and refuses while one is inside them.
+    if let Err(e) = unsafe { americasm_hook::trampoline::patch_code(site, &build_site_patch(disp)) }
+    {
+        ACTIVE.store(false, Ordering::Release);
+        return Err(format!("{e:?}"));
+    }
+    if let Ok(mut t) = THUNK.lock() {
+        *t = Some(thunk);
+    }
     INSTALLED.store(true, Ordering::Release);
     Ok(())
 }
@@ -258,27 +292,10 @@ pub fn deactivate() {
     PAUSE_FIRST.store(false, Ordering::Relaxed);
 }
 
-/// Before `call [rax+0xb0]`: keeps the real slot and points the call at [`FAKE_VTABLE`].
-fn on_site(regs: &mut HookRegs, _user: usize) {
-    if !ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    let slot = (regs.rax as usize).wrapping_add(GET_STATE_SLOT);
-    if !crate::discovery::is_readable_range(slot, 8) {
-        return;
-    }
-    // SAFETY: the reading's vtable slot, checked readable.
-    let real = unsafe { std::ptr::read_unaligned(slot as *const usize) };
-    if real == 0 {
-        return;
-    }
-    REAL_GET_STATE.with(|r| r.set(real));
-    regs.rax = FAKE_VTABLE.as_ptr() as u64;
-}
-
-/// The reading's `GetGamepadState`, then the mouse on top.
-unsafe extern "system" fn pad_get_state(reading: usize, state: *mut PadState) -> bool {
-    let real = REAL_GET_STATE.with(|r| r.replace(0));
+/// Called by the thunk in place of the reading's `GetGamepadState` (`real`, read from the same
+/// vtable slot the title calls): the real call with the title's own arguments, then the mouse on
+/// top. When detaching, nothing is added.
+unsafe extern "system" fn pad_get_state(reading: usize, state: *mut PadState, real: usize) -> bool {
     if real == 0 {
         return false;
     }
@@ -601,12 +618,73 @@ mod tests {
     }
 
     #[test]
-    fn the_fake_vtable_slot_is_the_wrapper() {
-        assert_eq!(FAKE_VTABLE.len() * 8, GET_STATE_SLOT + 8);
+    fn the_site_patch_is_a_jump_then_nops() {
+        let p = build_site_patch(-0x10);
         assert_eq!(
-            FAKE_VTABLE[GET_STATE_SLOT / 8] as usize,
-            pad_get_state as GetStateFn as usize
+            p,
+            [0xE9, 0xF0, 0xFF, 0xFF, 0xFF, 0x90, 0x90, 0x90, 0x90, 0x90]
         );
         assert_eq!(std::mem::size_of::<PadState>(), 28);
+    }
+
+    static SEEN_REAL: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_get_state(reading: usize, state: *mut PadState) -> bool {
+        // SAFETY: the test's own state.
+        unsafe { (*state).buttons = 0x55 };
+        reading != 0
+    }
+
+    unsafe extern "system" fn spy(reading: usize, state: *mut PadState, real: usize) -> bool {
+        SEEN_REAL.store(real, Ordering::Relaxed);
+        // SAFETY: `real` is `fake_get_state`, read by the thunk from the object's vtable.
+        let ok = unsafe { std::mem::transmute::<usize, GetStateFn>(real)(reading, state) };
+        // SAFETY: the test's own state.
+        unsafe { (*state).buttons |= 0x0100 };
+        ok
+    }
+
+    /// Runs the thunk as the title would reach it: `r12` the reading, `rcx` the reading, `rdx`
+    /// the state, the reading's vtable slot `+0xb0` the real function; the thunk must call the
+    /// target with the real function and come back to the code after the site.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn the_thunk_calls_the_target_with_the_real_function_and_comes_back() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // push r12; sub rsp, 0x20; mov r12, rcx
+        let pro: [u8; 9] = [0x41, 0x54, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x89, 0xCC];
+        // add rsp, 0x20; pop r12; ret
+        let epi: [u8; 7] = [0x48, 0x83, 0xC4, 0x20, 0x41, 0x5C, 0xC3];
+        let mut vtable = [0usize; 0xB0 / 8 + 1];
+        vtable[0xB0 / 8] = fake_get_state as GetStateFn as usize;
+        let object = [vtable.as_ptr() as usize];
+        let reading = object.as_ptr() as usize;
+        // SAFETY: a fresh page of our own, then calling the code written there.
+        unsafe {
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            ) as usize;
+            assert_ne!(page, 0);
+            let thunk_len = build_thunk(0, 0).len();
+            let back = page + pro.len() + thunk_len;
+            let mut code = pro.to_vec();
+            code.extend(build_thunk(spy as PadGetStateFn as usize, back));
+            code.extend_from_slice(&epi);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+            let run: extern "C" fn(usize, *mut PadState) -> bool = std::mem::transmute(page);
+            let mut state = PadState::default();
+            assert!(run(reading, &mut state));
+            assert_eq!(state.buttons, 0x55 | 0x0100);
+            assert_eq!(
+                SEEN_REAL.load(Ordering::Relaxed),
+                fake_get_state as GetStateFn as usize
+            );
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
