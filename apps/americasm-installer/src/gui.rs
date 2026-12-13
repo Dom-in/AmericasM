@@ -70,17 +70,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, EN_CHANGE,
-    EN_KILLFOCUS, EN_SETFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW, GetParent,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MSG,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    DrawIconEx, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW,
+    GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MSG,
     MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP,
 };
 
 // -----------------------------------------------------------------------------
@@ -466,7 +467,7 @@ fn running_program_window(exe: &Path) -> Option<HWND> {
 
 /// Shows `hwnd` (restored if minimised) in front of other windows.
 fn bring_to_front(hwnd: HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE};
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -1330,11 +1331,25 @@ fn ask_yes_no(owner: HWND, title: &str, text: &str) -> bool {
     }
 }
 
-/// Starts this program again on its Setup window.
-fn open_setup_window() -> bool {
-    std::env::current_exe()
-        .ok()
-        .is_some_and(|exe| Command::new(exe).arg("--setup").spawn().is_ok())
+/// Starts this program again on its Setup window, optionally pre-selecting `target`.
+fn open_setup_window(target: Option<&Path>) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--setup");
+    if let Some(dir) = target {
+        cmd.arg("--target").arg(dir);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            unsafe {
+                AllowSetForegroundWindow(child.id());
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -3218,6 +3233,7 @@ fn run_wizard_window(
             SendMessageW(hwnd, WM_SETICON, 0, icon_small as LPARAM);
         }
         ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
 
         run_window_loop(hwnd, null_mut());
 
@@ -3853,7 +3869,7 @@ impl SplashState {
         match id {
             SplashControl::Retry => self.start_worker(),
             SplashControl::OpenSetup => {
-                if open_setup_window() {
+                if open_setup_window(Some(&self.target_dir)) {
                     unsafe { DestroyWindow(self.hwnd) };
                 }
             }
@@ -4121,7 +4137,7 @@ fn run_splash_window(
     let target_dir = match resolve_launch_target(target_override) {
         Ok(dir) => dir,
         Err(err) => {
-            if open_setup_window() {
+            if open_setup_window(None) {
                 return Ok(());
             }
             return Err(err);

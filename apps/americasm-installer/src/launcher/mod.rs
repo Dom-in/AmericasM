@@ -6,7 +6,7 @@ mod pages;
 mod ui;
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,10 +39,11 @@ use americasm_installer::hub::{
 };
 use americasm_installer::{
     AppDataLayout, auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
-    default_saved_path_file, export_redacted_crash_bundle, is_portable_mode_enabled,
-    load_saved_install_path, player_id_key_path, read_appdata_launcher_config,
-    read_launcher_config, read_player_id, resolve_active_appdata_for_target,
-    resolve_effective_launch_settings, resolve_effective_launch_settings_with, restore_player_id,
+    default_saved_path_file, export_redacted_crash_bundle, inspect_install,
+    is_portable_mode_enabled, load_saved_install_path, player_id_key_path,
+    read_appdata_launcher_config, read_launcher_config, read_player_id,
+    resolve_active_appdata_for_target, resolve_effective_launch_settings,
+    resolve_effective_launch_settings_with, restore_player_id, save_install_path,
     write_appdata_launcher_config, write_launcher_config,
 };
 use anyhow::Result;
@@ -260,7 +261,7 @@ pub enum Media {
     Failed,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToastKind {
     Info,
     Success,
@@ -534,8 +535,12 @@ impl State {
     fn start_preflight(&mut self) {
         let hwnd = self.hwnd as usize;
         self.preflight = PreflightReport::checking();
-        if let Ok(rx) = start_preflight_check(self.target_dir.clone(), move || unsafe {
-            PostMessageW(hwnd as HWND, WM_APP_PREFLIGHT, 0, 0);
+        if let Ok(rx) = start_preflight_check(self.target_dir.clone(), move || {
+            if hwnd != 0 {
+                unsafe {
+                    PostMessageW(hwnd as HWND, WM_APP_PREFLIGHT, 0, 0);
+                }
+            }
         }) {
             self.preflight_rx = Some(rx);
         }
@@ -1381,7 +1386,7 @@ impl State {
 
     pub fn play(&mut self) {
         let Some(target_dir) = self.target_dir.clone() else {
-            if super::open_setup_window() {
+            if super::open_setup_window(None) {
                 unsafe {
                     DestroyWindow(self.hwnd);
                 }
@@ -1639,8 +1644,47 @@ impl State {
         }
     }
 
+    fn apply_selected_folder_with(
+        &mut self,
+        picked: PathBuf,
+        saved_path_file: Option<&Path>,
+        appdata: Option<&AppDataLayout>,
+    ) {
+        self.target_dir = Some(picked.clone());
+        if let Some(sf) = saved_path_file {
+            let _ = save_install_path(sf, &picked);
+        }
+        if let Some(layout) = appdata {
+            let mut cfg = read_appdata_launcher_config(layout).unwrap_or_default();
+            cfg.target_runtime_dir = Some(picked.clone());
+            let _ = write_appdata_launcher_config(layout, &cfg);
+        }
+        self.start_preflight();
+        if inspect_install(&picked, None).is_ok_and(|st| st.installed) {
+            self.toast(
+                "Switched game folder. Checking your build...",
+                ToastKind::Success,
+            );
+        } else {
+            self.toast(
+                "Selected folder. Click Verify & repair to install AmericasM there.",
+                ToastKind::Info,
+            );
+        }
+        self.invalidate();
+    }
+
+    fn change_folder(&mut self) {
+        let Some(picked) = super::pick_folder_modern(self.hwnd, self.target_dir.as_deref()) else {
+            return;
+        };
+        let saved = default_saved_path_file();
+        let appdata = AppDataLayout::resolve();
+        self.apply_selected_folder_with(picked, saved.as_deref(), appdata.as_ref());
+    }
+
     fn open_setup(&mut self) {
-        if super::open_setup_window() {
+        if super::open_setup_window(self.target_dir.as_deref()) {
             self.toast("AmericasM Setup opened in a new window.", ToastKind::Info);
         } else {
             self.toast("Couldn't open AmericasM Setup.", ToastKind::Error);
@@ -1776,7 +1820,8 @@ impl State {
                     self.connect(&e);
                 }
             }
-            Id::ChangeFolder | Id::Repair => self.open_setup(),
+            Id::ChangeFolder => self.change_folder(),
+            Id::Repair => self.open_setup(),
             Id::Recheck => {
                 self.start_preflight();
                 self.toast("Checking your install again.", ToastKind::Info);
@@ -2882,5 +2927,80 @@ mod render_tests {
                 .map(|a| a.status),
             Some(ApplicationStatus::Withdrawn)
         );
+    }
+
+    #[test]
+    fn change_folder_updates_target_persists_and_toasts_for_fresh_and_installed_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-change-folder-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let fresh_dir = root.join("vodka-fresh");
+        let installed_dir = root.join("vodka-installed");
+        let appdata_root = root.join("appdata-root");
+        let saved_path_file = root.join("install_path.txt");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        std::fs::create_dir_all(installed_dir.join(americasm_installer::MODS_SUBDIR)).unwrap();
+        std::fs::write(
+            installed_dir
+                .join(americasm_installer::MODS_SUBDIR)
+                .join(americasm_installer::ASI_FILENAME),
+            b"stub-asi",
+        )
+        .unwrap();
+        let layout = AppDataLayout::from_root(&appdata_root);
+
+        let mut st = State::new(None);
+
+        // Selecting an uninstalled folder persists both paths and prompts Verify & repair.
+        st.apply_selected_folder_with(
+            fresh_dir.clone(),
+            Some(&saved_path_file),
+            Some(&layout),
+        );
+        assert_eq!(st.target_dir(), Some(fresh_dir.as_path()));
+        assert_eq!(load_saved_install_path(&saved_path_file), Some(fresh_dir.clone()));
+        assert_eq!(
+            read_appdata_launcher_config(&layout)
+                .unwrap()
+                .target_runtime_dir,
+            Some(fresh_dir.clone())
+        );
+        assert!(st.preflight_rx.is_some());
+        let toast = st.toasts.last().expect("toast set for fresh folder");
+        assert!(
+            toast.text.contains("Verify & repair"),
+            "unexpected toast: {}",
+            toast.text
+        );
+        assert_eq!(toast.kind, ToastKind::Info);
+
+        // Selecting an already-installed folder persists and confirms switched folder.
+        st.apply_selected_folder_with(
+            installed_dir.clone(),
+            Some(&saved_path_file),
+            Some(&layout),
+        );
+        assert_eq!(st.target_dir(), Some(installed_dir.as_path()));
+        assert_eq!(
+            load_saved_install_path(&saved_path_file),
+            Some(installed_dir.clone())
+        );
+        assert_eq!(
+            read_appdata_launcher_config(&layout)
+                .unwrap()
+                .target_runtime_dir,
+            Some(installed_dir.clone())
+        );
+        let toast = st.toasts.last().expect("toast set for installed folder");
+        assert!(
+            toast.text.contains("Switched game folder"),
+            "unexpected toast: {}",
+            toast.text
+        );
+        assert_eq!(toast.kind, ToastKind::Success);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
