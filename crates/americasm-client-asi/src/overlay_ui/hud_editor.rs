@@ -17,7 +17,7 @@ use crate::hud_layout::{
     MAX_WIDGET_OPACITY, MIN_WIDGET_OPACITY, ResizeEdge, ResolvedWidget, ViewportMetrics,
     WIDGET_CASH_BANK, WIDGET_CHAT, WIDGET_DEVHUD, WIDGET_HEALTH_ARMOR, WIDGET_HELP_TEXT,
     WIDGET_MINIMAP, WIDGET_NETGRAPH, WIDGET_RESMON, WIDGET_SCOREBOARD, WIDGET_TOASTS,
-    WIDGET_VOICE,
+    WIDGET_VOICE, WIDGET_WEAPON_AMMO,
 };
 
 // Design #2 Flat Industrial tokens (strictly matching DESIGN.md; zero gradients/glows).
@@ -1217,6 +1217,7 @@ fn draw_widget_content(
     if !is_editor_preview {
         match id {
             WIDGET_CASH_BANK if hud.cash.is_none() && hud.bank.is_none() => return,
+            WIDGET_WEAPON_AMMO if hud.held_weapon_name.is_none() => return,
             WIDGET_VOICE if !hud.voice_enabled => return,
             WIDGET_HEALTH_ARMOR if !hud.local_health.is_some_and(f32::is_finite) => return,
             WIDGET_SCOREBOARD if !ctx.scoreboard_open => return,
@@ -1294,6 +1295,19 @@ fn draw_widget_content(
                     txt_muted,
                 );
             }
+        }
+        WIDGET_WEAPON_AMMO => {
+            let name = hud
+                .held_weapon_name
+                .as_deref()
+                .unwrap_or(if is_editor_preview { "KALINGA .50" } else { "" });
+            let clip = hud
+                .held_weapon_clip
+                .or(if is_editor_preview { Some(12) } else { None });
+            let reserve = hud
+                .held_weapon_reserve
+                .or(if is_editor_preview { Some(48) } else { None });
+            super::draw_weapon_ammo_content(canvas, r, name, clip, reserve, op);
         }
         WIDGET_VOICE => {
             let dot = if hud.voice_ptt { ok_col } else { txt_muted };

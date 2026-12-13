@@ -1086,6 +1086,13 @@ pub struct InWorldHudSnapshot {
     pub local_health: Option<f32>,
     /// The local player's own armor (`0..=100`); `None` or `0` draws no armor bar.
     pub local_armor: Option<f32>,
+    /// Currently held firearm display name for top-right Weapon & Ammo HUD (`HUD-AMMO-01`).
+    /// `None` when unarmed, holding melee/gadget, or ungranted archetype weapon.
+    pub held_weapon_name: Option<String>,
+    /// Live rounds remaining in the equipped `CWeapon*` clip (`HUD-AMMO-01`).
+    pub held_weapon_clip: Option<i32>,
+    /// Optional reserve rounds remaining outside the active clip (`HUD-AMMO-01`).
+    pub held_weapon_reserve: Option<i32>,
     pub peers: Vec<(u16, String)>,
     pub camera: Option<CameraProjectionSnapshot>,
     pub world_markers: Vec<WorldMarkerRender>,
@@ -4627,6 +4634,9 @@ impl StandaloneOverlayUi {
                     hud.local_armor
                         .map_or(u32::MAX, |v| v.max(0.0).round() as u32),
                 );
+                h.opt_str(hud.held_weapon_name.as_deref());
+                h.opt_i64(hud.held_weapon_clip.map(i64::from));
+                h.opt_i64(hud.held_weapon_reserve.map(i64::from));
                 h.bool(self.resmon_hud_open);
                 h.bool(self.netgraph_open);
                 h.bool(self.devhud_open);
@@ -7067,6 +7077,63 @@ impl StandaloneOverlayUi {
         // The voice and health boxes sit over the pause menu's bottom-right buttons (Restore
         // Defaults in Settings): leave them out while it is open.
         let paused = crate::overlay_d3d12::is_game_paused();
+
+        // 1b. Top-Right Weapon & Ammo HUD (`HUD-AMMO-01`): visible during live gameplay whenever
+        //     holding an authorized firearm (hidden when unarmed, melee/gadget, paused, or in
+        //     Character Creator; visible in F07 Streamer Mode; respects F04 HUD layout/opacity).
+        if !paused
+            && !self.creator_open
+            && !self.hud_editor.is_open()
+            && let Some(ref weapon_name) = hud.held_weapon_name
+        {
+            let ammo_ctx = crate::hud_layout::HudContext {
+                game_paused: paused,
+                creator_open: self.creator_open,
+                chat_open: self.chat_open,
+                scoreboard_open: self.scoreboard_open,
+                editor_open: false,
+                preview_mode: false,
+                idle: false,
+            };
+            let vp = crate::hud_layout::ViewportMetrics::from_physical(
+                canvas.phys_width,
+                canvas.phys_height,
+            );
+            let mut resolved = Vec::new();
+            self.hud_layout.resolve_into(vp, ammo_ctx, &mut resolved);
+            let layout_opt = resolved
+                .into_iter()
+                .find(|rw| self.hud_layout.spec_by_index(rw.spec_idx).id == crate::hud_layout::WIDGET_WEAPON_AMMO);
+            if let Some(rw) = layout_opt {
+                if rw.visible && !rw.collapsed {
+                    let r = rw.rect;
+                    let surface = apply_hud_opacity(COL_BG_SURFACE, rw.opacity);
+                    let border = apply_hud_opacity(COL_BORDER, rw.opacity);
+                    canvas.fill_rect(r.x, r.y, r.w, r.h, surface);
+                    canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, border);
+                    draw_weapon_ammo_content(
+                        canvas,
+                        r,
+                        weapon_name,
+                        hud.held_weapon_clip,
+                        hud.held_weapon_reserve,
+                        rw.opacity,
+                    );
+                }
+            } else {
+                let r = crate::hud_layout::HudRect::new(w - 210 - 20, 20, 210, 48);
+                canvas.fill_rect(r.x, r.y, r.w, r.h, COL_BG_SURFACE);
+                canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, COL_BORDER);
+                draw_weapon_ammo_content(
+                    canvas,
+                    r,
+                    weapon_name,
+                    hud.held_weapon_clip,
+                    hud.held_weapon_reserve,
+                    1.0,
+                );
+            }
+        }
 
         // The character list also covers this corner in narrow windows.
         let show_status = !paused && !(self.creator_open && self.creator_browse_open);
@@ -11727,5 +11794,142 @@ mod u20_accessibility_tests {
             let lbl = stage.label().to_ascii_lowercase();
             assert!(!lbl.contains("vice city") && !lbl.contains("leonida") && !lbl.contains("miami"));
         }
+    }
+}
+
+#[inline]
+pub(crate) fn apply_hud_opacity(mut col: [u8; 4], opacity: f32) -> [u8; 4] {
+    col[3] = ((f32::from(col[3]) * opacity.clamp(0.0, 1.0)).round() as i32).clamp(0, 255) as u8;
+    col
+}
+
+/// Renders the Flat Industrial top-right Weapon & Ammo card content inside `r` (`HUD-AMMO-01`).
+pub(crate) fn draw_weapon_ammo_content(
+    canvas: &mut OverlayCanvas,
+    r: crate::hud_layout::HudRect,
+    weapon_name: &str,
+    clip: Option<i32>,
+    reserve: Option<i32>,
+    opacity: f32,
+) {
+    let txt_primary = apply_hud_opacity(COL_TEXT_PRIMARY, opacity);
+    let txt_muted = apply_hud_opacity(COL_TEXT_MUTED, opacity);
+    let low_amber = apply_hud_opacity([245, 158, 11, 255], opacity);
+    let empty_red = apply_hud_opacity([239, 68, 68, 255], opacity);
+
+    // Top-left: uppercase weapon display name.
+    let label_y = r.y + 6;
+    canvas.draw_text_clipped(
+        r.x + 10,
+        label_y,
+        (r.w - 20).max(0),
+        weapon_name,
+        OverlayFont::SegoeUi,
+        12,
+        600,
+        txt_muted,
+    );
+
+    // Bottom row: bold clip count (turning amber <= 3, red at 0) + optional `/ reserve`.
+    let ammo_y = r.y + (r.h - 24).max(18);
+    let clip_str = clip.map_or_else(|| "--".to_owned(), |c| c.max(0).to_string());
+    let clip_col = match clip {
+        Some(0) => empty_red,
+        Some(1..=3) => low_amber,
+        _ => txt_primary,
+    };
+    let clip_w = OverlayCanvas::measure_text(&clip_str, OverlayFont::Consolas, 18, 700).0;
+    let reserve_str = reserve.map(|res| format!(" / {}", res.max(0)));
+    let reserve_w = reserve_str
+        .as_deref()
+        .map_or(0, |s| OverlayCanvas::measure_text(s, OverlayFont::Consolas, 13, 600).0);
+    let total_w = clip_w + reserve_w;
+    let start_x = (r.x + r.w - 12 - total_w).max(r.x + 10);
+
+    canvas.draw_text_styled(
+        start_x,
+        ammo_y,
+        &clip_str,
+        OverlayFont::Consolas,
+        18,
+        700,
+        clip_col,
+    );
+    if let Some(ref res_txt) = reserve_str {
+        canvas.draw_text_styled(
+            start_x + clip_w,
+            ammo_y + 4,
+            res_txt,
+            OverlayFont::Consolas,
+            13,
+            600,
+            txt_muted,
+        );
+    }
+}
+
+#[cfg(test)]
+mod hud_ammo_tests {
+    use super::*;
+
+    #[test]
+    fn hud_ammo_01_fingerprint_visibility_and_streamer_mode() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut hud = InWorldHudSnapshot {
+            connection_status: "connected".to_owned(),
+            ..InWorldHudSnapshot::default()
+        };
+
+        // Unarmed: no top-right weapon/ammo pixels drawn.
+        let mut canvas_unarmed = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas_unarmed, &hud);
+        let fp_unarmed = ui.compute_ui_fingerprint(1280, 720, &hud);
+
+        // Armed with Kalinga .50 (12 / 48): fingerprint changes and top-right card renders.
+        hud.held_weapon_name = Some("KALINGA .50".to_owned());
+        hud.held_weapon_clip = Some(12);
+        hud.held_weapon_reserve = Some(48);
+        let fp_armed = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_unarmed, fp_armed,
+            "HUD-AMMO-01: equipping firearm must invalidate UI fingerprint"
+        );
+
+        let mut canvas_armed = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas_armed, &hud);
+        let top_right_diff = (1020..1270)
+            .flat_map(|x| (80..145).map(move |y| (x, y)))
+            .any(|(x, y)| {
+                let idx = (y * 1280 + x) * 4;
+                canvas_armed.pixels[idx..idx + 4] != canvas_unarmed.pixels[idx..idx + 4]
+            });
+        assert!(
+            top_right_diff,
+            "HUD-AMMO-01: armed firearm must render Weapon & Ammo card in top-right region"
+        );
+
+        // Firing a round updates clip -> fingerprint changes immediately.
+        hud.held_weapon_clip = Some(11);
+        let fp_shot = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_armed, fp_shot,
+            "HUD-AMMO-01: clip count change must invalidate UI fingerprint"
+        );
+
+        // F07 Streamer Mode keeps Weapon & Ammo HUD visible (non-PII gameplay HUD).
+        ui.set_streamer_mode_enabled(true);
+        let mut canvas_stream = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas_stream, &hud);
+        let visible_in_streamer = (1020..1270)
+            .flat_map(|x| (80..145).map(move |y| (x, y)))
+            .any(|(x, y)| {
+                let idx = (y * 1280 + x) * 4;
+                canvas_stream.pixels[idx + 3] != 0
+            });
+        assert!(
+            visible_in_streamer,
+            "HUD-AMMO-01: Weapon & Ammo HUD must remain visible in F07 Streamer Mode"
+        );
     }
 }

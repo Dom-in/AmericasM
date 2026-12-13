@@ -49,6 +49,7 @@ pub const MAX_WIDGET_OPACITY: f32 = 1.0;
 
 /// Built-in core HUD widget identifiers.
 pub const WIDGET_CASH_BANK: &str = "core:cash_bank";
+pub const WIDGET_WEAPON_AMMO: &str = "core:weapon_ammo";
 pub const WIDGET_VOICE: &str = "core:voice";
 pub const WIDGET_HEALTH_ARMOR: &str = "core:health_armor";
 pub const WIDGET_CHAT: &str = "core:chat";
@@ -601,6 +602,25 @@ impl HudLayoutManager {
                 allow_hide: true,
                 collapse_policy: CollapsePolicy::Never,
                 priority: 80,
+                avoid_collisions: true,
+            },
+            HudWidgetSpec {
+                id: WIDGET_WEAPON_AMMO.to_owned(),
+                resource: "core".to_owned(),
+                label: "Weapon & Ammo".to_owned(),
+                anchor: HudAnchor::TopRight,
+                default_offset_x: 0,
+                default_offset_y: 70,
+                default_w: 210,
+                default_h: 48,
+                min_w: 160,
+                min_h: 40,
+                max_w: 360,
+                max_h: 88,
+                resizable: true,
+                allow_hide: true,
+                collapse_policy: CollapsePolicy::CollapseOnPause,
+                priority: 78,
                 avoid_collisions: true,
             },
             HudWidgetSpec {
