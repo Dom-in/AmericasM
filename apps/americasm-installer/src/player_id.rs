@@ -9,10 +9,16 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use americasm_proto::PlayerIdentity;
 
-use crate::{AppDataLayout, DATA_MP_SUBDIR, IDENTITY_KEY_FILENAME, InstallerError};
+use crate::{
+    AppDataLayout, DATA_MP_SUBDIR, IDENTITY_KEY_FILENAME, InstallerError,
+    is_symlink_or_reparse_point,
+};
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// What a restore did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,8 +64,43 @@ pub fn read_player_id(key_path: &Path) -> Option<String> {
         .map(|i| i.id().as_str().to_owned())
 }
 
-/// Copies the player's key into `out_dir` and returns the new file's path.
+/// Candidate backup filename (`n == 0` is the canonical `AmericasM-PlayerID-<short>.key`,
+/// `n >= 1` appends `-<n>` before `.key`).
+fn player_id_backup_candidate_name(id: &str, n: u32) -> String {
+    let base = player_id_backup_name(id);
+    if n == 0 {
+        return base;
+    }
+    let stem = base.strip_suffix(".key").unwrap_or(&base);
+    format!("{stem}-{n}.key")
+}
+
+fn is_verified_identical_backup(path: &Path, expected_id: &str, expected_bytes: &[u8]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return false;
+    }
+    read_key_bytes(path).ok().as_deref() == Some(expected_bytes)
+        && read_player_id(path).as_deref() == Some(expected_id)
+}
+
+/// Copies the player's key into `out_dir` via a private temporary file, verifies the staged copy
+/// before publishing to an unused path, and treats an already-present verified identical backup
+/// as success. Never overwrites or deletes unrelated existing files.
 pub fn backup_player_id(key_path: &Path, out_dir: &Path) -> Result<PathBuf, InstallerError> {
+    backup_player_id_with_verify(key_path, out_dir, |staged, id, expected_bytes| {
+        read_player_id(staged).as_deref() == Some(id)
+            && read_key_bytes(staged).ok().as_deref() == Some(expected_bytes)
+    })
+}
+
+fn backup_player_id_with_verify(
+    key_path: &Path,
+    out_dir: &Path,
+    verify: impl Fn(&Path, &str, &[u8]) -> bool,
+) -> Result<PathBuf, InstallerError> {
     if !key_path.is_file() {
         return Err(invalid(
             "There is no player ID on this PC yet: join a server once first.",
@@ -67,17 +108,119 @@ pub fn backup_player_id(key_path: &Path, out_dir: &Path) -> Result<PathBuf, Inst
     }
     let id = read_player_id(key_path)
         .ok_or_else(|| invalid("The player ID file on this PC is damaged."))?;
+    let key_bytes = read_key_bytes(key_path)?;
     if !out_dir.is_dir() {
         return Err(InstallerError::InvalidTargetDir(out_dir.to_path_buf()));
     }
-    let out = out_dir.join(player_id_backup_name(&id));
-    crate::guard_installer_safe_output_path(&out)?;
-    fs::copy(key_path, &out)?;
-    if read_player_id(&out).as_deref() != Some(id.as_str()) {
-        let _ = fs::remove_file(&out);
+
+    // 1. If a verified identical backup already exists under one of our names, treat it as
+    //    success without touching or rewriting it.
+    for n in 0..1000u32 {
+        let cand = out_dir.join(player_id_backup_candidate_name(&id, n));
+        crate::guard_installer_safe_output_path(&cand)?;
+        match fs::symlink_metadata(&cand) {
+            Ok(_) => {
+                if is_verified_identical_backup(&cand, &id, &key_bytes) {
+                    return Ok(cand);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => continue,
+        }
+    }
+
+    // 2. Write to a private temporary file in `out_dir`, flush, and verify BEFORE publishing.
+    let base_name = player_id_backup_name(&id);
+    let stem = base_name.strip_suffix(".key").unwrap_or(&base_name);
+    let mut staged_path = None;
+    for _ in 0..1000u32 {
+        let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = out_dir.join(format!("{stem}.tmp.{}.{seq}", std::process::id()));
+        crate::guard_installer_safe_output_path(&cand)?;
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(&key_bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&cand);
+                    return Err(err.into());
+                }
+                staged_path = Some(cand);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let tmp = staged_path.ok_or_else(|| {
+        InstallerError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free temporary file name for the player ID backup",
+        ))
+    })?;
+
+    if !verify(&tmp, &id, &key_bytes) {
+        let _ = fs::remove_file(&tmp);
         return Err(invalid("The backup could not be checked after writing it."));
     }
-    Ok(out)
+
+    // 3. Atomically publish to the first unused path via hard link (never clobbers existing files),
+    //    falling back to `create_new` on filesystems without hard-link support.
+    for n in 0..1000u32 {
+        let cand = out_dir.join(player_id_backup_candidate_name(&id, n));
+        crate::guard_installer_safe_output_path(&cand)?;
+        match fs::hard_link(&tmp, &cand) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if is_verified_identical_backup(&cand, &id, &key_bytes) {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(cand);
+                }
+                continue;
+            }
+            Err(_) => {
+                match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                    Ok(mut f) => {
+                        let write_ok = f.write_all(&key_bytes).and_then(|()| f.sync_all());
+                        drop(f);
+                        if let Err(err) = write_ok {
+                            let _ = fs::remove_file(&cand);
+                            let _ = fs::remove_file(&tmp);
+                            return Err(err.into());
+                        }
+                        if !verify(&cand, &id, &key_bytes) {
+                            let _ = fs::remove_file(&cand);
+                            let _ = fs::remove_file(&tmp);
+                            return Err(invalid(
+                                "The backup could not be checked after writing it.",
+                            ));
+                        }
+                        let _ = fs::remove_file(&tmp);
+                        return Ok(cand);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if is_verified_identical_backup(&cand, &id, &key_bytes) {
+                            let _ = fs::remove_file(&tmp);
+                            return Ok(cand);
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp);
+    Err(InstallerError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free file name for the player ID backup",
+    )))
 }
 
 /// Largest key file read (a key is a few hundred bytes).
@@ -344,6 +487,94 @@ mod tests {
         assert!(leftovers.is_empty());
 
         for d in [pc, desk, other_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn f08_backup_preserves_unrelated_file_publishes_unused_path_and_reuses_identical_backup() {
+        let pc1 = temp_root("f08_pc1");
+        let pc2 = temp_root("f08_pc2");
+        let desk = temp_root("f08_desk");
+        let k1 = layout_at(&pc1).identity_key_path();
+        let k2 = layout_at(&pc2).identity_key_path();
+
+        let me = PlayerIdentity::load_or_generate(&k1).unwrap();
+        let my_id = me.id().as_str().to_owned();
+
+        // Precreate an unrelated file at the default proposed backup path.
+        let proposed = desk.join(player_id_backup_name(&my_id));
+        let unrelated_bytes = b"UNRELATED-USER-FILE-DO-NOT-OVERWRITE-OR-DELETE";
+        fs::write(&proposed, unrelated_bytes).unwrap();
+
+        // First backup MUST leave unrelated file completely untouched and write to an unused path.
+        let first_out = backup_player_id(&k1, &desk).unwrap();
+        assert_ne!(
+            first_out, proposed,
+            "backup must pick an unused path rather than overwriting unrelated file"
+        );
+        assert_eq!(
+            fs::read(&proposed).unwrap(),
+            unrelated_bytes,
+            "unrelated pre-existing file MUST retain its exact original bytes"
+        );
+        assert_eq!(read_player_id(&first_out).as_deref(), Some(my_id.as_str()));
+
+        // Running backup a second time treats the verified identical backup as success without
+        // creating another duplicate or touching the unrelated file.
+        let second_out = backup_player_id(&k1, &desk).unwrap();
+        assert_eq!(
+            second_out, first_out,
+            "verified identical backup should be reused idempotently"
+        );
+        assert_eq!(fs::read(&proposed).unwrap(), unrelated_bytes);
+
+        // No temporary backup files left behind.
+        let temps: Vec<_> = fs::read_dir(&desk)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
+
+        // Restore on a fresh profile reproduces the exact player identity.
+        let restored = restore_player_id(&k2, &first_out).unwrap();
+        assert_eq!(restored.id, my_id);
+        assert_eq!(read_player_id(&k2).as_deref(), Some(my_id.as_str()));
+
+        for d in [pc1, pc2, desk] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn f08_failed_verify_deletes_only_temp_and_leaves_unrelated_existing_file_intact() {
+        let pc = temp_root("f08_fail_pc");
+        let desk = temp_root("f08_fail_desk");
+        let key = layout_at(&pc).identity_key_path();
+        let me = PlayerIdentity::load_or_generate(&key).unwrap();
+        let my_id = me.id().as_str().to_owned();
+
+        let proposed = desk.join(player_id_backup_name(&my_id));
+        let unrelated = b"KEEP-MY-EXISTING-FILE-BYTES";
+        fs::write(&proposed, unrelated).unwrap();
+
+        let err = backup_player_id_with_verify(&key, &desk, |_, _, _| false)
+            .expect_err("simulated verify failure must return error");
+        assert!(err.to_string().contains("could not be checked"));
+        assert_eq!(
+            fs::read(&proposed).unwrap(),
+            unrelated,
+            "failed verification MUST NEVER delete or alter unrelated existing file"
+        );
+        let temps: Vec<_> = fs::read_dir(&desk)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(temps.is_empty(), "temp file must be removed on verify failure");
+
+        for d in [pc, desk] {
             let _ = fs::remove_dir_all(d);
         }
     }
