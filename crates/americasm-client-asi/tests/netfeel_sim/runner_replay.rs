@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 #[path = "../../src/runtime/state_send.rs"]
 mod state_send;
 
+#[path = "runner_replay/horizon.rs"]
+mod horizon;
 #[path = "runner_replay/planner.rs"]
 mod planner;
 #[path = "runner_replay/sampling.rs"]
@@ -118,6 +120,17 @@ struct Tape {
 }
 
 fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
+    publish_with(up, down, pause, seed, phase, resample_player_state)
+}
+
+fn publish_with(
+    up: Link,
+    down: Link,
+    pause: Pause,
+    seed: u64,
+    phase: u64,
+    relay: fn(&PlayerState, u64) -> PlayerState,
+) -> Tape {
     let mut uplink = Pipe::new();
     let mut downlink = Pipe::new();
     let mut tx = Rng(seed);
@@ -223,7 +236,7 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
             continue;
         }
         let age = relay_age_ms(&timeline, u64::from(latest.tick_ms), ms).unwrap();
-        let state = resample_player_state(&latest, age);
+        let state = relay(&latest, age);
         let source = ms - uplink_floor;
         let read = reads[latest.seq as usize - 1];
         if let Some(sample) = delayed.as_mut()
