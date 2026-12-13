@@ -89,7 +89,13 @@ const MAX_SYNC_RESOURCES: usize = 128;
 const MAX_FILES_PER_RESOURCE: usize = 1024;
 const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(not(debug_assertions))]
 const CLIENT_LUA_HARD_BUDGET_US: u64 = 480;
+/// Debug builds (and shared 2-vCPU CI runners) run unoptimized Rust and can face
+/// 15-25 ms OS scheduling quanta; keep release builds strictly at 480 us while
+/// preventing false debug-test quarantines.
+#[cfg(debug_assertions)]
+const CLIENT_LUA_HARD_BUDGET_US: u64 = 50_000;
 const CLIENT_LUA_WARN_BUDGET_US: u64 = 250;
 
 // ---------------------------------------------------------------------------

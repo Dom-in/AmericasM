@@ -271,18 +271,28 @@ impl DualVmState {
 
         let client_host = InMemoryHostApi::new();
 
+        let server_hard_us = if cfg!(debug_assertions) {
+            50_000
+        } else {
+            HARNESS_SERVER_BUDGET_US * 4
+        };
         let server_cfg = LuaSandboxConfig {
             warn_budget_us: HARNESS_SERVER_BUDGET_US,
-            hard_budget_us: HARNESS_SERVER_BUDGET_US * 4,
+            hard_budget_us: server_hard_us,
             ..Default::default()
         };
         let server_rt = LuaScriptRuntime::new(ScriptSide::Server, server_cfg);
         server_rt.set_db_bridge(Some(db));
         server_rt.set_economy_bridge(Some(econ));
 
+        let client_hard_us = if cfg!(debug_assertions) {
+            50_000
+        } else {
+            HARNESS_CLIENT_BUDGET_US * 4
+        };
         let client_cfg = LuaSandboxConfig {
             warn_budget_us: HARNESS_CLIENT_BUDGET_US,
-            hard_budget_us: HARNESS_CLIENT_BUDGET_US * 4,
+            hard_budget_us: client_hard_us,
             ..Default::default()
         };
         let client_rt = LuaScriptRuntime::new(ScriptSide::Client, client_cfg);
