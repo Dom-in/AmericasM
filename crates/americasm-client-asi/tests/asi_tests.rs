@@ -4610,6 +4610,31 @@ fn large_resident_ranges_still_validate_in_one_check() {
 }
 
 #[test]
+fn remote_car_already_following_a_fast_sample_is_not_teleported() {
+    use americasm::world_sync::{VehPoseWrite, plan_vehicle_pose_write};
+    let last = [100.0, 50.0, 66.8];
+    let write = |target, live| plan_vehicle_pose_write(last, target, 0.02, Some(live));
+    // 36 m/s at 30 Hz. The live car has advanced to the new sample by itself.
+    let next = [101.2, 50.0, 66.8];
+    assert_eq!(write(next, next), VehPoseWrite::Move);
+    let far = [103.0, 50.0, 66.8];
+    assert_eq!(write(far, [101.5, 50.0, 66.8]), VehPoseWrite::Move);
+    // Reverse, turn and climb. The midpoint is over a metre from both ends.
+    let incline = [98.0, 52.0, 67.8];
+    assert_eq!(write(incline, [99.0, 51.0, 67.3]), VehPoseWrite::Move);
+    for live in [
+        [98.7, 50.0, 66.8],  // moved the wrong way
+        [101.5, 51.1, 66.8], // shoved across the road
+        [101.5, 50.0, 64.8], // fell through the road
+        [104.1, 50.0, 66.8], // well beyond the sample
+    ] {
+        assert_eq!(write(far, live), VehPoseWrite::Resync);
+    }
+    let warp = [104.1, 50.0, 66.8];
+    assert_eq!(write(warp, warp), VehPoseWrite::Warp);
+}
+
+#[test]
 fn remote_car_body_stuck_away_from_its_pose_is_teleported_back() {
     use americasm::world_sync::{VehPoseWrite, plan_vehicle_pose_write};
     let last = [100.0, 50.0, 66.8];

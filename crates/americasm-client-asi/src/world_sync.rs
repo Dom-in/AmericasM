@@ -6853,7 +6853,7 @@ pub enum VehPoseWrite {
     Move,
     /// A teleport: the target jumped more than 4 m in one frame.
     Warp,
-    /// A teleport: the engine moved the car's body more than 1 m away from our last write.
+    /// A teleport: the engine moved the body away from the expected route.
     Resync,
 }
 
@@ -6872,6 +6872,22 @@ pub fn plan_vehicle_pose_write(
         let off_sq = dist_sq_3d(live, last_written);
         if !off_sq.is_finite() || off_sq <= VEH_BODY_RESYNC_DIST_SQ {
             return false;
+        }
+        // A fast car can travel over a metre between two script frames.
+        // Count that as progress only along this segment. Keep recovery for
+        // a shove across the path, a fall or a body left behind the last pose.
+        if step_sq > VEH_BODY_RESYNC_DIST_SQ && step_sq <= PED_PORTAL_WARP_DIST_SQ {
+            let step: [f32; 3] = std::array::from_fn(|i| target[i] - last_written[i]);
+            let along = (0..3)
+                .map(|i| (live[i] - last_written[i]) * step[i])
+                .sum::<f32>();
+            let t = (along / step_sq).clamp(0.0, 1.0);
+            let closest = std::array::from_fn(|i| last_written[i] + step[i] * t);
+            if t * t * step_sq > VEH_BODY_RESYNC_DIST_SQ
+                && dist_sq_3d(live, closest) <= VEH_BODY_RESYNC_DIST_SQ
+            {
+                return false;
+            }
         }
         // A parked car settling onto the ground below (or out of it above) where it was stored
         // is not stuck: only a sideways push or a fall without end is.
