@@ -5775,6 +5775,7 @@ fn run_script_tick_inner(paused: bool) {
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
             }
             rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
+            crate::local_action::settle(now);
             crate::diag_log::log(
                 "server_respawn_exec",
                 &format!(
@@ -7806,6 +7807,8 @@ fn start_landing_guard(
     // SAFETY: main script tick thread with a valid `title`.
     let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
     rt.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+    // The drop onto the ground after it is no jump or fall.
+    crate::local_action::settle(now);
 }
 
 fn read_local_player_state_with_vehicle(
@@ -7914,6 +7917,19 @@ fn read_local_player_state_with_vehicle(
         is_aiming,
         is_crouching,
         local_downed || engine_dead,
+    );
+    // Jumps, falls, vaults and climbs from the game's own movement state.
+    let motion = match (ext.ped_comp_motion_data, ped_handle) {
+        // SAFETY: main script tick thread; the local ped's live handle.
+        (Some(rva), Some(handle)) => unsafe { crate::local_action::read_motion(base, rva, handle) },
+        _ => None,
+    };
+    state.flags |= crate::local_action::observe(
+        motion,
+        state.pos,
+        state.vel[2],
+        !in_vehicle && !(local_downed || engine_dead),
+        Instant::now(),
     );
     (Some(state), veh_ptr_out)
 }

@@ -634,7 +634,11 @@ pub const fn is_locomotion_ready(ext: &ResolvedExtendedSync) -> bool {
 }
 
 #[inline]
-unsafe fn engine_get_ped_comp(base: usize, getter_rva: usize, ped_handle: u32) -> Option<*mut u8> {
+pub(crate) unsafe fn engine_get_ped_comp(
+    base: usize,
+    getter_rva: usize,
+    ped_handle: u32,
+) -> Option<*mut u8> {
     if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
         return None;
     }

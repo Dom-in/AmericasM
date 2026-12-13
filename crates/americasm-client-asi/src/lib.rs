@@ -20,6 +20,7 @@ pub mod input_gate;
 pub mod isolation;
 pub mod join_gate;
 pub mod keybinds;
+pub mod local_action;
 pub mod loco_archetype;
 pub mod locomotion;
 pub mod marker_ground;
