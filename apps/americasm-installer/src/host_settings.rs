@@ -695,6 +695,31 @@ fn options_set_frame_rate(install_dir: &Path) -> bool {
     })
 }
 
+/// Returns `true` when an existing runtime path in `env` already holds the expected marker file
+/// (or directory) for `key`, so a pre-populated non-existent fallback like `<bin_dir>\dlss` from
+/// `HostProfile::apply_launch_env` never shadows a verified `<game_dir>\bin\dlss` DLL (P1-2).
+fn existing_runtime_has_marker(key: &str, value: &str) -> bool {
+    let p = Path::new(value);
+    let upper = key.to_ascii_uppercase();
+    if upper.ends_with("_DLSS_PATH") {
+        p.join("nvngx_dlss.dll").is_file()
+    } else if upper.ends_with("_FSR_PATH") {
+        p.join("amd_fidelityfx_loader_dx12.dll").is_file()
+    } else if upper.ends_with("_XESS_PATH") {
+        p.join("libxess.dll").is_file() || p.join("libxess_fg.dll").is_file()
+    } else if upper.ends_with("_STREAMLINE_DIR") {
+        p.join("sl.interposer.dll").is_file()
+    } else if upper.ends_with("_MFG_UNLOCKER") {
+        p.is_file()
+    } else if upper.ends_with("_DLSS_INT8_DIR") {
+        p.join("dlssg_sm86.dll").is_file()
+    } else if upper.ends_with("_SHADER_REPLACE") {
+        p.is_dir()
+    } else {
+        true
+    }
+}
+
 /// Brings the host's settings into the launch about to start (`env` is its environment,
 /// `mp_data` its data folder): mirrors `settings.ini`, passes VODKA's launch options on, and stops
 /// forcing the frame rate when the settings name one. Returns a line for the launch log.
@@ -753,7 +778,22 @@ pub fn apply(
         host_runtime_env(host_root, game_dir.as_deref(), &host.env_prefix)
     };
     for (k, v) in runtime_vars {
-        if !env.keys().any(|e| e.eq_ignore_ascii_case(&k)) {
+        let existing_key = env
+            .keys()
+            .find(|e| e.eq_ignore_ascii_case(&k))
+            .cloned();
+        let should_write = match existing_key.as_deref() {
+            None => true,
+            Some(ek) => !env
+                .get(ek)
+                .is_some_and(|ev| existing_runtime_has_marker(ek, ev)),
+        };
+        if should_write {
+            if let Some(ek) = existing_key
+                && ek != k
+            {
+                env.remove(&ek);
+            }
             passed.push(k.clone());
             env.insert(k, v);
         }
@@ -1141,6 +1181,87 @@ mod tests {
         assert_eq!(
             rt.get("LARP_MFG_UNLOCKER").map(PathBuf::from),
             Some(install.join("mfg").join("MFGUnlocker.dll"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_spec_then_apply_does_not_shadow_game_dir_dlss_and_fsr_dlls() {
+        // Regression for P1-2: `HostProfile::apply_launch_env` pre-populates `<bin_dir>\dlss`
+        // and `<bin_dir>\fsr` even when absent. `host_settings::apply` must replace non-existent
+        // fallback entries with verified `<game_dir>\bin\{dlss,fsr}` DLL folders, while keeping
+        // real `<bin_dir>\dlss` DLLs when present.
+        let root = temp("p1-2-dlss-fsr-shadow");
+        let install = root.join("vodka-install");
+        let game = root.join("game");
+        let mp = install.join("data-mp");
+        let appdata = root.join("appdata");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(game.join("bin").join("dlss")).unwrap();
+        fs::create_dir_all(game.join("bin").join("fsr")).unwrap();
+        fs::create_dir_all(&mp).unwrap();
+        fs::write(install.join("vodka.exe"), b"MZ").unwrap();
+        fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        fs::write(
+            install.join("game-dir.txt"),
+            format!("{}\r\n", game.display()),
+        )
+        .unwrap();
+        fs::write(
+            game.join("bin").join("dlss").join("nvngx_dlss.dll"),
+            b"MZ",
+        )
+        .unwrap();
+        fs::write(
+            game.join("bin")
+                .join("fsr")
+                .join("amd_fidelityfx_loader_dx12.dll"),
+            b"MZ",
+        )
+        .unwrap();
+
+        let mut spec = crate::wizard::build_game_launch_spec_with_appdata(
+            &install, None, false, None,
+        )
+        .expect("build launch spec");
+        // Confirm apply_launch_env pre-populated the non-existent install\dlss & install\fsr.
+        assert_eq!(
+            spec.env.get("LARP_DLSS_PATH").map(PathBuf::from),
+            Some(install.join("dlss"))
+        );
+        assert_eq!(
+            spec.env.get("LARP_FSR_PATH").map(PathBuf::from),
+            Some(install.join("fsr"))
+        );
+
+        let host = crate::host::detect_host(&install).expect("detect vodka");
+        let _ = apply(&install, &host, &mp, Some(&appdata), &mut spec.env);
+        assert_eq!(
+            spec.env.get("LARP_DLSS_PATH").map(PathBuf::from),
+            Some(game.join("bin").join("dlss")),
+            "verified <game_dir>\\bin\\dlss must replace non-existent fallback"
+        );
+        assert_eq!(
+            spec.env.get("LARP_FSR_PATH").map(PathBuf::from),
+            Some(game.join("bin").join("fsr")),
+            "verified <game_dir>\\bin\\fsr must replace non-existent fallback"
+        );
+
+        // When install\dlss actually contains nvngx_dlss.dll, host-local DLL stays in front.
+        fs::create_dir_all(install.join("dlss")).unwrap();
+        fs::write(install.join("dlss").join("nvngx_dlss.dll"), b"MZ").unwrap();
+        let mut spec2 = crate::wizard::build_game_launch_spec_with_appdata(
+            &install, None, false, None,
+        )
+        .expect("build launch spec 2");
+        let _ = apply(&install, &host, &mp, Some(&appdata), &mut spec2.env);
+        assert_eq!(
+            spec2.env.get("LARP_DLSS_PATH").map(PathBuf::from),
+            Some(install.join("dlss"))
+        );
+        assert_eq!(
+            spec2.env.get("LARP_FSR_PATH").map(PathBuf::from),
+            Some(game.join("bin").join("fsr"))
         );
         let _ = fs::remove_dir_all(&root);
     }

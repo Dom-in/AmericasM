@@ -1,7 +1,7 @@
 //! Combine one discovery round with Quick Play's local metadata, never with trust keys.
 use super::{HubServerEntry, sanitize_direct_connect_addr, sort_hub_entries};
 use americasm_browser::{LanDiscoveryEntry, validate_direct_connect};
-use americasm_proto::{KnownServersStore, MAX_ALLOWED_PLAYERS, ServerListing};
+use americasm_proto::{KnownServersStore, MAX_ALLOWED_PLAYERS, ServerListing, ServerMetadata};
 use std::collections::BTreeMap;
 
 pub(super) const MAX_LISTED: usize = 512;
@@ -123,6 +123,19 @@ fn apply_listings(
         }
         row.tags = normalize_tags(&listing.tags, row.lan);
         row.gamemode = gamemode(&row.tags);
+        let meta = ServerMetadata {
+            icon_url: listing.icon_url.clone(),
+            banner_url: listing.banner_url.clone(),
+            description: listing.description.clone(),
+            website: listing.website.clone(),
+            discord: listing.discord.clone(),
+        }
+        .sanitized();
+        row.icon_url = meta.icon_url;
+        row.banner_url = meta.banner_url;
+        row.description = meta.description;
+        row.website = meta.website;
+        row.discord = meta.discord;
     }
 }
 
@@ -178,6 +191,11 @@ pub fn merge_discovery(
         saved.online = None;
         saved.tags.clear();
         saved.gamemode.clear();
+        saved.icon_url = None;
+        saved.banner_url = None;
+        saved.description = None;
+        saved.website = None;
+        saved.discord = None;
         by_endpoint.insert(canonical_endpoint_key(&saved.endpoint), saved);
     }
     apply_listings(&mut by_endpoint, listings);
@@ -203,6 +221,11 @@ pub fn merge_internet_discovery(
             Vec::new()
         };
         row.gamemode.clear();
+        row.icon_url = None;
+        row.banner_url = None;
+        row.description = None;
+        row.website = None;
+        row.discord = None;
         if !row.lan {
             row.players = None;
             row.ping_ms = None;
@@ -658,5 +681,69 @@ mod tests {
 
         // Searching "lan" in All tab finds BOTH LAN-only and dual LAN+Internet rows.
         assert_eq!(filter_hub_servers(&order_a, "lan", HubTab::All).len(), 2);
+    }
+
+    #[test]
+    fn merge_internet_discovery_propagates_sanitized_server_metadata_and_clears_removed() {
+        let mut entries = vec![HubServerEntry {
+            endpoint: "play.example.com:30120".to_owned(),
+            name: "Vice RP".to_owned(),
+            favorite: true,
+            ..Default::default()
+        }];
+        let listing = ServerListing {
+            endpoint: "play.example.com:30120".to_owned(),
+            name: "Vice RP".to_owned(),
+            players: 18,
+            max_players: 64,
+            profile: ServerProfile::High,
+            tags: vec!["roleplay".to_owned()],
+            icon_url: Some("https://cdn.example.com/icon.png".to_owned()),
+            banner_url: Some("http://127.0.0.1/evil.png".to_owned()),
+            description: Some("Serious coastal roleplay\twith custom jobs.".to_owned()),
+            website: Some("https://vicerp.example.com".to_owned()),
+            discord: Some("https://discord.gg/vicerp2026".to_owned()),
+            ..ServerListing::default()
+        };
+        merge_internet_discovery(&mut entries, vec![listing]);
+        assert_eq!(entries.len(), 1);
+        let row = &entries[0];
+        assert_eq!(
+            row.icon_url.as_deref(),
+            Some("https://cdn.example.com/icon.png")
+        );
+        assert_eq!(
+            row.banner_url, None,
+            "non-https/loopback banner must be stripped"
+        );
+        assert_eq!(
+            row.description.as_deref(),
+            Some("Serious coastal roleplay with custom jobs.")
+        );
+        assert_eq!(row.website.as_deref(), Some("https://vicerp.example.com"));
+        assert_eq!(row.discord.as_deref(), Some("https://discord.gg/vicerp2026"));
+        assert_eq!(
+            filter_hub_servers(&entries, "coastal", HubTab::All).len(),
+            1,
+            "description text must be searchable in hub filter"
+        );
+
+        // Refresh without metadata clears previously advertised fields cleanly.
+        merge_internet_discovery(
+            &mut entries,
+            vec![ServerListing {
+                endpoint: "play.example.com:30120".to_owned(),
+                name: "Vice RP".to_owned(),
+                players: 19,
+                max_players: 64,
+                profile: ServerProfile::High,
+                tags: vec!["roleplay".to_owned()],
+                ..ServerListing::default()
+            }],
+        );
+        assert_eq!(entries[0].icon_url, None);
+        assert_eq!(entries[0].description, None);
+        assert_eq!(entries[0].website, None);
+        assert_eq!(entries[0].discord, None);
     }
 }

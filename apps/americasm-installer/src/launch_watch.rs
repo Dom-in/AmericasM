@@ -97,15 +97,20 @@ pub fn parse_boot_step(text: &str) -> Option<BootStep> {
 /// `americasm-client-asi`'s `boot_guard` reads the previous run's file to track crash streaks.
 pub const MTIME_CLOCK_TOLERANCE: Duration = Duration::from_millis(50);
 
+/// Returns `true` when `modified` predates `started` by more than [`MTIME_CLOCK_TOLERANCE`],
+/// indicating the file belongs to a previous launch rather than the current one (M3-INST-01).
+fn is_mtime_stale(modified: SystemTime, started: SystemTime) -> bool {
+    started
+        .duration_since(modified)
+        .is_ok_and(|age| age > MTIME_CLOCK_TOLERANCE)
+}
+
 /// The step of the start that began at `started`, from `<data_dir>\boot-state.txt`. A file
 /// older than the start belongs to an earlier one and gives `None`.
 pub fn read_boot_step(data_dir: &Path, started: SystemTime) -> Option<BootStep> {
     let path = data_dir.join(BOOT_STATE_FILENAME);
     let modified = fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    if started
-        .duration_since(modified)
-        .is_ok_and(|age| age > MTIME_CLOCK_TOLERANCE)
-    {
+    if is_mtime_stale(modified, started) {
         return None;
     }
     let mut text = String::new();
@@ -255,7 +260,7 @@ pub fn parse_launch_stage(text: &str) -> Option<LaunchLifecycleStage> {
 pub fn read_launch_stage(data_dir: &Path, started: SystemTime) -> Option<LaunchLifecycleStage> {
     let path = data_dir.join(BOOT_STATE_FILENAME);
     let modified = fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    if modified + Duration::from_secs(2) < started {
+    if is_mtime_stale(modified, started) {
         return None;
     }
     let mut text = String::new();
@@ -403,29 +408,51 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(BOOT_STATE_FILENAME);
-        for content in [
-            "stage=clean_exit\noverlay_active=1\n",
-            "stage=overlay_first_present\noverlay_active=1\n",
+        for (content, expected_stage) in [
+            (
+                "stage=clean_exit\noverlay_active=1\n",
+                LaunchLifecycleStage::Disconnected,
+            ),
+            (
+                "stage=overlay_first_present\noverlay_active=1\n",
+                LaunchLifecycleStage::Open,
+            ),
         ] {
             fs::write(&path, content).unwrap();
             let modified = fs::metadata(&path).unwrap().modified().unwrap();
-            // Stale reports from 100 ms, 500 ms, 1 s, and 1.9 s before launch are all rejected.
+            // Stale reports from 100 ms, 500 ms, 1 s, and 1.9 s before launch are all rejected
+            // by BOTH `read_boot_step` and `read_launch_stage` (M3-INST-01 / P1-1).
             for lag_ms in [100u64, 500, 1000, 1900] {
+                let relaunched_at = modified + Duration::from_millis(lag_ms);
                 assert_eq!(
-                    read_boot_step(&dir, modified + Duration::from_millis(lag_ms)),
+                    read_boot_step(&dir, relaunched_at),
                     None,
-                    "stale boot-state.txt written {lag_ms}ms before launch must be ignored"
+                    "stale boot-state.txt written {lag_ms}ms before launch must be ignored by read_boot_step"
+                );
+                assert_eq!(
+                    read_launch_stage(&dir, relaunched_at),
+                    None,
+                    "stale boot-state.txt written {lag_ms}ms before launch must be ignored by read_launch_stage"
                 );
             }
             // Fresh reports written at or after launch (or within the coarse NTFS tick) are read.
             assert_eq!(read_boot_step(&dir, modified), Some(BootStep::Open));
+            assert_eq!(read_launch_stage(&dir, modified), Some(expected_stage));
             assert_eq!(
                 read_boot_step(&dir, modified + Duration::from_millis(15)),
                 Some(BootStep::Open)
             );
             assert_eq!(
+                read_launch_stage(&dir, modified + Duration::from_millis(15)),
+                Some(expected_stage)
+            );
+            assert_eq!(
                 read_boot_step(&dir, modified - Duration::from_millis(10)),
                 Some(BootStep::Open)
+            );
+            assert_eq!(
+                read_launch_stage(&dir, modified - Duration::from_millis(10)),
+                Some(expected_stage)
             );
         }
         let _ = fs::remove_dir_all(&dir);

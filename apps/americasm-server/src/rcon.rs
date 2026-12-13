@@ -124,7 +124,7 @@ impl RconServer {
         Ok(Self {
             listener,
             local_addr,
-            password: password.to_owned(),
+            password: trimmed.to_owned(),
             conns: Vec::new(),
             auth_failures: HashMap::new(),
         })
@@ -833,5 +833,26 @@ mod tests {
         assert!(!rcon_bind_is_loopback("0.0.0.0:30121"));
         assert!(!rcon_bind_is_loopback("192.168.1.20:30121"));
         assert!(!rcon_bind_is_loopback("not-an-address"));
+    }
+
+    #[test]
+    fn rcon_bind_stores_trimmed_password_matching_validation() {
+        let mut server =
+            RconServer::bind("127.0.0.1:0", "  trimmed-secret-pw  ").expect("bind trimmed");
+        let addr = server.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                server.poll(Instant::now(), |_| ("ok".to_owned(), false));
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let mut client =
+            RconClient::connect_and_auth(addr, "trimmed-secret-pw").expect("auth with trimmed");
+        let out = client.command("status").expect("command");
+        assert_eq!(out, "ok");
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

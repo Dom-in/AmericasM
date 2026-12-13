@@ -136,7 +136,10 @@ pub fn mirror(sp_data: &Path, mp_data: &Path, keep_mp: bool) -> io::Result<Mirro
                 &mp_dir.join("settings.xml.americasm-tmp"),
             )?;
             fs::write(&tmp, sp_bytes)?;
-            fs::rename(&tmp, &mp_file)?;
+            if let Err(err) = fs::rename(&tmp, &mp_file) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
         MirrorAction::SetAsideMp => {
             if backup_path.exists() {
@@ -146,7 +149,7 @@ pub fn mirror(sp_data: &Path, mp_data: &Path, keep_mp: bool) -> io::Result<Mirro
             }
         }
     }
-    if action != MirrorAction::Keep || marker.is_none() {
+    if action != MirrorAction::Keep || (!keep_mp && marker.is_none()) {
         fs::create_dir_all(&mp_dir)?;
         fs::write(&marker_path, marker_for(sp.as_deref()))?;
     }
@@ -490,6 +493,38 @@ mod tests {
             ),
             Some(install_sp)
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_mp_opt_out_does_not_write_stale_marker() {
+        // Regression for P2-9: launching with AMERICASM_KEEP_MP_SETTINGS=1 (`keep_mp = true`) must
+        // not stamp `americasm-sp-mirror.txt` with SP's hash; otherwise unsetting the env var on a
+        // later launch would skip mirroring SP's unchanged `settings.xml`.
+        let root = temp_root("keep-mp-no-marker");
+        let sp_data = root.join("data");
+        let mp_data = root.join("data-mp");
+        fs::create_dir_all(settings_dir(&sp_data)).unwrap();
+        fs::create_dir_all(settings_dir(&mp_data)).unwrap();
+        fs::write(settings_dir(&sp_data).join("settings.xml"), SP).unwrap();
+        fs::write(settings_dir(&mp_data).join("settings.xml"), MP).unwrap();
+
+        assert_eq!(
+            mirror(&sp_data, &mp_data, true).unwrap(),
+            MirrorAction::Keep
+        );
+        assert!(
+            !settings_dir(&mp_data).join(MARKER_FILE).exists(),
+            "keep_mp=true must not write a stale mirror marker"
+        );
+        assert_eq!(fs::read(settings_dir(&mp_data).join("settings.xml")).unwrap(), MP);
+
+        // Once keep_mp is turned off, SP's unchanged file now mirrors cleanly.
+        assert_eq!(
+            mirror(&sp_data, &mp_data, false).unwrap(),
+            MirrorAction::CopySp
+        );
+        assert_eq!(fs::read(settings_dir(&mp_data).join("settings.xml")).unwrap(), SP);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -226,6 +226,8 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "--export-crash-bundle"
                 | "--backup-player-id"
                 | "--restore-player-id"
+                | "--install-proxy"
+                | "--remove-proxy"
                 | "--target"
                 | "--help"
                 | "-h"
@@ -237,8 +239,10 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "update"
                 | "status"
                 | "interactive"
+                | "make-delta-patch"
                 | "help"
         ) || a.starts_with("--target=")
+            || a.starts_with("--install-proxy=")
             || a.starts_with("--export-crash-bundle=")
             || a.starts_with("--backup-player-id=")
             || a.starts_with("--restore-player-id=")
@@ -664,19 +668,35 @@ fn main() -> Result<()> {
                 println!("Signature valid:    {valid}");
             }
             // With a key: the same check that runs before every launch (every file the game
-            // loads against its signature). A failure is an error exit.
-            if let Some(pk) = pubkey.as_deref()
-                && st.installed
+            // loads against its signature). Both an absent install and a signature mismatch must
+            // exit non-zero so CI smoke gates never report a false green (P1-3).
+            if let Some(version) =
+                verify_status_with_pubkey(&target, st.installed, pubkey.as_deref())?
             {
-                match americasm_installer::verify_installed_release(&target, pk) {
-                    Ok(v) => println!("Launch check:       ok (version {v})"),
-                    Err(e) => {
-                        println!("Launch check:       FAILED");
-                        anyhow::bail!("{e}");
-                    }
-                }
+                println!("Launch check:       ok (version {version})");
             }
             Ok(())
+        }
+    }
+}
+
+fn verify_status_with_pubkey(
+    target: &Path,
+    installed: bool,
+    pubkey: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(pk) = pubkey else {
+        return Ok(None);
+    };
+    if !installed {
+        println!("Launch check:       FAILED (not installed)");
+        anyhow::bail!("AmericasM is not installed in '{}'", target.display());
+    }
+    match americasm_installer::verify_installed_release(target, pk) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            println!("Launch check:       FAILED");
+            anyhow::bail!("{e}");
         }
     }
 }
@@ -1039,6 +1059,41 @@ mod tests {
         assert!(is_explicit_cli_invocation(&["status".to_owned()]));
         assert!(is_explicit_cli_invocation(&["install".to_owned()]));
         assert!(is_explicit_cli_invocation(&["uninstall".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["make-delta-patch".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["--install-proxy".to_owned()]));
+        assert!(is_explicit_cli_invocation(&[
+            "--install-proxy=foo.dll".to_owned()
+        ]));
+        assert!(is_explicit_cli_invocation(&["--remove-proxy".to_owned()]));
+    }
+
+    #[test]
+    fn status_with_pubkey_fails_when_uninstalled_or_invalid_key() {
+        let missing = std::env::temp_dir().join(format!(
+            "americasm_status_missing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        // Without --pubkey, checking an uninstalled directory is informational (Ok(None)).
+        assert_eq!(
+            super::verify_status_with_pubkey(&missing, false, None).unwrap(),
+            None
+        );
+        // With --pubkey, an uninstalled directory MUST return Err (non-zero exit for CI smoke gate).
+        let err = super::verify_status_with_pubkey(
+            &missing,
+            false,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not installed"),
+            "unexpected error: {err}"
+        );
+        // With an invalid pubkey against an installed flag, verify_installed_release fails too.
+        assert!(
+            super::verify_status_with_pubkey(&missing, true, Some("not-hex")).is_err()
+        );
     }
 
     #[test]

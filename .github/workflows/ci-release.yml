@@ -158,13 +158,30 @@ jobs:
           if (Test-Path "dist\patches\*.amdpatch") { Copy-Item "dist\patches\*.amdpatch" $out }
           Copy-Item "dist\americasm-windows-x86_64.zip" $out
           # A fresh install from exactly these files must succeed and pass the status check.
+          # AmericasM-Setup.exe is a Windows GUI-subsystem binary, so PowerShell's `&` does not
+          # reliably wait or propagate $LASTEXITCODE; use Start-Process -Wait -PassThru (P1-3).
           $fresh = Join-Path $env:RUNNER_TEMP "fresh-install"
           New-Item -ItemType Directory -Force -Path $fresh | Out-Null
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "fresh-profile"
-          & "$out\AmericasM-Setup.exe" install --target $fresh --asi "$out\americasm.asi" --sig "$out\americasm.asi.sig.json" --pubkey $pubkey --version $ver
-          if ($LASTEXITCODE -ne 0) { throw "fresh install from the release asset set failed" }
-          & "$out\AmericasM-Setup.exe" status --target $fresh --pubkey $pubkey
-          if ($LASTEXITCODE -ne 0) { throw "status check of the fresh install failed" }
+          $installOut = Join-Path $env:RUNNER_TEMP "fresh-install.stdout.txt"
+          $installErr = Join-Path $env:RUNNER_TEMP "fresh-install.stderr.txt"
+          $installProc = Start-Process -FilePath "$out\AmericasM-Setup.exe" `
+            -ArgumentList @("install", "--target", "`"$fresh`"", "--asi", "`"$out\americasm.asi`"", "--sig", "`"$out\americasm.asi.sig.json`"", "--pubkey", $pubkey, "--version", $ver) `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $installOut -RedirectStandardError $installErr
+          Get-Content $installOut, $installErr -ErrorAction SilentlyContinue | Out-Host
+          if ($installProc.ExitCode -ne 0) { throw "fresh install from the release asset set failed (exit $($installProc.ExitCode))" }
+          if (-not (Test-Path "$fresh\mods\americasm.asi")) { throw "fresh install did not place $fresh\mods\americasm.asi" }
+          $statusOut = Join-Path $env:RUNNER_TEMP "fresh-status.stdout.txt"
+          $statusErr = Join-Path $env:RUNNER_TEMP "fresh-status.stderr.txt"
+          $statusProc = Start-Process -FilePath "$out\AmericasM-Setup.exe" `
+            -ArgumentList @("status", "--target", "`"$fresh`"", "--pubkey", $pubkey) `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $statusOut -RedirectStandardError $statusErr
+          Get-Content $statusOut, $statusErr -ErrorAction SilentlyContinue | Out-Host
+          if ($statusProc.ExitCode -ne 0) { throw "status check of the fresh install failed (exit $($statusProc.ExitCode))" }
+          $statusText = Get-Content $statusOut -Raw -ErrorAction SilentlyContinue
+          if ($statusText -notmatch "Launch check:\s+ok \(version $([regex]::Escape($ver))\)") {
+            throw "status check did not confirm 'Launch check: ok (version $ver)'"
+          }
           Get-ChildItem $out | Format-Table Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: env.HAS_RELEASE_SIGNING_KEY == 'true'
@@ -247,14 +264,14 @@ jobs:
           cargo clippy --locked --target ${{ matrix.target }} --all-targets \
             -p americasm-proto -p americasm-aob -p americasm-resources \
             -p americasm-scripting -p americasm-script-lua -p americasm-script-cs -p americasm-vfs \
-            -p americasm-nui -p americasm-server -p americasm-webpanel \
+            -p americasm-nui -p americasm-browser -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
             -- -D warnings
           cargo test --locked --target ${{ matrix.target }} \
             -p americasm-proto -p americasm-aob -p americasm-resources \
             -p americasm-scripting -p americasm-script-lua -p americasm-script-cs -p americasm-vfs \
-            -p americasm-nui -p americasm-server -p americasm-webpanel \
+            -p americasm-nui -p americasm-browser -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
             -- --test-threads=1
