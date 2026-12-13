@@ -836,13 +836,29 @@ impl ResourceManager {
         Ok(true)
     }
 
-    /// Hot-reloads `name` from disk, computes the BLAKE3 [`ManifestDiff`], restarts its Lua VM,
+    /// Hot-reloads `name` from disk, computes the BLAKE3 [`ManifestDiff`], restarts its VM,
     /// and returns the diff so the server can notify connected clients without disconnecting them!
+    ///
+    /// Validates the candidate replacement (manifest, dependencies, imports, DB namespace,
+    /// signature, version floor, runtime kind) BEFORE unloading the active working revision so a
+    /// rejected reload never knocks an active service offline. If runtime load or `onResourceStart`
+    /// fails after retiring the previous VM, both the runtime and catalog transition cleanly to
+    /// an explicit stopped state.
     pub fn restart(&mut self, name: &str) -> Result<ManifestDiff, ScriptError> {
         if !self.catalog.discovered().contains_key(name) && !self.catalog.is_running(name) {
             let _ = self.catalog.refresh();
         }
-        if self.catalog.is_running(name) {
+        let was_running = self.catalog.is_running(name);
+
+        // Stage and pre-validate replacement BEFORE retiring any active working revision.
+        let (bundle, diff) = self.catalog.stage_reload_resource(name)?;
+        self.check_db_namespace_unique(name)?;
+        // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
+        self.verify_bundle_signature(&bundle, name)?;
+        self.check_version_floor(name, &bundle.manifest.resource.version)?;
+        let _kind = detect_resource_runtime(&bundle)?;
+
+        if was_running {
             let _ = self.dispatch_event_all(&ScriptEvent {
                 name: "onResourceStop".to_owned(),
                 source: None,
@@ -850,21 +866,7 @@ impl ResourceManager {
             });
             self.unload_from_runtime(name);
         }
-        let (bundle, diff) = self.catalog.reload_resource(name)?;
-        if let Err(err) = self.check_db_namespace_unique(name) {
-            self.catalog.stop(name);
-            return Err(err);
-        }
-        // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
-        if let Err(err) = self.verify_bundle_signature(&bundle, name) {
-            self.catalog.stop(name);
-            return Err(err);
-        }
-        if let Err(err) = self.check_version_floor(name, &bundle.manifest.resource.version) {
-            self.catalog.stop(name);
-            return Err(err);
-        }
-        self.raise_version_floor(name, &bundle.manifest.resource.version);
+
         self.host.register_resource_capabilities(
             name,
             bundle.manifest.resource.api_version,
@@ -875,11 +877,24 @@ impl ResourceManager {
             self.catalog.stop(name);
             return Err(err);
         }
-        let _ = self.dispatch_event_all(&ScriptEvent {
+        if let Err(err) = self.dispatch_event_all(&ScriptEvent {
             name: "onResourceStart".to_owned(),
             source: None,
             args: vec![ScriptValue::Str(name.to_owned())],
-        });
+        }) && Self::error_belongs_to_resource(&err, name)
+        {
+            let _ = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            });
+            self.unload_from_runtime(name);
+            self.catalog.stop(name);
+            return Err(err);
+        }
+
+        self.raise_version_floor(name, &bundle.manifest.resource.version);
+        self.catalog.commit_reloaded_resource(bundle);
         Ok(diff)
     }
 
@@ -1813,13 +1828,23 @@ end)
         mgr.restart("signed_demo")
             .expect("untouched signed bundle must restart");
 
-        // Tampered script + restart (audit sig-01) must be refused and leave it stopped.
+        // Tampered script + restart (audit sig-01 + R02) must be refused BEFORE unloading
+        // the previously verified running revision, and must never execute the tampered script.
+        let _ = mgr.drain_flush();
         std::fs::write(res_dir.join("server/main.lua"), "print('pwned')\n").unwrap();
         let err = mgr
             .restart("signed_demo")
             .expect_err("tampered bundle must not hot-reload");
         assert!(err.to_string().contains("verification"), "got {err}");
-        assert!(!mgr.catalog().is_running("signed_demo"));
+        assert!(
+            mgr.catalog().is_running("signed_demo"),
+            "previously verified running revision must remain active when tampered replacement is rejected"
+        );
+        let flush = mgr.drain_flush();
+        assert!(
+            !flush.logs.iter().any(|(_, m)| m.contains("pwned")),
+            "tampered script must never execute"
+        );
 
         // A never-started unsigned resource must not load through restart either.
         let evil = root.join("evil");
@@ -2233,5 +2258,107 @@ end)
             growth <= 40 * 1024,
             "americasm-character-creator Lua heap leaked across 350 unique character creations: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
         );
+    }
+
+    #[test]
+    fn r02_hot_reload_validates_before_unloading_active_working_resource() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r02_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let svc_dir = write_test_resource(
+            &root,
+            "svc",
+            &[],
+            "exports('ver', function() return 'v1' end)\n",
+            Some("print('svc client v1')\n"),
+        );
+
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        mgr.start("svc").expect("svc v1 must start");
+        let v1_hash = mgr.catalog().running()["svc"].files["client/main.lua"]
+            .blake3_hex
+            .clone();
+
+        // 1. Malformed resource.toml on hot reload must keep v1 serving untouched!
+        std::fs::write(svc_dir.join("resource.toml"), "[resource\nnot valid toml").unwrap();
+        assert!(
+            mgr.restart("svc").is_err(),
+            "malformed resource.toml must fail hot reload"
+        );
+        assert!(
+            mgr.catalog().is_running("svc"),
+            "v1 must remain running in catalog after malformed manifest reload"
+        );
+        assert_eq!(
+            mgr.call_export("svc", "ver", vec![]).unwrap(),
+            ScriptValue::Str("v1".to_owned()),
+            "v1 runtime must still serve active callers after malformed manifest reload"
+        );
+        assert!(mgr.catalog().lookup_client_asset_by_hash(&v1_hash).is_some());
+
+        // 2. Missing dependency on hot reload must also keep v1 serving untouched!
+        std::fs::write(
+            svc_dir.join("resource.toml"),
+            "[resource]\nname = \"svc\"\nversion = \"1.1.0\"\ndependencies = [\"nonexistent_dep >=1.0.0\"]\n\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        assert!(
+            mgr.restart("svc").is_err(),
+            "missing dependency must fail hot reload"
+        );
+        assert!(
+            mgr.catalog().is_running("svc"),
+            "v1 must remain running after missing-dependency reload"
+        );
+        assert_eq!(
+            mgr.call_export("svc", "ver", vec![]).unwrap(),
+            ScriptValue::Str("v1".to_owned()),
+            "v1 runtime must still serve active callers after missing-dependency reload"
+        );
+
+        // 3. Valid config but failing onResourceStart hook must fail reload and report explicit stopped state everywhere.
+        std::fs::write(
+            svc_dir.join("resource.toml"),
+            "[resource]\nname = \"svc\"\nversion = \"1.2.0\"\n\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            svc_dir.join("server/main.lua"),
+            r#"
+exports('ver', function() return 'v2-broken' end)
+AddEventHandler('onResourceStart', function(res)
+    if res == 'svc' then
+        error('v2 start hook failed')
+    end
+end)
+"#,
+        )
+        .unwrap();
+        let hook_err = mgr
+            .restart("svc")
+            .expect_err("failed onResourceStart hook must fail hot reload");
+        assert!(hook_err.to_string().contains("v2 start hook failed"), "got {hook_err}");
+        assert!(
+            !mgr.catalog().is_running("svc"),
+            "catalog must explicitly report stopped after failed start hook"
+        );
+        assert!(
+            mgr.call_export("svc", "ver", vec![]).is_err(),
+            "failed v2 runtime must be unloaded"
+        );
+        assert!(
+            mgr.catalog().lookup_client_asset_by_hash(&v1_hash).is_none(),
+            "stopped resource assets must be cleared from client index"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

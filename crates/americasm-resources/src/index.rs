@@ -775,11 +775,15 @@ impl ResourceCatalog {
         removed
     }
 
-    /// Re-indexes `name` from disk, resolves static `@<dep>/<path>` imports against running
-    /// declared dependencies, computes the [`ManifestDiff`] against the previous running
-    /// version, updates the running catalog & BLAKE3 index, and returns `(new_bundle, diff)`.
-    pub fn reload_resource(
-        &mut self,
+    /// Re-indexes `name` from disk, verifies its declared dependencies and static `@<dep>/<path>`
+    /// imports against currently running resources, and computes the [`ManifestDiff`] against the
+    /// active running version WITHOUT modifying [`Self::discovered`], [`Self::running`], or the
+    /// client BLAKE3 asset index.
+    ///
+    /// Callers (such as `ResourceManager::restart`) validate signatures, capabilities, and runtime
+    /// startup before calling [`Self::commit_reloaded_resource`].
+    pub fn stage_reload_resource(
+        &self,
         name: &str,
     ) -> Result<(ResourceBundle, ManifestDiff), ResourceError> {
         let root_dir = self
@@ -796,6 +800,31 @@ impl ResourceCatalog {
                 new_bundle.name()
             )));
         }
+        for dep in &new_bundle.manifest.resource.dependencies {
+            if dep.name == name {
+                return Err(ResourceError::DependencyCycle(vec![
+                    name.to_owned(),
+                    dep.name.clone(),
+                ]));
+            }
+            let Some(running_dep) = self.running.get(&dep.name) else {
+                return Err(ResourceError::MissingDependency {
+                    resource: name.to_owned(),
+                    dependency: dep.name.clone(),
+                });
+            };
+            if let Some(req) = &dep.version_req {
+                let found = crate::manifest::Semver::parse(&running_dep.manifest.resource.version)?;
+                if !req.matches(found) {
+                    return Err(ResourceError::IncompatibleDependencyVersion {
+                        resource: name.to_owned(),
+                        dependency: dep.name.clone(),
+                        required: req.raw.clone(),
+                        found: running_dep.manifest.resource.version.clone(),
+                    });
+                }
+            }
+        }
         new_bundle.resolve_imports_from(&self.running)?;
         let diff = match self.running.get(name) {
             Some(old) => new_bundle.diff_from(old),
@@ -811,11 +840,28 @@ impl ResourceCatalog {
                 removed: Vec::new(),
             },
         };
+        Ok((new_bundle, diff))
+    }
+
+    /// Commits a previously staged hot-reload bundle into [`Self::discovered`] and
+    /// [`Self::running`], rebuilding the client BLAKE3 asset index once.
+    pub fn commit_reloaded_resource(&mut self, new_bundle: ResourceBundle) {
         self.discovered
             .insert(new_bundle.name().to_owned(), new_bundle.clone());
         self.running
-            .insert(new_bundle.name().to_owned(), new_bundle.clone());
+            .insert(new_bundle.name().to_owned(), new_bundle);
         self.rebuild_asset_index();
+    }
+
+    /// Re-indexes `name` from disk, resolves static `@<dep>/<path>` imports against running
+    /// declared dependencies, computes the [`ManifestDiff`] against the previous running
+    /// version, updates the running catalog & BLAKE3 index, and returns `(new_bundle, diff)`.
+    pub fn reload_resource(
+        &mut self,
+        name: &str,
+    ) -> Result<(ResourceBundle, ManifestDiff), ResourceError> {
+        let (new_bundle, diff) = self.stage_reload_resource(name)?;
+        self.commit_reloaded_resource(new_bundle.clone());
         Ok((new_bundle, diff))
     }
 
