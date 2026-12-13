@@ -581,6 +581,239 @@ fn one_late_sample_during_a_turn_does_not_make_a_forward_runner_step_back() {
 }
 
 #[test]
+fn an_early_velocity_flip_preserves_the_last_outward_stride() {
+    // Recorded long11d Turn 1 at 30 Hz: position was still travelling west when
+    // velocity flipped east. Include the actual engine drift on the disagreement frame.
+    let mut st = RemotePedLocoState::default();
+    let start = Instant::now();
+    let mut shown = Vec::new();
+    for (us, dt, x, y, target, vx) in [
+        (0, 0.036_047_5, -5357.417, 3495.0735, -5357.59, -6.5),
+        (31_300, 0.031_300_3, -5357.59, 3495.0874, -5357.778, -3.9),
+        (68_897, 0.037_596_8, -5357.836, 3495.0527, -5357.894, 6.5),
+        (97_536, 0.028_639, -5357.714, 3495.0535, -5357.713, 6.5),
+    ] {
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            [x, y, 0.],
+            0.,
+            [target, 3495.0874, 0.],
+            0.,
+            [vx, 0., 0.],
+            dt,
+            false,
+            start + Duration::from_micros(us),
+        );
+        let pos = match cmd {
+            LocomotionCommand::GoToPoint {
+                damped_pos: Some(pos),
+                ..
+            }
+            | LocomotionCommand::HoldNativeTask {
+                damped_pos: Some(pos),
+                ..
+            } => pos,
+            _ => panic!("expected an uninterrupted stride, got {cmd:?}"),
+        };
+        shown.push(pos[0]);
+    }
+    assert!(shown[2] < shown[1] - 0.05, "turned too early: {shown:?}");
+    assert!(shown[3] > shown[2] + 0.10, "missed the turn: {shown:?}");
+    assert!(
+        (shown[2] + 5357.894).abs() < 0.002,
+        "missed the apex: {shown:?}"
+    );
+}
+
+#[test]
+fn a_coasted_apex_frame_within_3mm_does_not_overshoot_on_reversal() {
+    // Recorded long12a Turn 4 at 30 Hz: coasting on frame 1 leaves self.shown
+    // 2.56 cm ahead of self.target, so on frame 2 target is 3 mm behind shown
+    // (same sign as the reversed -6.5 m/s velocity). The planner must still land
+    // on the apex target rather than jumping 14.85 cm past it.
+    let mut st = RemotePedLocoState::default();
+    let start = Instant::now();
+    let mut shown = Vec::new();
+    for (us, dt, ex, ey, tx, ty, vx) in [
+        (0, 0.034_268_3, -5351.972, 3495.0784, -5351.793, 3495.0874, 6.5),
+        (32_610, 0.032_609_8, -5351.7456, 3495.0771, -5351.6206, 3495.0874, 1.95),
+        (70_590, 0.037_979_8, -5351.543, 3495.0676, -5351.598, 3495.0874, -6.5),
+        (101_170, 0.030_58, -5351.701, 3495.0637, -5351.799, 3495.0874, -6.5),
+    ] {
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            [ex, ey, 0.],
+            0.,
+            [tx, ty, 0.],
+            0.,
+            [vx, 0., 0.],
+            dt,
+            false,
+            start + Duration::from_micros(us),
+        );
+        let pos = match cmd {
+            LocomotionCommand::GoToPoint {
+                damped_pos: Some(pos),
+                ..
+            }
+            | LocomotionCommand::HoldNativeTask {
+                damped_pos: Some(pos),
+                ..
+            } => pos,
+            _ => panic!("expected an uninterrupted stride, got {cmd:?}"),
+        };
+        shown.push(pos[0]);
+    }
+    assert!(
+        (shown[2] + 5351.598).abs() < 0.002,
+        "overshot coasted apex on reversal: {shown:?}"
+    );
+    assert!(
+        (shown[3] + 5351.799).abs() < 0.002,
+        "residual overshoot on frame after reversal: {shown:?}"
+    );
+}
+
+#[test]
+fn a_sharp_90_degree_corner_does_not_overshoot_into_new_heading() {
+    for fps in [20, 30, 60, 120] {
+        let dt = 1.0 / fps as f32;
+        let step = 6.5 * dt;
+        let start = Instant::now();
+        let mut st = RemotePedLocoState::default();
+        let _ = plan_remote_ped_locomotion(
+            &mut st,
+            [0., 0., 0.],
+            0.,
+            [step, 0., 0.],
+            0.,
+            [6.5, 0., 0.],
+            dt,
+            false,
+            start,
+        );
+        let corner_target = [step + 0.5 * step, 0.5 * step, 0.];
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            [step, 0., 0.],
+            0.,
+            corner_target,
+            std::f32::consts::FRAC_PI_2,
+            [0., 6.5, 0.],
+            dt,
+            false,
+            start + Duration::from_secs_f32(dt),
+        );
+        let pos = match cmd {
+            LocomotionCommand::GoToPoint {
+                damped_pos: Some(pos),
+                ..
+            }
+            | LocomotionCommand::HoldNativeTask {
+                damped_pos: Some(pos),
+                ..
+            } => pos,
+            _ => panic!("expected tracking pos on 90 deg corner at {fps} Hz: {cmd:?}"),
+        };
+        let err = (pos[0] - corner_target[0]).hypot(pos[1] - corner_target[1]);
+        assert!(
+            err < 0.002,
+            "{fps} Hz 90 deg corner overshot by {err:.4} m: {pos:?} vs {corner_target:?}"
+        );
+    }
+}
+
+#[test]
+fn an_early_velocity_flip_cannot_snap_a_blocked_or_oversized_stride() {
+    for fps in [20, 30, 60, 120] {
+        let dt = 1.0 / fps as f32;
+        let start = Instant::now();
+        for (engine, x) in [(0.8, -3.0 * dt), (0.0, -14.0 * dt)] {
+            let mut st = RemotePedLocoState::default();
+            let _ = plan_remote_ped_locomotion(
+                &mut st,
+                [0.; 3],
+                0.,
+                [0.; 3],
+                0.,
+                [-6., 0., 0.],
+                dt,
+                false,
+                start,
+            );
+            let cmd = plan_remote_ped_locomotion(
+                &mut st,
+                [engine, 0., 0.],
+                0.,
+                [x, 0., 0.],
+                0.,
+                [6., 0., 0.],
+                dt,
+                false,
+                start + Duration::from_secs_f32(dt),
+            );
+            match cmd {
+                LocomotionCommand::GoToPoint {
+                    damped_pos: Some(pos),
+                    ..
+                }
+                | LocomotionCommand::HoldNativeTask {
+                    damped_pos: Some(pos),
+                    ..
+                } => {
+                    assert!(
+                        pos[0] > 0.,
+                        "{fps} Hz, engine {engine}, target {x}, got {pos:?}"
+                    );
+                }
+                _ => panic!("unexpected correction at {fps} Hz: {cmd:?}"),
+            }
+        }
+        // Straight-line extrapolation rollback control (same velocity direction)
+        // must still be damped/held rather than snapping backward.
+        let mut st = RemotePedLocoState::default();
+        let _ = plan_remote_ped_locomotion(
+            &mut st,
+            [0.; 3],
+            0.,
+            [0.; 3],
+            0.,
+            [6.5, 0., 0.],
+            dt,
+            false,
+            start,
+        );
+        let cmd = plan_remote_ped_locomotion(
+            &mut st,
+            [0.; 3],
+            0.,
+            [-0.15, 0., 0.],
+            0.,
+            [6.5, 0., 0.],
+            dt,
+            false,
+            start + Duration::from_secs_f32(dt),
+        );
+        match cmd {
+            LocomotionCommand::GoToPoint {
+                damped_pos: Some(pos),
+                ..
+            }
+            | LocomotionCommand::HoldNativeTask {
+                damped_pos: Some(pos),
+                ..
+            } => {
+                assert!(
+                    pos[0] >= -0.001,
+                    "{fps} Hz straight rollback snapped backward: {pos:?}"
+                );
+            }
+            _ => panic!("unexpected straight rollback command at {fps} Hz: {cmd:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_real_direction_change_and_stop_are_not_delayed_by_a_stray_pose_guard() {
     let mut st = RemotePedLocoState::default();
     let t0 = Instant::now();

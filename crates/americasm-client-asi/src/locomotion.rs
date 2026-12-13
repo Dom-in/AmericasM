@@ -198,6 +198,10 @@ fn steer(last: Option<f32>, measured: f32, desired: f32, dt: f32) -> Option<f32>
     Some(angle_delta_rad(next, 0.0))
 }
 
+fn stride_limit(speed: f32, dt: f32) -> f32 {
+    0.002 + (speed + 0.4) * dt
+}
+
 impl MovingSample {
     /// A missing physics read also lowers the interpolated velocities on
     /// either side of it. Coast briefly along the measured stride only while
@@ -222,6 +226,41 @@ impl MovingSample {
             return None;
         }
         Some([speed * dx / distance, speed * dy / distance])
+    }
+
+    /// Velocity can turn before the interpolated position reaches the corner.
+    /// During a direction change (> 60 deg) within one frame `dt`, any target
+    /// lying on the convex segment `[shown + old_vel * dt, shown + vel * dt]`
+    /// is physically reachable without teleporting; guard against blocked
+    /// bodies via `drift_sq <= limit^2`.
+    fn reachable_on_turn(
+        self,
+        target: [f32; 3],
+        [vx, vy]: [f32; 2],
+        speed: f32,
+        drift_sq: f32,
+        dt: f32,
+    ) -> bool {
+        let [old_x, old_y] = self.velocity;
+        let old_speed = old_x.hypot(old_y);
+        let dot = old_x * vx + old_y * vy;
+        let limit = stride_limit(speed.max(old_speed), dt);
+        if dot >= 0.5 * old_speed * speed || drift_sq > limit * limit {
+            return false;
+        }
+        let ax = self.shown[0] + old_x * dt;
+        let ay = self.shown[1] + old_y * dt;
+        let abx = (vx - old_x) * dt;
+        let aby = (vy - old_y) * dt;
+        let ab_sq = abx * abx + aby * aby;
+        let t = if ab_sq > 1e-12 {
+            (((target[0] - ax) * abx + (target[1] - ay) * aby) / ab_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = ax + t * abx;
+        let cy = ay + t * aby;
+        (target[0] - cx).hypot(target[1] - cy) <= 0.002 + 0.4 * dt
     }
 
     /// A projected position can be corrected behind the previous step
@@ -650,7 +689,7 @@ pub fn plan_remote_ped_locomotion(
     let moving = horiz_speed >= LOCO_WALK_SPEED_MIN_MPS;
     // A restart is a normal stride, not a licence to traverse a fixed
     // distance in one frame. Use the same tolerance as a continuing step.
-    let exact_limit = 0.002 + (horiz_speed + 0.4) * dt;
+    let exact_limit = stride_limit(horiz_speed, dt);
     // Keep the shortest turn, but do not accumulate full turns in the
     // native motion packet when a runner circles the observer.
     let smooth_hdg = angle_delta_rad(slerp_heading(state.smoothed_heading, target_hdg, dt_s), 0.0);
@@ -660,6 +699,17 @@ pub fn plan_remote_ped_locomotion(
         // Only use the live engine position to start tracking. Switching back to
         // it during a correction can keep an avatar behind a runner indefinitely.
         let shown = match previous {
+            Some(sample)
+                if sample.reachable_on_turn(
+                    target_pos,
+                    [vx, vy],
+                    horiz_speed,
+                    horiz_drift_sq,
+                    dt,
+                ) =>
+            {
+                target_pos
+            }
             Some(sample) => sample.advance(target_pos, [vx, vy], dt),
             None if horiz_drift_sq <= exact_limit * exact_limit => target_pos,
             None => MovingSample::follow(
