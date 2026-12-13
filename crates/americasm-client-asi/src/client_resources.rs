@@ -587,6 +587,16 @@ impl ClientResourceManager {
         self.runtime.sync_control_input_state(pressed, suppressed);
     }
 
+    /// One game frame of input for client Lua `IsControlPressed(group, control)` and friends.
+    pub fn feed_control_frame(&self, frame: &americasm_script_lua::controls::ControlFrame) {
+        self.runtime.feed_control_frame(frame);
+    }
+
+    /// Keys and pad inputs of the controls client scripts disabled in their last tick.
+    pub fn control_block_masks(&self, now: Instant) -> americasm_script_lua::controls::BlockMasks {
+        self.runtime.control_block_masks(now)
+    }
+
     /// Returns active owned handle count for `resource` in the client `ResourceOwnershipRegistry`.
     pub fn owned_handle_count(&self, resource: &str) -> usize {
         self.host.owned_handle_count(resource)

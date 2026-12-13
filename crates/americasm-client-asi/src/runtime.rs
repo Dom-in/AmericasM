@@ -7120,6 +7120,10 @@ fn run_script_tick_inner(paused: bool) {
             rt_ref
                 .resources
                 .set_control_input_state(pressed_edges, input_suppressed);
+            // `IsControlPressed(group, control)`: this frame's keys, pad and wheel.
+            rt_ref
+                .resources
+                .feed_control_frame(&crate::script_controls::poll_frame(input_suppressed));
             run_script_key_mappings(rt_ref, input_suppressed);
 
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
@@ -7190,6 +7194,10 @@ fn run_script_tick_inner(paused: bool) {
                 Some(&native_snap),
             );
             apply_client_script_flush(rt_ref, lua_flush);
+            // `DisableControlAction`: hide the disabled controls' keys and pad buttons from the game.
+            crate::script_controls::publish_blocks(
+                &rt_ref.resources.control_block_masks(Instant::now()),
+            );
             let picks = rt_ref.transport.server_addr().map(|server| {
                 crate::settings_tabs::server_tabs::saved_file(
                     &rt_ref.data_mp_dir(),
