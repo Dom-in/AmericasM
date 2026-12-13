@@ -2,6 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use americasm_installer::hub::media::{
+    ImageKind, MAX_SERVER_MEDIA_BYTES, detect_image_kind, load_cached_media_bytes,
+    monogram_for_server, sanitize_server_description, save_cached_media_bytes,
+    validate_discord_invite_url, validate_media_url, validate_website_url,
+};
 use americasm_installer::hub::news::{
     MAX_NEWS_JSON_BYTES, NEWS_SCHEMA_VERSION, NewsSource, build_reader_lines,
     builtin_americasm_2_0_notes, load_cached_news, load_initial_news, parse_news_json,
@@ -11,11 +16,13 @@ use americasm_installer::hub::preflight::{
     PreflightKind, PreflightReport, PreflightTone, evaluate_preflight,
 };
 use americasm_installer::hub::theme::{
-    self, COL_ACCENT_AMBER, COL_ACCENT_CYAN, COL_BG_CANVAS, COL_BG_INSET, COL_BG_SIDEBAR,
-    COL_BG_SURFACE, COL_BG_SURFACE_HOVER, COL_BG_TOPBAR, COL_STATUS_DANGER, COL_STATUS_OK,
-    COL_STATUS_WARN, COL_TEXT_MUTED, COL_TEXT_ON_ACCENT, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
-    LAUNCHER_CLIENT_H, LAUNCHER_CLIENT_W, compute_direct_connect_layout, compute_home_layout,
-    compute_settings_layout, compute_shell_layout, contrast_ratio, scale_px,
+    self, COL_ACCENT_BLUE, COL_ACCENT_DANGER, COL_ACCENT_PLAY, COL_BG_CANVAS, COL_BG_INSET,
+    COL_BG_SIDEBAR, COL_BG_SURFACE, COL_BG_SURFACE_HOVER, COL_BG_TOPBAR, COL_STATUS_DANGER,
+    COL_STATUS_OK, COL_STATUS_WARN, COL_TEXT_MUTED, COL_TEXT_ON_ACCENT, COL_TEXT_PRIMARY,
+    COL_TEXT_SECONDARY, HubAnimator, LAUNCHER_CLIENT_H, LAUNCHER_CLIENT_W, LAUNCHER_MIN_CLIENT_H,
+    LAUNCHER_MIN_CLIENT_W, LayoutRect, clamp_min_track_to_work_area, clamp_outer_to_work_area,
+    compute_direct_connect_layout, compute_home_layout, compute_server_detail_layout,
+    compute_settings_layout, compute_shell_layout, contrast_ratio, lerp_colorref, rgb, scale_px,
 };
 use americasm_installer::{
     ASI_FILENAME, AppDataLayout, DATA_MP_SUBDIR, HubServerEntry, LauncherConfig, MODS_SUBDIR,
@@ -299,6 +306,23 @@ fn preflight_reports_warnings_when_no_folder_is_selected_without_blocking() {
     assert!(!report.all_ready());
     assert!(report.summary_badge().contains("Attention"));
 
+    // Sidebar status card MUST agree with Preflight (never claim "Host: Ready" when not selected!).
+    let (sb_title, _sb_sub, sb_tone) = report.sidebar_summary("2.0.0");
+    assert_eq!(sb_tone, PreflightTone::Warn);
+    assert!(
+        !sb_title.to_ascii_lowercase().contains("ready"),
+        "sidebar must never claim Ready when preflight says Not selected: {sb_title}"
+    );
+    assert!(sb_title.contains("Not selected"), "got: {sb_title}");
+
+    // Even when a folder exists without a detected host, sidebar must say "Not detected" + Warn.
+    let empty_dir = temp_dir("preflight_no_host");
+    let no_host = evaluate_preflight(Some(&empty_dir), None);
+    let (nh_title, _, nh_tone) = no_host.sidebar_summary("2.0.0");
+    assert_eq!(nh_tone, PreflightTone::Warn);
+    assert!(nh_title.contains("Not detected"), "got: {nh_title}");
+    let _ = fs::remove_dir_all(&empty_dir);
+
     let checking = PreflightReport::checking();
     assert!(checking.is_checking);
     assert_eq!(checking.checks.len(), 4);
@@ -479,63 +503,245 @@ fn direct_connect_accepts_join_scheme_and_summarizes_live_servers() {
 // -----------------------------------------------------------------------------
 
 #[test]
-fn launcher_layout_geometry_is_non_overlapping_across_dpi_scales() {
+fn launcher_layout_geometry_is_non_overlapping_across_dpi_and_window_sizes() {
+    let sizes = [
+        (LAUNCHER_MIN_CLIENT_W, LAUNCHER_MIN_CLIENT_H),
+        (LAUNCHER_CLIENT_W, LAUNCHER_CLIENT_H),
+        (1280, 720),
+        (1366, 768),
+        (1280, 800),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+        (3440, 1440),
+    ];
     for dpi in [96u32, 120, 144, 192] {
-        let w = scale_px(LAUNCHER_CLIENT_W, dpi);
-        let h = scale_px(LAUNCHER_CLIENT_H, dpi);
-        let shell = compute_shell_layout(w, h, dpi);
+        for &(base_w, base_h) in &sizes {
+            let w = scale_px(base_w, dpi);
+            let h = scale_px(base_h, dpi);
+            let shell = compute_shell_layout(w, h, dpi);
 
-        assert!(shell.window.contains_rect(shell.sidebar));
-        assert!(shell.window.contains_rect(shell.content_header));
-        assert!(shell.window.contains_rect(shell.content_body));
-        assert!(shell.window.contains_rect(shell.status_slot));
-        assert!(shell.window.contains_rect(shell.content_footer));
-        assert!(!shell.sidebar.intersects(shell.content_body));
-        assert!(!shell.content_header.intersects(shell.content_body));
-        assert!(!shell.content_body.intersects(shell.status_slot));
-        assert!(!shell.status_slot.intersects(shell.content_footer));
+            assert!(shell.window.contains_rect(shell.sidebar));
+            assert!(shell.window.contains_rect(shell.content_header));
+            assert!(shell.window.contains_rect(shell.content_body));
+            assert!(shell.window.contains_rect(shell.status_slot));
+            assert!(shell.window.contains_rect(shell.content_footer));
+            assert!(!shell.sidebar.intersects(shell.content_body));
+            assert!(!shell.content_header.intersects(shell.content_body));
+            assert!(!shell.content_body.intersects(shell.status_slot));
+            assert!(!shell.status_slot.intersects(shell.content_footer));
 
-        for pair in shell.nav_items.windows(2) {
-            assert!(pair[0].bottom < pair[1].top, "nav items overlap at {dpi} DPI");
-        }
-        assert!(shell.nav_items[3].bottom <= shell.sidebar_footer.top);
+            for pair in shell.nav_items.windows(2) {
+                assert!(
+                    pair[0].bottom < pair[1].top,
+                    "nav items overlap at {dpi} DPI ({base_w}x{base_h})"
+                );
+            }
+            assert!(shell.nav_items[3].bottom <= shell.sidebar_footer.top);
 
-        // Home layout
-        let home = compute_home_layout(shell.content_body, dpi);
-        assert!(shell.content_body.contains_rect(home.hero_card));
-        assert!(shell.content_body.contains_rect(home.preflight_strip));
-        assert!(shell.content_body.contains_rect(home.news_list));
-        assert!(shell.content_body.contains_rect(home.news_reader));
-        assert!(!home.hero_card.intersects(home.preflight_strip));
-        assert!(!home.preflight_strip.intersects(home.news_list));
-        assert!(!home.news_list.intersects(home.news_reader));
-        for pair in home.preflight_pills.windows(2) {
+            // Mashup C Home layout: Full-bleed Breathing Hero + Unified Calm Patch Notes card
+            let home = compute_home_layout(shell.content_body, dpi);
+            assert!(shell.content_body.contains_rect(home.hero_card));
+            assert!(home.hero_card.contains_rect(home.hero_artwork));
+            assert!(home.hero_card.contains_rect(home.hero_pills));
+            assert!(home.hero_card.contains_rect(home.hero_title));
+            assert!(home.hero_card.contains_rect(home.hero_subtitle));
+            assert!(home.hero_card.contains_rect(home.hero_actions));
+            assert!(home.hero_pills.bottom < home.hero_title.top);
+            assert!(home.hero_title.bottom < home.hero_subtitle.top);
             assert!(
-                pair[0].right < pair[1].left,
-                "preflight pills overlap at {dpi} DPI"
+                home.hero_actions.top - home.hero_subtitle.bottom >= scale_px(12, dpi),
+                "hero subtitle must have >=12px breathing gap above CTA buttons at {dpi} DPI"
             );
+            assert!(shell.content_body.contains_rect(home.news_card));
+            assert!(home.news_card.contains_rect(home.news_header));
+            assert!(home.news_card.contains_rect(home.news_reader));
+            assert!(!home.hero_card.intersects(home.news_card));
+            assert!(!home.news_header.intersects(home.news_reader));
+
+            // Mashup C v2 Server Detail Page layout
+            let detail = compute_server_detail_layout(shell.content_body, dpi);
+            assert!(shell.content_body.contains_rect(detail.back_bar));
+            assert!(shell.content_body.contains_rect(detail.banner));
+            assert!(shell.content_body.contains_rect(detail.hero_row));
+            assert!(shell.content_body.contains_rect(detail.about_col));
+            assert!(shell.content_body.contains_rect(detail.info_col));
+            assert!(!detail.back_bar.intersects(detail.banner));
+            assert!(!detail.banner.intersects(detail.hero_row));
+            assert!(!detail.hero_row.intersects(detail.about_col));
+            assert!(!detail.about_col.intersects(detail.info_col));
+
+            // Direct Connect layout
+            let dc = compute_direct_connect_layout(shell.content_body, dpi);
+            assert!(shell.content_body.contains_rect(dc.connect_card));
+            assert!(shell.content_body.contains_rect(dc.recents_list));
+            assert!(!dc.address_box.intersects(dc.connect_cta));
+            assert!(!dc.validation_hint.intersects(dc.series_s_toggle));
+            assert!(!dc.connect_card.intersects(dc.recents_list));
+
+            // Settings layout (4-pill Preflight Strip + 3 clean groups)
+            let settings = compute_settings_layout(shell.content_body, dpi);
+            assert!(shell.content_body.contains_rect(settings.preflight_strip));
+            assert!(shell.content_body.contains_rect(settings.install_card));
+            assert!(shell.content_body.contains_rect(settings.options_card));
+            assert!(shell.content_body.contains_rect(settings.diagnostics_card));
+            assert!(!settings.preflight_strip.intersects(settings.install_card));
+            assert!(!settings.install_card.intersects(settings.options_card));
+            assert!(!settings.options_card.intersects(settings.diagnostics_card));
+            for pair in settings.preflight_pills.windows(2) {
+                assert!(
+                    pair[0].right < pair[1].left,
+                    "preflight pills overlap at {dpi} DPI"
+                );
+            }
         }
-
-        // Direct Connect layout
-        let dc = compute_direct_connect_layout(shell.content_body, dpi);
-        assert!(shell.content_body.contains_rect(dc.connect_card));
-        assert!(shell.content_body.contains_rect(dc.recents_list));
-        assert!(!dc.address_box.intersects(dc.connect_cta));
-        assert!(!dc.validation_hint.intersects(dc.series_s_toggle));
-        assert!(!dc.connect_card.intersects(dc.recents_list));
-
-        // Settings layout
-        let settings = compute_settings_layout(shell.content_body, dpi);
-        assert!(shell.content_body.contains_rect(settings.install_card));
-        assert!(shell.content_body.contains_rect(settings.options_card));
-        assert!(shell.content_body.contains_rect(settings.diagnostics_card));
-        assert!(!settings.install_card.intersects(settings.options_card));
-        assert!(!settings.options_card.intersects(settings.diagnostics_card));
     }
 }
 
 #[test]
-fn theme_palette_maintains_wcag_aa_contrast_across_all_dark_surfaces() {
+fn work_area_clamping_and_animator_converge_cleanly_to_zero_idle_cpu() {
+    // Work-area clamping ensures small displays (720p/768p at 150%-200% DPI) never overflow.
+    for (mw, mh) in [(1280, 680), (1366, 728), (1920, 1040), (3840, 2120), (3440, 1400)] {
+        let work = LayoutRect::new(0, 0, mw, mh);
+        for dpi in [96u32, 120, 144, 192] {
+            let outer_w = scale_px(LAUNCHER_CLIENT_W + 16, dpi);
+            let outer_h = scale_px(LAUNCHER_CLIENT_H + 39, dpi);
+            let clamped = clamp_outer_to_work_area(outer_w, outer_h, work);
+            assert!(
+                work.contains_rect(clamped),
+                "clamped window escaped work area {mw}x{mh} at {dpi} DPI: {clamped:?}"
+            );
+            let (min_w, min_h) = clamp_min_track_to_work_area(
+                scale_px(LAUNCHER_MIN_CLIENT_W, dpi),
+                scale_px(LAUNCHER_MIN_CLIENT_H, dpi),
+                work,
+            );
+            assert!(min_w <= mw && min_h <= mh);
+        }
+    }
+
+    // Animator converges cleanly in finite frames -> returns false so WM_TIMER stops (0% idle CPU).
+    let mut anim = HubAnimator::new(true);
+    anim.set_nav_indicator_target(80.0);
+    anim.set_nav_indicator_target(160.0);
+    anim.on_hover_changed(true);
+    anim.trigger_tab_reveal(6.0);
+    anim.set_scroll_target(180, false);
+    assert!(anim.is_active());
+    let mut frames = 0;
+    while anim.step(0.016) && frames < 120 {
+        frames += 1;
+    }
+    assert!(
+        !anim.is_active(),
+        "animator must converge to rest so timer stops at 0% idle CPU (frames={frames})"
+    );
+    assert_eq!(anim.nav_indicator_y(0), 160);
+    assert_eq!(anim.tab_reveal_offset_px(), 0);
+    assert_eq!(anim.scroll_px(), 180);
+
+    // Reduced-motion mode (`enabled == false`) snaps immediately in 0 frames.
+    let mut reduced = HubAnimator::new(false);
+    reduced.set_nav_indicator_target(80.0);
+    reduced.set_nav_indicator_target(200.0);
+    reduced.on_hover_changed(true);
+    reduced.trigger_tab_reveal(8.0);
+    reduced.set_scroll_target(240, false);
+    assert!(!reduced.is_active());
+    assert_eq!(reduced.nav_indicator_y(0), 200);
+    assert_eq!(reduced.scroll_px(), 240);
+
+    // Color lerp sanity
+    assert_eq!(lerp_colorref(COL_BG_SURFACE, COL_BG_SURFACE_HOVER, 0.0), COL_BG_SURFACE);
+    assert_eq!(
+        lerp_colorref(COL_BG_SURFACE, COL_BG_SURFACE_HOVER, 1.0),
+        COL_BG_SURFACE_HOVER
+    );
+}
+
+#[test]
+fn server_media_validation_sanitization_cache_and_monogram_fallback() {
+    // Public HTTPS accepted
+    assert!(validate_media_url("https://cdn.americasm.tech/servers/harbor.png").is_some());
+    assert!(validate_website_url("https://harborcity.example/rules").is_some());
+    assert!(validate_discord_invite_url("https://discord.gg/HarborCity_20").is_some());
+    assert!(validate_discord_invite_url("https://discord.com/invite/abc123-XYZ").is_some());
+
+    // Unsafe schemes, SSRF / private / obfuscated hosts, userinfo, oversized rejected
+    for bad in [
+        "http://cdn.americasm.tech/icon.png",
+        "javascript:alert(1)",
+        "data:image/png;base64,AAAA",
+        "https://user:pass@cdn.americasm.tech/icon.png",
+        "https://localhost/icon.png",
+        "https://127.0.0.1/icon.png",
+        "https://10.0.0.5/icon.png",
+        "https://192.168.1.42/icon.png",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://100.64.0.1/icon.png",
+        "https://[::1]/icon.png",
+        "https://[::ffff:127.0.0.1]/icon.png",
+        "https://2130706433/icon.png",
+        "https://0x7f000001/icon.png",
+        "https://printer.local/icon.png",
+        "https://intranet.internal/icon.png",
+        "https://singlelabel/icon.png",
+    ] {
+        assert!(validate_media_url(bad).is_none(), "must reject media URL: {bad}");
+        assert!(validate_website_url(bad).is_none(), "must reject website URL: {bad}");
+    }
+    assert!(validate_discord_invite_url("https://evil.example/invite/abc").is_none());
+    assert!(validate_discord_invite_url("https://discord.gg/a").is_none());
+    assert!(validate_discord_invite_url("https://discord.gg/../../evil").is_none());
+
+    // Description sanitization
+    assert_eq!(
+        sanitize_server_description("<b>Harbor</b> <script>x()</script>RP\u{202E} city").as_deref(),
+        Some("Harbor RP city")
+    );
+
+    // Magic-byte & 512 KiB size guard + atomic local cache + SP data/ write guard
+    let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let fake_jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
+    assert_eq!(detect_image_kind(fake_png), Some(ImageKind::Png));
+    assert_eq!(detect_image_kind(fake_jpg), Some(ImageKind::Jpeg));
+    assert_eq!(detect_image_kind(b"<html>not an image</html>"), None);
+    let mut too_big = fake_png.to_vec();
+    too_big.resize(MAX_SERVER_MEDIA_BYTES + 1, 0);
+    assert_eq!(detect_image_kind(&too_big), None);
+
+    let dir = temp_dir("media_cache");
+    let url = "https://cdn.americasm.tech/harbor-icon.png";
+    save_cached_media_bytes(&dir, url, fake_png).expect("cache valid PNG");
+    assert_eq!(load_cached_media_bytes(&dir, url).as_deref(), Some(&fake_png[..]));
+    assert!(save_cached_media_bytes(&dir.join("data"), url, fake_png).is_err());
+    let _ = fs::remove_dir_all(&dir);
+
+    // Monogram fallback determinism
+    let b1 = monogram_for_server("Harbor City RP", "harbor.americasm.tech:30120");
+    let b2 = monogram_for_server("Harbor City RP", "HARBOR.AMERICASM.TECH:30120");
+    assert_eq!(b1.initials, "HC");
+    assert_eq!(b1, b2);
+}
+
+#[test]
+fn theme_palette_matches_official_design_2_and_maintains_wcag_aa_contrast() {
+    // Exact official AmericasM Design #2 tokens from AmericasM-Ops/web/style.css.
+    assert_eq!(COL_BG_TOPBAR, rgb(0x17, 0x1A, 0x21));
+    assert_eq!(COL_BG_SIDEBAR, rgb(0x16, 0x1C, 0x24));
+    assert_eq!(COL_BG_CANVAS, rgb(0x1B, 0x22, 0x2C));
+    assert_eq!(COL_BG_SURFACE, rgb(0x23, 0x2C, 0x39));
+    assert_eq!(COL_BG_SURFACE_HOVER, rgb(0x2A, 0x35, 0x45));
+    assert_eq!(COL_BG_INSET, rgb(0x11, 0x16, 0x1E));
+    assert_eq!(COL_ACCENT_PLAY, rgb(0x5B, 0x8E, 0x1C));
+    assert_eq!(COL_ACCENT_BLUE, rgb(0x4C, 0xA3, 0xE8));
+    assert_eq!(COL_STATUS_OK, rgb(0x38, 0xB2, 0x61));
+    assert_eq!(COL_STATUS_WARN, rgb(0xE0, 0xA3, 0x26));
+    assert_eq!(COL_ACCENT_DANGER, rgb(0xD9, 0x44, 0x44));
+    assert_eq!(COL_TEXT_PRIMARY, rgb(0xF0, 0xF4, 0xF8));
+    assert_eq!(COL_TEXT_SECONDARY, rgb(0x9A, 0xB0, 0xC4));
+    assert_eq!(theme::COL_TEXT_SUBTLE, rgb(0x6B, 0x7E, 0x91));
+
     let backgrounds = [
         COL_BG_SIDEBAR,
         COL_BG_TOPBAR,
@@ -548,8 +754,7 @@ fn theme_palette_maintains_wcag_aa_contrast_across_all_dark_surfaces() {
         COL_TEXT_PRIMARY,
         COL_TEXT_SECONDARY,
         COL_TEXT_MUTED,
-        COL_ACCENT_CYAN,
-        COL_ACCENT_AMBER,
+        COL_ACCENT_BLUE,
         COL_STATUS_OK,
         COL_STATUS_WARN,
         COL_STATUS_DANGER,
@@ -564,11 +769,11 @@ fn theme_palette_maintains_wcag_aa_contrast_across_all_dark_surfaces() {
         }
     }
     assert!(
-        contrast_ratio(COL_TEXT_ON_ACCENT, COL_ACCENT_CYAN) >= 7.0,
-        "CTA ink contrast on primary cyan accent must be >= 7.0:1"
+        contrast_ratio(COL_TEXT_ON_ACCENT, COL_ACCENT_PLAY) >= 3.5,
+        "bold white CTA ink contrast on Design #2 Play green #5B8E1C must be legible"
     );
     assert!(
-        contrast_ratio(COL_TEXT_ON_ACCENT, theme::COL_STATUS_DANGER) >= 5.0,
-        "CTA ink contrast on danger button must be >= 5.0:1"
+        contrast_ratio(COL_TEXT_ON_ACCENT, COL_ACCENT_DANGER) >= 3.5,
+        "bold white CTA ink contrast on Design #2 Danger red #D94444 must be legible"
     );
 }
