@@ -11871,10 +11871,28 @@ pub(crate) fn confirmed_yield_occupancy(
 ) -> Option<[bool; VEH_SEAT_COUNT]> {
     let entries = entries?;
     let raw = seat_of_handle(entries, handle?)?;
-    if let Some(slot) = driver
-        && observed_seat_number(raw, slot) != current
-    {
+    let (here, rest) = entries[usize::from(raw.unsigned_abs())..].split_first()?;
+    // A transfer can temporarily list both seats. Neither is a safe source.
+    if rest.contains(here) {
         return None;
+    }
+    if let Some(slot) = driver {
+        if observed_seat_number(raw, slot) != current {
+            return None;
+        }
+    } else {
+        // With no learned layout, raw 1 may be a rear seat while raw 3
+        // holds the front passenger. Only the sole-occupant driver fallback
+        // has no other body to displace. Wait for evidence in a shared car.
+        if current != 0
+            || entries
+                .iter()
+                .filter(|&&s| s & HANDLE_INDEX_MASK != HANDLE_INDEX_MASK)
+                .count()
+                != 1
+        {
+            return None;
+        }
     }
     Some(occupied_for_yield(entries, driver))
 }
@@ -13478,6 +13496,47 @@ mod layout_tests {
             u32::from_le_bytes(p[0x109..0x10D].try_into().unwrap()),
             0x101
         );
+    }
+
+    #[test]
+    fn yielding_cannot_target_another_body_before_the_driver_slot_is_known() {
+        let local = 0x0086_0000;
+        let other = 0x0106_0048;
+        let mut entries = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        entries[2] = seat_entry_of_handle(local);
+        entries[3] = seat_entry_of_handle(other);
+        // Driver 2 means the front passenger is raw 3. Treating the table
+        // as a seat-number array would select occupied seat 1 for the warp.
+        let confirm = |seats: &_, current, driver| {
+            confirmed_yield_occupancy(Some(seats), Some(local), current, driver)
+        };
+        let ambiguous = confirm(&entries, 0, None);
+        assert_eq!(
+            ambiguous.and_then(|busy| local_seat_yield_target(&[0], &busy, 0)),
+            None
+        );
+        assert!(
+            ambiguous.is_none(),
+            "keep waiting instead of forcing an exit"
+        );
+        let known = confirm(&entries, 0, Some(2)).unwrap();
+        assert_eq!(local_seat_yield_target(&[0], &known, 0), Some(2));
+        entries[3] = HANDLE_INDEX_MASK;
+        let alone = confirm(&entries, 0, None).unwrap();
+        assert_eq!(local_seat_yield_target(&[0], &alone, 0), Some(1));
+        assert!(confirm(&entries, 1, None).is_none());
+    }
+
+    #[test]
+    fn yielding_waits_out_a_double_listing_during_a_seat_change() {
+        let local = 0x0086_0000;
+        let mut entries = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+        entries[0] = seat_entry_of_handle(local);
+        entries[1] = seat_entry_of_handle(local);
+        assert!(confirmed_yield_occupancy(Some(&entries), Some(local), 0, Some(0)).is_none());
+        entries[0] = HANDLE_INDEX_MASK;
+        assert!(confirmed_yield_occupancy(Some(&entries), Some(local), 0, Some(0)).is_none());
+        assert!(confirmed_yield_occupancy(Some(&entries), Some(local), 1, Some(0)).is_some());
     }
 
     #[test]
