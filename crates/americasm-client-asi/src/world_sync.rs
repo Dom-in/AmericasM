@@ -1560,6 +1560,32 @@ struct RemoteAvatar {
 /// Where a remote ped sits: (vehicle net id, seat, engine vehicle pointer).
 type SeatTarget = (NetEntityId, i8, usize);
 
+/// The engine can briefly put us in a seat still held by another player.
+/// Keep that physical seat occupied for warp safety even as we yield control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalSeat {
+    Held(i8),
+    Yielding(i8),
+}
+
+impl From<i8> for LocalSeat {
+    fn from(index: i8) -> Self {
+        Self::Held(index)
+    }
+}
+
+impl LocalSeat {
+    pub(crate) fn index(self) -> i8 {
+        match self {
+            Self::Held(idx) | Self::Yielding(idx) => idx,
+        }
+    }
+
+    pub(crate) fn drives(self) -> bool {
+        matches!(self, Self::Held(0))
+    }
+}
+
 /// A seat warp the engine has not accepted yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SeatTry {
@@ -3489,7 +3515,7 @@ impl StandaloneWorldSync {
         local_ped: usize,
         local_pos: [f32; 3],
         local_veh_ptr: Option<usize>,
-        local_seat_idx: i8,
+        local_seat: impl Into<LocalSeat>,
         local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
         remote_vehicles: &[(NetEntityId, VehicleState)],
@@ -3598,7 +3624,8 @@ impl StandaloneWorldSync {
 
         // 3. Reconcile remote vehicles FIRST so multi-passenger seat warping finds newly spawned
         //    vehicles immediately on the same tick.
-        let local_is_driver = local_seat_idx == 0;
+        let local_seat = local_seat.into();
+        let local_is_driver = local_seat.drives();
         let sync_started = Instant::now();
         let queries_before = crate::discovery::thread_page_query_counters();
         // `None` if this pass destroyed the local player's vehicle (wsync-02).
@@ -3648,7 +3675,7 @@ impl StandaloneWorldSync {
                 &cv,
                 &title.world_3d_sync,
                 local_pos,
-                local_veh_ptr.map(|veh| (veh, local_seat_idx)),
+                local_veh_ptr.map(|veh| (veh, local_seat.index())),
                 local_veh_net_id,
                 remote_players,
                 now,

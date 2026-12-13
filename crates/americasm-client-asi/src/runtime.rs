@@ -1849,6 +1849,14 @@ impl AsiRuntime {
             .is_some_and(|y| vehicle == Some(y.veh) && seat == y.seat)
     }
 
+    fn world_seat(&self, vehicle: Option<usize>, seat: i8) -> crate::world_sync::LocalSeat {
+        if self.yielding_seat(vehicle, seat) {
+            crate::world_sync::LocalSeat::Yielding(seat)
+        } else {
+            crate::world_sync::LocalSeat::Held(seat)
+        }
+    }
+
     fn correction_vehicle(
         &self,
         local_veh_ptr: Option<usize>,
@@ -7282,7 +7290,7 @@ fn run_script_tick_inner(paused: bool) {
                     local_ped,
                     lp.pos,
                     local_veh_ptr,
-                    lp.seat_idx,
+                    rt_ref.world_seat(local_veh_ptr, lp.seat_idx),
                     lp.veh_net_id,
                     &rt_ref.scratch_remote_peds,
                     &rt_ref.scratch_remote_vehs,
@@ -9334,6 +9342,40 @@ mod tests {
             item,
             &rt.granted_weapons
         ));
+    }
+
+    #[test]
+    fn vehicle_report_and_world_pose_agree_during_a_contested_driver_seat() {
+        let mut rt = runtime_with_a_driver();
+        for gave_up in [false, true] {
+            rt.seat_yield.as_mut().unwrap().gave_up = gave_up;
+            let car = Some(0x5080);
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                veh_model: 0x2134,
+                seat_idx: 0,
+                ..PlayerState::default()
+            };
+            assert!(
+                rt.prepare_local_frame(&mut state, car, Some(NetEntityId(19)), Instant::now())
+                    .is_none()
+            );
+            assert_eq!(state.veh_net_id, NetEntityId(19));
+            let seat = rt.world_seat(car, state.seat_idx);
+            assert_eq!(
+                seat.index(),
+                0,
+                "the engine seat must still block a remote warp"
+            );
+            assert!(
+                !seat.drives(),
+                "a contested seat must not take over the car pose"
+            );
+            assert!(rt.world_seat(Some(0x7020), 0).drives());
+            assert!(!rt.world_seat(car, 1).drives());
+        }
+        rt.seat_yield = None;
+        assert!(rt.world_seat(Some(0x5080), 0).drives());
     }
 
     #[test]
