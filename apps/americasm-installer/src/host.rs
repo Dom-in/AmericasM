@@ -513,8 +513,19 @@ const CONSOLE_FLAG_MARKER: &[u8] = b"--console series-s";
 /// title sees (Series X or Series S: device type and memory) from this flag, else from its own
 /// settings menu; it reads no variable for it. A fork without the flag is left alone.
 pub fn accepts_console_flag(exe: &Path) -> bool {
-    read_capped(exe, MAX_SCAN_BYTES)
-        .is_some_and(|bytes| find(&bytes, CONSOLE_FLAG_MARKER).is_some())
+    read_capped(exe, MAX_SCAN_BYTES).is_some_and(|bytes| {
+        find(&bytes, CONSOLE_FLAG_MARKER).is_some()
+            // VODKA's program has the flag too, but its command line comes from clap, so the
+            // text `--console series-s` is not in the file, only the values `series-x` and
+            // `series-s`. They are trusted only in the program called `vodka.exe`: another fork
+            // that merely holds those words is not sent a flag it may reject.
+            || (exe
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
+                && find(&bytes, b"console").is_some()
+                && find(&bytes, b"series-s").is_some()
+                && find(&bytes, b"series-x").is_some())
+    })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
