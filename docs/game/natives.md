@@ -70,6 +70,13 @@ The hashes differ from GTA V's, so names can't be taken from GTA V lists. A hand
 | `0x773266317275327c` | `0x4bd5680` | `SET_ENTITY_HEALTH` (or the ped variant) | Reaches `ped_set_health` |
 | `0x15c345efbc2ed6f4` | `0x44bc1c0` | `ADD_BLIP_FOR_COORD`-like | Reaches `blip_mgr_alloc_and_create` |
 | `0x62918ced7cbc0752` | `0x44bc5b0` | `REMOVE_BLIP` | Reaches `blip_mgr_remove_by_handle` |
+| `0x665c250f429d2678` | `0x44bc350` | Set the blip's style (`SET_BLIP_SPRITE`-like) | Reaches `blip_set_style` |
+| `0x40e921d099d2c9b5`, `0xc2873e904fa62842` | `0x44bc2f0`, `0x44bc550` | Add and remove a blip style (modifier) | Reach the style list add (`0xc1bb10`) and remove (`0x17f70e0`) |
+| `0x1dc2b631b0098b0a` | `0x44c28c0` | `SET_BLIP_COORDS` | Helper `blip_set_coords`: the target's "move" slot |
+| `0x684259fcdfe3ce68` | `0x44be560` | `GET_BLIP_COORDS` | Target's "place" slot into a vector |
+| `0xbf7f4c4e327d05e8` | `0x44bdb20` | `DOES_BLIP_EXIST` | Script id pool check, then the handle lookup |
+| `0x84d05da82c78bbe9`, `0xd46ffd61197283d9` | `0x44bce30`, `0x44bcdd0` | Set a blip's radius (one float, or two) | The target's radius slot |
+| `0xddbb343e2839e45e`, `0x2dc925cbecf754d5`, `0xe43d4ba6f6c22a5c` | `0x44bc690`, `0x44c2920`, `0x44c2970` | Blip name from a label hash, from a string, from a player | Reach `blip_set_name` |
 | `0xa880e58b7a250b3f`, `0x439336ff59a81362` | `0x44c2580`, `0x44c2c00` | Map or other blip clearers | Reach the blip remove |
 | `0x01f6a4a5a6e8b0e5` | `0x3e920d0` | `SET_WEATHER_TYPE_*` | Reaches the weather setter |
 | `0x44c88ed01f49e127` | `0x4bfaa50` | `TASK_LEAVE_VEHICLE` | Reaches `ped_set_out_of_vehicle` |
