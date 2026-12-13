@@ -1894,6 +1894,8 @@ struct ClientSlot {
     last_vehicle_update_at: HashMap<NetEntityId, Instant>,
     /// Last accepted unreliable header seq per vehicle; drops reordered/duplicate states.
     vehicle_rx_seq: HashMap<NetEntityId, u32>,
+    /// Last driver or vehicle packet for a deleted car while its ID was still in flight.
+    retired_registration_seq: Option<u32>,
     /// Maps this client's own clock (`PlayerState::tick_ms`) onto the server clock so relayed
     /// states can be projected to the relay instant (no send/tick aliasing for observers).
     send_timeline: SenderTimeline,
@@ -5147,6 +5149,27 @@ impl Server {
             if client.latest_state.veh_net_id == net_id {
                 Self::clear_player_seat(&mut client.latest_state);
             }
+            // The client sends the anonymous vehicle just before its driver
+            // pose. If the pose arrived first, the delayed vehicle must not
+            // create a second car after a script has removed the first one.
+            let provisional = client
+                .recent_seated_frames
+                .iter()
+                .rev()
+                .filter(|f| f.vehicle == net_id)
+                .find_map(|f| f.provisional_seq);
+            for seq in [provisional, client.vehicle_rx_seq.remove(&net_id)]
+                .into_iter()
+                .flatten()
+            {
+                if seq != 0
+                    && client
+                        .retired_registration_seq
+                        .is_none_or(|last| !seq_is_stale(last, seq))
+                {
+                    client.retired_registration_seq = Some(seq);
+                }
+            }
             client.recent_seated_frames.retain(|f| f.vehicle != net_id);
             if client
                 .pending_vehicle_stamp
@@ -5155,7 +5178,6 @@ impl Server {
                 client.pending_vehicle_stamp = None;
             }
             client.last_vehicle_update_at.remove(&net_id);
-            client.vehicle_rx_seq.remove(&net_id);
         }
         self.pending_vehicle_removals.push(net_id);
         if !self.ephemeral_vehicles.remove(&net_id) {
@@ -8490,6 +8512,7 @@ impl Server {
                 pending_cross_ip_rebind: None,
                 last_vehicle_update_at: HashMap::new(),
                 vehicle_rx_seq: HashMap::new(),
+                retired_registration_seq: None,
                 send_timeline: SenderTimeline::new(),
                 latest_state_client_ms: 0,
                 pending_vehicle_stamp: None,
@@ -9521,6 +9544,17 @@ impl Server {
         let is_new_spawn =
             !state.net_id.is_valid() || self.entity_authority.vehicle(state.net_id).is_none();
         if is_new_spawn {
+            if !state.net_id.is_valid()
+                && pkt_seq != 0
+                && state.flags & VEHICLE_FLAG_AMBIENT_PROMOTE == 0
+                && self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.retired_registration_seq)
+                    .is_some_and(|last| seq_is_stale(last, pkt_seq))
+            {
+                return;
+            }
             if self.entity_authority.recently_retired(state.net_id) {
                 return;
             }
@@ -16790,6 +16824,55 @@ mod tests {
             assert!(server.entity_authority.vehicle(car).is_none());
             server.shutdown();
         }
+    }
+
+    #[test]
+    fn deleted_provisional_vehicle_does_not_return_with_its_delayed_anonymous_packet() {
+        use super::{ReliableChannel, UnreliableMsg};
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut channel = ReliableChannel::new();
+        let now = Instant::now();
+        let car = VehicleState {
+            owner: pid,
+            model: 0x1234,
+            pos: [1., 0., 30.],
+            ..VehicleState::default()
+        };
+        let delayed = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car.clone()));
+        let current = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: PlayerState {
+                player_id: pid,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos: car.pos,
+                veh_pos: car.pos,
+                veh_model: car.model,
+                ..PlayerState::default()
+            },
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        server.handle_client_packet(pid, current, now);
+        let (net_id, _) = server.entity_authority.player_seat(pid).unwrap();
+        server.process_server_world_ops(vec![ServerWorldOp::DeleteServerVehicle { net_id }], now);
+        server.flush_vehicle_removals(now);
+        assert!(server.entity_authority.is_empty());
+        server.handle_client_packet(pid, delayed, now + Duration::from_millis(80));
+        assert!(
+            server.entity_authority.is_empty(),
+            "late anonymous update recreated the deleted car"
+        );
+        let next = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car));
+        server.handle_client_packet(pid, next, now + Duration::from_millis(120));
+        assert_eq!(
+            server.entity_authority.len(),
+            1,
+            "a new registration must still work"
+        );
+        server.shutdown();
     }
 
     #[test]
