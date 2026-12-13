@@ -7,8 +7,10 @@
 -- converter sets it and imports this file for resources that use MySQL.
 --
 -- Differences from a MySQL server: one statement per call, no ALTER TABLE, and callback forms
--- answer on a later tick. Transactions are atomic (all statements apply or none) through the
--- MySqlTransaction native; a server without it refuses them before the first write.
+-- answer on a later tick. Transactionality: `MySQL.transaction` (and Async/Sync/oxmysql/ghmattimysql
+-- transaction forms) are atomic via `MySqlTransaction` (all statements commit or none); `.sql`
+-- schema migrations execute statement-by-statement and halt on the first failure, transitioning
+-- `MySQL.getState()` to `"failed"` without firing `MySQL.ready` or marking the failed file applied.
 
 if type(MySqlExecute) ~= "function" then
     return -- client scripts: the database is server-only
@@ -318,19 +320,65 @@ MySQL = {
 }
 MySQL.execute = MySQL.query
 
---- Runs `cb` once the database is ready (it always is).
+local dbState = "initializing" -- "initializing" | "available" | "failed"
+local dbLastError = nil
+local pendingReadyCallbacks = {}
+local errorCallbacks = {}
+
+--- Runs `cb` once schema initialization succeeds (`"available"`). Never runs if initialization failed.
 function MySQL.ready(cb)
-    if type(cb) == "function" then
+    if type(cb) ~= "function" then
+        return
+    end
+    if dbState == "available" then
         enqueue(cb)
+    elseif dbState == "initializing" then
+        pendingReadyCallbacks[#pendingReadyCallbacks + 1] = cb
+    else
+        logError("ignoring MySQL.ready callback because database initialization failed: " .. tostring(dbLastError))
+    end
+end
+
+--- Runs `cb(err)` if schema initialization fails (immediately if already in `"failed"` state).
+function MySQL.onError(cb)
+    if type(cb) ~= "function" then
+        return
+    end
+    if dbState == "failed" then
+        enqueue(function()
+            cb(dbLastError)
+        end)
+    elseif dbState == "initializing" then
+        errorCallbacks[#errorCallbacks + 1] = cb
     end
 end
 
 function MySQL.isReady()
-    return true
+    return dbState == "available"
+end
+
+--- Returns the explicit database lifecycle state (`"initializing"`, `"available"`, or `"failed"`)
+--- and the last initialization error message (if any).
+function MySQL.getState()
+    return dbState, dbLastError
+end
+
+function MySQL.getLastError()
+    return dbLastError
 end
 
 function MySQL.awaitConnection()
-    return true
+    if dbState == "initializing" and inThread() then
+        local waits = 0
+        while dbState == "initializing" and waits < MAX_BUDGET_WAITS do
+            Wait(0)
+            waits = waits + 1
+        end
+    end
+    if dbState == "available" then
+        return true
+    end
+    return false, dbLastError or ("MySQL: database is " .. tostring(dbState))
 end
 
 -- mysql-async style.
@@ -367,37 +415,92 @@ MySQL.Sync = {
 local function importSchemaFile(file)
     local key = "americasm_mysql_schema:" .. tostring(file.file)
     if type(GetResourceKvpString) == "function" and GetResourceKvpString(key) == file.hash then
-        return
+        return true, nil
+    end
+    if type(MySqlPrepareDump) ~= "function" then
+        local errMsg = ("%s: MySqlPrepareDump native unavailable for required migration"):format(tostring(file.file))
+        logError(errMsg)
+        return false, errMsg
     end
     local statements, notes = MySqlPrepareDump(file.sql or "")
     local ran, failed = 0, 0
-    for i = 1, #statements do
-        local ok, err = tryExecute(statements[i])
-        local msg = tostring(err)
-        if ok or msg:find("already exists", 1, true) or msg:find("duplicate column", 1, true) then
-            ran = ran + 1
-        else
+    local firstError = nil
+    for i = 1, #notes do
+        local note = tostring(notes[i])
+        print(("[americasm-mysql] %s: %s: %s"):format(RESOURCE, tostring(file.file), note))
+        if note:find("could not read the file:", 1, true)
+            or note:find("nothing imported", 1, true)
+            or note:find("CREATE TABLE skipped:", 1, true)
+        then
             failed = failed + 1
-            logError(("%s statement %d: %s"):format(file.file, i, msg))
+            if firstError == nil then
+                firstError = ("%s: %s"):format(tostring(file.file), note)
+            end
         end
     end
-    for i = 1, #notes do
-        print(("[americasm-mysql] %s: %s: %s"):format(RESOURCE, file.file, notes[i]))
+    if failed == 0 then
+        for i = 1, #statements do
+            local ok, err = tryExecute(statements[i])
+            local msg = tostring(err)
+            if ok or msg:find("already exists", 1, true) or msg:find("duplicate column", 1, true) then
+                ran = ran + 1
+            else
+                failed = failed + 1
+                firstError = ("%s statement %d: %s"):format(tostring(file.file), i, msg)
+                logError(firstError)
+                break
+            end
+        end
     end
     if failed == 0 and type(SetResourceKvp) == "function" then
         SetResourceKvp(key, file.hash)
     end
-    print(("[americasm-mysql] %s: imported %s (%d statement(s), %d failed)"):format(RESOURCE, file.file, ran, failed))
+    print(("[americasm-mysql] %s: imported %s (%d statement(s), %d failed)"):format(RESOURCE, tostring(file.file), ran, failed))
+    if failed > 0 then
+        return false, firstError
+    end
+    return true, nil
+end
+
+local function failInitialization(errMsg)
+    dbState = "failed"
+    dbLastError = tostring(errMsg or "schema initialization failed")
+    pendingReadyCallbacks = {}
+    local cbs = errorCallbacks
+    errorCallbacks = {}
+    for i = 1, #cbs do
+        local cb = cbs[i]
+        enqueue(function()
+            cb(dbLastError)
+        end)
+    end
+end
+
+local function completeInitialization()
+    dbState = "available"
+    dbLastError = nil
+    errorCallbacks = {}
+    local cbs = pendingReadyCallbacks
+    pendingReadyCallbacks = {}
+    for i = 1, #cbs do
+        enqueue(cbs[i])
+    end
 end
 
 enqueue(function()
     local files = AmericasmMySqlSchema
-    if type(files) ~= "table" or type(MySqlPrepareDump) ~= "function" then
+    if type(files) ~= "table" or #files == 0 then
+        completeInitialization()
         return
     end
     for i = 1, #files do
-        importSchemaFile(files[i])
+        local ok, errMsg = importSchemaFile(files[i])
+        if not ok then
+            failInitialization(errMsg)
+            return
+        end
     end
+    completeInitialization()
 end)
 -- `exports.oxmysql:query(...)`, `exports['mysql-async']:mysql_fetch_all(...)`,
 -- `exports.ghmattimysql:execute(...)` resolve to the functions above in this resource.
@@ -418,6 +521,9 @@ local oxExports = {
     isReady = MySQL.isReady,
     awaitConnection = MySQL.awaitConnection,
     ready = MySQL.ready,
+    getState = MySQL.getState,
+    getLastError = MySQL.getLastError,
+    onError = MySQL.onError,
 }
 for _, name in ipairs({ "query", "single", "scalar", "insert", "update", "prepare", "rawExecute", "transaction" }) do
     oxExports[name] = MySQL[name]
