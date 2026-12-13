@@ -40,8 +40,9 @@ use americasm_installer::{
     is_portable_mode_enabled, known_servers_path_for_target, launch_watch, load_hub_servers,
     load_saved_install_path, perform_signed_github_update_with_progress, player_id_key_path,
     prepare_isolated_launch_dirs_with_appdata, program, read_appdata_launcher_config,
-    read_launcher_config, read_player_id, record_hub_recent_connection, refresh_keeps_shortcut,
-    resolve_active_appdata_for_target, resolve_release_pubkey, restore_player_id,
+    read_launcher_config, read_player_id, refresh_keeps_shortcut,
+    resolve_active_appdata_for_target, resolve_effective_launch_settings,
+    resolve_effective_launch_settings_with, resolve_release_pubkey, restore_player_id,
     sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite, shortcut_belongs_to,
     uninstall, write_appdata_launcher_config, write_launcher_config,
 };
@@ -502,16 +503,15 @@ pub struct LaunchedGame {
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` forwarded from a validated
-/// `americasm://connect/` deep link (never touches SP `data\`).
+/// `americasm://connect/` deep link (never touches SP `data\`), resolving effective settings
+/// consistently across Play, Quick Play, and deep links.
 pub fn spawn_game_silent_with_server(
     owner: HWND,
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
 ) -> Result<LaunchedGame> {
-    let series_s = read_launcher_config(target_dir)
-        .map(|c| c.series_s_mode)
-        .unwrap_or(false);
-    spawn_game_silent_with_options(owner, target_dir, connect_target, series_s)
+    let settings = resolve_effective_launch_settings(target_dir, connect_target.is_some());
+    spawn_game_silent_with_options(owner, target_dir, connect_target, settings.series_s_mode)
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` and optional Series S Mode
@@ -576,9 +576,53 @@ pub fn spawn_game_silent_with_appdata(
         americasm_installer::host::check_host_runtimes(&host)?;
     }
     // A host that ships no `configure.cmd` (VODKA) leaves `game-dir.txt` to us: find the game
-    // folder, or ask for it once. A file that exists is never rewritten.
-    americasm_installer::game_dir::heal_game_dir_file(target_dir, || ask_for_game_folder(owner))
-        .context("record the game folder")?;
+    // folder, or offer an explicit repair choice when an existing `game-dir.txt` is unusable
+    // (preserving the original until the replacement verifies). Never discard Unusable/Cancelled.
+    match americasm_installer::game_dir::resolve_game_dir_for_launch(
+        target_dir,
+        || ask_for_game_folder(owner),
+        |host_name, file_path, recorded| {
+            let current = recorded.unwrap_or("<empty or unreadable>");
+            let prompt = format!(
+                "{host_name} cannot start because '{}' points to an unusable game folder:\n\n{current}\n\nChoose the folder that holds game_scarlett_master.exe to repair it? Your original file will be kept as a backup first.",
+                file_path.display()
+            );
+            if ask_yes_no(owner, "Repair game folder setting", &prompt) {
+                ask_for_game_folder(owner)
+            } else {
+                None
+            }
+        },
+    )
+    .context("prepare game-dir.txt for launch")?
+    {
+        americasm_installer::game_dir::GameDirLaunchCheck::Ready
+        | americasm_installer::game_dir::GameDirLaunchCheck::Healed(_)
+        | americasm_installer::game_dir::GameDirLaunchCheck::Repaired { .. } => {}
+        americasm_installer::game_dir::GameDirLaunchCheck::NeedsRepair {
+            host_name,
+            file_path,
+            recorded_value,
+        } => {
+            let detail = recorded_value
+                .as_deref()
+                .map(|v| format!(" (currently '{v}')"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "{host_name} cannot start because '{}' is unusable{detail}; the existing file was left intact",
+                file_path.display()
+            );
+        }
+        americasm_installer::game_dir::GameDirLaunchCheck::Cancelled {
+            host_name,
+            file_path,
+        } => {
+            anyhow::bail!(
+                "{host_name} needs '{}' pointing to your game folder before launching",
+                file_path.display()
+            );
+        }
+    }
     let mut spec = build_game_launch_spec_with_appdata(
         target_dir,
         connect_target,
@@ -3474,11 +3518,15 @@ unsafe extern "system" fn wizard_wndproc(
 // Launcher splash: update check, then a silent game start with visible progress and errors
 // -----------------------------------------------------------------------------
 
-/// Follows `game` until its first frame: sends its start step every time it changes, then
-/// `Launched` (the game is open, or there is no word from it to wait for) or `GameClosed` (it
-/// exited first).
-fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
-    use launch_watch::{BootStep, NO_REPORT_GIVE_UP, WATCH_LIMIT};
+/// Follows `game` until its first frame: sends its start step every time it changes, commits
+/// `pending_recent` ONLY on confirmed `Open`/`Joined`, and reports `BootStatusUnknown` instead of
+/// a misleading `Launched` if startup times out or cannot be confirmed.
+fn watch_game_start(
+    mut game: LaunchedGame,
+    mut pending_recent: Option<launch_watch::PendingRecentConnection>,
+    send: &dyn Fn(SplashWorkerEvent),
+) {
+    use launch_watch::{BootStep, LaunchLifecycleStage, NO_REPORT_GIVE_UP, WATCH_LIMIT};
     use std::time::{Duration, Instant};
 
     let begun = Instant::now();
@@ -3490,6 +3538,11 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
             .as_deref()
             .and_then(|dir| launch_watch::read_boot_step(dir, game.started))
     };
+    let read_stage = |game: &LaunchedGame| {
+        game.data_dir
+            .as_deref()
+            .and_then(|dir| launch_watch::read_launch_stage(dir, game.started))
+    };
     loop {
         if let Some(now) = read_step(&game)
             && now > step
@@ -3497,7 +3550,12 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
             step = now;
             step_since = Instant::now();
         }
-        if step == BootStep::Open {
+        if let Some(stage) = read_stage(&game)
+            && stage.confirms_launch_history()
+        {
+            if let Some(ref mut pending) = pending_recent {
+                pending.observe_stage(stage);
+            }
             send(SplashWorkerEvent::Watching(
                 BootStep::Open.percent(),
                 launch_watch::describe(BootStep::Open, Duration::ZERO).0,
@@ -3510,7 +3568,12 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
         match game.child.try_wait() {
             Ok(Some(status)) => {
                 // The last report can land just before the exit.
-                if read_step(&game) == Some(BootStep::Open) {
+                if let Some(stage) = read_stage(&game)
+                    && stage.confirms_launch_history()
+                {
+                    if let Some(ref mut pending) = pending_recent {
+                        pending.observe_stage(stage);
+                    }
                     send(SplashWorkerEvent::Launched);
                     return;
                 }
@@ -3524,13 +3587,18 @@ fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
             }
             Ok(None) => {}
             Err(_) => {
-                send(SplashWorkerEvent::Launched);
+                send(SplashWorkerEvent::BootStatusUnknown(
+                    launch_watch::unknown_boot_status_report(step, begun.elapsed()),
+                ));
                 return;
             }
         }
         let elapsed = begun.elapsed();
         if (step == BootStep::Starting && elapsed >= NO_REPORT_GIVE_UP) || elapsed >= WATCH_LIMIT {
-            send(SplashWorkerEvent::Launched);
+            let _ = LaunchLifecycleStage::UnknownBootStatus;
+            send(SplashWorkerEvent::BootStatusUnknown(
+                launch_watch::unknown_boot_status_report(step, elapsed),
+            ));
             return;
         }
         let (text, note) = launch_watch::describe(step, step_since.elapsed());
@@ -3553,6 +3621,10 @@ enum SplashWorkerEvent {
     Failed(String),
     /// The game exited before its first frame ([`launch_watch::exit_report`]).
     GameClosed(String),
+    /// The game was already running and was brought to the front (actionable, not a new join).
+    AlreadyRunning,
+    /// Boot confirmation timed out or could not be observed (actionable, not misleading green).
+    BootStatusUnknown(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3561,6 +3633,11 @@ enum SplashControl {
     OpenSetup,
     Close,
     CopyDetails,
+}
+
+struct PendingSplashWatch {
+    game: Option<LaunchedGame>,
+    pending_recent: Option<launch_watch::PendingRecentConnection>,
 }
 
 struct SplashState {
@@ -3579,8 +3656,8 @@ struct SplashState {
     note: Option<&'static str>,
     /// The game runs and the window follows its start.
     watching: bool,
-    /// A game Quick Play already started: the window only follows it.
-    pending_watch: Option<LaunchedGame>,
+    /// Optional pre-spawned game and/or deferred recent-server commit passed from Quick Play.
+    pending_watch: Option<PendingSplashWatch>,
     error_message: Option<String>,
     /// The error is a game that closed while starting.
     game_closed: bool,
@@ -3643,7 +3720,20 @@ impl SplashState {
         let pubkey_override = self.pubkey_override.clone();
         let connect_target = self.connect_target.clone();
         let check_updates = self.check_updates;
-        let pending_watch = self.pending_watch.take();
+        let (pending_game, pending_recent) = match self.pending_watch.take() {
+            Some(mut pw) => {
+                let game = pw.game.take();
+                let recent = pw.pending_recent.clone();
+                if pw.pending_recent.is_some() {
+                    self.pending_watch = Some(PendingSplashWatch {
+                        game: None,
+                        pending_recent: pw.pending_recent,
+                    });
+                }
+                (game, recent)
+            }
+            None => (None, None),
+        };
         thread::spawn(move || {
             let send = |ev: SplashWorkerEvent| {
                 let boxed = Box::into_raw(Box::new(ev));
@@ -3655,8 +3745,8 @@ impl SplashState {
                 }
             };
 
-            if let Some(game) = pending_watch {
-                watch_game_start(game, &send);
+            if let Some(game) = pending_game {
+                watch_game_start(game, pending_recent, &send);
                 return;
             }
 
@@ -3666,7 +3756,7 @@ impl SplashState {
                 return;
             }
             let _ = cleanup_stale_old_files(&target_dir);
-            let cfg = read_launcher_config(&target_dir).unwrap_or_default();
+            let eff = resolve_effective_launch_settings(&target_dir, connect_target.is_some());
             let pubkey_res = resolve_release_pubkey(pubkey_override.as_deref());
             let signed_state = pubkey_res
                 .as_ref()
@@ -3681,7 +3771,7 @@ impl SplashState {
                         .unwrap_or(false));
             let needs_repair = matches!(signed_state, Some(SignedInstallState::Repairable { .. }));
             let mut updated = false;
-            if !installed_for_offline || (check_updates && cfg.auto_update_on_launch) {
+            if !installed_for_offline || (check_updates && eff.auto_update_on_launch) {
                 send(SplashWorkerEvent::Progress(
                     12,
                     if installed_verified {
@@ -3768,14 +3858,9 @@ impl SplashState {
                 &target_dir,
                 connect_target.as_ref(),
             ) {
-                Ok(game) => watch_game_start(game, &send),
+                Ok(game) => watch_game_start(game, pending_recent, &send),
                 Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => {
-                    send(SplashWorkerEvent::Progress(
-                        100,
-                        "The game is already running. Switching to it...".to_owned(),
-                    ));
-                    thread::sleep(std::time::Duration::from_millis(1200));
-                    send(SplashWorkerEvent::Launched);
+                    send(SplashWorkerEvent::AlreadyRunning);
                 }
                 Err(err) => {
                     send(SplashWorkerEvent::Failed(format!("{err:#}")));
@@ -4021,13 +4106,17 @@ fn run_launch_splash(
     )
 }
 
-/// Follows a game that Quick Play started until its first frame, in the launcher window.
-fn run_game_watch_splash(
+/// Runs the unified launch preflight + watch splash for Quick Play (F06/F07).
+fn run_quick_play_launch_splash(
     target_dir: PathBuf,
     connect_target: Option<ConnectTarget>,
-    game: LaunchedGame,
+    pending_recent: Option<launch_watch::PendingRecentConnection>,
 ) -> Result<()> {
-    run_splash_window(Some(target_dir), None, connect_target, false, Some(game))
+    let pending_watch = pending_recent.map(|pr| PendingSplashWatch {
+        game: None,
+        pending_recent: Some(pr),
+    });
+    run_splash_window(Some(target_dir), None, connect_target, true, pending_watch)
 }
 
 fn run_splash_window(
@@ -4035,7 +4124,7 @@ fn run_splash_window(
     pubkey_override: Option<String>,
     connect_target: Option<ConnectTarget>,
     check_updates: bool,
-    pending_watch: Option<LaunchedGame>,
+    pending_watch: Option<PendingSplashWatch>,
 ) -> Result<()> {
     set_launch_pubkey_override(pubkey_override.as_deref());
     // A second Play (a double-click on the shortcut) shows the launcher that is already open
@@ -4043,7 +4132,7 @@ fn run_splash_window(
     let class = to_wide("AmericasMLaunchSplashWnd");
     let open =
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), null()) };
-    if !open.is_null() && pending_watch.is_none() {
+    if !open.is_null() && !pending_watch.as_ref().is_some_and(|pw| pw.game.is_some()) {
         bring_to_front(open);
         return Ok(());
     }
@@ -4367,6 +4456,21 @@ unsafe extern "system" fn splash_wndproc(
                         st.error_message = Some(report);
                         st.invalidate();
                     }
+                    SplashWorkerEvent::AlreadyRunning => {
+                        st.watching = false;
+                        st.game_closed = false;
+                        st.error_message = Some(
+                            "AmericasM is already running and was brought to the front. Close the running game first, then press Try again to launch with your chosen server."
+                                .to_owned(),
+                        );
+                        st.invalidate();
+                    }
+                    SplashWorkerEvent::BootStatusUnknown(report) => {
+                        st.watching = false;
+                        st.game_closed = false;
+                        st.error_message = Some(report);
+                        st.invalidate();
+                    }
                 }
                 0
             }
@@ -4452,6 +4556,11 @@ struct HubLayout {
     footer_top: i32,
 }
 
+struct HubLaunchHandoff {
+    connect_target: Option<ConnectTarget>,
+    pending_recent: Option<launch_watch::PendingRecentConnection>,
+}
+
 struct HubWindowState {
     hwnd: HWND,
     search_edit: HWND,
@@ -4481,8 +4590,8 @@ struct HubWindowState {
     scroll: usize,
     updates: Option<std::sync::mpsc::Receiver<Update>>,
     tab_counts: [usize; 5],
-    /// The game Quick Play started, followed in the launcher window once Quick Play closes.
-    launched: Option<(LaunchedGame, Option<ConnectTarget>)>,
+    /// Handoff from Quick Play into the unified launch preflight & watch splash (F06/F07).
+    launched: Option<HubLaunchHandoff>,
     alerts_config_path: Option<PathBuf>,
     alert_tracker: AvailabilityAlertTracker,
     pending_alert_join: Option<PendingJoinConfirmation>,
@@ -4882,36 +4991,41 @@ impl HubWindowState {
         let normalized_addr = target.to_server_addr();
         self.set_direct_text(&normalized_addr);
 
-        if let Some(ref ks_path) = self.known_servers_path {
+        let pending_recent = self.known_servers_path.as_ref().map(|ks_path| {
             let existing_name = self
                 .all_entries
                 .iter()
                 .find(|e| e.endpoint.eq_ignore_ascii_case(&normalized_addr))
                 .map(|e| e.name.clone());
-            let _ =
-                record_hub_recent_connection(ks_path, &normalized_addr, existing_name.as_deref());
-        }
+            launch_watch::PendingRecentConnection::new(
+                ks_path.clone(),
+                normalized_addr.clone(),
+                existing_name,
+            )
+        });
 
-        let appdata = resolve_active_appdata_for_target(&target_dir, true);
-        match spawn_game_silent_with_appdata(
-            self.hwnd,
+        let eff = resolve_effective_launch_settings(&target_dir, true);
+        if let Ok(spec) = build_game_launch_spec_with_appdata(
             &target_dir,
             Some(&target),
-            self.series_s_mode,
-            appdata.as_ref(),
-        ) {
-            Ok(game) => unsafe {
-                self.launched = Some((game, Some(target)));
-                DestroyWindow(self.hwnd);
-            },
-            // The running game was brought to the front.
-            Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => unsafe {
-                DestroyWindow(self.hwnd);
-            },
-            Err(err) => {
-                let fe = friendly_error(&format!("{err:#}"));
-                self.set_status(format!("Couldn't start the game. {}", fe.hint), true);
-            }
+            eff.series_s_mode,
+            eff.appdata_layout.as_ref(),
+        ) && let Some(window) = running_program_window(&spec.larp_exe)
+        {
+            bring_to_front(window);
+            self.set_status(
+                "AmericasM is already running and was brought to the front. Close it first to launch a different server.",
+                true,
+            );
+            return;
+        }
+
+        unsafe {
+            self.launched = Some(HubLaunchHandoff {
+                connect_target: Some(target),
+                pending_recent,
+            });
+            DestroyWindow(self.hwnd);
         }
     }
 
@@ -4920,26 +5034,28 @@ impl HubWindowState {
             self.set_status(HUB_NO_INSTALL_STATUS, true);
             return;
         };
-        let appdata = resolve_active_appdata_for_target(&target_dir, true);
-        match spawn_game_silent_with_appdata(
-            self.hwnd,
+        let eff = resolve_effective_launch_settings(&target_dir, true);
+        if let Ok(spec) = build_game_launch_spec_with_appdata(
             &target_dir,
             None,
-            self.series_s_mode,
-            appdata.as_ref(),
-        ) {
-            Ok(game) => unsafe {
-                self.launched = Some((game, None));
-                DestroyWindow(self.hwnd);
-            },
-            // The running game was brought to the front.
-            Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => unsafe {
-                DestroyWindow(self.hwnd);
-            },
-            Err(err) => {
-                let fe = friendly_error(&format!("{err:#}"));
-                self.set_status(format!("Couldn't start the game. {}", fe.hint), true);
-            }
+            eff.series_s_mode,
+            eff.appdata_layout.as_ref(),
+        ) && let Some(window) = running_program_window(&spec.larp_exe)
+        {
+            bring_to_front(window);
+            self.set_status(
+                "AmericasM is already running and was brought to the front. Close it first to start a new session.",
+                true,
+            );
+            return;
+        }
+
+        unsafe {
+            self.launched = Some(HubLaunchHandoff {
+                connect_target: None,
+                pending_recent: None,
+            });
+            DestroyWindow(self.hwnd);
         }
     }
 
@@ -5855,17 +5971,16 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         .map(AvailabilityAlertTracker::from_snapshot)
         .unwrap_or_default();
     alert_tracker.sync_favorites_from_hub_entries(&all_entries);
-    let series_s_mode = active_appdata
-        .as_ref()
-        .and_then(|layout| read_appdata_launcher_config(layout).ok())
-        .map(|c| c.series_s_mode)
-        .or_else(|| {
-            target_dir
-                .as_deref()
-                .and_then(|d| read_launcher_config(d).ok())
+    let series_s_mode = target_dir
+        .as_deref()
+        .map(|d| resolve_effective_launch_settings_with(d, active_appdata.clone()).series_s_mode)
+        .unwrap_or_else(|| {
+            active_appdata
+                .as_ref()
+                .and_then(|layout| read_appdata_launcher_config(layout).ok())
                 .map(|c| c.series_s_mode)
-        })
-        .unwrap_or(false);
+                .unwrap_or(false)
+        });
 
     unsafe {
         let hinstance = GetModuleHandleW(null());
@@ -5986,11 +6101,15 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
 
         let mut final_state = Box::from_raw(state_ptr);
         DeleteObject(final_state.edit_bg_brush);
-        // A started game: the launcher window shows how its start goes, like Play does.
-        if let (Some((game, connect_target)), Some(target_dir)) =
+        // Quick Play hands off to the unified launch preflight & watch splash (F06/F07).
+        if let (Some(handoff), Some(target_dir)) =
             (final_state.launched.take(), final_state.target_dir.clone())
         {
-            return run_game_watch_splash(target_dir, connect_target, game);
+            return run_quick_play_launch_splash(
+                target_dir,
+                handoff.connect_target,
+                handoff.pending_recent,
+            );
         }
         Ok(())
     }

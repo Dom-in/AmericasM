@@ -408,6 +408,175 @@ pub(crate) fn heal_with(
     })
 }
 
+/// Outcome of ensuring `<install_dir>\game-dir.txt` is playable before launch (F01).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GameDirLaunchCheck {
+    /// `game-dir.txt` is already valid (or no host requiring it is present).
+    Ready,
+    /// `game-dir.txt` was missing and has been created.
+    Healed(PathBuf),
+    /// An unusable `game-dir.txt` was repaired after preserving the original file as a backup.
+    Repaired {
+        new_dir: PathBuf,
+        previous_backup: PathBuf,
+    },
+    /// An existing `game-dir.txt` is invalid/unusable and was preserved because repair was declined.
+    NeedsRepair {
+        host_name: String,
+        file_path: PathBuf,
+        recorded_value: Option<String>,
+    },
+    /// `game-dir.txt` is missing and no valid game folder was discovered or chosen.
+    Cancelled {
+        host_name: String,
+        file_path: PathBuf,
+    },
+}
+
+/// Replaces an existing unusable `<install_dir>\game-dir.txt` with `new_game_dir`:
+/// verifies `new_game_dir` holds the game, stages and verifies the replacement first, preserves
+/// the previous file under a unique `game-dir.txt.before-repair-<unix>[-<n>]` backup, and
+/// atomically renames the verified replacement into place. Returns the backup path.
+pub fn repair_game_dir_file(
+    install_dir: &Path,
+    new_game_dir: &Path,
+) -> Result<PathBuf, InstallerError> {
+    if !is_game_dir(new_game_dir) {
+        return Err(InstallerError::Manifest(format!(
+            "'{}' does not contain {GAME_EXE_FILENAME}",
+            new_game_dir.display()
+        )));
+    }
+    crate::validate_target_dir(install_dir)?;
+    let text = file_text(new_game_dir)?;
+    let dest = install_dir.join(GAME_DIR_FILENAME);
+    crate::ensure_outside_sp_data(install_dir, &dest)?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    // 1. Stage and verify the replacement before touching the original file.
+    let stage = install_dir.join(format!(
+        "{GAME_DIR_FILENAME}.repair-stage.{}.{stamp}",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&stage);
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)?;
+        if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&stage);
+            return Err(err.into());
+        }
+    }
+    let verified = read_text(&stage)
+        .and_then(|t| t.trim_start_matches('\u{FEFF}').lines().next().map(str::trim).map(PathBuf::from))
+        .is_some_and(|d| is_game_dir(&d));
+    if !verified {
+        let _ = fs::remove_file(&stage);
+        return Err(InstallerError::Manifest(
+            "replacement game-dir.txt could not be verified after staging".to_owned(),
+        ));
+    }
+
+    // 2. Preserve the original file under a unique backup name before replacing it.
+    let orig_bytes = fs::read(&dest).inspect_err(|_| {
+        let _ = fs::remove_file(&stage);
+    })?;
+    let mut backup_path = None;
+    for n in 0..1000u32 {
+        let name = if n == 0 {
+            format!("{GAME_DIR_FILENAME}.before-repair-{stamp}")
+        } else {
+            format!("{GAME_DIR_FILENAME}.before-repair-{stamp}-{n}")
+        };
+        let cand = install_dir.join(name);
+        crate::ensure_outside_sp_data(install_dir, &cand)?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(&orig_bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&cand);
+                    let _ = fs::remove_file(&stage);
+                    return Err(err.into());
+                }
+                backup_path = Some(cand);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&stage);
+                return Err(e.into());
+            }
+        }
+    }
+    let backup = match backup_path {
+        Some(p) => p,
+        None => {
+            let _ = fs::remove_file(&stage);
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no free backup name to preserve existing game-dir.txt",
+            )));
+        }
+    };
+
+    // 3. Atomically swap the verified replacement into place.
+    if let Err(err) = fs::rename(&stage, &dest) {
+        let _ = fs::remove_file(&stage);
+        return Err(err.into());
+    }
+    Ok(backup)
+}
+
+/// Ensures `game-dir.txt` is playable before launch, surfacing an explicit repair flow when an
+/// existing file is invalid/unusable instead of silently discarding `GameDirHeal::Unusable`.
+pub fn resolve_game_dir_for_launch(
+    install_dir: &Path,
+    ask_missing: impl FnOnce() -> Option<PathBuf>,
+    confirm_repair: impl FnOnce(&str, &Path, Option<&str>) -> Option<PathBuf>,
+) -> Result<GameDirLaunchCheck, InstallerError> {
+    let Some(host) = crate::host::detect_host(install_dir) else {
+        return Ok(GameDirLaunchCheck::Ready);
+    };
+    let file_path = install_dir.join(GAME_DIR_FILENAME);
+    match heal_game_dir_file(install_dir, ask_missing)? {
+        GameDirHeal::AlreadySet => Ok(GameDirLaunchCheck::Ready),
+        GameDirHeal::Written(dir) => Ok(GameDirLaunchCheck::Healed(dir)),
+        GameDirHeal::NotFound => Ok(GameDirLaunchCheck::Cancelled {
+            host_name: host.name,
+            file_path,
+        }),
+        GameDirHeal::Unusable => {
+            let recorded_value = read_text(&file_path)
+                .and_then(|t| t.trim_start_matches('\u{FEFF}').lines().next().map(|l| l.trim().to_owned()))
+                .filter(|s| !s.is_empty());
+            match confirm_repair(&host.name, &file_path, recorded_value.as_deref()) {
+                Some(new_dir) => {
+                    let previous_backup = repair_game_dir_file(install_dir, &new_dir)?;
+                    Ok(GameDirLaunchCheck::Repaired {
+                        new_dir,
+                        previous_backup,
+                    })
+                }
+                None => Ok(GameDirLaunchCheck::NeedsRepair {
+                    host_name: host.name,
+                    file_path,
+                    recorded_value,
+                }),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,5 +943,75 @@ mod tests {
             parse_vodka_field("{\"launch\":{\"\\é\":\"x\",\"resolution\":\"1080p\"}}", "launch", "resolution"),
             None
         );
+    }
+
+    #[test]
+    fn f01_unusable_or_quoted_game_dir_offers_repair_and_preserves_original_until_verified() {
+        let root = temp_dir("f01_unusable");
+        let install = plain(&root, "vodka_install");
+        fs::create_dir_all(install.join("bin")).unwrap();
+        fs::write(install.join("bin").join("vodka.exe"), b"MZ").unwrap();
+        let valid_game = game(&root, "SaintsGame");
+        let not_a_game = plain(&root, "not_a_game");
+
+        // Quoted or broken existing game-dir.txt is Unusable.
+        let file_path = install.join(GAME_DIR_FILENAME);
+        let original_bytes = format!("\"{}\"\r\n", valid_game.display()).into_bytes();
+        fs::write(&file_path, &original_bytes).unwrap();
+
+        // 1. Declining repair MUST return NeedsRepair naming host + path, never Ready, and keep original bytes.
+        let declined = resolve_game_dir_for_launch(
+            &install,
+            || panic!("must not use missing-file picker for existing unusable file"),
+            |_host, _path, _recorded| None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                declined,
+                GameDirLaunchCheck::NeedsRepair { ref host_name, ref file_path, .. }
+                if host_name.eq_ignore_ascii_case("vodka") && file_path.ends_with(GAME_DIR_FILENAME)
+            ),
+            "declined repair of unusable game-dir.txt must return NeedsRepair, not Ready; got {declined:?}"
+        );
+        assert_eq!(fs::read(&file_path).unwrap(), original_bytes);
+
+        // 2. Providing an invalid replacement folder MUST fail and keep original file untouched.
+        let bad_replace = resolve_game_dir_for_launch(
+            &install,
+            || None,
+            |_host, _path, _recorded| Some(not_a_game.clone()),
+        );
+        assert!(bad_replace.is_err(), "invalid replacement folder must be rejected");
+        assert_eq!(fs::read(&file_path).unwrap(), original_bytes);
+
+        // 3. Providing a valid replacement folder preserves original in backup and writes verified replacement.
+        let repaired = resolve_game_dir_for_launch(
+            &install,
+            || None,
+            |_host, _path, _recorded| Some(valid_game.clone()),
+        )
+        .unwrap();
+        match repaired {
+            GameDirLaunchCheck::Repaired {
+                new_dir,
+                previous_backup,
+            } => {
+                assert_eq!(new_dir, valid_game);
+                assert_eq!(fs::read(&previous_backup).unwrap(), original_bytes);
+                assert_eq!(inspect_game_dir_file(&install), GameDirFile::Valid(valid_game));
+            }
+            other => panic!("expected Repaired, got {other:?}"),
+        }
+
+        // 4. Missing file when user cancels folder picker MUST return Cancelled, not Ready.
+        fs::remove_file(&file_path).unwrap();
+        let cancelled = resolve_game_dir_for_launch(&install, || None, |_, _, _| None).unwrap();
+        assert!(
+            matches!(cancelled, GameDirLaunchCheck::Cancelled { .. }),
+            "cancelled missing-file prompt must return Cancelled, not Ready; got {cancelled:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

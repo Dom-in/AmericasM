@@ -27,13 +27,14 @@ pub mod wizard;
 pub use appdata::{
     AMERICASM_APPDATA_DIR_ENV, AMERICASM_PORTABLE_ENV, APP_SUBDIR, APPDATA_ROOT_SUBDIR,
     ASI_CRASH_LOG_FILENAME, AppDataBootstrapReport, AppDataLauncherConfig, AppDataLayout,
-    AppDataStatus, DIAG_LOG_FILENAME, IDENTITY_KEY_FILENAME, KEYBINDS_FILENAME, KVP_SUBDIR,
-    LAUNCHER_CONFIG_JSON_FILENAME, LOGS_SUBDIR, NETDUMPS_SUBDIR, NUI_CACHE_SUBDIR,
-    PLAY_LOG_FILENAME, RESOURCE_CACHE_SUBDIR, SETTINGS_INI_FILENAME, SINGLE_EXE_FILENAME,
-    STREAM_CACHE_SUBDIR, TITLE_PROFILE_SUBDIR, bootstrap_single_exe_appdata,
+    AppDataStatus, DIAG_LOG_FILENAME, EffectiveLaunchSettings, IDENTITY_KEY_FILENAME,
+    KEYBINDS_FILENAME, KVP_SUBDIR, LAUNCHER_CONFIG_JSON_FILENAME, LOGS_SUBDIR, NETDUMPS_SUBDIR,
+    NUI_CACHE_SUBDIR, PLAY_LOG_FILENAME, RESOURCE_CACHE_SUBDIR, SETTINGS_INI_FILENAME,
+    SINGLE_EXE_FILENAME, STREAM_CACHE_SUBDIR, TITLE_PROFILE_SUBDIR, bootstrap_single_exe_appdata,
     bootstrap_single_exe_appdata_with_registration, build_appdata_shortcut_specs,
     inspect_appdata_status, is_portable_mode_enabled, read_appdata_launcher_config,
-    resolve_active_appdata_for_target, write_appdata_launcher_config,
+    resolve_active_appdata_for_target, resolve_effective_launch_settings,
+    resolve_effective_launch_settings_with, write_appdata_launcher_config,
 };
 pub use crash_bundle::{
     CrashBundleReport, export_redacted_crash_bundle,
@@ -987,6 +988,174 @@ pub fn uninstall(
         kept_modified: tally.kept_modified,
         failed: tally.failed,
     })
+}
+
+/// Non-destructive uninstall preview grouped by program artifacts, downloaded cache, settings,
+/// player identity, and unrelated/modified files that will be preserved (F16).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UninstallPreview {
+    /// Owned AmericasM program/mod/signature files that uninstall will remove.
+    pub program_files: Vec<PathBuf>,
+    /// Downloaded cache directories under `data-mp\` (removed only if `will_remove_profile`).
+    pub cache_dirs: Vec<PathBuf>,
+    /// User settings and server lists under `data-mp\` (removed only if `will_remove_profile`).
+    pub settings_files: Vec<PathBuf>,
+    /// Player identity keys/backups under `data-mp\` (removed only if `will_remove_profile`).
+    pub identity_files: Vec<PathBuf>,
+    /// Unrelated mods or modified files beside AmericasM that uninstall will keep intact.
+    pub kept_unrelated_or_modified: Vec<PathBuf>,
+    /// `true` only when profile removal (`purge_data_mp`) was explicitly requested.
+    pub will_remove_profile: bool,
+}
+
+/// Builds a grouped, non-destructive [`UninstallPreview`] for `target_dir` without modifying any
+/// files on disk (F16).
+pub fn preview_uninstall(
+    target_dir: &Path,
+    purge_data_mp: bool,
+) -> Result<UninstallPreview, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let mut preview = UninstallPreview {
+        will_remove_profile: purge_data_mp,
+        ..UninstallPreview::default()
+    };
+
+    let mods_dir = target_dir.join(MODS_SUBDIR);
+    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    let asi_sig = AsiReleaseSignature::load_json(&mods_dir.join(ASI_SIDECAR_FILENAME)).ok();
+    let profile_sig =
+        AsiReleaseSignature::load_json(&target_dir.join(SIGNATURES_TOML_SIG_FILENAME)).ok();
+    let recorded = program::recorded_hashes(target_dir);
+    let in_record = |path: &Path, bytes: &[u8]| {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        path.strip_prefix(target_dir).ok().is_some_and(|rel| {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            recorded
+                .iter()
+                .any(|(h, n)| h == &hash && n.eq_ignore_ascii_case(&rel))
+        })
+    };
+
+    let classify_program = |path: &Path, is_ours: bool, preview: &mut UninstallPreview| {
+        if !path.is_file() {
+            return;
+        }
+        if is_ours {
+            if !preview.program_files.contains(&path.to_path_buf()) {
+                preview.program_files.push(path.to_path_buf());
+            }
+        } else if !preview
+            .kept_unrelated_or_modified
+            .contains(&path.to_path_buf())
+        {
+            preview.kept_unrelated_or_modified.push(path.to_path_buf());
+        }
+    };
+
+    // Inspect mods/ for owned files vs unrelated mods.
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let bytes = fs::read(&p).unwrap_or_default();
+            let is_ours = if name.eq_ignore_ascii_case(ASI_FILENAME) {
+                matches_sig(asi_sig.as_ref(), &bytes) || in_record(&p, &bytes)
+            } else if name.eq_ignore_ascii_case(ASI_SIDECAR_FILENAME) {
+                is_sidecar_for(&bytes, ASI_FILENAME)
+            } else if name.eq_ignore_ascii_case(SIGNATURES_FILENAME) {
+                matches_sig(profile_sig.as_ref(), &bytes) || in_record(&p, &bytes)
+            } else if name.eq_ignore_ascii_case(PROXY_RELEASE_SIG_FILENAME) {
+                is_sidecar_for(&bytes, PROXY_RELEASE_FILENAME)
+            } else {
+                false
+            };
+            classify_program(&p, is_ours, &mut preview);
+        }
+    }
+
+    // Root-level owned program/metadata files.
+    for (rel, check) in [
+        (SIGNATURES_TOML_FILENAME, "profile"),
+        (SIGNATURES_TOML_SIG_FILENAME, "profile_sig"),
+        (ENABLED_MARKER_FILENAME, "marker"),
+        (VERSION_FILENAME, "version"),
+        (RELEASE_LINE_FILENAME, "line"),
+        (program::PROGRAM_EXE_FILENAME, "program_exe"),
+        (program::PROGRAM_EXE_SIG_FILENAME, "program_sig"),
+    ] {
+        let p = target_dir.join(rel);
+        if !p.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&p).unwrap_or_default();
+        let is_ours = match check {
+            "profile" => matches_sig(profile_sig.as_ref(), &bytes) || in_record(&p, &bytes),
+            "profile_sig" => is_sidecar_for(&bytes, SIGNATURES_TOML_FILENAME),
+            "marker" => bytes.starts_with(b"enabled=1\n"),
+            "version" => bytes.len() <= updater::MAX_VERSION_FILE_BYTES,
+            "line" => bytes.len() <= 8,
+            "program_exe" => program::is_own_program_bytes(&bytes),
+            "program_sig" => is_sidecar_for(&bytes, SETUP_EXE_FILENAME),
+            _ => false,
+        };
+        classify_program(&p, is_ours, &mut preview);
+    }
+
+    // Group data-mp/ into cache, settings, and identity.
+    if data_mp_dir.is_dir() {
+        for cache_name in [
+            "cache",
+            STREAM_CACHE_SUBDIR,
+            NUI_CACHE_SUBDIR,
+            RESOURCE_CACHE_SUBDIR,
+        ] {
+            let d = data_mp_dir.join(cache_name);
+            if d.is_dir() {
+                preview.cache_dirs.push(d);
+            }
+        }
+        for settings_rel in [
+            KNOWN_SERVERS_FILENAME,
+            KEYBINDS_FILENAME,
+            LAUNCHER_CONFIG_REL,
+        ] {
+            let f = data_mp_dir.join(settings_rel);
+            if f.is_file() {
+                preview.settings_files.push(f);
+            }
+        }
+        let title_settings = data_mp_dir
+            .join(TITLE_PROFILE_SUBDIR)
+            .join(SETTINGS_INI_FILENAME);
+        if title_settings.is_file() {
+            preview.settings_files.push(title_settings);
+        }
+        if let Ok(entries) = fs::read_dir(&data_mp_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && (name.eq_ignore_ascii_case(IDENTITY_KEY_FILENAME)
+                        || name
+                            .to_ascii_lowercase()
+                            .starts_with("identity.key.before-restore-"))
+                {
+                    preview.identity_files.push(p);
+                }
+            }
+        }
+    }
+
+    Ok(preview)
 }
 
 /// Environment switch for developers: `1` starts the game even when the installed files do not
@@ -1950,4 +2119,97 @@ pub(crate) fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use americasm_proto::{PlayerIdentity, sign_asi_bytes};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TMP_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_lib_lifecycle_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn payload(signer: &PlayerIdentity, version: &str, asi: &[u8]) -> StagedUpdatePayload {
+        let toml = format!("[signatures]\nversion = \"{version}\"\n").into_bytes();
+        StagedUpdatePayload {
+            version: version.to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: asi.to_vec(),
+            asi_sig_json: sign_asi_bytes(asi, ASI_FILENAME, version, signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: Some((
+                toml.clone(),
+                sign_asi_bytes(&toml, SIGNATURES_TOML_FILENAME, version, signer)
+                    .unwrap()
+                    .to_json(),
+            )),
+            setup_exe: None,
+            load_proxy: None,
+        }
+    }
+
+    #[test]
+    fn f16_uninstall_preview_groups_state_and_upgrade_uninstall_reinstall_preserves_unrelated_and_identity() {
+        let target = temp_dir("f16");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+        // Seed an unrelated user mod beside AmericasM.
+        fs::create_dir_all(target.join(MODS_SUBDIR)).unwrap();
+        let unrelated_mod = target.join(MODS_SUBDIR).join("unrelated_camera.asi");
+        let unrelated_bytes = b"USER-UNRELATED-MOD-BYTES";
+        fs::write(&unrelated_mod, unrelated_bytes).unwrap();
+
+        // Install v1.5.1, upgrade to v1.5.2, then upgrade to v1.5.3.
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.1", b"MZ-V151"), &pubkey_hex)
+            .unwrap();
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.2", b"MZ-V152"), &pubkey_hex)
+            .unwrap();
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.3", b"MZ-V153"), &pubkey_hex)
+            .unwrap();
+
+        // Create user identity, settings, and cache under data-mp/.
+        let id_path = target.join(DATA_MP_SUBDIR).join(IDENTITY_KEY_FILENAME);
+        let me = PlayerIdentity::load_or_generate(&id_path).unwrap();
+        let my_id = me.id().as_str().to_owned();
+        write_launcher_config(&target, &LauncherConfig::default()).unwrap();
+        fs::create_dir_all(target.join(DATA_MP_SUBDIR).join(STREAM_CACHE_SUBDIR)).unwrap();
+
+        // Non-destructive preview groups program, cache, settings, identity, and unrelated mods.
+        let prev = preview_uninstall(&target, false).unwrap();
+        assert!(!prev.will_remove_profile);
+        assert!(prev.program_files.iter().any(|p| p.ends_with(ASI_FILENAME)));
+        assert!(prev.cache_dirs.iter().any(|p| p.ends_with(STREAM_CACHE_SUBDIR)));
+        assert!(prev.settings_files.iter().any(|p| p.ends_with("launcher.ini")));
+        assert!(prev.identity_files.iter().any(|p| p == &id_path));
+        assert!(prev.kept_unrelated_or_modified.contains(&unrelated_mod));
+
+        // Uninstall without purging profile preserves unrelated mod and player identity.
+        let rep = uninstall(&target, false).unwrap();
+        assert!(rep.removed_asi);
+        assert!(!rep.removed_data_mp);
+        assert_eq!(fs::read(&unrelated_mod).unwrap(), unrelated_bytes);
+        assert_eq!(read_player_id(&id_path).as_deref(), Some(my_id.as_str()));
+
+        // Reinstall cleanly and verify state is Current while unrelated mod & identity still work.
+        apply_verified_staged_update(&target, &payload(&signer, "1.5.3", b"MZ-V153"), &pubkey_hex)
+            .unwrap();
+        assert!(matches!(
+            inspect_signed_install_state(&target, &pubkey_hex).unwrap(),
+            SignedInstallState::Current { ref version, .. } if version == "1.5.3"
+        ));
+        assert_eq!(fs::read(&unrelated_mod).unwrap(), unrelated_bytes);
+        assert_eq!(read_player_id(&id_path).as_deref(), Some(my_id.as_str()));
+
+        let _ = fs::remove_dir_all(&target);
+    }
 }

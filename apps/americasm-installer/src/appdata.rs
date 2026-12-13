@@ -568,10 +568,137 @@ pub fn build_appdata_shortcut_specs(
     specs
 }
 
+/// Effective launcher settings resolved consistently across Play, Quick Play, and deep links (F06).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveLaunchSettings {
+    pub appdata_layout: Option<AppDataLayout>,
+    pub data_root: PathBuf,
+    pub auto_update_on_launch: bool,
+    pub series_s_mode: bool,
+}
+
+/// Resolves effective launch settings (`series_s_mode`, `auto_update_on_launch`, `data_root`)
+/// identically for Play, Quick Play, and deep links given `target_dir` and the resolved
+/// `appdata_layout`.
+///
+/// Precedence:
+/// 1. When `appdata_layout` is `Some(layout)` and `layout.launcher_config_json_path()` exists,
+///    uses the AppData launcher config.
+/// 2. Otherwise falls back to the portable `<target_dir>\data-mp\launcher.cfg` (or defaults).
+pub fn resolve_effective_launch_settings_with(
+    target_dir: &Path,
+    appdata_layout: Option<AppDataLayout>,
+) -> EffectiveLaunchSettings {
+    let (auto_update_on_launch, series_s_mode, data_root) = match &appdata_layout {
+        Some(layout) => {
+            let (auto_update, series_s) = if layout.launcher_config_json_path().is_file() {
+                let cfg = read_appdata_launcher_config(layout).unwrap_or_default();
+                (cfg.auto_update_on_launch, cfg.series_s_mode)
+            } else {
+                let cfg = crate::read_launcher_config(target_dir).unwrap_or_default();
+                (cfg.auto_update_on_launch, cfg.series_s_mode)
+            };
+            (auto_update, series_s, layout.data_mp_dir.clone())
+        }
+        None => {
+            let cfg = crate::read_launcher_config(target_dir).unwrap_or_default();
+            (
+                cfg.auto_update_on_launch,
+                cfg.series_s_mode,
+                target_dir.join(DATA_MP_SUBDIR),
+            )
+        }
+    };
+    EffectiveLaunchSettings {
+        appdata_layout,
+        data_root,
+        auto_update_on_launch,
+        series_s_mode,
+    }
+}
+
+/// Resolves effective launch settings for `target_dir` using the active AppData/portable profile.
+pub fn resolve_effective_launch_settings(
+    target_dir: &Path,
+    default_appdata_when_no_portable: bool,
+) -> EffectiveLaunchSettings {
+    let layout = resolve_active_appdata_for_target(target_dir, default_appdata_when_no_portable);
+    resolve_effective_launch_settings_with(target_dir, layout)
+}
+
 #[inline]
 fn is_truthy(val: &str) -> bool {
     matches!(
         val.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_appdata_unit_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn f06_effective_settings_respect_appdata_profile_over_portable_for_all_routes() {
+        let root = temp_dir("f06_settings");
+        let target = root.join("game_install");
+        let appdata_root = root.join("appdata");
+        fs::create_dir_all(&target).unwrap();
+        let layout = AppDataLayout::from_root(&appdata_root);
+
+        // Portable config has series_s_mode=false, auto_update_on_launch=true.
+        crate::write_launcher_config(
+            &target,
+            &crate::LauncherConfig {
+                auto_update_on_launch: true,
+                series_s_mode: false,
+            },
+        )
+        .unwrap();
+
+        // AppData profile has series_s_mode=true, auto_update_on_launch=false.
+        write_appdata_launcher_config(
+            &layout,
+            &AppDataLauncherConfig {
+                target_runtime_dir: Some(target.clone()),
+                auto_update_on_launch: false,
+                series_s_mode: true,
+            },
+        )
+        .unwrap();
+
+        // Active AppData mode MUST use AppData preferences (matching Quick Play) for all routes.
+        let eff_appdata = resolve_effective_launch_settings_with(&target, Some(layout.clone()));
+        assert!(
+            eff_appdata.series_s_mode,
+            "AppData series_s_mode=true must win over portable series_s_mode=false"
+        );
+        assert!(
+            !eff_appdata.auto_update_on_launch,
+            "AppData auto_update_on_launch=false must win over portable true"
+        );
+        assert_eq!(eff_appdata.data_root, layout.data_mp_dir);
+
+        // Portable mode (layout = None) uses portable target config and target/data-mp.
+        let eff_portable = resolve_effective_launch_settings_with(&target, None);
+        assert!(!eff_portable.series_s_mode);
+        assert!(eff_portable.auto_update_on_launch);
+        assert_eq!(eff_portable.data_root, target.join(DATA_MP_SUBDIR));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
