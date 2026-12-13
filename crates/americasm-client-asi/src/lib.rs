@@ -15,6 +15,7 @@ pub mod discovery;
 pub mod emote_clip;
 pub mod engine_stream;
 pub mod host_abi;
+pub mod hud_layout;
 pub mod hud_parts;
 pub mod hud_script_probe;
 pub mod input_gate;

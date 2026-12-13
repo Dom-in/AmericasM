@@ -92,6 +92,7 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
+pub mod hud_editor;
 pub mod notifications;
 pub mod palette;
 pub mod streamer;
@@ -1957,6 +1958,8 @@ pub struct StandaloneOverlayUi {
     pub notification_inbox_ui: notifications::NotificationInboxUiState,
     pub streamer_mode: crate::streamer_mode::StreamerModeController,
     pub streamer_ui: streamer::StreamerModeUiState,
+    pub hud_layout: crate::hud_layout::HudLayoutManager,
+    pub hud_editor: hud_editor::HudEditorOverlay,
     pub command_catalog: crate::command_palette::CommandCatalog,
     pub command_permissions: crate::command_palette::PermissionSnapshot,
     pub completion_context: crate::command_palette::CompletionContext,
@@ -2062,6 +2065,8 @@ impl StandaloneOverlayUi {
             notification_inbox_ui: notifications::NotificationInboxUiState::new(),
             streamer_mode: crate::streamer_mode::StreamerModeController::default(),
             streamer_ui: streamer::StreamerModeUiState::new(),
+            hud_layout: crate::hud_layout::HudLayoutManager::new(),
+            hud_editor: hud_editor::HudEditorOverlay::new(),
             command_catalog: crate::command_palette::CommandCatalog::with_builtins(),
             command_permissions: crate::command_palette::PermissionSnapshot::default(),
             completion_context: crate::command_palette::CompletionContext::default(),
@@ -2145,6 +2150,27 @@ impl StandaloneOverlayUi {
             || self.palette_state.is_open()
             || self.notification_inbox_ui.open
             || self.streamer_ui.panel_open
+            || self.hud_editor.is_open()
+    }
+
+    /// Toggles the F04 HUD Layout Editor in-world, respecting pause and Character Creator suppression.
+    pub fn toggle_hud_editor(&mut self) -> bool {
+        if self.hud_editor.is_open() {
+            self.hud_editor.close();
+            return false;
+        }
+        if self.screen != OverlayScreen::InWorld
+            || self.creator_open
+            || self.console_open
+            || self.chat_open
+            || self.palette_state.is_open()
+            || self.notification_inbox_ui.open
+            || crate::overlay_d3d12::is_game_paused()
+        {
+            return false;
+        }
+        self.hud_editor.open();
+        true
     }
 
     /// Toggles the F01 Universal Command Palette in-world and pins initial highlighted entry.
@@ -2218,6 +2244,7 @@ impl StandaloneOverlayUi {
     pub fn open_character_creator(&mut self, default_name: &str) {
         self.creator_open = true;
         self.palette_state.close();
+        self.hud_editor.close();
         self.creator_error = None;
         if self.creator_name.trim().is_empty() {
             let trimmed = default_name.trim();
@@ -2723,6 +2750,8 @@ impl StandaloneOverlayUi {
         self.scoreboard_open = false;
         self.creator_open = false;
         self.palette_state.on_disconnect();
+        self.hud_editor.close();
+        self.hud_layout.set_active_server(None);
         self.command_catalog.clear_session_commands();
         self.pending_palette_requests.clear();
     }
@@ -4368,6 +4397,24 @@ impl StandaloneOverlayUi {
                         h.u32(e.handles);
                         h.u32(e.warnings);
                     }
+                }
+                h.bool(self.hud_editor.is_open());
+                h.u64(self.hud_layout.revision());
+                if self.hud_editor.is_open() {
+                    let vp = crate::hud_layout::ViewportMetrics::from_physical(width, height);
+                    let editor_ctx = crate::hud_layout::HudContext {
+                        game_paused: crate::overlay_d3d12::is_game_paused(),
+                        creator_open: self.creator_open,
+                        chat_open: self.chat_open,
+                        scoreboard_open: self.scoreboard_open,
+                        editor_open: true,
+                        preview_mode: self.hud_editor.preview_mode(),
+                        idle: false,
+                    };
+                    h.u64(
+                        self.hud_editor
+                            .compute_fingerprint(vp, &self.hud_layout, hud, editor_ctx),
+                    );
                 }
                 h.bool(self.palette_state.is_open());
                 if self.palette_state.is_open() {
@@ -6840,7 +6887,33 @@ impl StandaloneOverlayUi {
                 .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
         }
 
-        // 5b. F01 Universal Command Palette modal (suppressed while paused or in Creator).
+        // 5b. F04 Movable HUD Widgets (live resource widgets + interactive HUD Layout Editor).
+        // Suppresses editor and applies pause/Creator collapse policies cleanly.
+        let hud_ctx = crate::hud_layout::HudContext {
+            game_paused: paused,
+            creator_open: self.creator_open,
+            chat_open: self.chat_open,
+            scoreboard_open: self.scoreboard_open,
+            editor_open: self.hud_editor.is_open() && !paused && !self.creator_open,
+            preview_mode: self.hud_editor.preview_mode(),
+            idle: false,
+        };
+        if paused || self.creator_open {
+            if self.hud_editor.is_open() {
+                self.hud_editor.close();
+            }
+            self.hud_editor
+                .render_live_resource_widgets(canvas, &self.hud_layout, hud, hud_ctx);
+        } else if self.hud_editor.is_open() {
+            let _ = self
+                .hud_editor
+                .render_if_dirty(canvas, &self.hud_layout, hud, hud_ctx, true);
+        } else {
+            self.hud_editor
+                .render_live_resource_widgets(canvas, &self.hud_layout, hud, hud_ctx);
+        }
+
+        // 5c. F01 Universal Command Palette modal (suppressed while paused or in Creator).
         if self.palette_state.is_open() && !paused && !self.creator_open {
             self.palette_view.render(
                 canvas,

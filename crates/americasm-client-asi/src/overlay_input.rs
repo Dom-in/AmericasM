@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering}
 use std::time::Instant;
 
 use crate::command_palette::{ACTION_COMMAND_PALETTE, DEFAULT_PALETTE_VK};
+use crate::hud_layout::{ACTION_HUD_EDITOR, DEFAULT_HUD_EDITOR_VK, ViewportMetrics};
 use crate::keybinds::{
     ACTION_CHAT, ACTION_CONSOLE, ACTION_SCOREBOARD, ACTION_VOICE_PTT, KeybindRegistry,
 };
@@ -64,6 +65,7 @@ pub const VK_F1: u32 = 0x70;
 pub const VK_F3: u32 = 0x72;
 pub const VK_F4: u32 = 0x73;
 pub const VK_F8: u32 = 0x77;
+pub const VK_F12: u32 = 0x7B;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
 
@@ -75,6 +77,7 @@ static BOUND_VK_VOICE_PTT: AtomicU32 = AtomicU32::new(VK_N);
 static BOUND_VK_PALETTE: AtomicU32 = AtomicU32::new(DEFAULT_PALETTE_VK);
 static BOUND_VK_NOTIFICATION_INBOX: AtomicU32 = AtomicU32::new(DEFAULT_NOTIFICATION_INBOX_VK);
 static BOUND_VK_STREAMER_MODE: AtomicU32 = AtomicU32::new(DEFAULT_STREAMER_MODE_VK);
+static BOUND_VK_HUD_EDITOR: AtomicU32 = AtomicU32::new(DEFAULT_HUD_EDITOR_VK);
 
 /// Synchronizes lock-free WndProc hotkeys from the persistent [`KeybindRegistry`].
 pub fn sync_bound_vks(registry: &KeybindRegistry) {
@@ -110,6 +113,12 @@ pub fn sync_bound_vks(registry: &KeybindRegistry) {
         registry
             .vk_for_action(ACTION_STREAMER_MODE)
             .unwrap_or(DEFAULT_STREAMER_MODE_VK),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_HUD_EDITOR.store(
+        registry
+            .vk_for_action(ACTION_HUD_EDITOR)
+            .unwrap_or(DEFAULT_HUD_EDITOR_VK),
         Ordering::Relaxed,
     );
 }
@@ -392,6 +401,19 @@ where
                     command: None,
                 };
             }
+            if ui.hud_editor.is_open() && !ui.console_open {
+                let vp = ViewportMetrics::from_physical(
+                    canvas_size.0.max(1280),
+                    canvas_size.1.max(720),
+                );
+                let _ = ui
+                    .hud_editor
+                    .on_mouse_move(x, y, false, &mut ui.hud_layout, vp);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             ui.on_mouse_move(x, y);
             InputDispatchResult {
                 consumed: capturing || nui_mouse_blocks_game,
@@ -415,13 +437,37 @@ where
                 let (consumed, command) = ui.handle_palette_input(ev);
                 return InputDispatchResult { consumed, command };
             }
+            if ui.hud_editor.is_open() && !ui.console_open {
+                let vp = ViewportMetrics::from_physical(
+                    canvas_size.0.max(1280),
+                    canvas_size.1.max(720),
+                );
+                let _ = ui.hud_editor.on_mouse_down(x, y, &mut ui.hud_layout, vp);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             let command = ui.on_left_click(x, y, now);
             InputDispatchResult {
                 consumed: true,
                 command,
             }
         }
-        WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => InputDispatchResult {
+        WM_LBUTTONUP => {
+            if ui.hud_editor.is_open() && !ui.console_open {
+                let _ = ui.hud_editor.on_mouse_up(&mut ui.hud_layout);
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            InputDispatchResult {
+                consumed: capturing || nui_mouse_blocks_game,
+                command: None,
+            }
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONUP => InputDispatchResult {
             consumed: capturing || nui_mouse_blocks_game,
             command: None,
         },
@@ -521,6 +567,31 @@ where
                         consumed: true,
                         command: None,
                     };
+                }
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            let hud_editor_vk = BOUND_VK_HUD_EDITOR.load(Ordering::Relaxed);
+            if ui.hud_editor.is_open() && !ui.console_open {
+                if !tracker.ctrl_held && !tracker.shift_held && vk == hud_editor_vk {
+                    ui.hud_editor.close();
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
+                let vp = ViewportMetrics::from_physical(
+                    canvas_size.0.max(1280),
+                    canvas_size.1.max(720),
+                );
+                let _ = ui
+                    .hud_editor
+                    .on_key_down(vk, tracker.shift_held, &mut ui.hud_layout, vp);
+                if !ui.hud_editor.is_open() {
+                    tracker.swallow_keyup_vk = Some(vk);
                 }
                 return InputDispatchResult {
                     consumed: true,
@@ -643,6 +714,17 @@ where
 
             // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed), respecting `<data-mp>\keybinds.json`.
             if ui.screen == OverlayScreen::InWorld && !nui.game_paused {
+                if !tracker.ctrl_held
+                    && !tracker.shift_held
+                    && vk == hud_editor_vk
+                    && ui.toggle_hud_editor()
+                {
+                    tracker.swallow_keyup_vk = Some(vk);
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
                 if !tracker.ctrl_held && !tracker.shift_held && vk == notif_vk {
                     ui.toggle_notification_inbox();
                     tracker.swallow_keyup_vk = Some(vk);
