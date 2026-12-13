@@ -142,9 +142,14 @@ first match wins (`apps/americasm-installer/src/host.rs`).
    env_prefix = "LARP"             # prefix of the host's variables
    mods_dir = '{exe_dir}\mods'     # or a list; {root} {exe_dir} {localappdata}
    mod_file = "americasm.asi"      # or "americasm.dll", or both in a list
+   extra_env = ["MYFORK_OPTION=0"] # further KEY=VALUE variables set for the launch
    ```
 
-   Only `exe` is required. The defaults are larp's.
+   Only `exe` is required. The defaults are larp's. `extra_env` entries are set after the
+   standard variables; `AMERICASM_*` and `CTA_*` names, names that are not plain variable names
+   and values with control characters are ignored. The built-in VODKA profile uses it for
+   `LARP_MOUSE_RAW_THREAD=0`: VODKA reads the raw mouse on a message-only window thread by
+   default, and with the WebView2 UI of the mod the camera then stops following the mouse.
 2. **Built-in profiles** for larp, VODKA and OceanDrive. They are the same data as a profile
    file, kept in code only because they were verified against the sources.
 3. **Detection by content.** Every fork keeps the variable scheme of its ancestor:
