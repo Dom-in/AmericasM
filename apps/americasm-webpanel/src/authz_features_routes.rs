@@ -89,6 +89,7 @@ pub fn is_permanent_only_governance_route(method: &str, path: &str) -> bool {
             "POST",
             "/api/admins"
                 | "/api/admins/delete"
+                | "/api/console"
                 | "/api/approvals/policy"
                 | "/api/temp-permissions/grant"
                 | "/api/temp-permissions/revoke"
@@ -2423,10 +2424,14 @@ fn is_superadmin_only_perm(norm: &str) -> bool {
         "admin.approval_policy.modify",
         "ace",
         "ace.add",
+        "command.console",
+        "console",
     ];
     norm.starts_with("admin.accounts")
         || norm.starts_with("admin.approval_policy")
         || norm.starts_with("ace.")
+        || norm.starts_with("command.console")
+        || norm.starts_with("console.")
         || SUPERADMIN_SENTINELS
             .iter()
             .any(|sentinel| perm_pattern_matches(norm, sentinel))

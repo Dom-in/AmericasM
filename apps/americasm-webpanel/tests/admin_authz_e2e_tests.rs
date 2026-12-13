@@ -960,3 +960,154 @@ fn sec_high_05_06_07_08_and_low_03_webpanel_hardening_e2e() {
         );
     }
 }
+
+#[test]
+fn sec_authz_r2_01_and_02_webpanel_delegation_header_and_console_temp_block() {
+    let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let seen_bg = Arc::clone(&seen);
+
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (hdrs, _) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                    let mut parts = hdrs.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    seen_bg
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), hdrs.to_owned()));
+                    let (st, body) = match (method.as_str(), path.as_str()) {
+                        ("POST", "/v1/approvals/propose") => (
+                            202,
+                            r#"{"ok":true,"status":"pending_approval","proposal_id":"apr_1","proposal_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+                        ),
+                        ("POST", "/v1/approvals/approve") => (200, r#"{"ok":true}"#),
+                        ("GET", "/v1/approvals/policy") => (200, r#"{"enabled":false}"#),
+                        _ => (404, r#"{"error":"not found"}"#),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {st} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut cfg = WebPanelConfig::new(format!("http://{addr}"), "upstream-secret-token")
+        .with_delegation_token("shared-del-secret-2026");
+    cfg.bind = "127.0.0.1:0".to_owned();
+    cfg.admin_accounts = vec![
+        ("alice".to_owned(), AdminRole::Admin, "alice-secret-token-123456".to_owned()),
+        ("bob".to_owned(), AdminRole::Admin, "bob-secret-token-123456".to_owned()),
+        ("dana".to_owned(), AdminRole::Viewer, "dana-secret-token-123456".to_owned()),
+    ];
+    let mut panel = WebPanelServer::bind(cfg).unwrap();
+    panel.set_clock_override(Some(1_700_000_200));
+
+    let (_, hdr_a, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"alice","token":"alice-secret-token-123456"}"#,
+    );
+    let alice_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_a));
+
+    let (_, hdr_b, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"bob","token":"bob-secret-token-123456"}"#,
+    );
+    let bob_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_b));
+
+    let (_, hdr_d, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"dana","token":"dana-secret-token-123456"}"#,
+    );
+    let dana_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_d));
+
+    // SEC-AUTHZ-R2-01: Both Alice and Bob forward X-AmericasM-Delegation-Token & distinct X-AmericasM-Cred-Fp!
+    let (st, _, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/propose",
+        Some(&alice_cookie),
+        r#"{"action":"ban_permanent","target":"player:7","reason":"test"}"#,
+    );
+    assert_eq!(st, 202);
+    let (st, _, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/approve",
+        Some(&bob_cookie),
+        r#"{"proposal_id":"apr_1"}"#,
+    );
+    assert_eq!(st, 200);
+
+    // SEC-AUTHZ-R2-02: Permanent Admin MUST NOT grant temporary `command.console` or `console`,
+    // and `POST /api/console` MUST remain permanent-only Superadmin!
+    let (st, _, grant_err) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/temp-permissions/grant",
+        Some(&alice_cookie),
+        r#"{"grantee":"dana","kind":"perm","value":"command.console","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"escalate"}"#,
+    );
+    assert_eq!(st, 403, "SEC-AUTHZ-R2-02: Admin must not grant temp command.console: {grant_err}");
+
+    let (st, _, con_err) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/console",
+        Some(&dana_cookie),
+        r#"{"command":"status"}"#,
+    );
+    assert_eq!(st, 403, "SEC-AUTHZ-R2-02: non-Superadmin must never execute /api/console: {con_err}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = bg.join();
+
+    let calls = seen.lock().unwrap();
+    let prop_hdrs = &calls
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/v1/approvals/propose")
+        .unwrap()
+        .2;
+    let app_hdrs = &calls
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/v1/approvals/approve")
+        .unwrap()
+        .2;
+    assert!(prop_hdrs.contains("X-AmericasM-Delegation-Token: shared-del-secret-2026"));
+    assert!(app_hdrs.contains("X-AmericasM-Delegation-Token: shared-del-secret-2026"));
+    let fp_of = |h: &str| {
+        h.lines()
+            .find(|l| l.starts_with("X-AmericasM-Cred-Fp: "))
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(fp_of(prop_hdrs), fp_of(app_hdrs));
+}

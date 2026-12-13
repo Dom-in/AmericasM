@@ -14,6 +14,9 @@ This document describes the architecture, security invariants, configuration, HT
 - Dual control is **disabled by default** (`ApprovalPolicyConfig::default().enabled == false`).
 - Single-owner servers operate identically to prior AmericasM releases: `ApprovalManager::gate_action(...)` immediately returns `GateOutcome::ExecuteDirectly` with zero approval queue overhead and zero workflow friction.
 - Server owners opt in either via startup configuration (`server.toml` / `bootstrap_policy`) or at runtime (`POST /api/approvals/policy` as `superadmin`).
+- **Multi-Admin WebPanel Delegation Secret (`webpanel_delegation_token`):** Direct `AdminHttpServer` requests are pinned to `blake3(admin_api_token)` so a single token holder can never self-approve. When running `americasm-webpanel` with multiple distinct admin accounts and F18 enabled, configure the same random secret on both processes:
+  - Server (`server.toml` or `server.cfg`): `webpanel_delegation_token = "<secret>"` (or env `AMERICASM_WEBPANEL_DELEGATION_TOKEN` / `AMERICASM_WEBPANEL_DELEGATION_TOKEN_FILE`)
+  - WebPanel: `--delegation-token-file <path>` (or env `AMERICASM_WEBPANEL_DELEGATION_TOKEN` / `AMERICASM_WEBPANEL_DELEGATION_TOKEN_FILE`)
 - Once dual control is enabled and `modify_approval_policy` is protected, disabling or weakening the active policy cannot be performed unilaterally; it creates a `Pending` proposal requiring approval from a second distinct Superadmin.
 
 ### 2. Configurable Action Policy & Cross-Interface Consistency

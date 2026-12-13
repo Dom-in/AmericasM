@@ -2275,3 +2275,119 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
     );
     assert_eq!(st, 200, "SEC-HIGH-07: granular temp permission grant must authorize /v1/kick: {resp}");
 }
+
+#[test]
+fn sec_authz_r2_02_temp_permission_blocks_command_console_and_console_sentinels() {
+    let mut mgr = TempPermissionManager::new();
+    let admin = admin_granter("alice", &["command.console", "command.*", "console", "console.exec"]);
+    for forbidden_perm in ["command.console", "command.console.run", "console", "console.exec", "command.*"] {
+        let res = mgr.grant(
+            &admin,
+            TempGrantRequest {
+                grantee: "viewer_dave".to_owned(),
+                kind: TempGrantKind::Permission(forbidden_perm.to_owned()),
+                starts_at_unix_secs: 1_700_000_100,
+                ends_at_unix_secs: 1_700_000_700,
+                recurring_shift: None,
+                reason: "console delegation attempt".to_owned(),
+            },
+            1_700_000_000,
+        );
+        assert_eq!(
+            res,
+            Err(TempPermError::PrivilegeEscalationForbidden),
+            "SEC-AUTHZ-R2-02: permanent Admin must NEVER grant temporary '{forbidden_perm}'"
+        );
+    }
+}
+
+#[test]
+fn sec_authz_r2_01_server_config_parses_webpanel_delegation_token_and_enables_multi_admin_f18() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    use americasm_server::{AdminHttpServer, ServerConfig};
+
+    // 1. Parse from server.toml & server.cfg and confirm Debug redaction.
+    let toml_cfg = ServerConfig::parse_toml(
+        "[admin]\nadmin_api_token = \"api-tok-123\"\nwebpanel_delegation_token = \"del-secret-toml-999\"\n",
+    );
+    assert_eq!(
+        toml_cfg.webpanel_delegation_token.as_deref(),
+        Some("del-secret-toml-999")
+    );
+    let dbg_str = format!("{toml_cfg:?}");
+    assert!(
+        !dbg_str.contains("del-secret-toml-999"),
+        "Debug must redact webpanel_delegation_token: {dbg_str}"
+    );
+
+    let cfg_cfg = ServerConfig::parse_cfg(
+        "admin_api_token api-tok-123\nwebpanel_delegation_token del-secret-cfg-888\n",
+    );
+    assert_eq!(
+        cfg_cfg.webpanel_delegation_token.as_deref(),
+        Some("del-secret-cfg-888")
+    );
+
+    // 2. Enabling F18 without delegation token emits explicit operational warning.
+    let mut http = AdminHttpServer::bind("127.0.0.1:0", "api-tok-123").unwrap();
+    assert!(!http.has_webpanel_delegation());
+    http.set_clock_override(Some(1_700_000_000));
+    let host = http.local_addr().to_string();
+    let raw_enable = format!(
+        "POST /v1/approvals/policy HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer api-tok-123\r\nX-AmericasM-Actor: owner\r\nX-AmericasM-Permanent-Role: superadmin\r\nX-AmericasM-Actor-Role: superadmin\r\nContent-Type: application/json\r\nContent-Length: 38\r\n\r\n{{\"enabled\":true,\"reason\":\"enable f18\"}}"
+    );
+    let resp = String::from_utf8(http.dispatch_in_process(
+        raw_enable.as_bytes(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Instant::now(),
+        &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+    ))
+    .unwrap();
+    assert!(
+        resp.contains("webpanel_delegation_token not configured"),
+        "expected operational warning when F18 enabled without delegation token: {resp}"
+    );
+
+    // 3. Configure delegation token from parsed ServerConfig -> Alice proposes, Bob approves cleanly!
+    http.configure_webpanel_delegation(toml_cfg.webpanel_delegation_token.as_deref().unwrap());
+    assert!(http.has_webpanel_delegation());
+    let propose_body = r#"{"action":"ban_permanent","target":"player:7","reason":"cheat","params":{"player_id":"7"}}"#;
+    let raw_prop = format!(
+        "POST /v1/approvals/propose HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer api-tok-123\r\nX-AmericasM-Delegation-Token: del-secret-toml-999\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Cred-Fp: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{propose_body}",
+        propose_body.len()
+    );
+    let prop_resp = String::from_utf8(http.dispatch_in_process(
+        raw_prop.as_bytes(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Instant::now(),
+        &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+    ))
+    .unwrap();
+    assert!(prop_resp.starts_with("HTTP/1.1 202 "), "{prop_resp}");
+    let pid = prop_resp
+        .split(r#""proposal_id":""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let approve_body = format!(r#"{{"proposal_id":"{pid}","note":"lgtm"}}"#);
+    let raw_app = format!(
+        "POST /v1/approvals/approve HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer api-tok-123\r\nX-AmericasM-Delegation-Token: del-secret-toml-999\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Actor: bob\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Cred-Fp: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{approve_body}",
+        approve_body.len()
+    );
+    let app_resp = String::from_utf8(http.dispatch_in_process(
+        raw_app.as_bytes(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Instant::now(),
+        &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+    ))
+    .unwrap();
+    assert!(
+        app_resp.starts_with("HTTP/1.1 200 "),
+        "SEC-AUTHZ-R2-01: configured delegation token must permit distinct WebPanel admin approval: {app_resp}"
+    );
+}

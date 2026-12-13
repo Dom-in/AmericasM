@@ -1211,10 +1211,14 @@ fn is_superadmin_only_permission(norm_perm: &str) -> bool {
         "admin.approval_policy.modify",
         "ace",
         "ace.add",
+        "command.console",
+        "console",
     ];
     norm_perm.starts_with("admin.accounts")
         || norm_perm.starts_with("admin.approval_policy")
         || norm_perm.starts_with("ace.")
+        || norm_perm.starts_with("command.console")
+        || norm_perm.starts_with("console.")
         || SUPERADMIN_SENTINELS
             .iter()
             .any(|sentinel| ace_object_matches(norm_perm, sentinel))
