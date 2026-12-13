@@ -1709,12 +1709,34 @@ fn collect_files_recursive(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> i
     Ok(())
 }
 
+/// Returns `true` when `dir` contains a detected host runtime executable distinct from the
+/// title executable (`game_scarlett_master.exe`), e.g. OceanDrive's `victory.exe` sitting
+/// beside `game_scarlett_master.exe` in a single-folder Xbox host layout.
+pub(crate) fn has_separate_host_exe(dir: &Path) -> bool {
+    crate::host::detect_host(dir).is_some_and(|h| {
+        !h.exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::game_dir::GAME_EXE_FILENAME))
+    })
+}
+
 pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
-    if !dir.is_dir() {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|_| InstallerError::InvalidTargetDir(dir.to_path_buf()))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(InstallerError::UnsafePath(format!(
+            "refusing symlink or junction as target: {}",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
         return Err(InstallerError::InvalidTargetDir(dir.to_path_buf()));
     }
-    // SP isolation: the target must never be (or sit inside) the original game install
-    // (`game_scarlett_master.exe` / `Leonardo\game`) nor be the Singleplayer `data\` folder.
+    // SP isolation: the target must never be `Leonardo\game`, never be (or sit inside) a host's
+    // Singleplayer `data\` folder, never sit nested inside a game install, and never be a plain
+    // game install (`game_scarlett_master.exe`) without a separate host runtime executable.
+    // A single-folder host layout (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`)
+    // is permitted only at the host root itself, while SP `data\` remains strictly untouched.
     // Checked on both the given and the canonical path so junctions cannot bypass it.
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     for path in [dir, canon.as_path()] {
@@ -1729,14 +1751,31 @@ pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
                 _ => None,
             })
             .collect();
-        let in_game_install = segs
+        let in_leonardo_game = segs
             .windows(2)
-            .any(|w| w[0] == "leonardo" && w[1] == "game")
-            || path
-                .ancestors()
-                .filter(|a| !a.as_os_str().is_empty())
-                .any(|a| a.join("game_scarlett_master.exe").is_file());
-        if in_game_install || segs.last().is_some_and(|s| s == SP_DATA_SUBDIR) {
+            .any(|w| w[0] == "leonardo" && w[1] == "game");
+        let in_nested_game_install = path
+            .ancestors()
+            .skip(1)
+            .filter(|a| !a.as_os_str().is_empty())
+            .any(|a| a.join(crate::game_dir::GAME_EXE_FILENAME).is_file());
+        let plain_game_dir = path.join(crate::game_dir::GAME_EXE_FILENAME).is_file()
+            && !has_separate_host_exe(path);
+        let in_sp_data_dir = segs.last().is_some_and(|s| s == SP_DATA_SUBDIR)
+            || path.ancestors().any(|a| {
+                a.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.trim_end_matches(['.', ' '])
+                            .eq_ignore_ascii_case(SP_DATA_SUBDIR)
+                    })
+                    && a.parent().is_some_and(|parent| {
+                        parent.join("options.ini").is_file()
+                            || parent.join("controls.ini").is_file()
+                            || has_separate_host_exe(parent)
+                    })
+            });
+        if in_leonardo_game || in_nested_game_install || plain_game_dir || in_sp_data_dir {
             return Err(InstallerError::UnsafePath(format!(
                 "refusing Singleplayer game install or data\\ folder as target: {}",
                 dir.display()

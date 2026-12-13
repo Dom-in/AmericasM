@@ -245,3 +245,65 @@ fn an_unusable_game_folder_path_has_its_own_message_not_configure_cmd() {
     assert_eq!(fe.title, "That game folder can't be used");
     assert!(!fe.hint.contains("configure.cmd") && fe.hint.len() <= 140);
 }
+
+#[test]
+fn issue60_oceandrive_single_folder_installs_isolated_and_preserves_sp_blocks() {
+    let root = temp_dir("issue60_oceandrive");
+    let ocean = game(&root, "OceanDrive");
+    fs::write(ocean.join("victory.exe"), b"MZ").unwrap();
+    fs::create_dir_all(ocean.join("data")).unwrap();
+    fs::write(ocean.join("data").join("sp_save.bin"), b"sp-untouched").unwrap();
+    let rel = release(&root, "2.0.0");
+
+    // Full verified install into single-folder OceanDrive root succeeds and auto-writes game-dir.txt.
+    install(&rel, &ocean);
+    assert_eq!(
+        game_dir_line(&ocean),
+        Some(ocean.to_string_lossy().into_owned())
+    );
+    assert!(ocean.join("data-mp").is_dir());
+    assert!(americasm_installer::known_servers_path_for_target(&ocean).is_ok());
+    americasm_installer::write_launcher_config(
+        &ocean,
+        &americasm_installer::LauncherConfig::default(),
+    )
+    .expect("write_launcher_config into data-mp");
+
+    // Launch spec targets the same folder for game_scarlett_master.exe while isolating saves in data-mp\.
+    let spec = build_game_launch_spec(&ocean).expect("launch spec");
+    assert_eq!(spec.game_exe, ocean.join("game_scarlett_master.exe"));
+    assert_eq!(
+        spec.env["VICTORY_DATA_DIR"],
+        ocean.join("data-mp").to_string_lossy()
+    );
+    assert_eq!(
+        fs::read(ocean.join("data").join("sp_save.bin")).unwrap(),
+        b"sp-untouched"
+    );
+
+    // Plain game dir without host, nested dir, Leonardo\game, and SP data\ are STILL refused.
+    let plain_game = game(&root, "PlainXboxDump");
+    let nested = ocean.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    let leonardo = root.join("Leonardo").join("game");
+    fs::create_dir_all(&leonardo).unwrap();
+    fs::write(leonardo.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    fs::write(leonardo.join("victory.exe"), b"MZ").unwrap();
+
+    for forbidden in [plain_game, nested, leonardo, ocean.join("data")] {
+        let res = install_verified(&InstallRequest {
+            target_dir: forbidden.clone(),
+            asi_path: rel.asi.clone(),
+            sig_path: rel.sig.clone(),
+            expected_pubkey_hex: rel.pubkey.clone(),
+            expected_version: None,
+        });
+        assert!(
+            res.is_err(),
+            "forbidden target '{}' must be refused",
+            forbidden.display()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

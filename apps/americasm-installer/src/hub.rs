@@ -181,6 +181,7 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
                 if parent.join("options.ini").is_file()
                     || parent.join("controls.ini").is_file()
                     || parent.join("bin").join("larp.exe").is_file()
+                    || crate::has_separate_host_exe(&parent)
                 {
                     return Err(InstallerError::UnsafePath(format!(
                         "refusing write inside Singleplayer data\\ directory: {}",
@@ -191,16 +192,32 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
         }
     }
 
-    // Reject any write inside a directory containing `game_scarlett_master.exe`.
+    // Reject any write inside a directory containing `game_scarlett_master.exe`, EXCEPT inside an
+    // isolated multiplayer subdirectory (`data-mp\`, `AmericasM.app\`, `logs\`) directly under a
+    // single-folder host layout (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`).
     for ancestor in path.ancestors() {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
         if ancestor.join("game_scarlett_master.exe").is_file() {
-            return Err(InstallerError::UnsafePath(format!(
-                "refusing write inside read-only game directory: {}",
-                ancestor.display()
-            )));
+            let allowed_single_folder_mp = crate::has_separate_host_exe(ancestor)
+                && path.strip_prefix(ancestor).ok().is_some_and(|rel| {
+                    let mut comps = rel.components();
+                    let first_isolated = matches!(
+                        comps.next(),
+                        Some(Component::Normal(seg))
+                            if seg.eq_ignore_ascii_case(DATA_MP_SUBDIR)
+                                || seg.eq_ignore_ascii_case("americasm.app")
+                                || seg.eq_ignore_ascii_case("logs")
+                    );
+                    first_isolated && comps.next().is_some()
+                });
+            if !allowed_single_folder_mp {
+                return Err(InstallerError::UnsafePath(format!(
+                    "refusing write inside read-only game directory: {}",
+                    ancestor.display()
+                )));
+            }
         }
     }
 
@@ -829,6 +846,68 @@ mod tests {
         assert_eq!(loaded[0].name, "Local Dev");
         assert!(loaded[0].favorite);
         assert!(loaded[0].last_connected_unix > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue60_single_folder_host_allows_data_mp_writes_while_blocking_sp_and_plain_game() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_hub_issue60_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let ocean = tmp.join("OceanDrive");
+        std::fs::create_dir_all(ocean.join("data")).unwrap();
+        std::fs::write(ocean.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        std::fs::write(ocean.join("victory.exe"), b"MZ").unwrap();
+
+        // Isolated MP paths under a single-folder host root are allowed.
+        assert!(
+            guard_installer_mp_write_path(&ocean.join("data-mp").join("known_servers.json"))
+                .is_ok()
+        );
+        assert!(
+            guard_installer_mp_write_path(&ocean.join("logs").join("americasm-play.log")).is_ok()
+        );
+        assert!(known_servers_path_for_target(&ocean).is_ok());
+
+        // SP data\, nested data\...\data-mp\, and non-MP outputs inside the game folder stay hard-blocked.
+        assert!(guard_installer_mp_write_path(&ocean.join("data").join("save.dat")).is_err());
+        assert!(
+            guard_installer_mp_write_path(
+                &ocean
+                    .join("data")
+                    .join("sub")
+                    .join("data-mp")
+                    .join("known_servers.json")
+            )
+            .is_err()
+        );
+        assert!(guard_installer_safe_output_path(&ocean.join("crash-bundle.zip")).is_err());
+
+        // Plain game dir (no host) and Leonardo\game (even with host) remain hard-blocked.
+        let plain_game = tmp.join("PlainGame");
+        std::fs::create_dir_all(&plain_game).unwrap();
+        std::fs::write(plain_game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        assert!(
+            guard_installer_mp_write_path(&plain_game.join("data-mp").join("known_servers.json"))
+                .is_err()
+        );
+
+        let leonardo = tmp.join("Leonardo").join("game");
+        std::fs::create_dir_all(&leonardo).unwrap();
+        std::fs::write(leonardo.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        std::fs::write(leonardo.join("victory.exe"), b"MZ").unwrap();
+        assert!(
+            guard_installer_mp_write_path(&leonardo.join("data-mp").join("known_servers.json"))
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

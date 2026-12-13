@@ -7,10 +7,12 @@
 //! absolute path). [`discover_game_dir`] tries, first match wins:
 //!
 //! 1. a `game-dir.txt` that already names a game folder;
-//! 2. VODKA's launcher config (`paths.gameDir` in `launcher-config.json`): in the install
+//! 2. the install folder itself when it is a single-folder host layout holding
+//!    [`GAME_EXE_FILENAME`] (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`);
+//! 3. VODKA's launcher config (`paths.gameDir` in `launcher-config.json`): in the install
 //!    folder, beside the host program (portable), then `%APPDATA%\app.skuza.vodka\`. It is the
 //!    player's current choice, so it comes before the variables;
-//! 3. `LARP_GAME_DIR`, then `<host prefix>_GAME_DIR` when the prefix differs (VODKA only uses
+//! 4. `LARP_GAME_DIR`, then `<host prefix>_GAME_DIR` when the prefix differs (VODKA only uses
 //!    them to seed a first run).
 //!
 //! The file is only ever **created**: one that exists is left alone, valid or not. A file that
@@ -259,6 +261,11 @@ fn decode_json_string(s: &str) -> Option<String> {
 pub fn discover_game_dir(src: &GameDirSources<'_>) -> Option<PathBuf> {
     if let GameDirFile::Valid(dir) = inspect_game_dir_file(src.install_dir) {
         return Some(dir);
+    }
+    // Single-folder host layout (e.g. OceanDrive `victory.exe` beside `game_scarlett_master.exe`):
+    // auto-populate the game files folder from `install_dir` itself with zero extra prompt.
+    if src.install_dir.is_absolute() && is_game_dir(src.install_dir) {
+        return Some(src.install_dir.to_path_buf());
     }
     let accept = |dir: PathBuf| (dir.is_absolute() && is_game_dir(&dir)).then_some(dir);
     // VODKA's saved config is the player's current choice: it comes before the variable, which
@@ -1084,6 +1091,51 @@ mod tests {
             inspect_game_dir_file(&install),
             GameDirFile::Valid(game_b.clone())
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue60_single_folder_host_layout_discovers_install_dir_and_preserves_guards() {
+        let root = temp_dir("issue60_single_folder");
+
+        // 1. OceanDrive single-folder host layout: victory.exe beside game_scarlett_master.exe + data\.
+        let ocean = game(&root, "OceanDrive");
+        fs::write(ocean.join("victory.exe"), b"MZ").unwrap();
+        fs::create_dir_all(ocean.join("data")).unwrap();
+        fs::write(ocean.join("data").join("save.dat"), b"sp-save").unwrap();
+        fs::create_dir_all(ocean.join("data").join("sub")).unwrap();
+        fs::create_dir_all(ocean.join("nested")).unwrap();
+
+        assert!(crate::validate_target_dir(&ocean).is_ok());
+        assert_eq!(discover_game_dir_in_system(&ocean), Some(ocean.clone()));
+        assert_eq!(
+            heal_game_dir_file(&ocean, || panic!("must auto-discover single-folder game dir"))
+                .unwrap(),
+            GameDirHeal::Written(ocean.clone())
+        );
+        assert_eq!(
+            inspect_game_dir_file(&ocean),
+            GameDirFile::Valid(ocean.clone())
+        );
+        assert_eq!(fs::read(ocean.join("data").join("save.dat")).unwrap(), b"sp-save");
+
+        // 2. SP data\, nested subfolders inside data\, and nested subfolders inside a game dir are STILL refused.
+        assert!(crate::validate_target_dir(&ocean.join("data")).is_err());
+        assert!(crate::validate_target_dir(&ocean.join("data").join("sub")).is_err());
+        assert!(crate::validate_target_dir(&ocean.join("nested")).is_err());
+
+        // 3. Plain game directory without any host runtime is STILL refused.
+        let plain_game = game(&root, "PlainGame");
+        assert!(crate::validate_target_dir(&plain_game).is_err());
+        assert_eq!(discover_game_dir_in_system(&plain_game), None);
+
+        // 4. Leonardo\game is unconditionally refused even if a host exe is present.
+        let leonardo = root.join("Leonardo").join("game");
+        fs::create_dir_all(&leonardo).unwrap();
+        fs::write(leonardo.join(GAME_EXE_FILENAME), b"MZ").unwrap();
+        fs::write(leonardo.join("victory.exe"), b"MZ").unwrap();
+        assert!(crate::validate_target_dir(&leonardo).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
