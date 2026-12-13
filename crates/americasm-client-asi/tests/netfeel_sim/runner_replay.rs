@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 #[path = "../../src/runtime/state_send.rs"]
 mod state_send;
 
+#[path = "runner_replay/planner.rs"]
+mod planner;
+
 const CLEAN: Link = Link {
     name: "clean",
     one_way_ms: 0.,
@@ -234,6 +237,7 @@ struct Frame {
     wall: u64,
     source: u64,
     x: f32,
+    vx: f32,
     z: f32,
 }
 
@@ -280,6 +284,7 @@ fn view(tape: &Tape, fps: u64, poll_hz: u64, pause: bool) -> Vec<Frame> {
                 wall,
                 source: render.saturating_sub(tape.uplink_floor),
                 x: pose.pos[0],
+                vx: pose.vel[0],
                 z: pose.pos[2],
             });
         }
