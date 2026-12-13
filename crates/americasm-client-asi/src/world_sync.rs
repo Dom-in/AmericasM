@@ -1616,6 +1616,12 @@ impl RemoteAvatar {
 /// Where a remote ped sits: (vehicle net id, seat, engine vehicle pointer).
 type SeatTarget = (NetEntityId, i8, usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvatarDestination {
+    OnFoot,
+    Seat(SeatTarget),
+}
+
 /// The engine can briefly put us in a seat still held by another player.
 /// Keep that physical seat occupied for warp safety even as we yield control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3330,6 +3336,29 @@ impl StandaloneWorldSync {
     /// This step's verified seated bodies, for nametags and spatial audio only.
     pub(crate) fn rider_positions(&self) -> &HashMap<PlayerId, [f32; 3]> {
         &self.rider_positions
+    }
+
+    fn avatar_destination(
+        &self,
+        st: &PlayerState,
+        local_veh_net_id: NetEntityId,
+        local_veh_ptr: Option<usize>,
+    ) -> AvatarDestination {
+        if st.flags & player_flags::IN_VEHICLE == 0
+            || !st.veh_net_id.is_valid()
+            || !(0..=MAX_VEHICLE_SEAT_IDX).contains(&st.seat_idx)
+        {
+            return AvatarDestination::OnFoot;
+        }
+        let car = self.veh_ptr_for_net_id(st.veh_net_id).or_else(|| {
+            (local_veh_net_id == st.veh_net_id)
+                .then_some(local_veh_ptr)
+                .flatten()
+        });
+        match car {
+            Some(ptr) => AvatarDestination::Seat((st.veh_net_id, st.seat_idx, ptr)),
+            None => AvatarDestination::OnFoot,
+        }
     }
 
     /// Returns the live tracked vehicle pointer for a server `NetEntityId`, if spawned.
@@ -5165,21 +5194,10 @@ impl StandaloneWorldSync {
                 continue;
             }
 
-            // Look up target vehicle pointer for multi-passenger seat warping before borrowing avatar mutably.
-            let desired_seat = if (st.flags & player_flags::IN_VEHICLE) != 0
-                && st.veh_net_id.is_valid()
-                && (0..=MAX_VEHICLE_SEAT_IDX).contains(&st.seat_idx)
-            {
-                let vptr = self
-                    .veh_ptr_for_net_id(st.veh_net_id)
-                    .or_else(|| {
-                        (local_veh_net_id.is_valid() && local_veh_net_id == st.veh_net_id)
-                            .then_some(local_veh_ptr)
-                            .flatten()
-                    });
-                vptr.map(|ptr| (st.veh_net_id, st.seat_idx, ptr))
-            } else {
-                None
+            let destination = self.avatar_destination(st, local_veh_net_id, local_veh_ptr);
+            let desired_seat = match destination {
+                AvatarDestination::Seat(target) => Some(target),
+                AvatarDestination::OnFoot => None,
             };
 
             let Some(av) = self.avatars.get_mut(&pid) else {
@@ -13830,6 +13848,28 @@ mod layout_tests {
             face_at: None,
             downed: false,
         }
+    }
+
+    #[test]
+    fn rider_destination_uses_only_a_valid_seat_in_the_matching_local_car() {
+        let world = StandaloneWorldSync::new();
+        let car = NetEntityId(9);
+        let mut st = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: car,
+            seat_idx: 2,
+            ..Default::default()
+        };
+        let resolve = |st: &PlayerState| world.avatar_destination(st, car, Some(0x230000));
+        assert_eq!(resolve(&st), AvatarDestination::Seat((car, 2, 0x230000)));
+        st.seat_idx = 16;
+        assert_eq!(resolve(&st), AvatarDestination::OnFoot);
+        st.seat_idx = 0;
+        st.flags = 0;
+        assert_eq!(resolve(&st), AvatarDestination::OnFoot);
+        st.flags = player_flags::IN_VEHICLE;
+        st.veh_net_id = NetEntityId(0);
+        assert_eq!(resolve(&st), AvatarDestination::OnFoot);
     }
 
     #[test]
