@@ -5116,7 +5116,13 @@ impl StandaloneWorldSync {
             let engine_pos = read_entity_pos(av.ped_ptr).unwrap_or(av.last_pos);
             let was_jumping = av.height.is_jumping();
             let was_blocked = av.height.up_blocked(now);
-            let (final_z, height_action) = av.height.step(engine_pos[2], st.pos[2], st.vel[2], now);
+            let (final_z, height_action) = av.height.step_at_interval(
+                engine_pos[2],
+                st.pos[2],
+                st.vel[2],
+                now,
+                self.veh_timeline.interval_ms,
+            );
             let jump_z = av.height.visual_jump_z(final_z, now);
             let final_z = jump_z.unwrap_or(final_z);
             let z_snapped = height_action == PedHeightAction::Snap;
@@ -6675,6 +6681,23 @@ impl PedHeightFollow {
         net_vz: f32,
         now: Instant,
     ) -> (f32, PedHeightAction) {
+        self.step_at_interval(
+            engine_z,
+            net_z,
+            net_vz,
+            now,
+            americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS,
+        )
+    }
+
+    fn step_at_interval(
+        &mut self,
+        engine_z: f32,
+        net_z: f32,
+        net_vz: f32,
+        now: Instant,
+        interval_ms: u64,
+    ) -> (f32, PedHeightAction) {
         let (ground_z, snapped) = resolve_on_foot_ground_z(engine_z, net_z);
         if snapped {
             *self = Self::default();
@@ -6706,14 +6729,21 @@ impl PedHeightFollow {
                 // A single interpolated step can span several render frames.
                 // Require a full tick between the first and last rising segments,
                 // and a sustained jump pace rather than a curb followed by a ramp.
-                let tick = Duration::from_millis(americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS);
+                // Keep the 40 ms evidence window on faster servers and before
+                // receiving a clock. A slower server can stretch a single step.
+                let tick = Duration::from_millis(
+                    interval_ms.max(americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS),
+                );
                 let height = net_z - rise.origin_z;
                 // Near the apex the current segment can be slower than
                 // takeoff. Require deceleration after the compressed segment
                 // has passed, so a constant uphill pace cannot confirm it.
                 let slowing = now.saturating_duration_since(rise.first_rise) >= tick * 2
                     && rise.last_speed - speed > 0.1
-                    && height >= 3.0 * now.saturating_duration_since(rise.started).as_secs_f32();
+                    // A late first read omits the fastest part of takeoff.
+                    // An avatar already clear of local ground can still qualify.
+                    && (net_z - engine_z > PED_HEIGHT_OFF_M
+                        || height >= 3.0 * now.saturating_duration_since(rise.started).as_secs_f32());
                 rise.last_speed = speed;
                 let sustained = time.saturating_duration_since(rise.first_rise) >= tick
                     && (speed > PED_JUMP_UP_SPEED_MPS || slowing);
@@ -14398,6 +14428,153 @@ mod layout_tests {
             errors.is_empty(),
             "wrong launches or placements in 50 phases per case {errors:?}"
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HeightRoute {
+        Jump,
+        Step,
+        Ramp,
+    }
+
+    fn replay_height_cadences(route: HeightRoute) {
+        use americasm_proto::interp::RemotePlayer;
+        let start = Instant::now();
+        let mut errors = Vec::new();
+        // At the four jump rates 400 ms is the first takeoff update.
+        // Lose it and stream the rest. Also cover the allowed server
+        // rate extremes for terrain, where no takeoff should be inferred.
+        let rates: &[u64] = match route {
+            HeightRoute::Jump => &[20, 25, 30, 50],
+            _ => &[5, 20, 25, 30, 50, 120],
+        };
+        for &server_hz in rates {
+            let interval = 1000 / server_hz;
+            let buffer = (interval * 2).clamp(100, 200);
+            let mut max_error = 0.0_f32;
+            let mut max_landing = 0.0_f32;
+            let mut airborne = 0;
+            let mut delays = Vec::new();
+            let mut visible = Vec::new();
+            for fps in [20_u64, 25, 30, 50, 60, 120] {
+                let mut misses = 0;
+                for phase in (0..1000).step_by(20) {
+                    let mut peer = RemotePlayer::new(PlayerId(7), "runner", 9);
+                    peer.set_snapshot_interval_ms(interval);
+                    let mut h = PedHeightFollow::default();
+                    let mut packets = (0..2 * server_hz)
+                        .map(|tick| tick * 1000 / server_hz)
+                        .filter(|&t| t != 400 && (route == HeightRoute::Ramp || t == 0 || t > 400))
+                        .peekable();
+                    let mut launches = 0;
+                    let mut places = 0;
+                    let mut lifted = false;
+                    for frame in 0..fps * 3 / 2 {
+                        let ms = (frame * 1000 + phase) / fps;
+                        while let Some(t) = packets.next_if(|&t| t <= ms + buffer) {
+                            let s = t.saturating_sub(390) as f32 * 0.001;
+                            // Run across flat ground onto a ramp at 6 m/s.
+                            let (x, dz, vx) = match route {
+                                HeightRoute::Jump => (0., (4. * s - 5. * s * s).max(0.), 0.),
+                                HeightRoute::Step => (0., if s > 0. { 0.32 } else { 0. }, 0.),
+                                HeightRoute::Ramp => (t as f32 * 0.006, (2.2 * s).min(1.), 6.),
+                            };
+                            peer.push_snapshot_with_server_time(
+                                PlayerState {
+                                    player_id: PlayerId(7),
+                                    seq: t as u32 + 1,
+                                    ped_model: 9,
+                                    pos: [x, 20., 10. + dz],
+                                    vel: [vx, 0., 0.],
+                                    seat_idx: -1,
+                                    ..PlayerState::default()
+                                },
+                                t,
+                                t,
+                            );
+                        }
+                        let st = peer.sample_at_server_time(ms).unwrap();
+                        let now = start + Duration::from_millis(ms);
+                        let floor = match route {
+                            HeightRoute::Ramp => {
+                                10. + ((st.pos[0] / 6. - 0.39) * 2.2).clamp(0., 1.)
+                            }
+                            _ => 10.,
+                        };
+                        let (ground, action) =
+                            h.step_at_interval(floor, st.pos[2], st.vel[2], now, interval);
+                        let shown = h.visual_jump_z(ground, now).unwrap_or(ground);
+                        if h.jump.is_some_and(|j| j.started == now) {
+                            launches += 1;
+                            delays.push(ms.saturating_sub(390));
+                        }
+                        if shown > floor + PED_HEIGHT_WRITE_EPS_M {
+                            if !lifted {
+                                visible.push(ms.saturating_sub(390));
+                                lifted = true;
+                            }
+                            if route != HeightRoute::Jump {
+                                airborne += 1;
+                            }
+                        }
+                        places += usize::from(action != PedHeightAction::Ground);
+                        max_error = max_error.max((shown - st.pos[2]).abs());
+                        if ms >= 1200 {
+                            max_landing = max_landing.max((shown - floor).abs());
+                        }
+                    }
+                    misses += usize::from(
+                        launches != usize::from(route == HeightRoute::Jump) || places > 0,
+                    );
+                }
+                if misses > 0 {
+                    errors.push((server_hz, fps, misses));
+                }
+            }
+            delays.sort_unstable();
+            visible.sort_unstable();
+            println!(
+                "{route:?} {server_hz} Hz, 300 phases, launches {} delay p95/max {:?}/{:?} ms, lift {:?}/{:?} ms, false airborne frames {airborne}, max Z gap {max_error:.3} m, landing drift {max_landing:.3} m",
+                delays.len(),
+                delays.get(delays.len() * 95 / 100),
+                delays.last(),
+                visible.get(visible.len() * 95 / 100),
+                visible.last()
+            );
+            if route == HeightRoute::Jump {
+                assert_eq!(visible.len(), 300);
+                assert!(visible.last().is_some_and(|&ms| ms <= 250));
+                assert!(max_error <= 0.60);
+            }
+            assert_eq!(airborne, 0);
+            assert!(max_landing <= PED_HEIGHT_WRITE_EPS_M);
+        }
+        assert!(errors.is_empty(), "wrong launches or placements {errors:?}");
+    }
+
+    #[test]
+    fn remote_jump_without_a_clock_uses_the_default_evidence_window() {
+        let mut h = PedHeightFollow::default();
+        let start = Instant::now();
+        for (ms, dz) in [(0, 0.), (40, 0.16), (80, 0.32), (120, 0.46)] {
+            h.step_at_interval(10., 10. + dz, 0., start + Duration::from_millis(ms), 0);
+            assert_eq!(h.is_jumping(), ms == 120);
+        }
+    }
+
+    #[test]
+    fn lost_takeoff_at_configured_snapshot_rates() {
+        replay_height_cadences(HeightRoute::Jump);
+    }
+
+    #[test]
+    fn ground_to_ramp_at_configured_snapshot_rates() {
+        replay_height_cadences(HeightRoute::Ramp);
+    }
+
+    #[test]
+    fn level_step_at_configured_snapshot_rates() {
+        replay_height_cadences(HeightRoute::Step);
     }
 
     #[test]
