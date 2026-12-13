@@ -7016,8 +7016,9 @@ impl HubWindowState {
             if let Some(pending) = self.pending_alert_join.clone() {
                 let vm = JoinConfirmationViewModel::from_pending(&pending);
                 draw_flat_box(hdc, &status_rect, COL_BG_SURFACE, COL_ACCENT_BLUE);
-                let btn_h = self.s(26);
-                let btn_y = status_rect.top + (status_rect.bottom - status_rect.top - btn_h) / 2;
+                let avail_h = (status_rect.bottom - status_rect.top).max(0);
+                let btn_h = self.s(26).min((avail_h - self.s(2)).max(0)).max(avail_h.min(self.s(18))).min(avail_h);
+                let btn_y = status_rect.top + (avail_h - btn_h) / 2;
                 let gap = self.s(6);
                 let cancel_w =
                     button_width(hdc, &self.fonts, vm.cancel_label, BtnKind::Secondary, self.dpi);
@@ -7066,8 +7067,9 @@ impl HubWindowState {
                     AvailabilityAlertKind::SlotAvailable { .. } => COL_ACCENT_BLUE,
                 };
                 draw_flat_box(hdc, &status_rect, COL_BG_SURFACE, border);
-                let btn_h = self.s(26);
-                let btn_y = status_rect.top + (status_rect.bottom - status_rect.top - btn_h) / 2;
+                let avail_h = (status_rect.bottom - status_rect.top).max(0);
+                let btn_h = self.s(26).min((avail_h - self.s(2)).max(0)).max(avail_h.min(self.s(18))).min(avail_h);
+                let btn_y = status_rect.top + (avail_h - btn_h) / 2;
                 let gap = self.s(6);
                 let dismiss_w = button_width(
                     hdc,

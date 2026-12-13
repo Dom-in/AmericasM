@@ -505,6 +505,9 @@ pub fn filter_hub_servers(
                 || e.profile.to_ascii_lowercase().contains(&q)
                 || e.gamemode.to_lowercase().contains(&q)
                 || e.tags.iter().any(|tag| tag.to_lowercase().contains(&q))
+                || e.description
+                    .as_deref()
+                    .is_some_and(|desc| desc.to_lowercase().contains(&q))
         })
         .cloned()
         .collect();
