@@ -2644,24 +2644,24 @@ mod win_impl {
                     });
                     return S_OK;
                 }
-                if let Ok(req) = parse_inbound_web_message(origin_only, &raw) {
-                    if let Err(mpsc::TrySendError::Full(rejected)) = cb_tx.try_send(req) {
-                        // Explicitly resolve the JS callback on overload rather than silently hanging (U11).
-                        let reply = NuiHostCmd::CallbackReply {
-                            resource: rejected.resource,
-                            req_id: rejected.req_id,
-                            ok: false,
-                            payload_json: r#"{"error":"nui_callback_queue_overloaded"}"#.to_owned(),
-                        };
-                        if let Some(json) = encode_host_cmd_json(&reply) {
-                            TLS_STA.with(|cell| {
-                                if let Some(rt) = cell.borrow().as_ref()
-                                    && let Ok(rt) = rt.try_borrow()
-                                {
-                                    rt.post_json(&json);
-                                }
-                            });
-                        }
+                if let Ok(req) = parse_inbound_web_message(origin_only, &raw)
+                    && let Err(mpsc::TrySendError::Full(rejected)) = cb_tx.try_send(req)
+                {
+                    // Explicitly resolve the JS callback on overload rather than silently hanging (U11).
+                    let reply = NuiHostCmd::CallbackReply {
+                        resource: rejected.resource,
+                        req_id: rejected.req_id,
+                        ok: false,
+                        payload_json: r#"{"error":"nui_callback_queue_overloaded"}"#.to_owned(),
+                    };
+                    if let Some(json) = encode_host_cmd_json(&reply) {
+                        TLS_STA.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref()
+                                && let Ok(rt) = rt.try_borrow()
+                            {
+                                rt.post_json(&json);
+                            }
+                        });
                     }
                 }
                 S_OK

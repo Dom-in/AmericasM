@@ -3701,10 +3701,12 @@ impl<T> GpuSlotTracker<T> {
         self.unsignaled_submit
     }
 
+    #[cfg(test)]
     fn retired_len(&self) -> usize {
         self.retired.len()
     }
 
+    #[cfg(test)]
     fn skipped_busy_frames(&self) -> u64 {
         self.skipped_busy_frames
     }
@@ -4144,9 +4146,11 @@ mod u05_u07_tests {
 
     #[test]
     fn u07_passive_throttled_and_static_frames_avoid_cloning_hud_snapshot() {
-        let mut snap = InWorldHudSnapshot::default();
-        snap.fps = 60;
-        snap.server_name = "Leonida RP".to_owned();
+        let snap = InWorldHudSnapshot {
+            fps: 60,
+            server_name: "Leonida RP".to_owned(),
+            ..Default::default()
+        };
 
         // Throttled passive frame must skip before copying anything.
         assert!(select_render_hud(&snap, 60, None, true).is_none());
@@ -4163,9 +4167,11 @@ mod u05_u07_tests {
     #[test]
     fn u07_hud_snapshot_publish_survives_overlay_state_lock_contention() {
         let held = overlay_state_lock().lock().expect("overlay lock");
-        let mut snap = InWorldHudSnapshot::default();
-        snap.server_name = "u07-contention-test".to_owned();
-        snap.rtt_ms = 42;
+        let snap = InWorldHudSnapshot {
+            server_name: "u07-contention-test".to_owned(),
+            rtt_ms: 42,
+            ..Default::default()
+        };
         update_hud_snapshot(snap);
         let published = super::latest_hud_snapshot();
         drop(held);
