@@ -21,6 +21,17 @@ Copy `target\release\americasm.dll` into the host's plugin directory as `america
 
 When none of those are present, `DllMain` returns without spawning background threads, touching host memory, or opening sockets.
 
+### Pause menu switches (multiplayer)
+
+Environment variables read once when `americasm.asi` attaches:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AMERICASM_PAUSE_TRIM=0` | on | Keeps the game's full pause menu. By default it shows only Map and Settings: Game, Store, Help and Photo Studio, and the Photo Studio button prompt, are left out. Needs `vtable_ui_panel`, `vtable_ui_holder_part` and `vtable_ui_input_prompt`; the log line `pause_trim` says whether it is installed. |
+| `AMERICASM_SETTINGS_TABS=0` | on | Leaves our tabs (Key Binds, Voice, resources' tabs) out of the game's Settings screen. |
+| `AMERICASM_PAUSE_MOUSE=0` | on | Turns off the mouse on the pause menu's entry list. |
+| `AMERICASM_PAUSE_MOUSE_ROWS=n` | 2 when trimmed, else 6 | How many entries the pause menu mouse maps (1 to 16). |
+
 ### Runtime signature profile (`americasm-signatures.toml`)
 
 The root [americasm-signatures.toml](../americasm-signatures.toml) lists 56 masked x86-64 AOB patterns using generic symbol names and `??` wildcards for rel32/disp32 operands. `americasm-aob::SignatureProfile::from_toml_file` parses the profile and validates every pattern before scanning.
