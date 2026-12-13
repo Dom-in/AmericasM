@@ -1591,7 +1591,9 @@ impl LocalSeat {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SeatTry {
     target: SeatTarget,
-    /// Refused attempts so far.
+    /// An engine job has been dispatched for this target.
+    sent: bool,
+    /// Unconfirmed attempts so far.
     tries: u16,
     first_at: Instant,
     next_at: Instant,
@@ -1601,6 +1603,7 @@ impl SeatTry {
     fn new(target: SeatTarget, now: Instant) -> Self {
         Self {
             target,
+            sent: false,
             tries: 0,
             first_at: now,
             next_at: now,
@@ -1631,23 +1634,60 @@ impl SeatTry {
         }
     }
 
+    /// Recheck a pending seat change without reissuing the same job.
+    /// Only attempt a transfer into a known free slot.
+    fn should_place(
+        &self,
+        before: PedSeatState,
+        driver: Option<i8>,
+        seats: Option<&[u32; VEH_SEAT_COUNT]>,
+        handle: u32,
+    ) -> bool {
+        let (_, seat, car) = self.target;
+        let inside = matches!(before, PedSeatState::InVehicle { veh, .. } if veh == car);
+        if before == PedSeatState::Unknown || (inside && self.sent) {
+            return false;
+        }
+        let Some(driver) = driver else {
+            // The first entry teaches us the layout. Never infer the
+            // driver's slot from a failed transfer inside an unfamiliar car.
+            return !inside;
+        };
+        let Some(entries) = seats else {
+            return false;
+        };
+        if inside && seat_of_handle(entries, handle).is_none() {
+            return false;
+        }
+        occupied_for_yield(entries, Some(driver)).get(usize::from(seat.unsigned_abs()))
+            == Some(&false)
+    }
+
     /// Interpret a completed seat request using the observed slot and the
     /// vehicle component. A dispatched request can be refused by the game.
     fn confirmed(
-        &self,
+        &mut self,
         after: PedSeatState,
-        warped: bool,
+        dispatched: bool,
         slot: Option<i8>,
         driver: &mut Option<i8>,
     ) -> bool {
+        self.sent |= dispatched;
         let (_, seat, car) = self.target;
         if !matches!(after, PedSeatState::InVehicle { veh, .. } if veh == car) {
             return false;
         }
-        if seat == 0 && warped && slot.is_some() {
-            *driver = slot;
+        let Some(slot) = slot else {
+            return false;
+        };
+        if let Some(known) = *driver {
+            return observed_seat_number(slot, known) == seat;
         }
-        true
+        if seat == 0 && self.sent {
+            *driver = Some(slot);
+            return true;
+        }
+        false
     }
 
     /// Records a refused attempt and schedules the next one.
@@ -5033,13 +5073,27 @@ impl StandaloneWorldSync {
                 av.height = PedHeightFollow::default();
                 let (veh_nid, seat_idx, veh_ptr) = target;
                 if av.seated_veh == Some(target) {
-                    // The engine can put the ped out on its own: check about once a second and
-                    // warp it back.
+                    // The engine can move a rider to another seat without
+                    // changing cars. Keep a missing read distinct from a known move.
                     if (self.tick_counter.wrapping_add(u64::from(pid.raw()))).is_multiple_of(60) {
                         let now_state = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
-                        let still = matches!(now_state, PedSeatState::InVehicle { veh, .. }
+                        let in_car = matches!(now_state, PedSeatState::InVehicle { veh, .. }
                             if veh == veh_ptr);
-                        if !still && now_state != PedSeatState::Unknown {
+                        let changed_seat = in_car
+                            && self
+                                .vehicles
+                                .get(&veh_nid)
+                                .filter(|rv| rv.veh_ptr == veh_ptr)
+                                .and_then(|rv| rv.driver_entry)
+                                .is_some_and(|driver| {
+                                    // The target car was validated when resolving desired_seat.
+                                    unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }
+                                        .and_then(|entries| seat_of_handle(&entries, av.handle))
+                                        .is_some_and(|slot| {
+                                            observed_seat_number(slot, driver) != seat_idx
+                                        })
+                                });
+                        if changed_seat || (!in_car && now_state != PedSeatState::Unknown) {
                             av.seated_veh = None;
                             crate::diag_log::log(
                                 "remote_ped_seat_lost",
@@ -5048,6 +5102,7 @@ impl StandaloneWorldSync {
                         }
                     }
                 } else {
+                    av.seated_veh = None;
                     let mut t = match av.seat_try {
                         Some(t) if t.target == target => t,
                         _ => SeatTry::new(target, now),
@@ -5055,7 +5110,18 @@ impl StandaloneWorldSync {
                     if self.seat_fence.seat_try_due(&t, now) {
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
                         let blocked = t.blocked(before, local_seat, &self.vehicles);
+                        let mut driver = self
+                            .vehicles
+                            .get(&veh_nid)
+                            .filter(|rv| rv.veh_ptr == veh_ptr)
+                            .and_then(|rv| rv.driver_entry);
+                        let entries = if !blocked && (driver.is_some() || t.sent) {
+                            unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }
+                        } else {
+                            None
+                        };
                         let warped = !blocked
+                            && t.should_place(before, driver, entries.as_ref(), av.handle)
                             && unsafe {
                                 engine_warp_ped_into_vehicle_seat(
                                     base, cv, av.ped_ptr, veh_ptr, seat_idx,
@@ -5067,25 +5133,39 @@ impl StandaloneWorldSync {
                                 .record(av.ped_ptr, veh_ptr, self.tick_counter, now);
                         }
                         let after = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
-                        let mut driver = self.vehicles.get_mut(&veh_nid).filter(|rv| {
-                            rv.veh_ptr == veh_ptr
-                                && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
-                        });
-                        let slot = if seat_idx == 0
-                            && warped
-                            && driver.is_some()
+                        // Engine jobs can update the occupant table a frame late.
+                        // Re-read after a command, otherwise reuse this frame's sample.
+                        let slot = if !blocked
                             && matches!(after, PedSeatState::InVehicle { veh, .. } if veh == veh_ptr)
                         {
-                            unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }
-                                .and_then(|seats| seat_of_handle(&seats, av.handle))
+                            if warped {
+                                self.vehicles
+                                    .get(&veh_nid)
+                                    .filter(|rv| {
+                                        rv.veh_ptr == veh_ptr
+                                            && is_valid_vehicle_entity(
+                                                veh_ptr, rv.handle, rv.vtable,
+                                            )
+                                    })
+                                    .and_then(|_| unsafe {
+                                        read_vehicle_seat_occupants(base, cv, veh_ptr)
+                                    })
+                            } else {
+                                entries
+                            }
+                            .and_then(|seats| seat_of_handle(&seats, av.handle))
                         } else {
                             None
                         };
-                        let mut untracked = None;
-                        let entry = driver
-                            .as_mut()
-                            .map_or(&mut untracked, |rv| &mut rv.driver_entry);
-                        let seated = !blocked && t.confirmed(after, warped, slot, entry);
+                        let seated = !blocked && t.confirmed(after, warped, slot, &mut driver);
+                        if seated
+                            && seat_idx == 0
+                            && let Some(rv) = self.vehicles.get_mut(&veh_nid)
+                            && rv.veh_ptr == veh_ptr
+                            && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
+                        {
+                            rv.driver_entry = driver;
+                        }
                         let attempt = t.tries.saturating_add(1);
                         if seated || should_log_seat_attempt(attempt) {
                             crate::diag_log::log(
@@ -12987,10 +13067,89 @@ mod layout_tests {
     }
 
     #[test]
+    fn known_driver_slot_stays_protected_while_a_seat_job_is_pending() {
+        let car = 0x100000;
+        let ped = 0x0086_0000;
+        let other = 0x0106_0048;
+        let inside = PedSeatState::InVehicle {
+            veh: car,
+            comp: 0x200000,
+        };
+        let request = SeatTry::new((NetEntityId(3), 0, car), Instant::now());
+        for slot in [0, 2] {
+            let mut entries = [HANDLE_INDEX_MASK; VEH_SEAT_COUNT];
+            entries[slot + 1] = seat_entry_of_handle(ped);
+            let driver = Some(i8::try_from(slot).unwrap());
+            assert!(!request.should_place(inside, None, Some(&entries), ped));
+            assert!(!request.should_place(inside, driver, None, ped));
+            assert!(request.should_place(inside, driver, Some(&entries), ped));
+            let mut waiting = request;
+            waiting.sent = true;
+            assert!(!waiting.should_place(inside, driver, Some(&entries), ped));
+            entries[slot] = seat_entry_of_handle(other);
+            assert!(!request.should_place(inside, driver, Some(&entries), ped));
+            assert!(!request.should_place(PedSeatState::OnFoot, driver, Some(&entries), ped));
+            entries[slot] = HANDLE_INDEX_MASK;
+            entries[slot + 1] = HANDLE_INDEX_MASK;
+            assert!(!request.should_place(inside, driver, Some(&entries), ped));
+            assert!(waiting.should_place(PedSeatState::OnFoot, driver, Some(&entries), ped));
+        }
+    }
+
+    #[test]
+    fn refused_transfer_cannot_relabel_the_driver_slot() {
+        let car = 0x100000;
+        let seated = PedSeatState::InVehicle {
+            veh: car,
+            comp: 0x200000,
+        };
+        let mut request = SeatTry::new((NetEntityId(3), 0, car), Instant::now());
+        for slot in [0, 2] {
+            let mut observed = Some(slot);
+            // The game accepted the call but left the ped in passenger seat 1.
+            assert!(!request.confirmed(seated, true, Some(slot + 1), &mut observed));
+            assert_eq!(observed, Some(slot));
+            assert!(request.confirmed(seated, false, Some(slot), &mut observed));
+        }
+    }
+
+    #[test]
+    fn passenger_confirmation_needs_the_requested_slot_in_the_driver_layout() {
+        let car = 0x100000;
+        let seated = PedSeatState::InVehicle {
+            veh: car,
+            comp: 0x200000,
+        };
+        let mut request = SeatTry::new((NetEntityId(3), 1, car), Instant::now());
+        for slot in [0, 2] {
+            let mut observed = Some(slot);
+            assert!(!request.confirmed(seated, true, Some(slot), &mut observed));
+            assert!(!request.confirmed(seated, false, None, &mut observed));
+            assert!(request.confirmed(seated, false, Some(slot + 1), &mut observed));
+            assert_eq!(observed, Some(slot));
+        }
+    }
+
+    #[test]
+    fn missing_handle_cannot_establish_a_driver_slot() {
+        let car = 0x100000;
+        let seated = PedSeatState::InVehicle {
+            veh: car,
+            comp: 0x200000,
+        };
+        let mut request = SeatTry::new((NetEntityId(3), 0, car), Instant::now());
+        let mut observed = None;
+        assert!(!request.confirmed(seated, true, None, &mut observed));
+        assert_eq!(observed, None);
+        assert!(request.confirmed(seated, false, Some(2), &mut observed));
+        assert_eq!(observed, Some(2));
+    }
+
+    #[test]
     fn only_a_driver_warp_in_the_target_car_can_teach_the_driver_slot() {
         let car = 0x100000;
         let target = (NetEntityId(3), 0, car);
-        let pending = SeatTry::new(target, Instant::now());
+        let mut pending = SeatTry::new(target, Instant::now());
         let in_car = |veh| PedSeatState::InVehicle {
             veh,
             comp: 0x200000,
@@ -13002,7 +13161,7 @@ mod layout_tests {
         assert_eq!(driver, None);
         assert!(pending.confirmed(in_car(car), true, Some(2), &mut driver));
         assert_eq!(driver, Some(2));
-        let rider = SeatTry::new((target.0, 1, car), pending.first_at);
+        let mut rider = SeatTry::new((target.0, 1, car), pending.first_at);
         assert!(rider.confirmed(in_car(car), true, Some(3), &mut driver));
         assert_eq!(driver, Some(2));
     }
