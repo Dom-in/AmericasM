@@ -601,6 +601,29 @@ impl LiveAudioEngine {
         }
     }
 
+    /// Discard audio owned by the departed peer. A world change keeps the same
+    /// identity and can still carry radio, but never the old proximity stream.
+    pub fn remove_speaker(&mut self, player_id: PlayerId, routing_change: bool) {
+        self.spatial_mixer.remove_player(player_id);
+        if routing_change {
+            if let Some(st) = self.speakers.get_mut(&player_id) {
+                st.jitter.retain_radio();
+                if let Some(first) = st.jitter.peek_front() {
+                    if st.last_radio_freq == 0 {
+                        st.last_codec_id = first.codec_id;
+                        st.last_range = first.range;
+                        st.last_radio_freq = first.radio_freq;
+                    }
+                    return;
+                }
+            }
+        } else {
+            self.muted_speakers.remove(&player_id);
+            self.spatial_mixer.clear_player_override(player_id);
+        }
+        self.speakers.remove(&player_id);
+    }
+
     /// Resets transient speaker buffers and clears rings cleanly on disconnect.
     pub fn reset(&mut self) {
         for &pid in self.speakers.keys() {
@@ -620,6 +643,32 @@ impl LiveAudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_departure_preserves_primed_radio_and_received_frame_count() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        let pid = PlayerId(2);
+        let frames = (1..=3).map(|seq| VoiceFrame {
+            speaker_id: pid,
+            seq,
+            codec_id: CODEC_PCM16,
+            sample_rate: VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 42,
+            data: vec![1; 640],
+        });
+        engine.ingest_rx_frames(frames, now);
+        assert!(engine.step_rx_mix(listener, &HashMap::new(), now));
+        engine.remove_speaker(pid, true);
+        assert_eq!(engine.status().rx_frames, 3);
+        assert!(engine.step_rx_mix(listener, &HashMap::new(), now));
+        engine.remove_speaker(pid, false);
+        assert!(!engine.step_rx_mix(listener, &HashMap::new(), now));
+    }
 
     #[test]
     fn speaker_map_bounded_to_max_concurrent_speakers() {

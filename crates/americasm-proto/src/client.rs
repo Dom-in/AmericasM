@@ -358,6 +358,18 @@ pub enum ClientEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerDeparture {
+    RoutingBucket,
+    Disconnected,
+}
+
+impl PeerDeparture {
+    fn allows_voice(self, frame: &VoiceFrame) -> bool {
+        self == Self::RoutingBucket && frame.radio_freq != 0
+    }
+}
+
 /// Life and placement changes on the ordered Events lane.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LifeEvent {
@@ -502,7 +514,7 @@ pub struct ClientTransport {
     handshake: HandshakeState,
     reliable: ReliableChannel,
     remote_players: BTreeMap<PlayerId, RemotePlayer>,
-    recently_left: BTreeMap<PlayerId, u32>,
+    recently_left: BTreeMap<PlayerId, PeerDeparture>,
     state_bags: StateBagStore,
     pending_bag_deltas: Vec<StateBagDelta>,
     vehicles: BTreeMap<NetEntityId, VehicleState>,
@@ -2257,7 +2269,13 @@ impl ClientTransport {
                 if self.status != ConnectionStatus::Connected {
                     return;
                 }
-                if Some(frame.speaker_id) != self.local_player_id && frame.speaker_id.is_valid() {
+                if Some(frame.speaker_id) != self.local_player_id
+                    && frame.speaker_id.is_valid()
+                    && self
+                        .recently_left
+                        .get(&frame.speaker_id)
+                        .is_none_or(|left| left.allows_voice(&frame))
+                {
                     push_bounded_vec(
                         &mut self.pending_voice_frames,
                         frame,
@@ -2383,9 +2401,18 @@ impl ClientTransport {
                 self.remote_players.remove(&player_id);
                 // A routing-bucket hop is not a disconnect: the server never replays player bags
                 // on return, so keep appearance/health/downed instead of wiping them.
-                if reason != "routing_bucket" {
+                let departure = if reason == "routing_bucket" {
+                    PeerDeparture::RoutingBucket
+                } else {
                     self.state_bags.remove_player(player_id);
-                }
+                    PeerDeparture::Disconnected
+                };
+                // A rejoin can arrive before the next game tick drains either queue.
+                self.pending_world_events.retain(|ev| {
+                    !matches!(ev, WorldSyncEvent::AnimSync(anim) if anim.player_id == player_id)
+                });
+                self.pending_voice_frames
+                    .retain(|frame| frame.speaker_id != player_id || departure.allows_voice(frame));
                 for veh in self.vehicles.values_mut() {
                     veh.seat_occupants.retain(|&(_, pid)| pid != player_id);
                     if veh.owner == player_id {
@@ -2397,8 +2424,7 @@ impl ClientTransport {
                 {
                     self.recently_left.remove(&oldest);
                 }
-                self.recently_left
-                    .insert(player_id, self.last_rx_snapshot_tick);
+                self.recently_left.insert(player_id, departure);
                 events.push(ClientEvent::PlayerLeft { player_id, reason });
             }
             ReliableMsg::Disconnect { reason } => {
@@ -3077,6 +3103,115 @@ mod tests {
         assert_eq!(seen, vec![(PlayerId(2), 1., 5_040)]);
         assert_eq!(client.take_interp_stats().samples, 1);
         assert_eq!(client.take_interp_stats().samples, 0);
+    }
+
+    #[test]
+    fn peer_departure_preserves_only_cross_bucket_radio_and_the_new_occupant() {
+        for reason in ["quit", "routing_bucket"] {
+            let mut client = connected_client_with_peers(&[2, 3]);
+            let now = Instant::now();
+            let mut events = Vec::new();
+            let mut sender = ReliableChannel::new();
+            let mut packet = |id, seq, radio_freq| {
+                sender.build_unreliable(UnreliableMsg::VoiceFrame(VoiceFrame {
+                    speaker_id: PlayerId(id),
+                    seq,
+                    codec_id: 2,
+                    sample_rate: 16_000,
+                    channels: 1,
+                    range: crate::VoiceRange::Normal,
+                    radio_freq,
+                    data: vec![1; 16],
+                }))
+            };
+            client.handle_packet(packet(2, 1, 0), now, 101, &mut events);
+            client.handle_packet(packet(3, 5, 0), now, 102, &mut events);
+            client.handle_packet(packet(2, 2, 42), now, 103, &mut events);
+            client.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: PlayerId(2),
+                    reason: reason.into(),
+                },
+                now,
+                104,
+                &mut events,
+            );
+            client.handle_packet(packet(2, 3, 0), now, 105, &mut events);
+            client.handle_packet(packet(2, 4, 42), now, 106, &mut events);
+            client.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id: PlayerId(2),
+                        nickname: "Back".into(),
+                        ped_model: 0x1234,
+                    },
+                },
+                now,
+                107,
+                &mut events,
+            );
+            client.handle_packet(packet(2, 6, 0), now, 108, &mut events);
+            let accepted: Vec<_> = client.drain_voice_frames().iter().map(|f| f.seq).collect();
+            let expected = if reason == "routing_bucket" {
+                vec![5, 2, 4, 6]
+            } else {
+                vec![5, 6]
+            };
+            assert_eq!(accepted, expected, "{reason}");
+        }
+    }
+
+    #[test]
+    fn peer_departure_drops_an_emote_queued_before_slot_reuse() {
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let emote = |id, clip_hash| {
+            ReliableMsg::AnimSync(AnimSync {
+                player_id: PlayerId(id),
+                dict_hash: 3,
+                clip_hash,
+                phase: 0.,
+                speed: 1.,
+                flags: 0,
+            })
+        };
+        client.handle_reliable(emote(2, 10), now, 100, &mut events);
+        client.handle_reliable(emote(3, 11), now, 101, &mut events);
+        client.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "routing_bucket".into(),
+            },
+            now,
+            102,
+            &mut events,
+        );
+        client.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Back".into(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+            103,
+            &mut events,
+        );
+        client.handle_reliable(emote(2, 12), now, 104, &mut events);
+        let clips: Vec<_> = client
+            .drain_world_events()
+            .into_iter()
+            .filter_map(|ev| {
+                if let WorldSyncEvent::AnimSync(anim) = ev {
+                    Some(anim.clip_hash)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(clips, [11, 12]);
     }
 
     #[test]

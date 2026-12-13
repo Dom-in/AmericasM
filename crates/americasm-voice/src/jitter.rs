@@ -74,6 +74,30 @@ impl JitterBuffer {
         }
     }
 
+    /// Keep a radio-only stream primed across world changes. Mixed queues must
+    /// start at the first remaining radio frame, never conceal old proximity gaps.
+    pub(crate) fn retain_radio(&mut self) {
+        if self
+            .slots
+            .iter()
+            .chain(&self.restart_cand)
+            .flatten()
+            .all(|f| f.radio_freq != 0)
+        {
+            return;
+        }
+        let mut old = std::mem::replace(self, Self::new(self.target_frames));
+        old.slots.rotate_left(old.head);
+        for frame in old
+            .slots
+            .into_iter()
+            .flatten()
+            .filter(|f| f.radio_freq != 0)
+        {
+            self.insert_in_window(frame);
+        }
+    }
+
     pub fn buffered_frames(&self) -> usize {
         self.len
     }

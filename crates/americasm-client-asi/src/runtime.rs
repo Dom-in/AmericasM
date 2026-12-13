@@ -4306,13 +4306,8 @@ fn flush_pending_console_commands(rt: &mut AsiRuntime) {
     }
 }
 
-/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
-/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
-/// entity mutations occur here).
-pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
-    crate::boot_guard::apply_deferred_marks();
-    let (poll_out, life_events) = rt.transport.poll_with_life_events();
-    for ev in poll_out.events {
+fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
+    for ev in events {
         match ev {
             ClientEvent::Connected {
                 local_player_id,
@@ -4374,6 +4369,12 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 if rt.config.switches.server_controls_time_weather {
                     let env = rt.transport.world_env().clone();
                     rt.world_sync.queue_env_state(env);
+                }
+            }
+            ClientEvent::PlayerLeft { player_id, reason } => {
+                rt.active_speakers.remove(&player_id);
+                if let Some(voice) = &mut rt.voice {
+                    voice.remove_speaker(player_id, reason == "routing_bucket");
                 }
             }
             ClientEvent::Chat {
@@ -4509,6 +4510,15 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             _ => {}
         }
     }
+}
+
+/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
+/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
+/// entity mutations occur here).
+pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
+    crate::boot_guard::apply_deferred_marks();
+    let (poll_out, life_events) = rt.transport.poll_with_life_events();
+    handle_client_events(rt, poll_out.events);
     // Reflect live handshake Authenticating & Syncing Resources (X/Y) progress on loading screen.
     if rt.transport.status() == ConnectionStatus::Connecting && rt.transport.is_authenticating() {
         crate::overlay_d3d12::notify_loading_stage(LoadingStage::Authenticating);
@@ -9528,6 +9538,109 @@ mod tests {
             ped_model: 3,
         });
         rt
+    }
+
+    #[test]
+    fn peer_departure_releases_volume_and_mute_only_on_real_disconnect() {
+        let mut rt = AsiRuntime::new();
+        let pid = PlayerId(2);
+        let other = PlayerId(3);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_player_volume(pid, 0.3);
+        engine.set_player_muted(pid, true);
+        engine.set_player_volume(other, 0.5);
+        rt.voice = Some(engine);
+        let leave = |reason: &str| ClientEvent::PlayerLeft {
+            player_id: pid,
+            reason: reason.into(),
+        };
+        handle_client_events(&mut rt, vec![leave("routing_bucket")]);
+        assert_eq!(rt.voice.as_ref().unwrap().player_effective_gain(pid), 0.);
+        handle_client_events(&mut rt, vec![leave("quit")]);
+        let voice = rt.voice.as_mut().unwrap();
+        assert_eq!(voice.player_effective_gain(other), 0.5);
+        assert_eq!(voice.player_effective_gain(pid), 1.);
+        assert!(voice.toggle_player_mute(pid));
+    }
+
+    #[test]
+    fn peer_departure_preserves_authorized_radio_without_playing_queued_proximity() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        let pid = PlayerId(2);
+        let mut voice = LiveAudioEngine::headless();
+        voice.set_radio_freq(42);
+        voice.ingest_rx_frames(
+            (1..=4).map(|seq| americasm_proto::VoiceFrame {
+                speaker_id: pid,
+                seq,
+                codec_id: americasm_voice::CODEC_PCM16,
+                sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: if seq == 1 { 0 } else { 42 },
+                data: vec![1; 640],
+            }),
+            now,
+        );
+        rt.voice = Some(voice);
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::PlayerLeft {
+                player_id: pid,
+                reason: "routing_bucket".into(),
+            }],
+        );
+        let voice = rt.voice.as_mut().unwrap();
+        let listener = americasm_voice::ListenerPose::from_pos_heading([0.; 3], 0.);
+        let distant = [(pid, [1000.; 3])].into();
+        assert!(
+            voice.step_rx_mix(listener, &distant, now),
+            "first playout must be radio"
+        );
+    }
+
+    #[test]
+    fn peer_departure_clears_the_speaking_face_and_proximity_audio_before_rejoin() {
+        let now = Instant::now();
+        for reason in ["quit", "routing_bucket"] {
+            let mut rt = AsiRuntime::new();
+            let pid = PlayerId(2);
+            let other = PlayerId(3);
+            rt.active_speakers.insert(pid, now);
+            rt.active_speakers.insert(other, now);
+            let mut engine = LiveAudioEngine::headless();
+            engine.ingest_rx_frames(
+                (1..=3).map(|seq| americasm_proto::VoiceFrame {
+                    speaker_id: pid,
+                    seq,
+                    codec_id: americasm_voice::CODEC_PCM16,
+                    sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+                    channels: 1,
+                    range: VoiceRange::Normal,
+                    radio_freq: 0,
+                    data: vec![1; 640],
+                }),
+                now,
+            );
+            rt.voice = Some(engine);
+            handle_client_events(
+                &mut rt,
+                vec![ClientEvent::PlayerLeft {
+                    player_id: pid,
+                    reason: reason.into(),
+                }],
+            );
+            let voice = rt.voice.as_mut().unwrap();
+            let listener = americasm_voice::ListenerPose::from_pos_heading([0.; 3], 0.);
+            assert!(
+                !voice.step_rx_mix(listener, &HashMap::new(), now),
+                "{reason}"
+            );
+            assert_eq!(voice.status().active_speakers, 0);
+            assert!(!rt.active_speakers.contains_key(&pid));
+            assert!(rt.active_speakers.contains_key(&other));
+        }
     }
 
     #[test]
