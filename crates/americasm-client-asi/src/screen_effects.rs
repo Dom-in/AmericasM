@@ -146,15 +146,26 @@ pub fn matching(list: &[ScreenEffect], hash: u32, group: Option<u32>) -> Vec<(u3
 pub struct DeathLookWindow {
     was_dead: bool,
     alive_since: Option<Instant>,
+    teardown_clear_armed: bool,
 }
 
 impl DeathLookWindow {
+    /// Resets session death-look timing and arms a bounded clear on the next game tick so any
+    /// lingering red death filter from the ended session is stopped before admitting the next world.
+    pub fn reset_for_session(&mut self) {
+        self.was_dead = false;
+        self.alive_since = None;
+        self.teardown_clear_armed = true;
+    }
+
     /// Whether to clear the death look this tick.
     pub fn step(&mut self, dead: bool, now: Instant) -> bool {
         if dead {
             self.alive_since = None;
-        } else if self.was_dead {
+            self.teardown_clear_armed = false;
+        } else if self.was_dead || self.teardown_clear_armed {
             self.alive_since = Some(now);
+            self.teardown_clear_armed = false;
         }
         self.was_dead = dead;
         dead || self
@@ -254,6 +265,22 @@ pub fn set_death_look_wanted(wanted: bool) {
 
 pub fn death_look_wanted() -> bool {
     DEATH_LOOK_WANTED.load(Ordering::Acquire)
+}
+
+/// Resets process-wide screen-effect policy and death-look teardown state when a session ends.
+/// Safe to call from any thread (performs zero engine calls; native stop runs on the next tick).
+pub fn reset_session() {
+    if DEATH_LOOK_WANTED.swap(false, Ordering::AcqRel) {
+        crate::diag_log::log("screen_effects", "session teardown reset death look wanted=false");
+    }
+    STOPPED.store(0, Ordering::Relaxed);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut window = DeathLookWindow::default();
+    window.reset_for_session();
+    *guard = Some(State {
+        window,
+        log: EffectLog::default(),
+    });
 }
 
 fn log_enabled() -> bool {
@@ -574,5 +601,73 @@ mod tests {
         assert_eq!(back[1], "(alive) running now: none");
         assert_eq!(l.look(None, false, s(91)).len(), 1);
         assert!(l.look(None, false, s(92)).is_empty());
+    }
+
+    static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn b12_session_teardown_resets_policy_and_arms_lingering_death_look_cleanup() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = Instant::now();
+
+        // Session A: resource enables game death screen and player disconnects while downed.
+        set_death_look_wanted(true);
+        assert!(death_look_wanted());
+        STOPPED.store(7, Ordering::Relaxed);
+        let mut window = DeathLookWindow::default();
+        assert!(window.step(true, t0));
+
+        // Session teardown runs (safe off main thread): must restore default policy and arm cleanup.
+        reset_session();
+        window.reset_for_session();
+
+        assert!(
+            !death_look_wanted(),
+            "B12: process-wide DEATH_LOOK_WANTED policy must reset to false on session teardown"
+        );
+        assert_eq!(
+            STOPPED.load(Ordering::Relaxed),
+            0,
+            "B12: STOPPED counter must reset on session teardown"
+        );
+
+        // Session B tick 1 (player alive): lingering red death filter from Session A must be cleared!
+        let t_next = t0 + Duration::from_secs(10);
+        let clear = window.step(false, t_next);
+        assert!(
+            clear,
+            "B12: first alive tick after session teardown must clear any lingering death look"
+        );
+        let lingering = [effect(0x2772_8287, 0), effect(0x3608_7935, 0xc)];
+        assert_eq!(
+            death_look_to_stop(&lingering, clear, death_look_wanted()),
+            [(0x2772_8287, 0), (0x3608_7935, 0xc)]
+        );
+
+        // Bounded window: once AFTER_DEATH_CLEAR elapses on Session B, normal alive ticks stop clearing.
+        let t_settled = t_next + AFTER_DEATH_CLEAR + Duration::from_millis(100);
+        assert!(
+            !window.step(false, t_settled),
+            "B12: post-teardown clear window must remain bounded by AFTER_DEATH_CLEAR"
+        );
+
+        // Verify global STATE itself was reset and armed by `reset_session()`.
+        let global_clear = {
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let st = guard
+                .as_mut()
+                .expect("reset_session must initialize armed teardown state");
+            st.window.step(false, t_next)
+        };
+        assert!(
+            global_clear,
+            "B12: global STATE window must be armed to clear lingering effects on next tick"
+        );
+
+        // If Server B later opts into the game death look, its new policy is respected.
+        set_death_look_wanted(true);
+        assert!(death_look_to_stop(&lingering, true, death_look_wanted()).is_empty());
+        // Clean up global state for subsequent tests.
+        reset_session();
     }
 }

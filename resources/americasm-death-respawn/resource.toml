@@ -17,6 +17,8 @@ client = ["client/main.lua"]
 [exports]
 server = [
     { name = "IsDowned", params = ["src: integer"], returns = "boolean", description = "Returns true if player is currently incapacitated." },
+    { name = "IsRecoveryPending", params = ["src: integer"], returns = "boolean", description = "Returns true while an authoritative hospital respawn or downed recovery is pending." },
+    { name = "GetRecoveryGeneration", params = ["src: integer"], returns = "integer", description = "Returns the monotonic death/recovery generation for the player." },
     { name = "MarkDowned", params = ["src: integer", "x?: number", "y?: number", "z?: number"], returns = "table", description = "Places a player into server-authoritative downed state and notifies EMS." },
     { name = "RevivePlayer", params = ["medicSrc: integer", "targetSrc: integer"], returns = "table", description = "Revives a downed player in place via native RevivePlayer." },
     { name = "RespawnPlayer", params = ["src: integer", "forceInstant?: boolean"], returns = "table", description = "Respawns a player at the nearest configured hospital." },
@@ -25,5 +27,7 @@ server = [
 ]
 client = [
     { name = "IsLocalDowned", params = [], returns = "boolean", description = "Returns true while the local player is incapacitated." },
+    { name = "IsRespawnPending", params = [], returns = "boolean", description = "Returns true while authoritative recovery/respawn is pending in any mode." },
+    { name = "GetRecoveryGeneration", params = [], returns = "integer", description = "Returns the latest authoritative recovery generation received by the client." },
     { name = "GetLastHospital", params = [], returns = "table?", description = "Returns the most recent hospital respawn location." },
 ]

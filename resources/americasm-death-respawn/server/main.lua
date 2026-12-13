@@ -20,7 +20,14 @@ do
     end
 end
 
-local downedPlayers = {} -- [playerId] = { downedAt, canRespawnAt, bleedoutAt, hospital }
+local downedPlayers = {} -- [playerId] = { downedAt, canRespawnAt, bleedoutAt, hospital, generation }
+local recoveryGenerations = {} -- [playerId] = monotonic integer per death/recovery claim
+
+local function nextRecoveryGeneration(pid)
+    local gen = (recoveryGenerations[pid] or 0) + 1
+    recoveryGenerations[pid] = gen
+    return gen
+end
 
 local function isFiniteNumber(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -191,6 +198,7 @@ local function clearDownedState(pid)
     cancelDistress(pid)
     downedPlayers[pid] = nil
     SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
+    SetStateBag("player:" .. tostring(pid), "player:recoveryPending", false, true)
     SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
     -- Revived/respawned players are alive again; americasm-spawnmanager gates client respawn
     -- requests on this flag (it is only set to false by playerDied).
@@ -217,6 +225,7 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
         end
     end
     local hospital = (entry and entry.hospital) or DeathRespawnConfig.hospitals[1]
+    local gen = (entry and entry.generation) or (recoveryGenerations[pid] or 0)
     clearDownedState(pid)
     -- Move first: the revive that follows respawns the player where the server last placed them.
     if type(SetPlayerCoords) == "function" then
@@ -232,6 +241,7 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
         y = hospital.y,
         z = hospital.z,
         heading = hospital.heading,
+        generation = gen,
     })
     TriggerClientEvent(
         "cta:ui:chatMessage",
@@ -251,14 +261,24 @@ local function markPlayerDowned(playerId, x, y, z)
         cancelDistress(pid)
     end
     local hospital = PickNearestHospital(x, y, z)
+    local gen = nextRecoveryGeneration(pid)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
         -- Respawn after the game has finished the death (a ped revived mid-fall dies again on
         -- landing), at the hospital nearest to where the player died.
-        local pending = { hospital = hospital }
+        local delayMs = DeathRespawnConfig.freeroamRespawnDelayMs or 3000
+        local pending = { hospital = hospital, generation = gen }
         downedPlayers[pid] = pending
-        -- Claim this death without enabling the RP countdown or replicating a new key.
+        -- Keep the server-only claim for Rust fallback suppression, and replicate the
+        -- authoritative pending-recovery signal so clients do not locally release early (B10).
         SetStateBag("player:" .. tostring(pid), "death:respawnPending", true, false)
-        SetTimeout(DeathRespawnConfig.freeroamRespawnDelayMs or 3000, function()
+        SetStateBag("player:" .. tostring(pid), "player:recoveryPending", true, true)
+        SetStateBag("player:" .. tostring(pid), "player:recoveryGen", gen, true)
+        TriggerClientEvent("cta:death:respawnPending", pid, {
+            generation = gen,
+            delayMs = delayMs,
+            hospitalLabel = hospital.label,
+        })
+        SetTimeout(delayMs, function()
             if downedPlayers[pid] == pending then
                 respawnPlayerAtHospital(pid, true)
             end
@@ -271,13 +291,17 @@ local function markPlayerDowned(playerId, x, y, z)
         canRespawnAt = now + DeathRespawnConfig.respawnTimerSecs,
         bleedoutAt = now + DeathRespawnConfig.bleedoutTimerSecs,
         hospital = hospital,
+        generation = gen,
     }
     downedPlayers[pid] = entry
+    SetStateBag("player:" .. tostring(pid), "player:recoveryPending", true, true)
+    SetStateBag("player:" .. tostring(pid), "player:recoveryGen", gen, true)
     SetStateBag("player:" .. tostring(pid), "player:downed", true, true)
     TriggerClientEvent("cta:death:downed", pid, {
         respawnTimerSecs = DeathRespawnConfig.respawnTimerSecs,
         bleedoutTimerSecs = DeathRespawnConfig.bleedoutTimerSecs,
         hospitalLabel = hospital.label,
+        generation = gen,
     })
     -- Send EMS distress ping with coordinates ONLY to EMS/admin responders and the downed patient (never -1).
     if IsFiniteDeathCoord(x) and IsFiniteDeathCoord(y) and IsFiniteDeathCoord(z) then
@@ -340,11 +364,12 @@ local function revivePlayer(medicSrc, targetPlayerId, fromCpr)
             return false, "too far from patient for CPR (must be within 8m)"
         end
     end
+    local gen = downedPlayers[targetPid].generation or (recoveryGenerations[targetPid] or 0)
     clearDownedState(targetPid)
     if type(RevivePlayer) == "function" then
         RevivePlayer(targetPid, 100.0)
     end
-    TriggerClientEvent("cta:death:revived", targetPid, { by = medicSrc })
+    TriggerClientEvent("cta:death:revived", targetPid, { by = medicSrc, generation = gen })
     TriggerClientEvent("cta:ui:chatMessage", targetPid, "Medical", "You have been revived by medical personnel.")
     return true, "revived #" .. tostring(targetPid)
 end
@@ -457,8 +482,13 @@ AddEventHandler("onResourceStop", function(resName)
     if resName ~= "americasm-death-respawn" then
         return
     end
-    for pid in pairs(downedPlayers) do
+    for pid, entry in pairs(downedPlayers) do
         SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
+        SetStateBag("player:" .. tostring(pid), "player:recoveryPending", false, true)
+        SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
+        TriggerClientEvent("cta:death:respawnCancelled", pid, {
+            generation = (entry and entry.generation) or (recoveryGenerations[pid] or 0),
+        })
     end
     downedPlayers = {}
     pendingDistress = {}
@@ -475,6 +505,7 @@ AddEventHandler("playerDropped", function(playerId)
         pendingClears[pid] = nil
         cancelDistress(pid)
         downedPlayers[pid] = nil
+        recoveryGenerations[pid] = nil
     end
 end)
 
@@ -483,6 +514,16 @@ exports("IsDowned", function(src)
     -- A freeroam death only waits for its hospital respawn (no `downedAt`): not downed.
     local entry = pid ~= nil and downedPlayers[pid] or nil
     return entry ~= nil and entry.downedAt ~= nil
+end)
+
+exports("IsRecoveryPending", function(src)
+    local pid = parsePlayerId(src)
+    return pid ~= nil and downedPlayers[pid] ~= nil
+end)
+
+exports("GetRecoveryGeneration", function(src)
+    local pid = parsePlayerId(src)
+    return (pid ~= nil and recoveryGenerations[pid]) or 0
 end)
 
 exports("MarkDowned", function(src, x, y, z)
