@@ -314,14 +314,24 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("allow", "autoplay");
     iframe.setAttribute("sandbox", "allow-scripts");
-    const entry = { iframe: iframe, url: url, loaded: false, queue: [], placed: "" };
+    const entry = {
+      iframe: iframe,
+      url: url,
+      loaded: false,
+      queue: [],
+      queueBytes: 0,
+      placed: "",
+      shown: false,
+    };
     iframe.addEventListener("load", function () {
       entry.loaded = true;
       const pending = entry.queue;
       entry.queue = [];
-      pending.forEach(function (data) {
-        deliverToFrame(entry, data);
+      entry.queueBytes = 0;
+      pending.forEach(function (item) {
+        deliverToFrame(entry, item.data);
       });
+      postToNative({ __nuiDuiStatus: true, id: id, event: "loaded" });
     });
     iframe.src = url;
     root.appendChild(iframe);
@@ -369,6 +379,16 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
       entry.placed = css;
     }
     entry.iframe.style.display = "block";
+    if (!entry.shown) {
+      entry.shown = true;
+      postToNative({
+        __nuiDuiStatus: true,
+        id: Number(id),
+        event: "placed",
+        w: Math.round(entry.iframe.getBoundingClientRect().width),
+        h: Math.round(entry.iframe.getBoundingClientRect().height),
+      });
+    }
   }
 
   // Resource frames are sandboxed (opaque origin), so "*" is the only target origin that reaches

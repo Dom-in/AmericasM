@@ -2748,6 +2748,10 @@ mod win_impl {
                 } else {
                     String::new()
                 };
+                if let Ok(status) = super::parse_dui_status_message(origin_only, &raw) {
+                    super::push_dui_status(status);
+                    return S_OK;
+                }
                 if let Ok(ack) = parse_shell_ready_message(origin_only, &raw) {
                     TLS_STA.with(|cell| {
                         if let Some(rt) = cell.borrow().as_ref()
@@ -3326,6 +3330,50 @@ pub fn parse_shell_ready_message(origin: &str, raw_json: &str) -> Result<ShellRe
     })
 }
 
+/// A DUI page report from the host shell: `loaded` once the page has loaded, `placed` the first
+/// time it is shown (with its on-screen size in CSS pixels).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DuiStatus {
+    pub id: u32,
+    pub event: String,
+    pub size: Option<(u32, u32)>,
+}
+
+static DUI_STATUS: std::sync::Mutex<Vec<DuiStatus>> = std::sync::Mutex::new(Vec::new());
+
+fn push_dui_status(status: DuiStatus) {
+    if let Ok(mut q) = DUI_STATUS.lock()
+        && q.len() < 64
+    {
+        q.push(status);
+    }
+}
+
+/// Takes the DUI page reports (`loaded`, `placed`) received since the last call, for the log.
+pub fn drain_dui_status() -> Vec<DuiStatus> {
+    DUI_STATUS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
+
+/// Parses a `{"__nuiDuiStatus":true,...}` report from the host shell (queued for the client log).
+pub fn parse_dui_status_message(origin: &str, raw_json: &str) -> Result<DuiStatus, NuiError> {
+    validate_nui_origin(origin)?;
+    validate_nui_json_payload(raw_json)?;
+    if !raw_json.trim_start().starts_with(r#"{"__nuiDuiStatus":true,"#) {
+        return Err(NuiError::InvalidPayload(
+            "message is not a DUI status report".to_owned(),
+        ));
+    }
+    let id = extract_json_u64_field(raw_json, "id")
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| NuiError::InvalidPayload("missing DUI status 'id'".to_owned()))?;
+    let event = extract_json_string_field(raw_json, "event")
+        .filter(|e| matches!(e.as_str(), "loaded" | "placed"))
+        .ok_or_else(|| NuiError::InvalidPayload("bad DUI status 'event'".to_owned()))?;
+    let dim = |field| extract_json_u64_field(raw_json, field).and_then(|v| u32::try_from(v).ok());
+    let size = dim("w").zip(dim("h"));
+    Ok(DuiStatus { id, event, size })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShellFailureReason {
     NavigationFailed,
@@ -3725,6 +3773,47 @@ mod u10_u11_tests {
                 version: NUI_SHELL_PROTOCOL_VERSION,
                 generation: 2,
             }
+        );
+    }
+
+    #[test]
+    fn dui_status_reports_parse_and_reject_others() {
+        use super::{DuiStatus, parse_dui_status_message};
+        assert!(HOST_SHELL_JS.contains("__nuiDuiStatus"));
+        assert_eq!(
+            parse_dui_status_message(
+                VIRTUAL_HOST_ORIGIN,
+                r#"{"__nuiDuiStatus":true,"id":3,"event":"placed","w":640,"h":360}"#,
+            )
+            .expect("valid report"),
+            DuiStatus { id: 3, event: "placed".to_owned(), size: Some((640, 360)) }
+        );
+        assert_eq!(
+            parse_dui_status_message(
+                VIRTUAL_HOST_ORIGIN,
+                r#"{"__nuiDuiStatus":true,"id":1,"event":"loaded"}"#
+            )
+            .expect("valid report")
+            .size,
+            None
+        );
+        assert!(
+            parse_dui_status_message(
+                VIRTUAL_HOST_ORIGIN,
+                r#"{"__nuiDuiStatus":true,"id":1,"event":"other"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_dui_status_message(
+                "https://example.com",
+                r#"{"__nuiDuiStatus":true,"id":1,"event":"loaded"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_dui_status_message(VIRTUAL_HOST_ORIGIN, r#"{"__nuiCallback":true,"id":1}"#)
+                .is_err()
         );
     }
 

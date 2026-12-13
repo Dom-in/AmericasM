@@ -1057,7 +1057,23 @@ impl ClientResourceManager {
     pub fn place_duis(&mut self, camera: Option<&crate::overlay_ui::CameraProjectionSnapshot>) {
         let cmds = self.duis.place(|p| camera.and_then(|c| crate::dui_place::project_with(c, p)));
         for cmd in cmds {
+            if let americasm_nui::NuiHostCmd::PlaceDui { id, matrix } = &cmd {
+                crate::diag_log::log(
+                    "nui_dui_place",
+                    &format!("id={id} shown={} camera={}", matrix.is_some(), camera.is_some()),
+                );
+            }
             self.nui.send_dui_cmd(cmd);
+        }
+        for status in americasm_nui::drain_dui_status() {
+            let size = status
+                .size
+                .map(|(w, h)| format!(" size={w}x{h}"))
+                .unwrap_or_default();
+            crate::diag_log::log(
+                "nui_dui_status",
+                &format!("id={} event={}{size}", status.id, status.event),
+            );
         }
     }
 

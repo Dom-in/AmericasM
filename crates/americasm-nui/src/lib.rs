@@ -48,7 +48,7 @@ pub use security::{
 };
 pub use webview2::{
     AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
-    css_matrix3d,
+    DuiStatus, css_matrix3d, drain_dui_status,
     RawInputApi, RawInputDeviceRecord, RawInputQueryResult, RawInputSnapshot, WebView2Bridge,
     WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
     is_verified_existing_dll, parse_edge_webview_semver, parse_inbound_web_message,
