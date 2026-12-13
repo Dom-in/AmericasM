@@ -1200,9 +1200,19 @@ impl ClientTransport {
 
     /// Copy the current car poses for the world step. The transport keeps the
     /// original snapshots for motion history and future packet comparisons.
-    pub fn world_vehicles(&self) -> impl Iterator<Item = (NetEntityId, VehicleState)> + '_ {
-        self.vehicles.iter().map(|(&id, car)| {
-            let mut view = car.clone();
+    pub fn copy_world_vehicles(&self, out: &mut Vec<(NetEntityId, VehicleState)>) {
+        out.resize_with(self.vehicles.len(), Default::default);
+        for (slot, (&id, car)) in out.iter_mut().zip(&self.vehicles) {
+            // Reuse seat storage across frames, even if a different car now
+            // occupies this position in the sorted list. Replace every field.
+            let (key, view) = slot;
+            *key = id;
+            let mut seats = std::mem::take(&mut view.seat_occupants);
+            seats.clone_from(&car.seat_occupants);
+            *view = VehicleState {
+                seat_occupants: seats,
+                ..*car
+            };
             if !view.seat_occupants.is_empty() {
                 let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.stamp.tick);
                 // A stale driver would cancel the exit grace and move a parked car
@@ -1215,8 +1225,7 @@ impl ClientTransport {
                         .is_none_or(|s| Self::pose_seat(s, id) == Some(seat))
                 });
             }
-            (id, view)
-        })
+        }
     }
 
     fn pose_newer_than_car(peer: &RemotePlayer, car_tick: Option<u32>) -> bool {
@@ -4368,6 +4377,50 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_world_step_reuses_seat_storage_and_replaces_every_car_field() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        let a = VehicleState {
+            net_id: NetEntityId(19),
+            owner: PlayerId(2),
+            model: 42,
+            flags: 4,
+            seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        let b = VehicleState {
+            net_id: NetEntityId(20),
+            owner: PlayerId(3),
+            model: 77,
+            pos: [1., 2., 3.],
+            vel: [4., 5., 6.],
+            ang_vel: [0., 0., 1.],
+            steer_angle: 0.125,
+            seat_occupants: vec![(0, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(
+            vehicle_update(2, vec![b.clone(), a.clone()]),
+            now,
+            0,
+            &mut ev,
+        );
+        let mut out = Vec::new();
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out, [(a.net_id, a.clone()), (b.net_id, b.clone())]);
+        out[0].1.seat_occupants.reserve(6);
+        let capacity = out[0].1.seat_occupants.capacity();
+        c.drop_removed_vehicles(3, &[a.net_id], now);
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out, [(b.net_id, b.clone())]);
+        assert_eq!(out[0].1.seat_occupants.capacity(), capacity);
+        c.drop_removed_vehicles(4, &[b.net_id], now);
+        c.copy_world_vehicles(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn vehicle_world_step_skips_stale_driver_echo_in_either_arrival_order() {
         let id = NetEntityId(19);
         let driver = PlayerId(2);
@@ -4388,17 +4441,17 @@ mod tests {
             if !pose_first {
                 c.handle_packet(seat_peer_packet(103, 2, 1, -1), now, 80, &mut ev);
             }
-            let (_, view) = c.world_vehicles().next().unwrap();
+            let mut out = Vec::new();
+            c.copy_world_vehicles(&mut out);
+            let (_, view) = &out[0];
             assert_eq!(other_seats(&c, id), [2]);
             assert_eq!(view.seat_occupants, [(1, PlayerId(1)), (2, PlayerId(3))]);
             // Authority and packet history remain intact. A nearby player may own an empty car.
             assert_eq!(view.owner, driver);
             assert_eq!(c.vehicles()[&id].seat_occupants, car.seat_occupants);
             c.handle_packet(vehicle_update(103, vec![car.clone()]), now, 120, &mut ev);
-            assert_eq!(
-                c.world_vehicles().next().unwrap().1.seat_occupants,
-                car.seat_occupants
-            );
+            c.copy_world_vehicles(&mut out);
+            assert_eq!(out[0].1.seat_occupants, car.seat_occupants);
         }
     }
 
@@ -4414,20 +4467,13 @@ mod tests {
         };
         c.handle_packet(vehicle_update(u32::MAX, vec![car]), now, 0, &mut ev);
         c.handle_packet(seat_peer_packet(0, 2, 1, 1), now, 40, &mut ev);
-        assert_eq!(
-            c.world_vehicles().next().unwrap().1.seat_occupants,
-            [(1, PlayerId(2))]
-        );
+        let mut out = Vec::new();
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out[0].1.seat_occupants, [(1, PlayerId(2))]);
         c.handle_packet(seat_peer_packet(1, 2, 2, 0), now, 80, &mut ev);
         assert_eq!(other_seats(&c, NetEntityId(19)), [0]);
-        assert!(
-            c.world_vehicles()
-                .next()
-                .unwrap()
-                .1
-                .seat_occupants
-                .is_empty()
-        );
+        c.copy_world_vehicles(&mut out);
+        assert!(out[0].1.seat_occupants.is_empty());
     }
 
     #[test]
