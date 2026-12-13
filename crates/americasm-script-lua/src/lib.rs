@@ -996,6 +996,9 @@ impl BridgeState {
 }
 
 struct ResourceVm {
+    /// What the [`AssemblyLoader`] keeps for the resource's assemblies; first, so it goes before
+    /// the Lua state it uses.
+    assemblies: Option<Box<dyn std::any::Any + Send>>,
     name: String,
     lua: Lua,
     watchdog: Arc<WatchdogState>,
@@ -1108,8 +1111,23 @@ impl ResourceVm {
 type SharedVmMap = Arc<Mutex<BTreeMap<String, Arc<Mutex<ResourceVm>>>>>;
 
 /// Sandboxed Lua 5.4 multi-resource runtime implementing [`ScriptRuntime`].
+/// Runs the compiled .NET assemblies (`.dll`) a server resource lists among its scripts, over
+/// the resource's own Lua state: what they call is its Lua API. Set with
+/// [`LuaScriptRuntime::set_assembly_loader`]; without one, a resource listing assemblies does
+/// not start.
+pub trait AssemblyLoader: Send + Sync {
+    /// Loads `dlls` (in order) for `resource`; what it returns is kept until the resource stops.
+    fn load(
+        &self,
+        resource: &str,
+        lua: &Lua,
+        dlls: &[std::path::PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String>;
+}
+
 pub struct LuaScriptRuntime {
     side: ScriptSide,
+    assembly_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
     vms: SharedVmMap,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
@@ -1124,6 +1142,7 @@ impl LuaScriptRuntime {
     pub fn new(side: ScriptSide, config: LuaSandboxConfig) -> Self {
         Self {
             side,
+            assembly_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
             quarantined: Mutex::new(HashMap::new()),
@@ -1132,6 +1151,12 @@ impl LuaScriptRuntime {
             scratch_vms: Vec::new(),
             event_target: None,
         }
+    }
+
+    /// Lets server resources list compiled assemblies (C#) as scripts, run by `loader`; `None`
+    /// (the default) refuses such resources.
+    pub fn set_assembly_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
+        self.assembly_loader = loader;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side `DbQuery` / `DbExecute`.
@@ -5978,8 +6003,48 @@ impl ScriptRuntime for LuaScriptRuntime {
             }
         }
 
+        // Compiled assemblies (C#) run after the Lua scripts, over the same state.
+        let mut assemblies = None;
+        if self.side == ScriptSide::Server {
+            let dlls = res.server_assemblies()?;
+            if !dlls.is_empty() {
+                let loaded = match &self.assembly_loader {
+                    Some(loader) => {
+                        let _guard = watchdog.arm(Some(load_budget));
+                        loader.load(&name, &lua, &dlls)
+                    }
+                    None => Err(format!(
+                        "{} lists compiled assemblies (C#), which this server does not run",
+                        dlls.len()
+                    )),
+                };
+                match loaded {
+                    Ok(kept) => assemblies = Some(kept),
+                    Err(message) => {
+                        let _ = self.bridge.lock_recover().flush_to_host(host);
+                        {
+                            let mut br = self.bridge.lock_recover();
+                            br.resource_caps.remove(&name);
+                            br.blips.retain(|_, owner| owner.as_ref() != name.as_str());
+                            br.world_markers
+                                .retain(|_, owner| owner.as_ref() != name.as_str());
+                            br.world_texts
+                                .retain(|_, owner| owner.as_ref() != name.as_str());
+                            let _ = br.ace_engine.lock_recover().revoke_resource(&name);
+                        }
+                        let _ = host.dispose_resource(&name);
+                        return Err(ScriptError::Runtime {
+                            resource: name,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+
         let memory_bytes = lua.used_memory();
         let vm = ResourceVm {
+            assemblies,
             name: name.clone(),
             lua,
             watchdog,
@@ -6009,8 +6074,13 @@ impl ScriptRuntime for LuaScriptRuntime {
         let Some(vm_arc) = removed else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         };
-        // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
-        vm_arc.lock().expect("vm lock").lua.gc_stop();
+        {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            // The resource's assemblies stop before its Lua state goes.
+            drop(vm.assemblies.take());
+            // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
+            vm.lua.gc_stop();
+        }
         let mut br = self.bridge.lock_recover();
         br.blips.retain(|_, owner| owner.as_ref() != name);
         br.world_markers.retain(|_, owner| owner.as_ref() != name);

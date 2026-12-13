@@ -125,6 +125,28 @@ fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
     }
 }
 
+/// Runs C# only for the resources `allow_csharp_resources` names.
+struct CsAllowList {
+    allowed: std::collections::BTreeSet<String>,
+    loader: americasm_script_cs::CsLoader,
+}
+
+impl americasm_script_lua::AssemblyLoader for CsAllowList {
+    fn load(
+        &self,
+        resource: &str,
+        lua: &mlua::Lua,
+        dlls: &[PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String> {
+        if !self.allowed.contains(resource) {
+            return Err(format!(
+                "{resource} is not in allow_csharp_resources, so its C# does not run"
+            ));
+        }
+        self.loader.load(resource, lua, dlls)
+    }
+}
+
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
 pub struct ResourceManager {
     catalog: ResourceCatalog,
@@ -507,6 +529,18 @@ impl ResourceManager {
     /// Configures server-level capability allowlists enforced on `api_version >= 2` resources.
     pub fn set_capability_policy(&self, policy: CapabilityPolicy) {
         self.host.set_capability_policy(policy);
+    }
+
+    /// Lets the named resources run C# (compiled `.dll` server scripts) with the .NET runtime in
+    /// `runtime_dir`; an empty list runs none.
+    pub fn set_csharp_resources(&mut self, allowed: &[String], runtime_dir: PathBuf) {
+        let loader = (!allowed.is_empty()).then(|| {
+            Arc::new(CsAllowList {
+                allowed: allowed.iter().cloned().collect(),
+                loader: americasm_script_cs::CsLoader { dir: runtime_dir },
+            }) as Arc<dyn americasm_script_lua::AssemblyLoader>
+        });
+        self.runtime.set_assembly_loader(loader);
     }
 
     /// Evaluates whether a connected player's verified Ed25519 identity is allowed `object`.
