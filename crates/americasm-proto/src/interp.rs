@@ -17,6 +17,10 @@ const MAX_SNAPSHOT_HISTORY: usize = 16;
 // A pair of adjacent reports at 60 Hz can come from the same input frame.
 const STOP_CONFIRM_MS: u64 = 40;
 
+// Even a stationary jump wind-up interrupts a ground stride or a confirmed stop.
+const GROUND_MOTION_EXCLUSIONS: u32 =
+    player_flags::IN_VEHICLE | player_flags::DEAD | player_flags::ACTIONS;
+
 /// Squared displacement threshold (5.0 m) above which on-foot / transition interpolation snaps.
 const TELEPORT_SNAP_ON_FOOT_SQ: f32 = 25.0;
 
@@ -400,7 +404,7 @@ impl RemotePlayer {
             let state = &sample.state;
             if state.seat_idx >= 0
                 || state.veh_net_id.is_valid()
-                || state.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                || state.flags & GROUND_MOTION_EXCLUSIONS != 0
                 || state.ped_model != a.ped_model
                 || (state.pos[2] - a.pos[2]).abs() > 1.0
             {
@@ -469,7 +473,7 @@ impl RemotePlayer {
             if next.stride.is_some()
                 || pose.seat_idx >= 0
                 || pose.veh_net_id.is_valid()
-                || pose.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                || pose.flags & GROUND_MOTION_EXCLUSIONS != 0
                 || pose.ped_model != start.state.ped_model
                 || (pose.pos[2] - start.state.pos[2]).abs() > 0.5
             {
@@ -649,4 +653,54 @@ pub fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
         res += TAU;
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_at_40_ms(samples: &[(f32, f32)], action_ms: u32, flags: u32) -> InterpolatedState {
+        let mut peer = RemotePlayer::new(PlayerId(3), "Runner", 0);
+        for (ms, &(x, vx)) in (0_u32..).step_by(40).zip(samples) {
+            let state = PlayerState {
+                player_id: peer.player_id,
+                seq: ms + 1,
+                pos: [x, 0.0, 0.0],
+                vel: [vx, 0.0, 0.0],
+                flags: if ms == action_ms { flags } else { 0 },
+                ..PlayerState::default()
+            };
+            peer.push_snapshot_with_server_time(state, u64::from(ms) + 30, u64::from(ms));
+        }
+        peer.sample_at_server_time(40).unwrap()
+    }
+
+    #[test]
+    fn stride_recovery_respects_a_stationary_action_between_running_samples() {
+        let samples = [(0.0, 5.0), (0.1, 0.0), (0.4, 5.0)];
+        let ordinary = render_at_40_ms(&samples, 40, 0);
+        assert_eq!((ordinary.pos[0], ordinary.vel[0]), (0.2, 5.0));
+        for action in [
+            player_flags::JUMPING,
+            player_flags::FALLING,
+            player_flags::VAULTING,
+            player_flags::CLIMBING,
+        ] {
+            let pose = render_at_40_ms(&samples, 40, action);
+            assert_eq!(pose.flags, action);
+            assert_eq!((pose.pos[0], pose.vel[0]), (0.1, 0.0));
+        }
+    }
+
+    #[test]
+    fn a_future_action_cannot_confirm_an_earlier_ground_stop() {
+        let samples = [(0.0, 5.0), (0.2, 5.0), (0.1, 0.0), (0.1, 0.0)];
+        let ordinary = render_at_40_ms(&samples, 120, 0);
+        assert_eq!((ordinary.pos[0], ordinary.vel[0]), (0.1, 0.0));
+        for ms in [80, 120] {
+            let pose = render_at_40_ms(&samples, ms, player_flags::JUMPING);
+            assert_eq!(pose.flags, 0);
+            assert_eq!((pose.pos[0], pose.vel[0]), (0.2, 5.0));
+        }
+    }
 }
