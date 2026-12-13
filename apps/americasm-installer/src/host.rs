@@ -482,6 +482,30 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
     out
 }
 
+/// A file VODKA's zip does not ship: its D3D12 runtime. `vodka.exe` loads it from `.\\D3D12\\`
+/// (`D3D12SDKPath`); without it there is no D3D12 device and the window just closes.
+const VODKA_D3D12_CORE: [&str; 2] = ["D3D12", "D3D12Core.dll"];
+
+/// Checks the runtime files the host cannot start without. Only `vodka` has any: its zip leaves
+/// the runtimes to `vodka-launcher.exe` (or `scripts\get-runtimes.ps1`). Nothing is downloaded.
+/// A program that does not export `D3D12SDKPath` (an older build, or another fork that is just
+/// called `vodka.exe`) never looks in `D3D12\`, so it is not refused.
+pub fn check_host_runtimes(host: &HostProfile) -> Result<(), crate::InstallerError> {
+    let Some(dir) = host.exe.parent().filter(|_| host.name == "vodka") else {
+        return Ok(());
+    };
+    let core = dir.join(VODKA_D3D12_CORE[0]).join(VODKA_D3D12_CORE[1]);
+    let uses_sdk_path = read_capped(&host.exe, MAX_SCAN_BYTES)
+        .is_some_and(|bytes| find(&bytes, b"D3D12SDKPath").is_some());
+    if uses_sdk_path && !core.is_file() {
+        return Err(crate::InstallerError::Manifest(format!(
+            "vodka runtimes missing: '{}' not found",
+            core.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Text a host program of the larp line carries when it takes `--console series-x|series-s`.
 const CONSOLE_FLAG_MARKER: &[u8] = b"--console series-s";
 

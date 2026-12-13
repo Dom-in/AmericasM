@@ -565,6 +565,10 @@ pub fn spawn_game_silent_with_appdata(
     appdata_layout: Option<&AppDataLayout>,
 ) -> Result<LaunchedGame> {
     check_installed_files_before_launch(target_dir)?;
+    // VODKA's zip has no D3D12 runtime: say so now, not after the game window closes.
+    if let Some(host) = americasm_installer::host::detect_host(target_dir) {
+        americasm_installer::host::check_host_runtimes(&host)?;
+    }
     // A host that ships no `configure.cmd` (VODKA) leaves `game-dir.txt` to us: find the game
     // folder, or ask for it once. A file that exists is never rewritten.
     americasm_installer::game_dir::heal_game_dir_file(target_dir, || ask_for_game_folder(owner))

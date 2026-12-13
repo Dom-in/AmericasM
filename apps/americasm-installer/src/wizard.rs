@@ -430,7 +430,12 @@ pub struct FriendlyError {
 pub fn friendly_error(message: &str) -> FriendlyError {
     let m = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
-    if has(&[
+    if has(&["vodka runtimes missing"]) {
+        FriendlyError {
+            title: "VODKA needs its runtimes",
+            hint: "Open vodka-launcher.exe once and install the runtimes (or run scripts\\get-runtimes.ps1), then try again.",
+        }
+    } else if has(&[
         "missing required americasm.asi",
         "missing detached signature",
         "contains unsigned",
