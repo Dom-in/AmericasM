@@ -191,6 +191,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-script-cs"
+version = "1.5.2"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-script-lua",
+ "americasm-scripting",
+ "libc",
+ "mlua",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "americasm-script-js"
 version = "1.5.2"
 dependencies = [
@@ -235,6 +248,7 @@ dependencies = [
  "americasm-browser",
  "americasm-proto",
  "americasm-resources",
+ "americasm-script-cs",
  "americasm-script-js",
  "americasm-script-lua",
  "americasm-script-wasm",
@@ -243,6 +257,7 @@ dependencies = [
  "blake3",
  "clap",
  "getrandom 0.3.4",
+ "mlua",
  "rusqlite",
  "rustls",
  "sha2",

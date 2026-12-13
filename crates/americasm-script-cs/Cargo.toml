@@ -1,0 +1,26 @@
+[package]
+name = "americasm-script-cs"
+description = "Server-side C# resources for AmericasM: .NET (hosted through hostfxr) over a resource's Lua API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+americasm-script-lua.workspace = true
+mlua.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+americasm-proto.workspace = true
+americasm-resources.workspace = true
+americasm-scripting.workspace = true
+
+[lints]
+workspace = true
