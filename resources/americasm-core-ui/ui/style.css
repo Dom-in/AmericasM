@@ -341,7 +341,8 @@ body {
   position: fixed;
   top: 24px;
   left: 24px;
-  width: min(440px, 42vw);
+  width: min(440px, 42vw, calc(100vw - 48px));
+  max-width: calc(100vw - 48px);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -354,9 +355,25 @@ body {
   padding: 10px 12px;
   max-height: 220px;
   overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.chat-line {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.chat-body {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .chat-form {
