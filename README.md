@@ -11,32 +11,33 @@
 <p align="center">
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
   <a href="https://americasm.tech/servers.html">Servers</a> &nbsp;·&nbsp;
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v2.0.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
 </p>
 
-AmericasM is a multiplayer mod written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS**. Each server runs its own scripts and saves its own player data.
+**AmericasM 2.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript**, and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
 
 ## Play
 
-The installer above is for **Windows 10 or 11 (64-bit)**. You need your own copy of the game. Your story saves and settings stay separate.
+The installer above (`AmericasM-Setup.exe`, **~5.3 MB**) is a native Direct2D/DirectWrite launcher for **Windows 10 or 11 (64-bit)**. You need your own copy of the game. Your singleplayer saves and settings stay separate in an isolated `data-mp` folder.
 
-1. Run [AmericasM-Setup.exe](https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe) and confirm your game folder.
-2. Open **Play AmericasM**. In Quick Play, choose a server from **Internet**, **LAN** or **Favorites**, then select **Connect**.
-3. Pick a character and outfit if the server asks you to. Each server sets its own rules for new players.
+1. Run [AmericasM-Setup.exe](https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe) and follow the **3-step Get ready to play** checklist on Home:
+   - **Step 1 — Host build folder:** Choose your host runtime folder (auto-detects **74/74 reachable PC host forks**, including `larp`, `VODKA`, `HyperPort`, `Ravana`, `Delphinium`, and single-folder Xbox/OceanDrive layouts).
+   - **Step 2 — Game files folder:** Choose the folder holding `game_scarlett_master.exe` (auto-detected when present).
+   - **Step 3 — Install AmericasM:** Verifies and installs the signed client files into your isolated multiplayer folder.
+2. Open **Servers**, pick a community server from **All**, **Favorites**, **Recent**, or **LAN**, inspect its profile/banner/whitelist status, and select **Join server**.
+3. Your singleplayer graphics settings, frame-rate cap, and upscaler / frame-generation runtimes (DLSS, FSR, XeSS) carry straight into multiplayer automatically.
 
-Already have an address? Use **Direct Connect** or follow an `americasm://connect/<address>` link.
+Already have an address? Use **Direct Connect** or open an `americasm://connect/<address>` link.
 
 > [!TIP]
-> Before switching PCs, select **Back up player ID** in Quick Play. Keep that file private. Restore it on the new PC so servers recognize you and load your characters.
-
-Run Setup again to update, repair or uninstall the client.
+> Before switching PCs, go to **Settings → Player ID → Back up** in the launcher. Keep that file private and restore it on the new PC so servers recognize you and load your characters.
 
 <details>
 <summary>Can I play on Linux, Steam Deck or Mac?</summary>
 
-On Linux and Steam Deck, the Windows client has a fallback for some on-screen menus when Proton or Wine can't load WebView2. We haven't verified a full play session there. The current release has no native Linux or macOS game client.
+On Linux and Steam Deck, the Windows client includes a fallback for on-screen menus when Proton or Wine can't load WebView2. Full play sessions on Proton/Wine aren't formally verified yet. There is no native Linux or macOS game client.
 
 </details>
 
@@ -44,20 +45,26 @@ On Linux and Steam Deck, the Windows client has a fallback for some on-screen me
 
 <table>
   <tr>
-    <td width="43%" valign="top"><a href="docs/media/quick-play.png"><img src="docs/media/quick-play.png" alt="Quick Play showing LAN and Internet servers"></a><br><sub>Quick Play · Sample servers</sub></td>
-    <td valign="top"><a href="docs/media/webpanel.jpg"><img src="docs/media/webpanel.jpg" alt="Server dashboard showing player count, resources and loading screen settings"></a><br><sub>Admin panel · Sample session</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-home.png"><img src="docs/media/launcher-home.png" alt="AmericasM 2.0 Direct2D launcher Home with live stats and patch notes"></a><br><sub>AmericasM 2.0 Launcher · Home, live stats & patch notes</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-servers.png"><img src="docs/media/launcher-servers.png" alt="AmericasM 2.0 launcher Servers browser with whitelist badges and filters"></a><br><sub>Servers · Internet, Favorites, Recent & LAN</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><a href="docs/media/launcher-server-detail.png"><img src="docs/media/launcher-server-detail.png" alt="AmericasM 2.0 Server Detail page with banner, description and whitelist info"></a><br><sub>Server profile · Banner, details, favorites & whitelist apply</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-settings.png"><img src="docs/media/launcher-settings.png" alt="AmericasM 2.0 Settings with Host build folder and Game files folder"></a><br><sub>Settings · Two-folder setup, repair & player ID backup</sub></td>
   </tr>
 </table>
 
 <details>
-<summary>In-game browser with sample servers</summary>
+<summary>First-run 3-step setup checklist</summary>
 
-![In-game server browser with a recent server, favorites and direct connect](docs/media/browser.png)
+![AmericasM 2.0 launcher Home showing the 3-step Get ready to play onboarding card](docs/media/launcher-onboarding.png)
 
 </details>
 
 <details>
-<summary>Gameplay and character selection in an earlier build</summary>
+<summary>Admin web panel & gameplay screenshots (earlier build)</summary>
+
+![Server admin web panel dashboard](docs/media/webpanel.jpg)
 
 ![Two players outside the airport terminal](docs/media/two-players.jpg)
 
@@ -65,27 +72,27 @@ On Linux and Steam Deck, the Windows client has a fallback for some on-screen me
 
 </details>
 
-## What's in it
+## What's new in AmericasM 2.0
 
 | Area | How it works |
 | --- | --- |
-| Players | Talk to nearby players with push-to-talk, share traffic and park vehicles between sessions. Some servers also let you spawn a vehicle with `/veh`. |
-| Hosts | Manage players and resources from the web panel. The server tracks money, damage and ownership. You can enable movement checks and review staff actions in the audit log. |
-| Scripting | Run Lua 5.4, JavaScript and WASM resources in separate sandboxes. A script that exceeds its CPU or memory limit stops without taking the other resources down. |
-| Connections | The client encrypts traffic and uses Ed25519 identities. If a server's key changes after your first visit, the client warns you. |
+| **Direct2D Launcher** | Hardware-accelerated Inter UI (~5.3 MB), live server stats & patch notes, custom server icons/banners/descriptions, favorite availability alerts (`F05`), in-launcher whitelist applications (`F02`), and 74/74 host fork support with automatic DLSS/FSR/XeSS & picture settings carry-over. |
+| **Players & HUD** | Proximity voice + **12-language in-game Voice settings page** (devices, volumes, live mic meter, headset recovery), **Tab** Weapon Wheel + top-right Ammo HUD, **Q** Car Radio + **P** Comms Radio + **F5** Emotes, movable HUD Editor (`F12` / `/hudedit`), Command Palette (`F3` / `Ctrl+K`), Notification Inbox (`F1`), Persistent Player Blocking (`F06`), Streamer Privacy Mode (`Page Down`), and trimmed Map/Settings pause menu with full mouse support. |
+| **Hosts & Security** | Browser admin panel + LAN/Docker `/setup`, 29 bundled resources, interactive server rules gate (`F08`), visual resource settings (`F16`), two-person admin approvals (`F18`), durable SQLite webhooks (`F19`), temporary staff shifts (`F20`), Anti-Cheat v2, and encrypted ChaCha20-Poly1305 / Ed25519 connections with key-change warnings. |
+| **Scripting** | Sandboxed **Lua 5.4**, **C# (.NET 8)** (opt-in via `allow_csharp_resources`), **JavaScript**, and **WASM** runtimes. Includes per-bucket instance worlds (`F09`/`F10`), presentation cues (`F11`), typed events (`F12`), restartable scheduled tasks (`F13`), 361 control natives, blip natives, server `/time` & `/weather` natives, and privacy-first player identifiers (`script_player_ips = false`). |
 
 <details>
 <summary>Can I bring over a FiveM server?</summary>
 
-AmericasM reads `fxmanifest.lua` and `server.cfg` and supports many common natives and events. Its built-in database can run scripts that use oxmysql or mysql-async. Check the [migration guide](docs/MIGRATING_FROM_FIVEM.md) for differences before you switch.
+AmericasM reads `fxmanifest.lua` and `server.cfg` and supports common natives and events — including all 361 control IDs (`IsControlPressed`, `DisableControlAction`), blip natives (`AddBlipForEntity`/`Radius`, 17 sprites, colours, labels), world clock/weather natives, and player identifiers. Its built-in database runs `oxmysql` and `mysql-async` scripts. Check the [migration guide](docs/MIGRATING_FROM_FIVEM.md) before switching.
 
 </details>
 
 ## Host a server
 
-The dedicated server runs on **Windows, Linux or macOS**. The host doesn't need the game installed. You can choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or start the server from the command line.
+The dedicated server runs on **Windows, Linux or macOS** and does not need the game installed. Choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or launch from the command line.
 
-On Linux or macOS, build the server and tools from the repository root with Rust 1.88 or later. The binaries go in `target/release/`.
+On Linux or macOS, build the server and tools from the repository root with Rust 1.88 or later (add `.NET 8 SDK` if you want C# server scripts):
 
 ```sh
 cargo build --locked --release -p americasm-server -p americasm-webpanel -p americasm-cli -p americasm-diag
@@ -93,7 +100,7 @@ cargo build --locked --release -p americasm-server -p americasm-webpanel -p amer
 ```
 
 ```powershell
-# Windows: from the server package or your own build
+# Windows: from the release package or your own build
 .\americasm-server.exe --bind 0.0.0.0:30120 --name "My City" --asset-http-bind 0.0.0.0:30122
 ```
 
@@ -103,7 +110,7 @@ cd docker
 CTA_ADMIN_API_TOKEN="$(openssl rand -hex 32)" docker compose up -d
 ```
 
-Allow UDP traffic on port 30120 for players and TCP traffic on port 30122 for resource downloads. Configure the server in `server.toml` or start with this FiveM-style `server.cfg`.
+Allow UDP port `30120` for players and TCP port `30122` for resource downloads & whitelist endpoints. Configure showcase metadata (`icon_url`, `banner_url`, `description`, `website`, `discord`), `allow_csharp_resources`, and privacy defaults (`script_player_ips = false`) in `server.toml`, or start with a FiveM-style `server.cfg`:
 
 ```cfg
 sv_hostname "My City"
@@ -114,15 +121,13 @@ ensure americasm-spawnmanager
 ensure americasm-vehicles
 ```
 
-The default `high` profile has 64 slots. The `standard` profile has 32. Both allow up to 1,024. The RP Starter preset enables police and leaves wanted levels off.
+The default `high` profile has 64 slots (`standard` has 32; both scale up to 1,024). Use `ensure` to load any of the **29 [bundled resources](resources/)**, or select **RP Starter**, **Freeroam**, or **Blank Sandbox** in the web panel.
 
-Use `ensure` to load individual [bundled resources](resources/), such as the garage or inventory. To start with a group of resources, choose **RP Starter**, **Freeroam** or **Blank Sandbox** in the web panel.
-
-See the [server admin guide](docs/SERVER_ADMIN_GUIDE.md) for permissions, bans and backups. The [Linux VPS guide](docs/VPS_HOSTING.md) covers running the server and web panel under systemd.
+See the [server admin guide](docs/SERVER_ADMIN_GUIDE.md) for permissions, bans, and backups, and the [Linux VPS guide](docs/VPS_HOSTING.md) for systemd hosting.
 
 ## Make a gamemode
 
-Start with a chat command. Create the folder `resources/my-mode/` and save these two files inside it.
+Start with a Lua chat command — or check [docs/CSHARP.md](docs/CSHARP.md) for `.NET 8` C# server scripts. Create `resources/my-mode/` with two files:
 
 **`resource.toml`**
 
@@ -146,38 +151,44 @@ RegisterCommand("hello", function(source)
 end, false)
 ```
 
-Run `ensure my-mode` in the server console. Join the server and type `/hello` in chat. Only you should see the reply.
+Run `ensure my-mode` in the server console, join the server, and type `/hello` in chat. Edit the greeting and run `restart my-mode` without disconnecting, or run `americasm-cli dev resources/my-mode --token-file <path>` for automatic reloads.
 
-Edit the greeting and run `restart my-mode` to try it again without disconnecting. For automatic reloads, point `americasm-cli dev resources/my-mode --token-file <path>` at the file containing your admin token. Use `--server` if your admin API uses a different address.
-
-The [race example](examples/example-race/) shows how to share checkpoints between a client script and the server. You can also use `fxmanifest.lua` or convert an existing resource with `americasm-cli import-fivem <folder>`.
-
-For autocomplete, use the [Lua stubs](sdk/), [TypeScript definitions](docs/americasm.d.ts) or [VS Code extension](editors/vscode-americasm).
+The [race example](examples/example-race/) shows client/server checkpoint sync. You can also author `fxmanifest.lua` resources or convert existing packs with `americasm-cli import-fivem <folder>`. For editor autocomplete, use the [Lua stubs](sdk/), [TypeScript definitions](docs/americasm.d.ts), or [VS Code extension](editors/vscode-americasm).
 
 ## Documentation
 
 | Guide | What it covers |
 | --- | --- |
-| [Server administration](docs/SERVER_ADMIN_GUIDE.md) | Permissions, moderation, RCON, the admin API, PostgreSQL and metrics |
-| [Hosting on a Linux VPS](docs/VPS_HOSTING.md) | Setting up the game server, directory and web panel with systemd |
-| [Modding and scripting](docs/MODDING_SDK.md) | Writing resources in Lua, JavaScript and WASM |
-| [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from the source |
-| [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) | Which scripts you can reuse and what needs to change |
-| [Host integration](docs/HOST_INTEGRATION.md) | How the client connects to the game |
-| [Game reference](docs/game/README.md) | Engine facts, natives, vehicles and weapons on the supported game build |
-| [Design system](DESIGN.md) | Colors, typography and interface conventions |
+| [Server administration](docs/SERVER_ADMIN_GUIDE.md) | Permissions, moderation, RCON, admin API, PostgreSQL, and metrics |
+| [Hosting on a Linux VPS](docs/VPS_HOSTING.md) | Running the server, directory, and web panel under systemd |
+| [Modding & scripting](docs/MODDING_SDK.md) | Writing resources in Lua 5.4, JavaScript, and WASM |
+| [C# server scripting (.NET 8)](docs/CSHARP.md) | Building opt-in `.NET 8` C# resources with `AmericasM.Runtime` |
+| [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from source |
+| [Control natives](docs/FIVEM_CONTROLS.md) | All 361 control IDs, `DisableControlAction`, and math helpers |
+| [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) | What transfers directly and what differs |
+| [Supported host forks](docs/PORTWATCH_HOSTS.md) | 74/74 reachable PC host forks (89 catalogued) & VODKA/Xbox layouts |
+| [Whitelists & server rules](docs/WHITELIST_AND_RULES.md) | In-launcher whitelist applications (`F02`) & rules gate (`F08`) |
+| [Instance worlds & cues](docs/INSTANCE_ENVIRONMENTS_AND_VARS.md) | Per-bucket weather/time (`F09`/`F10`) & [presentation cues](docs/PRESENTATION_EVENTS_API.md) (`F11`) |
+| [Typed events & scheduler](docs/TYPED_EVENTS_AND_SCHEDULER.md) | Schema-validated events (`F12`) & restartable tasks (`F13`) |
+| [Admin approvals & shifts](docs/ADMIN_APPROVAL_AND_TEMP_STAFF.md) | Two-person approvals (`F18`), webhooks (`F19`), & temp shifts (`F20`) |
+| [Conflict detector & blocking](docs/RESOURCE_CONFLICT_DETECTOR.md) | `americasm-cli conflicts` (`F15`) & [player blocking](docs/PLAYER_BLOCKING.md) (`F06`) |
+| [Host integration](docs/HOST_INTEGRATION.md) | How the client hooks into the game runtime |
+| [Game reference](docs/game/README.md) | Engine facts, natives, vehicles, and weapons on the supported build |
+| [Design system](DESIGN.md) | Colors, typography, and interface conventions |
 
 ### Offline reference
 
-Run these commands from the repository root to build the searchable reference, validate the [examples](examples/) and test the freeroam resource.
+Build the searchable docs site, validate the 29 bundled resources and examples, and check for resource conflicts:
 
 ```sh
 cargo run --locked -p americasm-api-docgen -- --html-site target/docs-site
+cargo run --locked -p americasm-cli -- validate resources
+cargo run --locked -p americasm-cli -- conflicts resources
 cargo run --locked -p americasm-cli -- validate examples
 cargo run --locked -p americasm-cli -- test examples/example-freeroam
 ```
 
-Open `target/docs-site/index.html` in your browser. Each example has instructions for trying it on a private server.
+Open `target/docs-site/index.html` in your browser.
 
 ## Code layout
 
@@ -186,21 +197,22 @@ Open `target/docs-site/index.html` in your browser. Each example has instruction
 
 | Directory | Contents |
 | --- | --- |
-| [Client](crates/americasm-client-asi/) | Windows client, server browser and in-game overlays |
-| [Protocol](crates/americasm-proto/) | UDP transport, X25519 handshake, ChaCha20-Poly1305 and reliable lanes |
-| `crates/americasm-script-*` | Lua, JavaScript and WASM runtimes |
-| [Voice](crates/americasm-voice/) | Proximity voice chat using Opus |
+| [Client](crates/americasm-client-asi/) | Windows client, overlays, weapon wheel, radio, voice page, and sync |
+| [Protocol](crates/americasm-proto/) | UDP transport, X25519 handshake, ChaCha20-Poly1305, and reliable lanes |
+| `crates/americasm-script-*` | Lua 5.4, C# (.NET 8), JavaScript, and WASM runtimes |
+| [DotNet Runtime](dotnet/) | `AmericasM.Runtime` `.NET 8` C# scripting host library |
+| [Voice](crates/americasm-voice/) | Proximity voice chat using Opus & WASAPI recovery |
 | [NUI](crates/americasm-nui/) | WebView2 overlays for resource interfaces |
 | [Server](apps/americasm-server/) | Dedicated server with SQLite or PostgreSQL storage |
 | [Web panel](apps/americasm-webpanel/) | Browser-based server administration |
-| [Installer](apps/americasm-installer/) | Setup, release signature checks and updates |
-| [Tools](tools/) | CLI, packet capture, benchmarks and documentation generator |
+| [Launcher & Installer](apps/americasm-installer/) | Direct2D/DirectWrite launcher, setup, signature checks, and delta updates |
+| [Tools](tools/) | CLI (`validate`, `conflicts`, `import-fivem`), packet capture, benchmarks, and docgen |
 
 </details>
 
 ### Build from source
 
-The full workspace includes the Windows client (`x86_64-pc-windows-msvc`). Run the following on Windows with Rust 1.88 or later. For Linux and macOS, use the [server build command](#host-a-server).
+The full workspace includes the Windows client (`x86_64-pc-windows-msvc`). Run the following on Windows with Rust 1.88+ (and `.NET 8 SDK` for C# tests):
 
 ```powershell
 cargo build --release --workspace
@@ -211,13 +223,13 @@ cargo test --workspace
 
 [Build status](https://github.com/Vonsek/AmericasM/actions/workflows/ci.yml) · [Open issues](https://github.com/Vonsek/AmericasM/issues) · [Pull requests](https://github.com/Vonsek/AmericasM/pulls)
 
-For a bug report, include the steps to reproduce it, what you expected and what happened. If you have a report from `americasm-diag.exe`, check it for private information before attaching it. Please report security issues privately.
+For bug reports, include steps to reproduce, expected vs actual behavior, and a redacted `americasm-diag.exe` bundle if relevant. Please report security issues privately.
 
-Before opening a pull request, run `cargo fmt`, `cargo clippy` and `cargo test --workspace`. Describe how you tested your change.
+Before opening a pull request, run `cargo fmt`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`.
 
 ## License
 
-The code in `crates/`, `apps/`, `tools/` and `docker/` uses [AGPL-3.0-or-later](LICENSE). The example resources in `resources/` and the stubs in `sdk/` use the [MIT license](resources/LICENSE). You can choose your own license for game modes built on them. See [third-party notices](THIRD_PARTY_NOTICES.md) for other licenses.
+The code in `crates/`, `apps/`, `tools/`, `dotnet/`, and `docker/` uses [AGPL-3.0-or-later](LICENSE). The bundled resources in `resources/` and stubs in `sdk/` use the [MIT license](resources/LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for other licenses.
 
 ## Disclaimer
 
