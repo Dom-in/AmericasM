@@ -12,6 +12,7 @@ pub mod appdata;
 pub mod crash_bundle;
 pub mod deeplink;
 pub mod delta_patch;
+pub mod game_dir;
 pub mod host;
 pub mod hub;
 pub mod launch_watch;

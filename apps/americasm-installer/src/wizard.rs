@@ -511,6 +511,11 @@ pub fn friendly_error(message: &str) -> FriendlyError {
             title: "That folder can't be used",
             hint: "Pick a normal folder on your PC (not a shortcut or a link), then try again.",
         }
+    } else if has(&["unusable game folder"]) {
+        FriendlyError {
+            title: "That game folder can't be used",
+            hint: "Its path is not a normal Windows path (for example D:\\Games\\GTA). Choose the game folder again.",
+        }
     } else {
         FriendlyError {
             title: "Something went wrong",

@@ -981,13 +981,23 @@ pub(crate) fn commit_verified_release(
     let local_appdata = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    commit_verified_release_with(target_dir, rel, local_appdata.as_deref())
+    // A host that ships no `configure.cmd` (VODKA) leaves `game-dir.txt` to Setup.
+    let game_dir = crate::game_dir::game_dir_to_record(target_dir);
+    commit_verified_release_with(
+        target_dir,
+        rel,
+        local_appdata.as_deref(),
+        game_dir.as_deref(),
+    )
 }
 
+/// [`commit_verified_release`] with `%LOCALAPPDATA%` and the game folder to record in a missing
+/// `game-dir.txt` passed in (`None`: leave it alone).
 pub(crate) fn commit_verified_release_with(
     target_dir: &Path,
     rel: &VerifiedRelease<'_>,
     local_appdata: Option<&Path>,
+    game_dir: Option<&Path>,
 ) -> Result<(), InstallerError> {
     let asi_sig = &rel.asi_sig;
     let mods_dir = target_dir.join(MODS_SUBDIR);
@@ -1095,7 +1105,14 @@ pub(crate) fn commit_verified_release_with(
     plan.push((line_path, format!("{RELEASE_LINE}\n").into_bytes(), false));
 
     apply_transactional_swaps(Some(&journal_path), &plan, None)
-        .map_err(|e| InstallerError::UpdateApply(format!("could not install the files: {e}")))
+        .map_err(|e| InstallerError::UpdateApply(format!("could not install the files: {e}")))?;
+
+    // The game folder, only created and only once the install is whole. A failure here leaves
+    // the install as it is: Play looks for the folder again before it starts.
+    if let Some(game_dir) = game_dir {
+        let _ = crate::game_dir::create_game_dir_file(target_dir, game_dir);
+    }
+    Ok(())
 }
 
 /// Journal of an update in progress, next to the install. It lists every file swap with the
