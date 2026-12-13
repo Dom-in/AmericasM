@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod local_state;
 pub(crate) mod remote_ped;
+pub(crate) mod sp_suppression;
 pub(crate) mod vehicle_seats;
 
 pub use self::local_state::{
@@ -28,12 +29,37 @@ pub use self::remote_ped::{
 use self::remote_ped::{
     PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step, recent_takeoff,
 };
+pub use self::sp_suppression::{
+    CONTENDED_ENTRY_DEFER_MAX, CarPhysicsMode, ContendedSeatDeferral,
+    HIT_REACTION_YIELD_MAX_DRIFT_SQ, PASSENGER_REDIRECT_COOLDOWN, PASSENGER_REDIRECT_MAX_SEAT,
+    PassengerRedirectState, RECENT_LOCAL_VEHICLES, TASK_TREE_SLOT_COUNT,
+    clear_seated_driver_eject_task, effective_vehicle_visual_flags,
+    local_ped_tasks_allow_passenger_redirect, note_recent_local_vehicle,
+    passenger_redirect_world_allows, read_ped_task_tree_vtables, select_passenger_redirect_seat,
+    set_block_ambient_vehicles, set_ped_config_flag_bit, should_block_ambient_vehicle_spawn,
+    should_clear_seated_driver_eject_task, should_sweep_ambient_vehicle,
+    should_yield_for_hit_reaction,
+};
+use self::sp_suppression::{
+    CarFeed, CarProtection, MpVehSpawnGuard, ParkedAngleCore, PassengerRedirectCandidate,
+    PassengerRedirectWorldGate, REL_GROUP_NO_RELATIONSHIP_HASH, WardrobeWakeEligibility,
+    car_physics_mode, collider_velocity, configure_remote_ped_combat_ai,
+    decode_wardrobe_remote_player_id, drive_car_physics_guarded, enable_ped_can_attack_friendly,
+    has_active_hit_reaction_or_ragdoll, is_local_aiming_rmb, is_server_confirmed_remote_driver,
+    parked_angle_eligible, passenger_redirect_entered_vehicle, plan_passenger_redirect,
+    read_car_body, should_wake_ped_after_wardrobe_equip,
+};
+#[cfg(test)]
+use self::sp_suppression::{
+    INTEL_TASK_TREE_PED_OFF, PED_CONFIG_FLAGS_MAX_INDEX, TASK_TREE_TASKS_ARRAY_OFF,
+    comp47_vehicle_ptr, parse_car_physics_mode, passenger_redirect_fence_clear,
+};
 pub use self::vehicle_seats::{
     LOCAL_SEAT_YIELD_MAX_SEAT, MAX_VEHICLE_SEAT_IDX, UnseatOutcome, VehicleSeatSnapshot,
     build_vehicle_seat_occupants, local_seat_yield_target, plan_unseat, seat_entry_of_handle,
     seat_of_handle, seats_all_empty,
 };
-pub(crate) use self::vehicle_seats::{confirmed_yield_occupancy, occupied_for_yield};
+pub(crate) use self::vehicle_seats::confirmed_yield_occupancy;
 use self::vehicle_seats::{
     AvatarDestination, DeferredDestroy, DeferredKind, ExitRetry, HANDLE_INDEX_MASK,
     SeatChangeFence, SeatTarget, SeatTry, VEH_SEAT_COUNT, observed_seat_number,
@@ -43,43 +69,13 @@ use self::vehicle_seats::{
 #[cfg(test)]
 use self::vehicle_seats::{
     SEAT_CHANGE_FENCE, SEAT_CHANGE_FENCE_TICKS, forget_if_same, local_seat_from_entries,
-    seat_retry_delay,
+    occupied_for_yield, seat_retry_delay,
 };
 
 use crate::process_mem::{ProcessMemory, SelfProcessMemory};
 
 /// Wire flag bit requesting server-side OneSync ambient street vehicle promotion (`owner = NONE`).
 pub const VEHICLE_FLAG_AMBIENT_PROMOTE: u16 = 0x8000;
-
-static BLOCK_AMBIENT_VEHICLES: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    static IN_MP_VEHICLE_SPAWN: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Enables or disables blocking of local random engine vehicle spawns (`CVehicleFactory::CreateVehicle + 8`).
-pub fn set_block_ambient_vehicles(block: bool) {
-    BLOCK_AMBIENT_VEHICLES.store(block, Ordering::Release);
-}
-
-/// Returns `true` when the ambient vehicle gate hook should suppress a non-MP vehicle spawn.
-#[inline]
-pub fn should_block_ambient_vehicle_spawn() -> bool {
-    BLOCK_AMBIENT_VEHICLES.load(Ordering::Acquire) && !IN_MP_VEHICLE_SPAWN.with(Cell::get)
-}
-
-struct MpVehSpawnGuard;
-impl MpVehSpawnGuard {
-    fn enter() -> Self {
-        IN_MP_VEHICLE_SPAWN.with(|c| c.set(true));
-        Self
-    }
-}
-impl Drop for MpVehSpawnGuard {
-    fn drop(&mut self) {
-        IN_MP_VEHICLE_SPAWN.with(|c| c.set(false));
-    }
-}
 
 /// Pre-streamed `(fw_model_id, var12)` payload armed strictly for the duration of
 /// `step_local_model_swap`'s `CGame::CreatePlayer` call so `world_create_player_sync_req_site`
@@ -379,31 +375,10 @@ pub const VEH_ORIENT_DEADZONE_RAD: f32 = 0.08;
 /// Fixed ring-buffer capacity for [`VehicleInterpBuffer`] (zero per-tick heap allocations).
 pub const VEH_INTERP_RING_CAP: usize = 16;
 
-/// Explicit neutral relationship group assigned on remote ped spawn (`REL_NO_RELATIONSHIP`).
-const REL_GROUP_NO_RELATIONSHIP_HASH: u32 = 0x252f_f97d;
-/// Base offset of the `CPedConfigFlags` bitfield inside `comp40` (`ped_comp_config_flags`).
-const PED_CONFIG_FLAGS_BASE_OFF: usize = 0x10;
-/// Upper bound on `CPedConfigFlags` bit indices touched through `set_ped_config_flag_bit`.
-const PED_CONFIG_FLAGS_MAX_INDEX: u16 = 512;
-/// `CPedConfigFlags` flag 121 (`CanAttackFriendly`: `byte [comp40 + 0x1f] |= 0x02`).
-const PED_CONFIG_FLAG_CAN_ATTACK_FRIENDLY: u16 = 121;
-/// `CPedEventGroup` combat/damage reaction exempt bit (`[comp1a + 0xd60] |= 0x02`).
-const EVENT_GROUP_COMBAT_REACTION_EXEMPT_OFF: usize = 0xd60;
-const EVENT_GROUP_COMBAT_REACTION_EXEMPT_BIT: u8 = 0x02;
-/// `CPedIntelligence::m_TaskTreePed` offset (`[intel + 0x650]`) & `m_Tasks[6]` (`[tree + 0x20]`).
-const INTEL_TASK_TREE_PED_OFF: usize = 0x650;
-const TASK_TREE_TASKS_ARRAY_OFF: usize = 0x20;
-const TASK_TREE_SLOT_COUNT: usize = 6;
 /// Ped ECS component slot `0x46` (`task_part` / alternate vehicle interaction pointer & flag).
 const PED_COMP_VEH_ALT_SLOT: usize = 0x46;
 const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
 const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
-/// Upper bound on deferring remote-driver recovery while a verified local entry transition runs.
-pub const CONTENDED_ENTRY_DEFER_MAX: Duration = Duration::from_millis(1500);
-/// Highest passenger seat index targeted by engine-intent passenger boarding redirect (`1..=3`).
-pub const PASSENGER_REDIRECT_MAX_SEAT: i8 = 3;
-/// Cooldown applied after voluntary vehicle exit or a passenger redirect warp on the same car.
-pub const PASSENGER_REDIRECT_COOLDOWN: Duration = Duration::from_millis(1200);
 const PED_HANDLE_TYPE_MASK: u32 = 0x003e_0000;
 const PED_HANDLE_TYPE_PED: u32 = 0x0006_0000;
 
@@ -1399,8 +1374,6 @@ pub const LOCO_DAMP_MAX_SPEED_MPS: f32 = 14.0;
 pub const LOCO_DAMP_DEADBAND_M: f32 = 0.08;
 /// Smooth heading slerp turn speed (`rad/s`).
 pub const LOCO_HEADING_SLERP_RAD_S: f32 = 6.5;
-/// Maximum drift (`3.0 m`) within which locomotion writes yield to Priority 0/1 melee hit reactions/ragdoll.
-pub const HIT_REACTION_YIELD_MAX_DRIFT_SQ: f32 = 3.0 * 3.0;
 
 /// Maximum simultaneous spawned remote player peds (prevents host engine ped pool exhaustion DoS).
 pub const MAX_REMOTE_PEDS: usize = 64;
@@ -3369,31 +3342,32 @@ impl StandaloneWorldSync {
 
     fn wake_after_equip(&self, equipped: &[(u64, usize)], mut wake: impl FnMut(&RemoteAvatar)) {
         for &(key, body) in equipped {
-            let Ok(raw) = u16::try_from(key) else {
+            let Some(pid) = decode_wardrobe_remote_player_id(key) else {
                 continue;
             };
-            let pid = PlayerId(raw);
             let Some(av) = self.avatars.get(&pid) else {
                 continue;
             };
             // This is a primary walking task. Sending it to an unrelated or
             // busy body can interrupt driving, a transfer or a running stride.
-            if pid.is_valid()
-                && av.ped_ptr == body
-                && av.missing_comps == 0
-                && !av.downed
-                && !av.waiting_for_car
-                && av.seated_veh.is_none()
-                && av.seat_try.is_none()
-                && av.exit_retry.is_none()
-                && !self.seat_fence.holds(body)
-                && !self.emotes.contains_active(pid)
-                && !av.height.is_jumping()
-                && !av.loco.active_move_task
-                && av.loco.last_gait == crate::locomotion::GaitTier::Idle
-                && av.loco.settling_xy().is_none()
-                && is_valid_ped_entity(body, av.handle, av.vtable)
-            {
+            let eligibility = WardrobeWakeEligibility {
+                pid_valid: pid.is_valid(),
+                ped_ptr_matches: av.ped_ptr == body,
+                missing_comps_zero: av.missing_comps == 0,
+                downed: av.downed,
+                waiting_for_car: av.waiting_for_car,
+                seated_veh_some: av.seated_veh.is_some(),
+                seat_try_some: av.seat_try.is_some(),
+                exit_retry_some: av.exit_retry.is_some(),
+                seat_fence_holds: self.seat_fence.holds(body),
+                emote_active: self.emotes.contains_active(pid),
+                height_jumping: av.height.is_jumping(),
+                loco_active_move_task: av.loco.active_move_task,
+                loco_gait_idle: av.loco.last_gait == crate::locomotion::GaitTier::Idle,
+                loco_settling_xy_some: av.loco.settling_xy().is_some(),
+                entity_valid: is_valid_ped_entity(body, av.handle, av.vtable),
+            };
+            if should_wake_ped_after_wardrobe_equip(&eligibility) {
                 wake(av);
             }
         }
@@ -4893,52 +4867,19 @@ impl StandaloneWorldSync {
             self.passenger_redirect.reset();
             return;
         };
-        // Drive the state machine strictly from `comp47` (`Comp47SeatState`) rather than
-        // `local_veh_ptr` (which falls back to `comp46+0xda0` on approach), so a `comp46`
-        // `veh_ptr -> driver_ped` approach transition never swallows the rising edge or falsely
-        // arms the 1200 ms exit cooldown.
-        let Some(comp47_veh) = local_snap.comp47_resolved_vehicle() else {
-            return;
-        };
-        let Some(target_ped_ptr) = self.passenger_redirect.observe_and_rising_target(
-            local_ped,
-            local_handle,
-            comp47_veh.map(Comp47VehiclePtr::as_raw),
-            local_snap.comp46.target_raw(),
-            now,
-        ) else {
+        // Drive the state machine strictly from typed `LocalVehicleSnapshot` (`Comp47SeatState` +
+        // `Comp46InteractionState`), so `comp46` fallback never swallows rising edges or arms
+        // exit cooldown, and `Comp47SeatState::Unknown` fails closed without mutating state.
+        let Some(target_ped_ptr) = self
+            .passenger_redirect
+            .observe_snapshot(local_ped, local_handle, local_snap, now)
+            .map(Comp46TargetPtr::as_raw)
+        else {
             return;
         };
 
-        // Gate 1: world / pause / swap state clean. Uses `is_game_paused()` rather than
-        // `is_gameplay_input_suppressed()` because `comp46+0xda0` is already a live engine
-        // boarding action (e.g. gamepad `Y` bypasses NUI keyboard focus such as `americasm-welcome`).
-        if !passenger_redirect_world_allows(
-            self.env.creator_lit,
-            self.pending_local_swap.is_some(),
-            self.own_veh_place.is_some(),
-            crate::overlay_d3d12::is_game_paused(),
-        ) {
-            return;
-        }
-        // Gate 2: `observe_and_rising_target` already requires `comp47_veh.is_none()` (`OnFoot`).
-        // Gate 3 & 4: local ped not dead/downed, not aiming, and task tree slots 0..=2 idle.
-        let bag_downed = local_player_id.is_some_and(|lpid| {
-            state_bags.get(BagTarget::Player(lpid), "player:downed") == Some(&BagValue::Bool(true))
-        });
-        let dead_or_downed = bag_downed
-            || unsafe {
-                engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, local_ped, Some(local_handle))
-            };
-        let local_tasks = unsafe { read_ped_task_tree_vtables(base, ext, local_handle) };
-        if !local_ped_tasks_allow_passenger_redirect(
-            local_tasks.as_ref(),
-            dead_or_downed,
-            is_local_aiming_rmb(),
-        ) {
-            return;
-        }
-        // Gate 5: target must be a live, server-confirmed remote driver in seat 0.
+        // Resolve live remote driver + tracked vehicle + seat table, then delegate all 8 policy
+        // gates to the pure `sp_suppression::plan_passenger_redirect` planner.
         let Some((driver_pid, vid, veh_ptr, driver_ped, driver_handle)) =
             self.avatars.iter().find_map(|(&pid, av)| {
                 if av.ped_ptr != target_ped_ptr
@@ -4956,53 +4897,67 @@ impl StandaloneWorldSync {
         else {
             return;
         };
-        // Gate 6: tracked live vehicle, cooldowns, and seat fence clear.
         let Some((driver_entry, rv_last_flags)) = self
             .vehicles
             .get(&vid)
             .filter(|rv| {
-                rv.veh_ptr == veh_ptr
-                    && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
+                rv.veh_ptr == veh_ptr && is_valid_vehicle_entity(veh_ptr, rv.handle, rv.vtable)
             })
             .map(|rv| (rv.driver_entry, rv.last_flags))
         else {
             return;
         };
-        if !self.passenger_redirect.can_redirect_vehicle(veh_ptr, now)
-            || !passenger_redirect_fence_clear(&self.seat_fence, local_ped, veh_ptr, driver_ped)
-        {
-            return;
-        }
-        // Gate 7: unlocked vehicle (flags + state bag) and verified free passenger seat 1..=3.
         let Some((_, veh_st)) = remote_vehicles.iter().find(|(id, _)| *id == vid) else {
             return;
         };
         let Some(seats) = (unsafe { read_vehicle_seat_occupants(base, cv, veh_ptr) }) else {
             return;
         };
+        let bag_downed = local_player_id.is_some_and(|lpid| {
+            state_bags.get(BagTarget::Player(lpid), "player:downed") == Some(&BagValue::Bool(true))
+        });
+        let dead_or_downed = bag_downed
+            || unsafe {
+                engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, local_ped, Some(local_handle))
+            };
+        let local_tasks = unsafe { read_ped_task_tree_vtables(base, ext, local_handle) };
         let bag_locked = state_bags.get(BagTarget::Entity(vid), "veh:locked")
             == Some(&BagValue::Bool(true));
-        let mut server_held: Vec<i8> = remote_players
-            .iter()
-            .filter(|(_, st)| (st.flags & player_flags::IN_VEHICLE) != 0 && st.veh_net_id == vid)
-            .map(|(_, st)| st.seat_idx)
-            .collect();
-        for &(seat_idx, _) in &veh_st.seat_occupants {
-            if !server_held.contains(&seat_idx) {
-                server_held.push(seat_idx);
-            }
-        }
-        let Some(target_seat) = select_passenger_redirect_seat(
-            veh_st.flags | rv_last_flags,
-            bag_locked,
-            &seats,
-            driver_entry,
-            driver_handle,
+
+        let world_gate = PassengerRedirectWorldGate {
+            creator_lit: self.env.creator_lit,
+            pending_local_swap: self.pending_local_swap.is_some(),
+            own_veh_place: self.own_veh_place.is_some(),
+            game_paused: crate::overlay_d3d12::is_game_paused(),
+        };
+        let candidate = PassengerRedirectCandidate {
+            local_ped,
             local_handle,
-            &server_held,
+            driver_pid,
+            driver_ped,
+            driver_handle,
+            vid,
+            veh_ptr,
+            veh_flags: veh_st.flags | rv_last_flags,
+            bag_locked,
+            seats: &seats,
+            driver_entry,
+            remote_players,
+            veh_seat_occupants: &veh_st.seat_occupants,
+            local_tasks: local_tasks.as_ref(),
+            dead_or_downed,
+            is_aiming: is_local_aiming_rmb(),
+        };
+        let Some(target_seat) = plan_passenger_redirect(
+            &self.passenger_redirect,
+            &self.seat_fence,
+            world_gate,
+            &candidate,
+            now,
         ) else {
             return;
         };
+
         // Gate 8: warp into verified free passenger seat, fence entities, and arm cooldown only
         // when `comp47` confirms entry (so a silently refused seat-2 warp on a 2-seater does not
         // spuriously arm the 1200 ms cooldown).
@@ -5508,11 +5463,13 @@ impl StandaloneWorldSync {
                     }
                 } else {
                     let mut t = av.begin_seat_request(target, now);
-                    let defer = seat_idx == 0
-                        && av.contended_deferral.should_defer(
-                            local_snap.is_entering_or_contending(veh_ptr, av.ped_ptr),
-                            now,
-                        );
+                    let defer = av.contended_deferral.should_defer_for_snapshot(
+                        seat_idx,
+                        &local_snap,
+                        veh_ptr,
+                        av.ped_ptr,
+                        now,
+                    );
                     if !defer && self.seat_fence.seat_try_due(&t, now) {
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
                         let blocked = t.blocked_or_deferred(before, local_seat, &self.vehicles, defer);
@@ -6826,8 +6783,6 @@ impl StandaloneWorldSync {
 pub const SPAWN_BLOCKER_RADIUS_M: f32 = 3.0;
 /// At most this many blockers are removed for one copy.
 const SPAWN_BLOCKERS_MAX: usize = 2;
-/// The local player's last cars kept safe from every removal.
-pub const RECENT_LOCAL_VEHICLES: usize = 8;
 
 /// The cars (`ptr, model, pos`) of another model than `model` within [`SPAWN_BLOCKER_RADIUS_M`]
 /// of `pos` that `spare` does not keep, nearest first, with their distance.
@@ -6845,16 +6800,6 @@ pub fn spawn_blockers(
         .collect();
     out.sort_by(|a, b| a.2.total_cmp(&b.2));
     out
-}
-
-/// Puts `handle` first in the local player's recent cars, keeping [`RECENT_LOCAL_VEHICLES`].
-pub fn note_recent_local_vehicle(ring: &mut VecDeque<u32>, handle: u32) {
-    if handle == 0 || ring.front() == Some(&handle) {
-        return;
-    }
-    ring.retain(|&h| h != handle);
-    ring.push_front(handle);
-    ring.truncate(RECENT_LOCAL_VEHICLES);
 }
 
 /// The game's new-vehicle table: offset in the world entity manager, its size on this build, and
@@ -7089,37 +7034,6 @@ fn scan_veh_pool_live(veh_pool_global: usize) -> Vec<(usize, u64, [f32; 3], f32)
 }
 // ---------------------------------------------------------------------------
 
-/// Returns `true` when an untracked local vehicle in `VEH_POOL` is safe to sweep by OneSync
-/// non-population-owner cleanup. Protects the active local vehicle, recently-exited local cars
-/// (5 s grace), tracked server vehicles, and recently-promoted ambient cars.
-#[allow(clippy::too_many_arguments)]
-pub fn should_sweep_ambient_vehicle(
-    veh_ptr: usize,
-    local_veh_ptr: Option<usize>,
-    last_local_veh: Option<(usize, Instant)>,
-    is_tracked_remote: bool,
-    is_recently_promoted: bool,
-    is_recent_local: bool,
-    dist_sq_to_local: f32,
-    now: Instant,
-) -> bool {
-    const LOCAL_EXIT_SWEEP_GRACE: Duration = Duration::from_secs(5);
-    if local_veh_ptr == Some(veh_ptr)
-        || is_tracked_remote
-        || is_recently_promoted
-        || is_recent_local
-    {
-        return false;
-    }
-    if let Some((last_ptr, exited_at)) = last_local_veh
-        && last_ptr == veh_ptr
-        && now.saturating_duration_since(exited_at) < LOCAL_EXIT_SWEEP_GRACE
-    {
-        return false;
-    }
-    dist_sq_to_local <= 220.0 * 220.0
-}
-
 /// Validates that a world coordinate triplet is finite and within `±MAX_WORLD_COORD_ABS`.
 #[inline]
 pub fn is_valid_world_pos(pos: [f32; 3]) -> bool {
@@ -7152,41 +7066,10 @@ fn heading_from_quat(q: [f32; 4]) -> f32 {
     sanitize_f32(siny_cosp.atan2(cosy_cosp))
 }
 
-/// Minimum squared distance (`4 m`) from the local player to BOTH the target
-/// and live vehicle positions before a parked angle recovery may run.
-const VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ: f32 = 4.0 * 4.0;
-
-#[inline]
-fn parked_angle_eligible(
-    moving: bool,
-    dead_reckoned: bool,
-    is_local_vehicle: bool,
-    local_is_occupant: bool,
-    local_pos: [f32; 3],
-    target_pos: [f32; 3],
-    readback: Option<[f32; 3]>,
-) -> bool {
-    !moving
-        && !dead_reckoned
-        && !is_local_vehicle
-        && !local_is_occupant
-        && dist_sq_3d(local_pos, target_pos) > VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ
-        && readback.is_some_and(|live| {
-            is_valid_world_pos(live)
-                && dist_sq_3d(local_pos, live) > VEH_PARKED_ANGLE_MIN_LOCAL_DIST_SQ
-        })
-}
-
-/// Bounded parked-vehicle orientation recovery: checks live engine rotation at
-/// most every 100 ms when parked (`Skip`) and requires two consecutive valid
-/// readings > 90 deg from target within 250 ms before issuing at most one
-/// `Resync` until the vehicle moves (`Move` / `Warp`) again.
+/// Thin `VehPoseWrite` adapter over [`sp_suppression::ParkedAngleCore`] (keeps `sp_suppression`
+/// strictly acyclic with zero upward dependency on `VehPoseWrite`).
 #[derive(Default, Debug)]
-struct ParkedAngle {
-    last_check: Option<Instant>,
-    far: bool,
-    attempted: bool,
-}
+struct ParkedAngle(ParkedAngleCore);
 
 impl ParkedAngle {
     fn refine(
@@ -7197,33 +7080,15 @@ impl ParkedAngle {
         target: [f32; 4],
         current: impl FnOnce() -> Option<[f32; 4]>,
     ) -> VehPoseWrite {
-        if matches!(plan, VehPoseWrite::Move | VehPoseWrite::Warp) {
-            *self = Self::default();
-            return plan;
-        }
-        if plan != VehPoseWrite::Skip || !eligible {
-            self.last_check = None;
-            self.far = false;
-            return plan;
-        }
-        let age = self
-            .last_check
-            .map(|last| now.saturating_duration_since(last));
-        if self.attempted || age.is_some_and(|gap| gap < Duration::from_millis(100)) {
-            return plan;
-        }
-        self.last_check = Some(now);
-        let valid = |q| (0.90..=1.10).contains(&quat_norm_sq(q));
-        let far = valid(target)
-            && current().is_some_and(|live| {
-                valid(live) && quat_angle_between_rad(live, target) > std::f32::consts::FRAC_PI_2
-            });
-        if far && self.far && age.is_some_and(|gap| gap <= Duration::from_millis(250)) {
-            self.attempted = true;
-            return VehPoseWrite::Resync;
-        }
-        self.far = far;
-        plan
+        let resync = self.0.refine_skip(
+            plan == VehPoseWrite::Skip,
+            matches!(plan, VehPoseWrite::Move | VehPoseWrite::Warp),
+            now,
+            eligible,
+            target,
+            current,
+        );
+        if resync { VehPoseWrite::Resync } else { plan }
     }
 }
 
@@ -7577,20 +7442,6 @@ pub fn slerp_heading(current_hdg: f32, target_hdg: f32, dt_s: f32) -> f32 {
     let delta = angle_delta_rad(tgt, cur);
     let max_step = LOCO_HEADING_SLERP_RAD_S * dt;
     cur + delta.clamp(-max_step, max_step)
-}
-
-/// Returns `true` when locomotion writes should yield to an active Priority 0 (`PhysicalResponse` /
-/// ragdoll) or Priority 1 (`EventResponseTemp` / melee hit flinch) task (`< 3.0 m` drift, non-warp).
-#[inline]
-pub fn should_yield_for_hit_reaction(
-    has_reaction_task: bool,
-    pos_delta_sq: f32,
-    force_snap: bool,
-) -> bool {
-    has_reaction_task
-        && !force_snap
-        && pos_delta_sq.is_finite()
-        && pos_delta_sq < HIT_REACTION_YIELD_MAX_DRIFT_SQ
 }
 
 /// Critically-damped 2nd-order (`SmoothDamp`, `zeta = 1.0`, zero overshoot) continuous horizontal
@@ -8402,31 +8253,6 @@ fn is_valid_ped_handle(ped_handle: u32) -> bool {
     ped_handle != 0 && (ped_handle & PED_HANDLE_TYPE_MASK) == PED_HANDLE_TYPE_PED
 }
 
-/// Bounded, non-proximity deferral state for remote-driver recovery while the local ped
-/// executes a verified engine vehicle-entry transition. Bare distance alone must never
-/// activate this guard; once `CONTENDED_ENTRY_DEFER_MAX` elapses, recovery resumes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ContendedSeatDeferral {
-    started_at: Option<Instant>,
-}
-
-impl ContendedSeatDeferral {
-    /// Returns `true` only while `local_entry_active` is verified by engine state (never
-    /// bare proximity) and the deferral has stayed within [`CONTENDED_ENTRY_DEFER_MAX`].
-    pub fn should_defer(&mut self, local_entry_active: bool, now: Instant) -> bool {
-        if !local_entry_active {
-            self.started_at = None;
-            return false;
-        }
-        let started = *self.started_at.get_or_insert(now);
-        now.saturating_duration_since(started) < CONTENDED_ENTRY_DEFER_MAX
-    }
-
-    pub fn reset(&mut self) {
-        self.started_at = None;
-    }
-}
-
 /// Reads the local ped's authoritative `comp47` seat state and `comp46+0xda0` interaction target
 /// in one pass, keeping the two pointer domains strictly separated by type.
 pub(crate) fn read_local_vehicle_snapshot(
@@ -8461,455 +8287,6 @@ pub(crate) fn read_local_vehicle_snapshot(
     })
     .unwrap_or_else(Comp46InteractionState::empty);
     LocalVehicleSnapshot::new(comp47, comp46)
-}
-
-/// Per-client rising-edge and cooldown tracker for redirecting ordinary `Y`/`F` carjack attempts
-/// on a remote-driven vehicle into a verified free passenger seat (`1..=3`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PassengerRedirectState {
-    last_local_ped: Option<(usize, u32)>,
-    prev_local_veh_ptr: Option<usize>,
-    prev_comp46_alt_ptr: Option<usize>,
-    last_exited_veh: Option<(usize, Instant)>,
-    last_redirect: Option<(usize, Instant)>,
-}
-
-impl PassengerRedirectState {
-    /// Updates state unconditionally every tick (in-car and on-foot) and returns
-    /// `Some(target_ped_ptr)` strictly on a 2-frame on-foot rising edge of `comp46+0xda0`.
-    pub fn observe_and_rising_target(
-        &mut self,
-        local_ped: usize,
-        local_handle: u32,
-        local_veh_ptr: Option<usize>,
-        comp46_alt_ptr: Option<usize>,
-        now: Instant,
-    ) -> Option<usize> {
-        let ped_id = (local_ped, local_handle);
-        if self.last_local_ped != Some(ped_id) {
-            self.reset();
-            self.last_local_ped = Some(ped_id);
-            self.prev_local_veh_ptr = local_veh_ptr;
-            self.prev_comp46_alt_ptr = comp46_alt_ptr;
-            return None;
-        }
-        if let Some(exited) = self.prev_local_veh_ptr
-            && local_veh_ptr != Some(exited)
-        {
-            self.last_exited_veh = Some((exited, now));
-        }
-        let was_on_foot = self.prev_local_veh_ptr.is_none();
-        let prev_alt = self.prev_comp46_alt_ptr;
-        self.prev_local_veh_ptr = local_veh_ptr;
-        self.prev_comp46_alt_ptr = comp46_alt_ptr;
-        if was_on_foot
-            && local_veh_ptr.is_none()
-            && comp46_alt_ptr.is_some()
-            && comp46_alt_ptr != prev_alt
-        {
-            comp46_alt_ptr
-        } else {
-            None
-        }
-    }
-
-    /// Returns `true` when `veh_ptr` is outside both the voluntary-exit and recent-redirect
-    /// cooldown windows (`PASSENGER_REDIRECT_COOLDOWN`).
-    pub fn can_redirect_vehicle(&self, veh_ptr: usize, now: Instant) -> bool {
-        let in_exit_cooldown = self.last_exited_veh.is_some_and(|(v, at)| {
-            v == veh_ptr && now.saturating_duration_since(at) < PASSENGER_REDIRECT_COOLDOWN
-        });
-        let in_redirect_cooldown = self.last_redirect.is_some_and(|(v, at)| {
-            v == veh_ptr && now.saturating_duration_since(at) < PASSENGER_REDIRECT_COOLDOWN
-        });
-        !in_exit_cooldown && !in_redirect_cooldown
-    }
-
-    pub fn record_redirect(&mut self, veh_ptr: usize, now: Instant) {
-        self.last_redirect = Some((veh_ptr, now));
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-}
-
-/// Maps live `comp47` seat state to `Some(Option<veh_ptr>)`, failing closed (`None`) on `Unknown`.
-#[cfg(test)]
-#[inline]
-fn comp47_vehicle_ptr(state: PedSeatState) -> Option<Option<usize>> {
-    match state {
-        PedSeatState::InVehicle { veh, .. } => Some(Some(veh)),
-        PedSeatState::OnFoot => Some(None),
-        PedSeatState::Unknown => None,
-    }
-}
-
-/// Returns `true` when post-warp `comp47` seat state confirms entry into `veh_ptr`.
-#[inline]
-fn passenger_redirect_entered_vehicle(after: PedSeatState, veh_ptr: usize) -> bool {
-    matches!(after, PedSeatState::InVehicle { veh, .. } if veh == veh_ptr)
-}
-
-/// Merges authoritative `veh:locked` state bag into `VehicleVisuals::flags` so native RAGE9 door
-/// lock state stays synchronized even on Lua-locked parked cars.
-#[inline]
-pub fn effective_vehicle_visual_flags(flags: u16, bag_locked: Option<bool>) -> u16 {
-    match bag_locked {
-        Some(true) => flags | vehicle_flags::LOCKED,
-        Some(false) => flags & !vehicle_flags::LOCKED,
-        None => flags,
-    }
-}
-
-/// World/pause gate for passenger boarding redirect. Intentionally excludes NUI keyboard focus
-/// (`nui_focus`) because `comp46+0xda0` is already a live engine boarding transition accepted by
-/// RAGE9 (e.g. gamepad `Y` while a non-blocking welcome HUD holds NUI focus).
-#[inline]
-pub fn passenger_redirect_world_allows(
-    creator_lit: bool,
-    pending_local_swap: bool,
-    own_veh_place: bool,
-    game_paused: bool,
-) -> bool {
-    !creator_lit && !pending_local_swap && !own_veh_place && !game_paused
-}
-
-/// Fail-closed combat/ragdoll/aiming/death gate for passenger boarding redirect.
-#[inline]
-pub fn local_ped_tasks_allow_passenger_redirect(
-    slots: Option<&[Option<usize>; TASK_TREE_SLOT_COUNT]>,
-    dead_or_downed: bool,
-    is_aiming: bool,
-) -> bool {
-    if dead_or_downed || is_aiming {
-        return false;
-    }
-    slots.is_some_and(|s| s[0].is_none() && s[1].is_none() && s[2].is_none())
-}
-
-/// Picks the first verified free passenger seat (`1..=PASSENGER_REDIRECT_MAX_SEAT`) on an
-/// unlocked vehicle whose learned `driver_entry` currently holds `driver_handle` and does not
-/// already contain `local_handle`. Never returns seat `0`.
-pub fn select_passenger_redirect_seat(
-    veh_flags: u16,
-    bag_locked: bool,
-    seats: &[u32; VEH_SEAT_COUNT],
-    driver_entry: Option<i8>,
-    driver_handle: u32,
-    local_handle: u32,
-    server_held_seats: &[i8],
-) -> Option<i8> {
-    if (veh_flags & vehicle_flags::LOCKED) != 0 || bag_locked {
-        return None;
-    }
-    let driver_slot = driver_entry?;
-    if seat_of_handle(seats, driver_handle) != Some(driver_slot) {
-        return None;
-    }
-    if seat_of_handle(seats, local_handle).is_some() {
-        return None;
-    }
-    let occupied = occupied_for_yield(seats, Some(driver_slot));
-    (1..=PASSENGER_REDIRECT_MAX_SEAT)
-        .filter(|s| !server_held_seats.contains(s))
-        .find(|&s| occupied.get(usize::from(s as u8)) == Some(&false))
-}
-
-fn passenger_redirect_fence_clear(
-    fence: &SeatChangeFence,
-    local_ped: usize,
-    veh_ptr: usize,
-    driver_ped: usize,
-) -> bool {
-    !fence.holds(local_ped)
-        && !fence.holds(veh_ptr)
-        && !fence.holds(driver_ped)
-        && !fence.is_parked(veh_ptr)
-}
-
-fn is_server_confirmed_remote_driver(
-    remote_players: &[(PlayerId, PlayerState)],
-    driver_pid: PlayerId,
-    vid: NetEntityId,
-) -> bool {
-    remote_players.iter().any(|&(pid, ref st)| {
-        pid == driver_pid
-            && (st.flags & player_flags::IN_VEHICLE) != 0
-            && st.veh_net_id == vid
-            && st.seat_idx == 0
-    })
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn is_local_aiming_rmb() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    const VK_RBUTTON: i32 = 0x02;
-    crate::runtime::game_window_is_foreground()
-        && (unsafe { GetAsyncKeyState(VK_RBUTTON) } as u16 & 0x8000) != 0
-}
-
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-fn is_local_aiming_rmb() -> bool {
-    false
-}
-
-/// Sets or clears a verified `CPedConfigFlags` bit in `comp40` (`[comp40 + 0x10 + idx/8]`)
-/// via the AOB-resolved `ped_comp_config_flags` getter.
-///
-/// # Safety
-/// Must run on the main script tick thread with a valid live `ped_handle` and verified `flag_index`.
-pub unsafe fn set_ped_config_flag_bit(
-    base: usize,
-    ext: &ResolvedExtendedSync,
-    ped_handle: u32,
-    flag_index: u16,
-    enable: bool,
-) -> bool {
-    let Some(getter_rva) = ext.ped_comp_config_flags else {
-        return false;
-    };
-    if flag_index >= PED_CONFIG_FLAGS_MAX_INDEX
-        || !is_plausible_user_ptr(base)
-        || !is_valid_ped_handle(ped_handle)
-    {
-        return false;
-    }
-    type GetFlagsFn = unsafe extern "C" fn(u32) -> *mut u8;
-    let get_flags: GetFlagsFn = unsafe { std::mem::transmute(base + getter_rva) };
-    let comp40 = unsafe { get_flags(ped_handle) } as usize;
-    if !is_plausible_user_ptr(comp40) {
-        return false;
-    }
-    let byte_off = PED_CONFIG_FLAGS_BASE_OFF + usize::from(flag_index / 8);
-    let bit_mask = 1u8 << (flag_index % 8);
-    let addr = comp40 + byte_off;
-    let Some(cur) = read_u8_safe(addr) else {
-        return false;
-    };
-    let next = if enable {
-        cur | bit_mask
-    } else {
-        cur & !bit_mask
-    };
-    write_u8_safe(addr, next)
-}
-
-/// Enables `CPedConfigFlags` flag 121 (`CanAttackFriendly`: `byte [comp40 + 0x1f] |= 0x02`)
-/// using the AOB-resolved `ped_comp_config_flags` getter so melee lock-on works on remote peds.
-unsafe fn enable_ped_can_attack_friendly(
-    base: usize,
-    ext: &ResolvedExtendedSync,
-    ped_handle: u32,
-) -> bool {
-    // SAFETY: caller upholds main-thread and live-handle invariants for verified flag 121.
-    unsafe {
-        set_ped_config_flag_bit(
-            base,
-            ext,
-            ped_handle,
-            PED_CONFIG_FLAG_CAN_ATTACK_FRIENDLY,
-            true,
-        )
-    }
-}
-
-/// Suppresses ambient AI wandering/fleeing on a remote ped while exempting melee/damage hit
-/// reactions (`[comp1a + 0xd60] |= 0x02`) using strictly AOB-resolved symbols.
-unsafe fn configure_remote_ped_combat_ai(
-    base: usize,
-    ext: &ResolvedExtendedSync,
-    ped_handle: u32,
-) -> bool {
-    let (Some(ev_group_rva), Some(set_block_rva), Some(flush_rva)) = (
-        ext.ped_comp_event_group,
-        ext.set_blocking_non_temp_events,
-        ext.flush_all_events,
-    ) else {
-        return false;
-    };
-    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
-        return false;
-    }
-    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
-    type SetBlockingFn = unsafe extern "C" fn(*mut u8, u8);
-    type FlushFn = unsafe extern "C" fn(*mut u8);
-
-    let get_comp1a: GetCompFn = unsafe { std::mem::transmute(base + ev_group_rva) };
-    let comp1a = unsafe { get_comp1a(ped_handle) };
-    if !is_plausible_user_ptr(comp1a as usize) {
-        return false;
-    }
-    let set_blocking: SetBlockingFn = unsafe { std::mem::transmute(base + set_block_rva) };
-    let flush: FlushFn = unsafe { std::mem::transmute(base + flush_rva) };
-    unsafe {
-        set_blocking(comp1a, 1);
-        let exempt_addr = (comp1a as usize) + EVENT_GROUP_COMBAT_REACTION_EXEMPT_OFF;
-        if let Some(cur) = read_u8_safe(exempt_addr) {
-            let _ = write_u8_safe(exempt_addr, cur | EVENT_GROUP_COMBAT_REACTION_EXEMPT_BIT);
-        }
-        flush(comp1a);
-    }
-
-    if let (Some(intel_rva), Some(tree_vt_rva), Some(clear_rva)) = (
-        ext.ped_comp_intelligence,
-        ext.vtable_task_tree_ped,
-        ext.clear_task_at_priority,
-    ) {
-        let get_intel: GetCompFn = unsafe { std::mem::transmute(base + intel_rva) };
-        let intel = unsafe { get_intel(ped_handle) } as usize;
-        if is_plausible_user_ptr(intel)
-            && let Some(tree) = read_usize_safe(intel + INTEL_TASK_TREE_PED_OFF)
-            && is_plausible_user_ptr(tree)
-            && read_usize_safe(tree).is_some_and(|vt| vt.wrapping_sub(base) == tree_vt_rva)
-        {
-            type ClearPrioFn = unsafe extern "C" fn(*mut u8, u32);
-            let clear_prio: ClearPrioFn = unsafe { std::mem::transmute(base + clear_rva) };
-            for prio in [1u32, 2u32, 3u32] {
-                unsafe { clear_prio(tree as *mut u8, prio) };
-            }
-        }
-    }
-    true
-}
-
-/// Reads the vtable RVAs (relative to `base`) of all 6 `CTaskTreePed::m_Tasks[0..6]` priority
-/// slots for `ped_handle`. Returns `None` if `ped_comp_intelligence` / `vtable_task_tree_ped`
-/// are unresolved or the task tree fails vtable verification.
-///
-/// # Safety
-/// Must run on the main script tick thread with a valid live `ped_handle`.
-pub unsafe fn read_ped_task_tree_vtables(
-    base: usize,
-    ext: &ResolvedExtendedSync,
-    ped_handle: u32,
-) -> Option<[Option<usize>; TASK_TREE_SLOT_COUNT]> {
-    let (Some(intel_rva), Some(tree_vt_rva)) =
-        (ext.ped_comp_intelligence, ext.vtable_task_tree_ped)
-    else {
-        return None;
-    };
-    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
-        return None;
-    }
-    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
-    let get_intel: GetCompFn = unsafe { std::mem::transmute(base + intel_rva) };
-    let intel = unsafe { get_intel(ped_handle) } as usize;
-    if !is_plausible_user_ptr(intel) {
-        return None;
-    }
-    let tree = read_usize_safe(intel + INTEL_TASK_TREE_PED_OFF)?;
-    if !is_plausible_user_ptr(tree)
-        || !read_usize_safe(tree).is_some_and(|vt| vt.wrapping_sub(base) == tree_vt_rva)
-    {
-        return None;
-    }
-    let mut out = [None; TASK_TREE_SLOT_COUNT];
-    for (slot, dest) in out.iter_mut().enumerate() {
-        let task = read_usize_safe(tree + TASK_TREE_TASKS_ARRAY_OFF + slot * 8).unwrap_or(0);
-        if is_plausible_user_ptr(task)
-            && let Some(vt) = read_usize_safe(task)
-            && is_plausible_user_ptr(vt)
-        {
-            *dest = Some(vt.wrapping_sub(base));
-        }
-    }
-    Some(out)
-}
-
-/// Returns `true` when `CTaskTreePed::m_Tasks` has an active Priority-1 forced-exit /
-/// event-response task while Priority-0 physical response / ragdoll is inactive.
-#[inline]
-pub fn should_clear_seated_driver_eject_task(
-    slots: &[Option<usize>; TASK_TREE_SLOT_COUNT],
-) -> bool {
-    slots[0].is_none() && slots[1].is_some()
-}
-
-/// Clears a Priority-1 forced-exit task (`CTaskTreePed::m_Tasks[1]`) from a confirmed seated
-/// remote driver without touching Priority 0 (ragdoll/death) or Priority 5 (seated driving).
-/// Flushes pending `comp1a` events when AOB-resolved so the jack event does not immediately
-/// re-queue Priority 1. Returns the cleared Priority-1 task vtable RVA if a clear ran.
-///
-/// # Safety
-/// Must run on the main script tick thread with a valid live `ped_handle`.
-pub unsafe fn clear_seated_driver_eject_task(
-    base: usize,
-    ext: &ResolvedExtendedSync,
-    ped_handle: u32,
-) -> Option<usize> {
-    let slots = unsafe { read_ped_task_tree_vtables(base, ext, ped_handle) }?;
-    if !should_clear_seated_driver_eject_task(&slots) {
-        return None;
-    }
-    let (Some(intel_rva), Some(tree_vt_rva), Some(clear_rva)) = (
-        ext.ped_comp_intelligence,
-        ext.vtable_task_tree_ped,
-        ext.clear_task_at_priority,
-    ) else {
-        return None;
-    };
-    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
-    type ClearPrioFn = unsafe extern "C" fn(*mut u8, u32);
-    type FlushFn = unsafe extern "C" fn(*mut u8);
-
-    let get_intel: GetCompFn = unsafe { std::mem::transmute(base + intel_rva) };
-    let intel = unsafe { get_intel(ped_handle) } as usize;
-    if !is_plausible_user_ptr(intel) {
-        return None;
-    }
-    let tree = read_usize_safe(intel + INTEL_TASK_TREE_PED_OFF)?;
-    if !is_plausible_user_ptr(tree)
-        || !read_usize_safe(tree).is_some_and(|vt| vt.wrapping_sub(base) == tree_vt_rva)
-    {
-        return None;
-    }
-    if let (Some(ev_group_rva), Some(flush_rva)) = (ext.ped_comp_event_group, ext.flush_all_events)
-    {
-        let get_comp1a: GetCompFn = unsafe { std::mem::transmute(base + ev_group_rva) };
-        let comp1a = unsafe { get_comp1a(ped_handle) };
-        if is_plausible_user_ptr(comp1a as usize) {
-            let flush: FlushFn = unsafe { std::mem::transmute(base + flush_rva) };
-            unsafe { flush(comp1a) };
-        }
-    }
-    let clear_prio: ClearPrioFn = unsafe { std::mem::transmute(base + clear_rva) };
-    unsafe { clear_prio(tree as *mut u8, 1) };
-    slots[1]
-}
-
-/// Returns `true` when `ped_handle` has an active Priority 0 (`PhysicalResponse` / ragdoll) or
-/// Priority 1 (`EventResponseTemp` / melee hit flinch) task via AOB-resolved `CTaskTreePed`.
-unsafe fn has_active_hit_reaction_or_ragdoll(
-    base: usize,
-    ext: &ResolvedExtendedSync,
-    ped_handle: u32,
-) -> bool {
-    let (Some(intel_rva), Some(tree_vt_rva)) =
-        (ext.ped_comp_intelligence, ext.vtable_task_tree_ped)
-    else {
-        return false;
-    };
-    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
-        return false;
-    }
-    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
-    let get_intel: GetCompFn = unsafe { std::mem::transmute(base + intel_rva) };
-    let intel = unsafe { get_intel(ped_handle) } as usize;
-    if !is_plausible_user_ptr(intel) {
-        return false;
-    }
-    let Some(tree) = read_usize_safe(intel + INTEL_TASK_TREE_PED_OFF) else {
-        return false;
-    };
-    if !is_plausible_user_ptr(tree)
-        || !read_usize_safe(tree).is_some_and(|vt| vt.wrapping_sub(base) == tree_vt_rva)
-    {
-        return false;
-    }
-    let prio0 = read_usize_safe(tree + TASK_TREE_TASKS_ARRAY_OFF).unwrap_or(0);
-    let prio1 = read_usize_safe(tree + TASK_TREE_TASKS_ARRAY_OFF + 8).unwrap_or(0);
-    is_plausible_user_ptr(prio0) || is_plausible_user_ptr(prio1)
 }
 
 unsafe fn engine_set_ped_pos(
@@ -9091,125 +8468,6 @@ unsafe fn engine_set_veh_pos(
     unsafe { f(veh as *mut u8, &v, 1, 1, u8::from(warp)) };
 }
 
-/// How remote cars' physics bodies are driven (the `car_physics` switch, v10.20).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CarPhysicsMode {
-    /// Pose writes only: the body sleeps and the wheels never turn.
-    Off,
-    /// After each pose write a moving remote car's body is woken and handed its network velocity
-    /// and spin, so the engine's own physics turns its wheels and reacts to hits (vimp item 1).
-    Wake,
-}
-
-fn parse_car_physics_mode(s: &str) -> Option<CarPhysicsMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "wake" | "on" => Some(CarPhysicsMode::Wake),
-        "off" => Some(CarPhysicsMode::Off),
-        _ => None,
-    }
-}
-
-/// The `car_physics` switch: the replicated convar, else `AMERICASM_CAR_PHYSICS` (a test
-/// override read once), else off.
-fn car_physics_mode(state_bags: &StateBagStore) -> CarPhysicsMode {
-    if let Some(BagValue::Str(s)) = state_bags.get(BagTarget::Global, "__convar:car_physics")
-        && let Some(mode) = parse_car_physics_mode(s)
-    {
-        return mode;
-    }
-    static ENV: std::sync::OnceLock<Option<CarPhysicsMode>> = std::sync::OnceLock::new();
-    ENV.get_or_init(|| {
-        std::env::var("AMERICASM_CAR_PHYSICS")
-            .ok()
-            .and_then(|s| parse_car_physics_mode(&s))
-    })
-    .unwrap_or(CarPhysicsMode::Off)
-}
-
-/// A car's physics body as the engine keeps it: the physical component, the body, its level
-/// state (`+0x156`: 1 active, 2 asleep, 3 fixed) and its collider (`+0x20`, set only while
-/// active; it holds the body's velocity at `+0xD0`).
-#[derive(Debug, Clone, Copy)]
-struct CarBody {
-    comp: usize,
-    body: usize,
-    state: u8,
-    collider: usize,
-}
-
-const CAR_BODY_STATE_OFF: usize = 0x156;
-/// A body's own collision filter: what it collides with (include flags, u32).
-const CAR_BODY_INCLUDE_FLAGS_OFF: usize = 0x100;
-/// Include bits an awake remote car must not have: movable props (13), plants and palms (19)
-/// and a special prop group (26). Roads, buildings, cars and peds stay in.
-const REMOTE_CAR_SKIP_INCLUDE: u32 = (1 << 13) | (1 << 19) | (1 << 26);
-
-/// Takes props and plants out of a remote car body's own collision filter, so an awake copy
-/// cannot knock palms and poles over. Returns the include flags before, when the body is found.
-/// The model's shared filter (`[body+8]`) is left alone.
-///
-/// # Safety
-/// Script thread; `cv.physical_comp_by_id` is the verified lookup of the running image.
-unsafe fn trim_remote_car_filter(
-    base: usize,
-    cv: &ResolvedCombatVehicleSync,
-    handle: u32,
-) -> Option<u32> {
-    let body = unsafe { read_car_body(base, cv, handle) }?.body;
-    let at = body + CAR_BODY_INCLUDE_FLAGS_OFF;
-    if !is_readable_range(at, 4) || !is_writable_range(at, 4) {
-        return None;
-    }
-    // SAFETY: 4 bytes of the live body, checked readable and writable just above.
-    let before = unsafe { (at as *const u32).read_volatile() };
-    if before & REMOTE_CAR_SKIP_INCLUDE != 0 {
-        // SAFETY: same field as the read above.
-        unsafe { (at as *mut u32).write_volatile(before & !REMOTE_CAR_SKIP_INCLUDE) };
-    }
-    Some(before)
-}
-const CAR_BODY_COLLIDER_OFF: usize = 0x20;
-const CAR_COLLIDER_VEL_OFF: usize = 0xD0;
-
-/// # Safety
-/// Script thread; `cv.physical_comp_by_id` is the verified lookup of the running image.
-unsafe fn read_car_body(
-    base: usize,
-    cv: &ResolvedCombatVehicleSync,
-    handle: u32,
-) -> Option<CarBody> {
-    let rva = cv.physical_comp_by_id?;
-    type CompFn = unsafe extern "C" fn(u32) -> usize;
-    let lookup: CompFn = unsafe { std::mem::transmute(base + rva) };
-    let comp = unsafe { lookup(handle) };
-    if !is_plausible_user_ptr(comp) {
-        return None;
-    }
-    let inst = read_usize_safe(comp + 8)? & !0xF;
-    if !is_plausible_user_ptr(inst) {
-        return None;
-    }
-    let body = read_usize_safe(inst + 0x38)?;
-    if !is_plausible_user_ptr(body) {
-        return None;
-    }
-    Some(CarBody {
-        comp,
-        body,
-        state: read_u8_safe(body + CAR_BODY_STATE_OFF)?,
-        collider: read_usize_safe(body + CAR_BODY_COLLIDER_OFF).unwrap_or(0),
-    })
-}
-
-/// The velocity an awake body's collider holds.
-fn collider_velocity(collider: usize) -> Option<[f32; 3]> {
-    if !is_plausible_user_ptr(collider) || !is_readable_range(collider + CAR_COLLIDER_VEL_OFF, 12) {
-        return None;
-    }
-    // SAFETY: 12 bytes checked readable just above.
-    Some(unsafe { std::ptr::read_unaligned((collider + CAR_COLLIDER_VEL_OFF) as *const [f32; 3]) })
-}
-
 /// Most entities of each kind one F9 capture logs.
 const CAPTURE_MAX: usize = 48;
 
@@ -9311,79 +8569,7 @@ impl StandaloneWorldSync {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CarProtection {
-    Unchecked,
-    Refused,
-    Applied,
-}
-
-/// What happened when a remote car was handed its network motion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CarFeed {
-    /// Body awake, velocity and spin set.
-    Fed,
-    /// Protection was unavailable or the engine declined the wake.
-    Refused,
-    /// No body or a missing signature.
-    NoBody,
-}
-
-/// Wakes a remote car's body the way the engine does before a velocity change
-/// (`phys_activate_get_collider`), and only when it is awake sets its velocity and spin through
-/// the setters behind the velocity natives: a velocity given to a sleeping body is dropped.
-///
-/// # Safety
-/// Script thread, live remote car, verified RVAs.
-unsafe fn wake_and_feed_car(
-    base: usize,
-    cv: &ResolvedCombatVehicleSync,
-    handle: u32,
-    vel: [f32; 3],
-    ang_vel: [f32; 3],
-) -> (CarFeed, Option<CarBody>) {
-    let (Some(wake), Some(reason), Some(set_vel), Some(set_spin)) = (
-        cv.phys_activate_get_collider,
-        cv.phys_activate_reason_default,
-        cv.physical_set_velocity,
-        cv.physical_set_angular_velocity,
-    ) else {
-        return (CarFeed::NoBody, None);
-    };
-    let Some(before) = (unsafe { read_car_body(base, cv, handle) }) else {
-        return (CarFeed::NoBody, None);
-    };
-    type WakeFn = unsafe extern "C" fn(usize, usize) -> usize;
-    let wake: WakeFn = unsafe { std::mem::transmute(base + wake) };
-    let collider = unsafe { wake(before.body, base + reason) };
-    if !is_plausible_user_ptr(collider) {
-        return (CarFeed::Refused, Some(before));
-    }
-    type SetVecFn = unsafe extern "C" fn(usize, *const Vec4Aligned);
-    let v = Vec4Aligned([
-        sanitize_f32(vel[0]),
-        sanitize_f32(vel[1]),
-        sanitize_f32(vel[2]),
-        0.0,
-    ]);
-    let w = Vec4Aligned([
-        sanitize_f32(ang_vel[0]),
-        sanitize_f32(ang_vel[1]),
-        sanitize_f32(ang_vel[2]),
-        0.0,
-    ]);
-    unsafe {
-        let f: SetVecFn = std::mem::transmute(base + set_vel);
-        f(before.comp, &v);
-        let g: SetVecFn = std::mem::transmute(base + set_spin);
-        g(before.comp, &w);
-    }
-    (CarFeed::Fed, Some(before))
-}
-
-/// `car_physics = wake` for one moving remote car this frame, with its log lines: the first
-/// feed (body state before, the result) and a check one second later (state, collider velocity
-/// against the network one).
+/// Thin `RemoteVehicle` adapter over [`sp_suppression::drive_car_physics_guarded`].
 ///
 /// # Safety
 /// Script thread, live remote car, verified RVAs.
@@ -9396,73 +8582,23 @@ unsafe fn drive_car_physics(
     ang_vel: [f32; 3],
     now: Instant,
 ) -> CarFeed {
-    if rv.damage_proof == CarProtection::Unchecked {
-        // The current health setter rejects vehicles. Keep the interpolated
-        // pose instead of waking a copy that can take damage on this client.
-        // SAFETY: live entity on the script thread. The wrapper checks its type.
-        let applied = unsafe { engine_set_ped_invincible(base, cv, rv.veh_ptr, true) };
-        rv.damage_proof = if applied {
-            CarProtection::Applied
-        } else {
-            CarProtection::Refused
-        };
-        crate::diag_log::log(
-            "car_damage_proof",
-            &format!("vid={} on={applied} wake={:?}", vid.0, rv.damage_proof),
-        );
+    let veh_ptr = rv.veh_ptr;
+    // SAFETY: live remote vehicle on script thread with verified RVAs.
+    unsafe {
+        drive_car_physics_guarded(
+            base,
+            cv,
+            vid,
+            rv.handle,
+            &mut rv.damage_proof,
+            &mut rv.physics_fed_at,
+            &mut rv.physics_checked,
+            vel,
+            ang_vel,
+            now,
+            || engine_set_ped_invincible(base, cv, veh_ptr, true),
+        )
     }
-    if rv.damage_proof != CarProtection::Applied {
-        return CarFeed::Refused;
-    }
-    let (feed, before) = unsafe { wake_and_feed_car(base, cv, rv.handle, vel, ang_vel) };
-    // Every frame: the engine may rebuild the filter when the body changes level state.
-    let include_before = unsafe { trim_remote_car_filter(base, cv, rv.handle) };
-    match rv.physics_fed_at {
-        None if feed != CarFeed::NoBody => {
-            rv.physics_fed_at = Some(now);
-            crate::diag_log::log(
-                "car_physics_wake",
-                &format!(
-                    "vid={} state_before={} collider_before=0x{:X} include_before={} result={:?} vel=[{:.1},{:.1},{:.1}]",
-                    vid.0,
-                    before.map_or(0, |b| b.state),
-                    before.map_or(0, |b| b.collider),
-                    include_before.map_or_else(|| "?".to_owned(), |f| format!("0x{f:08X}")),
-                    feed,
-                    vel[0],
-                    vel[1],
-                    vel[2],
-                ),
-            );
-        }
-        Some(t)
-            if !rv.physics_checked
-                && now.saturating_duration_since(t) >= Duration::from_secs(1) =>
-        {
-            rv.physics_checked = true;
-            let after = unsafe { read_car_body(base, cv, rv.handle) };
-            let body_vel = after.and_then(|b| collider_velocity(b.collider));
-            crate::diag_log::log(
-                "car_physics_check",
-                &format!(
-                    "vid={} state={} collider=0x{:X} vel_net=[{:.1},{:.1},{:.1}] vel_body={} last={:?}",
-                    vid.0,
-                    after.map_or(0, |b| b.state),
-                    after.map_or(0, |b| b.collider),
-                    vel[0],
-                    vel[1],
-                    vel[2],
-                    body_vel.map_or_else(
-                        || "none".to_owned(),
-                        |r| format!("[{:.1},{:.1},{:.1}]", r[0], r[1], r[2])
-                    ),
-                    feed,
-                ),
-            );
-        }
-        _ => {}
-    }
-    feed
 }
 
 unsafe fn engine_set_veh_matrix(
