@@ -1560,6 +1560,16 @@ struct RemoteAvatar {
     downed: bool,
 }
 
+impl RemoteAvatar {
+    /// An issued job can have seated the ped even if this tick's read failed.
+    /// This hint can delay cleanup. It never authorizes an engine call.
+    fn possible_vehicle(&self) -> Option<usize> {
+        self.seated_veh
+            .or_else(|| self.seat_try.filter(|t| t.sent).map(|t| t.target))
+            .map(|(_, _, car)| car)
+    }
+}
+
 /// Where a remote ped sits: (vehicle net id, seat, engine vehicle pointer).
 type SeatTarget = (NetEntityId, i8, usize);
 
@@ -4637,9 +4647,28 @@ impl StandaloneWorldSync {
                 is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh)
             })
         };
-        if from_veh != 0 {
+        let protect = if from_veh != 0 {
+            Some(from_veh)
+        } else {
+            match outcome {
+                // A missing component alone is common on simplified distant peds.
+                UnseatOutcome::Unknown => av.possible_vehicle(),
+                UnseatOutcome::Unavailable
+                | UnseatOutcome::VehicleGone
+                | UnseatOutcome::StillSeated => {
+                    // A seat was seen, but the exit could not run. Keep the ped
+                    // even if its vehicle vanished from our net bindings.
+                    match read_ped_seat_state(base, ext, av.ped_ptr, av.handle) {
+                        PedSeatState::InVehicle { veh, .. } => Some(veh),
+                        _ => Some(av.possible_vehicle().unwrap_or(0)),
+                    }
+                }
+                UnseatOutcome::OnFoot | UnseatOutcome::Unseated => None,
+            }
+        };
+        if let Some(car) = protect {
             self.seat_fence
-                .record(av.ped_ptr, from_veh, self.tick_counter, now);
+                .record(av.ped_ptr, car, self.tick_counter, now);
         }
         if !matches!(outcome, UnseatOutcome::OnFoot | UnseatOutcome::Unknown) {
             crate::diag_log::log(
@@ -4706,13 +4735,7 @@ impl StandaloneWorldSync {
         now: Instant,
     ) {
         for (pid, av) in &mut self.avatars {
-            let tracked = av.seated_veh.is_some_and(|(_, _, v)| v == veh_ptr);
-            if tracked {
-                av.seated_veh = None;
-            }
-            if av.seat_try.is_some_and(|t| t.target.2 == veh_ptr) {
-                av.seat_try = None;
-            }
+            let tracked = av.possible_vehicle() == Some(veh_ptr);
             if !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
                 continue;
             }
@@ -4721,9 +4744,28 @@ impl StandaloneWorldSync {
             let (outcome, from_veh) = unsafe {
                 engine_unseat_ped_now(base, ext, cv, av.ped_ptr, av.handle, |v| v == veh_ptr)
             };
-            if from_veh != 0 {
+            // With this callback VehicleGone means a different vehicle.
+            // Retain a possible attachment for the next observed on-foot tick.
+            let unresolved = matches!(
+                outcome,
+                UnseatOutcome::StillSeated | UnseatOutcome::Unavailable
+            ) || (tracked && outcome == UnseatOutcome::Unknown);
+            if from_veh != 0 || unresolved {
                 self.seat_fence
-                    .record(av.ped_ptr, from_veh, self.tick_counter, now);
+                    .record(av.ped_ptr, veh_ptr, self.tick_counter, now);
+            }
+            if !unresolved {
+                if av.seated_veh.is_some_and(|(_, _, car)| car == veh_ptr) {
+                    av.seated_veh = None;
+                }
+                if av.seat_try.is_some_and(|t| {
+                    t.target.2 == veh_ptr
+                        && !(t.sent
+                            && self.seat_fence.holds(av.ped_ptr)
+                            && outcome == UnseatOutcome::OnFoot)
+                }) {
+                    av.seat_try = None;
+                }
             }
             if !tracked
                 && !matches!(
@@ -14507,6 +14549,80 @@ mod layout_tests {
     // The title uses the low four address bits as tags on components.
     #[repr(align(16))]
     struct AlignedSeatFixture<T>(T);
+
+    fn attached_avatar(
+        now: Instant,
+        ped: &mut [u8; 256],
+        target: SeatTarget,
+        confirmed: bool,
+    ) -> RemoteAvatar {
+        let mut pending = SeatTry::new(target, now);
+        pending.sent = true;
+        let mut av = waiting_avatar(now, pending);
+        if confirmed {
+            av.seat_try = None;
+            av.seated_veh = Some(target);
+        }
+        av.ped_ptr = ped.as_ptr() as usize;
+        av.vtable = 0x1234_9870;
+        av.handle = 0x0086_0000;
+        ped[..size_of::<usize>()].copy_from_slice(&av.vtable.to_ne_bytes());
+        ped[ENTITY_TYPE_OFF] = ENTITY_TYPE_PED;
+        ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&av.handle.to_ne_bytes());
+        assert!(is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable));
+        av
+    }
+
+    #[test]
+    fn unreadable_exit_during_despawn_keeps_both_objects_for_rechecking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DELETED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn delete(_ptr: *mut u8) {
+            DELETED.fetch_add(1, Ordering::Relaxed);
+        }
+        let base = delete as *const () as usize;
+        // SAFETY: all fields are usize RVAs. The only used RVA names the stub.
+        let ws: ResolvedWorldSync = unsafe { std::mem::zeroed() };
+        let ext = ResolvedExtendedSync::default();
+        let cv = ResolvedCombatVehicleSync::default();
+        let now = Instant::now();
+        for confirmed in [true, false] {
+            let mut world = StandaloneWorldSync::new();
+            let target = (NetEntityId(9), 1, 0x210000);
+            let mut ped = [0u8; 256];
+            let av = attached_avatar(now, &mut ped, target, confirmed);
+            // SAFETY: this live fixture has no resolved seat read and only a counting delete stub.
+            unsafe { world.despawn_avatar_ped(base, &ws, &ext, &cv, None, PlayerId(2), &av, now) };
+            assert_eq!(DELETED.load(Ordering::Relaxed), 0);
+            assert!(world.seat_fence.is_parked(av.ped_ptr));
+            assert!(world.seat_fence.holds(target.2));
+        }
+    }
+
+    #[test]
+    fn unreadable_exit_when_a_car_leaves_scope_keeps_the_rider_tracked() {
+        let now = Instant::now();
+        let ext = ResolvedExtendedSync::default();
+        let cv = ResolvedCombatVehicleSync::default();
+        let id = PlayerId(2);
+        for confirmed in [true, false] {
+            let mut world = StandaloneWorldSync::new();
+            let target = (NetEntityId(9), 1, 0x210000);
+            let mut ped = [0u8; 256];
+            let av = attached_avatar(now, &mut ped, target, confirmed);
+            world.avatars.insert(id, av);
+            for (vehicle, expected) in [(0x310000, false), (target.2, true)] {
+                // SAFETY: the live test ped has no seat component or engine calls.
+                unsafe { world.unseat_avatars_from(0x100000, &ext, &cv, target.0, vehicle, now) };
+                assert_eq!(world.seat_fence.holds(vehicle), expected);
+                let av = &world.avatars[&id];
+                assert_eq!(
+                    av.seated_veh.or(av.seat_try.map(|t| t.target)),
+                    Some(target)
+                );
+            }
+        }
+    }
 
     #[test]
     fn deferred_vehicle_still_holding_a_rider_is_not_destroyed() {
