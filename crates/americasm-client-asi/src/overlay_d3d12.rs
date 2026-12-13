@@ -594,17 +594,34 @@ pub fn set_creator_character_rules(
 
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
+    push_notice(americasm_scripting::HudNotice::text(&text));
+}
+
+/// Pushes a script notice (`Notify`, `NotifyPlayer`) to the in-world HUD.
+pub fn push_notice(notice: americasm_scripting::HudNotice) {
+    use americasm_scripting::NoticeKind;
     if let Ok(mut st) = overlay_state_lock().try_lock() {
         if st.proton_bridge.is_proton_dx12_fallback() {
+            let severity = match notice.kind {
+                NoticeKind::Info => NotificationSeverity::Info,
+                NoticeKind::Success => NotificationSeverity::Success,
+                NoticeKind::Warning => NotificationSeverity::Warning,
+                NoticeKind::Error => NotificationSeverity::Error,
+            };
+            let title = if notice.title.is_empty() {
+                "Notification"
+            } else {
+                notice.title.as_str()
+            };
             st.proton_bridge.push_toast(
-                NotificationSeverity::Info,
-                "Notification",
-                &text,
+                severity,
+                title,
+                &notice.body,
                 now_unix_ms(),
-                5_000,
+                u64::from(notice.duration_ms),
             );
         }
-        st.ui.push_toast(text);
+        st.ui.push_notice(notice);
     }
 }
 

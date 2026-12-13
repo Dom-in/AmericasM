@@ -5095,3 +5095,111 @@ end)
     assert_eq!(global("owner_unknown"), Some(BagValue::Int(-1)));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn notify_shows_notices_and_notify_player_sends_them_to_clients() {
+    use americasm_proto::EventTarget;
+    use americasm_scripting::{EVENT_NOTIFY, HudNotice, NoticeKind};
+
+    let (dir, _) = make_resource(
+        "notify",
+        "notify-probe",
+        r#"
+AddEventHandler("test:client", function()
+    Notify("Plain text")
+    Notify({ title = "Bank", description = "Paid $50", type = "success", duration = 2500 })
+    Notify({ text = "From QBCore", type = "ERROR" })
+    Notify({})
+    Notify(nil)
+    ShowNotification("Old style")
+end)
+AddEventHandler("test:server", function()
+    GlobalState.one = NotifyPlayer(3, { title = "Job", description = "Hired", type = "inform" })
+    GlobalState.all = NotifyPlayer(-1, "Restart in 5 minutes")
+    GlobalState.bad = NotifyPlayer("nobody", "x")
+    GlobalState.empty = NotifyPlayer(3, {})
+end)
+"#,
+    );
+    // The same script on both sides.
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::copy(dir.join("server/main.lua"), dir.join("client/main.lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"notify-probe\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let run = |rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, name: &str| {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: None,
+                args: vec![],
+            },
+            host,
+        )
+        .unwrap();
+    };
+
+    let chost = InMemoryHostApi::new();
+    let mut crt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    crt.load_resource(&bundle, &chost).unwrap();
+    run(&mut crt, &chost, "test:client");
+    let shown: Vec<(String, String, NoticeKind, u32)> = chost
+        .drain_hud_notices()
+        .into_iter()
+        .map(|n| (n.title, n.text, n.kind, n.duration_ms))
+        .collect();
+    let ms = americasm_scripting::notice::DEFAULT_NOTICE_MS;
+    let plain = |t: &str, k| (String::new(), t.to_owned(), k, ms);
+    assert_eq!(
+        shown,
+        vec![
+            plain("Plain text", NoticeKind::Info),
+            ("Bank".into(), "Paid $50".into(), NoticeKind::Success, 2500),
+            plain("From QBCore", NoticeKind::Error),
+            plain("Old style", NoticeKind::Info),
+        ]
+    );
+
+    let shost = InMemoryHostApi::new();
+    let mut srt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    srt.load_resource(&bundle, &shost).unwrap();
+    run(&mut srt, &shost, "test:server");
+    let sent: Vec<(EventTarget, HudNotice)> = shost
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Client {
+                name, target, args, ..
+            } if name == EVENT_NOTIFY => Some((target, HudNotice::from_args(&args)?)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                EventTarget::Player(PlayerId(3)),
+                HudNotice::new("Job", "Hired", NoticeKind::Info, ms)
+            ),
+            (
+                EventTarget::Broadcast,
+                HudNotice::text("Restart in 5 minutes")
+            ),
+        ]
+    );
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "one"),
+        Some(BagValue::Bool(true))
+    );
+    for k in ["bad", "empty"] {
+        assert_eq!(
+            shost.get_state_bag(BagTarget::Global, k),
+            Some(BagValue::Bool(false)),
+            "{k}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

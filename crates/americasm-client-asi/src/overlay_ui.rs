@@ -29,6 +29,7 @@ use americasm_proto::ped_catalog::{
     PED_MODELS, PedGroup, PedModelInfo, is_creator_body, ped_model_info,
 };
 use americasm_proto::{ServerListing, ServerProfile, VoiceRange, normalize_server_endpoint};
+use americasm_scripting::{HudNotice, NoticeKind};
 
 /// Logical font family used by the standalone Design #2 overlay renderer.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -1939,7 +1940,8 @@ pub struct StandaloneOverlayUi {
     /// The server's `[characters]` rules: game characters allowed, and groups it locks.
     pub creator_game_characters: bool,
     pub creator_locked_groups: Vec<PedGroup>,
-    pub toasts: Vec<(String, Instant)>,
+    /// Script notices on screen (`ShowNotification`, `Notify`, `NotifyPlayer`), oldest first.
+    pub toasts: Vec<(HudNotice, Instant)>,
     pub help_text: Option<(String, Instant)>,
     pub hitmarker: Option<(bool, Instant)>,
     pub status_banner: Option<String>,
@@ -2145,13 +2147,18 @@ impl StandaloneOverlayUi {
     }
 
     pub fn push_toast(&mut self, text: String) {
-        if text.trim().is_empty() {
+        self.push_notice(HudNotice::text(&text));
+    }
+
+    /// Shows a notice (the oldest goes when five are up).
+    pub fn push_notice(&mut self, notice: HudNotice) {
+        if notice.is_empty() {
             return;
         }
         if self.toasts.len() >= 5 {
             self.toasts.remove(0);
         }
-        self.toasts.push((text, Instant::now()));
+        self.toasts.push((notice, Instant::now()));
     }
 
     pub fn set_help_text(&mut self, text: String) {
@@ -4199,9 +4206,11 @@ impl StandaloneOverlayUi {
                 // Each entry stores its creation time; hash "still on screen" with the same
                 // lifetimes `render_in_world_hud` uses so an expiry re-rasterizes and the
                 // toast / prompt / hitmarker actually disappears on an otherwise idle HUD.
-                for (msg, created) in &self.toasts {
-                    h.str(msg);
-                    h.bool(now.saturating_duration_since(*created) < TOAST_LIFETIME);
+                for (notice, created) in &self.toasts {
+                    h.str(&notice.title);
+                    h.str(&notice.body);
+                    h.str(notice.kind.word());
+                    h.bool(now.saturating_duration_since(*created) < toast_lifetime(notice));
                 }
                 if let Some((ref msg, created)) = self.help_text {
                     h.str(msg);
@@ -6653,24 +6662,46 @@ impl StandaloneOverlayUi {
         // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
         let now = Instant::now();
         self.toasts
-            .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
+            .retain(|(n, created)| now.saturating_duration_since(*created) < toast_lifetime(n));
         let shown = if paused { 0 } else { 4 };
-        for (idx, (msg, _)) in self.toasts.iter().rev().take(shown).enumerate() {
+        // Newest at the bottom; a notice with a title is two lines high.
+        let mut bottom = h - 58;
+        for (notice, _) in self.toasts.iter().rev().take(shown) {
             let tw = 420;
-            let th = 30;
+            let titled = !notice.title.is_empty();
+            let th = if titled { 48 } else { 30 };
             let tx = 20;
-            let ty = h - 88 - (idx as i32) * (th + 6);
+            let ty = bottom - th;
+            bottom = ty - 6;
+            let accent = match notice.kind {
+                NoticeKind::Info => COL_ACCENT_BLUE,
+                NoticeKind::Success => COL_STATUS_ONLINE,
+                NoticeKind::Warning => COL_HEALTH_MID,
+                NoticeKind::Error => COL_DANGER,
+            };
             canvas.fill_rect(tx, ty, tw, th, COL_BG_SURFACE);
-            canvas.fill_rect(tx, ty, 3, th, COL_ACCENT_BLUE);
+            canvas.fill_rect(tx, ty, 3, th, accent);
             canvas.stroke_rect(tx, ty, tw, th, 1, COL_BORDER);
+            if titled {
+                canvas.draw_text_clipped(
+                    tx + 12,
+                    ty + 6,
+                    tw - 20,
+                    &notice.title,
+                    OverlayFont::SegoeUi,
+                    14,
+                    700,
+                    accent,
+                );
+            }
             canvas.draw_text_clipped(
                 tx + 12,
-                ty + 7,
+                if titled { ty + 25 } else { ty + 7 },
                 tw - 20,
-                msg,
+                &notice.body,
                 OverlayFont::SegoeUi,
                 14,
-                600,
+                if titled { 400 } else { 600 },
                 COL_TEXT_PRIMARY,
             );
         }
@@ -8253,7 +8284,10 @@ fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// On-screen lifetimes of the ephemeral in-world HUD elements (shared by the dirty fingerprint
 /// and `render_in_world_hud` so both always agree on when an element expires).
-const TOAST_LIFETIME: Duration = Duration::from_secs(6);
+/// How long a notice stays: its own time (`Notify`'s `duration`).
+fn toast_lifetime(notice: &HudNotice) -> Duration {
+    Duration::from_millis(u64::from(notice.duration_ms))
+}
 const HELP_TEXT_LIFETIME: Duration = Duration::from_millis(2600);
 const HITMARKER_LIFETIME: Duration = Duration::from_millis(180);
 
@@ -9970,7 +10004,7 @@ mod browser_perf_tests {
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
 
         ui.help_text = Some(("Press E".to_owned(), Instant::now()));
-        ui.toasts.push(("Saved".to_owned(), Instant::now()));
+        ui.push_toast("Saved".to_owned());
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
         ui.help_text = Some(("Press E".to_owned(), long_ago));
