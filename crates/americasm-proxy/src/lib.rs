@@ -8,7 +8,8 @@
 //!
 //! 1. passes every call through to the real system library of the same name, and
 //! 2. loads `americasm.asi` once, when multiplayer is switched on for this launch
-//!    (`AMERICASM_MP=1` / `CTA_MP=1`). In singleplayer it is a pure pass-through.
+//!    (`AMERICASM_MP=1` / `CTA_MP=1` / `LARP_MP=1` or an `americasm-mp.enabled` /
+//!    `cta-mp.enabled` marker file). In singleplayer it is a pure pass-through.
 //!
 //! Nothing is injected into another process and no code of the host is touched.
 
@@ -23,6 +24,12 @@ pub const PROXY_MARKER: &str = "AMERICASM-LOAD-PROXY-V1";
 /// Variable naming the mod file to load, when the default places do not fit.
 pub const MOD_PATH_ENV: &str = "AMERICASM_ASI";
 
+/// Marker file placed beside the proxy or `americasm.asi` to opt into multiplayer without env vars.
+pub const MARKER_FILENAME: &str = "americasm-mp.enabled";
+
+/// Legacy marker file fallback supported for existing deployments.
+pub const LEGACY_MARKER_FILENAME: &str = "cta-mp.enabled";
+
 /// `1`, `true`, `on`, `yes` (any case, surrounding space ignored).
 pub fn is_truthy(value: &str) -> bool {
     matches!(
@@ -31,10 +38,44 @@ pub fn is_truthy(value: &str) -> bool {
     )
 }
 
+/// `0`, `false`, `off`, `no` (any case, surrounding space ignored).
+pub fn is_falsy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether this launch asked for multiplayer via `AMERICASM_MP`, `CTA_MP`, `LARP_MP`, or an
+/// `americasm-mp.enabled` / `cta-mp.enabled` marker file in any of `marker_dirs`.
+///
+/// Mirrors `americasm-client-asi/src/isolation.rs`: an explicit truthy or falsy `AMERICASM_MP` /
+/// `CTA_MP` decides before `LARP_MP` and marker files (so `AMERICASM_MP=0` cannot be overridden by
+/// a stray `LARP_MP=1` or marker file, and `AMERICASM_MP=1` overrides `LARP_MP=0`).
+pub fn mp_requested_with_markers(
+    americasm_mp: Option<&str>,
+    cta_mp: Option<&str>,
+    larp_mp: Option<&str>,
+    marker_dirs: &[&Path],
+) -> bool {
+    let primary = americasm_mp.or(cta_mp);
+    for val in [primary, larp_mp].into_iter().flatten() {
+        if is_truthy(val) {
+            return true;
+        }
+        if is_falsy(val) {
+            return false;
+        }
+    }
+    marker_dirs.iter().any(|dir| {
+        dir.join(MARKER_FILENAME).is_file() || dir.join(LEGACY_MARKER_FILENAME).is_file()
+    })
+}
+
 /// Whether this launch asked for multiplayer: the first of `AMERICASM_MP`, `CTA_MP` that is set
 /// decides.
 pub fn mp_requested(americasm_mp: Option<&str>, cta_mp: Option<&str>) -> bool {
-    americasm_mp.or(cta_mp).is_some_and(is_truthy)
+    mp_requested_with_markers(americasm_mp, cta_mp, None, &[])
 }
 
 /// Where the mod is looked for, in order: the explicit path, then `mods` beside the stand-in,
@@ -62,19 +103,20 @@ pub fn forward_target(own_file_name: &str) -> Option<&'static str> {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win {
-    use super::{MOD_PATH_ENV, PROXY_MARKER, forward_target, mod_candidates, mp_requested};
+    use super::{
+        MOD_PATH_ENV, PROXY_MARKER, forward_target, mod_candidates, mp_requested_with_markers,
+    };
     use core::ffi::c_void;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::PathBuf;
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
         fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, len: u32) -> u32;
         fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
-        fn GetCurrentThreadId() -> u32;
         #[cfg(not(test))]
         fn DisableThreadLibraryCalls(module: *mut c_void) -> i32;
         #[cfg(not(test))]
@@ -87,14 +129,11 @@ mod win {
 
     static OWN_MODULE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
     static REAL_MODULE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-    static REAL_ONCE: Once = Once::new();
     /// Mod load state: [`MOD_IDLE`], [`MOD_LOADING`] or [`MOD_DONE`].
     static MOD_STATE: AtomicU8 = AtomicU8::new(MOD_IDLE);
-    /// Thread running the mod load while [`MOD_STATE`] is [`MOD_LOADING`].
-    static MOD_LOADER_THREAD: AtomicU32 = AtomicU32::new(0);
-    const MOD_IDLE: u8 = 0;
-    const MOD_LOADING: u8 = 1;
-    const MOD_DONE: u8 = 2;
+    pub(super) const MOD_IDLE: u8 = 0;
+    pub(super) const MOD_LOADING: u8 = 1;
+    pub(super) const MOD_DONE: u8 = 2;
     /// Keeps [`PROXY_MARKER`] in the binary.
     #[used]
     static MARKER: &str = PROXY_MARKER;
@@ -122,89 +161,115 @@ mod win {
 
     /// The real system library of the same name, from the system folder by full path (so the
     /// search can never come back to this file).
+    ///
+    /// Lock-free against `REAL_MODULE` (no `std::sync::Once`) so a thread calling a forwarded
+    /// export while holding the Windows OS Loader Lock can never AB-BA deadlock behind
+    /// `deferred_start`'s `LoadLibraryW`.
     fn real_module() -> *mut c_void {
-        REAL_ONCE.call_once(|| {
-            let Some(name) = own_path()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .and_then(|n| forward_target(&n))
-            else {
-                return;
-            };
-            let mut buf = vec![0u16; 512];
-            // SAFETY: `buf` is writable for `buf.len()` UTF-16 units.
-            let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-            if len == 0 || len as usize >= buf.len() {
-                return;
+        let cached = REAL_MODULE.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return cached;
+        }
+        let Some(name) = own_path()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .and_then(|n| forward_target(&n))
+        else {
+            return core::ptr::null_mut();
+        };
+        let mut buf = vec![0u16; 512];
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 units.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || len as usize >= buf.len() {
+            return core::ptr::null_mut();
+        }
+        let system = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+        let path = wide(system.join(name).as_os_str());
+        // SAFETY: NUL-terminated path to System32 DLL; no user lock is held across `LoadLibraryW`.
+        let module = unsafe { LoadLibraryW(path.as_ptr()) };
+        if module.is_null() {
+            return core::ptr::null_mut();
+        }
+        match REAL_MODULE.compare_exchange(
+            core::ptr::null_mut(),
+            module,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => module,
+            Err(existing) => {
+                // SAFETY: `module` was just returned by `LoadLibraryW`; release our duplicate ref.
+                unsafe {
+                    let _ = FreeLibrary(module);
+                }
+                existing
             }
-            let system = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
-            let path = wide(system.join(name).as_os_str());
-            // SAFETY: NUL-terminated path; called outside the loader lock (first forwarded call
-            // or the deferred start).
-            let module = unsafe { LoadLibraryW(path.as_ptr()) };
-            REAL_MODULE.store(module, Ordering::Release);
-        });
-        REAL_MODULE.load(Ordering::Acquire)
+        }
+    }
+
+    /// Runs `loader` at most once against `state`, guaranteeing `state` always transitions to
+    /// [`MOD_DONE`] (even if `loader` panics) and never blocking/spinning concurrent callers.
+    ///
+    /// Never spin when `state == MOD_LOADING`: a thread calling a forwarded `version.dll` /
+    /// `xinput1_4.dll` export may already hold the Windows OS Loader Lock (e.g. from another DLL's
+    /// `DllMain` or static initializer), while the thread running `LoadLibraryW("americasm.asi")`
+    /// needs that same OS Loader Lock. Spinning here causes a permanent AB-BA startup deadlock.
+    pub(super) fn load_mod_once_with<F: FnOnce()>(state: &AtomicU8, loader: F) -> bool {
+        if state
+            .compare_exchange(MOD_IDLE, MOD_LOADING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        struct ModStateGuard<'a>(&'a AtomicU8);
+        impl Drop for ModStateGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(MOD_DONE, Ordering::Release);
+            }
+        }
+        let _guard = ModStateGuard(state);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(loader));
+        true
     }
 
     /// Loads the mod once, only when this launch asked for multiplayer.
     ///
-    /// Not a `std::sync::Once`: while the mod loads, its own start-up (or a library it pulls
-    /// in) can call one of this proxy's forwarded exports on the same thread. A `Once` would
-    /// wait on itself there forever. That nested call returns at once and is forwarded; calls
-    /// from other threads still wait, so the host does not run ahead of the mod.
+    /// If another thread (such as `deferred_start`) or a nested call on this thread is already
+    /// loading `americasm.asi`, returns immediately so the forwarded export can resolve and run
+    /// directly without risking an OS Loader-Lock AB-BA deadlock.
     fn load_mod_once() {
-        // SAFETY: plain kernel32 call.
-        let me = unsafe { GetCurrentThreadId() };
-        match MOD_STATE.compare_exchange(MOD_IDLE, MOD_LOADING, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                MOD_LOADER_THREAD.store(me, Ordering::Release);
-                load_mod();
-                MOD_STATE.store(MOD_DONE, Ordering::Release);
-            }
-            Err(MOD_DONE) => {}
-            Err(_) => {
-                if MOD_LOADER_THREAD.load(Ordering::Acquire) == me {
-                    return;
-                }
-                while MOD_STATE.load(Ordering::Acquire) != MOD_DONE {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn begin_test_load_on_this_thread() {
-        MOD_STATE.store(MOD_LOADING, Ordering::Release);
-        // SAFETY: plain kernel32 call.
-        MOD_LOADER_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(super) fn load_mod_once_for_test() {
-        load_mod_once();
-    }
-
-    #[cfg(test)]
-    pub(super) fn finish_test_load() {
-        MOD_STATE.store(MOD_DONE, Ordering::Release);
+        let _ = load_mod_once_with(&MOD_STATE, load_mod);
     }
 
     fn load_mod() {
         let var = |name: &str| std::env::var(name).ok();
-        if !mp_requested(var("AMERICASM_MP").as_deref(), var("CTA_MP").as_deref()) {
-            return;
-        }
         let Some(dir) = own_path().and_then(|p| p.parent().map(PathBuf::from)) else {
             return;
         };
-        for candidate in mod_candidates(&dir, var(MOD_PATH_ENV).as_deref()) {
+        let candidates = mod_candidates(&dir, var(MOD_PATH_ENV).as_deref());
+        let mut marker_dirs: Vec<&Path> = Vec::with_capacity(candidates.len() + 1);
+        marker_dirs.push(dir.as_path());
+        for candidate in &candidates {
+            if let Some(parent) = candidate.parent()
+                && !parent.as_os_str().is_empty()
+                && !marker_dirs.contains(&parent)
+            {
+                marker_dirs.push(parent);
+            }
+        }
+        if !mp_requested_with_markers(
+            var("AMERICASM_MP").as_deref(),
+            var("CTA_MP").as_deref(),
+            var("LARP_MP").as_deref(),
+            &marker_dirs,
+        ) {
+            return;
+        }
+        for candidate in candidates {
             if !candidate.is_file() {
                 continue;
             }
             let path = wide(candidate.as_os_str());
-            // SAFETY: NUL-terminated path, outside the loader lock. The mod guards against
+            // SAFETY: NUL-terminated path, outside any user lock. The mod guards against
             // a second copy itself, so a host that also loads it is harmless.
             if !unsafe { LoadLibraryW(path.as_ptr()) }.is_null() {
                 return;
@@ -225,7 +290,11 @@ mod win {
         if cached != 0 {
             return cached;
         }
-        load_mod_once();
+        // Only trigger loading if idle; if `deferred_start` is already loading (`MOD_LOADING`)
+        // or done (`MOD_DONE`), return immediately and forward directly to `real_module()`.
+        if MOD_STATE.load(Ordering::Acquire) == MOD_IDLE {
+            load_mod_once();
+        }
         let module = real_module();
         if module.is_null() {
             return 0;
@@ -243,8 +312,10 @@ mod win {
 
     #[cfg(not(test))]
     unsafe extern "system" fn deferred_start(_instance: *mut c_void, _context: *mut c_void) {
-        load_mod_once();
-        let _ = real_module();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load_mod_once();
+            let _ = real_module();
+        }));
     }
 
     /// Entry point: remembers the module and defers everything else to the thread pool, so
@@ -259,19 +330,21 @@ mod win {
         reason: u32,
         _reserved: *mut c_void,
     ) -> i32 {
-        const DLL_PROCESS_ATTACH: u32 = 1;
-        if reason == DLL_PROCESS_ATTACH {
-            OWN_MODULE.store(module, Ordering::Release);
-            // SAFETY: plain kernel32 calls that are allowed under the loader lock.
-            unsafe {
-                let _ = DisableThreadLibraryCalls(module);
-                let _ = TrySubmitThreadpoolCallback(
-                    deferred_start,
-                    core::ptr::null_mut(),
-                    core::ptr::null(),
-                );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            const DLL_PROCESS_ATTACH: u32 = 1;
+            if reason == DLL_PROCESS_ATTACH {
+                OWN_MODULE.store(module, Ordering::Release);
+                // SAFETY: plain kernel32 calls that are allowed under the loader lock.
+                unsafe {
+                    let _ = DisableThreadLibraryCalls(module);
+                    let _ = TrySubmitThreadpoolCallback(
+                        deferred_start,
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    );
+                }
             }
-        }
+        }));
         1
     }
 }
@@ -293,7 +366,12 @@ macro_rules! forward {
             a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize,
         ) -> usize {
             static SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            let address = win::resolve(&SLOT, $symbol);
+            let address = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                win::resolve(&SLOT, $symbol)
+            })) {
+                Ok(addr) => addr,
+                Err(_) => return $fail,
+            };
             if address == 0 {
                 return $fail;
             }
@@ -373,20 +451,105 @@ mod tests {
         assert_eq!(mod_candidates(&dir, Some("  ")).len(), 3);
     }
 
+    #[test]
+    fn multiplayer_is_asked_for_by_larp_mp_and_marker_files_with_isolation_precedence() {
+        // LARP_MP=1 enables MP when AMERICASM_MP / CTA_MP are unset.
+        assert!(mp_requested_with_markers(None, None, Some("1"), &[]));
+        assert!(mp_requested_with_markers(None, None, Some(" yes "), &[]));
+        assert!(!mp_requested_with_markers(None, None, Some("0"), &[]));
+        // Explicit AMERICASM_MP / CTA_MP overrides LARP_MP in both directions.
+        assert!(!mp_requested_with_markers(Some("0"), None, Some("1"), &[]));
+        assert!(mp_requested_with_markers(Some("1"), None, Some("0"), &[]));
+        assert!(!mp_requested_with_markers(None, Some("off"), Some("1"), &[]));
+
+        // Marker files (americasm-mp.enabled and legacy cta-mp.enabled) opt into MP when env is unset,
+        // but an explicit falsy env var still disables MP.
+        let base = std::env::temp_dir().join(format!("americasm_proxy_marker_{}", std::process::id()));
+        let dir_modern = base.join("modern");
+        let dir_legacy = base.join("legacy");
+        let dir_empty = base.join("empty");
+        std::fs::create_dir_all(&dir_modern).unwrap();
+        std::fs::create_dir_all(&dir_legacy).unwrap();
+        std::fs::create_dir_all(&dir_empty).unwrap();
+        std::fs::write(dir_modern.join(MARKER_FILENAME), b"").unwrap();
+        std::fs::write(dir_legacy.join(LEGACY_MARKER_FILENAME), b"").unwrap();
+
+        assert!(mp_requested_with_markers(None, None, None, &[dir_empty.as_path(), dir_modern.as_path()]));
+        assert!(mp_requested_with_markers(None, None, None, &[dir_legacy.as_path()]));
+        assert!(!mp_requested_with_markers(None, None, None, &[dir_empty.as_path()]));
+        assert!(!mp_requested_with_markers(Some("0"), None, None, &[dir_modern.as_path()]));
+        assert!(!mp_requested_with_markers(None, None, Some("false"), &[dir_modern.as_path()]));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn a_forwarded_call_made_while_the_mod_loads_on_the_same_thread_does_not_wait() {
-        // Pretend this thread is inside the mod load, as when the mod's start-up calls one of
-        // our exports. A `std::sync::Once` deadlocked here.
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let state = AtomicU8::new(win::MOD_IDLE);
+        let ran_outer = win::load_mod_once_with(&state, || {
+            assert_eq!(state.load(Ordering::Acquire), win::MOD_LOADING);
+            let ran_nested = win::load_mod_once_with(&state, || {
+                panic!("nested call must not run loader again");
+            });
+            assert!(!ran_nested);
+        });
+        assert!(ran_outer);
+        assert_eq!(state.load(Ordering::Acquire), win::MOD_DONE);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_forwarded_call_from_another_thread_during_load_does_not_spin_deadlock() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // Regression for M3-PRX-01: Thread A holds MOD_LOADING (simulating deferred_start
+        // blocked inside LoadLibraryW waiting for the Windows OS Loader Lock). Thread B (which
+        // holds the OS Loader Lock and invokes a forwarded export) MUST return immediately instead
+        // of spinning on MOD_STATE != MOD_DONE.
+        let state = Arc::new(AtomicU8::new(win::MOD_LOADING));
+        let state_b = Arc::clone(&state);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            win::begin_test_load_on_this_thread();
-            win::load_mod_once_for_test();
-            tx.send(()).unwrap();
-            win::finish_test_load();
+            let ran = win::load_mod_once_with(&state_b, || {
+                panic!("concurrent caller must not execute loader");
+            });
+            tx.send(ran).unwrap();
         });
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("nested load_mod_once call waited on itself");
+        let ran = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("concurrent load_mod_once spun on MOD_LOADING (OS Loader-Lock AB-BA deadlock)");
+        assert!(!ran);
+        assert_eq!(state.load(Ordering::Acquire), win::MOD_LOADING);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_panic_in_mod_loader_is_caught_and_transitions_state_to_done() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let state = AtomicU8::new(win::MOD_IDLE);
+        let ran = win::load_mod_once_with(&state, || {
+            panic!("simulated panic during mod load");
+        });
+        assert!(ran);
+        assert_eq!(
+            state.load(Ordering::Acquire),
+            win::MOD_DONE,
+            "MOD_STATE must transition to MOD_DONE even after a panic"
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn forwarded_exports_return_fail_sentinel_without_unwinding_when_unattached() {
+        // OWN_MODULE is null in unit tests, so real_module() returns null and exports must return
+        // their documented failure sentinel safely.
+        assert_eq!(unsafe { XInputGetState(0, 0, 0, 0, 0, 0, 0, 0) }, NOT_CONNECTED);
+        assert_eq!(unsafe { GetFileVersionInfoW(0, 0, 0, 0, 0, 0, 0, 0) }, 0);
     }
 
     #[test]
