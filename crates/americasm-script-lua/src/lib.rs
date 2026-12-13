@@ -5115,6 +5115,38 @@ impl LuaScriptRuntime {
                 )?;
             }
             {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsPlayerAceDenied",
+                    lua.create_function(move |_, (raw_src, object): (Value, String)| {
+                        let pid = match raw_src {
+                            Value::Integer(0) => PlayerId::SERVER,
+                            Value::Number(0.0) => PlayerId::SERVER,
+                            other => match parse_lua_player_id(other) {
+                                Ok(p) => p,
+                                Err(_) => return Ok(false),
+                            },
+                        };
+                        if pid == PlayerId::SERVER {
+                            return Ok(false);
+                        }
+                        let (cta_id, ace_arc) = {
+                            let br = bridge.lock_recover();
+                            (
+                                br.player_identifiers.get(&pid).cloned(),
+                                br.ace_engine.clone(),
+                            )
+                        };
+                        let Some(id) = cta_id else {
+                            return Ok(false);
+                        };
+                        Ok(ace_arc
+                            .lock_recover()
+                            .is_identity_explicitly_denied(&id, &object))
+                    })?,
+                )?;
+            }
+            {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
                 globals.set(

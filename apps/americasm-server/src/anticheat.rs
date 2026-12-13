@@ -123,6 +123,9 @@ pub enum MovementMode {
     OnFoot,
     Swimming,
     Parachute,
+    /// Passenger riding inside an untracked ambient/AI vehicle (e.g. GTA V taxi/bus): bounded to
+    /// 45 m/s horizontal and still subject to authoritative vertical climb validation.
+    UntrackedPassenger,
     GroundVehicle,
     Boat,
     Aircraft,
@@ -155,6 +158,11 @@ impl MovementMode {
             Self::Parachute => PhysicsEnvelope {
                 max_speed_mps: 65.0,
                 max_accel_mps2: 60.0,
+                base_jitter_m: 12.0,
+            },
+            Self::UntrackedPassenger => PhysicsEnvelope {
+                max_speed_mps: 45.0,
+                max_accel_mps2: 45.0,
                 base_jitter_m: 12.0,
             },
             // Any seat: the server does not know the vehicle class, and planes and tuned
@@ -210,6 +218,18 @@ pub const AIRBORNE_SINK_MPS: f32 = 8.0;
 /// Maximum sustained upward climb speed (m/s) for an on-foot player before fly/noclip is flagged.
 pub const MAX_ON_FOOT_CLIMB_SPEED_MPS: f32 = 8.0;
 
+/// Horizontal-slope-bound climb limits for [`MovementMode::UntrackedPassenger`]: wheeled ambient
+/// taxis/buses cannot ascend vertically while stationary (`dx = dy = 0`), while steep mountain
+/// roads at normal speed stay below `horiz_mps * 0.45` clamped to `[2.5, 10.0]` m/s (`SEC-CRIT-02`).
+pub const UNTRACKED_PASSENGER_SLOPE_RATIO: f32 = 0.45;
+pub const MIN_UNTRACKED_PASSENGER_CLIMB_MPS: f32 = 2.5;
+pub const MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS: f32 = 10.0;
+
+/// Minimum continuous downward duration (s) and vertical drop (m) before an on-foot player is
+/// promoted to [`MovementMode::Parachute`] (blocks single-tick saw-tooth Z-oscillation bypasses).
+pub const AIRBORNE_SUSTAINED_DESCENT_S: f32 = 0.40;
+pub const AIRBORNE_SUSTAINED_DESCENT_M: f32 = 4.0;
+
 /// Leaky-bucket upward vertical distance budget (m) absorbing normal jumps/knockback while
 /// catching sustained on-foot fly/noclip climbs.
 pub const ON_FOOT_CLIMB_BUDGET_M: f32 = 10.0;
@@ -260,6 +280,9 @@ struct PlayerTrack {
     ragdoll_grace_until: Option<Instant>,
     /// Leaky-bucket upward climb budget (m) for on-foot fly/noclip detection.
     climb_budget_m: f32,
+    /// Consecutive continuous downward duration (s) & drop (m) for sustained airborne promotion.
+    sustained_descent_s: f32,
+    sustained_descent_m: f32,
     last_shot_at: Option<Instant>,
     rapid_fire_streak: u32,
     /// Leaky-bucket sustained shot budget preventing 2/3-shot burst-reset rapid-fire bypasses.
@@ -301,6 +324,8 @@ impl Default for PlayerTrack {
             snapbacks_ignored: 0,
             ragdoll_grace_until: None,
             climb_budget_m: ON_FOOT_CLIMB_BUDGET_M,
+            sustained_descent_s: 0.0,
+            sustained_descent_m: 0.0,
             last_shot_at: None,
             rapid_fire_streak: 0,
             fire_rate_tokens: FIRE_RATE_BURST_CAPACITY,
@@ -575,6 +600,8 @@ impl AntiCheatEngine {
             track.last_vel_mps = 0.0;
             track.last_sample_at = Some(now);
             track.catchup = None;
+            track.sustained_descent_s = 0.0;
+            track.sustained_descent_m = 0.0;
             return Ok(());
         }
 
@@ -596,18 +623,46 @@ impl AntiCheatEngine {
         };
         let dist_m = (dx * dx + dy * dy + dz_judged * dz_judged).sqrt() as f32;
         let dz_f32 = dz as f32;
-        let mode = if mode == MovementMode::OnFoot && -dz_f32 / dt_s > AIRBORNE_SINK_MPS {
+        // Track continuous downward motion using authoritative position delta (NEVER client vel[2])
+        // so single-tick saw-tooth ±0.41 m oscillation cannot trigger the 65 m/s Parachute envelope.
+        let sink_mps = -dz_f32 / dt_s;
+        let (next_descent_s, next_descent_m) = if mode == MovementMode::OnFoot && sink_mps >= 4.0 {
+            (
+                (track.sustained_descent_s + dt_s).min(10.0),
+                (track.sustained_descent_m + (-dz_f32)).min(500.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let sustained_airborne = next_descent_s >= AIRBORNE_SUSTAINED_DESCENT_S
+            && next_descent_m >= AIRBORNE_SUSTAINED_DESCENT_M;
+        let mode = if mode == MovementMode::OnFoot
+            && sustained_airborne
+            && (sink_mps > AIRBORNE_SINK_MPS || sink_mps >= 4.0)
+        {
             MovementMode::Parachute
         } else {
             mode
         };
         let env = mode.envelope();
 
-        // Sustained on-foot upward climb check: blocks noclip/flyhack climbs (e.g. +14 m/s up)
-        // that would otherwise slip under the 16 m/s horizontal speed envelope.
+        // Sustained upward climb check (applies to OnFoot AND UntrackedPassenger, and NEVER resets
+        // to full on a single dip tick or Parachute transition, closing 24-tick+dip flyhack bypasses).
         let mut next_climb_budget = track.climb_budget_m;
-        let climb_finding = if mode == MovementMode::OnFoot {
-            let max_climb_step = MAX_ON_FOOT_CLIMB_SPEED_MPS * dt_s;
+        let climb_finding = if matches!(
+            mode,
+            MovementMode::OnFoot | MovementMode::Parachute | MovementMode::UntrackedPassenger
+        ) {
+            let max_climb_mps = if mode == MovementMode::UntrackedPassenger {
+                let horiz_mps = ((dx * dx + dy * dy).sqrt() as f32) / dt_s;
+                (horiz_mps * UNTRACKED_PASSENGER_SLOPE_RATIO).clamp(
+                    MIN_UNTRACKED_PASSENGER_CLIMB_MPS,
+                    MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS,
+                )
+            } else {
+                MAX_ON_FOOT_CLIMB_SPEED_MPS
+            };
+            let max_climb_step = max_climb_mps * dt_s;
             if dz_f32 > max_climb_step {
                 let climb_excess = dz_f32 - max_climb_step;
                 if climb_excess > next_climb_budget {
@@ -616,9 +671,9 @@ impl AntiCheatEngine {
                         rule: AntiCheatRule::MovementSpeed,
                         action: self.policy.action_for(AntiCheatRule::MovementSpeed),
                         detail: format!(
-                            "sustained vertical climb {:.1}m/s exceeds on-foot limit {:.1}m/s (dz={:.1}m, dt={:.3}s)",
+                            "sustained vertical climb {:.1}m/s exceeds limit {:.1}m/s (dz={:.1}m, dt={:.3}s, mode={mode:?})",
                             dz_f32 / dt_s,
-                            MAX_ON_FOOT_CLIMB_SPEED_MPS,
+                            max_climb_mps,
                             dz_f32,
                             dt_s
                         ),
@@ -629,7 +684,8 @@ impl AntiCheatEngine {
                     None
                 }
             } else {
-                next_climb_budget = (next_climb_budget + 4.0 * dt_s).min(ON_FOOT_CLIMB_BUDGET_M);
+                // Slow recharge (1.5 m/s) so a single 50 ms dip only restores ~0.075 m instead of 10 m.
+                next_climb_budget = (next_climb_budget + 1.5 * dt_s).min(ON_FOOT_CLIMB_BUDGET_M);
                 None
             }
         } else {
@@ -734,6 +790,8 @@ impl AntiCheatEngine {
         };
         track.burst_budget_m = Some((budget_m - (excess_m - from_catchup).max(0.0)).max(0.0));
         track.climb_budget_m = next_climb_budget;
+        track.sustained_descent_s = next_descent_s;
+        track.sustained_descent_m = next_descent_m;
         track.last_pos = Some(pos);
         track.last_vel_mps = (dist_m / dt_s).min(env.max_speed_mps);
         track.last_sample_at = Some(now);
@@ -1010,11 +1068,12 @@ impl AntiCheatEngine {
                         .saturating_add(u32::from(observed_health - baseline));
                 }
             }
-            // If an in-flight stale low/0 HP packet landed right after `record_authorized_heal`,
-            // re-sync `min_observed_health_since_heal` when the client converges back up to the
-            // authorized ceiling (only while no combat damage is unaccounted).
+            // Advance `min_observed_health_since_heal` when converging back up to an authorized
+            // ceiling OR during GTA V natural regeneration (<= NATURAL_REGEN_CAP_HP with zero
+            // unaccounted combat damage), so subsequent legitimate PvP damage from the regenerated
+            // HP is credited accurately (`SEC-HIGH-04`).
             if track.expected_damage_unaccounted == 0
-                && observed_health <= authorized_ceiling
+                && (observed_health <= authorized_ceiling || natural_regen)
                 && track
                     .min_observed_health_since_heal
                     .is_some_and(|m| observed_health > m)

@@ -36,6 +36,39 @@ local function parseCoord(raw)
     return n
 end
 
+local GROUP_RANK = {
+    user = 10,
+    vip = 20,
+    police = 30,
+    ems = 30,
+    mod = 50,
+    admin = 80,
+    owner = 100,
+}
+
+local function groupRankOf(pid)
+    local ok, group = pcall(function()
+        return exports["americasm-permissions"]:GetGroup(pid)
+    end)
+    if not ok then
+        return nil
+    end
+    return GROUP_RANK[group]
+end
+
+local function canActOnTarget(src, tid)
+    if src == 0 or src == tid or exports["americasm-permissions"] == nil then
+        return true
+    end
+    local actor = parsePlayerId(src)
+    local actorRank = actor ~= nil and groupRankOf(actor) or nil
+    local targetRank = groupRankOf(tid)
+    if actorRank == nil or targetRank == nil or actorRank > targetRank then
+        return true
+    end
+    return false
+end
+
 local function requireAdminPermission(src, perm)
     -- Server console (src == 0) is trusted; all network clients MUST pass americasm-permissions or native ACE (fail-closed).
     if src == 0 then
@@ -114,6 +147,10 @@ local function executeAdminAction(src, action, args)
         if targetPid == nil or targetPid == actorPid then
             return false, "invalid spectate target player id"
         end
+        if not canActOnTarget(actorPid, targetPid) then
+            appendAudit(actorPid, "denied:spectate", "rank target=#" .. tostring(targetPid))
+            return false, "target #" .. tostring(targetPid) .. " has an equal or higher rank"
+        end
         spectateTarget[actorPid] = targetPid
         SetStateBag("player:" .. tostring(actorPid), "admin:spectate", targetPid, true)
         TriggerClientEvent("cta:adminmenu:setSpectate", actorPid, targetPid)
@@ -146,6 +183,10 @@ local function executeAdminAction(src, action, args)
         local targetPid = parsePlayerId(args[1]) or actorPid
         if targetPid == nil then
             return false, "usage: /heal [player_id]"
+        end
+        if actorPid ~= nil and targetPid ~= actorPid and not canActOnTarget(actorPid, targetPid) then
+            appendAudit(actorPid, "denied:heal", "rank target=#" .. tostring(targetPid))
+            return false, "target #" .. tostring(targetPid) .. " has an equal or higher rank"
         end
         if exports["americasm-death-respawn"] ~= nil then
             pcall(function()

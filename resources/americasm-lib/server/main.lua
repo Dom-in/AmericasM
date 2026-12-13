@@ -48,6 +48,10 @@ RegisterNetEvent("cta:lib:callbackRequest", function(reqId, name, args)
         return
     end
     local id = tonumber(reqId) or 0
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("lib:callback", src, 20, 10) then
+        TriggerClientEvent("cta:lib:callbackResponse", src, id, false, "rate limited")
+        return
+    end
     local ok, result = invokeCallback(name, src, args)
     if not ok then
         -- Keep Lua error text (file/line) server-side; the client only gets a generic message.

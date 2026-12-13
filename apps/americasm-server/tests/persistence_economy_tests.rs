@@ -606,6 +606,7 @@ fn d01_d05_d06_d07_garage_pending_compensation_row_check_and_bucket_isolation() 
         .expect("RegisterVehicle");
     assert!(table_bool(&reg, "ok"));
 
+    rt.sync_routing_buckets(HashMap::from([(PlayerId(1), 7)]));
     let sp = rt
         .call_export(
             "americasm-garage",
@@ -619,6 +620,26 @@ fn d01_d05_d06_d07_garage_pending_compensation_row_check_and_bucket_isolation() 
         )
         .expect("SpawnVehicle");
     assert!(table_bool(&sp, "ok"));
+    // Mirror the live spawned vehicle into the Lua runtime's tracked vehicle table (just as
+    // `Server` does when accepting `WorldOp::SpawnVehicle`) so `GetSpawnedVehicleState(netId)`
+    // returns the real `{ pos, bucket: 7, seats }` snapshot (`SEC-MED-04`).
+    let spawned_net_id = host
+        .drain_world_ops()
+        .into_iter()
+        .find_map(|op| match op {
+            americasm_scripting::ServerWorldOp::SpawnServerVehicle {
+                net_id, pos, opts, ..
+            } => Some((net_id, pos, opts.routing_bucket)),
+            _ => None,
+        })
+        .expect("expected SpawnServerVehicle world op");
+    assert_eq!(spawned_net_id.2, 7, "vehicle should spawn in bucket 7");
+    rt.track_spawned_vehicle(
+        "americasm-garage",
+        spawned_net_id.0,
+        spawned_net_id.1,
+        spawned_net_id.2,
+    );
 
     // Fail UPDATE -> ToggleLock & StoreVehicle must both return ok=false!
     fault_db.fail_garage_updates.store(true, Ordering::SeqCst);
@@ -646,8 +667,31 @@ fn d01_d05_d06_d07_garage_pending_compensation_row_check_and_bucket_isolation() 
         .expect("StoreVehicle fail");
     assert!(!table_bool(&store_fail, "ok"));
 
-    // Recover UPDATE -> StoreVehicle succeeds cleanly.
+    // Recover UPDATE: first verify SEC-MED-04 cross-bucket store is DENIED when player moves to
+    // bucket 42 while the live vehicle remains in bucket 7 (`GetSpawnedVehicleState().bucket`).
     fault_db.fail_garage_updates.store(false, Ordering::SeqCst);
+    host.set_player_routing_bucket("test", PlayerId(1), 42)
+        .expect("set cross bucket");
+    rt.sync_routing_buckets(HashMap::from([(PlayerId(1), 42)]));
+    let store_cross_bucket = rt
+        .call_export(
+            "americasm-garage",
+            "StoreVehicle",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("TEST01".to_owned()),
+                ScriptValue::Str("harbor_central".to_owned()),
+            ],
+            &host,
+        )
+        .expect("StoreVehicle cross-bucket");
+    assert!(
+        !table_bool(&store_cross_bucket, "ok"),
+        "SEC-MED-04: player in bucket 42 must NOT store live vehicle in bucket 7: {store_cross_bucket:?}"
+    );
+    host.set_player_routing_bucket("test", PlayerId(1), 7)
+        .expect("restore bucket 7");
+    rt.sync_routing_buckets(HashMap::from([(PlayerId(1), 7)]));
     let store_ok = rt
         .call_export(
             "americasm-garage",

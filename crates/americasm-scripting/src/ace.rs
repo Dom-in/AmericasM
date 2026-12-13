@@ -507,6 +507,16 @@ impl AceEngine {
         !truncated && self.evaluate_reachable(&reachable, &norm_object)
     }
 
+    /// Returns `true` when `cta_id` has an explicit ACE `deny` rule matching `object` (directly
+    /// or via any inherited principal) or when principal BFS was truncated (fail-closed).
+    ///
+    /// Used by Lua permission layers (`americasm-permissions` / `lib.isAllowed`) so native ACE
+    /// explicit `deny` ALWAYS overrides Lua-side group grants (`SEC-MED-05`).
+    pub fn is_identity_explicitly_denied(&self, cta_id: &str, object: &str) -> bool {
+        let view = self.effective_permissions_for_identity(cta_id, object);
+        view.truncated || view.matching_rules.iter().any(|r| !r.allow)
+    }
+
     /// Returns a deterministic snapshot of all config-derived `(child, parent)` principal links.
     pub fn config_principals(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();

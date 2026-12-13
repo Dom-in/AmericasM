@@ -176,6 +176,13 @@ local function isAllowed(playerId, permission)
     if pid == nil or type(permission) ~= "string" or permission == "" then
         return false
     end
+    -- Native AceEngine explicit `deny` ALWAYS overrides Lua-side group grants (`SEC-MED-05`).
+    if type(IsPlayerAceDenied) == "function" then
+        local okDeny, denied = pcall(IsPlayerAceDenied, pid, permission)
+        if okDeny and denied == true then
+            return false
+        end
+    end
     local principals = collectAllPrincipals(pid)
 
     -- Explicit deny overrides allow across any inherited principal.

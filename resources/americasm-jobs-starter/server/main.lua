@@ -551,7 +551,27 @@ exports("GetPlayerJob", function(src)
     }
 end)
 
+local function isTrustedJobExportCaller(exportName)
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if invoker == nil or invoker == GetCurrentResourceName() then
+        return true
+    end
+    local trusted = JobsConfig.trustedExportCallers
+    if type(trusted) == "table" then
+        for i = 1, #trusted do
+            if trusted[i] == invoker then
+                return true
+            end
+        end
+    end
+    print("[americasm-jobs-starter] refused " .. tostring(exportName) .. " from untrusted resource '" .. tostring(invoker) .. "'")
+    return false
+end
+
 exports("SetPlayerJob", function(src, jobId)
+    if not isTrustedJobExportCaller("SetPlayerJob") then
+        return { ok = false, job = nil, error = "untrusted caller" }
+    end
     local ok, res = setPlayerJob(src, jobId)
     return { ok = ok, job = ok and res or nil, error = (not ok) and res or nil }
 end)

@@ -181,6 +181,28 @@ local function beginCreator(playerId)
         )
         return false, "character already RP-locked"
     end
+    -- Prevent mid-combat / pursuit self-isolation into the solo creator routing bucket (`SEC-MED-07`):
+    -- refuse if downed, injured/dead, or already re-invoking creator after exiting.
+    if type(GetPlayerHealth) == "function" then
+        local okHp, hp = pcall(GetPlayerHealth, pid)
+        if okHp and type(hp) == "number" and hp == hp and hp < 95.0 then
+            TriggerClientEvent("cta:creator:rejected", pid, "Cannot enter Character Creator while injured or incapacitated.")
+            return false, "player injured or incapacitated"
+        end
+    end
+    if exports["americasm-death-respawn"] ~= nil then
+        local okDown, downed = pcall(function()
+            return exports["americasm-death-respawn"]:IsDowned(pid)
+        end)
+        if okDown and downed == true then
+            TriggerClientEvent("cta:creator:rejected", pid, "Cannot enter Character Creator while incapacitated.")
+            return false, "player is incapacitated"
+        end
+    end
+    if activeSessions[pid] == "closed" then
+        TriggerClientEvent("cta:creator:rejected", pid, "Character Creator can only be entered once per session.")
+        return false, "creator session already used"
+    end
 
     activeSessions[pid] = true
     if CreatorConfig.isolateRoutingBucket and SetPlayerRoutingBucket then
@@ -219,7 +241,7 @@ local function finalizeCreation(pid, ctaId, fullName, modelStr)
         model = modelStr,
         createdAt = now,
     }
-    activeSessions[pid] = nil
+    activeSessions[pid] = "closed"
 
     -- The native create already leaves the private creator bucket; do it here only if the
     -- player is somehow still in it.

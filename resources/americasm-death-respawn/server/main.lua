@@ -62,6 +62,17 @@ local function isNearForCpr(medicPid, targetPid)
     return isFiniteNumber(dist) and dist <= CPR_MAX_DISTANCE
 end
 
+local function hasAdminRevivePermission(src)
+    if src == 0 then
+        return true
+    end
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return false
+    end
+    return lib.isAllowed(pid, "admin.revive")
+end
+
 local function hasMedicalPermission(src)
     if src == 0 then
         return true
@@ -346,22 +357,26 @@ local function revivePlayer(medicSrc, targetPlayerId, fromCpr)
     if downedPlayers[targetPid] == nil then
         return false, "target player is not downed"
     end
-    if fromCpr then
+    -- Apply self-revive, alive-medic, same-bucket, and 8 m proximity checks to ALL non-admin
+    -- `medical.revive` callers (including `/revive` command); only console (`src == 0`) or
+    -- `admin.revive` may bypass physical proximity (`SEC-MED-06`).
+    local enforcePhysicalChecks = fromCpr == true or not hasAdminRevivePermission(medicSrc)
+    if enforcePhysicalChecks then
         local medicPid = parsePlayerId(medicSrc)
         if medicPid == nil then
             return false, "invalid medic id"
         end
         if medicPid == targetPid then
-            return false, "cannot perform CPR on yourself"
+            return false, "cannot revive yourself"
         end
         if downedPlayers[medicPid] ~= nil then
-            return false, "cannot perform CPR while incapacitated"
+            return false, "cannot revive while incapacitated"
         end
         if GetPlayerRoutingBucket(medicPid) ~= GetPlayerRoutingBucket(targetPid) then
-            return false, "CPR requires the same instance."
+            return false, "revive requires the same instance."
         end
         if not isNearForCpr(medicPid, targetPid) then
-            return false, "too far from patient for CPR (must be within 8m)"
+            return false, "too far from patient to revive (must be within 8m)"
         end
     end
     local gen = downedPlayers[targetPid].generation or (recoveryGenerations[targetPid] or 0)
@@ -526,13 +541,9 @@ exports("GetRecoveryGeneration", function(src)
     return (pid ~= nil and recoveryGenerations[pid]) or 0
 end)
 
-exports("MarkDowned", function(src, x, y, z)
-    local ok, res = markPlayerDowned(src, x, y, z)
-    return { ok = ok, result = res }
-end)
-
--- medicSrc == 0 is the trusted console; over an export only operator-listed callers may use it.
-local function isConsoleCallerTrusted()
+-- Mutating exports refuse calls from untrusted third-party resources unless operator-listed
+-- in DeathRespawnConfig.trustedExportCallers (`SEC-LOW-02`).
+local function isTrustedExportCaller(exportName)
     local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
     if invoker == nil or invoker == GetCurrentResourceName() then
         return true
@@ -545,12 +556,20 @@ local function isConsoleCallerTrusted()
             end
         end
     end
-    print("[americasm-death-respawn] refused console RevivePlayer from untrusted resource '" .. tostring(invoker) .. "'")
+    print("[americasm-death-respawn] refused " .. tostring(exportName) .. " from untrusted resource '" .. tostring(invoker) .. "'")
     return false
 end
 
+exports("MarkDowned", function(src, x, y, z)
+    if not isTrustedExportCaller("MarkDowned") then
+        return { ok = false, result = "untrusted caller" }
+    end
+    local ok, res = markPlayerDowned(src, x, y, z)
+    return { ok = ok, result = res }
+end)
+
 exports("RevivePlayer", function(medicSrc, targetSrc)
-    if medicSrc == 0 and not isConsoleCallerTrusted() then
+    if medicSrc == 0 and not isTrustedExportCaller("RevivePlayer(console)") then
         return { ok = false, message = "console revive cannot be invoked by this resource" }
     end
     local ok, msg = revivePlayer(medicSrc, targetSrc)
@@ -558,11 +577,17 @@ exports("RevivePlayer", function(medicSrc, targetSrc)
 end)
 
 exports("RespawnPlayer", function(src, forceInstant)
+    if not isTrustedExportCaller("RespawnPlayer") then
+        return { ok = false, result = "untrusted caller" }
+    end
     local ok, res = respawnPlayerAtHospital(src, forceInstant == true)
     return { ok = ok, result = res }
 end)
 
 exports("SetRpDownedEnabled", function(enabled)
+    if not isTrustedExportCaller("SetRpDownedEnabled") then
+        return DeathRespawnConfig.rpDownedStateEnabled
+    end
     DeathRespawnConfig.rpDownedStateEnabled = (enabled == true)
     if not DeathRespawnConfig.rpDownedStateEnabled then
         pendingDistress = {}
@@ -576,6 +601,9 @@ exports("IsDownedStateEnabled", function()
 end)
 
 exports("SetEnabled", function(enabled)
+    if not isTrustedExportCaller("SetEnabled") then
+        return DeathRespawnConfig.enabled
+    end
     DeathRespawnConfig.enabled = (enabled == true)
     if not DeathRespawnConfig.enabled then
         pendingDistress = {}

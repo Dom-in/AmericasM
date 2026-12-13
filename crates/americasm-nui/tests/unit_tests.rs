@@ -1289,6 +1289,37 @@ fn nui_frames_stay_in_process_on_a_fresh_webview2_profile() {
     // Already off: nothing to change.
     assert_eq!(args("--disable-features=Foo,IsolateSandboxedIframes"), None);
 }
+
+#[test]
+fn sec_med_09_nui_browser_args_force_webrtc_policy_override() {
+    use americasm_nui::webview2::{
+        WEBRTC_DISABLE_INIT_SCRIPT, WEBRTC_IP_POLICY_FLAG, browser_args_for_nui_security,
+    };
+    // Replaces a weaker pre-existing env var flag unconditionally.
+    let replaced = browser_args_for_nui_security(
+        "--force-webrtc-ip-handling-policy=default --remote-debugging-port=9333",
+    );
+    assert!(
+        !replaced.contains("=default"),
+        "weaker policy must be stripped: {replaced}"
+    );
+    assert!(replaced.contains(WEBRTC_IP_POLICY_FLAG));
+    assert!(replaced.contains("IsolateSandboxedIframes"));
+    assert!(replaced.contains("--remote-debugging-port=9333"));
+
+    // Case-insensitive override and duplicate deduplication.
+    let ci = browser_args_for_nui_security(
+        "--FORCE-WEBRTC-IP-HANDLING-POLICY=default_public_and_private_interfaces --disable-features=IsolateSandboxedIframes",
+    );
+    assert_eq!(
+        ci.matches("--force-webrtc-ip-handling-policy=").count(),
+        1,
+        "must emit exactly one hardened WebRTC policy switch: {ci}"
+    );
+    assert!(ci.ends_with(WEBRTC_IP_POLICY_FLAG));
+    assert!(WEBRTC_DISABLE_INIT_SCRIPT.contains("RTCPeerConnection"));
+    assert!(WEBRTC_DISABLE_INIT_SCRIPT.contains("webkitRTCPeerConnection"));
+}
 #[test]
 fn resource_callback_cannot_replace_a_host_owned_callback() {
     let mut nui = NuiManager::new_headless();

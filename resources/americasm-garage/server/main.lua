@@ -565,10 +565,41 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
     end
     local prevLocked = veh.locked
     local prevGarageId = veh.garageId
+    local netId = spawnedNetIds[plate]
+    local liveState = nil
+    local liveChecked = false
+    -- Validate routing bucket & 25 m proximity BEFORE persisting `stored = 1` so a DB rollback
+    -- failure or crash can never leave a distant/other-bucket vehicle marked stored (`SEC-MED-04`).
+    if netId ~= nil and type(GetSpawnedVehicleState) == "function" then
+        liveChecked = true
+        liveState = GetSpawnedVehicleState(netId)
+        if liveState ~= nil then
+            local liveBucket = liveState.bucket
+            if liveBucket == nil then
+                liveBucket = liveState.routing_bucket
+            end
+            if liveBucket ~= nil and type(GetPlayerRoutingBucket) == "function" then
+                local okB, pBucket = pcall(GetPlayerRoutingBucket, pid)
+                if okB and isFiniteNumber(pBucket) and math.floor(pBucket) ~= math.floor(tonumber(liveBucket) or 0) then
+                    return false, "vehicle is in a different routing bucket"
+                end
+            end
+            local spot = GarageConfig.garages[garageId]
+            if liveState.pos and spot then
+                local dx = (liveState.pos.x or 0) - spot.x
+                local dy = (liveState.pos.y or 0) - spot.y
+                local dz = (liveState.pos.z or 0) - spot.z
+                if (dx * dx + dy * dy + dz * dz) > (25.0 * 25.0) then
+                    return false, "vehicle must be within 25m of the garage to store"
+                end
+            end
+        end
+    end
     veh.state = "storing"
-    -- Persist stored state FIRST (requiring 1 affected row) so a missing/deleted DB row or DB
-    -- outage is rejected before deleting the live vehicle entity. If world deletion fails, roll
-    -- the row back to stored=0 so the player keeps access to the car that still exists.
+    -- Persist stored state BEFORE deleting the live vehicle entity so a missing/deleted DB row or
+    -- DB outage is rejected before deleting the world vehicle. If live world deletion fails, roll
+    -- the row back to stored=0; if the entity was already gone (`liveChecked and liveState == nil`),
+    -- clear the stale netId cleanly instead of softlocking storage (`SEC-MED-04`).
     veh.stored = true
     veh.locked = true
     veh.garageId = garageId
@@ -579,43 +610,29 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
         veh.state = "active"
         return false, "garage database write failed"
     end
-    local netId = spawnedNetIds[plate]
-    if netId ~= nil and type(GetSpawnedVehicleState) == "function" then
-        local live = GetSpawnedVehicleState(netId)
-        local spot = GarageConfig.garages[garageId]
-        if live and live.pos and spot then
-            local dx = (live.pos.x or 0) - spot.x
-            local dy = (live.pos.y or 0) - spot.y
-            local dz = (live.pos.z or 0) - spot.z
-            if (dx * dx + dy * dy + dz * dz) > (25.0 * 25.0) then
+    if netId ~= nil then
+        if liveChecked and liveState == nil then
+            spawnedNetIds[plate] = nil
+        else
+            if type(DeleteServerVehicle) ~= "function" then
                 veh.stored = false
                 veh.locked = prevLocked
                 veh.garageId = prevGarageId
                 veh.state = "active"
                 persistVehicleState(veh)
-                return false, "vehicle must be within 25m of the garage to store"
+                return false, "vehicle removal service unavailable"
             end
+            local okDel, deleted = pcall(DeleteServerVehicle, netId)
+            if not okDel or deleted ~= true then
+                veh.stored = false
+                veh.locked = prevLocked
+                veh.garageId = prevGarageId
+                veh.state = "active"
+                persistVehicleState(veh)
+                return false, "failed to remove the vehicle from the world"
+            end
+            spawnedNetIds[plate] = nil
         end
-    end
-    if netId ~= nil then
-        if type(DeleteServerVehicle) ~= "function" then
-            veh.stored = false
-            veh.locked = prevLocked
-            veh.garageId = prevGarageId
-            veh.state = "active"
-            persistVehicleState(veh)
-            return false, "vehicle removal service unavailable"
-        end
-        local okDel, deleted = pcall(DeleteServerVehicle, netId)
-        if not okDel or deleted ~= true then
-            veh.stored = false
-            veh.locked = prevLocked
-            veh.garageId = prevGarageId
-            veh.state = "active"
-            persistVehicleState(veh)
-            return false, "failed to remove the vehicle from the world"
-        end
-        spawnedNetIds[plate] = nil
     end
     veh.state = "stored"
     syncGarageSummary(pid, ctaId)

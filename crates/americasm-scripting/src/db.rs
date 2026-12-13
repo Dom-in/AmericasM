@@ -220,6 +220,31 @@ pub fn validate_resource_sql(
         "ECONOMY_ACCOUNTS",
         "BANS",
         "WHITELIST",
+        "PLAYERS",
+        "PLAYER_BLOCK_META",
+        "PLAYER_BLOCKS",
+        "RESOURCE_KVP",
+        "RESOURCE_KV",
+        "ACE_PRINCIPALS",
+        "ACE_RULES",
+        "WORLD_VEHICLES",
+        "WORLD_PROPS",
+        "SERVER_META",
+        "STAFF_HISTORY",
+        "RESOURCE_CONFIG_VALUES",
+        "RESOURCE_CONFIG_META",
+        "RESOURCE_CONFIG_HISTORY",
+        "RESOURCE_CONFIG_SNAPSHOTS",
+        "SERVER_RULES_CONFIG",
+        "SERVER_RULES_VERSIONS",
+        "SERVER_RULES_ACCEPTANCES",
+        "PERSISTENT_SCHEDULED_TASKS",
+        "PERSISTENT_TASK_HISTORY",
+        "WEBHOOK_DELIVERIES",
+        "WEBHOOK_ATTEMPT_HISTORY",
+        "WHITELIST_APP_CONFIG",
+        "WHITELIST_APPLICATIONS",
+        "WHITELIST_APP_NOTIFICATIONS",
         "TRIGGER",
         "VIEW",
         "VIRTUAL",
@@ -289,25 +314,18 @@ pub fn validate_resource_sql(
                 let comma_table_idx = i + 1;
                 validate_table_token(tokens.get(comma_table_idx), "FROM/JOIN ,", &prefix)?;
                 found_table = true;
-                i = comma_table_idx + 1;
+                i = skip_optional_table_alias(&upper, comma_table_idx + 1)?;
                 continue;
             }
-            if matches!(
-                kw,
-                "WHERE"
-                    | "GROUP"
-                    | "ORDER"
-                    | "HAVING"
-                    | "LIMIT"
-                    | "OFFSET"
-                    | "UNION"
-                    | "EXCEPT"
-                    | "INTERSECT"
-                    | "SET"
-                    | "VALUES"
-                    | "RETURNING"
-                    | "SELECT"
-            ) {
+            if kw == "AS" {
+                // Consume an explicit `AS <alias>` without letting keyword aliases (`AS where`,
+                // `AS offset`, `AS limit`, etc.) prematurely pop `table_list_depths`.
+                i = skip_optional_table_alias(&upper, i)?;
+                continue;
+            }
+            if is_table_list_terminator(kw)
+                && upper.get(i + 1).map(String::as_str) != Some(",")
+            {
                 table_list_depths.pop();
             }
         }
@@ -349,10 +367,13 @@ pub fn validate_resource_sql(
                 if table_list_depths.last() != Some(&paren_depth) {
                     table_list_depths.push(paren_depth);
                 }
-            } else if table_list_depths.last() == Some(&paren_depth) {
-                table_list_depths.pop();
+                i = skip_optional_table_alias(&upper, tidx + 1)?;
+            } else {
+                if table_list_depths.last() == Some(&paren_depth) {
+                    table_list_depths.pop();
+                }
+                i = tidx + 1;
             }
-            i = tidx + 1;
             continue;
         }
         i += 1;
@@ -367,6 +388,72 @@ pub fn validate_resource_sql(
 /// `ALTER TABLE <table> ADD ...` (token 2 is the table, checked like every other table position).
 fn is_add_column(upper: &[String]) -> bool {
     upper.len() >= 5 && upper[0] == "ALTER" && upper[1] == "TABLE" && upper[3] == "ADD"
+}
+
+/// Clause keywords that genuinely terminate a `FROM`/`JOIN` table list (excluding `OFFSET`,
+/// which in SQLite is legal as an unquoted table alias and can only appear legitimately after
+/// `LIMIT`, which has already terminated the table list).
+fn is_table_list_terminator(kw: &str) -> bool {
+    matches!(
+        kw,
+        "WHERE"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "WINDOW"
+            | "LIMIT"
+            | "UNION"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "SET"
+            | "VALUES"
+            | "RETURNING"
+            | "SELECT"
+    )
+}
+
+/// Consumes an optional table alias (`AS <alias>` or bare `<alias>`) immediately after a validated
+/// `FROM`/`JOIN`/comma-join table name so keyword aliases (`AS offset`, `AS where`, bare `offset`)
+/// can never prematurely pop `table_list_depths` and smuggle an unvalidated comma-joined table.
+fn skip_optional_table_alias(upper: &[String], next_idx: usize) -> Result<usize, String> {
+    let Some(tok) = upper.get(next_idx).map(String::as_str) else {
+        return Ok(next_idx);
+    };
+    if tok == "AS" {
+        let Some(alias) = upper.get(next_idx + 1).map(String::as_str) else {
+            return Err("missing SQL alias after AS".to_owned());
+        };
+        if matches!(alias, "(" | ")" | ",") {
+            return Err(format!("invalid SQL alias '{alias}' after AS"));
+        }
+        return Ok(next_idx + 2);
+    }
+    if matches!(tok, "(" | ")" | ",") {
+        return Ok(next_idx);
+    }
+    // If the token immediately precedes a comma inside the FROM list, it MUST be a bare alias
+    // (never a clause terminator), so consume it and leave the comma to be validated next.
+    if upper.get(next_idx + 1).map(String::as_str) == Some(",") {
+        return Ok(next_idx + 1);
+    }
+    if matches!(
+        tok,
+        "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "NATURAL"
+            | "OUTER"
+            | "ON"
+            | "USING"
+    ) || is_table_list_terminator(tok)
+    {
+        return Ok(next_idx);
+    }
+    // Plain or non-reserved-keyword bare table alias (including `OFFSET`).
+    Ok(next_idx + 1)
 }
 
 /// Lightweight SQL tokenizer that rejects quoted identifier bypasses (`"`, `` ` ``, `[...]`)

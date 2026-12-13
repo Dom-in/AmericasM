@@ -2688,6 +2688,9 @@ fn exec_lua_query(
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("SQL prepare error: {e}"))?;
+    if !stmt.readonly() {
+        return Err("DbQuery rejected non-read-only SQLite statement".to_owned());
+    }
     let col_names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
     let mut rows = stmt
         .query(params_from_iter(bound.iter()))

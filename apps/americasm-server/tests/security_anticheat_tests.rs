@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::{
     BagTarget, BagValue, ClientEvent, ClientTransport, ConnectionStatus, NetEntityId, PlayerDied,
-    PlayerId, PlayerIdentity, PlayerState, WeaponFireEvent, WorldSyncEvent,
+    PlayerId, PlayerIdentity, PlayerState, ShopAppearanceRequest, WeaponFireEvent, WorldSyncEvent,
 };
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{ScriptValue, decode_script_args, encode_script_args};
@@ -30,9 +30,9 @@ use americasm_server::security::{
     validate_state_bag_write_policy,
 };
 use americasm_server::{
-    AntiCheatAction, AntiCheatEngine, AntiCheatPolicy, AntiCheatRule, AnticheatViolation,
-    ClientGuard, DEFAULT_TELEPORT_GRACE, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z,
-    MovementMode, RateLimitPolicy, Server, ServerConfig, StrikeAction, TokenBucket,
+    AntiCheatAction, AntiCheatConfig, AntiCheatEngine, AntiCheatPolicy, AntiCheatRule,
+    AnticheatViolation, ClientGuard, DEFAULT_TELEPORT_GRACE, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z,
+    MIN_WORLD_Z, MovementMode, RateLimitPolicy, Server, ServerConfig, StrikeAction, TokenBucket,
     is_authorized_admin,
 };
 
@@ -51,6 +51,8 @@ struct TestSim {
     server: Server,
     clients: Vec<ClientTransport>,
     events: Vec<Vec<ClientEvent>>,
+    world_events: Vec<Vec<WorldSyncEvent>>,
+    force_teleports: Vec<Vec<americasm_proto::ForceTeleport>>,
     seq: Vec<u32>,
 }
 
@@ -66,6 +68,8 @@ impl TestSim {
             server,
             clients: Vec::new(),
             events: Vec::new(),
+            world_events: Vec::new(),
+            force_teleports: Vec::new(),
             seq: Vec::new(),
         }
     }
@@ -77,6 +81,8 @@ impl TestSim {
         c.connect(&addr, name, 0).expect("connect");
         self.clients.push(c);
         self.events.push(Vec::new());
+        self.world_events.push(Vec::new());
+        self.force_teleports.push(Vec::new());
         self.seq.push(0);
         let i = self.clients.len() - 1;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -98,6 +104,8 @@ impl TestSim {
             for (i, c) in self.clients.iter_mut().enumerate() {
                 let out = c.poll();
                 self.events[i].extend(out.events);
+                self.world_events[i].extend(c.drain_world_events());
+                self.force_teleports[i].extend(c.drain_force_teleports());
             }
             if Instant::now() >= end {
                 break;
@@ -604,16 +612,13 @@ fn live_server_blocks_state_bag_spoofing_reserved_events_admin_case_bypass_and_u
     assert!((victim_pos[0] - 105.0).abs() < 1.0);
 
     // Attacker must have received an explicit rejected DamageAck for the unowned weapon.
-    let rejected_ack = sim.clients[attacker]
-        .drain_world_events()
-        .into_iter()
-        .any(|e| {
-            matches!(
-                e,
-                WorldSyncEvent::DamageAck(ack)
-                    if ack.shot_seq == 1 && !ack.accepted && ack.damage == 0.0
-            )
-        });
+    let rejected_ack = sim.world_events[attacker].iter().any(|e| {
+        matches!(
+            e,
+            WorldSyncEvent::DamageAck(ack)
+                if ack.shot_seq == 1 && !ack.accepted && ack.damage == 0.0
+        )
+    });
     assert!(rejected_ack, "unowned weapon shot must receive rejected DamageAck");
 
     // Server must NOT have applied any of the spoofed state bags.
@@ -1082,4 +1087,653 @@ fn exploit_rejected_weapon_shots_cannot_double_refill_fire_rate_tokens() {
             ));
         assert_eq!(err.rule, AntiCheatRule::FireRate);
     }
+}
+
+// =================================================================================================
+// 6. QA Security Audit Closure Tests (SEC-CRIT-02..03, SEC-HIGH-01..04, SEC-MED-01)
+// =================================================================================================
+
+#[test]
+fn sec_crit_02_untracked_vehicle_claim_cannot_bypass_on_foot_speed_or_fly() {
+    let mut sim = TestSim::new(ServerConfig {
+        enable_anticheat: true,
+        anticheat: AntiCheatConfig {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                movement_speed: AntiCheatAction::Snapback,
+                teleport: AntiCheatAction::Snapback,
+                ..Default::default()
+            },
+        },
+        ..ServerConfig::default()
+    });
+    let cheater = sim.join("SpoofedDriver");
+    let pid = sim.id(cheater);
+    let mut pos = [200.0f32, 300.0, 25.0];
+    for _ in 0..10 {
+        sim.send_pos(cheater, pos);
+        sim.pump(Duration::from_millis(50));
+    }
+
+    // (a) Claim seat_idx = 0 (driver) with non-zero veh_model and NetEntityId::NONE while running
+    //     on foot at 80 m/s -> MUST NOT be promoted to Vehicle mode; MUST trigger snapback!
+    for _ in 0..25 {
+        pos[0] += 80.0 * 0.05;
+        sim.seq[cheater] = sim.seq[cheater].wrapping_add(1);
+        let st = PlayerState {
+            player_id: pid,
+            seq: sim.seq[cheater],
+            pos,
+            vel: [80.0, 0.0, 0.0],
+            seat_idx: 0,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: pos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[cheater].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    let ft_driver_spoof = sim.force_teleports[cheater].len();
+    assert!(
+        ft_driver_spoof > 0,
+        "SEC-CRIT-02: untracked seat_idx=0 speedhack at 80 m/s must be snapped back (got 0)"
+    );
+
+    // (b) Claim seat_idx = 1 (untracked passenger) with spoofed vel[2] = 0.0 while climbing +30 m/s!
+    let flyer = sim.join("SpoofedPassengerFly");
+    let fly_pid = sim.id(flyer);
+    let mut fpos = [220.0f32, 320.0, 25.0];
+    for _ in 0..10 {
+        sim.send_pos(flyer, fpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for _ in 0..25 {
+        fpos[2] += 30.0 * 0.05; // +1.5 m per 50 ms = +30 m/s climb
+        sim.seq[flyer] = sim.seq[flyer].wrapping_add(1);
+        let st = PlayerState {
+            player_id: fly_pid,
+            seq: sim.seq[flyer],
+            pos: fpos,
+            vel: [0.0, 0.0, 0.0], // spoofed zero vertical velocity
+            seat_idx: 1,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: fpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[flyer].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    let ft_passenger_fly = sim.force_teleports[flyer].len();
+    assert!(
+        ft_passenger_fly > 0,
+        "SEC-CRIT-02: untracked passenger climbing +30 m/s with spoofed vel[2]=0 must be caught (got 0)"
+    );
+
+    // (c) Pure-vertical +12 m/s flyhack (dx=0, dy=0) spoofing seat_idx=2, veh_model!=0,
+    //     veh_net_id=NONE, veh_pos=pos MUST be caught by horizontal-slope-bound climb limit!
+    let vfly = sim.join("PureVerticalPassengerFly");
+    let vfly_pid = sim.id(vfly);
+    let mut vpos = [240.0f32, 340.0, 25.0];
+    for _ in 0..10 {
+        sim.send_pos(vfly, vpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for _ in 0..35 {
+        vpos[2] += 12.0 * 0.05; // +0.6 m per 50 ms = +12 m/s pure vertical (dx=dy=0)
+        sim.seq[vfly] = sim.seq[vfly].wrapping_add(1);
+        let st = PlayerState {
+            player_id: vfly_pid,
+            seq: sim.seq[vfly],
+            pos: vpos,
+            vel: [0.0, 0.0, 0.0],
+            seat_idx: 2,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: vpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[vfly].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    let ft_pure_vertical = sim.force_teleports[vfly].len();
+    assert!(
+        ft_pure_vertical > 0,
+        "SEC-CRIT-02: pure-vertical +12 m/s UntrackedPassenger flyhack (dx=dy=0) must be caught (got 0)"
+    );
+}
+
+#[test]
+fn sec_crit_03_sawtooth_parachute_and_24tick_dip_flyhack_are_caught() {
+    let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+        movement_speed: AntiCheatAction::Snapback,
+        ..Default::default()
+    });
+    let t0 = Instant::now();
+
+    // (a) Saw-tooth ±0.41 m Z oscillation at 39 m/s horizontal must NOT engage Parachute mode!
+    let saw_pid = PlayerId(61);
+    let mut pos = [0.0f32, 0.0, 50.0];
+    assert!(
+        ac.validate_movement(saw_pid, pos, MovementMode::OnFoot, 0, false, t0)
+            .is_ok()
+    );
+    let mut caught_saw = false;
+    for i in 1..=30u64 {
+        pos[0] += 39.0 * 0.05; // 39 m/s horizontal
+        pos[2] = if i % 2 == 1 { 49.59 } else { 50.0 }; // -0.41 m dip every odd tick
+        if let Err(f) = ac.validate_movement(
+            saw_pid,
+            pos,
+            MovementMode::OnFoot,
+            0,
+            false,
+            t0 + Duration::from_millis(i * 50),
+        ) {
+            assert_eq!(f.rule, AntiCheatRule::MovementSpeed);
+            caught_saw = true;
+            break;
+        }
+    }
+    assert!(
+        caught_saw,
+        "SEC-CRIT-03: saw-tooth ±0.41 m Z oscillation at 39 m/s must be flagged as MovementSpeed"
+    );
+
+    // (b) 24-tick climb (+14 m) + 1-tick -0.45 m dip repeated to +40 m must NOT reset climb budget!
+    let fly_pid = PlayerId(62);
+    let mut fpos = [0.0f32, 0.0, 20.0];
+    assert!(
+        ac.validate_movement(fly_pid, fpos, MovementMode::OnFoot, 0, false, t0)
+            .is_ok()
+    );
+    let mut caught_fly = false;
+    let mut tick = 0u64;
+    'outer: for _cycle in 0..4 {
+        for _ in 0..24 {
+            tick += 1;
+            fpos[2] += 0.58; // +11.6 m/s vertical climb (~13.92 m in 24 ticks)
+            if let Err(f) = ac.validate_movement(
+                fly_pid,
+                fpos,
+                MovementMode::OnFoot,
+                0,
+                false,
+                t0 + Duration::from_millis(tick * 50),
+            ) {
+                assert_eq!(f.rule, AntiCheatRule::MovementSpeed);
+                caught_fly = true;
+                break 'outer;
+            }
+        }
+        // Single -0.45 m dip tick that previously triggered Parachute and reset climb_budget_m to 100%!
+        tick += 1;
+        fpos[2] -= 0.45;
+        let _ = ac.validate_movement(
+            fly_pid,
+            fpos,
+            MovementMode::OnFoot,
+            0,
+            false,
+            t0 + Duration::from_millis(tick * 50),
+        );
+    }
+    assert!(
+        caught_fly,
+        "SEC-CRIT-03: 24-tick climb + 1-tick dip infinite flyhack must be flagged as MovementSpeed"
+    );
+}
+
+#[test]
+fn sec_high_01_unlocked_player_cannot_repeatable_teleport_via_creator_stage() {
+    let Some((stage, _)) = americasm_proto::CREATOR_STAGE else {
+        return;
+    };
+    let mut sim = TestSim::new(ServerConfig {
+        enable_anticheat: true,
+        anticheat: AntiCheatConfig {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                teleport: AntiCheatAction::Snapback,
+                ..Default::default()
+            },
+        },
+        ..ServerConfig::default()
+    });
+    let player = sim.join("CreatorAbuser");
+    let spawn = [stage[0] + 4000.0, stage[1] + 4000.0, 60.0];
+
+    // Legitimate first-join creator entry and exit (matches integration.rs creator flow).
+    sim.send_pos(player, spawn);
+    sim.pump(Duration::from_millis(120));
+    sim.send_pos(player, [stage[0], stage[1], spawn[2]]);
+    sim.pump(Duration::from_millis(120));
+    sim.send_pos(player, stage);
+    sim.pump(Duration::from_millis(120));
+    sim.send_pos(player, spawn);
+    sim.pump(Duration::from_millis(120));
+    let ft_before = sim.force_teleports[player].len();
+    assert_eq!(
+        ft_before, 0,
+        "legitimate one-shot creator entry/exit must have 0 snapbacks"
+    );
+
+    // Wait past the 5 s ClientGuard teleport grace window so the 2nd exploit teleport is judged cleanly.
+    sim.pump(Duration::from_millis(5200));
+    sim.send_pos(player, spawn);
+    sim.pump(Duration::from_millis(60));
+
+    // EXPLOIT: teleport back onto CREATOR_STAGE (~5.6 km away) a second time!
+    sim.send_pos(player, stage);
+    sim.pump(Duration::from_millis(120));
+    let ft_after = sim.force_teleports[player].len();
+    assert!(
+        ft_after > ft_before,
+        "SEC-HIGH-01: repeatable teleport back to CREATOR_STAGE must be snapped back"
+    );
+}
+
+#[test]
+fn sec_high_02_raw_shop_appearance_without_paid_order_is_rejected_when_shops_active() {
+    let mut cfg = ServerConfig {
+        enable_anticheat: false,
+        resources_dir: bundled_resources_dir(),
+        ensured_resources: vec![
+            "americasm-lib".to_owned(),
+            "americasm-economy".to_owned(),
+            "americasm-shops".to_owned(),
+        ],
+        lua_sandbox: roomy_sandbox(),
+        ..ServerConfig::default()
+    };
+    cfg.shop_zones.push(americasm_proto::ShopZone {
+        id: "midtown_clothing_1".to_owned(),
+        kind: americasm_proto::ShopKind::Clothing,
+        name: "Midtown Clothing".to_owned(),
+        pos: [75.5, -1392.9, 29.4],
+        radius: 15.0,
+    });
+    let mut sim = TestSim::new(cfg);
+    let buyer = sim.join("FreeStylingCheater");
+    // Create and lock character first so apply_shop_appearance would otherwise accept!
+    let _ = sim.clients[buyer].send_character_create(&americasm_proto::CharacterCreateRequest {
+        appearance: americasm_proto::CharacterAppearance {
+            first_name: "Free".to_owned(),
+            last_name: "Styler".to_owned(),
+            ped_model: 0x682F_7549_0EDA_43FB,
+            ..americasm_proto::CharacterAppearance::default()
+        },
+    });
+    sim.send_pos(buyer, [75.5, -1392.9, 29.4]);
+    sim.pump(Duration::from_millis(200));
+    sim.world_events[buyer].clear();
+
+    // Send raw ReliableMsg::ShopAppearance with $0 / no paid styling purchase!
+    let mut cloth = ShopAppearanceRequest::clothing("midtown_clothing_1");
+    cloth.top_drawable = Some(77);
+    let _ = sim.clients[buyer].send_shop_appearance(&cloth);
+    sim.pump(Duration::from_millis(200));
+
+    let ack = sim.world_events[buyer]
+        .iter()
+        .find_map(|e| match e {
+            WorldSyncEvent::CharacterResult(a) => Some(a.clone()),
+            _ => None,
+        })
+        .expect("server must respond with CharacterResult");
+    assert!(
+        !ack.accepted && ack.reason.contains("not paid"),
+        "SEC-HIGH-02: raw ShopAppearance without paid order must be rejected as unpaid when americasm-shops is active, got {ack:?}"
+    );
+
+    // Part 2: Funded player places a real styling order (`cta:shops:buy`), sends ShopAppearance,
+    // and IMMEDIATELY disconnects without Lua confirmation -> cash MUST be debited atomically
+    // when ShopAppearance persists (zero free styling via disconnect/skip-confirm)!
+    let paid_buyer = sim.join("DisconnectFreeStylingAttempt");
+    let paid_pid = sim.id(paid_buyer);
+    let paid_cta = sim.clients[paid_buyer]
+        .identity_id()
+        .expect("identity")
+        .as_str()
+        .to_owned();
+    let _ = sim.clients[paid_buyer].send_character_create(&americasm_proto::CharacterCreateRequest {
+        appearance: americasm_proto::CharacterAppearance {
+            first_name: "Paid".to_owned(),
+            last_name: "Styler".to_owned(),
+            ped_model: 0x682F_7549_0EDA_43FB,
+            ..americasm_proto::CharacterAppearance::default()
+        },
+    });
+    // Place player inside default `americasm-shops` clothing zone (`clothing_downtown` at
+    // `-5099.4, 3538.4, 72.1`) AND add matching server shop zone so both Lua & Rust accept.
+    sim.send_pos(paid_buyer, [75.5, -1392.9, 29.4]);
+    sim.pump(Duration::from_millis(120));
+    // Give player $500 cash via console `/givecash` and place authorized styling token via
+    // server-side authoritative bag (matching what `americasm-shops` writes on `cta:shops:buy`).
+    let give_cmd = americasm_server::ServerCommand::parse(&format!("givecash {} 500", paid_pid.raw()))
+        .unwrap()
+        .unwrap();
+    let _ = sim.server.execute_command(give_cmd);
+    sim.pump(Duration::from_millis(150));
+    let parse_cash_bag = |server: &Server, pid: PlayerId| -> i64 {
+        let Some(BagValue::Str(json)) = server
+            .state_bags()
+            .get(BagTarget::Player(pid), americasm_server::ECONOMY_BAG_KEY)
+        else {
+            panic!("expected economy:balance state bag");
+        };
+        let rest = json
+            .split("\"cash\":")
+            .nth(1)
+            .expect("cash field in economy:balance JSON");
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse::<i64>().expect("parse cash int")
+    };
+    let before_cash = parse_cash_bag(&sim.server, paid_pid);
+    assert!(before_cash >= 500, "expected >= 500 cash, got {before_cash}");
+
+    // Authorize a $150 styling order via the REAL Lua `cta:shops:buy` NetEvent (`outfit_street`),
+    // then send ShopAppearance and skip Lua confirmation / disconnect immediately!
+    let buy_payload = encode_script_args(&[
+        ScriptValue::Str("outfit_street".to_owned()),
+        ScriptValue::Int(1),
+    ])
+    .unwrap();
+    let _ = sim.clients[paid_buyer].send_net_event("cta:shops:buy", &buy_payload);
+    sim.pump(Duration::from_millis(200));
+    sim.world_events[paid_buyer].clear();
+    let mut paid_cloth = ShopAppearanceRequest::clothing("midtown_clothing_1");
+    paid_cloth.top_drawable = Some(42);
+    let _ = sim.clients[paid_buyer].send_shop_appearance(&paid_cloth);
+    sim.pump(Duration::from_millis(150));
+
+    let paid_ack = sim.world_events[paid_buyer]
+        .iter()
+        .find_map(|e| match e {
+            WorldSyncEvent::CharacterResult(a) => Some(a.clone()),
+            _ => None,
+        })
+        .expect("server must respond to authorized ShopAppearance");
+    assert!(
+        paid_ack.accepted,
+        "funded authorized ShopAppearance must succeed, got {paid_ack:?}"
+    );
+    // Cash MUST ALREADY be debited by $150 BEFORE any Lua confirmation or disconnect!
+    let after_cash = parse_cash_bag(&sim.server, paid_pid);
+    assert_eq!(
+        after_cash,
+        before_cash - 150,
+        "SEC-HIGH-02: ShopAppearance MUST debit $150 atomically on persist (no free styling on disconnect)"
+    );
+    // Replaying a 2nd ShopAppearance without a fresh order MUST be rejected!
+    sim.world_events[paid_buyer].clear();
+    let mut replay_cloth = ShopAppearanceRequest::clothing("midtown_clothing_1");
+    replay_cloth.top_drawable = Some(88);
+    let _ = sim.clients[paid_buyer].send_shop_appearance(&replay_cloth);
+    sim.pump(Duration::from_millis(150));
+    let replay_ack = sim.world_events[paid_buyer]
+        .iter()
+        .find_map(|e| match e {
+            WorldSyncEvent::CharacterResult(a) => Some(a.clone()),
+            _ => None,
+        })
+        .expect("server must respond to replayed ShopAppearance");
+    assert!(
+        !replay_ack.accepted,
+        "SEC-HIGH-02: replayed ShopAppearance after settled token must be rejected, got {replay_ack:?}"
+    );
+    // Disconnect immediately without sending Lua confirmation -> no refund, debit persisted!
+    sim.clients[paid_buyer].disconnect("quit");
+    sim.pump(Duration::from_millis(150));
+    let _ = paid_cta;
+}
+
+#[test]
+fn sec_high_03_lethal_pvp_hit_in_flight_non_dead_packet_does_not_false_kick_godmode() {
+    let mut sim = TestSim::new(ServerConfig {
+        enable_anticheat: true,
+        disable_sp_economy: false,
+        anticheat: AntiCheatConfig {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                godmode: AntiCheatAction::Kick,
+                godmode_damage_threshold: 100,
+                ..Default::default()
+            },
+        },
+        ..ServerConfig::default()
+    });
+    let shooter = sim.join("Shooter");
+    let victim = sim.join("InnocentVictim");
+    let shooter_id = sim.id(shooter);
+    let victim_id = sim.id(victim);
+    let s_pos = [100.0f32, 100.0, 20.0];
+    let v_pos = [105.0f32, 100.0, 20.0];
+    for _ in 0..5 {
+        sim.send_pos(shooter, s_pos);
+        sim.send_pos(victim, v_pos);
+        sim.pump(Duration::from_millis(50));
+    }
+
+    // Fire lethal pistol headshot burst (2x 50 dmg = 100 lethal damage) into victim.
+    for shot in 0..4u32 {
+        let _ = sim.clients[shooter].send_weapon_fire(&WeaponFireEvent {
+            shooter_id,
+            shot_seq: shot + 1,
+            client_time_ms: 0,
+            weapon_hash: 0x1b06_d571,
+            origin: [s_pos[0], s_pos[1], s_pos[2] + 0.65],
+            dir: [1.0, 0.0, 0.0],
+            claimed_target: Some(victim_id),
+            claimed_hit_pos: [v_pos[0], v_pos[1], v_pos[2] + 0.65],
+            headshot: true,
+        });
+        sim.pump(Duration::from_millis(260));
+    }
+    let saw_lethal = sim.world_events[victim].iter().any(|e| {
+        matches!(e, WorldSyncEvent::DamageAck(ack) if ack.accepted && ack.lethal)
+    });
+    assert!(
+        saw_lethal,
+        "SEC-HIGH-03 setup must actually land a lethal PvP hit before testing in-flight LocalState"
+    );
+
+    // Immediately while lethal DamageAck/PlayerDied is still in flight (within RTT),
+    // victim's pre-death non-DEAD LocalState packet arrives!
+    sim.send_pos(victim, v_pos);
+    sim.pump(Duration::from_millis(80));
+
+    assert_eq!(
+        sim.clients[victim].status(),
+        ConnectionStatus::Connected,
+        "SEC-HIGH-03: innocent victim with in-flight pre-death LocalState must NOT be false-kicked for Godmode"
+    );
+}
+
+#[test]
+fn sec_high_04_natural_regen_to_150_then_pvp_damage_does_not_false_flag_godmode() {
+    let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+        godmode: AntiCheatAction::Kick,
+        godmode_damage_threshold: 150,
+        ..Default::default()
+    });
+    let pid = PlayerId(64);
+    // Player starts at 200 HP, drops to 10 HP from environmental fall.
+    assert!(ac.report_observed_health(pid, 200).is_ok());
+    assert!(ac.report_observed_health(pid, 10).is_ok());
+    // Naturally regenerates to 150 HP (GTA V half-health regen).
+    assert!(ac.report_observed_health(pid, 80).is_ok());
+    assert!(ac.report_observed_health(pid, 150).is_ok());
+    // Now takes 150 PvP damage (150 -> 0 HP) -> MUST be credited cleanly without false kick!
+    ac.record_expected_damage(pid, 150);
+    assert!(
+        ac.report_observed_health(pid, 0).is_ok(),
+        "SEC-HIGH-04: innocent player who naturally regenerated 10 -> 150 HP and then took 150 PvP damage (150 -> 0) must NOT be kicked for Godmode"
+    );
+    // Even taking 150 damage (150 -> 10 HP, still alive!) MUST NOT false-flag!
+    let pid2 = PlayerId(65);
+    assert!(ac.report_observed_health(pid2, 200).is_ok());
+    assert!(ac.report_observed_health(pid2, 10).is_ok());
+    assert!(ac.report_observed_health(pid2, 150).is_ok());
+    ac.record_expected_damage(pid2, 150);
+    assert!(
+        ac.report_observed_health(pid2, 10).is_ok(),
+        "SEC-HIGH-04: 10 -> 150 regen then 150 PvP damage leaving 10 HP must NOT false-kick Godmode"
+    );
+}
+
+#[test]
+fn sec_med_01_anticheat_v2_snapback_syncs_client_guard_without_ping_pong() {
+    let mut sim = TestSim::new(ServerConfig {
+        enable_anticheat: true,
+        anticheat: AntiCheatConfig {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                movement_speed: AntiCheatAction::Snapback,
+                ..Default::default()
+            },
+        },
+        ..ServerConfig::default()
+    });
+    let p = sim.join("SnapbackSync");
+    let anchor = [300.0f32, 300.0, 25.0];
+    for _ in 0..5 {
+        sim.send_pos(p, anchor);
+        sim.pump(Duration::from_millis(50));
+    }
+    // Climb at 18 m/s (0.90 m per 50 ms) so ClientGuard accepts each step while anticheat_v2
+    // exhausts its 10 m climb budget and emits a Snapback.
+    let mut pos = anchor;
+    let mut snap_pos = None;
+    for _ in 0..30 {
+        pos[2] += 0.90;
+        sim.send_pos(p, pos);
+        sim.pump(Duration::from_millis(50));
+        if let Some(ft) = sim.force_teleports[p].last() {
+            snap_pos = Some(ft.pos);
+            break;
+        }
+    }
+    let sp = snap_pos.expect("expected anticheat_v2 climb snapback");
+    let count_after_first = sim.force_teleports[p].len();
+
+    // Honest client immediately obeys ForceTeleport within 20 ms!
+    sim.send_pos(p, sp);
+    sim.pump(Duration::from_millis(20));
+    sim.send_pos(p, [sp[0] + 0.2, sp[1], sp[2]]);
+    sim.pump(Duration::from_millis(100));
+
+    let count_after_obey = sim.force_teleports[p].len();
+    assert_eq!(
+        count_after_obey, count_after_first,
+        "SEC-MED-01: obeying anticheat_v2 snapback within < 50 ms must not trigger a second ClientGuard snapback"
+    );
+}
+
+#[test]
+fn sec_med_05_06_07_native_ace_deny_ems_revive_cmd_and_creator_escape_blocked() {
+    let cfg = ServerConfig {
+        enable_anticheat: false,
+        allow_loopback_admin: false,
+        resources_dir: bundled_resources_dir(),
+        ensured_resources: vec![
+            "americasm-lib".to_owned(),
+            "americasm-permissions".to_owned(),
+            "americasm-admin".to_owned(),
+            "americasm-death-respawn".to_owned(),
+            "americasm-character-creator".to_owned(),
+        ],
+        lua_sandbox: roomy_sandbox(),
+        ..ServerConfig::default()
+    };
+    let mut sim = TestSim::new(cfg);
+    let ems = sim.join("EmsMedic");
+    let patient = sim.join("FarPatient");
+    let ems_id = sim.id(ems);
+    let patient_id = sim.id(patient);
+    sim.send_pos(ems, [0.0, 0.0, 20.0]);
+    sim.send_pos(patient, [5000.0, 0.0, 20.0]);
+    sim.pump(Duration::from_millis(150));
+
+    // Promote `ems` to group `ems` (grants `medical.revive`).
+    assert!(
+        sim.server
+            .dispatch_console_script_command(&format!("setgroup {} ems", ems_id.raw()))
+    );
+    sim.pump(Duration::from_millis(100));
+
+    // Down the far patient and test `/revive <patient>` from 5000m away (`SEC-MED-06`) -> DENIED!
+    let _ = sim.clients[patient].send_player_died(&PlayerDied {
+        player_id: patient_id,
+        killer_id: None,
+        weapon_hash: 0,
+        pos: [5000.0, 0.0, 20.0],
+    });
+    sim.pump(Duration::from_millis(150));
+    let _ = sim.clients[ems].send_chat(&format!("/revive {}", patient_id.raw()));
+    sim.pump(Duration::from_millis(150));
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(patient_id), "player:downed"),
+        Some(&BagValue::Bool(true)),
+        "SEC-MED-06: non-admin EMS `/revive` from 5000m away must be denied"
+    );
+
+    // Down the EMS medic and test self-`/revive` (`SEC-MED-06`) + `cta:creator:begin` escape (`SEC-MED-07`) -> BOTH DENIED!
+    let _ = sim.clients[ems].send_player_died(&PlayerDied {
+        player_id: ems_id,
+        killer_id: None,
+        weapon_hash: 0,
+        pos: [0.0, 0.0, 20.0],
+    });
+    sim.pump(Duration::from_millis(150));
+    let _ = sim.clients[ems].send_chat(&format!("/revive {}", ems_id.raw()));
+    let _ = sim.clients[ems].send_net_event("cta:creator:begin", b"");
+    sim.pump(Duration::from_millis(150));
+    assert_eq!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(ems_id), "player:downed"),
+        Some(&BagValue::Bool(true)),
+        "SEC-MED-06: downed EMS medic must not be able to self-`/revive`"
+    );
+    assert_ne!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Player(ems_id), "creator:active"),
+        Some(&BagValue::Bool(true)),
+        "SEC-MED-07: downed player must not escape into Character Creator routing bucket"
+    );
+
+    // SEC-MED-05: Promote patient to `admin` group, then add explicit native ACE `deny` for
+    // `command.tp` on patient's `identifier.<cta>` -> `/tp` MUST be DENIED despite Lua admin group!
+    assert!(
+        sim.server
+            .dispatch_console_script_command(&format!("setgroup {} admin", patient_id.raw()))
+    );
+    let patient_cta = sim.clients[patient]
+        .identity_id()
+        .expect("patient identity")
+        .as_str()
+        .to_owned();
+    let deny_cmd = americasm_server::ServerCommand::parse(&format!(
+        "add_ace identifier.{patient_cta} command.tp deny"
+    ))
+    .unwrap()
+    .unwrap();
+    let _ = sim.server.execute_command(deny_cmd);
+    sim.pump(Duration::from_millis(100));
+    sim.events[patient].clear();
+    let _ = sim.clients[patient].send_chat(&format!("/tp {} 10 10 20", patient_id.raw()));
+    sim.pump(Duration::from_millis(150));
+    let chat = sim.chat_lines(patient);
+    assert!(
+        chat.iter().any(|l| l.to_ascii_lowercase().contains("denied")),
+        "SEC-MED-05: native ACE explicit deny must override americasm-permissions admin group: {chat:?}"
+    );
 }
