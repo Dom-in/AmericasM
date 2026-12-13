@@ -19,6 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Instant;
 
@@ -66,13 +67,14 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWin
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiAlphaBlend,
-    GetMonitorInfoW, GetTextExtentPoint32W, HALFTONE, HBRUSH, HFONT, IntersectClipRect,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
-    PS_SOLID, Polygon, Rectangle, RemoveFontMemResourceEx, RestoreDC, SRCCOPY, SaveDC,
-    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetBrushOrgEx, SetStretchBltMode,
-    SetTextColor, StretchDIBits, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GdiAlphaBlend, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH,
+    HFONT, IntersectClipRect, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polygon, Rectangle,
+    RemoveFontMemResourceEx, RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn,
+    SelectObject, SetBkColor, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
+    StretchDIBits, TRANSPARENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows_sys::Win32::System::Console::{
@@ -1048,16 +1050,45 @@ fn decode_image_bgra(bytes: &[u8]) -> Option<DecodedImage> {
     }
 }
 
-/// Draws a `DecodedImage` into `rect` using high-quality `HALFTONE` scaling with cover-crop.
-unsafe fn draw_decoded_image(hdc: *mut core::ffi::c_void, rect: RECT, img: &DecodedImage) -> bool {
+/// Exact Mashup C Hero artwork (`docs/media/portwatch/cover.jpg`) with the AmericasM emblem.
+const HERO_COVER_JPEG: &[u8] = include_bytes!("../../../docs/media/portwatch/cover.jpg");
+
+/// Decodes the embedded Mashup C Hero cover JPEG once per process via GDI+.
+fn hero_cover_image() -> Option<&'static DecodedImage> {
+    static HERO: OnceLock<Option<DecodedImage>> = OnceLock::new();
+    HERO.get_or_init(|| decode_image_bgra(HERO_COVER_JPEG)).as_ref()
+}
+
+/// Draws a `DecodedImage` into `rect` using high-quality `HALFTONE` scaling with true
+/// aspect-preserving `object-fit: cover` cropping anchored at `(x_focus, y_focus)` in `0.0..=1.0`.
+unsafe fn draw_decoded_image_cover(
+    hdc: *mut core::ffi::c_void,
+    rect: RECT,
+    img: &DecodedImage,
+    x_focus: f32,
+    y_focus: f32,
+) -> bool {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     if w <= 0 || h <= 0 || img.width <= 0 || img.height <= 0 {
         return false;
     }
-    let sw = (w * img.height / h).clamp(1, img.width);
-    let sh = (h * img.width / w).clamp(1, img.height);
-    let sx = (img.width - sw) / 2;
-    let sy = (img.height - sh) / 2;
+    let (dw, dh) = (i64::from(w), i64::from(h));
+    let (iw, ih) = (i64::from(img.width), i64::from(img.height));
+    let (sx, sy, sw, sh) = if dw * ih > dh * iw {
+        // Destination is wider than source: keep full width, crop vertically at `y_focus`.
+        let sw = img.width;
+        let sh = ((iw * dh) / dw).clamp(1, ih) as i32;
+        let max_y = (img.height - sh).max(0);
+        let sy = ((max_y as f32) * y_focus.clamp(0.0, 1.0)).round() as i32;
+        (0, sy.clamp(0, max_y), sw, sh)
+    } else {
+        // Destination is taller/narrower than source: keep full height, crop horizontally at `x_focus`.
+        let sh = img.height;
+        let sw = ((ih * dw) / dh).clamp(1, iw) as i32;
+        let max_x = (img.width - sw).max(0);
+        let sx = ((max_x as f32) * x_focus.clamp(0.0, 1.0)).round() as i32;
+        (sx.clamp(0, max_x), 0, sw, sh)
+    };
 
     let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
     bmi.bmiHeader = BITMAPINFOHEADER {
@@ -1094,6 +1125,11 @@ unsafe fn draw_decoded_image(hdc: *mut core::ffi::c_void, rect: RECT, img: &Deco
         RestoreDC(hdc, saved);
         ok
     }
+}
+
+/// Draws a `DecodedImage` centered with `object-fit: cover`.
+unsafe fn draw_decoded_image(hdc: *mut core::ffi::c_void, rect: RECT, img: &DecodedImage) -> bool {
+    unsafe { draw_decoded_image_cover(hdc, rect, img, 0.5, 0.5) }
 }
 
 /// Paints a smooth premultiplied alpha gradient scrim over Hero/Banner artwork using `GdiAlphaBlend`.
@@ -1134,17 +1170,25 @@ unsafe fn paint_alpha_scrim(
             for i in 0..count {
                 let t = i as f32 / (count.saturating_sub(1).max(1) as f32);
                 let alpha = if horizontal {
-                    // Left-to-right Mashup C Hero scrim: rich dark behind copy -> open artwork on right.
-                    if t < 0.35 {
-                        0.93 - (t / 0.35) * 0.08
-                    } else if t < 0.72 {
-                        0.85 - ((t - 0.35) / 0.37) * 0.56
+                    // Exact Mashup C left-to-right scrim: alpha 235 -> 165 -> 70 -> 20 across 58%.
+                    let a255 = if t < 0.24 {
+                        235.0 - (t / 0.24) * 70.0
+                    } else if t < 0.44 {
+                        165.0 - ((t - 0.24) / 0.20) * 95.0
+                    } else if t < 0.58 {
+                        70.0 - ((t - 0.44) / 0.14) * 50.0
                     } else {
-                        0.29 - ((t - 0.72) / 0.28) * 0.10
-                    }
+                        20.0
+                    };
+                    a255 / 255.0
                 } else {
-                    // Top-to-bottom Server Banner vignette.
-                    0.12 + t * t * 0.74
+                    // Subtle bottom vignette grounding Hero / Server Banner edges cleanly.
+                    if t < 0.55 {
+                        0.06
+                    } else {
+                        let u = (t - 0.55) / 0.45;
+                        0.06 + u * u * 0.44
+                    }
                 };
                 let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
                 let pm = f32::from(a) / 255.0;
@@ -1393,16 +1437,16 @@ impl FontSet {
             _outfit: outfit,
             #[cfg(test)]
             ui_face,
-            hero: make(ui_face, 26, 700),
-            title: make(ui_face, 21, 600),
-            section: make(ui_face, 17, 600),
-            body: make(ui_face, 14, 400),
-            body_bold: make(ui_face, 14, 600),
-            small: make(ui_face, 13, 400),
-            micro: make(ui_face, 11, 600),
-            mono: make("Consolas", 12, 400),
-            icon_small: make(ICON_FONT_FACE, 11, 400),
-            icon: make(ICON_FONT_FACE, 15, 400),
+            hero: make(ui_face, 30, 700),
+            title: make(ui_face, 22, 700),
+            section: make(ui_face, 17, 700),
+            body: make(ui_face, 15, 400),
+            body_bold: make(ui_face, 15, 600),
+            small: make(ui_face, 14, 400),
+            micro: make(ui_face, 12, 600),
+            mono: make("Consolas", 13, 400),
+            icon_small: make(ICON_FONT_FACE, 12, 400),
+            icon: make(ICON_FONT_FACE, 16, 400),
             icon_large: make(ICON_FONT_FACE, 40, 400),
         }
     }
@@ -1439,6 +1483,46 @@ unsafe fn fill_solid(hdc: *mut core::ffi::c_void, r: &RECT, col: COLORREF) {
         let br = CreateSolidBrush(col);
         FillRect(hdc, r, br);
         DeleteObject(br);
+    }
+}
+
+unsafe fn draw_rounded_box(
+    hdc: *mut core::ffi::c_void,
+    r: &RECT,
+    fill: COLORREF,
+    border: COLORREF,
+    radius: i32,
+) {
+    let rad = (radius * 2).max(2);
+    unsafe {
+        let br = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_br = SelectObject(hdc, br);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+}
+
+unsafe fn draw_rounded_outline(
+    hdc: *mut core::ffi::c_void,
+    r: &RECT,
+    border: COLORREF,
+    radius: i32,
+) {
+    let rad = (radius * 2).max(2);
+    unsafe {
+        let null_br = GetStockObject(NULL_BRUSH);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_br = SelectObject(hdc, null_br);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
     }
 }
 
@@ -1726,7 +1810,7 @@ unsafe fn paint_button(
     };
     unsafe {
         if let Some(fill) = fill {
-            draw_flat_box(hdc, r, fill, border);
+            draw_rounded_box(hdc, r, fill, border, scale(8, dpi));
         }
         let pad_x = scale(8, dpi);
         let text_r = RECT {
@@ -4983,7 +5067,7 @@ const HUB_CLIENT_W: i32 = theme::LAUNCHER_CLIENT_W;
 const HUB_CLIENT_H: i32 = theme::LAUNCHER_CLIENT_H;
 const HUB_WINDOW_STYLE: u32 =
     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
-const HUB_ROW_H: i32 = 54;
+const HUB_ROW_H: i32 = 58;
 const HUB_VISIBLE_ROWS: usize = 5;
 const HUB_DIRECT_VISIBLE_RECENTS: usize = 5;
 const HUB_CHECKING_STATUS: &str = "Checking servers...";
@@ -6771,14 +6855,36 @@ impl HubWindowState {
         let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
 
         unsafe {
-            // 1. Mashup C Breathing Full-Bleed Hero Banner (HALFTONE cover art + AlphaBlend scrim)
+            // 1. Mashup C Breathing Full-Bleed Hero Banner (`docs/media/portwatch/cover.jpg` w/
+            // AmericasM emblem, true object-fit: cover at 52% Y, smooth left+bottom scrims, 8px radius)
             let hero = to_rect(home.hero_card);
-            draw_flat_box(hdc, &hero, COL_BG_INSET, COL_BORDER);
+            let rad = self.s(8);
+            draw_rounded_box(hdc, &hero, COL_BG_INSET, COL_BORDER, rad);
             let art_r = to_rect(home.hero_artwork);
-            if cover::draw(hdc, art_r) {
-                paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, true);
+            let saved_hero = SaveDC(hdc);
+            let rgn = CreateRoundRectRgn(
+                hero.left + 1,
+                hero.top + 1,
+                hero.right,
+                hero.bottom,
+                rad * 2,
+                rad * 2,
+            );
+            if !rgn.is_null() {
+                SelectClipRgn(hdc, rgn);
             }
-            draw_frame(hdc, &hero, COL_BORDER, 1);
+            let drew_hero = hero_cover_image()
+                .is_some_and(|img| draw_decoded_image_cover(hdc, art_r, img, 0.50, 0.52))
+                || cover::draw(hdc, art_r);
+            if drew_hero {
+                paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, true);
+                paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, false);
+            }
+            RestoreDC(hdc, saved_hero);
+            if !rgn.is_null() {
+                DeleteObject(rgn);
+            }
+            draw_rounded_outline(hdc, &hero, COL_BORDER, rad);
 
             // Clean Mashup C Hero stack: lime eyebrow + bold Play title + live stats + CTAs
             draw_text(
@@ -6831,9 +6937,9 @@ impl HubWindowState {
 
             let actions_r = to_rect(home.hero_actions);
             let btn_h = actions_r.bottom - actions_r.top;
-            let play_label = "Play";
+            let play_label = "▶  Play";
             let play_w = button_width(hdc, &self.fonts, play_label, BtnKind::Primary, self.dpi)
-                .max(self.s(136));
+                .max(self.s(144));
             let play_r = mk_rect(actions_r.left, actions_r.top, play_w, btn_h);
             self.button(hdc, HubControlId::BtnHomePlay, play_r, play_label, BtnKind::Primary);
 
@@ -6990,26 +7096,26 @@ impl HubWindowState {
                 let view_h = (viewport.bottom - viewport.top).max(1);
                 let lines = news::build_reader_lines(active);
 
-                let header_block_h = self.s(36);
-                let bullet_indent = self.s(16);
-                let mut total_h = self.s(16) + header_block_h;
+                let header_block_h = self.s(40);
+                let bullet_indent = self.s(18);
+                let mut total_h = self.s(18) + header_block_h;
                 let mut heights = Vec::with_capacity(lines.len());
                 for line in &lines {
                     let h = match line.kind {
                         ReaderLineKind::Summary => {
                             measure_wrapped_height(hdc, self.fonts.body, &line.text, rw)
-                                + self.s(12)
+                                + self.s(14)
                         }
-                        ReaderLineKind::SectionHeading => self.s(26),
+                        ReaderLineKind::SectionHeading => self.s(28),
                         ReaderLineKind::Bullet => {
                             measure_wrapped_height(
                                 hdc,
                                 self.fonts.small,
                                 &line.text,
                                 (rw - bullet_indent).max(1),
-                            ) + self.s(8)
+                            ) + self.s(11)
                         }
-                        ReaderLineKind::Spacer => self.s(10),
+                        ReaderLineKind::Spacer => self.s(12),
                     };
                     heights.push(h);
                     total_h += h;

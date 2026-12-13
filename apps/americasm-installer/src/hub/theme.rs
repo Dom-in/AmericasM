@@ -457,7 +457,7 @@ pub fn compute_shell_layout_with_footer(
     let sidebar_brand = LayoutRect::new(s(16), s(18), (sidebar_w - s(32)).max(1), s(40));
 
     let nav_top = sidebar_brand.bottom + s(18);
-    let nav_h = s(40);
+    let nav_h = s(42);
     let nav_gap = s(6);
     let nav_items = [
         LayoutRect::new(s(12), nav_top, (sidebar_w - s(24)).max(1), nav_h),
@@ -538,11 +538,11 @@ pub fn compute_home_layout(body: LayoutRect, dpi: u32) -> HomeLayout {
     let w = body.width().max(1);
     let h = body.height().max(1);
 
-    // Responsive Mashup C Hero height: breathes nicely on 800p-4K (up to 284px) while keeping
-    // compact proportions on 720p/620p so the Patch Notes card always has generous height.
-    let min_hero = s(172).min(h);
-    let max_hero = s(280).min((h - s(160)).max(min_hero));
-    let hero_h = ((h * 41) / 100).clamp(min_hero, max_hero.max(min_hero));
+    // Proportional Mashup C Hero height: ~265-285px at 1280x800, bold cinematic 345-370px when
+    // maximized at 1080p/1440p/4K, while keeping generous Patch Notes space on compact 720p screens.
+    let desired_hero = ((h * 38) / 100).clamp(s(245), s(370));
+    let max_fit = (h - s(160)).max(s(164)).min(h);
+    let hero_h = desired_hero.min(max_fit).max(s(164).min(h));
     let hero_card = LayoutRect::new(body.left, body.top, w, hero_h);
     let hero_artwork = LayoutRect::new(
         hero_card.left + 1,
@@ -552,14 +552,14 @@ pub fn compute_home_layout(body: LayoutRect, dpi: u32) -> HomeLayout {
     );
 
     // Vertically center the clean Hero content stack inside the left ~68% of the Hero banner.
-    let pad_x = s(28);
-    let text_w = ((w * 72) / 100).clamp(s(260).min(w), (w - pad_x * 2).max(1));
+    let pad_x = s(30);
+    let text_w = ((w * 72) / 100).clamp(s(280).min(w), (w - pad_x * 2).max(1));
     let text_left = hero_card.left + pad_x;
 
     let eyebrow_h = s(20);
-    let title_h = s(36);
-    let sub_h = s(22);
-    let actions_h = s(40);
+    let title_h = s(42);
+    let sub_h = s(24);
+    let actions_h = s(44);
     let g1 = s(4);
     let g2 = s(6);
     let g3 = s(18);
