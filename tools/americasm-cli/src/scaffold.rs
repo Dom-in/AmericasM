@@ -315,20 +315,51 @@ fn nui_client(name: &str) -> String {
     format!(
         r#"local panelOpen = false
 
-RegisterKeyMapping("{name}:toggle", "Toggle " .. Config.resourceName, "keyboard", "F6")
-RegisterCommand("{name}:toggle", function()
-  panelOpen = not panelOpen
+local function setPanelOpen(open)
+  panelOpen = open == true
   if panelOpen then
     lib.showTextUI(Config.resourceName .. " open [ESC]")
   else
     lib.hideTextUI()
   end
+  if type(SetNuiFocus) == "function" then
+    pcall(SetNuiFocus, panelOpen, panelOpen)
+  end
+  if type(SendNUIMessage) == "function" then
+    pcall(SendNUIMessage, {{ type = "toggle", open = panelOpen }})
+  end
   TriggerEvent("{name}:ui:state", panelOpen)
+end
+
+RegisterKeyMapping("{name}:toggle", "Toggle " .. Config.resourceName, "keyboard", "F6")
+RegisterCommand("{name}:toggle", function()
+  setPanelOpen(not panelOpen)
 end, false)
 
 RegisterNetEvent("{name}:ui:close", function()
-  panelOpen = false
-  lib.hideTextUI()
+  setPanelOpen(false)
+end)
+
+if type(RegisterNUICallback) == "function" then
+  RegisterNUICallback("close", function(_data, cb)
+    setPanelOpen(false)
+    if type(SetNuiFocus) == "function" then
+      pcall(SetNuiFocus, false, false)
+    end
+    if type(cb) == "function" then
+      cb({{ ok = true }})
+    end
+  end)
+end
+
+AddEventHandler("onResourceStop", function(resName)
+  if resName == GetCurrentResourceName() and panelOpen then
+    panelOpen = false
+    lib.hideTextUI()
+    if type(SetNuiFocus) == "function" then
+      pcall(SetNuiFocus, false, false)
+    end
+  end
 end)
 
 exports("isPanelOpen", function()
@@ -587,55 +618,152 @@ body {
     .to_owned()
 }
 
-fn flat_industrial_js(name: &str) -> String {
-    format!(
-        r#"(function () {{
+fn flat_industrial_js(_name: &str) -> String {
+    r#"(function () {
   "use strict";
+  const NUI_ORIGIN = "https://americasm-nui.local";
+  const CALLBACK_TIMEOUT_MS = 5000;
   const panel = document.getElementById("panel");
   const statusLine = document.getElementById("status-line");
   const closeBtn = document.getElementById("close-btn");
+  const pending = new Map();
+  let nextReqId = 1;
+  let previouslyFocused = null;
 
-  function setVisible(open) {{
+  function setStatus(text, isError) {
+    if (!statusLine) return;
+    statusLine.textContent = String(text || "");
+    statusLine.dataset.state = isError ? "error" : "ok";
+  }
+
+  function restoreFocus() {
+    if (document.activeElement && typeof document.activeElement.blur === "function") {
+      document.activeElement.blur();
+    }
+    if (
+      previouslyFocused &&
+      previouslyFocused !== document.body &&
+      typeof previouslyFocused.focus === "function"
+    ) {
+      try {
+        previouslyFocused.focus();
+      } catch (_err) {
+        // Ignore if the previously focused node was detached.
+      }
+    }
+    previouslyFocused = null;
+  }
+
+  function setVisible(open) {
     if (!panel) return;
-    panel.hidden = !open;
-    if (statusLine) {{
-      statusLine.textContent = open ? "STATUS: ONLINE" : "STATUS: STANDBY";
-    }}
-  }}
+    if (open) {
+      if (panel.hidden) {
+        previouslyFocused = document.activeElement || null;
+      }
+      panel.hidden = false;
+      setStatus("STATUS: ONLINE", false);
+      if (closeBtn && typeof closeBtn.focus === "function") {
+        closeBtn.focus();
+      }
+    } else {
+      panel.hidden = true;
+      setStatus("STATUS: STANDBY", false);
+      restoreFocus();
+    }
+  }
 
-  function postNui(callbackName, body) {{
-    if (typeof fetch !== "function") return;
-    fetch("https://americasm-nui.local/{name}/" + callbackName, {{
-      method: "POST",
-      headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify(body || {{}}),
-    }}).catch(function () {{}});
-  }}
+  function postNui(callbackName, payload) {
+    const reqId = nextReqId++;
+    const envelope = {
+      callback: String(callbackName || ""),
+      reqId: reqId,
+      payload: payload && typeof payload === "object" ? payload : {},
+    };
+    return new Promise(function (resolve, reject) {
+      const hasParentHost = Boolean(
+        window.parent &&
+          window.parent !== window &&
+          typeof window.parent.postMessage === "function"
+      );
+      const hasWebViewHost = Boolean(
+        window.chrome &&
+          window.chrome.webview &&
+          typeof window.chrome.webview.postMessage === "function"
+      );
+      if (!hasParentHost && !hasWebViewHost) {
+        reject(new Error("NUI host unavailable for callback '" + envelope.callback + "'"));
+        return;
+      }
 
-  window.addEventListener("message", function (event) {{
+      const timer = window.setTimeout(function () {
+        pending.delete(reqId);
+        reject(new Error("NUI callback '" + envelope.callback + "' timed out"));
+      }, CALLBACK_TIMEOUT_MS);
+      pending.set(reqId, { resolve: resolve, reject: reject, timer: timer });
+
+      try {
+        if (hasParentHost) {
+          window.parent.postMessage(envelope, NUI_ORIGIN);
+        } else {
+          window.chrome.webview.postMessage(JSON.stringify(envelope));
+        }
+      } catch (err) {
+        window.clearTimeout(timer);
+        pending.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  function closePanel() {
+    postNui("close", {}).then(
+      function () {
+        setVisible(false);
+      },
+      function (err) {
+        const detail = err && err.message ? err.message : String(err || "unknown error");
+        setStatus("ERROR: " + detail + " (restoring focus)", true);
+        restoreFocus();
+      }
+    );
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent && event.source !== null) return;
+    if (event.origin && event.origin !== "null" && event.origin !== NUI_ORIGIN) return;
     const data = event && event.data;
     if (!data || typeof data !== "object") return;
-    if (data.type === "toggle") {{
+    if (data.__nuiReply === true) {
+      const entry = pending.get(Number(data.reqId));
+      if (!entry) return;
+      pending.delete(Number(data.reqId));
+      window.clearTimeout(entry.timer);
+      if (data.ok === false) {
+        entry.reject(new Error(String(data.error || "callback rejected by host")));
+      } else {
+        entry.resolve(data.data);
+      }
+      return;
+    }
+    if (data.type === "toggle") {
       setVisible(Boolean(data.open));
-    }}
-  }});
+    }
+  });
 
-  if (closeBtn) {{
-    closeBtn.addEventListener("click", function () {{
-      setVisible(false);
-      postNui("close", {{}});
-    }});
-  }}
+  if (closeBtn) {
+    closeBtn.addEventListener("click", function () {
+      closePanel();
+    });
+  }
 
-  window.addEventListener("keydown", function (event) {{
-    if (event.key === "Escape" && panel && !panel.hidden) {{
-      setVisible(false);
-      postNui("close", {{}});
-    }}
-  }});
-}})();
+  window.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && panel && !panel.hidden) {
+      closePanel();
+    }
+  });
+})();
 "#
-    )
+    .to_owned()
 }
 
 fn ts_manifest(name: &str) -> String {
@@ -758,4 +886,63 @@ exports("getLastEcho", (): string | null => {{
 }});
 "#
     )
+}
+
+#[cfg(test)]
+mod r06_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn r06_scaffold_nui_uses_canonical_postmessage_bridge_with_error_handling_and_focus_restore() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r06_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        for (name, tpl) in [
+            ("r06-nui", TemplateKind::Nui),
+            ("r06-job", TemplateKind::RpJob),
+        ] {
+            let out = scaffold_resource(name, tpl, &root).unwrap();
+            let app_js = fs::read_to_string(out.root_dir.join("ui/app.js")).unwrap();
+            assert!(
+                !app_js.contains("fetch(\"https://americasm-nui.local/"),
+                "scaffolded ui/app.js for {} must not use broken virtual-host fetch()",
+                tpl.as_str()
+            );
+            assert!(
+                !app_js.contains(".catch(function () {})"),
+                "scaffolded ui/app.js for {} must not swallow callback failures",
+                tpl.as_str()
+            );
+            assert!(
+                app_js.contains("window.parent.postMessage(")
+                    && app_js.contains("window.chrome.webview.postMessage(")
+                    && app_js.contains("__nuiReply"),
+                "scaffolded ui/app.js for {} must use canonical postMessage + __nuiReply bridge",
+                tpl.as_str()
+            );
+            assert!(
+                app_js.contains("NUI host unavailable") || app_js.contains("ERROR:"),
+                "scaffolded ui/app.js for {} must surface an actionable failure when host is unavailable",
+                tpl.as_str()
+            );
+        }
+
+        let nui_client = fs::read_to_string(root.join("r06-nui/client/main.lua")).unwrap();
+        assert!(
+            nui_client.contains("RegisterNUICallback(\"close\"")
+                && nui_client.contains("SetNuiFocus, false, false")
+                && nui_client.contains("onResourceStop"),
+            "scaffolded nui client/main.lua must register close callback and restore focus"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
