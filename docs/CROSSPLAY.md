@@ -75,6 +75,19 @@ bytes of every message, and the same test file passes unchanged on a 1.1.6 check
 
 ## Crossplay across host runtimes (larp, CNF build, larp-dilih, VODKA, OceanDrive)
 
+See the [PortWatch source inventory](PORTWATCH_HOSTS.md) for per-fork launch
+options and the limits of the offline compatibility tests.
+
+On the 2.0 branch, opening an installed `AmericasM.exe` returns to Quick Play.
+Use `--launch` for direct play or `--setup` for repair. On older installs, run
+`.\AmericasM.exe --hub --target "$PWD"` in PowerShell from the install root.
+
+The launcher shares `<install>\cache` with the runtime. By default larp-amd
+writes pipelines under `cache\pipelines`. A host or per-title configuration can
+change that [location](https://github.com/iceboerg00/larp-amd/blob/amd-4.7.3/crates/larp-core/src/config.rs#L51-L74).
+Earlier installers also created an empty `data-mp\cache`. Its contents do not
+indicate whether shader compilation succeeded. Repair preserves existing files.
+
 The host runtimes are separate projects that run the same game files. None of them contains any
 networking for the title: multiplayer is entirely `americasm.asi` talking LMP2 to
 `americasm-server`. So two players on different hosts are wire compatible by construction, as
