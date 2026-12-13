@@ -478,7 +478,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "ShowNotification",
         category: "HUD",
         side: "client",
-        summary: "Shows a line in the game's own notification feed (the ticker), as an info `Notify` does. Falls back to an overlay toast above the minimap when the feed is not available or AMERICASM_NATIVE_NOTIFY=0. Control characters are dropped and the text is cut to 180 characters (and 200 UTF-8 bytes on the game's feed).",
+        summary: "Shows a line in the game's own notification feed (the ticker), as an info `Notify` does. Waits for the game's feed while it loads; only AMERICASM_NATIVE_NOTIFY=0 shows it on the overlay instead. Control characters are dropped and the text is cut to 180 characters (and 200 UTF-8 bytes on the game's feed).",
         params: &[ApiParamDoc {
             name: "text",
             lua_type: "string",
@@ -491,7 +491,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "Notify",
         category: "HUD",
         side: "client",
-        summary: "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
+        summary: "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. It goes to the game's own notification feed (the ticker) as `title: description`; the ticker has no colours, so a `success`, `warning` or `error` notice without a title is headed by its type. Only with AMERICASM_NATIVE_NOTIFY=0 is it an overlay toast. `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
         params: &[ApiParamDoc {
             name: "notice",
             lua_type: "string|table",
@@ -524,7 +524,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "ShowHelpText",
         category: "HUD",
         side: "client",
-        summary: "Shows the text in the game's own hint box for about 3 seconds. Calling it again with the same text while it shows does not post it again, so it can be called every tick. Falls back to the overlay's help prompt when the hint box is not available or AMERICASM_NATIVE_NOTIFY=0. Cut to 160 characters.",
+        summary: "Shows the text in the game's own hint box for about 3 seconds. Calling it again with the same text while it shows does not post it again, so it can be called every tick. Only AMERICASM_NATIVE_NOTIFY=0 shows it on the overlay's help prompt instead. Cut to 160 characters.",
         params: &[ApiParamDoc {
             name: "text",
             lua_type: "string",

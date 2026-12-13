@@ -1,7 +1,8 @@
 //! Native notifications: the game's own feed ticker and hint box for `ShowNotification`,
 //! `Notify`, `NotifyPlayer` (and the compat resources' feed natives, which go through them) and
-//! `ShowHelpText`, in place of the overlay's notices. Notices of a coloured type (`success`,
-//! `warning`, `error`) stay on the overlay: the ticker has no colours.
+//! `ShowHelpText`, in place of the overlay's notices. Every notice type goes to the ticker; it
+//! has no colours, so a `success`, `warning` or `error` notice without a title is headed by its
+//! type. The overlay only shows notices when the game's natives cannot be used.
 //!
 //! The ticker native (`0xDEC439A6D9502CAB`) and the hint native (`0x808D0C83BECE7ACE`) take one
 //! argument: a pointer to a typed script struct (its type info, then its fields), read field by
@@ -23,7 +24,7 @@
 //! Posts run on the game's script thread ([`drain_on_script_thread`], from the script tick). The
 //! story purge (`story_purge.rs`) keeps messages whose id is one of ours ([`is_own_id`]).
 //!
-//! `AMERICASM_NATIVE_NOTIFY=0` keeps the overlay toasts.
+//! `AMERICASM_NATIVE_NOTIFY=0` shows notices on the overlay instead.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -91,8 +92,6 @@ pub enum PostKind {
 struct Pending {
     kind: PostKind,
     text: CString,
-    /// The script notice it came from, shown by the overlay when the post fails.
-    notice: Option<HudNotice>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -279,26 +278,33 @@ fn log_route_once() {
     }
 }
 
-fn enqueue(kind: PostKind, text: CString, notice: Option<HudNotice>) -> bool {
+fn enqueue(kind: PostKind, text: CString) -> bool {
     let Ok(mut q) = QUEUE.lock() else {
         return false;
     };
     if q.len() >= MAX_QUEUED {
         return false;
     }
-    q.push_back(Pending { kind, text, notice });
+    q.push_back(Pending { kind, text });
     PENDING_COUNT.store(q.len(), Ordering::Release);
     true
 }
 
 /// The ticker line for a script notice (`Notify`, `NotifyPlayer`, `ShowNotification`): the
-/// title and the body as `title: body`. `None` for a coloured type (`success`, `warning`,
-/// `error`): the ticker has no colours, so the overlay shows those.
+/// title and the body as `title: body`. The ticker has no colours: a `success`, `warning` or
+/// `error` notice without a title is headed by its type (`Warning: ...`). `None` when empty.
 pub fn ticker_text(notice: &HudNotice) -> Option<String> {
-    if notice.kind != NoticeKind::Info {
-        return None;
-    }
-    let (title, body) = (notice.title.trim(), notice.body.trim());
+    let typed = match notice.kind {
+        NoticeKind::Info => "",
+        NoticeKind::Success => "Success",
+        NoticeKind::Warning => "Warning",
+        NoticeKind::Error => "Error",
+    };
+    let title = match notice.title.trim() {
+        "" => typed,
+        t => t,
+    };
+    let body = notice.body.trim();
     let text = match (title.is_empty(), body.is_empty()) {
         (true, true) => return None,
         (true, false) => body.to_owned(),
@@ -308,40 +314,56 @@ pub fn ticker_text(notice: &HudNotice) -> Option<String> {
     Some(text)
 }
 
-/// Shows a script notice: on the game's feed ticker when native posts are on and the ticker can
-/// show it ([`ticker_text`]), else as the overlay's notice.
-pub fn show_notice(notice: HudNotice) {
-    log_route_once();
-    let queued = is_ready()
-        && match ticker_text(&notice).and_then(|t| sanitize_text(&t, MAX_TEXT_BYTES)) {
-            Some(clean) => enqueue(PostKind::Ticker, clean, Some(notice.clone())),
-            None => false,
-        };
-    if !queued {
-        crate::overlay_d3d12::push_notice(notice);
+/// Whether notices go to the overlay instead of the game: only when `AMERICASM_NATIVE_NOTIFY=0`
+/// asks for it. Otherwise notices only ever use the game's own ticker and hint box.
+pub fn overlay_wanted() -> bool {
+    std::env::var("AMERICASM_NATIVE_NOTIFY").is_ok_and(|v| v.trim() == "0")
+}
+
+/// Logs once that a notice could not be shown by the game (it is not shown another way).
+fn dropped(why: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::AcqRel) {
+        crate::diag_log::log("native_notify", &format!("notice not shown: {why}"));
     }
 }
 
-/// Queues `text` for the game's feed ticker. `false` when native posts are off or the queue is
-/// full: the caller shows it its own way.
+/// Shows a script notice on the game's feed ticker ([`ticker_text`]). Queued until the natives
+/// are ready; the overlay is only used when [`overlay_wanted`].
+pub fn show_notice(notice: HudNotice) {
+    log_route_once();
+    if overlay_wanted() {
+        crate::overlay_d3d12::push_notice(notice);
+        return;
+    }
+    if let Some(clean) = ticker_text(&notice).and_then(|t| sanitize_text(&t, MAX_TEXT_BYTES))
+        && !enqueue(PostKind::Ticker, clean)
+    {
+        dropped("the queue is full");
+    }
+}
+
+/// Queues `text` for the game's feed ticker. `false` only when the overlay is wanted
+/// ([`overlay_wanted`]): the caller shows it there.
 pub fn post_ticker(text: &str) -> bool {
     log_route_once();
-    if !is_ready() {
+    if overlay_wanted() {
         return false;
     }
-    match sanitize_text(text, MAX_TEXT_BYTES) {
-        Some(clean) => enqueue(PostKind::Ticker, clean, None),
-        // Nothing to show; handled.
-        None => true,
+    if let Some(clean) = sanitize_text(text, MAX_TEXT_BYTES)
+        && !enqueue(PostKind::Ticker, clean)
+    {
+        dropped("the queue is full");
     }
+    true
 }
 
 /// Queues `text` for the game's hint box for `ms` milliseconds (0: [`DEFAULT_HINT_MS`]).
-/// The same text again within its time is not posted again. `false` when native posts are off
-/// or the queue is full.
+/// The same text again within its time is not posted again. `false` only when the overlay is
+/// wanted ([`overlay_wanted`]).
 pub fn show_hint(text: &str, ms: u32) -> bool {
     log_route_once();
-    if !is_ready() {
+    if overlay_wanted() {
         return false;
     }
     let Some(clean) = sanitize_text(text, MAX_TEXT_BYTES) else {
@@ -357,8 +379,9 @@ pub fn show_hint(text: &str, ms: u32) -> bool {
     if !hint_due(prev, &as_str, now) {
         return true;
     }
-    if !enqueue(PostKind::Hint { ms }, clean, None) {
-        return false;
+    if !enqueue(PostKind::Hint { ms }, clean) {
+        dropped("the queue is full");
+        return true;
     }
     *last = Some((as_str, now, ms));
     true
@@ -519,14 +542,8 @@ pub unsafe fn drain_on_script_thread() {
                 if !FAIL_LOGGED.swap(true, Ordering::AcqRel) {
                     crate::diag_log::log(
                         "native_notify",
-                        &format!("post failed kind={:?}; overlay shows it", item.kind),
+                        &format!("post failed kind={:?}; the game refused it", item.kind),
                     );
-                }
-                let text = item.text.to_string_lossy().into_owned();
-                match (item.kind, item.notice) {
-                    (_, Some(notice)) => crate::overlay_d3d12::push_notice(notice),
-                    (PostKind::Ticker, None) => crate::overlay_d3d12::push_toast(text),
-                    (PostKind::Hint { .. }, None) => crate::overlay_d3d12::set_help_text(text),
                 }
             }
         }
@@ -870,26 +887,33 @@ mod tests {
     }
 
     #[test]
-    fn ticker_shows_plain_notices_only() {
+    fn ticker_shows_every_notice_type() {
         let plain = HudNotice::text("Paid $50");
         assert_eq!(ticker_text(&plain).as_deref(), Some("Paid $50"));
         let titled = HudNotice::new("Bank", "Paid $50", NoticeKind::Info, 6000);
         assert_eq!(ticker_text(&titled).as_deref(), Some("Bank: Paid $50"));
         let title_only = HudNotice::new("Bank", "", NoticeKind::Info, 6000);
         assert_eq!(ticker_text(&title_only).as_deref(), Some("Bank"));
-        for kind in [NoticeKind::Success, NoticeKind::Warning, NoticeKind::Error] {
-            let coloured = HudNotice::new("", "Paid", kind, 6000);
-            assert_eq!(ticker_text(&coloured), None, "{kind:?}");
+        for (kind, line) in [
+            (NoticeKind::Success, "Success: Paid"),
+            (NoticeKind::Warning, "Warning: Paid"),
+            (NoticeKind::Error, "Error: Paid"),
+        ] {
+            let typed = HudNotice::new("", "Paid", kind, 6000);
+            assert_eq!(ticker_text(&typed).as_deref(), Some(line), "{kind:?}");
         }
+        let titled = HudNotice::new("Bank", "Card declined", NoticeKind::Error, 6000);
+        assert_eq!(ticker_text(&titled).as_deref(), Some("Bank: Card declined"));
         assert_eq!(ticker_text(&HudNotice::text("")), None);
     }
 
     #[test]
-    fn posts_fall_back_when_not_ready() {
-        // Never installed in unit tests: the caller keeps the overlay.
+    fn posts_wait_for_the_natives_and_never_go_to_the_overlay() {
+        // Never installed in unit tests: the posts are queued for the game, not handed back.
         assert!(!is_ready());
-        assert!(!post_ticker("hello"));
-        assert!(!show_hint("hello", 0));
+        assert!(!overlay_wanted());
+        assert!(post_ticker("hello"));
+        assert!(show_hint("hello", 0));
     }
 
     #[test]
