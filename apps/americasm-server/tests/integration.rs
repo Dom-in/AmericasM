@@ -1173,6 +1173,78 @@ fn anticheat_rejects_invalid_coords_spoof_and_impossible_teleport() {
 }
 
 #[test]
+fn public_player_bag_retired_after_disconnect_in_another_bucket() {
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".into(),
+        asset_http_bind: None,
+        allow_loopback_admin: false,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let addr = server.local_addr().to_string();
+    let mut rider = ClientTransport::new();
+    let mut viewer = ClientTransport::new();
+    rider.connect(&addr, "Rider", 0).unwrap();
+    viewer.connect(&addr, "Viewer", 0).unwrap();
+    let mut logs = [Vec::new(), Vec::new()];
+    let wait = Duration::from_secs(2);
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut rider, &mut viewer],
+        &mut logs,
+        wait,
+        |_, clients, _| clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+            && clients[1]
+                .remote_player(clients[0].local_player_id().unwrap())
+                .is_some()
+    ));
+    let id = rider.local_player_id().unwrap();
+    let target = BagTarget::Player(id);
+    let key = "player:custom:outfit";
+    let value = BagValue::Str("blue".into());
+    rider
+        .set_state_bag(target, key, value.clone(), true)
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut rider, &mut viewer],
+        &mut logs,
+        wait,
+        |_, clients, _| clients[1].get_state_bag(target, key) == Some(&value)
+    ));
+    assert!(server.set_player_routing_bucket(id, 7));
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut rider, &mut viewer],
+        &mut logs,
+        wait,
+        |_, clients, _| clients[1].remote_player(id).is_none()
+    ));
+    assert_eq!(viewer.get_state_bag(target, key), Some(&value));
+    rider.disconnect("quit");
+    let mut received = [Vec::new()];
+    assert!(
+        pump_until(
+            &mut server,
+            &mut [&mut viewer],
+            &mut received,
+            wait,
+            |s, clients, _| s.client_count() == 1
+                && s.state_bags().get(target, key).is_none()
+                && clients[0].get_state_bag(target, key).is_none()
+        ),
+        "viewer retained a public player bag after a disconnect outside its bucket"
+    );
+    assert!(
+        !received[0]
+            .iter()
+            .any(|e| matches!(e, ClientEvent::PlayerLeft { player_id, .. } if *player_id == id))
+    );
+}
+
+#[test]
 fn state_bags_full_sync_owner_auth_and_replication() {
     let mut cfg = ServerConfig::parse_cfg(
         r#"
