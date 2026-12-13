@@ -5116,10 +5116,9 @@ fn run_script_tick_inner(paused: bool) {
                 bm.set_spawn_pos(pos);
             }
             let _ = bm.step(&mut ops, now);
-        } else if crate::boot_spawn::BootEngineOps::is_session_started(&ops) {
-            // Fast 1-byte check: if `CGame::InitSession` finished after `BootPhase::Ready` and
-            // cleared `g_world_streaming_enabled`, wake `fn_enable_world_streaming` immediately.
-            let _ = crate::boot_spawn::BootEngineOps::enable_world_streaming(&mut ops);
+        } else {
+            // InitSession can finish or restart after Ready. Use the same gate as initial boot.
+            let _ = bm.poll_world_streaming(&mut ops, now);
         }
     }
 
