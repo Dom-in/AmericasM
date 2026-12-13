@@ -910,8 +910,17 @@ mod win_impl {
                 String::from_utf16_lossy(&buf[..(written as usize).min(buf.len())])
             }
         };
-        if let Some(args) = super::browser_args_keeping_frames_in_process(&current) {
-            let value = to_wide(&args);
+        let mut next = super::browser_args_keeping_frames_in_process(&current)
+            .unwrap_or_else(|| current.clone());
+        const WEBRTC_FLAG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+        if !next.split_whitespace().any(|a| a.starts_with("--force-webrtc-ip-handling-policy=")) {
+            if !next.is_empty() {
+                next.push(' ');
+            }
+            next.push_str(WEBRTC_FLAG);
+        }
+        if next != current {
+            let value = to_wide(&next);
             unsafe {
                 SetEnvironmentVariableW(name.as_ptr(), value.as_ptr());
             }

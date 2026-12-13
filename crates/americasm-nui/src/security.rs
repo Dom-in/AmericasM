@@ -152,7 +152,7 @@ pub fn contains_xss_or_unsafe_script(text: &str) -> bool {
         "document.write(",
     ];
     FORBIDDEN.iter().any(|pat| lower.contains(pat))
-        || contains_dynamic_code_eval(&lower)
+        || contains_dynamic_code_eval(text, &lower)
         || contains_inline_event_handler(&lower)
         || contains_attr_assignment(&lower, "srcdoc")
 }
