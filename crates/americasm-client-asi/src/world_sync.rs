@@ -5450,9 +5450,29 @@ impl StandaloneWorldSync {
                         av.last_heading = desired_heading;
                     }
                 }
-                crate::locomotion::LocomotionCommand::StopAt { heading } => {
-                    let _ =
+                crate::locomotion::LocomotionCommand::StopAt { heading, finish_at } => {
+                    let cleared =
                         unsafe { crate::locomotion::clear_primary_move_task(base, ext, av.handle) };
+                    // Let the native go-to-and-stand-still task finish once
+                    // at the stop point. Keep the existing velocity fallback.
+                    if cleared
+                        && jump_z.is_none()
+                        && let Some(goal) = finish_at
+                        && !unsafe {
+                            crate::locomotion::issue_go_to_point_task(
+                                base, ext, av.handle, goal, 1.,
+                            )
+                        }
+                    {
+                        static WARNED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            crate::diag_log::log(
+                                "avatar_stop",
+                                "native stop goal unavailable, using velocity and braking",
+                            );
+                        }
+                    }
                     if !unsafe {
                         crate::locomotion::set_ped_desired_heading(base, ext, av.handle, heading)
                     } {

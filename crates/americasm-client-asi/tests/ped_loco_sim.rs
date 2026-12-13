@@ -897,6 +897,58 @@ fn braking_does_not_restart_the_legs_or_drag_the_avatar_out_of_place() {
 }
 
 #[test]
+fn braking_replaces_the_lead_once_with_the_actual_stop() {
+    // Even a dispatched clear left the body walking at 1.75 m/s past
+    // the stop. Give the stand-still task the endpoint, never the lead.
+    for fps in [20, 30, 60, 120] {
+        let start = Instant::now();
+        let dt = 1.0 / fps as f32;
+        for (residual, vertical, expected) in
+            [(0.04, 0., true), (0.32, 0., false), (0.04, 2., false)]
+        {
+            let mut st = RemotePedLocoState::default();
+            let at = [5., 3., 2.];
+            let mut goals = Vec::new();
+            for frame in 0..(2 * fps) {
+                let cmd = plan_remote_ped_locomotion(
+                    &mut st,
+                    if frame == 1 {
+                        [at[0] + residual, at[1], at[2]]
+                    } else {
+                        at
+                    },
+                    0.,
+                    at,
+                    0.,
+                    [if frame == 0 { 3.25 } else { 0. }, 0., vertical],
+                    dt,
+                    false,
+                    start + Duration::from_secs_f32(frame as f32 * dt),
+                );
+                match cmd {
+                    LocomotionCommand::StopAt {
+                        finish_at: Some(goal),
+                        ..
+                    } => goals.push(goal),
+                    LocomotionCommand::GoToPoint { target, .. } => {
+                        assert_eq!(frame, 0, "a stop must not restart walking");
+                        assert!(target[0] > at[0] + 1.);
+                    }
+                    LocomotionCommand::HardSnap { .. } => panic!("a stop cannot teleport"),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                goals,
+                if expected { vec![at] } else { vec![] },
+                "{fps} Hz, step {residual} vertical {vertical}"
+            );
+            assert!(st.settling_xy().is_none());
+        }
+    }
+}
+
+#[test]
 fn one_missing_stride_does_not_pull_a_runner_back_while_clearing_the_task() {
     // 35.265 s of rough4: one projected pose 9 cm behind the last shown
     // position, and 4 cm of engine travel against the direction of motion.

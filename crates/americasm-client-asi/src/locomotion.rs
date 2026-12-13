@@ -392,9 +392,11 @@ pub enum LocomotionCommand {
         damped_pos: Option<[f32; 3]>,
         tracking_vel_xy: Option<[f32; 2]>,
     },
-    /// Active moving task transitioned to `Idle` -> clear primary move task cleanly so the ped stops
-    /// immediately instead of overshooting toward the stale lead target.
-    StopAt { heading: f32 },
+    /// Clear the moving task. A grounded stride can also finish at a specific point.
+    StopAt {
+        heading: f32,
+        finish_at: Option<[f32; 3]>,
+    },
     /// Standing still within `0.35 m` with heading delta `>= 0.22 rad` -> `CTaskMoveAchieveHeading`.
     /// `snap`: the turn tasks have not turned the ped; set its heading directly.
     AchieveHeading { heading: f32, snap: bool },
@@ -783,6 +785,10 @@ pub fn plan_remote_ped_locomotion(
         state.smoothed_heading = target_hdg;
         return LocomotionCommand::StopAt {
             heading: target_hdg,
+            // Clearing the lead can leave native motion advancing well past
+            // the one-second braking window. Finish only a tracked ground
+            // stride. A blocked body or a jump must not start a walk.
+            finish_at: (state.braking.is_some() && vel[2].abs() < 0.5).then_some(target_pos),
         };
     }
 
