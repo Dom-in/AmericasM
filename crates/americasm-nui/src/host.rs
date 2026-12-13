@@ -82,9 +82,26 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
 
 (function () {
   const ORIGIN = "https://americasm-nui.local";
+  const SHELL_PROTOCOL_VERSION = 1;
   const MAX_FRAMES = 16;
+  const MAX_FRAME_QUEUE = 128;
+  const MAX_FRAME_QUEUE_BYTES = 512 * 1024;
   const frames = new Map();
   let focusOwner = "";
+
+  function parseShellGeneration() {
+    try {
+      const search = window.location && typeof window.location.search === "string"
+        ? window.location.search
+        : "";
+      const params = new URLSearchParams(search);
+      const parsed = Number(params.get("gen") || "1");
+      return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+    } catch (_err) {
+      return 1;
+    }
+  }
+  const shellGeneration = parseShellGeneration();
 
   function getRoot() {
     return document.getElementById("nui-root");
@@ -167,13 +184,15 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
       // would reach the blank initial document and be lost: hold them until it has loaded.
       loaded: false,
       queue: [],
+      queueBytes: 0,
     };
     iframe.addEventListener("load", function () {
       entry.loaded = true;
       const pending = entry.queue;
       entry.queue = [];
-      pending.forEach(function (data) {
-        deliverToFrame(entry, data);
+      entry.queueBytes = 0;
+      pending.forEach(function (item) {
+        deliverToFrame(entry, item.data);
       });
     });
     iframe.src = url;
@@ -186,6 +205,8 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     if (!entry) {
       return;
     }
+    entry.queue = [];
+    entry.queueBytes = 0;
     if (entry.iframe && entry.iframe.parentElement) {
       entry.iframe.parentElement.removeChild(entry.iframe);
     }
@@ -206,13 +227,65 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     entry.iframe.src = base + "?rev=" + String(entry.rev);
   }
 
+  function estimatePayloadBytes(data) {
+    try {
+      return JSON.stringify(data).length;
+    } catch (_err) {
+      return 64;
+    }
+  }
+
+  function visualCoalesceKey(data) {
+    if (!data || typeof data !== "object" || data.__nuiReply === true) {
+      return "";
+    }
+    if (typeof data.type === "string" && data.type.length > 0) {
+      return "type:" + data.type;
+    }
+    if (typeof data.action === "string" && data.action.length > 0) {
+      return "action:" + data.action;
+    }
+    return "";
+  }
+
   // Resource frames are sandboxed (opaque origin), so "*" is the only target origin that reaches
   // them. The recipient is pinned by the mounted iframe's contentWindow, not by origin.
   function deliverToFrame(entry, data) {
     if (!entry.loaded) {
-      if (entry.queue.length < 256) {
-        entry.queue.push(data);
+      const isReply = Boolean(data && typeof data === "object" && data.__nuiReply === true);
+      const bytes = estimatePayloadBytes(data);
+      const key = visualCoalesceKey(data);
+      if (key) {
+        for (let i = entry.queue.length - 1; i >= 0; i -= 1) {
+          if (entry.queue[i].key === key) {
+            entry.queueBytes = Math.max(0, entry.queueBytes - entry.queue[i].bytes);
+            entry.queue.splice(i, 1);
+            break;
+          }
+        }
       }
+      while (
+        entry.queue.length >= MAX_FRAME_QUEUE ||
+        (entry.queueBytes + bytes > MAX_FRAME_QUEUE_BYTES && entry.queue.length > 0)
+      ) {
+        let evictIdx = -1;
+        for (let i = 0; i < entry.queue.length; i += 1) {
+          if (!entry.queue[i].isReply) {
+            evictIdx = i;
+            break;
+          }
+        }
+        if (evictIdx < 0) {
+          if (!isReply) {
+            return;
+          }
+          break;
+        }
+        entry.queueBytes = Math.max(0, entry.queueBytes - entry.queue[evictIdx].bytes);
+        entry.queue.splice(evictIdx, 1);
+      }
+      entry.queue.push({ data: data, bytes: bytes, key: key, isReply: isReply });
+      entry.queueBytes += bytes;
       return;
     }
     if (entry.iframe && entry.iframe.contentWindow) {
@@ -299,6 +372,14 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
       }
       handleNativeMessage(data);
     });
+    // Positive versioned application-ready acknowledgement once the listener is live (U10).
+    if (getRoot()) {
+      postToNative({
+        __nuiShellReady: true,
+        version: SHELL_PROTOCOL_VERSION,
+        generation: shellGeneration,
+      });
+    }
   }
 
   window.addEventListener("message", function (event) {

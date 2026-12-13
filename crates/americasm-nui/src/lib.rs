@@ -473,6 +473,25 @@ impl NuiManager {
         let _ = self.unmount_frame(resource);
         self.callbacks
             .retain(|(owner, _), _| owner.as_deref() != Some(resource));
+        self.outbound_resource_messages
+            .retain(|(owner, _)| owner != resource);
+        // Explicitly cancel and resolve any pending inbound callbacks owned by this resource (U11).
+        let mut kept = VecDeque::with_capacity(self.inbound_queue.len());
+        while let Some(req) = self.inbound_queue.pop_front() {
+            if req.resource == resource {
+                if let Some(bridge) = &self.bridge {
+                    bridge.send(NuiHostCmd::CallbackReply {
+                        resource: req.resource,
+                        req_id: req.req_id,
+                        ok: false,
+                        payload_json: r#"{"error":"resource_stopped"}"#.to_owned(),
+                    });
+                }
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.inbound_queue = kept;
         if self.focus_owner.as_deref() == Some(resource) {
             self.focus.has_focus = false;
             self.focus.has_cursor = false;
