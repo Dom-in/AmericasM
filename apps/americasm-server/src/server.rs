@@ -1662,6 +1662,12 @@ fn player_state_changed(prev: &PlayerState, cur: &PlayerState) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerDeparture {
+    BucketChange,
+    Disconnect,
+}
+
 /// Compact inline bitset for O(1) zero-hash, zero-allocation first-sync tracking
 /// (covers IDs `0..1024` inline in 128 bytes, with small fallback Vec for IDs `>= 1024`).
 #[derive(Default)]
@@ -3491,9 +3497,8 @@ impl Server {
         let (Some(prev_bucket), Some(peer_info)) = (old_bucket, moved_peer) else {
             return false;
         };
-        let raw_id = u32::from(player_id.raw());
         if prev_bucket != bucket {
-            self.forget_peer(raw_id);
+            self.forget_peer(player_id, PeerDeparture::BucketChange);
             if let Some(client) = self.clients.get_mut(&player_id) {
                 client
                     .pending_join_msgs
@@ -6183,7 +6188,7 @@ impl Server {
         let now = Instant::now();
         for (id, bucket) in &ids {
             self.remove_bot_vehicles(*id);
-            self.forget_peer(u32::from(id.raw()));
+            self.forget_peer(*id, PeerDeparture::Disconnect);
             self.broadcast_reliable_in_bucket(
                 *bucket,
                 ReliableMsg::PlayerLeave {
@@ -6209,7 +6214,7 @@ impl Server {
         if let Some(bot) = self.bots.remove(&id) {
             self.remove_bot_vehicles(id);
             self.lag_comp.remove_player(id);
-            self.forget_peer(u32::from(id.raw()));
+            self.forget_peer(id, PeerDeparture::Disconnect);
             self.broadcast_reliable_in_bucket(
                 bot.routing_bucket,
                 ReliableMsg::PlayerLeave {
@@ -13220,12 +13225,32 @@ impl Server {
         }
     }
 
-    fn forget_peer(&mut self, raw: u32) {
+    fn prune_deferred_peer(
+        pending: &mut VecDeque<ReliableMsg>,
+        peer: PlayerId,
+        departure: PeerDeparture,
+    ) {
+        // The paced join snapshot can outlive the peer it describes. A bucket
+        // change only hides the avatar: player bags aren't replayed on return.
+        let target = BagTarget::Player(peer);
+        pending.retain_mut(|msg| match msg {
+            ReliableMsg::PlayerJoin { player } => player.player_id != peer,
+            ReliableMsg::StateBagDelta(delta) if departure == PeerDeparture::Disconnect => {
+                delta.target != target
+            }
+            ReliableMsg::StateBagBatch(deltas) if departure == PeerDeparture::Disconnect => {
+                deltas.retain(|delta| delta.target != target);
+                !deltas.is_empty()
+            }
+            _ => true,
+        });
+    }
+
+    fn forget_peer(&mut self, peer: PlayerId, departure: PeerDeparture) {
+        let raw = u32::from(peer.raw());
         for other in self.clients.values_mut() {
             other.seen_peers.remove(raw);
-            other.pending_join_msgs.retain(|msg| {
-                !matches!(msg, ReliableMsg::PlayerJoin { player } if u32::from(player.player_id.raw()) == raw)
-            });
+            Self::prune_deferred_peer(&mut other.pending_join_msgs, peer, departure);
             other.peer_priority.remove(&raw);
         }
     }
@@ -13349,8 +13374,7 @@ impl Server {
         }
         self.pending_state_bag_deltas
             .retain(|(target, _), _| *target != BagTarget::Player(client_id));
-        let raw_cid = u32::from(client_id.raw());
-        self.forget_peer(raw_cid);
+        self.forget_peer(client_id, PeerDeparture::Disconnect);
         let _ = self.spatial_grid.remove_observer(client_id);
         self.anticheat_v2.remove_player(client_id);
         self.anticheat_last_emit.retain(|(p, _), _| *p != client_id);
@@ -15490,6 +15514,92 @@ mod tests {
     }
 
     #[test]
+    fn deferred_join_disconnect_retires_only_the_departing_players_snapshot() {
+        let gone = PlayerId(42);
+        let other = PlayerId(43);
+        let mut bags = StateBagStore::new();
+        let downed = bags.apply_authoritative(
+            BagTarget::Player(gone),
+            "downed",
+            BagValue::Bool(true),
+            true,
+        );
+        let health =
+            bags.apply_authoritative(BagTarget::Player(gone), "health", BagValue::Float(0.), true);
+        let peer = bags.apply_authoritative(
+            BagTarget::Player(other),
+            "health",
+            BagValue::Float(85.),
+            true,
+        );
+        let global = bags.apply_authoritative(BagTarget::Global, "weather", BagValue::Int(1), true);
+        let outfit =
+            bags.apply_authoritative(BagTarget::Player(gone), "outfit", BagValue::Int(9), true);
+        let remaining =
+            bags.apply_authoritative(BagTarget::Player(other), "outfit", BagValue::Int(11), true);
+        let mut pending = VecDeque::from([
+            ReliableMsg::StateBagDelta(downed),
+            ReliableMsg::StateBagBatch(vec![peer.clone(), health, global.clone()]),
+            ReliableMsg::StateBagBatch(vec![outfit]),
+            ReliableMsg::StateBagDelta(remaining.clone()),
+        ]);
+        bags.remove_player(gone);
+        Server::prune_deferred_peer(&mut pending, gone, PeerDeparture::Disconnect);
+        assert_eq!(
+            pending,
+            VecDeque::from([
+                ReliableMsg::StateBagBatch(vec![peer, global]),
+                ReliableMsg::StateBagDelta(remaining),
+            ])
+        );
+    }
+
+    #[test]
+    fn deferred_join_bucket_change_cancels_only_the_old_join() {
+        let peer = PlayerId(42);
+        let join = |player_id| ReliableMsg::PlayerJoin {
+            player: PeerInfo {
+                player_id,
+                nickname: "peer".into(),
+                ped_model: 1,
+            },
+        };
+        let mut bags = StateBagStore::new();
+        let delta = bags.apply_authoritative(
+            BagTarget::Player(peer),
+            "downed",
+            BagValue::Bool(true),
+            true,
+        );
+        let kept = VecDeque::from([
+            ReliableMsg::StateBagDelta(delta.clone()),
+            join(PlayerId(43)),
+            ReliableMsg::StateBagBatch(vec![delta]),
+        ]);
+        let mut pending = kept.clone();
+        pending.push_front(join(peer));
+        Server::prune_deferred_peer(&mut pending, peer, PeerDeparture::BucketChange);
+        assert_eq!(pending, kept);
+        Server::prune_deferred_peer(&mut pending, peer, PeerDeparture::Disconnect);
+        bags.remove_player(peer);
+        let fresh = bags.apply_authoritative(
+            BagTarget::Player(peer),
+            "downed",
+            BagValue::Bool(false),
+            true,
+        );
+        pending.push_back(ReliableMsg::StateBagDelta(fresh.clone()));
+        // The reused ID's own baseline can precede its join. A bucket move
+        // must not discard that value or revive the previous occupant's data.
+        pending.push_back(join(peer));
+        Server::prune_deferred_peer(&mut pending, peer, PeerDeparture::BucketChange);
+        assert_eq!(
+            pending,
+            VecDeque::from([join(PlayerId(43)), ReliableMsg::StateBagDelta(fresh)])
+        );
+    }
+
+    #[test]
     fn review_departure_cancels_deferred_join() {
         let mut server = review_server();
         let (pid, _client) = review_connect(&mut server);
@@ -15506,7 +15616,7 @@ mod tests {
                     ped_model: 1,
                 },
             });
-        server.forget_peer(u32::from(other.raw()));
+        server.forget_peer(other, PeerDeparture::Disconnect);
         assert!(
             !server
                 .clients
