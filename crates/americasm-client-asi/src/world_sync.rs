@@ -5041,29 +5041,30 @@ impl StandaloneWorldSync {
             // Out of the vehicle (or the vehicle is gone here): take the ped out at once, or it
             // stays in the seat while its on-foot movement is applied.
             if desired_seat.is_none()
-                && let Some((vid, _, _)) = av
-                    .seated_veh
-                    .take()
-                    .or(av.seat_try.take().map(|t| t.target))
+                && !release_remote_occupant(&mut av.seated_veh, &mut av.seat_try, |vid| {
+                    let (outcome, from_veh) = unsafe {
+                        engine_unseat_ped_now(base, ext, cv, av.ped_ptr, av.handle, |veh| {
+                            is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh)
+                        })
+                    };
+                    if from_veh != 0 {
+                        self.seat_fence
+                            .record(av.ped_ptr, from_veh, self.tick_counter, now);
+                    }
+                    crate::diag_log::log(
+                        "remote_ped_unseat",
+                        &format!(
+                            "pid={} vid={} reason=left_vehicle outcome={}",
+                            pid.raw(),
+                            vid.raw(),
+                            outcome.as_str()
+                        ),
+                    );
+                    outcome
+                })
             {
-                let (outcome, from_veh) = unsafe {
-                    engine_unseat_ped_now(base, ext, cv, av.ped_ptr, av.handle, |veh| {
-                        is_known_live_vehicle(&self.vehicles, local_veh_ptr, veh)
-                    })
-                };
-                if from_veh != 0 {
-                    self.seat_fence
-                        .record(av.ped_ptr, from_veh, self.tick_counter, now);
-                }
-                crate::diag_log::log(
-                    "remote_ped_unseat",
-                    &format!(
-                        "pid={} vid={} reason=left_vehicle outcome={}",
-                        pid.raw(),
-                        vid.raw(),
-                        outcome.as_str()
-                    ),
-                );
+                av.last_update = now;
+                continue;
             }
 
             // Mirror remote downed/dead state cleanly.
@@ -7632,6 +7633,19 @@ pub fn is_valid_ped_entity(ped_ptr: usize, expected_handle: u32, expected_vtable
         && read_usize_safe(ped_ptr) == Some(expected_vtable)
         && read_u8_safe(ped_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_PED)
         && read_u32_safe(ped_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
+}
+
+/// Consume a remote occupant's last confirmed or in-flight seat before
+/// running on-foot tasks. Return whether the on-foot update can proceed.
+fn release_remote_occupant(
+    seated: &mut Option<SeatTarget>,
+    pending: &mut Option<SeatTry>,
+    unseat: impl FnOnce(NetEntityId) -> UnseatOutcome,
+) -> bool {
+    if let Some((vid, _, _)) = seated.take().or(pending.take().map(|t| t.target)) {
+        let _ = unseat(vid);
+    }
+    true
 }
 
 // Only forget a local seat after the engine confirms the exit. On failure
@@ -14271,6 +14285,28 @@ mod layout_tests {
             [d(DeferredKind::Ped, ped), d(DeferredKind::Vehicle, veh)]
         );
         assert!(f.is_idle() && !f.holds(veh));
+    }
+
+    #[test]
+    fn remote_exit_releases_a_known_or_pending_seat_once() {
+        let target = (NetEntityId(7), 2, 0x300000);
+        for outcome in [UnseatOutcome::Unseated, UnseatOutcome::OnFoot] {
+            for confirmed in [true, false] {
+                let mut seated = confirmed.then_some(target);
+                let mut pending = (!confirmed).then(|| SeatTry::new(target, Instant::now()));
+                let mut calls = 0;
+                assert!(release_remote_occupant(&mut seated, &mut pending, |id| {
+                    assert_eq!(id, target.0);
+                    calls += 1;
+                    outcome
+                }));
+                assert_eq!(calls, 1);
+                assert!(seated.is_none() && pending.is_none());
+                assert!(release_remote_occupant(&mut seated, &mut pending, |_| {
+                    panic!("duplicate seat exit")
+                }));
+            }
+        }
     }
 
     #[test]
