@@ -17,6 +17,9 @@ use americasm_browser::{
     SignedApplicationStatusQuery, SignedApplicationSubmit, SignedApplicationWithdraw,
     SignedNotificationAck, WhitelistBrowserClient,
 };
+use americasm_installer::game_dir::{
+    GameDirFile, discover_game_dir_in_system, inspect_game_dir_file, is_game_dir, set_game_dir_file,
+};
 use americasm_installer::hub::alerts::{
     AvailabilityAlertTracker, PendingJoinConfirmation, WindowsDesktopNotifier,
     availability_alerts_path_for_target, load_alert_config, save_alert_config,
@@ -29,7 +32,9 @@ use americasm_installer::hub::media::{
 use americasm_installer::hub::news::{
     NewsFeed, default_news_cache_path, load_initial_news, start_news_refresh,
 };
-use americasm_installer::hub::preflight::{PreflightReport, start_preflight_check};
+use americasm_installer::hub::preflight::{
+    PreflightKind, PreflightReport, PreflightTone, start_preflight_check,
+};
 use americasm_installer::hub::refresh::{self, Update};
 use americasm_proto::PlayerIdentity;
 use americasm_installer::hub::{
@@ -301,9 +306,13 @@ pub struct State {
 
     // Install and profile.
     target_dir: Option<PathBuf>,
+    game_dir: Option<PathBuf>,
     known_servers_path: Option<PathBuf>,
     alerts_config_path: Option<PathBuf>,
     pub series_s: bool,
+    pub onboarding_dismissed: bool,
+    pub onboarding_active: bool,
+    pub force_show_onboarding: bool,
 
     // Live data.
     pub entries: Vec<HubServerEntry>,
@@ -389,7 +398,7 @@ impl State {
             .or_else(|| auto_detect_install_dirs().into_iter().next());
         let active_appdata = match target_dir.as_deref() {
             Some(d) => resolve_active_appdata_for_target(d, true),
-            None if !is_portable_mode_enabled() => appdata_from_env,
+            None if !is_portable_mode_enabled() => appdata_from_env.clone(),
             None => None,
         };
         let known_servers_path = if let Some(ref layout) = active_appdata {
@@ -430,6 +439,11 @@ impl State {
                     .and_then(|layout| read_appdata_launcher_config(layout).ok())
                     .is_some_and(|c| c.series_s_mode)
             });
+        let onboarding_dismissed = active_appdata
+            .as_ref()
+            .or(appdata_from_env.as_ref())
+            .and_then(|layout| read_appdata_launcher_config(layout).ok())
+            .is_some_and(|c| c.onboarding_dismissed);
         let direct_initial = entries
             .iter()
             .filter(|e| e.last_connected_unix != 0)
@@ -444,9 +458,13 @@ impl State {
             dpi: 96,
             size: (DEFAULT_W, DEFAULT_H),
             target_dir,
+            game_dir: None,
             known_servers_path,
             alerts_config_path,
             series_s,
+            onboarding_dismissed,
+            onboarding_active: false,
+            force_show_onboarding: false,
             entries,
             showcase: HashMap::new(),
             updates: None,
@@ -505,6 +523,41 @@ impl State {
 
     pub fn target_dir(&self) -> Option<&std::path::Path> {
         self.target_dir.as_deref()
+    }
+
+    pub fn game_dir(&self) -> Option<&std::path::Path> {
+        self.game_dir.as_deref()
+    }
+
+    /// Completion state for the 3-step Home onboarding checklist:
+    /// `(host_build_ready, game_files_ready, americasm_installed)`.
+    pub fn onboarding_steps(&self) -> (bool, bool, bool) {
+        let host_ready = self.target_dir.is_some()
+            && (self.preflight.host_name.is_some()
+                || self
+                    .preflight
+                    .checks
+                    .iter()
+                    .find(|c| c.kind == PreflightKind::HostRuntime)
+                    .is_some_and(|c| c.tone == PreflightTone::Ready));
+        let game_ready = self.game_dir.is_some();
+        let installed = self.preflight.installed_version.is_some();
+        (host_ready, game_ready, installed)
+    }
+
+    /// Whether the Home 3-step onboarding card is currently displayed.
+    pub fn show_onboarding_card(&self) -> bool {
+        if self.force_show_onboarding {
+            return true;
+        }
+        if self.onboarding_dismissed {
+            return false;
+        }
+        if self.onboarding_active {
+            return true;
+        }
+        let (s1, s2, s3) = self.onboarding_steps();
+        !self.preflight.is_checking && !(s1 && s2 && s3)
     }
 
     fn scale(&self) -> f32 {
@@ -648,8 +701,22 @@ impl State {
         if let Some(rx) = &self.preflight_rx
             && let Ok(report) = rx.try_recv()
         {
+            self.game_dir = report.game_dir.clone();
             self.preflight = report;
             self.preflight_rx = None;
+            let (s1, s2, s3) = self.onboarding_steps();
+            if !(s1 && s2 && s3) && !self.onboarding_dismissed {
+                self.onboarding_active = true;
+            } else if s1
+                && s2
+                && s3
+                && !self.onboarding_active
+                && !self.force_show_onboarding
+                && !self.onboarding_dismissed
+            {
+                let appdata = AppDataLayout::resolve();
+                self.persist_onboarding_dismissed_with(appdata.as_ref());
+            }
             self.invalidate();
         }
     }
@@ -1644,6 +1711,14 @@ impl State {
         }
     }
 
+    fn detect_display_game_dir(install_dir: &Path) -> Option<PathBuf> {
+        match inspect_game_dir_file(install_dir) {
+            GameDirFile::Valid(p) => Some(p),
+            GameDirFile::Missing => discover_game_dir_in_system(install_dir),
+            GameDirFile::Invalid => None,
+        }
+    }
+
     fn apply_selected_folder_with(
         &mut self,
         picked: PathBuf,
@@ -1651,6 +1726,7 @@ impl State {
         appdata: Option<&AppDataLayout>,
     ) {
         self.target_dir = Some(picked.clone());
+        self.game_dir = Self::detect_display_game_dir(&picked);
         if let Some(sf) = saved_path_file {
             let _ = save_install_path(sf, &picked);
         }
@@ -1662,7 +1738,7 @@ impl State {
         self.start_preflight();
         if inspect_install(&picked, None).is_ok_and(|st| st.installed) {
             self.toast(
-                "Switched game folder. Checking your build...",
+                "Switched host build folder. Checking your build...",
                 ToastKind::Success,
             );
         } else {
@@ -1675,12 +1751,94 @@ impl State {
     }
 
     fn change_folder(&mut self) {
-        let Some(picked) = super::pick_folder_modern(self.hwnd, self.target_dir.as_deref()) else {
+        let Some(picked) = super::pick_folder_titled(
+            self.hwnd,
+            self.target_dir.as_deref(),
+            "Select your host build folder (e.g. larp, VODKA)",
+        ) else {
             return;
         };
         let saved = default_saved_path_file();
         let appdata = AppDataLayout::resolve();
         self.apply_selected_folder_with(picked, saved.as_deref(), appdata.as_ref());
+    }
+
+    fn apply_selected_game_dir(&mut self, chosen: PathBuf) -> bool {
+        let Some(target_dir) = self.target_dir.clone() else {
+            self.toast("Choose your host build folder first.", ToastKind::Error);
+            self.invalidate();
+            return false;
+        };
+        if !is_game_dir(&chosen) {
+            self.toast(
+                "That folder doesn't contain game_scarlett_master.exe.",
+                ToastKind::Error,
+            );
+            self.invalidate();
+            return false;
+        }
+        match set_game_dir_file(&target_dir, &chosen) {
+            Ok(_) => {
+                self.game_dir = Some(chosen);
+                self.start_preflight();
+                self.toast("Game files folder saved.", ToastKind::Success);
+                self.invalidate();
+                true
+            }
+            Err(err) => {
+                self.toast(
+                    format!("Couldn't save the game files folder: {err}"),
+                    ToastKind::Error,
+                );
+                self.invalidate();
+                false
+            }
+        }
+    }
+
+    fn change_game_files(&mut self) {
+        if self.target_dir.is_none() {
+            self.toast("Choose your host build folder first.", ToastKind::Error);
+            self.invalidate();
+            return;
+        }
+        let Some(chosen) = super::pick_folder_titled(
+            self.hwnd,
+            self.game_dir.as_deref(),
+            "Select your game files folder (holds game_scarlett_master.exe)",
+        ) else {
+            return;
+        };
+        self.apply_selected_game_dir(chosen);
+    }
+
+    fn persist_onboarding_dismissed_with(&mut self, appdata: Option<&AppDataLayout>) {
+        self.onboarding_dismissed = true;
+        if let Some(layout) = appdata {
+            let mut cfg = read_appdata_launcher_config(layout).unwrap_or_default();
+            if !cfg.onboarding_dismissed {
+                cfg.onboarding_dismissed = true;
+                if cfg.target_runtime_dir.is_none() {
+                    cfg.target_runtime_dir = self.target_dir.clone();
+                }
+                let _ = write_appdata_launcher_config(layout, &cfg);
+            }
+        }
+    }
+
+    fn dismiss_onboarding(&mut self) {
+        self.onboarding_active = false;
+        self.force_show_onboarding = false;
+        let appdata = AppDataLayout::resolve();
+        self.persist_onboarding_dismissed_with(appdata.as_ref());
+        self.invalidate();
+    }
+
+    fn show_setup_guide(&mut self) {
+        self.force_show_onboarding = true;
+        self.go(Page::Home);
+        self.scroll.insert(Page::Home, (0.0, 0.0));
+        self.invalidate();
     }
 
     fn open_setup(&mut self) {
@@ -1821,6 +1979,9 @@ impl State {
                 }
             }
             Id::ChangeFolder => self.change_folder(),
+            Id::ChangeGameFiles => self.change_game_files(),
+            Id::DismissOnboarding => self.dismiss_onboarding(),
+            Id::ShowSetupGuide => self.show_setup_guide(),
             Id::Repair => self.open_setup(),
             Id::Recheck => {
                 self.start_preflight();
@@ -2545,6 +2706,7 @@ pub fn render_offscreen_png(
     let _com = super::ComGuard::init();
     let mut st = State::new(None);
     st.target_dir = Some(PathBuf::from("K:\\Larp Game"));
+    st.game_dir = Some(PathBuf::from("K:\\Games\\Americas"));
     st.entries = entries;
     st.refreshed_once = true;
     st.showcase = showcase
@@ -2636,6 +2798,7 @@ mod render_tests {
     fn render_all_pages() {
         let out = std::env::var("LAUNCHER_SHOTS")
             .unwrap_or_else(|_| std::env::temp_dir().display().to_string());
+        let _ = std::fs::create_dir_all(&out);
         let showcase = vec![(
             "harbor.example.net:30120".to_owned(),
             Showcase {
@@ -2670,6 +2833,36 @@ mod render_tests {
                 )
                 .unwrap();
             }
+        }
+        // Also capture the 3-step onboarding card in 1/3 wide, 3/3 All-set wide, and 1/3 stacked narrow views.
+        let _com = crate::gui::ComGuard::init();
+        for (name, sz, all_set) in [
+            ("home_onboarding_1x.png", (1280.0, 920.0), false),
+            ("home_onboarding_allset_1x.png", (1280.0, 920.0), true),
+            ("home_narrow.png", (700.0, 1080.0), false),
+        ] {
+            let mut st = State::new(None);
+            st.target_dir = Some(PathBuf::from("K:\\Vodka"));
+            st.game_dir = all_set.then(|| PathBuf::from("K:\\Games\\Americas"));
+            st.preflight.is_checking = false;
+            st.preflight.host_name = Some("VODKA".to_owned());
+            st.preflight.installed_version = all_set.then(|| "2.0.0".to_owned());
+            st.onboarding_dismissed = false;
+            st.onboarding_active = true;
+            st.entries = sample();
+            st.refreshed_once = true;
+            st.page = Page::Home;
+            st.size = sz;
+            let mut g = Gfx::new().unwrap();
+            let bmp = g.offscreen_target(sz.0 as u32, sz.1 as u32, 96.0).unwrap();
+            st.hero = g.load_image(HERO_JPG, 0);
+            for _ in 0..40 {
+                st.last_frame = Some(Instant::now() - Duration::from_millis(40));
+                st.paint_frame(&mut g);
+                g.end().unwrap();
+            }
+            g.save_png(&bmp, &std::path::Path::new(&out).join(name))
+                .unwrap();
         }
     }
 
@@ -2995,11 +3188,166 @@ mod render_tests {
         );
         let toast = st.toasts.last().expect("toast set for installed folder");
         assert!(
-            toast.text.contains("Switched game folder"),
+            toast.text.contains("Switched host build folder"),
             "unexpected toast: {}",
             toast.text
         );
         assert_eq!(toast.kind, ToastKind::Success);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn change_game_files_validates_persists_and_paints_two_folder_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-change-game-files-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let host_dir = root.join("vodka");
+        let game_a = root.join("game-a");
+        let game_b = root.join("game-b");
+        let bad_dir = root.join("not-game");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&game_a).unwrap();
+        std::fs::create_dir_all(&game_b).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            game_a.join(americasm_installer::game_dir::GAME_EXE_FILENAME),
+            b"mz",
+        )
+        .unwrap();
+        std::fs::write(
+            game_b.join(americasm_installer::game_dir::GAME_EXE_FILENAME),
+            b"mz",
+        )
+        .unwrap();
+
+        let mut st = State::new(None);
+        st.target_dir = Some(host_dir.clone());
+        st.game_dir = None;
+
+        // Invalid folder (missing game_scarlett_master.exe) is rejected without writing.
+        assert!(!st.apply_selected_game_dir(bad_dir));
+        assert_eq!(st.game_dir(), None);
+        assert_eq!(inspect_game_dir_file(&host_dir), GameDirFile::Missing);
+        let toast = st.toasts.last().expect("error toast set");
+        assert!(toast.text.contains("game_scarlett_master.exe"));
+        assert_eq!(toast.kind, ToastKind::Error);
+
+        // Valid folder persists <target_dir>\game-dir.txt and updates state.
+        assert!(st.apply_selected_game_dir(game_a.clone()));
+        assert_eq!(st.game_dir(), Some(game_a.as_path()));
+        assert_eq!(
+            inspect_game_dir_file(&host_dir),
+            GameDirFile::Valid(game_a.clone())
+        );
+        let toast = st.toasts.last().expect("success toast set");
+        assert_eq!(toast.text, "Game files folder saved.");
+        assert_eq!(toast.kind, ToastKind::Success);
+
+        // Replacing with a second valid folder overwrites cleanly via atomic repair + backup.
+        assert!(st.apply_selected_game_dir(game_b.clone()));
+        assert_eq!(st.game_dir(), Some(game_b.as_path()));
+        assert_eq!(
+            inspect_game_dir_file(&host_dir),
+            GameDirFile::Valid(game_b.clone())
+        );
+
+        // Settings page paints both Host build folder and Game files folder Change buttons.
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        st.page = Page::Settings;
+        st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+        assert!(st.hits.iter().any(|h| h.id == Id::ChangeFolder));
+        assert!(st.hits.iter().any(|h| h.id == Id::ChangeGameFiles));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn onboarding_card_visibility_persistence_and_setup_guide_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-onboarding-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let layout = AppDataLayout::from_root(root.join("AmericasM"));
+
+        let mut st = State::new(None);
+        st.target_dir = Some(PathBuf::from(r"K:\Vodka"));
+        st.game_dir = None;
+        st.onboarding_dismissed = false;
+        st.onboarding_active = false;
+        st.force_show_onboarding = false;
+
+        // While preflight is still checking, onboarding card stays hidden.
+        st.preflight.is_checking = true;
+        assert!(!st.show_onboarding_card());
+
+        // Once preflight finishes with incomplete steps (1/3 done), card is shown & session is active.
+        st.preflight.is_checking = false;
+        st.preflight.host_name = Some("VODKA".to_owned());
+        st.preflight.installed_version = None;
+        st.onboarding_active = true;
+        assert_eq!(st.onboarding_steps(), (true, false, false));
+        assert!(st.show_onboarding_card());
+
+        // Paint Home at wide (3-column) and narrow (stacked) widths -> all step CTAs & Dismiss hit-test cleanly.
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        for sz in [(1280.0, 920.0), (700.0, 1080.0)] {
+            let _bmp = g.offscreen_target(sz.0 as u32, sz.1 as u32, 96.0).unwrap();
+            st.size = sz;
+            st.page = Page::Home;
+            st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+            st.paint_frame(&mut g);
+            g.end().unwrap();
+            assert!(st.hits.iter().any(|h| h.id == Id::DismissOnboarding));
+            assert!(st.hits.iter().any(|h| h.id == Id::ChangeFolder));
+            assert!(st.hits.iter().any(|h| h.id == Id::ChangeGameFiles));
+            assert!(st.hits.iter().any(|h| h.id == Id::Repair));
+        }
+
+        // Completing step 2 & 3 during an active onboarding session MUST NOT auto-vanish the card;
+        // it stays visible showing "All set · 3 of 3" + Continue until explicitly clicked.
+        st.game_dir = Some(PathBuf::from(r"K:\Games\Americas"));
+        st.preflight.installed_version = Some("2.0.0".to_owned());
+        assert_eq!(st.onboarding_steps(), (true, true, true));
+        assert!(
+            st.show_onboarding_card(),
+            "card must stay visible for Continue confirmation when 3/3 finishes during session"
+        );
+
+        // Clicking Continue/Dismiss closes the card & persists onboarding_dismissed=true.
+        st.onboarding_active = false;
+        st.persist_onboarding_dismissed_with(Some(&layout));
+        assert!(!st.show_onboarding_card());
+        assert!(
+            read_appdata_launcher_config(&layout)
+                .unwrap()
+                .onboarding_dismissed
+        );
+
+        // Clicking ShowSetupGuide from Settings re-opens Home with the 3/3 card!
+        st.page = Page::Settings;
+        st.click(Id::ShowSetupGuide);
+        assert_eq!(st.page, Page::Home);
+        assert!(st.show_onboarding_card());
+
+        // Settings page paints the Setup guide button in Help.
+        st.page = Page::Settings;
+        let _bmp = g.offscreen_target(1280, 1400, 96.0).unwrap();
+        st.size = (1280.0, 1400.0);
+        st.scroll.insert(Page::Settings, (0.0, 0.0));
+        st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+        assert!(st.hits.iter().any(|h| h.id == Id::ShowSetupGuide));
 
         let _ = std::fs::remove_dir_all(&root);
     }

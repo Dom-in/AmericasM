@@ -537,6 +537,34 @@ pub fn repair_game_dir_file(
     Ok(backup)
 }
 
+/// Explicitly sets `<install_dir>\game-dir.txt` to `new_game_dir` in response to a user choice.
+/// Validates `new_game_dir` holds [`GAME_EXE_FILENAME`] and enforces SP-data isolation.
+/// Creates the file when missing (`Ok(None)`), leaves an already-matching file untouched
+/// (`Ok(None)`), or safely replaces an existing file after backing it up (`Ok(Some(backup))`) via
+/// [`repair_game_dir_file`].
+pub fn set_game_dir_file(
+    install_dir: &Path,
+    new_game_dir: &Path,
+) -> Result<Option<PathBuf>, InstallerError> {
+    if !is_game_dir(new_game_dir) {
+        return Err(InstallerError::Manifest(format!(
+            "'{}' does not contain {GAME_EXE_FILENAME}",
+            new_game_dir.display()
+        )));
+    }
+    crate::validate_target_dir(install_dir)?;
+    let dest = install_dir.join(GAME_DIR_FILENAME);
+    crate::ensure_outside_sp_data(install_dir, &dest)?;
+    if matches!(inspect_game_dir_file(install_dir), GameDirFile::Valid(ref existing) if existing == new_game_dir)
+    {
+        return Ok(None);
+    }
+    if create_game_dir_file(install_dir, new_game_dir)? {
+        return Ok(None);
+    }
+    repair_game_dir_file(install_dir, new_game_dir).map(Some)
+}
+
 /// Ensures `game-dir.txt` is playable before launch, surfacing an explicit repair flow when an
 /// existing file is invalid/unusable instead of silently discarding `GameDirHeal::Unusable`.
 pub fn resolve_game_dir_for_launch(
@@ -1010,6 +1038,51 @@ mod tests {
         assert!(
             matches!(cancelled, GameDirLaunchCheck::Cancelled { .. }),
             "cancelled missing-file prompt must return Cancelled, not Ready; got {cancelled:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_game_dir_file_creates_updates_with_backup_and_rejects_invalid() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-set-game-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("vodka");
+        let game_a = root.join("game-a");
+        let game_b = root.join("game-b");
+        let invalid = root.join("not-a-game");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&game_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        fs::create_dir_all(&invalid).unwrap();
+        fs::write(game_a.join(GAME_EXE_FILENAME), b"mz").unwrap();
+        fs::write(game_b.join(GAME_EXE_FILENAME), b"mz").unwrap();
+
+        // Missing game_scarlett_master.exe is rejected without creating game-dir.txt.
+        assert!(set_game_dir_file(&install, &invalid).is_err());
+        assert_eq!(inspect_game_dir_file(&install), GameDirFile::Missing);
+
+        // First valid selection creates game-dir.txt cleanly (no backup needed).
+        assert_eq!(set_game_dir_file(&install, &game_a).unwrap(), None);
+        assert_eq!(
+            inspect_game_dir_file(&install),
+            GameDirFile::Valid(game_a.clone())
+        );
+
+        // Selecting the same valid folder again is a no-op (no spurious backup).
+        assert_eq!(set_game_dir_file(&install, &game_a).unwrap(), None);
+
+        // Switching to a second valid folder backs up the previous file and swaps cleanly.
+        let backup = set_game_dir_file(&install, &game_b)
+            .unwrap()
+            .expect("replacing existing game-dir.txt must preserve a backup");
+        assert!(backup.is_file());
+        assert_eq!(
+            inspect_game_dir_file(&install),
+            GameDirFile::Valid(game_b.clone())
         );
 
         let _ = fs::remove_dir_all(&root);
