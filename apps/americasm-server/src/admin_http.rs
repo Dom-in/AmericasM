@@ -286,6 +286,12 @@ pub enum AdminApiRequest {
     Players,
     Resources,
     Resmon,
+    ScheduledTasks,
+    CancelScheduledTask {
+        owner_resource: String,
+        job_name: String,
+        reason: String,
+    },
     Convars,
     AntiCheat,
     OneSync,
@@ -1174,6 +1180,36 @@ impl AdminHttpServer {
             ("GET", "/v1/players") => AdminApiRequest::Players,
             ("GET", "/v1/resources") => AdminApiRequest::Resources,
             ("GET", "/v1/resmon") => AdminApiRequest::Resmon,
+            ("GET", "/v1/scheduled-tasks") => AdminApiRequest::ScheduledTasks,
+            ("POST", "/v1/scheduled-tasks/cancel") => {
+                let Some(owner_resource) = parse_json_str(body_str, "owner_resource")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return build_json_response(
+                        400,
+                        r#"{"error":"missing required 'owner_resource' field"}"#,
+                    );
+                };
+                let Some(job_name) = parse_json_str(body_str, "job_name")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return build_json_response(
+                        400,
+                        r#"{"error":"missing required 'job_name' field"}"#,
+                    );
+                };
+                let reason = parse_json_str(body_str, "reason")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "cancelled via admin api".to_owned());
+                AdminApiRequest::CancelScheduledTask {
+                    owner_resource,
+                    job_name,
+                    reason,
+                }
+            }
             ("GET", "/v1/convars") => AdminApiRequest::Convars,
             ("GET", "/v1/anticheat") => AdminApiRequest::AntiCheat,
             ("GET", "/v1/onesync") => AdminApiRequest::OneSync,

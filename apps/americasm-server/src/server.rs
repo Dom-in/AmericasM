@@ -299,6 +299,44 @@ pub fn encode_lmp3_caps_payload(caps: Lmp3Capabilities) -> Vec<u8> {
     format!("0x{:x}", caps.bits()).into_bytes()
 }
 
+/// Parses an F08 `americasm:rules:accept` payload (either ScriptValue-encoded JSON string or raw
+/// UTF-8 JSON `{"version":N,"content_hash":"..."}`).
+fn parse_rules_accept_payload(payload: &[u8]) -> Option<(u64, String)> {
+    let owned: String;
+    let json_str = if let Ok(args) = americasm_scripting::decode_script_args(payload)
+        && let Some(ScriptValue::Str(s)) = args.first()
+    {
+        owned = s.clone();
+        owned.as_str()
+    } else {
+        std::str::from_utf8(payload).ok()?
+    };
+    let version = {
+        let idx = json_str.find("\"version\"")?;
+        let rest = &json_str[idx + "\"version\"".len()..];
+        let colon = rest.find(':')?;
+        let after = rest[colon + 1..].trim_start();
+        let digits_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            return None;
+        }
+        after[..digits_len].parse::<u64>().ok()?
+    };
+    let content_hash = {
+        let idx = json_str.find("\"content_hash\"")?;
+        let rest = &json_str[idx + "\"content_hash\"".len()..];
+        let colon = rest.find(':')?;
+        let after = rest[colon + 1..].trim_start();
+        let after_quote = after.strip_prefix('"')?;
+        let end_quote = after_quote.find('"')?;
+        after_quote[..end_quote].to_owned()
+    };
+    Some((version, content_hash))
+}
+
 const MASTERLIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Console / admin commands handled by [`Server::execute_command`].
@@ -2041,11 +2079,26 @@ struct ClientSlot {
     rpc_bucket: TokenBucket,
     rpc_in_flight: usize,
     negotiated_lmp3_caps: Lmp3Capabilities,
+    /// Single-shot guard for post-handshake `EVENT_LMP3_HELLO` (`M2-LMP3-01`).
+    lmp3_hello_received: bool,
     /// Build descriptor the client sent after `Welcome`; `None` for clients up to 2.0.0.
     build_info: Option<BuildInfo>,
     /// Set once the handshake build descriptor was taken (it is exempt from the event budget once).
     build_info_seen: bool,
     federated_identities: Vec<String>,
+}
+
+impl ClientSlot {
+    /// Returns `true` unless the peer explicitly reported a pre-2.0 (`1.x`) build descriptor
+    /// without LMP3 negotiation (`M2-F09-03` 1.1.x strict-EOF `WorldEnvState` guard).
+    #[inline]
+    fn peer_supports_2_0_env(&self) -> bool {
+        self.negotiated_lmp3_caps != Lmp3Capabilities::NONE
+            || self
+                .build_info
+                .as_ref()
+                .is_none_or(|b| !b.release.starts_with("1."))
+    }
 }
 
 /// Natural neighborhood spawn spread & independent waypoint wander bounds for `BotMode::Crowd`.
@@ -2613,6 +2666,27 @@ pub struct Server {
     clip_written_tx: mpsc::Sender<String>,
     clip_written_rx: mpsc::Receiver<String>,
     last_backup_path: Option<String>,
+
+    // AmericasM 2.0 integrated feature managers (F02, F06, F08, F09, F10, F11, F13, F16, F18, F20).
+    whitelist_apps: Arc<Mutex<crate::whitelist_apps::WhitelistAppStore>>,
+    server_rules: Arc<Mutex<crate::server_rules::ServerRulesManager>>,
+    resource_configs: Arc<Mutex<crate::resource_config_store::ResourceConfigStore>>,
+    approvals: Arc<crate::admin_approval::SharedApprovalManager>,
+    temp_permissions: Arc<Mutex<crate::temp_permissions::TempPermissionManager>>,
+    persistent_tasks: Option<crate::task_scheduler_store::SharedPersistentTaskService>,
+    lmp3_hello_guard: crate::instance_state::Lmp3HelloGuard,
+    player_blocks: crate::player_blocks::ServerBlockRegistry,
+    instance_env: crate::instance_env::InstanceEnvManager,
+    instance_state: crate::instance_state::InstanceStateManager,
+    presentation_scheduler: crate::presentation_events::PresentationScheduler,
+    scratch_env_players: Vec<(PlayerId, u32)>,
+    scratch_env_broadcasts: Vec<crate::instance_env::EnvBroadcastTarget>,
+    scratch_var_players: Vec<(PlayerId, u32, Lmp3Capabilities)>,
+    scratch_var_deliveries: Vec<crate::instance_state::InstanceVarDelivery>,
+    scratch_var_snapshots: Vec<americasm_proto::instance_state::InstanceVarSnapshotChunk>,
+    scratch_presentation_peers: Vec<crate::presentation_events::PresentationPeer>,
+    scratch_presentation_deliveries: Vec<crate::presentation_events::PresentationDelivery>,
+    scratch_presentation_wire: Vec<u8>,
 }
 
 impl Server {
@@ -2852,7 +2926,7 @@ impl Server {
             }
             _ => None,
         };
-        let asset_http = match &config.asset_http_bind {
+        let mut asset_http = match &config.asset_http_bind {
             Some(bind) if !bind.trim().is_empty() => {
                 // When tests bind an ephemeral UDP port (`*:0`) with the untouched default
                 // `asset_http_bind`, bind an ephemeral loopback TCP port so parallel tests never
@@ -2880,19 +2954,37 @@ impl Server {
             ),
             true,
         );
-        let admin_http = match &config.admin_api_token {
+        let mut admin_http = match &config.admin_api_token {
             Some(tok) if !tok.trim().is_empty() => {
                 Some(AdminHttpServer::bind(&config.admin_api_bind, tok)?)
             }
             _ => None,
         };
-        let web_panel = match (&config.web_panel_bind, &config.admin_api_token) {
+        let mut web_panel = match (&config.web_panel_bind, &config.admin_api_token) {
             (Some(bind), Some(tok)) if !bind.trim().is_empty() && !tok.trim().is_empty() => {
                 Some(AdminHttpServer::bind_web_panel(bind, tok)?)
             }
             _ => None,
         };
-        let webhook = WebhookDispatcher::new(config.webhook_allowed_hosts.clone());
+        // F19: persist durable webhook queue alongside ServerDb (strictly :memory:-safe).
+        let webhook = match config
+            .db_path
+            .as_deref()
+            .and_then(|p| crate::webhook_queue::derive_sibling_sqlite_path(p, "webhooks.sqlite"))
+        {
+            Some(queue_path) => WebhookDispatcher::with_sqlite(
+                &queue_path,
+                crate::webhook_queue::WebhookQueuePolicy {
+                    allowed_hosts: config.webhook_allowed_hosts.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "falling back to in-memory F19 webhook queue");
+                WebhookDispatcher::new(config.webhook_allowed_hosts.clone())
+            }),
+            None => WebhookDispatcher::new(config.webhook_allowed_hosts.clone()),
+        };
         let economy_bridge = Arc::new(ServerEconomyBridge::new(
             Vec::new(),
             db.as_ref().map(ServerDb::handle),
@@ -2915,25 +3007,22 @@ impl Server {
         }
         resource_mgr.set_http_bridge(Some(Arc::new(webhook.handle())));
         resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
-        // Initialize native Rust ACE engine with defaults + SQLite WAL + server.toml + admin_identities.
+        // O01: isolate config-derived grants (`server.toml`, built-in defaults, `admin_identities`)
+        // from SQLite-persisted ACE rows so temporary config admins never leak into SQLite.
         {
             let ace_arc = resource_mgr.ace();
             let mut ace = ace_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = ace.add_ace("group.owner", "*", true, None);
-            let _ = ace.add_ace("group.admin", "command.*", true, None);
-            let _ = ace.add_ace("group.admin", "admin.*", true, None);
+            ace.load_builtin_defaults();
             ace.load_persistent(&persisted_ace_principals, &persisted_ace_rules);
-            ace.load_persistent(&config.ace_principals, &config.ace_rules);
-            for raw_id in &config.admin_identities {
-                let norm = raw_id.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    let principal = if norm.starts_with("identifier.") {
-                        norm
-                    } else {
-                        format!("identifier.{norm}")
-                    };
-                    let _ = ace.add_principal(&principal, "group.owner", None);
-                }
+            ace.load_config(&config.ace_principals, &config.ace_rules);
+            ace.load_config_admin_identities(&config.admin_identities);
+            let (dup_p, dup_r) = ace.find_persisted_config_overlaps();
+            if !dup_p.is_empty() || !dup_r.is_empty() {
+                tracing::warn!(
+                    overlaps_principals = dup_p.len(),
+                    overlaps_rules = dup_r.len(),
+                    "legacy persisted ACE rows overlap server.toml config; retaining persisted copies until explicitly removed"
+                );
             }
         }
         if config.has_capabilities_section {
@@ -2993,6 +3082,176 @@ impl Server {
         for (dir, err) in discover_errs {
             tracing::warn!(resource_dir = %dir, %err, "skipped invalid resource manifest");
         }
+
+        // F13: restart-safe persistent task scheduler (`scheduled_tasks.db`, :memory:-safe).
+        let persistent_tasks = {
+            let now_utc_ms = americasm_scripting::current_utc_ms();
+            let sched_db_path = config
+                .db_path
+                .as_deref()
+                .and_then(|p| {
+                    crate::webhook_queue::derive_sibling_sqlite_path(p, "scheduled_tasks.db")
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from(":memory:"));
+            match crate::task_scheduler_store::SharedPersistentTaskService::open(
+                &sched_db_path,
+                now_utc_ms,
+            ) {
+                Ok((svc, report)) => {
+                    resource_mgr.set_persistent_task_bridge(Some(svc.as_bridge()));
+                    let installed: std::collections::BTreeSet<String> = resource_mgr
+                        .catalog()
+                        .discovered()
+                        .keys()
+                        .cloned()
+                        .collect();
+                    let _ = svc.reconcile_installed_resources(
+                        &installed,
+                        americasm_scripting::OrphanCleanupPolicy::default(),
+                        now_utc_ms,
+                    );
+                    tracing::debug!(
+                        loaded = report.loaded_jobs,
+                        requeued = report.in_flight_requeued,
+                        "F13 persistent task scheduler initialized"
+                    );
+                    Some(svc)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to open F13 persistent task scheduler");
+                    None
+                }
+            }
+        };
+
+        // F02/F08/F16/F18/F20 shared feature stores (all :memory:-safe when db_path is unset).
+        let whitelist_sqlite_path = config
+            .db_path
+            .as_deref()
+            .and_then(|p| crate::webhook_queue::derive_sibling_sqlite_path(p, "whitelist.sqlite"));
+        let wl_store = if let Some(ref wl_path) = whitelist_sqlite_path
+            && wl_path.exists()
+        {
+            rusqlite::Connection::open(wl_path)
+                .and_then(|conn| {
+                    crate::whitelist_apps::WhitelistAppStore::load_from_sqlite(
+                        &conn,
+                        handshake_ctx.identity_id().as_str(),
+                        &config.name,
+                    )
+                })
+                .unwrap_or_else(|err| {
+                    tracing::warn!(%err, path = %wl_path.display(), "failed to load F02 whitelist store");
+                    crate::whitelist_apps::WhitelistAppStore::new(
+                        handshake_ctx.identity_id().as_str(),
+                        &config.name,
+                    )
+                })
+        } else {
+            crate::whitelist_apps::WhitelistAppStore::new(
+                handshake_ctx.identity_id().as_str(),
+                &config.name,
+            )
+        };
+        let whitelist_apps = Arc::new(Mutex::new(wl_store));
+
+        let server_rules = {
+            let mgr = config
+                .db_path
+                .as_deref()
+                .and_then(|p| {
+                    crate::webhook_queue::derive_sibling_sqlite_path(p, "server_rules.sqlite")
+                })
+                .and_then(|p| {
+                    crate::server_rules::RulesSqliteStore::open(&p)
+                        .and_then(|s| crate::server_rules::ServerRulesManager::with_sqlite(&config.name, s))
+                        .ok()
+                })
+                .unwrap_or_else(|| {
+                    crate::server_rules::ServerRulesManager::new(
+                        &config.name,
+                        crate::server_rules::ServerRulesConfig::default(),
+                    )
+                });
+            Arc::new(Mutex::new(mgr))
+        };
+
+        let resource_configs = {
+            let cfg_db_path = config
+                .db_path
+                .as_deref()
+                .and_then(|p| {
+                    crate::webhook_queue::derive_sibling_sqlite_path(p, "resource_configs.sqlite")
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from(":memory:"));
+            let mut store = crate::resource_config_store::ResourceConfigStore::open(&cfg_db_path)
+                .unwrap_or_else(|_| {
+                    crate::resource_config_store::ResourceConfigStore::open(
+                        std::path::Path::new(":memory:"),
+                    )
+                    .expect("in-memory F16 ResourceConfigStore")
+                });
+            for (name, bundle) in resource_mgr.catalog().discovered() {
+                if let Ok(Some(schema)) =
+                    americasm_resources::ResourceConfigSchema::load_from_resource_dir(
+                        name,
+                        &bundle.root_dir,
+                    )
+                {
+                    let _ = store.register_schema(schema);
+                }
+            }
+            Arc::new(Mutex::new(store))
+        };
+
+        let approvals = Arc::new(crate::admin_approval::SharedApprovalManager::new(
+            crate::admin_approval::ApprovalManager::new(
+                crate::admin_approval::ApprovalPolicyConfig::default(),
+            ),
+        ));
+        let temp_permissions = Arc::new(Mutex::new(
+            crate::temp_permissions::TempPermissionManager::new(),
+        ));
+
+        // Expose F02 public Ed25519-signed routes on AssetHttpServer (:30122) off-tick.
+        if let Some(ref mut http) = asset_http {
+            let mut public_wl =
+                crate::asset_http::PublicWhitelistBackend::new(Arc::clone(&whitelist_apps));
+            public_wl.sqlite_path = whitelist_sqlite_path.clone();
+            public_wl.webhook_handle = Some(webhook.handle());
+            http.configure_public_whitelist(public_wl);
+        }
+
+        // Attach shared feature stores to AdminHttpServer & built-in WebPanel.
+        for maybe_api in [&mut admin_http, &mut web_panel] {
+            if let Some(api) = maybe_api.as_mut() {
+                api.attach_webhook_handle(webhook.handle());
+                api.configure_whitelist_store(
+                    Arc::clone(&whitelist_apps),
+                    whitelist_sqlite_path.clone(),
+                    config.name.clone(),
+                );
+                api.configure_server_rules(Arc::clone(&server_rules), None);
+                api.configure_resource_configs(Arc::clone(&resource_configs), None);
+                api.configure_approvals(Arc::clone(&approvals));
+                api.configure_temp_permissions(Arc::clone(&temp_permissions));
+            }
+        }
+
+        // F06: load/init random per-server block secret + persisted blocks from SQLite (NEVER hardcoded).
+        let player_blocks = if let Some(db_ref) = &db {
+            let (reg, _stats) = db_ref
+                .load_player_blocks(&server_identity.verifying_key_bytes())
+                .map_err(io::Error::other)?;
+            reg
+        } else {
+            let secret = americasm_proto::ServerBlockSecret::generate()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            crate::player_blocks::ServerBlockRegistry::new(
+                &server_identity.verifying_key_bytes(),
+                secret,
+            )
+        };
 
         let mut masterlist_last_error = None;
         let (heartbeat_tx, heartbeat_result_rx) = match config
@@ -3122,7 +3381,13 @@ impl Server {
         let mut world_state = WorldStateManager::new();
         let mut initial_env = world_state.env().clone();
         initial_env.enable_wanted_police = config.enable_wanted_police;
-        world_state.set_env(initial_env);
+        world_state.set_env(initial_env.clone());
+        let mut instance_env = crate::instance_env::InstanceEnvManager::new();
+        instance_env.set_global_env(initial_env);
+        let instance_state = crate::instance_state::InstanceStateManager::new(
+            crate::instance_state::InstanceStateConfig::default(),
+        );
+        let presentation_scheduler = crate::presentation_events::PresentationScheduler::new();
         let _ = state_bags.apply_authoritative(
             BagTarget::Global,
             "world:wanted_police",
@@ -3273,6 +3538,25 @@ impl Server {
             clip_written_tx,
             clip_written_rx,
             last_backup_path: None,
+            whitelist_apps,
+            server_rules,
+            resource_configs,
+            approvals,
+            temp_permissions,
+            persistent_tasks,
+            lmp3_hello_guard: crate::instance_state::Lmp3HelloGuard::new(),
+            player_blocks,
+            instance_env,
+            instance_state,
+            presentation_scheduler,
+            scratch_env_players: Vec::with_capacity(64),
+            scratch_env_broadcasts: Vec::with_capacity(64),
+            scratch_var_players: Vec::with_capacity(64),
+            scratch_var_deliveries: Vec::with_capacity(64),
+            scratch_var_snapshots: Vec::with_capacity(8),
+            scratch_presentation_peers: Vec::with_capacity(64),
+            scratch_presentation_deliveries: Vec::with_capacity(32),
+            scratch_presentation_wire: Vec::with_capacity(512),
         };
 
         if let Some(mode) = initial_bot {
@@ -3348,6 +3632,42 @@ impl Server {
     /// Total authenticated mid-session NAT IP:port rebinds performed without dropping sessions.
     pub fn nat_rebinds(&self) -> u64 {
         self.nat_rebinds
+    }
+
+    /// Returns the shared F02 [`crate::whitelist_apps::WhitelistAppStore`].
+    pub fn whitelist_apps(&self) -> Arc<Mutex<crate::whitelist_apps::WhitelistAppStore>> {
+        Arc::clone(&self.whitelist_apps)
+    }
+
+    /// Returns the shared F08 [`crate::server_rules::ServerRulesManager`].
+    pub fn server_rules(&self) -> Arc<Mutex<crate::server_rules::ServerRulesManager>> {
+        Arc::clone(&self.server_rules)
+    }
+
+    /// Returns the shared F16 [`crate::resource_config_store::ResourceConfigStore`].
+    pub fn resource_configs(
+        &self,
+    ) -> Arc<Mutex<crate::resource_config_store::ResourceConfigStore>> {
+        Arc::clone(&self.resource_configs)
+    }
+
+    /// Returns the shared F18 [`crate::admin_approval::SharedApprovalManager`].
+    pub fn approvals(&self) -> Arc<crate::admin_approval::SharedApprovalManager> {
+        Arc::clone(&self.approvals)
+    }
+
+    /// Returns the shared F20 [`crate::temp_permissions::TempPermissionManager`].
+    pub fn temp_permissions(
+        &self,
+    ) -> Arc<Mutex<crate::temp_permissions::TempPermissionManager>> {
+        Arc::clone(&self.temp_permissions)
+    }
+
+    /// Returns the F13 [`crate::task_scheduler_store::SharedPersistentTaskService`], if active.
+    pub fn persistent_tasks(
+        &self,
+    ) -> Option<&crate::task_scheduler_store::SharedPersistentTaskService> {
+        self.persistent_tasks.as_ref()
     }
 
     /// Returns the latest `StateSnapshot` tick acknowledged by `id`, if connected.
@@ -3668,6 +3988,44 @@ impl Server {
                 if let Some(client) = self.clients.get_mut(&player_id) {
                     enqueue_deferred_doors(&mut client.pending_join_msgs, door_changes);
                 }
+                let prev_remaining = self
+                    .clients
+                    .values()
+                    .filter(|c| c.player_id != player_id && c.routing_bucket == prev_bucket)
+                    .count();
+                let env_plan = self.instance_env.on_player_moved_bucket(
+                    player_id,
+                    prev_bucket,
+                    bucket,
+                    prev_remaining,
+                );
+                let env_frame = env_plan.to_sync_frame();
+                self.send_player_instance_env(player_id, &env_frame, now);
+                let caps = self
+                    .clients
+                    .get(&player_id)
+                    .map_or(Lmp3Capabilities::NONE, |c| c.negotiated_lmp3_caps);
+                let (_, _, from_cleaned) = self.instance_state.on_player_moved_bucket(
+                    player_id,
+                    prev_bucket,
+                    bucket,
+                    prev_remaining,
+                    caps,
+                    &mut self.scratch_var_snapshots,
+                );
+                if from_cleaned {
+                    self.resource_mgr.clear_instance_vars_bucket(prev_bucket);
+                }
+                self.send_queued_instance_var_snapshots(player_id, now);
+                let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+                let pres_deliveries = self.presentation_scheduler.on_player_bucket_change(
+                    player_id,
+                    prev_bucket,
+                    bucket,
+                    caps,
+                    now_ms,
+                );
+                self.dispatch_presentation_deliveries(&pres_deliveries, now);
             }
         }
 
@@ -3968,11 +4326,18 @@ impl Server {
         ) {
             return true;
         }
-        self.resource_mgr
-            .ace()
+        let ace_arc = self.resource_mgr.ace();
+        let ace_guard = ace_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.temp_permissions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_identity_allowed(client.identity_id.as_str(), object)
+            .check_permission_at(
+                client.identity_id.as_str(),
+                0,
+                Some(&ace_guard),
+                object,
+                BanList::now_unix_secs(),
+            )
     }
 
     /// Dispatches a player chat/console Lua command (`RegisterCommand`), enforcing `restricted = true`
@@ -4599,6 +4964,39 @@ impl Server {
             }
             AdminApiRequest::Metrics => (200, self.prometheus_metrics_text()),
             AdminApiRequest::Resmon => (200, self.resmon_json()),
+            AdminApiRequest::ScheduledTasks => match &self.persistent_tasks {
+                Some(svc) => match svc.inspect().to_json() {
+                    Ok(json) => (200, json),
+                    Err(err) => (
+                        500,
+                        format!(r#"{{"error":"{}"}}"#, escape_json_str(&err.to_string())),
+                    ),
+                },
+                None => (
+                    503,
+                    r#"{"error":"persistent task scheduler unavailable"}"#.to_owned(),
+                ),
+            },
+            AdminApiRequest::CancelScheduledTask {
+                owner_resource,
+                job_name,
+                reason,
+            } => match &self.persistent_tasks {
+                Some(svc) => {
+                    let now_utc_ms = americasm_scripting::current_utc_ms();
+                    match svc.cancel_job(&owner_resource, &job_name, &reason, now_utc_ms) {
+                        Ok(cancelled) => (200, format!(r#"{{"cancelled":{cancelled}}}"#)),
+                        Err(err) => (
+                            400,
+                            format!(r#"{{"error":"{}"}}"#, escape_json_str(&err.to_string())),
+                        ),
+                    }
+                }
+                None => (
+                    503,
+                    r#"{"error":"persistent task scheduler unavailable"}"#.to_owned(),
+                ),
+            },
             AdminApiRequest::Convars => (200, self.convars_json()),
             AdminApiRequest::AntiCheat => (200, self.anticheat_status_json()),
             AdminApiRequest::OneSync => (200, self.onesync_stats_json()),
@@ -5195,16 +5593,118 @@ impl Server {
             }
         }
         self.flush_pending_state_bags(now);
+        // M2-F11-02: cancel any active F11 presentations owned by stopped/reloaded resources.
+        if !flush.unloaded_resources.is_empty() {
+            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            let peers = self.collect_presentation_peers();
+            for res_name in &flush.unloaded_resources {
+                let deliveries = self
+                    .presentation_scheduler
+                    .cancel_owned_by_resource(res_name, now_ms, &peers);
+                self.dispatch_presentation_deliveries(&deliveries, now);
+            }
+        }
+        // F09: apply queued per-instance environment operations and notify affected bucket peers.
+        if !flush.instance_env_ops.is_empty() {
+            let mut dirty_buckets: BTreeSet<u32> = BTreeSet::new();
+            for qop in &flush.instance_env_ops {
+                match self.instance_env.apply_script_op(&qop.op) {
+                    Ok(Some((bucket, _))) => {
+                        dirty_buckets.insert(bucket);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(resource = %qop.resource, ?err, "F09 instance_env op rejected");
+                    }
+                }
+            }
+            if !dirty_buckets.is_empty() {
+                self.scratch_env_players.clear();
+                for c in self.clients.values() {
+                    self.scratch_env_players.push((c.player_id, c.routing_bucket));
+                }
+                for bucket in dirty_buckets {
+                    self.instance_env.plan_bucket_broadcasts(
+                        bucket,
+                        &self.scratch_env_players,
+                        &mut self.scratch_env_broadcasts,
+                    );
+                    let planned = std::mem::take(&mut self.scratch_env_broadcasts);
+                    for target in &planned {
+                        let frame = target.to_sync_frame();
+                        self.send_player_instance_env(target.player_id, &frame, now);
+                    }
+                    self.scratch_env_broadcasts = planned;
+                }
+            }
+        }
+        // F10: apply queued per-instance variable mutations and flush deltas to capable peers.
+        if !flush.instance_var_ops.is_empty() {
+            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            for qop in &flush.instance_var_ops {
+                if let Err(err) = self.instance_state.apply_script_op(&qop.op, now_ms) {
+                    tracing::debug!(resource = %qop.resource, %err, "F10 instance_var op rejected");
+                }
+            }
+            self.flush_instance_var_deltas(now);
+        }
+        // F11: apply queued presentation scheduler operations.
+        if !flush.presentation_ops.is_empty() {
+            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            let peers = self.collect_presentation_peers();
+            for op in flush.presentation_ops {
+                match self
+                    .presentation_scheduler
+                    .apply_script_op(op, now_ms, &peers)
+                {
+                    Ok((_, deliveries)) => self.dispatch_presentation_deliveries(&deliveries, now),
+                    Err(err) => {
+                        tracing::debug!(%err, "F11 presentation script op rejected");
+                    }
+                }
+            }
+        }
         for ev in flush.outbound_events {
             if let OutboundEvent::Client {
                 name, target, args, ..
             } = ev
             {
+                // M2-F06-01: respect personal text blocks on script-emitted chat events while
+                // never blocking essential system/admin announcements.
+                let chat_origin = americasm_scripting::resolve_outbound_script_chat_origin(
+                    &name, &args, None,
+                );
                 let Ok(payload) = encode_script_args(&args) else {
                     continue;
                 };
                 match target {
                     EventTarget::Broadcast => {
+                        if let Some(origin) = chat_origin
+                            && !origin.is_essential()
+                        {
+                            let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
+                            self.player_blocks
+                                .filter_text_recipients(origin, &mut recipients);
+                            for dest_id in recipients {
+                                let msg = ReliableMsg::NetEvent {
+                                    target: EventTarget::Broadcast,
+                                    sender_id: PlayerId::SERVER,
+                                    name: name.clone(),
+                                    payload: payload.clone(),
+                                };
+                                if !self.reliable_msg_encodes(dest_id, &msg) {
+                                    continue;
+                                }
+                                let pkt = self
+                                    .clients
+                                    .get_mut(&dest_id)
+                                    .map(|c| c.reliable.queue_reliable(msg, now));
+                                if let Some(pkt) = pkt {
+                                    self.send_to_client_id(dest_id, &pkt);
+                                }
+                            }
+                            continue;
+                        }
                         self.broadcast_reliable(
                             ReliableMsg::NetEvent {
                                 target: EventTarget::Broadcast,
@@ -5217,6 +5717,12 @@ impl Server {
                         );
                     }
                     EventTarget::Player(dest_id) => {
+                        if let Some(origin) = chat_origin
+                            && !origin.is_essential()
+                            && self.player_blocks.is_text_blocked(dest_id, origin)
+                        {
+                            continue;
+                        }
                         let msg = ReliableMsg::NetEvent {
                             target: EventTarget::Player(dest_id),
                             sender_id: PlayerId::SERVER,
@@ -5241,6 +5747,163 @@ impl Server {
             }
         }
         self.recover_abandoned_respawns(now);
+    }
+
+    /// Sends an F09 [`americasm_proto::instance_state::InstanceEnvSyncFrame`] to `player_id`
+    /// using the fenced wire frame for `CAP_INSTANCE_STATE` peers or the legacy `WorldEnvState`
+    /// fallback (with `M2-F09-03` 1.1.x strict-EOF 12th-byte sanitization) for older peers.
+    fn send_player_instance_env(
+        &mut self,
+        player_id: PlayerId,
+        frame: &americasm_proto::instance_state::InstanceEnvSyncFrame,
+        now: Instant,
+    ) {
+        let (caps, peer_is_2_0) = self
+            .clients
+            .get(&player_id)
+            .map_or((Lmp3Capabilities::NONE, false), |c| {
+                (c.negotiated_lmp3_caps, c.peer_supports_2_0_env())
+            });
+        let msg = frame.to_wire_msg(player_id, caps, peer_is_2_0);
+        let _ = self.queue_client_reliable(player_id, ReliableLane::Events, msg, now);
+    }
+
+    /// Sends all queued F10 [`americasm_proto::instance_state::InstanceVarSnapshotChunk`]s in
+    /// `self.scratch_var_snapshots` to `player_id`.
+    fn send_queued_instance_var_snapshots(&mut self, player_id: PlayerId, now: Instant) {
+        let chunks = std::mem::take(&mut self.scratch_var_snapshots);
+        for chunk in &chunks {
+            if let Some(payload) = chunk.encode() {
+                let _ = self.queue_client_reliable(
+                    player_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(player_id),
+                        name: americasm_proto::instance_state::EVENT_INSTANCE_VAR_SNAPSHOT
+                            .to_owned(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+        }
+        self.scratch_var_snapshots = chunks;
+        self.scratch_var_snapshots.clear();
+    }
+
+    /// Flushes coalesced F10 instance-variable deltas/clears to capable peers in matching buckets.
+    fn flush_instance_var_deltas(&mut self, now: Instant) {
+        self.scratch_var_players.clear();
+        for c in self.clients.values() {
+            self.scratch_var_players
+                .push((c.player_id, c.routing_bucket, c.negotiated_lmp3_caps));
+        }
+        self.instance_state.flush_pending_deltas(
+            &self.scratch_var_players,
+            &mut self.scratch_var_deliveries,
+        );
+        let deliveries = std::mem::take(&mut self.scratch_var_deliveries);
+        for delivery in &deliveries {
+            let (ev_name, payload) = match &delivery.payload {
+                crate::instance_state::InstanceVarOutbound::Delta(batch) => (
+                    americasm_proto::instance_state::EVENT_INSTANCE_VAR_DELTA,
+                    batch.encode(),
+                ),
+                crate::instance_state::InstanceVarOutbound::Clear(clear) => (
+                    americasm_proto::instance_state::EVENT_INSTANCE_VAR_CLEAR,
+                    Some(clear.encode()),
+                ),
+            };
+            if let Some(payload) = payload {
+                let _ = self.queue_client_reliable(
+                    delivery.player_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(delivery.player_id),
+                        name: ev_name.to_owned(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+        }
+        self.scratch_var_deliveries = deliveries;
+        self.scratch_var_deliveries.clear();
+    }
+
+    fn collect_presentation_peers(&self) -> Vec<crate::presentation_events::PresentationPeer> {
+        self.clients
+            .values()
+            .map(|c| crate::presentation_events::PresentationPeer {
+                player_id: c.player_id,
+                routing_bucket: c.routing_bucket,
+                capabilities: c.negotiated_lmp3_caps,
+            })
+            .collect()
+    }
+
+    fn dispatch_presentation_deliveries(
+        &mut self,
+        deliveries: &[crate::presentation_events::PresentationDelivery],
+        now: Instant,
+    ) {
+        for d in deliveries {
+            self.scratch_presentation_wire.clear();
+            if d.msg
+                .encode_into(&mut self.scratch_presentation_wire)
+                .is_ok()
+            {
+                let payload = self.scratch_presentation_wire.clone();
+                let _ = self.queue_client_reliable(
+                    d.recipient,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(d.recipient),
+                        name: americasm_proto::presentation::EVENT_PRESENTATION_SYNC.to_owned(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    /// Returns `true` when `client_id` is currently blocked from performing `action` by the F08
+    /// pre-spawn interactive server rules gate (`M2-F08-01`).
+    fn is_blocked_by_rules_gate(
+        &self,
+        client_id: PlayerId,
+        action: crate::server_rules::GameplayAction,
+    ) -> bool {
+        self.server_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .assert_gameplay_allowed(client_id, action)
+            .is_err()
+    }
+
+    fn send_rules_prompt(
+        &mut self,
+        player_id: PlayerId,
+        prompt: &crate::server_rules::RulesPromptPayload,
+        now: Instant,
+    ) {
+        if let Ok(payload) = encode_script_args(&[ScriptValue::Str(prompt.to_json())]) {
+            let _ = self.queue_client_reliable(
+                player_id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::SERVER,
+                    target: EventTarget::Player(player_id),
+                    name: crate::server_rules::EVENT_RULES_PROMPT.to_owned(),
+                    payload,
+                },
+                now,
+            );
+        }
     }
 
     /// Server-authoritative teleport of a connected player: grants anticheat grace, resets the
@@ -5898,6 +6561,16 @@ impl Server {
                 tags.push(entry);
             }
         }
+        if self
+            .whitelist_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config()
+            .enabled
+            && !tags.iter().any(|t| t == "whitelist-apps")
+        {
+            tags.push("whitelist-apps".to_owned());
+        }
         SignedHeartbeat::sign_with_whitelist(
             &self.server_identity,
             self.config.name.clone(),
@@ -6016,10 +6689,18 @@ impl Server {
         self.config.whitelist_only
     }
 
-    /// Returns whether `cta_id` is present on this server's whitelist.
+    /// Returns whether `cta_id` is present on this server's whitelist or admitted via F02
+    /// built-in whitelist applications.
     pub fn is_whitelisted(&self, cta_id: &str) -> bool {
         let norm = cta_id.trim().to_ascii_lowercase();
-        !norm.is_empty() && self.whitelist.contains(&norm)
+        if norm.is_empty() {
+            return false;
+        }
+        let base_whitelisted = self.whitelist.contains(&norm);
+        self.whitelist_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_server_admission(&norm, base_whitelisted)
     }
 
     /// Returns a sorted snapshot of all whitelisted `cta:` IDs.
@@ -7523,6 +8204,11 @@ impl Server {
         self.lag_comp.clear();
         self.voice_router.clear();
         self.pending_state_bag_deltas.clear();
+        if let Some(ref task_svc) = self.persistent_tasks
+            && let Err(err) = task_svc.shutdown()
+        {
+            tracing::warn!(%err, "F13 persistent task store shutdown warning");
+        }
         if let Some(db) = &mut self.db
             && let Err(err) = db.shutdown()
         {
@@ -8788,6 +9474,7 @@ impl Server {
                 ),
                 rpc_in_flight: 0,
                 negotiated_lmp3_caps: Lmp3Capabilities::NONE,
+                lmp3_hello_received: false,
                 build_info: None,
                 build_info_seen: false,
                 federated_identities: Vec::new(),
@@ -8835,6 +9522,73 @@ impl Server {
         let acc_snapshot = self.economy.ensure_account(&cta_str).clone();
         self.economy_bridge.register_player(player_id, acc_snapshot);
         self.sync_player_economy_bag(player_id, &cta_str, now);
+
+        // F06: register joining player in persistent block registry, send opaque roster + persisted blocks.
+        if self
+            .player_blocks
+            .on_player_joined(player_id, identity_id.clone(), &nickname)
+            .is_ok()
+        {
+            let roster_chunks = self.player_blocks.build_welcome_roster_chunks();
+            let sync_chunks = self
+                .player_blocks
+                .build_merge_sync_chunks_for_identity(&identity_id);
+            for chunk in roster_chunks {
+                let _ = self.queue_client_reliable(
+                    player_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(player_id),
+                        name: americasm_proto::EVENT_PLAYER_BLOCK_ROSTER.to_owned(),
+                        payload: chunk,
+                    },
+                    now,
+                );
+            }
+            for chunk in sync_chunks {
+                let _ = self.queue_client_reliable(
+                    player_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(player_id),
+                        name: americasm_proto::EVENT_PLAYER_BLOCK_SYNC.to_owned(),
+                        payload: chunk,
+                    },
+                    now,
+                );
+            }
+            if let Some(peer_roster) = self.player_blocks.build_peer_roster_payload(player_id) {
+                self.broadcast_reliable(
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Broadcast,
+                        name: americasm_proto::EVENT_PLAYER_BLOCK_ROSTER.to_owned(),
+                        payload: peer_roster,
+                    },
+                    Some(player_id),
+                    now,
+                );
+            }
+        }
+        // F09/F10: register initial bucket incarnation (F11 late-join waits for EVENT_LMP3_HELLO!).
+        let _ = self.instance_env.sync_player_join(player_id, initial_bucket);
+        let _ = self.instance_state.on_player_join(
+            player_id,
+            initial_bucket,
+            Lmp3Capabilities::NONE,
+            &mut self.scratch_var_snapshots,
+        );
+        // F08: evaluate pre-spawn rules gate and send prompt if acceptance is required.
+        let rules_decision = self
+            .server_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_player_authenticated(player_id, &identity_id, BanList::now_unix_secs());
+        if let crate::server_rules::JoinGateOutcome::RequireAcceptance(prompt) = rules_decision {
+            self.send_rules_prompt(player_id, &prompt, now);
+        }
 
         // FiveM-style `playerJoining`: refresh the script snapshot first so GetPlayers,
         // GetPlayerIdentifier and friends already see the new player inside the handlers.
@@ -9028,6 +9782,12 @@ impl Server {
         pkt_seq: u32,
         now: Instant,
     ) {
+        if self.is_blocked_by_rules_gate(
+            client_id,
+            crate::server_rules::GameplayAction::MovementUpdate,
+        ) {
+            return;
+        }
         // Also with the anticheat off: NaN/inf must never reach grids, history or peers.
         if !player_state_finite(&state) {
             return;
@@ -9748,6 +10508,12 @@ impl Server {
         pkt_seq: u32,
         now: Instant,
     ) {
+        if self.is_blocked_by_rules_gate(
+            client_id,
+            crate::server_rules::GameplayAction::VehicleAction,
+        ) {
+            return;
+        }
         // Non-finite values are dropped even with the anticheat off: they must never reach the
         // entity tables, interest buckets or peers.
         if !vehicle_state_finite(&state) {
@@ -10181,6 +10947,10 @@ impl Server {
     }
 
     fn handle_voice_frame(&mut self, client_id: PlayerId, mut frame: VoiceFrame, now: Instant) {
+        if self.is_blocked_by_rules_gate(client_id, crate::server_rules::GameplayAction::VoiceFrame)
+        {
+            return;
+        }
         frame.speaker_id = client_id;
         let (speaker_pos, speaker_bucket) = match self.clients.get(&client_id) {
             Some(c) => (c.has_state.then_some(c.latest_state.pos), c.routing_bucket),
@@ -10196,13 +10966,14 @@ impl Server {
             ));
         }
 
-        if let Err(reason) = self.voice_router.route_recipients_in_bucket_into(
+        if let Err(reason) = self.voice_router.route_recipients_in_bucket_filtered_into(
             client_id,
             speaker_pos,
             speaker_bucket,
             &frame,
             &self.scratch_voice_listeners,
             now,
+            Some(&self.player_blocks),
             &mut self.scratch_voice_recipients,
         ) {
             tracing::debug!(%client_id, ?reason, "dropped VoiceFrame");
@@ -10310,6 +11081,12 @@ impl Server {
                 );
             }
             ReliableMsg::Chat { message, .. } => {
+                if self.is_blocked_by_rules_gate(
+                    client_id,
+                    crate::server_rules::GameplayAction::ChatMessage,
+                ) {
+                    return;
+                }
                 let policy = self.config.rate_limit;
                 let (action, nickname, identity) = match self.clients.get_mut(&client_id) {
                     Some(c) => (
@@ -10372,15 +11149,23 @@ impl Server {
                     }
                 }
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
-                self.broadcast_reliable(
-                    ReliableMsg::Chat {
-                        sender_id: client_id,
-                        sender_name,
-                        message,
-                    },
-                    None,
-                    now,
+                let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
+                self.player_blocks.filter_text_recipients(
+                    americasm_proto::MessageOrigin::Player(client_id),
+                    &mut recipients,
                 );
+                for dest_id in recipients {
+                    let _ = self.queue_client_reliable(
+                        dest_id,
+                        ReliableLane::Events,
+                        ReliableMsg::Chat {
+                            sender_id: client_id,
+                            sender_name: sender_name.clone(),
+                            message: message.clone(),
+                        },
+                        now,
+                    );
+                }
             }
             ReliableMsg::NetEvent {
                 target,
@@ -10413,6 +11198,12 @@ impl Server {
                 self.handle_net_event(client_id, target, name, payload, now);
             }
             ReliableMsg::StateBagDelta(delta) => {
+                if self.is_blocked_by_rules_gate(
+                    client_id,
+                    crate::server_rules::GameplayAction::StateBagWrite,
+                ) {
+                    return;
+                }
                 let policy = self.config.rate_limit;
                 let action = match self.clients.get_mut(&client_id) {
                     Some(c) => c.guard.allow_event(&policy, now),
@@ -10426,6 +11217,12 @@ impl Server {
                 self.handle_state_bag_write(client_id, delta, now);
             }
             ReliableMsg::WeaponFire(mut ev) => {
+                if self.is_blocked_by_rules_gate(
+                    client_id,
+                    crate::server_rules::GameplayAction::WeaponFire,
+                ) {
+                    return;
+                }
                 let policy = self.config.rate_limit;
                 let (action, shooter_rtt_ms, shooter_pos, identity_id, shooter_bucket) =
                     match self.clients.get_mut(&client_id) {
@@ -11038,6 +11835,24 @@ impl Server {
                         client.ped_model = app.ped_model;
                         client.latest_state.ped_model = app.ped_model;
                     }
+                    // M2-F06-05: propagate mid-session character name lock into F06 block roster.
+                    if let Some(new_name) =
+                        chat_character_name(&app.first_name, &app.last_name)
+                        && self.player_blocks.on_player_renamed(client_id, &new_name).is_some()
+                        && let Some(peer_roster) =
+                            self.player_blocks.build_peer_roster_payload(client_id)
+                    {
+                        self.broadcast_reliable(
+                            ReliableMsg::NetEvent {
+                                sender_id: PlayerId::SERVER,
+                                target: EventTarget::Broadcast,
+                                name: americasm_proto::EVENT_PLAYER_BLOCK_ROSTER.to_owned(),
+                                payload: peer_roster,
+                            },
+                            None,
+                            now,
+                        );
+                    }
                     let bag_delta = self.state_bags.apply_authoritative(
                         BagTarget::Player(client_id),
                         CHARACTER_BAG_KEY,
@@ -11278,12 +12093,23 @@ impl Server {
     ) {
         // Encrypted post-handshake LMP3 capability negotiation (100% V2 <-> V3 cross-compatible).
         if target == EventTarget::Server && name == EVENT_LMP3_HELLO {
+            // M2-LMP3-01: strictly single-shot per session (prevents rate-limiter resets & snapshot floods).
+            if !self.lmp3_hello_guard.try_accept_once(sender_id)
+                || self
+                    .clients
+                    .get(&sender_id)
+                    .is_some_and(|c| c.lmp3_hello_received)
+            {
+                return;
+            }
             let client_caps = parse_lmp3_caps_payload(&payload).unwrap_or(Lmp3Capabilities::NONE);
-            // Only capabilities this build acts on: an advertised but unimplemented bit (zstd
-            // frames, quantized quaternions, ownership epochs, voice DSP) would let a peer
-            // assume a wire path that does not exist.
             let negotiation = negotiate_capabilities(client_caps, Lmp3Capabilities::IMPLEMENTED);
+            let current_bucket = self
+                .clients
+                .get(&sender_id)
+                .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
             if let Some(client) = self.clients.get_mut(&sender_id) {
+                client.lmp3_hello_received = true;
                 client.negotiated_lmp3_caps = negotiation.active_caps;
             }
             let ack_payload = encode_lmp3_caps_payload(negotiation.active_caps);
@@ -11298,6 +12124,35 @@ impl Server {
                 },
                 now,
             );
+            // F09 single-shot fenced environment upgrade:
+            if let Some(env_frame) =
+                self.instance_env
+                    .on_lmp3_hello(sender_id, current_bucket, negotiation.active_caps)
+            {
+                self.send_player_instance_env(sender_id, &env_frame, now);
+            }
+            // F10 single-shot instance-variable snapshot (preserves TokenRateLimiter):
+            if self
+                .instance_state
+                .on_lmp3_hello(
+                    sender_id,
+                    current_bucket,
+                    negotiation.active_caps,
+                    &mut self.scratch_var_snapshots,
+                )
+                .is_some()
+            {
+                self.send_queued_instance_var_snapshots(sender_id, now);
+            }
+            // M2-F11-01: F11 late-join presentation catch-up AFTER LMP3 negotiation (NEVER at Welcome!).
+            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            let pres_deliveries = self.presentation_scheduler.on_lmp3_hello(
+                sender_id,
+                current_bucket,
+                negotiation.active_caps,
+                now_ms,
+            );
+            self.dispatch_presentation_deliveries(&pres_deliveries, now);
             tracing::debug!(
                 %sender_id,
                 version = negotiation.negotiated_version,
@@ -11305,6 +12160,140 @@ impl Server {
                 legacy_fallback = negotiation.legacy_lmp2_fallback,
                 "negotiated post-handshake LMP3 capabilities"
             );
+            return;
+        }
+
+        // F08 Interactive Server Rules pre-spawn gate events (always allowed while gated!).
+        if target == EventTarget::Server && name == crate::server_rules::EVENT_RULES_FETCH {
+            let prompt = self
+                .server_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_rules_fetch(sender_id, BanList::now_unix_secs());
+            if let Some(prompt) = prompt {
+                self.send_rules_prompt(sender_id, &prompt, now);
+            }
+            return;
+        }
+        if target == EventTarget::Server && name == crate::server_rules::EVENT_RULES_ACCEPT {
+            if let Some((claimed_version, claimed_hash)) = parse_rules_accept_payload(&payload) {
+                let outcome = self
+                    .server_rules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .submit_acceptance(
+                        sender_id,
+                        claimed_version,
+                        &claimed_hash,
+                        BanList::now_unix_secs(),
+                    );
+                match outcome {
+                    Ok(crate::server_rules::AcceptanceOutcome::AcceptedAndUnlocked { .. })
+                    | Ok(crate::server_rules::AcceptanceOutcome::NotGated { .. }) => {
+                        if let Ok(p) = encode_script_args(&[ScriptValue::Str("accepted".to_owned())])
+                        {
+                            let _ = self.queue_client_reliable(
+                                sender_id,
+                                ReliableLane::Events,
+                                ReliableMsg::NetEvent {
+                                    sender_id: PlayerId::SERVER,
+                                    target: EventTarget::Player(sender_id),
+                                    name: crate::server_rules::EVENT_RULES_STATE.to_owned(),
+                                    payload: p,
+                                },
+                                now,
+                            );
+                        }
+                    }
+                    Ok(crate::server_rules::AcceptanceOutcome::StaleVersion {
+                        refreshed_prompt,
+                        ..
+                    }) => {
+                        self.send_rules_prompt(sender_id, &refreshed_prompt, now);
+                    }
+                    Ok(crate::server_rules::AcceptanceOutcome::UnknownSession) | Err(_) => {}
+                }
+            }
+            return;
+        }
+        if target == EventTarget::Server && name == crate::server_rules::EVENT_RULES_DECLINE {
+            let outcome = self
+                .server_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .submit_decline(sender_id, None, BanList::now_unix_secs());
+            if let crate::server_rules::DeclineOutcome::Disconnect { reason, .. } = outcome {
+                let _ = self.kick_by(sender_id, &reason, "rules-gate");
+            }
+            return;
+        }
+
+        // F06 Persistent Player Blocking C2S update & sync frames.
+        if target == EventTarget::Server && name == americasm_proto::EVENT_PLAYER_BLOCK_UPDATE {
+            let now_unix = BanList::now_unix_secs();
+            if self
+                .player_blocks
+                .apply_client_update_payload(sender_id, &payload, now_unix)
+                .is_ok()
+                && let Some(db) = &self.db
+                && let Some(blocker_id) = self.player_blocks.identity_for_player(sender_id).cloned()
+            {
+                let records = self.player_blocks.blocks_for_identity(&blocker_id);
+                db.enqueue_replace_player_blocks(blocker_id, records);
+            }
+            return;
+        }
+        if target == EventTarget::Server && name == americasm_proto::EVENT_PLAYER_BLOCK_SYNC {
+            let now_unix = BanList::now_unix_secs();
+            if self
+                .player_blocks
+                .apply_client_sync_payload(sender_id, &payload, now_unix)
+                .is_ok()
+                && let Some(db) = &self.db
+                && let Some(blocker_id) = self.player_blocks.identity_for_player(sender_id).cloned()
+            {
+                let records = self.player_blocks.blocks_for_identity(&blocker_id);
+                db.enqueue_replace_player_blocks(blocker_id, records);
+            }
+            return;
+        }
+
+        // F10 Instance Variable client-write request (generation/epoch fenced & rate-limited).
+        if target == EventTarget::Server
+            && name == americasm_proto::instance_state::EVENT_INSTANCE_VAR_WRITE
+        {
+            if let Some(req) =
+                americasm_proto::instance_state::InstanceVarWriteRequest::decode(&payload)
+            {
+                let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+                if let Ok(Some(entry)) =
+                    self.instance_state
+                        .handle_client_write(sender_id, &req, now_ms)
+                {
+                    let val = if matches!(entry.value, BagValue::Null) {
+                        None
+                    } else {
+                        Some(entry.value)
+                    };
+                    self.resource_mgr
+                        .sync_instance_var(req.routing_bucket, &entry.key, val);
+                    self.flush_instance_var_deltas(now);
+                }
+            }
+            return;
+        }
+
+        // F08 Pre-Spawn Gate: block gameplay NetEvents / RPCs until rules are accepted.
+        if name != EVENT_COMPAT_BUILD
+            && self.is_blocked_by_rules_gate(
+                sender_id,
+                if name == americasm_scripting::EVENT_RPC_REQUEST {
+                    crate::server_rules::GameplayAction::RpcCall
+                } else {
+                    crate::server_rules::GameplayAction::ScriptNetEvent
+                },
+            )
+        {
             return;
         }
 
@@ -12418,6 +13407,42 @@ impl Server {
         self.sync_script_snapshot();
         if let Err(err) = self.resource_mgr.tick_fixed(self.config.tick_rate_hz) {
             tracing::debug!(%err, "Lua resource tick isolated error");
+        }
+        // F13: step restart-safe persistent task scheduler off-lock (supports re-entrant ack/schedule).
+        if let Some(ref task_svc) = self.persistent_tasks {
+            let now_utc_ms = americasm_scripting::current_utc_ms();
+            for r in task_svc.step_with_resource_manager(&mut self.resource_mgr, now_utc_ms) {
+                if !r.succeeded {
+                    tracing::warn!(
+                        job = %r.key,
+                        attempt = r.attempt,
+                        idempotency_key = %r.idempotency_key,
+                        err = ?r.error,
+                        "F13 persistent task attempt failed"
+                    );
+                }
+            }
+        }
+        // F11: reap expired presentations and emit periodic clock-sync beacons.
+        {
+            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            self.scratch_presentation_peers.clear();
+            for c in self.clients.values() {
+                self.scratch_presentation_peers
+                    .push(crate::presentation_events::PresentationPeer {
+                        player_id: c.player_id,
+                        routing_bucket: c.routing_bucket,
+                        capabilities: c.negotiated_lmp3_caps,
+                    });
+            }
+            self.presentation_scheduler.tick(
+                now_ms,
+                &self.scratch_presentation_peers,
+                &mut self.scratch_presentation_deliveries,
+            );
+            let deliveries = std::mem::take(&mut self.scratch_presentation_deliveries);
+            self.dispatch_presentation_deliveries(&deliveries, now);
+            self.scratch_presentation_deliveries = deliveries;
         }
         self.flush_script_outputs(now);
         started.elapsed()
@@ -13673,6 +14698,31 @@ impl Server {
         self.park_owner_vehicle(client_id);
         self.lag_comp.remove_player(client_id);
         self.voice_router.remove_player(client_id);
+        self.lmp3_hello_guard.on_player_disconnected(client_id);
+        self.player_blocks.on_player_left(client_id);
+        self.server_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_player_disconnected(client_id);
+        let remaining_in_bucket = self
+            .clients
+            .values()
+            .filter(|c| c.routing_bucket == client.routing_bucket)
+            .count();
+        self.instance_env.on_player_disconnected(
+            client_id,
+            client.routing_bucket,
+            remaining_in_bucket,
+        );
+        if self.instance_state.on_player_disconnected(
+            client_id,
+            client.routing_bucket,
+            remaining_in_bucket,
+        ) {
+            self.resource_mgr
+                .clear_instance_vars_bucket(client.routing_bucket);
+        }
+        let _ = self.presentation_scheduler.on_player_disconnect(client_id);
         self.economy_bridge.unregister_player(client_id);
         if !self
             .clients
