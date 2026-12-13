@@ -1765,6 +1765,13 @@ struct DeferredDestroy {
 }
 
 impl DeferredDestroy {
+    fn live(self) -> bool {
+        match self.kind {
+            DeferredKind::Ped => is_valid_ped_entity(self.ptr, self.handle, self.vtable),
+            DeferredKind::Vehicle => is_valid_vehicle_entity(self.ptr, self.handle, self.vtable),
+        }
+    }
+
     fn may_delete(self, valid: bool, local_vehicle: Option<usize>) -> bool {
         // The player can enter the car again while the old seat job drains.
         valid && (self.kind != DeferredKind::Vehicle || local_vehicle != Some(self.ptr))
@@ -1780,6 +1787,9 @@ struct SeatChangeFence {
     /// Cars whose local seat sample predates a warp in this script frame.
     local_warps: Vec<(usize, Instant)>,
     parked: Vec<DeferredDestroy>,
+    /// Preserve related addresses across timer expiry for a two-sided
+    /// vacancy check. Only validated entity bindings can be read.
+    retiring_pairs: Vec<(usize, usize)>,
 }
 
 impl SeatChangeFence {
@@ -1799,7 +1809,19 @@ impl SeatChangeFence {
 
     /// Ends the fences that have had both their frames and their time.
     fn expire(&mut self, tick: u64, now: Instant) {
-        self.fences.retain(|&(_, _, t, at)| tick < t || now < at);
+        self.retiring_pairs
+            .retain(|&(ped, car)| self.parked.iter().any(|d| d.ptr == ped || d.ptr == car));
+        self.fences.retain(|&(ped, car, t, at)| {
+            if tick < t || now < at {
+                return true;
+            }
+            if self.parked.iter().any(|d| d.ptr == ped || d.ptr == car)
+                && !self.retiring_pairs.contains(&(ped, car))
+            {
+                self.retiring_pairs.push((ped, car));
+            }
+            false
+        });
         self.local_warps.retain(|&(_, frame)| frame == now);
     }
 
@@ -1844,6 +1866,7 @@ impl SeatChangeFence {
         self.fences.clear();
         self.local_warps.clear();
         self.parked.clear();
+        self.retiring_pairs.clear();
     }
 }
 
@@ -4547,6 +4570,72 @@ impl StandaloneWorldSync {
         outcome
     }
 
+    /// Resolve a paired object from a retained binding, never an address alone.
+    fn seat_partner(
+        &self,
+        releasing: &[DeferredDestroy],
+        kind: DeferredKind,
+        ptr: usize,
+    ) -> Option<DeferredDestroy> {
+        releasing
+            .iter()
+            .chain(&self.seat_fence.parked)
+            .find(|other| other.kind == kind && other.ptr == ptr && other.live())
+            .copied()
+            .or_else(|| {
+                let (handle, vtable) = match kind {
+                    DeferredKind::Vehicle => {
+                        let rv = self.vehicles.values().find(|rv| rv.veh_ptr == ptr)?;
+                        (rv.handle, rv.vtable)
+                    }
+                    DeferredKind::Ped => {
+                        let av = self.avatars.values().find(|av| av.ped_ptr == ptr)?;
+                        (av.handle, av.vtable)
+                    }
+                };
+                let other = DeferredDestroy {
+                    kind,
+                    ptr,
+                    handle,
+                    vtable,
+                };
+                other.live().then_some(other)
+            })
+    }
+
+    /// The two engine tables can change a frame apart. A live partner
+    /// still referencing this body vetoes a deletion from either side.
+    unsafe fn partners_released(
+        &self,
+        d: DeferredDestroy,
+        releasing: &[DeferredDestroy],
+        base: usize,
+        ext: &ResolvedExtendedSync,
+        cv: &ResolvedCombatVehicleSync,
+    ) -> bool {
+        self.seat_fence
+            .retiring_pairs
+            .iter()
+            .all(|&(ped, car)| match d.kind {
+                DeferredKind::Ped if d.ptr == ped => {
+                    self.seat_partner(releasing, DeferredKind::Vehicle, car)
+                        .is_none_or(|v| {
+                            // SAFETY: the live car binding passed the handle and vtable check.
+                            unsafe { read_vehicle_seat_occupants(base, cv, v.ptr) }
+                                .is_some_and(|seats| seat_of_handle(&seats, d.handle).is_none())
+                        })
+                }
+                DeferredKind::Vehicle if d.ptr == car => self
+                    .seat_partner(releasing, DeferredKind::Ped, ped)
+                    .is_none_or(|p| match read_ped_seat_state(base, ext, p.ptr, p.handle) {
+                        PedSeatState::OnFoot => true,
+                        PedSeatState::InVehicle { veh, .. } => veh != car,
+                        PedSeatState::Unknown => false,
+                    }),
+                _ => true,
+            })
+    }
+
     unsafe fn flush_seat_fence(
         &mut self,
         base: usize,
@@ -4560,25 +4649,28 @@ impl StandaloneWorldSync {
         if self.seat_fence.is_idle() {
             return;
         }
-        for d in self.seat_fence.take_released() {
-            let alive = match d.kind {
-                DeferredKind::Ped => is_valid_ped_entity(d.ptr, d.handle, d.vtable),
-                DeferredKind::Vehicle => is_valid_vehicle_entity(d.ptr, d.handle, d.vtable),
-            };
-            // The fence protects a queued job's lifetime. Its expiry does not
-            // prove that the job succeeded, or that nobody got in meanwhile.
-            // If we lose confirmation, leave the entity to the engine instead
-            // of freeing an occupied seat or blocking the next session.
-            let released = d.may_delete(alive, local_veh_ptr)
-                && match d.kind {
-                    DeferredKind::Ped => {
-                        read_ped_seat_state(base, ext, d.ptr, d.handle) == PedSeatState::OnFoot
+        let releasing = self.seat_fence.take_released();
+        // Inspect both sides before running either destructor. A destructor
+        // can invalidate the paired component, even within this script tick.
+        let ready: Vec<_> = releasing
+            .iter()
+            .map(|&d| {
+                d.may_delete(d.live(), local_veh_ptr)
+                    && match d.kind {
+                        DeferredKind::Ped => {
+                            read_ped_seat_state(base, ext, d.ptr, d.handle) == PedSeatState::OnFoot
+                        }
+                        DeferredKind::Vehicle => {
+                            unsafe { read_vehicle_seat_occupants(base, cv, d.ptr) }
+                                .is_some_and(|seats| seats_all_empty(&seats))
+                        }
                     }
-                    DeferredKind::Vehicle => {
-                        unsafe { read_vehicle_seat_occupants(base, cv, d.ptr) }
-                            .is_some_and(|seats| seats_all_empty(&seats))
-                    }
-                };
+                    && unsafe { self.partners_released(d, &releasing, base, ext, cv) }
+            })
+            .collect();
+        for (d, allowed) in releasing.into_iter().zip(ready) {
+            let alive = d.live();
+            let released = allowed && alive;
             if released {
                 match d.kind {
                     DeferredKind::Ped => unsafe { engine_destroy_ped(base, ws, d.ptr) },
@@ -14684,7 +14776,15 @@ mod layout_tests {
 
     #[test]
     fn deferred_rider_needs_a_confirmed_exit_before_destroy() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+        static SEATS: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static CARS_DELETED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn get_seats(_handle: u32) -> *const u8 {
+            SEATS.load(Ordering::Relaxed)
+        }
+        unsafe extern "C" fn delete_car(_ptr: *mut u8, _flag: u8) {
+            CARS_DELETED.fetch_add(1, Ordering::Relaxed);
+        }
         static DELETED: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn delete(_ptr: *mut u8) {
             DELETED.fetch_add(1, Ordering::Relaxed);
@@ -14697,16 +14797,29 @@ mod layout_tests {
         pools[PED_COMP_VEHICLE_SLOT * 2 + 1] = component.len();
         let globals = [STRIDE, map.as_ptr() as usize, pools.as_ptr() as usize];
         let ptr = globals.as_ptr() as usize;
-        let base = ptr.min(delete as *const () as usize);
+        let base = ptr
+            .min(delete as *const () as usize)
+            .min(get_seats as *const () as usize)
+            .min(delete_car as *const () as usize);
+        let cv = ResolvedCombatVehicleSync {
+            veh_comp_seats_get: Some(get_seats as *const () as usize - base),
+            ..Default::default()
+        };
+        let slots = &mut AlignedSeatFixture(
+            [HANDLE_INDEX_MASK; VEH_SEAT_OCCUPANTS_OFF / 4 + VEH_SEAT_COUNT],
+        )
+        .0;
+        SEATS.store(slots.as_mut_ptr().cast(), Ordering::Relaxed);
         let ext = ResolvedExtendedSync {
             ped_comp_stride: Some(ptr - base),
             ped_comp_map: Some(ptr - base + size_of::<usize>()),
             ped_comp_pools: Some(ptr - base + size_of::<usize>() * 2),
             ..Default::default()
         };
-        // SAFETY: all fields are usize RVAs. The only used RVA names the stub.
+        // SAFETY: all fields are usize RVAs. Both used RVAs name counting stubs.
         let mut ws: ResolvedWorldSync = unsafe { std::mem::zeroed() };
         ws.ped_destroy_wrapper = delete as *const () as usize - base;
+        ws.veh_destroy = delete_car as *const () as usize - base;
         let ped = &mut AlignedSeatFixture([0u8; 256]).0;
         let d = DeferredDestroy {
             kind: DeferredKind::Ped,
@@ -14719,10 +14832,20 @@ mod layout_tests {
         ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&d.handle.to_ne_bytes());
         assert!(is_valid_ped_entity(d.ptr, d.handle, d.vtable));
         component[8..16].copy_from_slice(&d.ptr.to_ne_bytes());
-        let car = 0x200000usize;
+        let car_body = &mut AlignedSeatFixture([0u8; 256]).0;
+        let car = car_body.as_ptr() as usize;
         component[PED_VEHICLE_PTR_OFF..PED_VEHICLE_PTR_OFF + 8].copy_from_slice(&car.to_ne_bytes());
         let now = Instant::now();
-        for (index, flags, expected) in [(0xffff, 0, 0), (0, PED_IN_VEHICLE_BIT, 0), (0, 0, 1)] {
+        for (index, flags, occupant, expected, cars) in [
+            (0xffff, 0, None, 0, 0),
+            (0, PED_IN_VEHICLE_BIT, None, 0, 0),
+            (0, 0, None, 1, 0),
+            // Two asymmetric, stale samples of the same rider and car.
+            (0, PED_IN_VEHICLE_BIT, Some(HANDLE_INDEX_MASK), 0, 0),
+            (0, 0, Some(seat_entry_of_handle(d.handle)), 0, 0),
+            (0, 0, Some(HANDLE_INDEX_MASK), 1, 1),
+            (0, 0, Some(seat_entry_of_handle(d.handle + 1)), 1, 0),
+        ] {
             map[PED_COMP_VEHICLE_SLOT] = index;
             component[PED_VEHICLE_FLAGS_OFF] = flags;
             let state = read_ped_seat_state(base, &ext, d.ptr, d.handle);
@@ -14734,24 +14857,31 @@ mod layout_tests {
             let mut world = StandaloneWorldSync::new();
             world.seat_fence.record(d.ptr, car, 0, now);
             assert!(world.seat_fence.park_if_held(d));
+            if let Some(entry) = occupant {
+                let id = NetEntityId(9);
+                bind_test_vehicle(&mut world, id, car_body, 0x0044_002c);
+                let vehicle = world.vehicles.remove(&id).unwrap();
+                // SAFETY: local test car and counting stub only.
+                unsafe { world.destroy_vehicle_fenced(base, &ws, &vehicle) };
+                slots[VEH_SEAT_OCCUPANTS_OFF / 4 + 1] = entry;
+            }
             world.tick_counter = SEAT_CHANGE_FENCE_TICKS;
             // SAFETY: live test pools and a counting stub, no game.
-            unsafe {
-                world.flush_seat_fence(
-                    base,
-                    &ws,
-                    &ext,
-                    &ResolvedCombatVehicleSync::default(),
-                    None,
-                    now + SEAT_CHANGE_FENCE,
-                )
-            };
-            assert_eq!(DELETED.load(Ordering::Relaxed), expected);
+            unsafe { world.flush_seat_fence(base, &ws, &ext, &cv, None, now + SEAT_CHANGE_FENCE) };
+            assert_eq!(
+                (
+                    DELETED.swap(0, Ordering::Relaxed),
+                    CARS_DELETED.swap(0, Ordering::Relaxed)
+                ),
+                (expected, cars),
+                "flags={flags} seat={occupant:?}"
+            );
             assert!(
                 world.seat_fence.is_idle(),
                 "must not block the next session"
             );
         }
+        SEATS.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
 
     #[test]
