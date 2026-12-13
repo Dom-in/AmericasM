@@ -451,6 +451,11 @@ fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// Returns whether a top-level JSON object property `key` is present (regardless of value type).
+pub(crate) fn has_json_field(json: &str, key: &str) -> bool {
+    find_json_field_value(json, key).is_some()
+}
+
 /// Extracts a JSON string property value from a top-level JSON object.
 pub fn parse_json_str(json: &str, key: &str) -> Option<String> {
     let val = find_json_field_value(json, key)?;

@@ -4012,7 +4012,10 @@ fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
 }
 
 fn parse_world_policy_patch(json: &str) -> Result<WorldPolicyPatch, &'static str> {
-    let weather = if let Some(raw) = parse_json_str(json, "weather") {
+    let weather = if find_json_field_value(json, "weather").is_some() {
+        let Some(raw) = parse_json_str(json, "weather") else {
+            return Err("invalid weather value");
+        };
         let upper = raw.trim().to_ascii_uppercase();
         if !VALID_WORLD_WEATHERS.contains(&upper.as_str()) {
             return Err("invalid weather value");
@@ -4021,23 +4024,71 @@ fn parse_world_policy_patch(json: &str) -> Result<WorldPolicyPatch, &'static str
     } else {
         None
     };
-    let traffic_density = parse_json_u16(json, "traffic_density").map(|v| v.min(100) as u8);
-    let ped_density = parse_json_u16(json, "ped_density").map(|v| v.min(100) as u8);
-    let clock_hour = parse_json_u16(json, "clock_hour")
-        .or_else(|| parse_json_u16(json, "hour"))
-        .map(|h| (h % 24) as u8);
-    let clock_minute = parse_json_u16(json, "clock_minute")
-        .or_else(|| parse_json_u16(json, "minute"))
-        .map(|m| (m % 60) as u8);
+
+    let traffic_density = if find_json_field_value(json, "traffic_density").is_some() {
+        let Some(v) = parse_json_u16(json, "traffic_density").filter(|&v| v <= 100) else {
+            return Err("invalid traffic_density (expected 0..=100)");
+        };
+        Some(v as u8)
+    } else {
+        None
+    };
+
+    let ped_density = if find_json_field_value(json, "ped_density").is_some() {
+        let Some(v) = parse_json_u16(json, "ped_density").filter(|&v| v <= 100) else {
+            return Err("invalid ped_density (expected 0..=100)");
+        };
+        Some(v as u8)
+    } else {
+        None
+    };
+
+    let clock_hour = if find_json_field_value(json, "clock_hour").is_some()
+        || find_json_field_value(json, "hour").is_some()
+    {
+        let Some(h) = parse_json_u16(json, "clock_hour")
+            .or_else(|| parse_json_u16(json, "hour"))
+            .filter(|&h| h <= 23)
+        else {
+            return Err("invalid clock_hour (expected 0..=23)");
+        };
+        Some(h as u8)
+    } else {
+        None
+    };
+
+    let clock_minute = if find_json_field_value(json, "clock_minute").is_some()
+        || find_json_field_value(json, "minute").is_some()
+    {
+        let Some(m) = parse_json_u16(json, "clock_minute")
+            .or_else(|| parse_json_u16(json, "minute"))
+            .filter(|&m| m <= 59)
+        else {
+            return Err("invalid clock_minute (expected 0..=59)");
+        };
+        Some(m as u8)
+    } else {
+        None
+    };
+
+    let parse_opt_bool = |key: &str| -> Result<Option<bool>, &'static str> {
+        if find_json_field_value(json, key).is_some() {
+            parse_json_bool(json, key)
+                .map(Some)
+                .ok_or("invalid boolean world-policy field")
+        } else {
+            Ok(None)
+        }
+    };
 
     Ok(WorldPolicyPatch {
         traffic_density,
         ped_density,
-        enable_police: parse_json_bool(json, "enable_police"),
-        purge_story: parse_json_bool(json, "purge_story"),
-        disable_sp_economy: parse_json_bool(json, "disable_sp_economy"),
-        pvp_friendly_fire: parse_json_bool(json, "pvp_friendly_fire"),
-        clock_frozen: parse_json_bool(json, "clock_frozen"),
+        enable_police: parse_opt_bool("enable_police")?,
+        purge_story: parse_opt_bool("purge_story")?,
+        disable_sp_economy: parse_opt_bool("disable_sp_economy")?,
+        pvp_friendly_fire: parse_opt_bool("pvp_friendly_fire")?,
+        clock_frozen: parse_opt_bool("clock_frozen")?,
         clock_hour,
         clock_minute,
         weather,
@@ -5299,5 +5350,39 @@ mod tests {
         assert!(!srv.is_auth_locked_out(fresh, t2));
         assert!(srv.allow_ip(fresh, t2));
         assert!(!srv.record_auth_failure(fresh, t2));
+    }
+
+    #[test]
+    fn o02_world_policy_patch_rejects_malformed_or_out_of_range_fields_atomically() {
+        // Out-of-range or wrong-type fields must be rejected instead of silently ignored/clamped.
+        for bad in [
+            r#"{"traffic_density":50,"weather":"METEOR_SHOWER"}"#,
+            r#"{"traffic_density":50,"weather":123}"#,
+            r#"{"traffic_density":150,"hour":12}"#,
+            r#"{"ped_density":101}"#,
+            r#"{"hour":24}"#,
+            r#"{"clock_hour":99}"#,
+            r#"{"minute":60}"#,
+            r#"{"clock_minute":"thirty"}"#,
+            r#"{"pvp_friendly_fire":"yes"}"#,
+            r#"{"clock_frozen":1}"#,
+        ] {
+            assert!(
+                parse_world_policy_patch(bad).is_err(),
+                "must reject malformed/out-of-range world policy patch: {bad}"
+            );
+        }
+
+        let valid = parse_world_policy_patch(
+            r#"{"traffic_density":100,"ped_density":0,"pvp_friendly_fire":false,"clock_frozen":true,"hour":23,"minute":59,"weather":"clear"}"#,
+        )
+        .expect("valid boundary patch must succeed");
+        assert_eq!(valid.traffic_density, Some(100));
+        assert_eq!(valid.ped_density, Some(0));
+        assert_eq!(valid.pvp_friendly_fire, Some(false));
+        assert_eq!(valid.clock_frozen, Some(true));
+        assert_eq!(valid.clock_hour, Some(23));
+        assert_eq!(valid.clock_minute, Some(59));
+        assert_eq!(valid.weather.as_deref(), Some("CLEAR"));
     }
 }

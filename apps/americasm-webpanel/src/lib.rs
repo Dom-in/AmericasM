@@ -33,7 +33,7 @@ use crate::auth::{
 };
 use crate::http::{
     build_binary_http_response, build_http_response, build_json_response,
-    build_json_response_with_headers, escape_json_str, is_valid_resource_name,
+    build_json_response_with_headers, escape_json_str, has_json_field, is_valid_resource_name,
     parse_content_length, parse_json_bool, parse_json_str, parse_json_u16, upstream_http_request,
     upstream_http_request_with_headers, upstream_http_request_with_headers_and_timeout,
     upstream_http_request_with_timeout,
@@ -207,6 +207,74 @@ impl WorldControlState {
             self.hour,
             self.minute,
             escape_json_str(&self.weather),
+        )
+    }
+
+    fn reconcile_from_json(&mut self, body: &str) {
+        if let Some(v) = parse_json_u16(body, "traffic_density").filter(|&v| v <= 100) {
+            self.traffic_density = v as u8;
+        }
+        if let Some(v) = parse_json_u16(body, "ped_density").filter(|&v| v <= 100) {
+            self.ped_density = v as u8;
+        }
+        if let Some(v) = parse_json_bool(body, "pvp_friendly_fire") {
+            self.pvp_friendly_fire = v;
+        }
+        if let Some(v) = parse_json_bool(body, "clock_frozen") {
+            self.clock_frozen = v;
+        }
+        if let Some(h) = parse_json_u16(body, "clock_hour")
+            .or_else(|| parse_json_u16(body, "hour"))
+            .filter(|&h| h <= 23)
+        {
+            self.hour = h as u8;
+        }
+        if let Some(m) = parse_json_u16(body, "clock_minute")
+            .or_else(|| parse_json_u16(body, "minute"))
+            .filter(|&m| m <= 59)
+        {
+            self.minute = m as u8;
+        }
+        if let Some(w) = parse_json_str(body, "weather") {
+            let upper = w.trim().to_ascii_uppercase();
+            if is_valid_weather(&upper) {
+                self.weather = upper;
+            }
+        }
+    }
+
+    fn to_json_with_sync(
+        &self,
+        synced: bool,
+        upstream_supported: bool,
+        partial: bool,
+        unsupported_fields: &[&str],
+        warning: Option<&str>,
+    ) -> String {
+        let unsupported_json: String = unsupported_fields
+            .iter()
+            .map(|f| format!(r#""{}""#, escape_json_str(f)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let warning_field = match warning {
+            Some(msg) => format!(r#","warning":"{}""#, escape_json_str(msg)),
+            None => String::new(),
+        };
+        format!(
+            r#"{{"active_preset":"{}","traffic_density":{},"ped_density":{},"pvp_friendly_fire":{},"clock_frozen":{},"hour":{},"minute":{},"weather":"{}","synced":{},"upstream_supported":{},"partial":{},"unsupported_fields":[{}]{}}}"#,
+            escape_json_str(&self.active_preset),
+            self.traffic_density,
+            self.ped_density,
+            self.pvp_friendly_fire,
+            self.clock_frozen,
+            self.hour,
+            self.minute,
+            escape_json_str(&self.weather),
+            synced,
+            upstream_supported,
+            partial,
+            unsupported_json,
+            warning_field,
         )
     }
 }
@@ -1218,7 +1286,7 @@ impl WebPanelServer {
             }
             ("GET", "/api/whitelist") => self.proxy_admin_api("GET", "/v1/whitelist", None),
             ("POST", "/api/whitelist") => self.handle_whitelist_update(identity, body),
-            ("GET", "/api/world") => build_json_response(200, &self.world.to_json()),
+            ("GET", "/api/world") => self.handle_world_get(),
             ("POST", "/api/world") => self.handle_world_update(identity, body),
             ("POST", "/api/preset") => self.handle_preset_apply(identity, body),
             ("GET", "/api/schedule") => self.proxy_admin_api("GET", "/v1/schedule", None),
@@ -1479,109 +1547,293 @@ impl WebPanelServer {
         resp
     }
 
+    fn handle_world_get(&mut self) -> Vec<u8> {
+        match upstream_http_request(
+            &self.config.api_url,
+            DEFAULT_API_PORT,
+            "GET",
+            "/v1/world-policy",
+            Some(&self.config.api_token),
+            None,
+        ) {
+            Ok((200, resp_body)) => {
+                self.world.reconcile_from_json(&resp_body);
+                build_json_response(
+                    200,
+                    &self.world.to_json_with_sync(true, true, false, &[], None),
+                )
+            }
+            Ok((404 | 405 | 501, _)) => build_json_response(
+                200,
+                &self.world.to_json_with_sync(
+                    false,
+                    false,
+                    false,
+                    &[],
+                    Some("upstream server does not expose /v1/world-policy; showing cached panel state"),
+                ),
+            ),
+            Ok((status, resp_body)) => {
+                let safe_body = if resp_body.trim().is_empty() {
+                    r#"{"error":"upstream world-policy request failed"}"#.to_owned()
+                } else {
+                    resp_body
+                };
+                build_json_response(status, &safe_body)
+            }
+            Err(err) => build_json_response(
+                502,
+                &format!(
+                    r#"{{"ok":false,"synced":false,"offline":true,"error":"upstream admin API unreachable","detail":"{}"}}"#,
+                    escape_json_str(&err.to_string())
+                ),
+            ),
+        }
+    }
+
     fn handle_world_update(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
-        let mut changed = false;
-        if let Some(v) = parse_json_u16(body, "traffic_density") {
-            self.world.traffic_density = (v.min(100)) as u8;
-            changed = true;
-        }
-        if let Some(v) = parse_json_u16(body, "ped_density") {
-            self.world.ped_density = (v.min(100)) as u8;
-            changed = true;
-        }
-        if let Some(v) = parse_json_bool(body, "pvp_friendly_fire") {
-            self.world.pvp_friendly_fire = v;
-            changed = true;
-        }
-        if let Some(v) = parse_json_bool(body, "clock_frozen") {
-            self.world.clock_frozen = v;
-            changed = true;
-        }
+        // Validate every supplied field into a staged copy so a later validation error
+        // never retains partial mutations on `self.world`.
+        let mut next = self.world.clone();
+        let mut patch_fields: Vec<String> = Vec::new();
+        let mut unsupported_legacy: Vec<&'static str> = Vec::new();
         let mut time_changed = false;
-        if let Some(h) = parse_json_u16(body, "hour") {
-            self.world.hour = (h % 24) as u8;
-            changed = true;
-            time_changed = true;
-        }
-        if let Some(m) = parse_json_u16(body, "minute") {
-            self.world.minute = (m % 60) as u8;
-            changed = true;
-            time_changed = true;
-        }
         let mut weather_changed = false;
-        if let Some(w) = parse_json_str(body, "weather") {
+
+        if has_json_field(body, "traffic_density") {
+            let Some(v) = parse_json_u16(body, "traffic_density").filter(|&v| v <= 100) else {
+                return build_json_response(
+                    400,
+                    r#"{"error":"invalid traffic_density (expected 0..=100)"}"#,
+                );
+            };
+            next.traffic_density = v as u8;
+            patch_fields.push(format!(r#""traffic_density":{}"#, next.traffic_density));
+            unsupported_legacy.push("traffic_density");
+        }
+        if has_json_field(body, "ped_density") {
+            let Some(v) = parse_json_u16(body, "ped_density").filter(|&v| v <= 100) else {
+                return build_json_response(
+                    400,
+                    r#"{"error":"invalid ped_density (expected 0..=100)"}"#,
+                );
+            };
+            next.ped_density = v as u8;
+            patch_fields.push(format!(r#""ped_density":{}"#, next.ped_density));
+            unsupported_legacy.push("ped_density");
+        }
+        if has_json_field(body, "pvp_friendly_fire") {
+            let Some(v) = parse_json_bool(body, "pvp_friendly_fire") else {
+                return build_json_response(
+                    400,
+                    r#"{"error":"invalid pvp_friendly_fire (expected boolean)"}"#,
+                );
+            };
+            next.pvp_friendly_fire = v;
+            patch_fields.push(format!(r#""pvp_friendly_fire":{v}"#));
+            unsupported_legacy.push("pvp_friendly_fire");
+        }
+        if has_json_field(body, "clock_frozen") {
+            let Some(v) = parse_json_bool(body, "clock_frozen") else {
+                return build_json_response(
+                    400,
+                    r#"{"error":"invalid clock_frozen (expected boolean)"}"#,
+                );
+            };
+            next.clock_frozen = v;
+            patch_fields.push(format!(r#""clock_frozen":{v}"#));
+            unsupported_legacy.push("clock_frozen");
+        }
+        if has_json_field(body, "clock_hour") || has_json_field(body, "hour") {
+            let Some(h) = parse_json_u16(body, "clock_hour")
+                .or_else(|| parse_json_u16(body, "hour"))
+                .filter(|&h| h <= 23)
+            else {
+                return build_json_response(400, r#"{"error":"invalid hour (expected 0..=23)"}"#);
+            };
+            next.hour = h as u8;
+            patch_fields.push(format!(r#""clock_hour":{}"#, next.hour));
+            time_changed = true;
+        }
+        if has_json_field(body, "clock_minute") || has_json_field(body, "minute") {
+            let Some(m) = parse_json_u16(body, "clock_minute")
+                .or_else(|| parse_json_u16(body, "minute"))
+                .filter(|&m| m <= 59)
+            else {
+                return build_json_response(400, r#"{"error":"invalid minute (expected 0..=59)"}"#);
+            };
+            next.minute = m as u8;
+            patch_fields.push(format!(r#""clock_minute":{}"#, next.minute));
+            time_changed = true;
+        }
+        if has_json_field(body, "weather") {
+            let Some(w) = parse_json_str(body, "weather") else {
+                return build_json_response(400, r#"{"error":"invalid weather value"}"#);
+            };
             let upper = w.trim().to_ascii_uppercase();
             if is_valid_weather(&upper) {
-                self.world.weather = upper;
-                changed = true;
+                next.weather = upper;
+                patch_fields.push(format!(r#""weather":"{}""#, escape_json_str(&next.weather)));
                 weather_changed = true;
             } else {
                 return build_json_response(400, r#"{"error":"invalid weather value"}"#);
             }
         }
-        if !changed {
+        if patch_fields.is_empty() {
             return build_json_response(
                 400,
                 r#"{"error":"no valid world control fields provided"}"#,
             );
         }
 
-        // Best-effort sync to upstream server switches & console without failing offline tests.
-        let pop_override = self.world.traffic_density < 100 || self.world.ped_density < 100;
-        let sw_payload = format!(
-            r#"{{"server_controls_population":{pop_override},"server_controls_time_weather":true}}"#
-        );
-        let _ = upstream_http_request(
+        let patch_payload = format!("{{{}}}", patch_fields.join(","));
+        match upstream_http_request(
             &self.config.api_url,
             DEFAULT_API_PORT,
             "POST",
-            "/v1/switches",
+            "/v1/world-policy",
             Some(&self.config.api_token),
-            Some(&sw_payload),
-        );
-        if time_changed {
-            let cmd = format!(
-                r#"{{"command":"time {} {}"}}"#,
-                self.world.hour, self.world.minute
-            );
-            let _ = upstream_http_request(
-                &self.config.api_url,
-                DEFAULT_API_PORT,
-                "POST",
-                "/v1/console",
-                Some(&self.config.api_token),
-                Some(&cmd),
-            );
-        }
-        if weather_changed {
-            let cmd = format!(r#"{{"command":"weather {}"}}"#, self.world.weather);
-            let _ = upstream_http_request(
-                &self.config.api_url,
-                DEFAULT_API_PORT,
-                "POST",
-                "/v1/console",
-                Some(&self.config.api_token),
-                Some(&cmd),
-            );
-        }
-        self.world.active_preset = "custom".to_owned();
-        self.audit.record_as(
-            &identity.username,
-            identity.role.as_str(),
-            "world_policy",
-            "world",
-            &format!(
-                "traffic={}%, ped={}%, pvp={}, freeze_clock={}, {:02}:{:02} {}",
-                self.world.traffic_density,
-                self.world.ped_density,
-                self.world.pvp_friendly_fire,
-                self.world.clock_frozen,
-                self.world.hour,
-                self.world.minute,
-                self.world.weather
+            Some(&patch_payload),
+        ) {
+            Ok((200, resp_body)) => {
+                next.reconcile_from_json(&resp_body);
+                next.active_preset = "custom".to_owned();
+                self.world = next;
+                self.audit.record_as(
+                    &identity.username,
+                    identity.role.as_str(),
+                    "world_policy",
+                    "world",
+                    &format!(
+                        "traffic={}%, ped={}%, pvp={}, freeze_clock={}, {:02}:{:02} {}",
+                        self.world.traffic_density,
+                        self.world.ped_density,
+                        self.world.pvp_friendly_fire,
+                        self.world.clock_frozen,
+                        self.world.hour,
+                        self.world.minute,
+                        self.world.weather
+                    ),
+                );
+                build_json_response(
+                    200,
+                    &self.world.to_json_with_sync(true, true, false, &[], None),
+                )
+            }
+            Ok((404 | 405 | 501, _)) => {
+                // Legacy upstream without /v1/world-policy: attempt switches + console fallback
+                // and surface any step failure or unsupported fields honestly.
+                let pop_override = next.traffic_density < 100 || next.ped_density < 100;
+                let sw_payload = format!(
+                    r#"{{"server_controls_population":{pop_override},"server_controls_time_weather":true}}"#
+                );
+                let mut succeeded_steps = 0usize;
+                let mut failed_steps: Vec<&'static str> = Vec::new();
+
+                match upstream_http_request(
+                    &self.config.api_url,
+                    DEFAULT_API_PORT,
+                    "POST",
+                    "/v1/switches",
+                    Some(&self.config.api_token),
+                    Some(&sw_payload),
+                ) {
+                    Ok((200, _)) => succeeded_steps += 1,
+                    _ => failed_steps.push("switches"),
+                }
+                if time_changed {
+                    let cmd = format!(r#"{{"command":"time {} {}"}}"#, next.hour, next.minute);
+                    match upstream_http_request(
+                        &self.config.api_url,
+                        DEFAULT_API_PORT,
+                        "POST",
+                        "/v1/console",
+                        Some(&self.config.api_token),
+                        Some(&cmd),
+                    ) {
+                        Ok((200, _)) => succeeded_steps += 1,
+                        _ => failed_steps.push("time"),
+                    }
+                }
+                if weather_changed {
+                    let cmd = format!(r#"{{"command":"weather {}"}}"#, next.weather);
+                    match upstream_http_request(
+                        &self.config.api_url,
+                        DEFAULT_API_PORT,
+                        "POST",
+                        "/v1/console",
+                        Some(&self.config.api_token),
+                        Some(&cmd),
+                    ) {
+                        Ok((200, _)) => succeeded_steps += 1,
+                        _ => failed_steps.push("weather"),
+                    }
+                }
+
+                if !failed_steps.is_empty() {
+                    let failed_json: String = failed_steps
+                        .iter()
+                        .map(|s| format!(r#""{s}""#))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    return build_json_response(
+                        502,
+                        &format!(
+                            r#"{{"ok":false,"synced":false,"upstream_supported":false,"partial":{},"failed_steps":[{}],"error":"upstream legacy world sync failed"}}"#,
+                            succeeded_steps > 0,
+                            failed_json
+                        ),
+                    );
+                }
+
+                next.active_preset = "custom".to_owned();
+                self.world = next;
+                self.audit.record_as(
+                    &identity.username,
+                    identity.role.as_str(),
+                    "world_policy",
+                    "world",
+                    &format!(
+                        "legacy_fallback traffic={}%, ped={}%, pvp={}, freeze_clock={}, {:02}:{:02} {}",
+                        self.world.traffic_density,
+                        self.world.ped_density,
+                        self.world.pvp_friendly_fire,
+                        self.world.clock_frozen,
+                        self.world.hour,
+                        self.world.minute,
+                        self.world.weather
+                    ),
+                );
+                build_json_response(
+                    200,
+                    &self.world.to_json_with_sync(
+                        false,
+                        false,
+                        !unsupported_legacy.is_empty(),
+                        &unsupported_legacy,
+                        Some(
+                            "upstream server lacks /v1/world-policy; applied legacy switches/console fallback",
+                        ),
+                    ),
+                )
+            }
+            Ok((status, resp_body)) => {
+                let safe_body = if resp_body.trim().is_empty() {
+                    r#"{"ok":false,"synced":false,"error":"upstream rejected world policy update"}"#
+                        .to_owned()
+                } else {
+                    resp_body
+                };
+                build_json_response(status, &safe_body)
+            }
+            Err(err) => build_json_response(
+                502,
+                &format!(
+                    r#"{{"ok":false,"synced":false,"offline":true,"error":"upstream admin API unreachable","detail":"{}"}}"#,
+                    escape_json_str(&err.to_string())
+                ),
             ),
-        );
-        build_json_response(200, &self.world.to_json())
+        }
     }
 
     fn handle_preset_apply(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {

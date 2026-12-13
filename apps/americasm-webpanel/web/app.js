@@ -677,7 +677,17 @@
         state.world = Object.assign({}, state.world, res.data);
         state.presetVerified = null;
         renderWorldControls();
-        showToast("World controls applied.", false);
+        if (res.data.partial || res.data.upstream_supported === false || res.data.warning) {
+          const unsupported = Array.isArray(res.data.unsupported_fields) && res.data.unsupported_fields.length > 0
+            ? " Unsupported: " + res.data.unsupported_fields.join(", ") + "."
+            : "";
+          showToast(
+            String(res.data.warning || "World controls applied partially.") + unsupported,
+            true
+          );
+        } else {
+          showToast("World controls applied.", false);
+        }
         loadSwitches();
         loadAudit();
       } else {
