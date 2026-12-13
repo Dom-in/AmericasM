@@ -225,14 +225,20 @@ impl MovingSample {
         {
             return None;
         }
-        Some([speed * dx / distance, speed * dy / distance])
+        // Cap coasting speed to the actual observed position advance (`distance / dt`)
+        // so a mid-frame stop never projects past `target` at the pre-stop sprint speed.
+        let coast_speed = speed.min(distance / dt);
+        Some([coast_speed * dx / distance, coast_speed * dy / distance])
     }
 
-    /// Velocity can turn before the interpolated position reaches the corner.
-    /// During a direction change (> 60 deg) within one frame `dt`, any target
-    /// lying on the convex segment `[shown + old_vel * dt, shown + vel * dt]`
-    /// is physically reachable without teleporting; guard against blocked
-    /// bodies via `drift_sq <= limit^2`.
+    /// Velocity can turn or decelerate before the interpolated position reaches
+    /// the corner or stop. During a direction change (> ~25 deg) or deceleration
+    /// (`speed < 0.9 * old_speed`) within one frame `dt`, any target lying on
+    /// the convex stride segment `[shown + old_vel * dt, shown + vel * dt]`,
+    /// inside the corner triangle `(shown, shown + old_vel * dt, shown + vel * dt)`,
+    /// or along the braking segment `[shown, shown + old_vel * dt]` is physically
+    /// reachable without teleporting; guard against blocked bodies via
+    /// `drift_sq <= limit^2`.
     fn reachable_on_turn(
         self,
         target: [f32; 3],
@@ -245,22 +251,40 @@ impl MovingSample {
         let old_speed = old_x.hypot(old_y);
         let dot = old_x * vx + old_y * vy;
         let limit = stride_limit(speed.max(old_speed), dt);
-        if dot >= 0.5 * old_speed * speed || drift_sq > limit * limit {
+        if drift_sq > limit * limit {
             return false;
         }
-        let ax = self.shown[0] + old_x * dt;
-        let ay = self.shown[1] + old_y * dt;
-        let abx = (vx - old_x) * dt;
-        let aby = (vy - old_y) * dt;
-        let ab_sq = abx * abx + aby * aby;
-        let t = if ab_sq > 1e-12 {
-            (((target[0] - ax) * abx + (target[1] - ay) * aby) / ab_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
+        let tol = 0.002 + 0.4 * dt;
+        let on_seg = |ax: f32, ay: f32, bx: f32, by: f32| {
+            let abx = bx - ax;
+            let aby = by - ay;
+            let ab_sq = abx * abx + aby * aby;
+            let t = if ab_sq > 1e-12 {
+                (((target[0] - ax) * abx + (target[1] - ay) * aby) / ab_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (target[0] - (ax + t * abx)).hypot(target[1] - (ay + t * aby)) <= tol
         };
-        let cx = ax + t * abx;
-        let cy = ay + t * aby;
-        (target[0] - cx).hypot(target[1] - cy) <= 0.002 + 0.4 * dt
+        let ox = self.shown[0] + old_x * dt;
+        let oy = self.shown[1] + old_y * dt;
+        let nx = self.shown[0] + vx * dt;
+        let ny = self.shown[1] + vy * dt;
+        if dot < 0.99 * old_speed * speed {
+            if on_seg(ox, oy, nx, ny) || on_seg(self.shown[0], self.shown[1], nx, ny) {
+                return true;
+            }
+            // During a smooth interpolated corner (e.g. 90 deg sidestep at 60/120 FPS),
+            // linear position interpolation can already move along the new axis while
+            // linear velocity still leans along the old axis. Accept any target within
+            // one stride that does not step backwards against the old velocity.
+            let tx = target[0] - self.shown[0];
+            let ty = target[1] - self.shown[1];
+            if tx.hypot(ty) <= limit && tx * old_x + ty * old_y >= -tol * old_speed {
+                return true;
+            }
+        }
+        speed < 0.9 * old_speed && on_seg(self.shown[0], self.shown[1], ox, oy)
     }
 
     /// A projected position can be corrected behind the previous step
@@ -318,6 +342,11 @@ struct BrakingPose {
     started: Instant,
     hold_backstep: bool,
     correction_mps: f32,
+    /// Horizontal velocity written on the last moving frame. On the first
+    /// braking frame the engine has integrated up to one stride of that
+    /// velocity (`shown -> shown + entry_vel * dt`); do not mistake a normal
+    /// sprint stride for an obstacle push.
+    entry_vel: Option<[f32; 2]>,
 }
 
 impl BrakingPose {
@@ -329,16 +358,35 @@ impl BrakingPose {
             started: now,
             hold_backstep: (target[0] - x) * vx + (target[1] - y) * vy < 0.0,
             correction_mps: LOCO_NEAR_CATCHUP_MPS,
+            entry_vel: Some(step.velocity),
         }
     }
 
     fn settle(mut self, engine: [f32; 3], target: [f32; 3], dt: f32, now: Instant) -> Option<Self> {
         let age = now.saturating_duration_since(self.started);
-        let engine_step = (engine[0] - self.shown[0]).hypot(engine[1] - self.shown[1]);
-        if age >= Duration::from_secs(1)
-            || engine_step > (0.02 + LOCO_NEAR_CATCHUP_MPS * dt).min(0.18)
-        {
+        if age >= Duration::from_secs(1) {
             return None;
+        }
+        let ex = engine[0] - self.shown[0];
+        let ey = engine[1] - self.shown[1];
+        if let Some([vx, vy]) = self.entry_vel.take() {
+            let sx = vx * dt;
+            let sy = vy * dt;
+            let len_sq = sx * sx + sy * sy;
+            let t = if len_sq > 1e-12 {
+                ((ex * sx + ey * sy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let off_segment = (ex - t * sx).hypot(ey - t * sy);
+            if off_segment > (0.02 + 2.0 * dt).min(0.12) {
+                return None;
+            }
+        } else {
+            let engine_step = ex.hypot(ey);
+            if engine_step > (0.02 + LOCO_NEAR_CATCHUP_MPS * dt).min(0.18) {
+                return None;
+            }
         }
         // A projected stride can be one relay horizon ahead of the stop.
         // Leave the feet planted while a short, contrary correction settles.
@@ -800,6 +848,7 @@ pub(crate) fn plan_remote_ped_locomotion_with_actions(
                     started: now,
                     hold_backstep: false,
                     correction_mps: 1.0, // finish the approach at walking pace
+                    entry_vel: None,
                 })
             })
             .and_then(|pose| pose.settle(engine_pos, target_pos, dt, now));
