@@ -212,6 +212,7 @@ static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 struct MouseState {
     map: MapMouse,
     pause: PauseMouse,
+    settings: crate::settings_mouse::SettingsMouse,
     last: Option<Instant>,
     /// The scripted mouse (`AMERICASM_MAP_MOUSE_TEST`) and when the map opened.
     test: Option<(Script, Option<Instant>)>,
@@ -350,7 +351,8 @@ fn on_reading(state: &mut PadState) {
     let wall = Instant::now();
     let dt = m.last.map_or(0.0, |l| wall.duration_since(l).as_secs_f32());
     m.last = Some(wall);
-    let mouse = if map_open || first {
+    let settings = crate::settings_mouse::current();
+    let mouse = if map_open || first || settings.is_some() {
         read_mouse()
     } else {
         for p in &PRESSED {
@@ -385,6 +387,16 @@ fn on_reading(state: &mut PadState) {
             "{what} (taps {taps_for:x?}, now on row {} of {rows})",
             m.pause.selected()
         ));
+        for b in taps_for {
+            taps.push(b);
+        }
+    }
+    let wheel = mouse.map_or(0, |s| s.sample.wheel);
+    if let Some((what, taps_for)) =
+        m.settings
+            .step(settings.as_ref(), pointer, wheel, taps.is_idle())
+    {
+        note(format!("settings: {what} (taps {taps_for:x?})"));
         for b in taps_for {
             taps.push(b);
         }
@@ -468,6 +480,7 @@ fn mouse_init() -> MouseState {
     MouseState {
         map: MapMouse::with_slide(std::env::var("AMERICASM_MAP_CLICK_SLIDE").as_deref() == Ok("1")),
         pause: PauseMouse::default(),
+        settings: crate::settings_mouse::SettingsMouse::default(),
         last: None,
         test,
         events: Vec::new(),
@@ -566,7 +579,9 @@ fn read_mouse() -> Option<RealMouse> {
 pub fn on_button_down(button: usize) {
     if button < PRESSED.len()
         && INSTALLED.load(Ordering::Relaxed)
-        && (MAP_OPEN.load(Ordering::Relaxed) || PAUSE_FIRST.load(Ordering::Relaxed))
+        && (MAP_OPEN.load(Ordering::Relaxed)
+            || PAUSE_FIRST.load(Ordering::Relaxed)
+            || crate::settings_mouse::is_up())
     {
         PRESSED[button].store(true, Ordering::Release);
     }
@@ -574,7 +589,9 @@ pub fn on_button_down(button: usize) {
 
 /// A `WM_MOUSEWHEEL` on the game window (`delta` in `WHEEL_DELTA` units).
 pub fn on_wheel(delta: i32) {
-    if MAP_OPEN.load(Ordering::Relaxed) && INSTALLED.load(Ordering::Relaxed) {
+    if (MAP_OPEN.load(Ordering::Relaxed) || crate::settings_mouse::is_up())
+        && INSTALLED.load(Ordering::Relaxed)
+    {
         WHEEL.fetch_add(delta, Ordering::Relaxed);
     }
 }
@@ -584,7 +601,8 @@ pub fn wants_cursor() -> bool {
     ACTIVE.load(Ordering::Acquire)
         && MOUSE_OURS.load(Ordering::Relaxed)
         && ((MAP_OPEN.load(Ordering::Relaxed) && MAP_ENABLED.load(Ordering::Relaxed))
-            || (PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed)))
+            || (PAUSE_FIRST.load(Ordering::Relaxed) && PAUSE_ENABLED.load(Ordering::Relaxed))
+            || crate::settings_mouse::is_up())
 }
 
 /// Runtime tick: which pause screens are up, what a map click did, then what the mouse did since
