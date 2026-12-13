@@ -1620,11 +1620,15 @@ impl SeatTry {
         if local_seat == Some((car, seat)) {
             return true;
         }
-        // A warp first reads the car the ped is leaving. Never use an
-        // untracked remote car for that operation.
-        matches!(before, PedSeatState::InVehicle { veh, .. }
-            if veh != self.target.2
-                && !is_known_live_vehicle(vehicles, local_seat.map(|(ptr, _)| ptr), veh))
+        // A warp reads the car being left. A failed component read
+        // cannot establish that the ped is on foot or leaving a live car.
+        match before {
+            PedSeatState::Unknown => true,
+            PedSeatState::OnFoot => false,
+            PedSeatState::InVehicle { veh, .. } => {
+                veh != car && !is_known_live_vehicle(vehicles, local_seat.map(|(ptr, _)| ptr), veh)
+            }
+        }
     }
 
     /// Records a refused attempt and schedules the next one.
@@ -12956,6 +12960,16 @@ mod layout_tests {
         assert!(eng.abs() < 1e-6);
         // Standing network position: no sample.
         assert_eq!(engine_walk_step(o, [0.5, 0.0, 0.0], o, o), (0.0, 0.0));
+    }
+
+    #[test]
+    fn remote_seat_warp_waits_until_the_source_vehicle_is_known() {
+        let vehicles = HashMap::new();
+        let target = (NetEntityId(3), 1, 0x100000);
+        let retry = SeatTry::new(target, Instant::now());
+        assert!(retry.blocked(PedSeatState::Unknown, None, &vehicles));
+        assert!(retry.blocked(PedSeatState::Unknown, Some((target.2, 0)), &vehicles));
+        assert!(!retry.blocked(PedSeatState::OnFoot, Some((target.2, 0)), &vehicles));
     }
 
     #[test]
