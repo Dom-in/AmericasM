@@ -1479,14 +1479,20 @@ mod tests {
 
     #[test]
     fn capability_gating_keeps_legacy_peers_isolated() {
+        let early_2_0_implemented = Lmp3Capabilities::from_raw(0x51);
+        let early_2_0_all_known = Lmp3Capabilities::from_raw(0x7F);
         assert!(!peer_supports_instance_state(Lmp3Capabilities::NONE));
-        assert!(!peer_supports_instance_state(Lmp3Capabilities::IMPLEMENTED));
-        assert!(peer_supports_instance_state(
-            Lmp3Capabilities::IMPLEMENTED | CAP_INSTANCE_STATE
-        ));
+        assert!(!peer_supports_instance_state(early_2_0_implemented));
+        assert!(!peer_supports_instance_state(early_2_0_all_known));
+        assert!(peer_supports_instance_state(Lmp3Capabilities::IMPLEMENTED));
+        assert!(peer_supports_instance_state(Lmp3Capabilities::ALL_KNOWN));
         assert!(!both_peers_support_instance_state(
             Lmp3Capabilities::NONE,
             CAP_INSTANCE_STATE
+        ));
+        assert!(!both_peers_support_instance_state(
+            early_2_0_all_known,
+            Lmp3Capabilities::IMPLEMENTED
         ));
         assert!(both_peers_support_instance_state(
             CAP_INSTANCE_STATE,

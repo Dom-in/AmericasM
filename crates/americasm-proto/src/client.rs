@@ -539,6 +539,10 @@ pub struct ClientTransport {
     removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
     doors: BTreeMap<u32, DoorState>,
     world_env: WorldEnvState,
+    instance_env_fence: crate::instance_state::ClientInstanceEnvFence,
+    instance_vars: crate::instance_state::ClientInstanceVarStore,
+    pending_instance_var_changes: Vec<crate::instance_state::ClientInstanceVarChange>,
+    presentation_player: crate::presentation::PresentationTimelinePlayer,
     character: Option<CharacterAppearance>,
     character_locked: bool,
     pending_world_events: Vec<WorldSyncEvent>,
@@ -648,6 +652,12 @@ impl ClientTransport {
             removed_vehicles: BTreeMap::new(),
             doors: BTreeMap::new(),
             world_env: WorldEnvState::default(),
+            instance_env_fence: crate::instance_state::ClientInstanceEnvFence::new(),
+            instance_vars: crate::instance_state::ClientInstanceVarStore::new(),
+            pending_instance_var_changes: Vec::new(),
+            presentation_player: crate::presentation::PresentationTimelinePlayer::new(
+                crate::interp::DEFAULT_SNAPSHOT_INTERVAL_MS as f32,
+            ),
             character: None,
             character_locked: false,
             pending_world_events: Vec::new(),
@@ -945,6 +955,10 @@ impl ClientTransport {
         self.removed_vehicles.clear();
         self.doors.clear();
         self.world_env = WorldEnvState::default();
+        self.instance_env_fence.reset();
+        self.instance_vars.reset();
+        self.pending_instance_var_changes.clear();
+        self.presentation_player.reset();
         self.character = None;
         self.character_locked = false;
         self.pending_world_events.clear();
@@ -2700,6 +2714,83 @@ impl ClientTransport {
                     }
                     return;
                 }
+                if sender_id == PlayerId::SERVER {
+                    if name == crate::instance_state::EVENT_INSTANCE_ENV_SYNC {
+                        if let Some(frame) =
+                            crate::instance_state::InstanceEnvSyncFrame::decode(&payload)
+                            && let Some(env) = self.instance_env_fence.apply_fenced_frame(frame)
+                        {
+                            let env = env.clone();
+                            self.world_env = env.clone();
+                            push_bounded_vec(
+                                &mut self.pending_world_events,
+                                WorldSyncEvent::WorldEnvState(env),
+                                MAX_PENDING_WORLD_EVENTS,
+                            );
+                        }
+                        return;
+                    }
+                    if name == crate::instance_state::EVENT_INSTANCE_VAR_SNAPSHOT {
+                        if let Some(chunk) =
+                            crate::instance_state::InstanceVarSnapshotChunk::decode(&payload)
+                        {
+                            self.instance_vars.apply_snapshot_chunk(
+                                chunk,
+                                &mut self.pending_instance_var_changes,
+                            );
+                            const MAX_PENDING_VAR_CHANGES: usize = 512;
+                            if self.pending_instance_var_changes.len() > MAX_PENDING_VAR_CHANGES {
+                                let excess =
+                                    self.pending_instance_var_changes.len() - MAX_PENDING_VAR_CHANGES;
+                                self.pending_instance_var_changes.drain(..excess);
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::instance_state::EVENT_INSTANCE_VAR_DELTA {
+                        if let Some(batch) =
+                            crate::instance_state::InstanceVarDeltaBatch::decode(&payload)
+                        {
+                            self.instance_vars.apply_delta_batch(
+                                batch,
+                                &mut self.pending_instance_var_changes,
+                            );
+                            const MAX_PENDING_VAR_CHANGES: usize = 512;
+                            if self.pending_instance_var_changes.len() > MAX_PENDING_VAR_CHANGES {
+                                let excess =
+                                    self.pending_instance_var_changes.len() - MAX_PENDING_VAR_CHANGES;
+                                self.pending_instance_var_changes.drain(..excess);
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::instance_state::EVENT_INSTANCE_VAR_CLEAR {
+                        if let Some(frame) =
+                            crate::instance_state::InstanceVarClearFrame::decode(&payload)
+                        {
+                            self.instance_vars.apply_clear(
+                                frame,
+                                &mut self.pending_instance_var_changes,
+                            );
+                            const MAX_PENDING_VAR_CHANGES: usize = 512;
+                            if self.pending_instance_var_changes.len() > MAX_PENDING_VAR_CHANGES {
+                                let excess =
+                                    self.pending_instance_var_changes.len() - MAX_PENDING_VAR_CHANGES;
+                                self.pending_instance_var_changes.drain(..excess);
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::presentation::EVENT_PRESENTATION_SYNC {
+                        if let Ok(msg) = crate::presentation::PresentationWireMsg::decode(&payload)
+                        {
+                            let local_ms = self.elapsed_ms_u64(now);
+                            self.presentation_player
+                                .apply_wire_msg(msg, local_ms, self.poll_gap_ms);
+                        }
+                        return;
+                    }
+                }
                 events.push(ClientEvent::NetEvent {
                     sender_id,
                     name,
@@ -2783,6 +2874,10 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::WorldEnvState(env) => {
+                if self.instance_env_fence.is_fenced() {
+                    return;
+                }
+                let env = self.instance_env_fence.apply_legacy_env(env).clone();
                 self.world_env = env.clone();
                 push_bounded_vec(
                     &mut self.pending_world_events,
@@ -3011,6 +3106,8 @@ impl ClientTransport {
         });
         self.render_clock
             .observe_polled(local_now_ms, unwrapped, self.poll_gap_ms);
+        self.presentation_player
+            .observe_server_clock(local_now_ms, unwrapped, self.poll_gap_ms);
         unwrapped
     }
 
@@ -3121,6 +3218,46 @@ impl ClientTransport {
         }
     }
 
+    /// Returns a read-only view of the client's F09 fenced instance environment state.
+    pub fn instance_env_fence(&self) -> &crate::instance_state::ClientInstanceEnvFence {
+        &self.instance_env_fence
+    }
+
+    /// Returns a read-only view of the client's F10 instance-scoped shared variable store.
+    pub fn instance_vars(&self) -> &crate::instance_state::ClientInstanceVarStore {
+        &self.instance_vars
+    }
+
+    /// Drains all accepted F10 instance variable change notifications since the previous call.
+    pub fn drain_instance_var_changes(
+        &mut self,
+    ) -> Vec<crate::instance_state::ClientInstanceVarChange> {
+        std::mem::take(&mut self.pending_instance_var_changes)
+    }
+
+    /// Returns a read-only view of the F11 synchronized presentation timeline player.
+    pub fn presentation_player(&self) -> &crate::presentation::PresentationTimelinePlayer {
+        &self.presentation_player
+    }
+
+    /// Advances all active F11 synchronized presentations using the transport's monotonic clock.
+    pub fn tick_presentations_now(
+        &mut self,
+        out: &mut Vec<crate::presentation::PresentationFrameEvent>,
+    ) {
+        let local_ms = self.elapsed_ms_u64(Instant::now());
+        self.presentation_player.tick(local_ms, out);
+    }
+
+    /// Advances all active F11 synchronized presentations at an explicit `local_ms` timestamp.
+    pub fn tick_presentations(
+        &mut self,
+        local_ms: u64,
+        out: &mut Vec<crate::presentation::PresentationFrameEvent>,
+    ) {
+        self.presentation_player.tick(local_ms, out);
+    }
+
     fn reset_disconnected(&mut self, error: Option<String>) {
         self.socket = None;
         self.server_addr = None;
@@ -3145,6 +3282,10 @@ impl ClientTransport {
         self.removed_vehicles.clear();
         self.doors.clear();
         self.world_env = WorldEnvState::default();
+        self.instance_env_fence.reset();
+        self.instance_vars.reset();
+        self.pending_instance_var_changes.clear();
+        self.presentation_player.reset();
         self.character = None;
         self.character_locked = false;
         self.pending_world_events.clear();
@@ -3179,6 +3320,7 @@ impl ClientTransport {
         } else {
             self.rtt_ms = (self.rtt_ms.saturating_mul(3).saturating_add(sample_ms)) / 4;
         }
+        self.presentation_player.observe_rtt_ms(self.rtt_ms);
     }
 
     fn elapsed_ms_u64(&self, now: Instant) -> u64 {

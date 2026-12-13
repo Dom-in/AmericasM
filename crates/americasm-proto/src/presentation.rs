@@ -2214,15 +2214,22 @@ mod tests {
 
     #[test]
     fn capability_gating_preserves_legacy_lmp2_and_2_0_0_peers() {
+        let early_2_0_all_known = Lmp3Capabilities::from_raw(0x7F);
         assert!(!peer_supports_presentation_sync(Lmp3Capabilities::NONE));
-        assert!(!peer_supports_presentation_sync(Lmp3Capabilities::ALL_KNOWN));
-        let upgraded = Lmp3Capabilities::IMPLEMENTED | CAP_PRESENTATION_SYNC;
+        assert!(!peer_supports_presentation_sync(early_2_0_all_known));
+        let upgraded = Lmp3Capabilities::IMPLEMENTED;
         assert!(peer_supports_presentation_sync(upgraded));
+        assert!(peer_supports_presentation_sync(Lmp3Capabilities::ALL_KNOWN));
 
         let (neg_legacy, pres_legacy) =
             negotiate_presentation_capabilities(Lmp3Capabilities::NONE, upgraded);
         assert!(neg_legacy.legacy_lmp2_fallback);
         assert!(!pres_legacy);
+
+        let (neg_early, pres_early) =
+            negotiate_presentation_capabilities(early_2_0_all_known, upgraded);
+        assert!(neg_early.is_lmp3());
+        assert!(!pres_early);
 
         let (neg_both, pres_both) = negotiate_presentation_capabilities(upgraded, upgraded);
         assert!(neg_both.is_lmp3());
