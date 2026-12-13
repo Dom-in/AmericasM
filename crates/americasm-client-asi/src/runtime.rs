@@ -1880,6 +1880,7 @@ impl AsiRuntime {
                 }
             }
             LifeEvent::Death(died) => {
+                self.world_sync.interrupt_emote(died.player_id);
                 if Some(died.player_id) == local_pid {
                     self.queue_death();
                     crate::diag_log::log(
@@ -1893,6 +1894,7 @@ impl AsiRuntime {
                 }
             }
             LifeEvent::Respawn(respawn) => {
+                self.world_sync.interrupt_emote(respawn.player_id);
                 // The server sends a respawn to everyone in the player's bucket: only ours moves
                 // us. Taking every one teleported all players to the harbor when one respawned.
                 if !server_respawn_is_ours(local_pid, &respawn) {
@@ -9861,6 +9863,60 @@ mod tests {
             ped_model: 3,
         });
         rt
+    }
+
+    #[test]
+    fn life_order_stops_only_interrupted_actors_across_a_stalled_script_tick() {
+        let local = PlayerId(1);
+        let other = PlayerId(3);
+        let emote = |player_id, clip_hash| AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        for actor in [local, PlayerId(2)] {
+            let died = LifeEvent::Death(PlayerDied {
+                player_id: actor,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1., 1., 10.],
+            });
+            let revived = LifeEvent::Respawn(ServerRespawn {
+                player_id: actor,
+                pos: [3., 4., 30.],
+                heading: 1.,
+                health: 100.,
+                ped_model: 9,
+            });
+            for events in [
+                vec![died.clone()],
+                vec![revived.clone()],
+                vec![died, revived],
+            ] {
+                let mut rt = AsiRuntime::new();
+                let (_, active) = rt.world_sync.emote_state_for_test();
+                active.insert(actor, emote(actor, 7));
+                active.insert(other, emote(other, 8));
+                rt.world_sync.queue_anim_sync(emote(actor, 9));
+                rt.world_sync.queue_anim_sync(emote(other, 10));
+                for event in events {
+                    rt.queue_life_event(Some(local), event);
+                }
+                rt.world_sync.queue_anim_sync(emote(actor, 11));
+                let (pending, active) = rt.world_sync.emote_state_for_test();
+                let clips: Vec<_> = pending.iter().map(|a| a.clip_hash).collect();
+                assert_eq!(clips, [10, 11], "old play survived for {actor:?}");
+                assert!(!active.contains_key(&actor));
+                assert_eq!(active[&other].clip_hash, 8);
+                if actor != local {
+                    assert!(rt.pending_respawn.is_none());
+                    assert!(!rt.local_downed);
+                }
+            }
+        }
     }
 
     #[test]

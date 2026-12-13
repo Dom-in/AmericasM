@@ -3004,6 +3004,7 @@ pub struct StandaloneWorldSync {
     own_veh_place: Option<OwnVehPlace>,
     pending_anims: Vec<AnimSync>,
     active_anims: HashMap<PlayerId, AnimSync>,
+    interrupted_emotes: Vec<PlayerId>,
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
@@ -3251,6 +3252,36 @@ impl StandaloneWorldSync {
         self.pending_anims.push(anim);
     }
 
+    // The polling thread may have already drained the play into this
+    // queue. Retire that generation immediately. Native stops run on
+    // the script thread before any replacement clips, even if the
+    // bounded play queue fills up in the meantime.
+    pub(crate) fn interrupt_emote(&mut self, player_id: PlayerId) {
+        self.pending_anims.retain(|a| a.player_id != player_id);
+        if self.active_anims.remove(&player_id).is_some() {
+            self.interrupted_emotes.push(player_id);
+        }
+    }
+
+    fn flush_emote_stops(
+        &mut self,
+        local_player_id: Option<PlayerId>,
+        local_ped: usize,
+        mut stop: impl FnMut(usize),
+    ) {
+        for pid in self.interrupted_emotes.drain(..) {
+            if Some(pid) == local_player_id {
+                if local_ped >= MIN_USER_ADDR {
+                    stop(local_ped);
+                }
+            } else if let Some(av) = self.avatars.get(&pid)
+                && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+            {
+                stop(av.ped_ptr);
+            }
+        }
+    }
+
     /// The peer may be back with the same model before the next game frame.
     /// Detach the old lifetime here without making calls on the polling thread.
     pub(crate) fn peer_left(&mut self, player_id: PlayerId) {
@@ -3267,6 +3298,7 @@ impl StandaloneWorldSync {
         self.pending_anims
             .retain(|anim| anim.player_id != player_id);
         self.active_anims.remove(&player_id);
+        self.interrupted_emotes.retain(|&id| id != player_id);
     }
 
     #[cfg(test)]
@@ -4161,6 +4193,10 @@ impl StandaloneWorldSync {
         });
 
         // 6. Apply queued synced emotes (`WorldSyncEvent::AnimSync`) on local & remote peds.
+        self.flush_emote_stops(local_player_id, local_ped, |ped| {
+            // SAFETY: the clip pool is serviced on the script thread.
+            let _ = unsafe { crate::emote_clip::stop(ped) };
+        });
         if !self.pending_anims.is_empty() {
             let anims = std::mem::take(&mut self.pending_anims);
             for anim in anims {
@@ -4433,6 +4469,7 @@ impl StandaloneWorldSync {
         self.remote_shot_counts.clear();
         self.pending_anims.clear();
         self.active_anims.clear();
+        self.interrupted_emotes.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -4967,6 +5004,7 @@ impl StandaloneWorldSync {
         self.remote_shot_counts.clear();
         self.pending_anims.clear();
         self.active_anims.clear();
+        self.interrupted_emotes.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -16571,6 +16609,44 @@ mod layout_tests {
                 }
             }
             assert_eq!(height.is_jumping(), !grounded, "missing measured ascent");
+        }
+    }
+
+    #[test]
+    fn life_order_an_active_clip_stops_once_even_when_the_play_queue_fills() {
+        let local = PlayerId(1);
+        let mut world = StandaloneWorldSync::default();
+        let mut anim = AnimSync {
+            player_id: local,
+            dict_hash: 3,
+            clip_hash: 10,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        world.active_anims.insert(local, anim.clone());
+        world.interrupt_emote(local);
+        world.interrupt_emote(local);
+        anim.player_id = PlayerId(2);
+        for _ in 0..257 {
+            world.queue_anim_sync(anim.clone());
+        }
+        let mut stops = vec![];
+        for _ in 0..2 {
+            world.flush_emote_stops(Some(local), MIN_USER_ADDR, |ped| stops.push(ped));
+        }
+        assert_eq!(stops, [MIN_USER_ADDR]);
+        assert_eq!(world.pending_anims.len(), 256);
+        anim.player_id = local;
+        for leave in [false, true] {
+            world.active_anims.insert(local, anim.clone());
+            world.interrupt_emote(local);
+            if leave {
+                world.peer_left(local);
+            } else {
+                world.clear_tracking();
+            }
+            world.flush_emote_stops(Some(local), MIN_USER_ADDR, |_| panic!("retired lifetime"));
         }
     }
 
