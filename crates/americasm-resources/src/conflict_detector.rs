@@ -27,8 +27,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::ResourceError;
 use crate::manifest::{
     NuiLayer, ResourceManifest, Semver, SemverComparator, SemverOp, SemverReq, parse_resource_toml,
+    resolve_confined_path,
 };
 
 /// Schema version emitted by [`ConflictReport::to_json`].
@@ -1293,93 +1295,101 @@ fn apply_comparator(
 // ---------------------------------------------------------------------------
 
 fn check_nui_manifest_conflicts(loaded: &[LoadedResource], report: &mut ConflictReport) {
-    let mut loadscreens: Vec<ConflictOwner> = Vec::new();
-    let mut loading_layer_pages: Vec<ConflictOwner> = Vec::new();
-    let mut chat_layer_pages: Vec<ConflictOwner> = Vec::new();
+    let mut loadscreens: Vec<(ConflictOwner, bool)> = Vec::new();
+    let mut loading_layer_pages: Vec<(ConflictOwner, bool)> = Vec::new();
+    let mut chat_layer_pages: Vec<(ConflictOwner, bool)> = Vec::new();
 
-    for res in loaded.iter().filter(|r| r.is_target) {
+    for res in loaded {
         if let Some(ls) = &res.manifest.nui.loadscreen {
-            let line = find_manifest_line_any(&res.raw_manifest, &["nui", "resource", ""], "loadscreen");
-            loadscreens.push(ConflictOwner {
-                resource: res.name.clone(),
-                file: "resource.toml".to_owned(),
-                line,
-                side: ConflictSide::Manifest,
-                detail: format!("loadscreen = \"{ls}\""),
-            });
+            let line =
+                find_manifest_line_any(&res.raw_manifest, &["nui", "resource", ""], "loadscreen");
+            loadscreens.push((
+                ConflictOwner {
+                    resource: res.name.clone(),
+                    file: "resource.toml".to_owned(),
+                    line,
+                    side: ConflictSide::Manifest,
+                    detail: format!("loadscreen = \"{ls}\""),
+                },
+                res.is_target,
+            ));
         }
         if res.manifest.nui.layer == NuiLayer::Loading
             && (res.manifest.nui.page.is_some() || res.manifest.nui.loadscreen.is_some())
         {
             let line = find_manifest_line(&res.raw_manifest, "nui", "layer");
-            loading_layer_pages.push(ConflictOwner {
-                resource: res.name.clone(),
-                file: "resource.toml".to_owned(),
-                line,
-                side: ConflictSide::Manifest,
-                detail: "layer = \"loading\"".to_owned(),
-            });
+            loading_layer_pages.push((
+                ConflictOwner {
+                    resource: res.name.clone(),
+                    file: "resource.toml".to_owned(),
+                    line,
+                    side: ConflictSide::Manifest,
+                    detail: "layer = \"loading\"".to_owned(),
+                },
+                res.is_target,
+            ));
         }
         if res.manifest.nui.layer == NuiLayer::Chat && res.manifest.nui.page.is_some() {
             let line = find_manifest_line(&res.raw_manifest, "nui", "layer");
-            chat_layer_pages.push(ConflictOwner {
-                resource: res.name.clone(),
-                file: "resource.toml".to_owned(),
-                line,
-                side: ConflictSide::Manifest,
-                detail: "layer = \"chat\"".to_owned(),
-            });
+            chat_layer_pages.push((
+                ConflictOwner {
+                    resource: res.name.clone(),
+                    file: "resource.toml".to_owned(),
+                    line,
+                    side: ConflictSide::Manifest,
+                    detail: "layer = \"chat\"".to_owned(),
+                },
+                res.is_target,
+            ));
         }
     }
 
-    if loadscreens.len() > 1 {
+    if loadscreens.len() > 1 && loadscreens.iter().any(|(_, is_target)| *is_target) {
+        let count = loadscreens.len();
         report.diagnostics.push(ConflictDiagnostic {
             kind: ConflictKind::NuiRegistrationConflict,
             severity: ConflictSeverity::Error,
             code: ConflictKind::NuiRegistrationConflict.code().to_owned(),
             identifier: "nui:loadscreen".to_owned(),
             message: format!(
-                "{} resources declare an exclusive [nui].loadscreen; only one loading screen can be active",
-                loadscreens.len()
+                "{count} resources declare an exclusive [nui].loadscreen; only one loading screen can be active"
             ),
             remediation:
                 "Keep only one loading screen resource enabled or remove [nui].loadscreen from redundant resources."
                     .to_owned(),
-            owners: loadscreens,
+            owners: loadscreens.into_iter().map(|(o, _)| o).collect(),
         });
     }
 
-    if loading_layer_pages.len() > 1 {
+    if loading_layer_pages.len() > 1
+        && loading_layer_pages.iter().any(|(_, is_target)| *is_target)
+    {
+        let count = loading_layer_pages.len();
         report.diagnostics.push(ConflictDiagnostic {
             kind: ConflictKind::NuiRegistrationConflict,
             severity: ConflictSeverity::Error,
             code: ConflictKind::NuiRegistrationConflict.code().to_owned(),
             identifier: "nui:layer:loading".to_owned(),
-            message: format!(
-                "{} resources claim exclusive NUI layer 'loading'",
-                loading_layer_pages.len()
-            ),
+            message: format!("{count} resources claim exclusive NUI layer 'loading'"),
             remediation:
                 "Only one resource may claim [nui].layer = \"loading\"; move secondary UI frames to 'hud' or 'modal'."
                     .to_owned(),
-            owners: loading_layer_pages,
+            owners: loading_layer_pages.into_iter().map(|(o, _)| o).collect(),
         });
     }
 
-    if chat_layer_pages.len() > 1 {
+    if chat_layer_pages.len() > 1 && chat_layer_pages.iter().any(|(_, is_target)| *is_target) {
+        let count = chat_layer_pages.len();
         report.diagnostics.push(ConflictDiagnostic {
             kind: ConflictKind::NuiRegistrationConflict,
             severity: ConflictSeverity::Error,
             code: ConflictKind::NuiRegistrationConflict.code().to_owned(),
             identifier: "nui:layer:chat".to_owned(),
-            message: format!(
-                "{} resources claim exclusive NUI layer 'chat'",
-                chat_layer_pages.len()
-            ),
+            message: format!("{count} resources claim exclusive NUI layer 'chat'"),
             remediation:
                 "Only one resource should own [nui].layer = \"chat\"; keep a single chat UI resource enabled."
                     .to_owned(),
-            owners: chat_layer_pages,
+            owners: chat_layer_pages.into_iter().map(|(o, _)| o).collect(),
         });
     }
 }
@@ -1455,15 +1465,23 @@ fn tokenize_script(source: &str, lang: ScriptLang) -> (Vec<Token>, bool) {
             // JS block comment `/* ... */`
             b'/' if lang == ScriptLang::Js && i + 1 < len && bytes[i + 1] == b'*' => {
                 i += 2;
+                let mut closed = false;
                 while i + 1 < len {
                     if bytes[i] == b'\n' {
                         line += 1;
                     }
                     if bytes[i] == b'*' && bytes[i + 1] == b'/' {
                         i += 2;
+                        closed = true;
                         break;
                     }
                     i += 1;
+                }
+                if !closed {
+                    if i < len && bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i = len;
                 }
             }
             // Lua long string literal `[[ ... ]]` or `[=[ ... ]=]`
@@ -1903,7 +1921,35 @@ fn scan_resource_scripts(
             if !seen_scripts.insert((side, rel.clone())) {
                 continue;
             }
-            let full_path = res.root_dir.join(rel);
+            let full_path = match resolve_confined_path(&res.root_dir, rel) {
+                Ok((_, path)) => path,
+                Err(ResourceError::UnsafePath(_)) => {
+                    if res.is_target {
+                        report.diagnostics.push(ConflictDiagnostic {
+                            kind: ConflictKind::UnresolvedDynamicRegistration,
+                            severity: ConflictSeverity::Unknown,
+                            code: ConflictKind::UnresolvedDynamicRegistration.code().to_owned(),
+                            identifier: format!("{}/{rel}", res.name),
+                            message: format!(
+                                "UNKNOWN: script '{}' escaped resource root containment (symlink or unsafe path); skipped static scan",
+                                rel
+                            ),
+                            remediation:
+                                "Remove symlinks pointing outside the resource folder and use relative paths inside the resource root."
+                                    .to_owned(),
+                            owners: vec![ConflictOwner {
+                                resource: res.name.clone(),
+                                file: rel.clone(),
+                                line: 1,
+                                side,
+                                detail: "rejected by path confinement".to_owned(),
+                            }],
+                        });
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+            };
             let Ok(meta) = fs::metadata(&full_path) else {
                 continue;
             };
@@ -2002,8 +2048,12 @@ fn analyze_tokens(
 ) {
     let mut i = 0usize;
     while i < tokens.len() {
-        // Check for `exports` calls / registrations first.
-        if matches!(&tokens[i].kind, TokKind::Ident(id) if id == "exports")
+        let preceded_by_member_op =
+            i > 0 && matches!(tokens[i - 1].kind, TokKind::Dot | TokKind::Colon);
+
+        // Check for global `exports` calls / registrations first (never member access like `module.exports`).
+        if !preceded_by_member_op
+            && matches!(&tokens[i].kind, TokKind::Ident(id) if id == "exports")
             && !is_function_definition_prefix(tokens, i)
             && let Some(next_tok) = tokens.get(i + 1)
         {
@@ -2060,7 +2110,10 @@ fn analyze_tokens(
 
         // Collect dotted identifier chains like `RegisterCommand`, `lib.callback.register`,
         // `ESX.RegisterServerCallback`, `QBCore.Functions.CreateCallback`, `QBCore.Commands.Add`, etc.
-        if let TokKind::Ident(first_ident) = &tokens[i].kind {
+        // Skip chains starting right after `.` or `:` (e.g. `getObj().RegisterCommand(...)`).
+        if !preceded_by_member_op
+            && let TokKind::Ident(first_ident) = &tokens[i].kind
+        {
             let chain_start = i;
             let call_line = tokens[i].line;
             let mut chain = vec![first_ident.as_str()];
@@ -2454,8 +2507,9 @@ fn handle_api_call(
                             detail: format!("{joined}(\"{cb_name}\", ...)"),
                         });
                 }
-                ArgResolution::Dynamic(expr) => {
+                ArgResolution::Dynamic(_) | ArgResolution::LiteralList(_) => {
                     if res.is_target {
+                        let shown = format_tokens_preview(first);
                         emit_unknown_registration(
                             report,
                             res,
@@ -2463,11 +2517,10 @@ fn handle_api_call(
                             line,
                             side,
                             &joined,
-                            &format!("{joined}({expr}, ...)"),
+                            &format!("{joined}({shown}, ...)"),
                         );
                     }
                 }
-                ArgResolution::LiteralList(_) => {}
             }
         }
         // Legitimate shared pub/sub event listeners (NEVER treated as conflicts!)
@@ -2828,7 +2881,13 @@ fn check_missing_exports(
                     owners: vec![call.owner.clone()],
                 });
             } else {
-                let target_line = find_manifest_line(&target_res.raw_manifest, "exports", "server");
+                let export_key = if call.owner.side == ConflictSide::Client {
+                    "client"
+                } else {
+                    "server"
+                };
+                let target_line =
+                    find_manifest_line(&target_res.raw_manifest, "exports", export_key);
                 report.diagnostics.push(ConflictDiagnostic {
                     kind: ConflictKind::MissingExport,
                     severity: ConflictSeverity::Error,
@@ -3240,6 +3299,62 @@ mod tests {
             }),
             "unparseable manifest must be flagged as UNKNOWN rather than silently skipped"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unterminated_js_block_comment_emits_no_trailing_token() {
+        let (tokens, truncated) = tokenize_script("/* unterminated comment ending with x", ScriptLang::Js);
+        assert!(!truncated);
+        assert!(
+            tokens.is_empty(),
+            "unterminated JS block comment must not leak trailing byte as token, got: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn symlink_escape_script_is_blocked_by_confinement() {
+        let root = tmp_root("symlink_escape");
+        let outside = root.join("outside.lua");
+        fs::write(&outside, "RegisterCommand('leaked_cmd', function() end, false)\n")
+            .expect("write outside");
+        let res_dir = write_res(
+            &root,
+            "confined-res",
+            "[resource]\napi_version = 2\nname = \"confined-res\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"escape.lua\"]\n",
+            &[],
+        );
+
+        let link_path = res_dir.join("escape.lua");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link_path).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link_path).is_ok();
+
+        if linked {
+            // Also create a second resource with 'leaked_cmd' so if outside.lua were read, a conflict would fire.
+            write_res(
+                &root,
+                "other-res",
+                "[resource]\napi_version = 2\nname = \"other-res\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
+                &[("s.lua", "RegisterCommand('leaked_cmd', function() end, false)\n")],
+            );
+            let report = detect_conflicts_in_path(&root, None).expect("scan");
+            assert_eq!(
+                report.error_count(),
+                0,
+                "escaped symlink script must never be read into conflict facts"
+            );
+            assert!(
+                report.diagnostics.iter().any(|d| {
+                    d.severity == ConflictSeverity::Unknown
+                        && d.identifier == "confined-res/escape.lua"
+                }),
+                "escaped symlink script must emit UNKNOWN containment diagnostic, got: {:?}",
+                report.diagnostics
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

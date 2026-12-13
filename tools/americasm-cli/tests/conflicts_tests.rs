@@ -788,3 +788,244 @@ fn bundled_workspace_resources_have_zero_conflicts_and_detect_shared_events() {
         "expected legitimate shared events (e.g. playerJoining) across bundled resources"
     );
 }
+
+#[test]
+fn single_resource_scan_detects_nui_loadscreen_and_layer_conflicts_against_pool() {
+    let root = unique_tmp_dir("single_nui_pool");
+    let pool = root.join("pool");
+
+    write_resource(
+        &pool,
+        "pool-loading",
+        r#"
+[resource]
+api_version = 2
+name = "pool-loading"
+version = "1.0.0"
+
+[nui]
+page = "ui/load.html"
+loadscreen = "ui/load.html"
+layer = "loading"
+"#,
+        &[("ui/load.html", "<!doctype html><html><body>Pool</body></html>")],
+    );
+
+    write_resource(
+        &pool,
+        "pool-chat",
+        r#"
+[resource]
+api_version = 2
+name = "pool-chat"
+version = "1.0.0"
+
+[nui]
+page = "ui/chat.html"
+layer = "chat"
+"#,
+        &[("ui/chat.html", "<!doctype html><html><body>Chat</body></html>")],
+    );
+
+    let target_loading = write_resource(
+        &root,
+        "my-loading",
+        r#"
+[resource]
+api_version = 2
+name = "my-loading"
+version = "1.0.0"
+
+[nui]
+page = "ui/index.html"
+loadscreen = "ui/index.html"
+layer = "loading"
+"#,
+        &[("ui/index.html", "<!doctype html><html><body>Mine</body></html>")],
+    );
+
+    let target_chat = write_resource(
+        &root,
+        "my-chat",
+        r#"
+[resource]
+api_version = 2
+name = "my-chat"
+version = "1.0.0"
+
+[nui]
+page = "ui/chat.html"
+layer = "chat"
+"#,
+        &[("ui/chat.html", "<!doctype html><html><body>MyChat</body></html>")],
+    );
+
+    // Standalone single-resource `conflicts` against `--resources-dir pool` must catch both loadscreen & loading layer.
+    let rep_load = run_conflicts_check(&target_loading, Some(&pool)).expect("conflicts check");
+    assert!(
+        rep_load
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:loadscreen"),
+        "expected nui:loadscreen conflict against pool, got {:?}",
+        rep_load.diagnostics
+    );
+    assert!(
+        rep_load
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:layer:loading"),
+        "expected nui:layer:loading conflict against pool, got {:?}",
+        rep_load.diagnostics
+    );
+
+    // `validate_path` on a single resource must also catch the pool conflict.
+    let val_load = validate_path(&target_loading, Some(&pool)).expect("validate_path");
+    assert!(!val_load.is_ok(), "validate_path must fail on pool loadscreen collision");
+
+    // Chat exclusive layer collision against pool must also be caught.
+    let rep_chat = run_conflicts_check(&target_chat, Some(&pool)).expect("conflicts chat");
+    assert!(
+        rep_chat
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:layer:chat"),
+        "expected nui:layer:chat conflict against pool, got {:?}",
+        rep_chat.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn member_access_exports_and_method_calls_do_not_false_positive() {
+    let root = unique_tmp_dir("member_access_guard");
+
+    write_resource(
+        &root,
+        "js-module",
+        r#"
+[resource]
+api_version = 2
+name = "js-module"
+version = "1.0.0"
+runtime = "js"
+
+[scripts]
+server = ["server.js"]
+"#,
+        &[(
+            "server.js",
+            "const module = { exports: { helper: { run() {} } } };\n\
+             module.exports['helper'].run();\n\
+             const obj = { exports() {} };\n\
+             obj.exports('not_a_global', () => {});\n\
+             function getObj() { return { exports: { a: { b() {} } }, RegisterCommand() {} }; }\n\
+             getObj().exports.a.b();\n\
+             getObj().RegisterCommand('shared_cmd', () => {});\n\
+             const arr = [{ RegisterCommand() {} }];\n\
+             arr[0].RegisterCommand('shared_cmd', () => {});\n\
+             /* unterminated block comment at EOF should not leak last char x",
+        )],
+    );
+
+    write_resource(
+        &root,
+        "lua-real",
+        r#"
+[resource]
+api_version = 2
+name = "lua-real"
+version = "1.0.0"
+
+[scripts]
+server = ["server.lua"]
+client = ["client.lua"]
+"#,
+        &[
+            (
+                "server.lua",
+                "RegisterCommand('shared_cmd', function() end, false)\n\
+                 local helper = { RegisterCommand = function() end }\n\
+                 helper:RegisterCommand('shared_cmd', function() end)\n",
+            ),
+            (
+                "client.lua",
+                "RegisterNUICallback({'list_cb'}, function(_, cb) cb({}) end)\n",
+            ),
+        ],
+    );
+
+    let report = run_conflicts_check(&root, None).expect("conflicts check");
+    assert_eq!(
+        report.error_count(),
+        0,
+        "member accesses must not trigger false-positive errors: {:?}",
+        report.diagnostics
+    );
+    assert_eq!(
+        report.unknown_count(),
+        1,
+        "expected exactly 1 UNKNOWN for RegisterNUICallback literal list, got: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report.diagnostics[0].identifier.starts_with("RegisterNUICallback@lua-real/client.lua:1")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn missing_client_export_points_to_client_exports_manifest_line() {
+    let root = unique_tmp_dir("client_export_line");
+
+    write_resource(
+        &root,
+        "provider",
+        r#"[resource]
+api_version = 2
+name = "provider"
+version = "1.0.0"
+
+[exports]
+server = [{ name = "SrvFn", params = [], returns = "boolean" }]
+client = [{ name = "CliFn", params = [], returns = "boolean" }]
+"#,
+        &[],
+    );
+
+    write_resource(
+        &root,
+        "caller",
+        r#"[resource]
+api_version = 2
+name = "caller"
+version = "1.0.0"
+dependencies = ["provider"]
+
+[scripts]
+client = ["client.lua"]
+"#,
+        &[("client.lua", "exports['provider']:MissingClientFn()\n")],
+    );
+
+    let report = run_conflicts_check(&root, None).expect("conflicts check");
+    let diag = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == ConflictKind::MissingExport)
+        .expect("missing client export diagnostic");
+    let provider_owner = diag
+        .owners
+        .iter()
+        .find(|o| o.resource == "provider")
+        .expect("provider owner");
+    assert_eq!(
+        provider_owner.line, 8,
+        "client-side missing export should point to [exports].client line (8)"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
