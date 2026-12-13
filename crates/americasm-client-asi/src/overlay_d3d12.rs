@@ -1176,15 +1176,34 @@ mod d3d12_backend {
         }
     }
 
+    struct RetiredOverlayBatch {
+        _overlay_tex: Option<ID3D12Resource>,
+        upload_bufs: Vec<ID3D12Resource>,
+        upload_mapped: Vec<*mut u8>,
+        _srv_heap: Option<ID3D12DescriptorHeap>,
+    }
+
+    impl Drop for RetiredOverlayBatch {
+        fn drop(&mut self) {
+            for (up, mapped) in self.upload_bufs.iter().zip(self.upload_mapped.iter_mut()) {
+                if !mapped.is_null() {
+                    // SAFETY: `RetiredOverlayBatch` is only dropped after GPU fence completion
+                    // or confirmed device loss, so unmapping its upload buffers is safe.
+                    unsafe { up.Unmap(0, None) };
+                    *mapped = ptr::null_mut();
+                }
+            }
+        }
+    }
+
     struct GpuCompositor {
         device_raw: usize,
         device: ID3D12Device,
         cmd_allocs: Vec<ID3D12CommandAllocator>,
-        frame_fence_values: Vec<u64>,
+        slots: super::GpuSlotTracker<RetiredOverlayBatch>,
         last_inworld_upload_at: Option<std::time::Instant>,
         cmd_list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
-        fence_value: u64,
         fence_event: HANDLE,
         root_sig: ID3D12RootSignature,
         pso: ID3D12PipelineState,
@@ -1200,9 +1219,6 @@ mod d3d12_backend {
         tex_height: u32,
         upload_row_pitch: u32,
         tex_in_srv_state: bool,
-        /// A command list was executed but its fence signal failed, so nothing tells us when
-        /// the GPU is done with it. No new work is submitted until a later signal covers it.
-        unsignaled_submit: bool,
     }
 
     // SAFETY: `GpuCompositor` is synchronized strictly behind `RENDERER` mutex.
@@ -1210,21 +1226,25 @@ mod d3d12_backend {
 
     impl Drop for GpuCompositor {
         fn drop(&mut self) {
-            // SAFETY: wait for any in-flight GPU work before unmapping/releasing resources.
-            let idle = !self.unsignaled_submit
-                && (self.fence_value == 0
-                    || unsafe {
-                        wait_for_fence_value(&self.fence, self.fence_event, self.fence_value)
-                    });
+            // Shutdown path (handled separately from normal nonblocking Present): wait boundedly
+            // unless device loss is already confirmed.
+            let device_removed = unsafe { self.device.GetDeviceRemovedReason().is_err() };
+            let last_fence = self.slots.last_submitted_fence();
+            let idle = device_removed
+                || (!self.slots.unsignaled_submit()
+                    && (last_fence == 0
+                        || unsafe {
+                            wait_for_fence_value(&self.fence, self.fence_event, last_fence)
+                        }));
             if !idle {
-                // The GPU may still read our upload buffers and texture, and record from our
-                // allocators. Releasing them now is a use-after-free on the GPU; a one-off leak
-                // of a stalled compositor is the safe trade. Backbuffers are also owned by the
-                // swapchain, so dropping our references to them is fine.
+                // The GPU may still read our active or retired upload buffers/textures and record
+                // from our allocators. Releasing them now is a use-after-free on the GPU; a
+                // one-off leak of a stalled compositor is the safe trade.
                 crate::diag_log::log(
                     "overlay_gpu_drop",
                     "GPU did not finish our last frame: leaking overlay buffers instead of freeing them",
                 );
+                self.slots.forget_retired();
                 std::mem::forget(std::mem::take(&mut self.upload_bufs));
                 std::mem::forget(self.overlay_tex.take());
                 std::mem::forget(std::mem::take(&mut self.cmd_allocs));
@@ -1240,6 +1260,7 @@ mod d3d12_backend {
                 // The event may still be signalled by the driver later: keep the handle open.
                 return;
             }
+            let _ = self.slots.reap_retired(u64::MAX, true);
             for (up, mapped) in self.upload_bufs.iter().zip(self.upload_mapped.iter_mut()) {
                 if !mapped.is_null() {
                     // SAFETY: matching Unmap for mapped per-backbuffer upload buffer before release.
@@ -1573,20 +1594,19 @@ mod d3d12_backend {
         if let Ok(mut slot) = renderer_lock().lock()
             && let Some(ref mut comp) = slot.compositor
         {
-            // SAFETY: drain in-flight overlay command lists before releasing swapchain backbuffers.
-            let idle = !comp.unsignaled_submit
-                && unsafe { wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value) };
+            // Nonblocking resize check: backbuffers must always be released for `ResizeBuffers`,
+            // while any in-flight command allocators / upload buffers keep their fence tracking
+            // until GPU completion or confirmed device loss (never zeroed early!).
+            let device_removed = unsafe { comp.device.GetDeviceRemovedReason().is_err() };
+            let completed = unsafe { comp.fence.GetCompletedValue() };
+            let idle = comp.slots.on_resize(completed, device_removed);
             if !idle {
-                // `ResizeBuffers` needs every backbuffer reference gone, so they are released
-                // anyway: the swapchain owns them and the game drains its queue (which is also our
-                // queue) before resizing. Our upload buffers stay alive with the compositor.
                 crate::diag_log::log(
                     "overlay_gpu_resize",
-                    "GPU had not finished our last frame when the swapchain resized",
+                    "GPU still in flight on swapchain resize: preserving slot fences and retiring old uploads until completion",
                 );
             }
             comp.backbuffers.clear();
-            comp.frame_fence_values.fill(0);
             comp.last_inworld_upload_at = None;
         }
     }
@@ -1724,7 +1744,7 @@ mod d3d12_backend {
             let bb_idx = bb_idx_u32 as usize;
             if bb_idx >= comp.backbuffers.len()
                 || bb_idx >= comp.cmd_allocs.len()
-                || bb_idx >= comp.frame_fence_values.len()
+                || comp.slots.slot_fence(bb_idx).is_none()
                 || bb_idx >= comp.upload_bufs.len()
                 || bb_idx >= comp.upload_mapped.len()
             {
@@ -1735,24 +1755,37 @@ mod d3d12_backend {
                 return true;
             }
 
-            // Wait ONLY if this specific backbuffer slot (2-3 frames old) is still in flight on GPU.
-            // Because each backbuffer owns its own upload buffer, we NEVER stall on the previous frame!
-            if comp.unsignaled_submit {
-                // An earlier frame's signal failed. A new signal on the same queue comes after
-                // that frame, so once it is in, every slot may wait on it; until then, submit
-                // nothing that could reuse memory the GPU still reads.
-                comp.fence_value = comp.fence_value.wrapping_add(1).max(1);
-                if queue.Signal(&comp.fence, comp.fence_value).is_err() {
+            // Nonblocking per-backbuffer slot check (U06): NEVER stall `Present()` on a 5-second
+            // fence wait! Reap retired uploads whose fences have completed, recover any failed
+            // prior signal, and immediately skip occupied slots until the GPU finishes them.
+            let completed_fence = comp.fence.GetCompletedValue();
+            match comp
+                .slots
+                .poll_slot_nonblocking(bb_idx, completed_fence, false)
+            {
+                super::SlotPollDecision::Ready => {}
+                super::SlotPollDecision::NeedsSignalRecovery => {
+                    let recovery_fence = comp.slots.next_fence_value();
+                    if queue.Signal(&comp.fence, recovery_fence).is_err() {
+                        return true;
+                    }
+                    comp.slots.record_signal_recovered(recovery_fence);
+                    crate::diag_log::log(
+                        "overlay_gpu_signal",
+                        "recovered after a failed fence signal",
+                    );
+                    if comp.slots.poll_slot_nonblocking(
+                        bb_idx,
+                        comp.fence.GetCompletedValue(),
+                        false,
+                    ) != super::SlotPollDecision::Ready
+                    {
+                        return true;
+                    }
+                }
+                super::SlotPollDecision::BusySkip | super::SlotPollDecision::InvalidSlot => {
                     return true;
                 }
-                comp.frame_fence_values.fill(comp.fence_value);
-                comp.unsignaled_submit = false;
-                crate::diag_log::log("overlay_gpu_signal", "recovered after a failed fence signal");
-            }
-            let pending_fence = comp.frame_fence_values[bb_idx];
-            if !wait_for_fence_value(&comp.fence, comp.fence_event, pending_fence) {
-                // Still on the GPU: skip this frame rather than reuse its upload/allocator.
-                return true;
             }
 
             let need_initial_upload = !comp.tex_in_srv_state;
@@ -2120,20 +2153,17 @@ mod d3d12_backend {
             crate::boot_guard::note_first_overlay_frame();
 
             // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
-            comp.fence_value = comp.fence_value.wrapping_add(1);
-            if comp.fence_value == 0 {
-                comp.fence_value = 1;
-            }
-            if queue.Signal(&comp.fence, comp.fence_value).is_err() {
-                comp.unsignaled_submit = true;
+            let fence_val = comp.slots.next_fence_value();
+            if queue.Signal(&comp.fence, fence_val).is_err() {
+                comp.slots.record_submit_signal_failed();
                 crate::diag_log::log(
                     "overlay_gpu_signal",
                     "fence signal failed after submit: holding new overlay work",
                 );
             } else {
-                comp.frame_fence_values[bb_idx] = comp.fence_value;
+                comp.slots.record_submit_signaled(bb_idx, fence_val);
                 if let Some((rb, rw, rh, pitch, fmt, out_path)) = qa_readback
-                    && wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value)
+                    && wait_for_fence_value(&comp.fence, comp.fence_event, fence_val)
                 {
                     save_readback_bmp(&rb, rw, rh, pitch, fmt, &out_path);
                 }
@@ -2582,11 +2612,10 @@ mod d3d12_backend {
             device_raw,
             device: device.clone(),
             cmd_allocs,
-            frame_fence_values: vec![0; alloc_count],
+            slots: super::GpuSlotTracker::new(alloc_count),
             last_inworld_upload_at: None,
             cmd_list,
             fence,
-            fence_value: 0,
             fence_event,
             root_sig,
             pso,
@@ -2602,7 +2631,6 @@ mod d3d12_backend {
             tex_height: 0,
             upload_row_pitch: 0,
             tex_in_srv_state: false,
-            unsignaled_submit: false,
         })
     }
 
@@ -2621,8 +2649,8 @@ mod d3d12_backend {
                 return false;
             };
             comp.cmd_allocs.push(alloc);
-            comp.frame_fence_values.push(0);
         }
+        comp.slots.ensure_slots(comp.cmd_allocs.len());
         // The heap was sized for the swapchain seen at creation; grow it before writing past it
         // (d3d12-01). RTV heaps are CPU-only, so dropping the old one is safe once recorded.
         if unsafe { comp.rtv_heap.GetDesc() }.NumDescriptors < buffer_count {
@@ -2661,22 +2689,39 @@ mod d3d12_backend {
         height: u32,
         upload_slots: usize,
     ) -> bool {
-        if comp.fence_value != 0 {
-            // SAFETY: ensure GPU is no longer reading the previous overlay texture or upload buffers.
-            if !unsafe { wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value) } {
-                return false;
-            }
-            comp.frame_fence_values.fill(0);
+        // Retire any in-flight overlay texture, upload buffers, and SRV heap nonblockingly until
+        // GPU completion or confirmed device loss — never stall `Present()` for 5 seconds and
+        // never drop/unmap resources the GPU may still be reading.
+        let device_removed = unsafe { comp.device.GetDeviceRemovedReason().is_err() };
+        let completed = unsafe { comp.fence.GetCompletedValue() };
+        let _ = comp.slots.reap_retired(completed, device_removed);
+        let in_flight = !device_removed && comp.slots.has_in_flight_work(completed);
+        let has_prev = comp.overlay_tex.is_some() || !comp.upload_bufs.is_empty();
+        if has_prev {
+            let prev_srv = if in_flight {
+                let Ok(new_srv_heap): Result<ID3D12DescriptorHeap, _> = (unsafe {
+                    comp.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                }) else {
+                    return false;
+                };
+                Some(std::mem::replace(&mut comp.srv_heap, new_srv_heap))
+            } else {
+                None
+            };
+            let retired_batch = RetiredOverlayBatch {
+                _overlay_tex: comp.overlay_tex.take(),
+                upload_bufs: std::mem::take(&mut comp.upload_bufs),
+                upload_mapped: std::mem::take(&mut comp.upload_mapped),
+                _srv_heap: prev_srv,
+            };
+            comp.slots
+                .retire_resources(retired_batch, completed, device_removed);
         }
-        for (up, mapped) in comp.upload_bufs.iter().zip(comp.upload_mapped.iter_mut()) {
-            if !mapped.is_null() {
-                unsafe { up.Unmap(0, None) };
-                *mapped = ptr::null_mut();
-            }
-        }
-        comp.overlay_tex = None;
-        comp.upload_bufs.clear();
-        comp.upload_mapped.clear();
         comp.tex_in_srv_state = false;
         comp.last_inworld_upload_at = None;
 
@@ -3504,5 +3549,280 @@ mod nui_emergency_release_tests {
 
         super::OVERLAY_HOOKS_INSTALLED.store(prev_hooks, Ordering::Release);
         super::OVERLAY_FRAME_RENDERED.store(prev_rendered, Ordering::Release);
+    }
+}
+
+/// Pure, deterministic GPU frame-slot and retired-resource lifecycle tracker (U06).
+///
+/// Decoupled from Win32/COM handles so nonblocking Present slot skips, failed fence signals,
+/// resize-under-load slot preservation, retired upload/texture/allocator lifetime, and confirmed
+/// device-loss reclamation are thoroughly unit-tested without a live GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotPollDecision {
+    /// Slot's previous GPU work has completed; safe to reset allocator & overwrite upload buffer.
+    Ready,
+    /// Slot is still in flight on the GPU; skip this Present nonblockingly (zero blocking wait).
+    BusySkip,
+    /// A prior submission failed `queue.Signal`; recover by signaling a new fence first.
+    NeedsSignalRecovery,
+    /// Slot index out of range.
+    InvalidSlot,
+}
+
+struct GpuSlotTracker<T> {
+    slot_fences: Vec<u64>,
+    last_submitted_fence: u64,
+    unsignaled_submit: bool,
+    retired: Vec<(Option<u64>, T)>,
+    skipped_busy_frames: u64,
+}
+
+impl<T> GpuSlotTracker<T> {
+    fn new(slot_count: usize) -> Self {
+        Self {
+            slot_fences: vec![0; slot_count],
+            last_submitted_fence: 0,
+            unsignaled_submit: false,
+            retired: Vec::new(),
+            skipped_busy_frames: 0,
+        }
+    }
+
+    fn ensure_slots(&mut self, slot_count: usize) {
+        if self.slot_fences.len() < slot_count {
+            self.slot_fences.resize(slot_count, 0);
+        }
+    }
+
+    fn slot_fence(&self, slot_idx: usize) -> Option<u64> {
+        self.slot_fences.get(slot_idx).copied()
+    }
+
+    fn last_submitted_fence(&self) -> u64 {
+        self.last_submitted_fence
+    }
+
+    fn unsignaled_submit(&self) -> bool {
+        self.unsignaled_submit
+    }
+
+    fn retired_len(&self) -> usize {
+        self.retired.len()
+    }
+
+    fn skipped_busy_frames(&self) -> u64 {
+        self.skipped_busy_frames
+    }
+
+    fn next_fence_value(&mut self) -> u64 {
+        let next = self.last_submitted_fence.wrapping_add(1);
+        if next == 0 { 1 } else { next }
+    }
+
+    fn record_submit_signaled(&mut self, slot_idx: usize, fence_val: u64) {
+        self.last_submitted_fence = fence_val;
+        if let Some(slot) = self.slot_fences.get_mut(slot_idx) {
+            *slot = fence_val;
+        }
+    }
+
+    fn record_submit_signal_failed(&mut self) {
+        self.unsignaled_submit = true;
+    }
+
+    fn record_signal_recovered(&mut self, recovery_fence: u64) {
+        self.last_submitted_fence = recovery_fence;
+        self.slot_fences.fill(recovery_fence);
+        for (fence_opt, _) in &mut self.retired {
+            if fence_opt.is_none() {
+                *fence_opt = Some(recovery_fence);
+            }
+        }
+        self.unsignaled_submit = false;
+    }
+
+    fn reap_retired(&mut self, completed_fence: u64, device_removed: bool) -> usize {
+        let before = self.retired.len();
+        if device_removed || completed_fence == u64::MAX {
+            self.retired.clear();
+            self.slot_fences.fill(0);
+            self.unsignaled_submit = false;
+            return before;
+        }
+        self.retired
+            .retain(|(fence_opt, _)| fence_opt.is_none_or(|f| completed_fence < f));
+        before.saturating_sub(self.retired.len())
+    }
+
+    fn forget_retired(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.retired));
+    }
+
+    fn poll_slot_nonblocking(
+        &mut self,
+        slot_idx: usize,
+        completed_fence: u64,
+        device_removed: bool,
+    ) -> SlotPollDecision {
+        let _ = self.reap_retired(completed_fence, device_removed);
+        if self.unsignaled_submit {
+            return SlotPollDecision::NeedsSignalRecovery;
+        }
+        let Some(&pending) = self.slot_fences.get(slot_idx) else {
+            return SlotPollDecision::InvalidSlot;
+        };
+        if completed_fence < pending {
+            self.skipped_busy_frames = self.skipped_busy_frames.saturating_add(1);
+            return SlotPollDecision::BusySkip;
+        }
+        SlotPollDecision::Ready
+    }
+
+    fn on_resize(&mut self, completed_fence: u64, device_removed: bool) -> bool {
+        let _ = self.reap_retired(completed_fence, device_removed);
+        let idle = device_removed
+            || completed_fence == u64::MAX
+            || (!self.unsignaled_submit && completed_fence >= self.last_submitted_fence);
+        if idle {
+            self.slot_fences.fill(0);
+        }
+        idle
+    }
+
+    fn retire_resources(&mut self, res: T, completed_fence: u64, device_removed: bool) {
+        let _ = self.reap_retired(completed_fence, device_removed);
+        let idle = device_removed
+            || completed_fence == u64::MAX
+            || (!self.unsignaled_submit && completed_fence >= self.last_submitted_fence);
+        if idle {
+            drop(res);
+        } else if self.unsignaled_submit {
+            self.retired.push((None, res));
+        } else {
+            self.retired.push((Some(self.last_submitted_fence), res));
+        }
+    }
+
+    fn has_in_flight_work(&self, completed_fence: u64) -> bool {
+        self.unsignaled_submit || completed_fence < self.last_submitted_fence || !self.retired.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod u06_gpu_slot_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{GpuSlotTracker, SlotPollDecision};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn u06_failed_resize_drain_must_not_clear_in_flight_slot_fences() {
+        let mut tracker: GpuSlotTracker<()> = GpuSlotTracker::new(3);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+        let f2 = tracker.next_fence_value();
+        tracker.record_submit_signaled(1, f2);
+
+        // GPU has not completed f1 or f2 when ResizeBuffers fires.
+        let idle = tracker.on_resize(0, false);
+        assert!(!idle);
+        // Slot 0 and 1 MUST stay protected (nonblocking skip) until GPU completes their fences!
+        assert_eq!(tracker.slot_fence(0), Some(f1));
+        assert_eq!(tracker.slot_fence(1), Some(f2));
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, 0, false),
+            SlotPollDecision::BusySkip
+        );
+        assert_eq!(tracker.skipped_busy_frames(), 1);
+        // Once GPU reaches f1, slot 0 becomes ready while slot 1 stays busy.
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f1, false),
+            SlotPollDecision::Ready
+        );
+        assert_eq!(
+            tracker.poll_slot_nonblocking(1, f1, false),
+            SlotPollDecision::BusySkip
+        );
+    }
+
+    #[test]
+    fn u06_retired_uploads_and_textures_wait_until_gpu_completion_or_device_loss() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut tracker = GpuSlotTracker::new(2);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+
+        // Resize while GPU is still at fence 0: old upload/texture batch MUST stay alive!
+        tracker.retire_resources(DropCounter(Arc::clone(&drops)), 0, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "must not drop while GPU still reading");
+        assert_eq!(tracker.retired_len(), 1);
+
+        // Still at fence 0: stays retired.
+        assert_eq!(tracker.reap_retired(0, false), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // GPU completes f1: retired batch is now safely reclaimed!
+        assert_eq!(tracker.reap_retired(f1, false), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.retired_len(), 0);
+    }
+
+    #[test]
+    fn u06_failed_signal_keeps_retired_resources_alive_until_recovery_fence_completes() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut tracker = GpuSlotTracker::new(2);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+        // Next frame executed on GPU, but queue.Signal failed!
+        tracker.record_submit_signal_failed();
+
+        // Resize happens while unsignaled submit is pending.
+        assert!(!tracker.on_resize(f1, false));
+        tracker.retire_resources(DropCounter(Arc::clone(&drops)), f1, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f1, false),
+            SlotPollDecision::NeedsSignalRecovery
+        );
+
+        // Recovery signals f2: retired batch becomes bound to f2 and STILL cannot drop at f1!
+        let f2 = tracker.next_fence_value();
+        tracker.record_signal_recovered(f2);
+        assert_eq!(tracker.reap_retired(f1, false), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f1, false),
+            SlotPollDecision::BusySkip
+        );
+
+        // Once GPU reaches f2, retired batch is reclaimed and slot 0 is ready!
+        assert_eq!(
+            tracker.poll_slot_nonblocking(0, f2, false),
+            SlotPollDecision::Ready
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn u06_confirmed_device_loss_reclaims_retired_resources_immediately() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut tracker = GpuSlotTracker::new(2);
+        let f1 = tracker.next_fence_value();
+        tracker.record_submit_signaled(0, f1);
+        tracker.record_submit_signal_failed();
+        tracker.retire_resources(DropCounter(Arc::clone(&drops)), 0, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Confirmed device loss (TDR / DXGI_ERROR_DEVICE_REMOVED) frees retired resources.
+        assert_eq!(tracker.reap_retired(0, true), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!tracker.unsignaled_submit());
     }
 }
