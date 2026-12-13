@@ -4716,6 +4716,15 @@ impl Server {
             .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
             .collect();
         self.resource_mgr.sync_player_healths(healths);
+        let env = self.world_state.env();
+        self.resource_mgr
+            .sync_world_env(americasm_scripting::WorldEnvView {
+                hour: env.hour,
+                minute: env.minute,
+                second: env.second,
+                weather: self.weather_name.clone(),
+                frozen: env.freeze_clock,
+            });
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr
@@ -4938,6 +4947,22 @@ impl Server {
             match op {
                 ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
                     self.apply_script_appearance(target_id, &patch, now);
+                }
+                ServerWorldOp::SetWorldEnv(patch) => {
+                    // The same path as the web panel's world policy, with its weather list.
+                    let weather = patch
+                        .weather
+                        .filter(|w| crate::admin_http::VALID_WORLD_WEATHERS.contains(&w.as_str()));
+                    let policy = crate::admin_http::WorldPolicyPatch {
+                        clock_hour: patch.hour,
+                        clock_minute: patch.minute,
+                        clock_frozen: patch.frozen,
+                        weather,
+                        ..Default::default()
+                    };
+                    if !policy.is_empty() {
+                        let _ = self.apply_world_policy_patch(&policy);
+                    }
                 }
                 ServerWorldOp::TeleportPlayer {
                     target_id,

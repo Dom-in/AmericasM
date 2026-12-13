@@ -15,6 +15,7 @@
 pub mod convert;
 pub mod sandbox;
 mod settings_tab_lua;
+mod world_env_lua;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -297,6 +298,8 @@ struct BridgeState {
     /// Current owner of each server-tracked entity (net ID -> player), for `NetworkGetEntityOwner`.
     entity_owners: HashMap<u32, PlayerId>,
     local_player: Option<LocalPlayerSnapshot>,
+    /// The server's world clock and weather (server side).
+    world_env: Option<americasm_scripting::WorldEnvView>,
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
     bag_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>>,
@@ -365,6 +368,7 @@ impl Default for BridgeState {
             player_buckets: HashMap::new(),
             entity_owners: HashMap::new(),
             local_player: None,
+            world_env: None,
             shop_zones: Arc::from([]),
             shop_zones_version: None,
             bag_cache: BTreeMap::new(),
@@ -465,6 +469,7 @@ impl BridgeState {
             self.ace_engine = ace;
         }
         self.local_player = host.local_player_snapshot();
+        self.world_env = host.world_env();
         if let Some(local) = &self.local_player
             && local.player_id.is_valid()
         {
@@ -838,6 +843,9 @@ impl BridgeState {
                 }
                 ServerWorldOp::SetPlayerHealth { target_id, health } => {
                     let _ = host.set_player_health(&res, target_id, health)?;
+                }
+                ServerWorldOp::SetWorldEnv(patch) => {
+                    let _ = host.set_world_env(&res, patch)?;
                 }
                 ServerWorldOp::GivePlayerWeapon {
                     target_id,
@@ -1958,6 +1966,11 @@ impl LuaScriptRuntime {
         //     `RemoveSettingsTab`, `GetSettingsValue`, `SetSettingsValue`.
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
+        }
+        // 8c. The world clock and weather (server only): `SetWorldTime`, `SetWorldWeather`,
+        //     `FreezeWorldTime`, `GetWorldTime`, `GetWorldWeather`.
+        if self.side == ScriptSide::Server {
+            self.install_world_env(&globals, lua, &res_arc)?;
         }
 
         // 9. `OnTick(handler)` (hard-capped at `MAX_TICK_HANDLERS_PER_VM` per resource)

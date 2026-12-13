@@ -782,6 +782,11 @@ impl ResourceManager {
         self.runtime.sync_player_healths(healths);
     }
 
+    /// The world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
+    pub fn sync_world_env(&self, env: americasm_scripting::WorldEnvView) {
+        self.host.set_world_env_snapshot(env);
+    }
+
     /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
     pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
         self.runtime.sync_entity_owners(owners);
