@@ -3384,6 +3384,23 @@ fn voice_channel_from_bags(
     (range, freq)
 }
 
+fn note_speaker_activity(
+    active: &mut HashMap<PlayerId, Instant>,
+    incoming: &[americasm_proto::VoiceFrame],
+    listener_radio: u32,
+    now: Instant,
+) {
+    for frame in incoming {
+        // Match audio admission. A packet from a previous channel can arrive after
+        // a retune or cross a routing bucket after the speaking face was cleared.
+        if frame.speaker_id.is_valid()
+            && (frame.radio_freq == 0 || frame.radio_freq == listener_radio)
+        {
+            active.insert(frame.speaker_id, now);
+        }
+    }
+}
+
 /// Follows the server-authorized voice range and radio channel (set by the voice resource on
 /// this player's bag) with the active voice encoder. Before this the HUD showed the new range or
 /// radio channel while the audio stayed on normal proximity.
@@ -7458,11 +7475,12 @@ fn run_script_tick_inner(paused: bool) {
                 if rt_ref.voice_ptt || !incoming_voice.is_empty() {
                     rt_ref.ensure_voice_initialized();
                 }
-                for vf in &incoming_voice {
-                    if vf.speaker_id.is_valid() {
-                        rt_ref.active_speakers.insert(vf.speaker_id, now);
-                    }
-                }
+                note_speaker_activity(
+                    &mut rt_ref.active_speakers,
+                    &incoming_voice,
+                    rt_ref.voice_radio_freq,
+                    now,
+                );
                 if let Some(ref mut voice) = rt_ref.voice {
                     if let Some(lid) = local_id {
                         for _ in 0..4 {
@@ -8609,6 +8627,32 @@ pub unsafe fn dll_dir_from_hmodule(hmodule: *mut core::ffi::c_void) -> Option<Pa
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[test]
+    fn late_radio_does_not_reactivate_a_speaking_face_or_extend_proximity_activity() {
+        let previous = Instant::now();
+        let now = previous + Duration::from_millis(440);
+        let frame = |id, radio_freq| americasm_proto::VoiceFrame {
+            speaker_id: PlayerId(id),
+            seq: 1,
+            codec_id: americasm_voice::CODEC_PCM16,
+            sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        };
+        for listener in [0, 7] {
+            let mut active = HashMap::from([(PlayerId(2), previous)]);
+            // A departed peer has already been removed. Radio traffic can cross worlds.
+            let frames = [frame(2, 42), frame(3, 42), frame(4, 0), frame(5, 7)];
+            note_speaker_activity(&mut active, &frames, listener, now);
+            assert!(!active.contains_key(&PlayerId(3)));
+            assert_eq!(active[&PlayerId(2)], previous);
+            assert_eq!(active[&PlayerId(4)], now);
+            assert_eq!(active.contains_key(&PlayerId(5)), listener == 7);
+        }
+    }
 
     #[test]
     fn the_voice_route_follows_the_server_bags() {
