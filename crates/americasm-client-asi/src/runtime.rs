@@ -4479,7 +4479,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 }
             }
             ClientEvent::PlayerLeft { player_id, reason } => {
-                rt.world_sync.forget_peer_emotes(player_id);
+                rt.world_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
                 if let Some(voice) = &mut rt.voice {
                     voice.remove_speaker(player_id, reason == "routing_bucket");

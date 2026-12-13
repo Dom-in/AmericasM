@@ -2945,6 +2945,9 @@ pub enum OwnVehSpot {
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
+    /// Removed from lookup immediately by the network poll. Only the script
+    /// thread can release their engine objects. Bounded by MAX_REMOTE_PEDS.
+    departing_avatars: Vec<(PlayerId, RemoteAvatar)>,
     rider_positions: HashMap<PlayerId, [f32; 3]>,
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     pending_ped_models: HashMap<(u64, u32), PendingPedModel>,
@@ -3232,9 +3235,19 @@ impl StandaloneWorldSync {
         self.pending_anims.push(anim);
     }
 
-    /// Background polls may have drained emotes before a leave and rejoin
-    /// reached the same script tick. Never dispatch those to the next occupant.
-    pub(crate) fn forget_peer_emotes(&mut self, player_id: PlayerId) {
+    /// The peer may be back with the same model before the next game frame.
+    /// Detach the old lifetime here without making calls on the polling thread.
+    pub(crate) fn peer_left(&mut self, player_id: PlayerId) {
+        if let Some(av) = self.avatars.remove(&player_id) {
+            self.departing_avatars.push((player_id, av));
+        }
+        self.rider_positions.remove(&player_id);
+        self.ped_spawn_cooldown.remove(&player_id);
+        self.wardrobe_mgr.cancel_ped(u64::from(player_id.raw()));
+        self.applied_appearances.remove(&player_id);
+        self.pending_remote_shots
+            .retain(|shot| shot.shooter_id != player_id);
+        self.remote_shot_counts.remove(&player_id);
         self.pending_anims
             .retain(|anim| anim.player_id != player_id);
         self.active_anims.remove(&player_id);
@@ -3811,6 +3824,13 @@ impl StandaloneWorldSync {
         let cv = title.combat_veh_sync;
         let w3d = title.world_3d_sync;
         self.tick_counter = self.tick_counter.wrapping_add(1);
+        // Drain before any presentation or vehicle work can target the
+        // returned player. The normal seat fence still owns delayed releases.
+        while let Some((pid, av)) = self.departing_avatars.pop() {
+            unsafe {
+                self.despawn_avatar_ped(title.base, &ws, &ext, &cv, local_veh_ptr, pid, &av, now)
+            };
+        }
         unsafe { self.flush_seat_fence(title.base, &ws, &ext, &cv, local_veh_ptr, now) };
 
         // 0. Enable `CanAttackFriendly` (flag 121) once per local ped so melee lock-on works
@@ -4307,7 +4327,10 @@ impl StandaloneWorldSync {
         let cv = title.combat_veh_sync;
         let now = Instant::now();
         self.tick_counter = self.tick_counter.wrapping_add(1);
-        for (pid, av) in std::mem::take(&mut self.avatars) {
+        for (pid, av) in std::mem::take(&mut self.departing_avatars)
+            .into_iter()
+            .chain(std::mem::take(&mut self.avatars))
+        {
             unsafe { self.despawn_avatar_ped(title.base, &ws, &ext, &cv, None, pid, &av, now) };
         }
         let vehicles: Vec<RemoteVehicle> = self.vehicles.drain().map(|(_, rv)| rv).collect();
@@ -4332,6 +4355,7 @@ impl StandaloneWorldSync {
             unsafe { engine_ped_model_release(title.base, &ws, &mut stale) };
         }
         self.pending_veh_models.clear();
+        self.rider_positions.clear();
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
@@ -4845,7 +4869,11 @@ impl StandaloneWorldSync {
             handle: av.handle,
             vtable: av.vtable,
         });
-        if !parked {
+        if parked {
+            // The old avatar is no longer addressed by its player id. A
+            // pending seat job can outlive it and must not keep its clip alive.
+            unsafe { crate::emote_clip::release_for_ped(av.ped_ptr) };
+        } else {
             unsafe { engine_destroy_ped(base, ws, av.ped_ptr) };
         }
     }
@@ -4853,6 +4881,8 @@ impl StandaloneWorldSync {
     /// Clears Rust tracking tables without calling into game memory (used during process exit).
     pub fn clear_tracking(&mut self) {
         self.avatars.clear();
+        self.departing_avatars.clear();
+        self.rider_positions.clear();
         self.vehicles.clear();
         self.seat_fence.clear();
         self.pending_ped_models.clear();
@@ -14876,6 +14906,71 @@ mod layout_tests {
             |_| UnseatOutcome::OnFoot
         ));
         assert_eq!(av.possible_vehicles(), [None; 2]);
+    }
+
+    #[test]
+    fn same_tick_return_must_not_reuse_the_old_body_or_its_seat() {
+        let now = Instant::now();
+        let departed = PlayerId(2);
+        let other = PlayerId(3);
+        let mut world = StandaloneWorldSync::new();
+        for pid in [departed, other] {
+            let seat = (NetEntityId(9), 1, 0x210000);
+            let mut av = waiting_avatar(now, SeatTry::new(seat, now));
+            av.ped_model = 0x1234;
+            av.outfit = 3;
+            av.last_pos = [31., 12., 1.];
+            av.exit_retry = Some(ExitRetry::refused(None, now));
+            world.avatars.insert(pid, av);
+            world.rider_positions.insert(pid, [3., 12., 1.]);
+            world.applied_appearances.insert(pid, "old".into());
+            world.ped_spawn_cooldown.insert(pid, now);
+        }
+        // A leave and rejoin can both be drained before a world step.
+        // The new snapshot still has model 0x1234 and outfit 3.
+        world.peer_left(departed);
+        assert!(
+            !world.avatars.contains_key(&departed),
+            "old avatar is still eligible for reuse"
+        );
+        world.peer_left(departed);
+        assert_eq!(world.departing_avatars.len(), 1);
+        assert_eq!(world.departing_avatars[0].0, departed);
+        assert!(world.departing_avatars[0].1.exit_retry.is_some());
+        assert!(!world.rider_positions.contains_key(&departed));
+        assert!(!world.applied_appearances.contains_key(&departed));
+        assert!(!world.ped_spawn_cooldown.contains_key(&departed));
+        assert!(world.avatars[&other].exit_retry.is_some());
+        assert!(world.rider_positions.contains_key(&other));
+        assert!(world.applied_appearances.contains_key(&other));
+        assert!(world.ped_spawn_cooldown.contains_key(&other));
+    }
+
+    #[test]
+    fn same_tick_return_discards_only_prior_cosmetic_events_for_the_departing_peer() {
+        let mut world = StandaloneWorldSync::new();
+        let departed = PlayerId(2);
+        let other = PlayerId(3);
+        let event = |shooter_id, tag| americasm_proto::combat_sync::RemoteShot {
+            shooter_id,
+            weapon_hash: tag,
+            origin: [0.; 3],
+            target: [0.; 3],
+        };
+        world.queue_remote_shot(event(departed, 41));
+        world.queue_remote_shot(event(other, 42));
+        world.remote_shot_counts.insert(departed, 7);
+        world.remote_shot_counts.insert(other, 3);
+        world.peer_left(departed);
+        world.queue_remote_shot(event(departed, 43));
+        let tags: Vec<_> = world
+            .pending_remote_shots
+            .iter()
+            .map(|s| s.weapon_hash)
+            .collect();
+        assert_eq!(tags, [42, 43]);
+        assert!(!world.remote_shot_counts.contains_key(&departed));
+        assert_eq!(world.remote_shot_counts[&other], 3);
     }
 
     #[test]
