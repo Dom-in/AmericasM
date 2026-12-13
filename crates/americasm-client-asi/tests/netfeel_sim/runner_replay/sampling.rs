@@ -6,7 +6,7 @@ use super::{CLEAN, Pause, publish, view};
 pub(super) enum Stall {
     BeforeRead,
     AfterRead,
-    StampAtRead,
+    AfterReadWithCaptureStamp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +35,11 @@ pub(super) fn schedule(pause: Pause, ms: u64) -> Option<(u64, u64)> {
 fn age_at_the_relay_distinguishes_a_blocked_read_from_a_stale_send() {
     for at in [2200, 3400] {
         for phase in [0, 10, 20, 30] {
-            for stall in [Stall::BeforeRead, Stall::AfterRead, Stall::StampAtRead] {
+            for stall in [
+                Stall::BeforeRead,
+                Stall::AfterRead,
+                Stall::AfterReadWithCaptureStamp,
+            ] {
                 let tape = publish(CLEAN, CLEAN, Pause::Read(at, stall), 42, phase);
                 let delayed = tape.delayed.unwrap();
                 let frames = view(&tape, 30, 30, false);
@@ -54,7 +58,7 @@ fn age_at_the_relay_distinguishes_a_blocked_read_from_a_stale_send() {
                 );
                 assert_eq!(
                     delayed.stamp,
-                    if stall == Stall::StampAtRead {
+                    if stall == Stall::AfterReadWithCaptureStamp {
                         delayed.read
                     } else {
                         delayed.sent

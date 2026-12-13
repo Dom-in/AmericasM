@@ -149,7 +149,10 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
         state.seq = seq;
         // read_local_player_state returns the default zero tick. Model the transport's
         // send_local_state rule on this connection clock without constructing a socket.
-        if matches!(pause, Pause::Read(_, sampling::Stall::StampAtRead)) {
+        if matches!(
+            pause,
+            Pause::Read(_, sampling::Stall::AfterReadWithCaptureStamp)
+        ) {
             state.tick_ms = SENDER_EPOCH + read as u32;
         }
         if state.tick_ms == 0 {
