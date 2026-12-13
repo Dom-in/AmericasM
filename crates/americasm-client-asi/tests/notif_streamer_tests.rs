@@ -1797,4 +1797,3 @@ fn f07_unclassified_nui_hidden_by_default_single_toggle_owner_and_clean_restorat
     assert!(!ui.streamer_mode.should_hide_nui_resource("bank-panel"));
     assert!(!ui.streamer_mode.should_hide_nui_resource("unknown-res"));
 }
-

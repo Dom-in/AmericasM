@@ -405,9 +405,8 @@ impl StreamerModeController {
     pub fn unclassified_nui_resources(&self) -> Vec<String> {
         self.nui_privacy_classes
             .iter()
-            .filter_map(|(name, class)| {
-                (*class == NuiPrivacyClass::Unclassified).then(|| name.clone())
-            })
+            .filter(|(_, class)| **class == NuiPrivacyClass::Unclassified)
+            .map(|(name, _)| name.clone())
             .collect()
     }
 
