@@ -543,11 +543,11 @@ impl CoalescedBagQueue {
     /// Replaces tracked committed replication flags from a full [`StateBagStore`] snapshot.
     pub fn reset_committed_from(&mut self, store: &StateBagStore) {
         self.committed_replicated.clear();
-        for delta in store.all_entries_snapshot() {
+        for (target, key, _, _, replicated) in store.iter_entries() {
             self.committed_replicated
-                .entry(delta.target)
+                .entry(target)
                 .or_default()
-                .insert(delta.key, delta.replicated);
+                .insert(key.to_owned(), replicated);
         }
     }
 
@@ -670,6 +670,9 @@ struct HostState {
     key_mappings: Vec<ScriptKeyMapping>,
     state_bags: StateBagStore,
     state_bags_synced_from_store: bool,
+    /// `(source, copy)` mutation epochs right after the last full copy in
+    /// [`InMemoryHostApi::sync_state_bags_from`]: while both still match, the copy is current.
+    synced_bag_epochs: Option<(u64, u64)>,
     dirty_bags: CoalescedBagQueue,
     player_flag_owners: BTreeMap<&'static str, BTreeMap<PlayerId, String>>,
     disposed_flag_writers: BTreeSet<String>,
@@ -746,6 +749,7 @@ impl InMemoryHostApi {
                 key_mappings: Vec::new(),
                 state_bags: StateBagStore::new(),
                 state_bags_synced_from_store: false,
+                synced_bag_epochs: None,
                 dirty_bags: CoalescedBagQueue::new(),
                 player_flag_owners: BTreeMap::new(),
                 disposed_flag_writers: BTreeSet::new(),
@@ -1251,15 +1255,25 @@ impl InMemoryHostApi {
         let HostState {
             state_bags,
             state_bags_synced_from_store,
+            synced_bag_epochs,
             dirty_bags,
             ..
         } = &mut *st;
-        state_bags.clear();
-        for delta in store.all_entries_snapshot() {
-            state_bags.apply_remote(&delta);
+        // Runs every server tick and every client script tick. The copy only changes through
+        // `StateBagStore` methods, so matching epochs on both sides mean the rebuild below
+        // would produce the same store and the same committed flags.
+        let source_epoch = store.mutation_epoch();
+        let current = *state_bags_synced_from_store
+            && *synced_bag_epochs == Some((source_epoch, state_bags.mutation_epoch()));
+        if !current {
+            state_bags.clear();
+            for delta in store.all_entries_snapshot() {
+                state_bags.apply_remote(&delta);
+            }
+            *state_bags_synced_from_store = true;
+            dirty_bags.reset_committed_from(state_bags);
+            *synced_bag_epochs = Some((source_epoch, state_bags.mutation_epoch()));
         }
-        *state_bags_synced_from_store = true;
-        dirty_bags.reset_committed_from(state_bags);
         // Authoritative revives and disconnects need not go through a script.
         for (&key, owners) in &mut st.player_flag_owners {
             owners.retain(|pid, _| {

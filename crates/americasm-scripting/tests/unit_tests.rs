@@ -910,3 +910,41 @@ fn v3_convars_scope_crlf_redaction_and_kvp_isolation() {
         );
     }
 }
+
+#[test]
+fn unchanged_state_bag_sync_keeps_the_copy_and_any_change_on_either_side_rebuilds_it() {
+    use americasm_proto::StateBagStore;
+    let host = InMemoryHostApi::new();
+    let read = |host: &InMemoryHostApi| host.get_state_bag(BagTarget::Global, "a");
+    let mut store = StateBagStore::new();
+    store.apply_authoritative(BagTarget::Global, "a", BagValue::Int(1), true);
+    store.apply_authoritative(BagTarget::Global, "private", BagValue::Int(9), false);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(1)));
+    // A script write the server never applied is still replaced by the next sync, even though
+    // the authoritative store itself did not change.
+    host.set_state_bag("res", BagTarget::Global, "a", BagValue::Int(5), true)
+        .unwrap();
+    assert_eq!(host.drain_dirty_state_bags().len(), 1);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(1)));
+    // Nothing changed on either side: same contents.
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(1)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "private"),
+        Some(BagValue::Int(9))
+    );
+    // Changes and deletions in the authoritative store still arrive.
+    store.apply_authoritative(BagTarget::Global, "a", BagValue::Int(2), true);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), Some(BagValue::Int(2)));
+    store.apply_authoritative(BagTarget::Global, "a", BagValue::Null, true);
+    host.sync_state_bags_from(&store);
+    assert_eq!(read(&host), None);
+    // A different store with the same contents history is never mistaken for the old one.
+    let mut fresh = StateBagStore::new();
+    fresh.apply_authoritative(BagTarget::Global, "a", BagValue::Int(7), true);
+    host.sync_state_bags_from(&fresh);
+    assert_eq!(read(&host), Some(BagValue::Int(7)));
+}

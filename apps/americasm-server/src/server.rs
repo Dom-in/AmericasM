@@ -1821,7 +1821,7 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
 }
 
 /// Per-recipient priority and record of successful snapshot sends for one peer.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PeerDelivery {
     priority: f32,
     last_sent: u32,
@@ -1829,6 +1829,70 @@ struct PeerDelivery {
     confirmed: bool,
     /// Successful sends of this pose only. Bit n is last_sent minus n ticks.
     sent_mask: u64,
+}
+
+/// Direct-indexed per-recipient peer delivery table matching [`SeenIdBitset`].
+///
+/// Player IDs `< 1024` hit an inline `Vec<Option<PeerDelivery>>` in O(1) without SipHash probes
+/// inside the `N * N * 25 Hz` snapshot fanout inner loop; higher IDs spill cleanly to `overflow`.
+#[derive(Clone, Debug, Default)]
+struct PeerPriorityTable {
+    inline: Vec<Option<PeerDelivery>>,
+    overflow: HashMap<u32, PeerDelivery>,
+}
+
+impl PeerPriorityTable {
+    const INLINE_LIMIT: usize = 1024;
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(always)]
+    fn get_or_insert_default(&mut self, raw_id: u32) -> &mut PeerDelivery {
+        let idx = raw_id as usize;
+        if idx < Self::INLINE_LIMIT {
+            if idx >= self.inline.len() {
+                self.inline.resize(idx + 1, None);
+            }
+            self.inline[idx].get_or_insert_with(PeerDelivery::default)
+        } else {
+            self.overflow.entry(raw_id).or_default()
+        }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, raw_id: &u32) -> Option<&mut PeerDelivery> {
+        let idx = *raw_id as usize;
+        if idx < Self::INLINE_LIMIT {
+            self.inline.get_mut(idx).and_then(Option::as_mut)
+        } else {
+            self.overflow.get_mut(raw_id)
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn get(&self, raw_id: &u32) -> Option<&PeerDelivery> {
+        let idx = *raw_id as usize;
+        if idx < Self::INLINE_LIMIT {
+            self.inline.get(idx).and_then(Option::as_ref)
+        } else {
+            self.overflow.get(raw_id)
+        }
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, raw_id: &u32) {
+        let idx = *raw_id as usize;
+        if idx < Self::INLINE_LIMIT {
+            if let Some(slot) = self.inline.get_mut(idx) {
+                *slot = None;
+            }
+        } else {
+            self.overflow.remove(raw_id);
+        }
+    }
 }
 
 impl PeerDelivery {
@@ -2036,7 +2100,7 @@ struct ClientSlot {
     has_acked_snapshot: bool,
     egress_budget_bytes: f64,
     egress_bytes_sent: u64,
-    peer_priority: HashMap<u32, PeerDelivery>,
+    peer_priority: PeerPriorityTable,
     nat_rebind_window_start: Instant,
     nat_rebinds_in_window: u32,
     last_nat_rebind: Option<Instant>,
@@ -9444,7 +9508,7 @@ impl Server {
                 has_acked_snapshot: false,
                 egress_budget_bytes: initial_budget,
                 egress_bytes_sent: 0,
-                peer_priority: HashMap::new(),
+                peer_priority: PeerPriorityTable::new(),
                 nat_rebind_window_start: now,
                 nat_rebinds_in_window: 0,
                 last_nat_rebind: None,
@@ -15455,7 +15519,7 @@ impl Server {
     pub fn resmon_json(&self) -> String {
         let s = self.stats();
         let tick_p99 = self.tick_p99_us();
-        let state_bag_count = self.state_bags.replicated_snapshot().len();
+        let state_bag_count = self.state_bags.replicated_len();
         let mut resources_json = Vec::new();
         for res_name in self.resource_mgr.catalog().running().keys() {
             let m = self.resource_mgr.metrics(res_name).unwrap_or_default();
@@ -15904,7 +15968,7 @@ fn send_compact_snapshots_for_client(
         let dist_sq = dx * dx + dy * dy;
         let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
         let is_near = tier == crate::interest::InterestTier::Near;
-        let entry = client.peer_priority.entry(raw_sid).or_default();
+        let entry = client.peer_priority.get_or_insert_default(raw_sid);
         let Some(prio) =
             entry.priority_for_tick(first_sync, is_dirty, actor_changed_tick, ack, tier, phase)
         else {
@@ -21173,6 +21237,28 @@ mod tests {
         );
         assert_eq!(c.egress_bytes_sent, 0);
         assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
+    }
+
+    #[test]
+    fn peer_priority_table_handles_inline_and_overflow_ids() {
+        let mut tbl = PeerPriorityTable::new();
+        assert!(tbl.get(&7).is_none());
+        assert!(tbl.get(&2048).is_none());
+
+        tbl.get_or_insert_default(7).priority = 42.0;
+        tbl.get_or_insert_default(2048).priority = 99.0;
+        assert_eq!(tbl.get(&7).map(|p| p.priority), Some(42.0));
+        assert_eq!(tbl.get(&2048).map(|p| p.priority), Some(99.0));
+
+        tbl.get_mut(&7).unwrap().sent(12);
+        tbl.get_mut(&2048).unwrap().sent(24);
+        assert_eq!(tbl.get(&7).map(|p| p.last_sent), Some(12));
+        assert_eq!(tbl.get(&2048).map(|p| p.last_sent), Some(24));
+
+        tbl.remove(&7);
+        tbl.remove(&2048);
+        assert!(tbl.get(&7).is_none());
+        assert!(tbl.get(&2048).is_none());
     }
 
     #[test]

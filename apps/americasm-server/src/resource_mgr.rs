@@ -919,14 +919,18 @@ impl ResourceManager {
         self.host.sync_state_bags_from(state_bags);
 
         // Sync ALL State Bags (including `replicated == false` server-private bags) from the full
-        // authoritative snapshot so server Lua VMs keep private state (`P1-02`) while pruning
-        // deleted keys and departed player targets.
-        let bag_entries: Vec<(BagTarget, String, BagValue, bool)> = state_bags
-            .all_entries_snapshot()
-            .into_iter()
-            .map(|d| (d.target, d.key, d.value, d.replicated))
-            .collect();
-        self.runtime.replace_host_cache_full(player_map, bag_entries);
+        // authoritative store when its mutation epoch advances (or Lua wrote a bag), skipping the
+        // full clone + cache rebuild on unchanged ticks (`perf-sync`).
+        self.runtime.replace_host_cache_full_if_changed(
+            player_map,
+            state_bags.mutation_epoch(),
+            || {
+                state_bags
+                    .iter_entries()
+                    .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                    .collect::<Vec<_>>()
+            },
+        );
         self.runtime.sync_routing_buckets(bucket_map);
     }
 

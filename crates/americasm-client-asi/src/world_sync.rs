@@ -3089,6 +3089,8 @@ pub struct StandaloneWorldSync {
     prop_bag_revisions: HashMap<NetEntityId, u64>,
     /// Last routing bucket used to filter `replicated_props` (forces rebuild on bucket hop).
     prop_sync_bucket: Option<u32>,
+    /// `StateBagStore::mutation_epoch` that `replicated_props` was last built from.
+    prop_sync_epoch: Option<u64>,
     /// Engine objects standing for `replicated_props` near the local player.
     engine_props: crate::world_props::EnginePropMirror,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
@@ -3096,6 +3098,8 @@ pub struct StandaloneWorldSync {
     ped_bag_revisions: HashMap<NetEntityId, u64>,
     /// Last routing bucket used to filter `replicated_peds`.
     ped_sync_bucket: Option<u32>,
+    /// `StateBagStore::mutation_epoch` that `replicated_peds` was last built from.
+    ped_sync_epoch: Option<u64>,
     /// Whether the S11 `ServerPedBodySupport::MetadataOnly` notice was logged this session.
     server_ped_matrix_logged: bool,
     onesync_pop_mode: String,
@@ -3389,9 +3393,11 @@ impl StandaloneWorldSync {
                     .range(..)
                     .chain(self.desired_doors.range(0..0)),
             };
-            let mut to_probe: Vec<DoorState> = Vec::new();
+            let mut to_probe: [Option<DoorState>; MAX_DOOR_PROBES_PER_TICK] =
+                std::array::from_fn(|_| None);
+            let mut to_probe_len = 0usize;
             for (visited, (&hash, door)) in iter.enumerate() {
-                if probed + to_probe.len() >= MAX_DOOR_PROBES_PER_TICK || visited >= total {
+                if probed + to_probe_len >= MAX_DOOR_PROBES_PER_TICK || visited >= total {
                     break;
                 }
                 next_cursor = Some(hash);
@@ -3399,11 +3405,12 @@ impl StandaloneWorldSync {
                     continue;
                 }
                 if self.applied_doors.get(&hash) != Some(door) {
-                    to_probe.push(door.clone());
+                    to_probe[to_probe_len] = Some(door.clone());
+                    to_probe_len += 1;
                 }
             }
             self.door_retry_cursor = next_cursor;
-            for door in to_probe {
+            for door in to_probe[..to_probe_len].iter_mut().filter_map(Option::take) {
                 probed += 1;
                 if apply(&door) {
                     record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
@@ -3521,26 +3528,30 @@ impl StandaloneWorldSync {
         filter_bucket: Option<u32>,
     ) {
         let bucket_changed = self.prop_sync_bucket != filter_bucket;
+        let epoch = state_bags.mutation_epoch();
+        // Called every frame: nothing to rebuild while neither the bags nor the bucket moved.
+        if !bucket_changed && self.prop_sync_epoch == Some(epoch) {
+            return;
+        }
         self.prop_sync_bucket = filter_bucket;
+        self.prop_sync_epoch = Some(epoch);
         let mut next: BTreeMap<NetEntityId, ReplicatedWorldProp> = BTreeMap::new();
         let mut next_revs: HashMap<NetEntityId, u64> = HashMap::new();
-        for delta in state_bags.replicated_snapshot() {
-            if let BagTarget::Entity(net_id) = delta.target
-                && delta.key == WORLD_PROP_META_BAG_KEY
-                && let BagValue::Str(ref json) = delta.value
-            {
+        for (net_id, value, revision) in state_bags.replicated_entity_values(WORLD_PROP_META_BAG_KEY)
+        {
+            if let BagValue::Str(json) = value {
                 if !bucket_changed
-                    && self.prop_bag_revisions.get(&net_id) == Some(&delta.revision)
+                    && self.prop_bag_revisions.get(&net_id) == Some(&revision)
                     && let Some(existing) = self.replicated_props.get(&net_id)
                 {
                     if filter_bucket.is_none_or(|b| existing.routing_bucket == b) {
                         next.insert(net_id, existing.clone());
                     }
-                    next_revs.insert(net_id, delta.revision);
+                    next_revs.insert(net_id, revision);
                     continue;
                 }
                 if let Some(prop) = parse_world_prop_meta_json(net_id, json) {
-                    next_revs.insert(net_id, delta.revision);
+                    next_revs.insert(net_id, revision);
                     if filter_bucket.is_none_or(|b| prop.routing_bucket == b) {
                         next.insert(net_id, prop);
                     }
@@ -3579,36 +3590,39 @@ impl StandaloneWorldSync {
         filter_bucket: Option<u32>,
     ) {
         let bucket_changed = self.ped_sync_bucket != filter_bucket;
+        let epoch = state_bags.mutation_epoch();
+        if !bucket_changed && self.ped_sync_epoch == Some(epoch) {
+            return;
+        }
         self.ped_sync_bucket = filter_bucket;
+        self.ped_sync_epoch = Some(epoch);
         let mut next: BTreeMap<NetEntityId, ReplicatedServerPed> = BTreeMap::new();
         let mut next_revs: HashMap<NetEntityId, u64> = HashMap::new();
-        for delta in state_bags.replicated_snapshot() {
-            if let BagTarget::Entity(net_id) = delta.target
-                && delta.key == SERVER_PED_META_BAG_KEY
-                && let BagValue::Str(ref json) = delta.value
-            {
+        for (net_id, value, revision) in state_bags.replicated_entity_values(SERVER_PED_META_BAG_KEY)
+        {
+            if let BagValue::Str(json) = value {
                 if !bucket_changed
-                    && self.ped_bag_revisions.get(&net_id) == Some(&delta.revision)
+                    && self.ped_bag_revisions.get(&net_id) == Some(&revision)
                     && let Some(existing) = self.replicated_peds.get(&net_id)
                 {
                     if filter_bucket.is_none_or(|b| existing.routing_bucket == b) {
                         next.insert(net_id, existing.clone());
                     }
-                    next_revs.insert(net_id, delta.revision);
+                    next_revs.insert(net_id, revision);
                     continue;
                 }
                 if let Some(ped) = parse_server_ped_meta_json(net_id, json) {
-                    next_revs.insert(net_id, delta.revision);
+                    next_revs.insert(net_id, revision);
                     if filter_bucket.is_none_or(|b| ped.routing_bucket == b) {
                         next.insert(net_id, ped);
                     }
                 }
-            } else if delta.target == BagTarget::Global
-                && delta.key == "world:pop_mode"
-                && let BagValue::Str(ref mode) = delta.value
-            {
-                self.onesync_pop_mode = mode.clone();
             }
+        }
+        if let Some(BagValue::Str(mode)) =
+            state_bags.replicated_value(BagTarget::Global, "world:pop_mode")
+        {
+            self.onesync_pop_mode.clone_from(mode);
         }
         if !next.is_empty() && !self.server_ped_matrix_logged {
             self.server_ped_matrix_logged = true;
@@ -4805,9 +4819,11 @@ impl StandaloneWorldSync {
         self.replicated_props.clear();
         self.prop_bag_revisions.clear();
         self.prop_sync_bucket = None;
+        self.prop_sync_epoch = None;
         self.replicated_peds.clear();
         self.ped_bag_revisions.clear();
         self.ped_sync_bucket = None;
+        self.ped_sync_epoch = None;
         self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
@@ -5347,9 +5363,11 @@ impl StandaloneWorldSync {
         self.replicated_props.clear();
         self.prop_bag_revisions.clear();
         self.prop_sync_bucket = None;
+        self.prop_sync_epoch = None;
         self.replicated_peds.clear();
         self.ped_bag_revisions.clear();
         self.ped_sync_bucket = None;
+        self.ped_sync_epoch = None;
         self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
@@ -14370,6 +14388,41 @@ mod layout_tests {
         assert!(ws.replicated_props().contains_key(&NetEntityId(11)));
         assert!(!ws.replicated_peds().contains_key(&NetEntityId(20)));
         assert!(ws.replicated_peds().contains_key(&NetEntityId(21)));
+    }
+
+    #[test]
+    fn replicated_props_follow_every_bag_change_while_skipping_unchanged_frames() {
+        let mut ws = StandaloneWorldSync::new();
+        let mut bags = americasm_proto::StateBagStore::new();
+        let prop = |x: f32| {
+            BagValue::Str(format!(r#"{{"model":100,"pos":[{x:.1},2.0,3.0],"heading":0.0,"bucket":0}}"#))
+        };
+        let meta = BagTarget::Entity(NetEntityId(10));
+        bags.apply_authoritative(meta, WORLD_PROP_META_BAG_KEY, prop(1.0), true);
+        ws.sync_replicated_props_for_bucket(&bags, 0);
+        assert_eq!(ws.replicated_props()[&NetEntityId(10)].pos[0], 1.0);
+        let built_from = ws.prop_sync_epoch;
+        // Unchanged frames reuse the last result without walking the bags again.
+        for _ in 0..3 {
+            ws.sync_replicated_props_for_bucket(&bags, 0);
+        }
+        assert_eq!(ws.prop_sync_epoch, built_from);
+        assert_eq!(ws.replicated_props()[&NetEntityId(10)].pos[0], 1.0);
+        // An unrelated player bag still counts as a change (it may not matter, but is cheap).
+        bags.apply_authoritative(BagTarget::Player(PlayerId(3)), "hp", BagValue::Int(5), true);
+        ws.sync_replicated_props_for_bucket(&bags, 0);
+        assert_ne!(ws.prop_sync_epoch, built_from);
+        // Moves, deletions and a replacement store after a reconnect all arrive.
+        bags.apply_authoritative(meta, WORLD_PROP_META_BAG_KEY, prop(4.0), true);
+        ws.sync_replicated_props_for_bucket(&bags, 0);
+        assert_eq!(ws.replicated_props()[&NetEntityId(10)].pos[0], 4.0);
+        bags.apply_authoritative(meta, WORLD_PROP_META_BAG_KEY, BagValue::Null, true);
+        ws.sync_replicated_props_for_bucket(&bags, 0);
+        assert!(ws.replicated_props().is_empty());
+        let mut reconnected = americasm_proto::StateBagStore::new();
+        reconnected.apply_authoritative(meta, WORLD_PROP_META_BAG_KEY, prop(7.0), true);
+        ws.sync_replicated_props_for_bucket(&reconnected, 0);
+        assert_eq!(ws.replicated_props()[&NetEntityId(10)].pos[0], 7.0);
     }
 
     #[test]

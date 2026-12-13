@@ -314,6 +314,9 @@ struct BridgeState {
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
     bag_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>>,
+    /// Source `StateBagStore::mutation_epoch()` matching `bag_cache`, or `None` once Lua writes
+    /// to `bag_cache` or an un-epoched sync replaces it.
+    bag_cache_epoch: Option<u64>,
     convars: ConVarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
@@ -390,6 +393,7 @@ impl Default for BridgeState {
             shop_zones: Arc::from([]),
             shop_zones_version: None,
             bag_cache: BTreeMap::new(),
+            bag_cache_epoch: None,
             convars: ConVarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
@@ -590,6 +594,7 @@ impl BridgeState {
                 }
             }
             self.bag_cache = next_cache;
+            self.bag_cache_epoch = None;
             for (target, k, rep) in removed_changes {
                 self.record_bag_change(target, &k, BagValue::Null, rep);
             }
@@ -675,6 +680,7 @@ impl BridgeState {
                 ));
             }
             if existed {
+                self.bag_cache_epoch = None;
                 self.record_bag_change(target, key, BagValue::Null, rep);
             }
             return;
@@ -698,6 +704,7 @@ impl BridgeState {
                 .insert(key.to_owned(), (val.clone(), rep));
         }
 
+        self.bag_cache_epoch = None;
         if value_changed {
             self.record_bag_change(target, key, val.clone(), rep);
         }
@@ -1398,6 +1405,37 @@ impl LuaScriptRuntime {
         let mut br = self.bridge.lock_recover();
         br.player_count = players.len();
         br.player_positions = players;
+        Self::apply_host_cache_bags(&mut br, bags);
+        br.bag_cache_epoch = None;
+    }
+
+    /// Updates cached player positions every tick, but skips State Bag cache iteration and
+    /// allocation whenever `source_epoch` matches the last synced `StateBagStore::mutation_epoch()`
+    /// and no Lua script wrote to `bag_cache` since. Returns `true` if bags were refreshed.
+    pub fn sync_host_cache_if_changed<I>(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        source_epoch: u64,
+        bags: impl FnOnce() -> I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = (BagTarget, String, BagValue)>,
+    {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        if br.bag_cache_epoch == Some(source_epoch) {
+            return false;
+        }
+        Self::apply_host_cache_bags(&mut br, bags());
+        br.bag_cache_epoch = Some(source_epoch);
+        true
+    }
+
+    fn apply_host_cache_bags(
+        br: &mut BridgeState,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue)>,
+    ) {
         for (t, k, v) in bags {
             if matches!(v, BagValue::Null) {
                 let removed = br
@@ -1460,6 +1498,7 @@ impl LuaScriptRuntime {
             }
         }
         br.bag_cache.retain(|_, map| !map.is_empty());
+        br.bag_cache_epoch = None;
     }
 
     /// Replaces the entire Lua State Bag cache (both replicated and server-private entries) from
@@ -1473,6 +1512,37 @@ impl LuaScriptRuntime {
         let mut br = self.bridge.lock_recover();
         br.player_count = players.len();
         br.player_positions = players;
+        Self::apply_host_cache_full(&mut br, bags);
+        br.bag_cache_epoch = None;
+    }
+
+    /// Updates cached player positions every tick, but skips cloning and rebuilding the full
+    /// `bag_cache` whenever `source_epoch` matches the last synced `StateBagStore::mutation_epoch()`
+    /// and no Lua script modified `bag_cache` since. Returns `true` if bags were rebuilt.
+    pub fn replace_host_cache_full_if_changed<I>(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        source_epoch: u64,
+        bags: impl FnOnce() -> I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        if br.bag_cache_epoch == Some(source_epoch) {
+            return false;
+        }
+        Self::apply_host_cache_full(&mut br, bags());
+        br.bag_cache_epoch = Some(source_epoch);
+        true
+    }
+
+    fn apply_host_cache_full(
+        br: &mut BridgeState,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    ) {
         let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
             BTreeMap::new();
         if let Some(global_map) = br.bag_cache.get(&BagTarget::Global) {
@@ -9118,6 +9188,69 @@ mod watchdog_strike_tests {
         assert_eq!(
             global.get("srv:secret"),
             Some(&(BagValue::Str("keep".to_owned()), false))
+        );
+    }
+
+    #[test]
+    fn epoch_gated_host_cache_sync_skips_unchanged_and_rebuilds_on_any_mutation() {
+        let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let mut calls = 0usize;
+        assert!(rt.replace_host_cache_full_if_changed(
+            HashMap::from([(PlayerId(1), [1.0, 2.0, 3.0])]),
+            10,
+            || {
+                calls += 1;
+                vec![(
+                    BagTarget::Global,
+                    "world:weather".to_owned(),
+                    BagValue::Str("CLEAR".to_owned()),
+                    true,
+                )]
+            },
+        ));
+        assert_eq!(calls, 1);
+
+        // Same epoch: updates player positions without invoking the bag snapshot closure.
+        assert!(!rt.replace_host_cache_full_if_changed(
+            HashMap::from([(PlayerId(1), [9.0, 8.0, 7.0])]),
+            10,
+            || {
+                calls += 1;
+                Vec::new()
+            },
+        ));
+        assert_eq!(calls, 1);
+        assert_eq!(
+            rt.bridge.lock_recover().player_positions.get(&PlayerId(1)),
+            Some(&[9.0, 8.0, 7.0])
+        );
+
+        // Lua write invalidates the cached epoch, forcing a rebuild even on the same source epoch.
+        {
+            let mut br = rt.bridge.lock_recover();
+            br.write_bag(
+                &Arc::from("res"),
+                BagTarget::Global,
+                "world:weather",
+                BagValue::Str("RAIN".to_owned()),
+                true,
+            );
+        }
+        assert!(rt.replace_host_cache_full_if_changed(HashMap::new(), 10, || {
+            calls += 1;
+            vec![(
+                BagTarget::Global,
+                "world:weather".to_owned(),
+                BagValue::Str("CLEAR".to_owned()),
+                true,
+            )]
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(
+            rt.bridge
+                .lock_recover()
+                .get_bag(BagTarget::Global, "world:weather"),
+            Some(&BagValue::Str("CLEAR".to_owned()))
         );
     }
 }
