@@ -1465,12 +1465,16 @@ impl ClientResourceManager {
             None
         };
 
+        let nui_privacy = bundle.manifest.nui.privacy;
         if let Ok(mut guard) = self.shared_bundles.write() {
             guard.insert(name.clone(), bundle.clone());
         }
         self.active_bundles.insert(name.clone(), bundle);
 
         if let Some((url, layer)) = nui_mount_spec {
+            // F07: register manifest [nui].privacy class before mounting so Streamer Mode
+            // hides unclassified/sensitive NUI frames fail-closed.
+            crate::overlay_d3d12::register_nui_resource_privacy(&name, nui_privacy);
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));

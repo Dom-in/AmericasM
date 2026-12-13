@@ -1356,6 +1356,7 @@ enum CreatorOverlayGate {
 
 fn evaluate_creator_overlay_gate(
     overlay_active: bool,
+    has_rendered_frame: bool,
     captured_hwnd: usize,
     overlay_fps: u32,
     connected_elapsed: Option<Duration>,
@@ -1364,7 +1365,7 @@ fn evaluate_creator_overlay_gate(
     if !overlay_active {
         return CreatorOverlayGate::BypassUnrendered;
     }
-    if captured_hwnd != 0 || overlay_fps > 0 {
+    if has_rendered_frame || captured_hwnd != 0 || overlay_fps > 0 {
         return CreatorOverlayGate::Ready;
     }
     if has_script_tick
@@ -2024,6 +2025,14 @@ pub struct AsiRuntime {
     photo_release_vk: Option<i32>,
     netdump: ClientNetdumpRecorder,
     netdump_tick: u32,
+    /// F06 persistent per-server player blocking state (voice + text + settings page).
+    player_blocks: crate::player_blocks::ClientBlockManager,
+    /// F08 cached rules prompt payload when it arrives before `americasm-loadingscreen` starts.
+    pending_rules_prompt: Option<Vec<u8>>,
+    /// F11 pre-allocated frame-event scratch buffer for `transport.tick_presentations_now`.
+    presentation_events_buf: Vec<americasm_proto::PresentationFrameEvent>,
+    /// V05 last observed live voice TX state (dispatches `cta:voice:txState` on transitions).
+    last_voice_tx_active: bool,
 }
 
 // SAFETY: `AsiRuntime` is strictly synchronized behind the global `RUNTIME` `Mutex`.
@@ -2609,6 +2618,12 @@ impl AsiRuntime {
         // The next server sets its own channel; never carry a radio channel across sessions.
         self.voice_range = VoiceRange::Normal;
         self.voice_radio_freq = 0;
+        self.last_voice_tx_active = false;
+        // V04: mute session audio on disconnect even when overlay/HUD is disabled.
+        crate::process_audio::set_muted(true);
+        self.player_blocks.on_disconnected();
+        self.pending_rules_prompt = None;
+        self.presentation_events_buf.clear();
         self.resources.unload_all();
         self.nui_cache_dir = None;
         release_native_blips_on_game_thread(self);
@@ -2835,6 +2850,10 @@ impl AsiRuntime {
             photo_release_vk: None,
             netdump: ClientNetdumpRecorder::default(),
             netdump_tick: 0,
+            player_blocks: crate::player_blocks::ClientBlockManager::new(),
+            pending_rules_prompt: None,
+            presentation_events_buf: Vec::with_capacity(8),
+            last_voice_tx_active: false,
         }
     }
 
@@ -3915,12 +3934,34 @@ pub fn set_voice_open_mic(open: bool) -> bool {
 }
 
 /// Sets the proximity voice range, keeping the radio frequency.
+///
+/// V05: when connected to a server session, sends `cta:voice:setRange` so server authority
+/// (`player:voice_mode` bag ack) remains the single source of truth for both hotkey and settings UI.
 pub fn set_voice_range(range: VoiceRange) -> bool {
-    let freq = match runtime_lock().lock() {
-        Ok(rt) => rt.voice_radio_freq,
+    let (connected, freq) = match runtime_lock().lock() {
+        Ok(mut rt) => {
+            let connected = rt.transport.status() == ConnectionStatus::Connected;
+            if connected {
+                let word = match range {
+                    VoiceRange::Whisper => "whisper",
+                    VoiceRange::Normal => "normal",
+                    VoiceRange::Shout => "shout",
+                };
+                if let Ok(payload) =
+                    americasm_scripting::encode_script_args(&[ScriptValue::Str(word.to_owned())])
+                {
+                    let _ = rt.transport.send_net_event("cta:voice:setRange", &payload);
+                }
+            }
+            (connected, rt.voice_radio_freq)
+        }
         Err(_) => return false,
     };
-    set_voice_channel(range, freq)
+    if connected {
+        true
+    } else {
+        set_voice_channel(range, freq)
+    }
 }
 
 /// Plays the voice test tone (as `F8 voice_test`); `false` when voice is off.
@@ -4594,6 +4635,17 @@ fn split_character_name(raw: &str) -> (String, String) {
     }
 }
 
+fn script_value_from_bag_value(val: &BagValue) -> ScriptValue {
+    match val {
+        BagValue::Null => ScriptValue::Null,
+        BagValue::Bool(b) => ScriptValue::Bool(*b),
+        BagValue::Int(i) => ScriptValue::Int(*i),
+        BagValue::Float(f) => ScriptValue::Float(*f),
+        BagValue::Str(s) => ScriptValue::Str(s.clone()),
+        BagValue::Bytes(b) => ScriptValue::Bytes(b.clone()),
+    }
+}
+
 fn export_diagnostics_from_runtime() {
     let (data_mp_dir, input) = {
         let Ok(rt) = runtime_lock().try_lock() else {
@@ -4947,11 +4999,20 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.world_sync.interrupt_emote(player_id);
             }
             ClientEvent::Chat {
+                sender_id,
                 sender_name,
                 message,
-                ..
             } => {
-                crate::overlay_d3d12::push_incoming_chat(format!("{sender_name}: {message}"));
+                // F06: respect local personal text blocks (essential system notices are never blocked).
+                let origin = americasm_proto::classify_chat_origin(
+                    sender_id,
+                    "chat",
+                    Some(sender_name.as_str()),
+                    None,
+                );
+                if !rt.player_blocks.should_block_text(origin) {
+                    crate::overlay_d3d12::push_incoming_chat(format!("{sender_name}: {message}"));
+                }
             }
             ClientEvent::NetEvent {
                 sender_id,
@@ -4979,6 +5040,41 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         rt.world_sync.queue_remote_shot(shot);
                     }
                     continue;
+                }
+                // F06: server-pushed opaque block roster & persisted block merge chunks.
+                if sender_id == PlayerId::SERVER
+                    && name == americasm_proto::EVENT_PLAYER_BLOCK_ROSTER
+                {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    if rt.player_blocks.apply_roster_payload(&payload, now_unix).is_ok() {
+                        crate::settings_tabs::pages::set_page(
+                            rt.player_blocks.build_settings_page(),
+                        );
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER
+                    && name == americasm_proto::EVENT_PLAYER_BLOCK_SYNC
+                {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    if rt
+                        .player_blocks
+                        .apply_server_sync_payload(&payload, now_unix)
+                        .is_ok()
+                    {
+                        crate::settings_tabs::pages::set_page(
+                            rt.player_blocks.build_settings_page(),
+                        );
+                    }
+                    continue;
+                }
+                // F08: cache `americasm:rules:prompt` if it arrives before client resources load.
+                if sender_id == PlayerId::SERVER && name == "americasm:rules:prompt" {
+                    rt.pending_rules_prompt = Some(payload.clone());
                 }
                 if rt.netdump.is_active() {
                     rt.netdump_tick = rt.netdump_tick.wrapping_add(1);
@@ -5046,7 +5142,17 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         Some(ScriptValue::Str(s)) => s.as_str(),
                         _ => "",
                     };
-                    if !body.is_empty() {
+                    let explicit_sender = match args.get(2) {
+                        Some(ScriptValue::Int(v)) => u16::try_from(*v).ok().map(PlayerId),
+                        _ => None,
+                    };
+                    let origin = americasm_proto::classify_chat_origin(
+                        sender_id,
+                        &name,
+                        Some(who),
+                        explicit_sender,
+                    );
+                    if !body.is_empty() && !rt.player_blocks.should_block_text(origin) {
                         crate::overlay_d3d12::push_incoming_chat(format!("[{who}] {body}"));
                     }
                 }
@@ -5183,7 +5289,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         Duration::from_millis(800)
     };
     if rt.transport.status() == ConnectionStatus::Connected && !rt.entered_world_notified {
-        let overlay_presenting = crate::overlay_d3d12::captured_game_hwnd() != 0
+        let overlay_presenting = crate::overlay_d3d12::has_rendered_overlay_frame()
+            || crate::overlay_d3d12::captured_game_hwnd() != 0
             || crate::overlay_d3d12::current_fps() > 0;
         let overlay_unrendered_bypass = crate::overlay_d3d12::is_overlay_active()
             && !overlay_presenting
@@ -5274,6 +5381,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         && rt.last_script_tick.is_some()
     {
         rt.entered_world_notified = true;
+        // V04: restore session audio on world entry independent of overlay/HUD state.
+        crate::process_audio::set_muted(false);
         if crate::overlay_d3d12::is_overlay_active() {
             crate::overlay_d3d12::notify_loading_stage(LoadingStage::EnteringWorld);
             crate::overlay_d3d12::notify_entered_world();
@@ -7007,6 +7116,7 @@ fn run_script_tick_inner(paused: bool) {
                 // trapped stationary facing a studio camera with 0 HUD and 0 input.
                 match evaluate_creator_overlay_gate(
                     crate::overlay_d3d12::is_overlay_active(),
+                    crate::overlay_d3d12::has_rendered_overlay_frame(),
                     crate::overlay_d3d12::captured_game_hwnd(),
                     crate::overlay_d3d12::current_fps(),
                     rt.connected_at.map(|t| t.elapsed()),
@@ -7768,6 +7878,7 @@ fn run_script_tick_inner(paused: bool) {
             if crate::overlay_d3d12::is_overlay_active() {
                 if !rt_ref.entered_world_notified && rt_ref.join_ready {
                     rt_ref.entered_world_notified = true;
+                    crate::process_audio::set_muted(false);
                     crate::overlay_d3d12::notify_entered_world();
                 }
                 let sum = rt_ref.transport.summary();
@@ -8151,6 +8262,108 @@ fn run_script_tick_inner(paused: bool) {
             });
             let tabs_flush = rt_ref.resources.tick_settings_tabs(picks);
             apply_client_script_flush(rt_ref, tabs_flush);
+            // F08: replay any cached rules prompt once client resources are active.
+            if let Some(prompt_payload) = rt_ref.pending_rules_prompt.take() {
+                let rules_flush = rt_ref.resources.dispatch_server_net_event(
+                    PlayerId::SERVER,
+                    "americasm:rules:prompt",
+                    &prompt_payload,
+                );
+                apply_client_script_flush(rt_ref, rules_flush);
+            }
+            // F10: dispatch accepted instance-variable changes to client scripts.
+            for ch in rt_ref.transport.drain_instance_var_changes() {
+                let val = script_value_from_bag_value(&ch.new_value);
+                let var_flush = rt_ref.resources.dispatch_local_event(
+                    "americasm:instanceVar:changed",
+                    vec![
+                        ScriptValue::Int(i64::from(ch.routing_bucket)),
+                        ScriptValue::Str(ch.key),
+                        val,
+                    ],
+                );
+                apply_client_script_flush(rt_ref, var_flush);
+            }
+            // F11: advance active synchronized presentations and dispatch frame events to scripts.
+            {
+                let mut buf = std::mem::take(&mut rt_ref.presentation_events_buf);
+                rt_ref.transport.tick_presentations_now(&mut buf);
+                for fev in &buf {
+                    if fev.started_this_frame {
+                        let p_flush = rt_ref.resources.dispatch_local_event(
+                            crate::presentation_playback::EVENT_CLIENT_PRESENTATION_START,
+                            vec![
+                                ScriptValue::Int(fev.event_id as i64),
+                                ScriptValue::Int(i64::from(fev.media_pos_ms)),
+                            ],
+                        );
+                        apply_client_script_flush(rt_ref, p_flush);
+                    }
+                    if fev.snapped_this_frame {
+                        let p_flush = rt_ref.resources.dispatch_local_event(
+                            crate::presentation_playback::EVENT_CLIENT_PRESENTATION_SEEK,
+                            vec![
+                                ScriptValue::Int(fev.event_id as i64),
+                                ScriptValue::Int(i64::from(fev.media_pos_ms)),
+                                ScriptValue::Int(i64::from(fev.drift_ms)),
+                            ],
+                        );
+                        apply_client_script_flush(rt_ref, p_flush);
+                    }
+                    match fev.state {
+                        americasm_proto::ClientPlaybackState::Playing => {
+                            if fev.countdown_step_index.is_some() || fev.started_this_frame {
+                                let p_flush = rt_ref.resources.dispatch_local_event(
+                                    crate::presentation_playback::EVENT_CLIENT_PRESENTATION_CUE,
+                                    vec![
+                                        ScriptValue::Int(fev.event_id as i64),
+                                        ScriptValue::Int(i64::from(fev.media_pos_ms)),
+                                        ScriptValue::Float(f64::from(fev.progress)),
+                                        fev.countdown_step_index.map_or(
+                                            ScriptValue::Null,
+                                            |s| ScriptValue::Int(i64::from(s)),
+                                        ),
+                                    ],
+                                );
+                                apply_client_script_flush(rt_ref, p_flush);
+                            }
+                        }
+                        americasm_proto::ClientPlaybackState::Paused => {
+                            let p_flush = rt_ref.resources.dispatch_local_event(
+                                crate::presentation_playback::EVENT_CLIENT_PRESENTATION_PAUSE,
+                                vec![
+                                    ScriptValue::Int(fev.event_id as i64),
+                                    ScriptValue::Int(i64::from(fev.media_pos_ms)),
+                                ],
+                            );
+                            apply_client_script_flush(rt_ref, p_flush);
+                        }
+                        americasm_proto::ClientPlaybackState::Completed => {
+                            let p_flush = rt_ref.resources.dispatch_local_event(
+                                crate::presentation_playback::EVENT_CLIENT_PRESENTATION_COMPLETE,
+                                vec![ScriptValue::Int(fev.event_id as i64)],
+                            );
+                            apply_client_script_flush(rt_ref, p_flush);
+                        }
+                        americasm_proto::ClientPlaybackState::Cancelled => {
+                            let reason = fev
+                                .cancel_reason
+                                .map_or_else(|| "Cancelled".to_owned(), |r| format!("{r:?}"));
+                            let p_flush = rt_ref.resources.dispatch_local_event(
+                                crate::presentation_playback::EVENT_CLIENT_PRESENTATION_CANCEL,
+                                vec![
+                                    ScriptValue::Int(fev.event_id as i64),
+                                    ScriptValue::Str(reason),
+                                ],
+                            );
+                            apply_client_script_flush(rt_ref, p_flush);
+                        }
+                        americasm_proto::ClientPlaybackState::Scheduled => {}
+                    }
+                }
+                buf.clear();
+                rt_ref.presentation_events_buf = buf;
+            }
             crate::perf_stats::record_lua(lua_started.elapsed());
             let local_pid = rt_ref.transport.local_player_id();
             let interval_ms = rt_ref.transport.snapshot_interval_ms();
@@ -8234,9 +8447,24 @@ fn run_script_tick_inner(paused: bool) {
             // 48 kHz Opus voice TX/RX proximity spatial pump (strictly MP-connected, lazy WASAPI).
             if rt_ref.enable_voice {
                 let local_id = rt_ref.transport.local_player_id();
-                let incoming_voice = rt_ref.transport.drain_voice_frames();
+                let incoming_voice = rt_ref
+                    .player_blocks
+                    .filter_incoming_voice_frames(rt_ref.transport.drain_voice_frames());
                 if rt_ref.voice_ptt || rt_ref.voice_open_mic || !incoming_voice.is_empty() {
                     rt_ref.ensure_voice_initialized();
+                }
+                // V05: report real transmitted audio state to client voice HUD on transitions.
+                let tx_now = rt_ref
+                    .voice
+                    .as_ref()
+                    .is_some_and(|v| v.status().tx_active);
+                if tx_now != rt_ref.last_voice_tx_active {
+                    rt_ref.last_voice_tx_active = tx_now;
+                    let tx_flush = rt_ref.resources.dispatch_local_event(
+                        "cta:voice:txState",
+                        vec![ScriptValue::Bool(tx_now)],
+                    );
+                    apply_client_script_flush(rt_ref, tx_flush);
                 }
                 note_speaker_activity(
                     &mut rt_ref.active_speakers,
@@ -10278,21 +10506,32 @@ mod tests {
     fn m3_35_01_unrendered_overlay_never_freezes_player_in_invisible_creator() {
         // Overlay hooks installed, 0 rendered frames, 0 HWND, early boot (< 5 s): wait, don't freeze!
         assert_eq!(
-            evaluate_creator_overlay_gate(true, 0, 0, Some(Duration::from_secs(2)), true),
+            evaluate_creator_overlay_gate(true, false, 0, 0, Some(Duration::from_secs(2)), true),
             CreatorOverlayGate::WaitForPresent
         );
         // After 5 s of live script ticks with 0 rendered frames / 0 HWND: bypass modal freeze!
         assert_eq!(
-            evaluate_creator_overlay_gate(true, 0, 0, Some(Duration::from_secs(6)), true),
+            evaluate_creator_overlay_gate(true, false, 0, 0, Some(Duration::from_secs(6)), true),
             CreatorOverlayGate::BypassUnrendered
         );
-        // Once overlay actually captures HWND or renders frames: Ready!
+        // Once overlay actually renders a frame, captures HWND, or reports FPS: Ready!
         assert_eq!(
-            evaluate_creator_overlay_gate(true, 0x1234, 60, Some(Duration::from_secs(1)), true),
+            evaluate_creator_overlay_gate(true, true, 0, 0, Some(Duration::from_secs(1)), true),
             CreatorOverlayGate::Ready
         );
         assert_eq!(
-            evaluate_creator_overlay_gate(true, 0, 60, Some(Duration::from_secs(1)), true),
+            evaluate_creator_overlay_gate(
+                true,
+                false,
+                0x1234,
+                60,
+                Some(Duration::from_secs(1)),
+                true
+            ),
+            CreatorOverlayGate::Ready
+        );
+        assert_eq!(
+            evaluate_creator_overlay_gate(true, false, 0, 60, Some(Duration::from_secs(1)), true),
             CreatorOverlayGate::Ready
         );
     }
