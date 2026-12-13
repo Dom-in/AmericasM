@@ -21,6 +21,9 @@ const MAGIC: u32 = 0xa847_8889;
 /// Smaller tables (mission text) also exist; the game's main one has tens of thousands.
 const MIN_ENTRIES: u32 = 0x1000;
 const GROUP: usize = 0x110;
+/// How long [`keep`] keeps looking for a bigger table while the game loads, and how often.
+const RESCAN_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const RESCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// A lookup slot's tag when the slot is empty.
 const EMPTY: u8 = 0x80;
 
@@ -39,7 +42,8 @@ pub struct SelfProcess;
 impl Memory for SelfProcess {
     fn regions(&self) -> Vec<(usize, usize)> {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
         };
         let mut out = Vec::new();
         let mut at = 0x1_0000usize;
@@ -56,10 +60,19 @@ impl Memory for SelfProcess {
             if n == 0 || mbi.RegionSize == 0 {
                 break;
             }
-            let readable = mbi.State == MEM_COMMIT
+            // The text table and its lookup are written to (our entries go in): only writable
+            // memory can hold them. The image's read-only data can hold bytes that look like a
+            // table header, and writing there crashed the game at boot.
+            let writable = mbi.Protect
+                & (PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY)
+                != 0;
+            let usable = mbi.State == MEM_COMMIT
                 && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
-                && mbi.Protect != 0;
-            if readable {
+                && writable;
+            if usable {
                 out.push((mbi.BaseAddress as usize, mbi.RegionSize));
             }
             at = mbi.BaseAddress as usize + mbi.RegionSize;
@@ -102,10 +115,15 @@ fn table_at(mem: &impl Memory, at: usize, image: (usize, usize)) -> Option<(u32,
     let count = u32::from_le_bytes(h[4..8].try_into().ok()?) >> 4;
     let entries = u64::from_le_bytes(h[8..16].try_into().ok()?) as usize;
     let lookup = u64::from_le_bytes(h[0x28..0x30].try_into().ok()?) as usize;
+    // The table, its entries and its lookup are the game's heap; our entries are written into
+    // the lookup, so none of them may lie inside the image.
+    let in_image = |p: usize| (image.0..image.1).contains(&p);
+    if in_image(at) || in_image(entries) || in_image(lookup) {
+        return None;
+    }
     let vt = read_usize(mem, entries)?;
     let mut probe = [0u8; 1];
-    (count >= MIN_ENTRIES && (image.0..image.1).contains(&vt) && mem.read(lookup, &mut probe))
-        .then_some((count, vt))
+    (count >= MIN_ENTRIES && in_image(vt) && mem.read(lookup, &mut probe)).then_some((count, vt))
 }
 
 /// The game's main text table: the largest one in memory, with its entries' vtable.
@@ -322,7 +340,28 @@ fn insert_added(table: usize, vt: usize) -> usize {
 pub fn keep(image: (usize, usize)) {
     let mem = SelfProcess;
     let mut table: Option<(usize, usize)> = None;
+    let started = std::time::Instant::now();
+    let mut last_scan = started;
     loop {
+        // While the game loads, a smaller table can be found before its main one exists: look
+        // again now and then for a while, and move to a bigger table when one appears.
+        let rescan = started.elapsed() < RESCAN_FOR && last_scan.elapsed() >= RESCAN_EVERY;
+        if rescan
+            && let Some((t, _)) = table
+            && let Some(bigger) = find_table(&mem, image)
+            && bigger.0 != t
+            && table_at(&mem, bigger.0, image).map(|(n, _)| n)
+                > table_at(&mem, t, image).map(|(n, _)| n)
+        {
+            crate::diag_log::log(
+                "settings_tabs_text",
+                &format!("moved to a bigger table={:#x}", bigger.0),
+            );
+            table = Some(bigger);
+        }
+        if rescan {
+            last_scan = std::time::Instant::now();
+        }
         if table.is_none_or(|(t, _)| table_at(&mem, t, image).is_none()) {
             table = find_table(&mem, image);
             match table {
@@ -420,6 +459,27 @@ mod tests {
         m.put(group + 16 + 3 * 16 + 8, &(e as u64).to_le_bytes());
         assert_eq!(entry(&m, base + 0x200, key), Some(e));
         assert_eq!(entry(&m, base + 0x200, key ^ 1), None);
+    }
+
+    #[test]
+    fn a_table_that_points_into_the_image_is_never_taken() {
+        // Bytes in the image's read-only data that look like a table header: writing our
+        // entries through such a lookup crashed the game at boot.
+        let base = IMAGE.0;
+        let m = Fake {
+            base,
+            bytes: RefCell::new(vec![0; 0x20_0000]),
+        };
+        table(&m, base + 0x100, 0x9000, base + 0x1000, base + 0x10_0000);
+        assert_eq!(find_table(&m, IMAGE), None);
+        // A heap table whose lookup lies in the image is refused too.
+        let heap = 0x1_0000_0000;
+        let h = Fake {
+            base: heap,
+            bytes: RefCell::new(vec![0; 0x20_0000]),
+        };
+        table(&h, heap + 0x100, 0x9000, heap + 0x1000, IMAGE.0 + 0x10);
+        assert_eq!(table_at(&h, heap + 0x100, IMAGE), None);
     }
 
     #[test]
