@@ -130,19 +130,10 @@ function GetRegisteredCommandMetadata()
     return copy
 end
 
--- Configurable keybind (`F3` by default to avoid conflicting with `F2` Freeroam Menu,
--- remappable via `<data-mp>\keybinds.json` / `F8 bind`).
-if type(RegisterKeyMapping) == "function" then
-    RegisterKeyMapping("+am_command_palette", "Open Command Palette", "keyboard", "F3")
-end
+-- Core `keybinds.rs` owns the authoritative `command_palette` (F3) keybind;
+-- do not register a duplicate `RegisterKeyMapping` here.
 
 if type(RegisterCommand) == "function" then
-    RegisterCommand("+am_command_palette", function(_src, _args)
-        if type(TriggerEvent) == "function" then
-            TriggerEvent("am:palette:toggle")
-        end
-    end, false)
-
     RegisterCommand("palette", function(_src, _args)
         if type(TriggerEvent) == "function" then
             TriggerEvent("am:palette:toggle")

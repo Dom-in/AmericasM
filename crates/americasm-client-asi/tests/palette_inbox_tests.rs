@@ -840,13 +840,15 @@ fn f01_client_lua_palette_bridge_loads_and_tracks_lifecycle_in_real_lua_vm() {
         .expect("palette.lua loads cleanly in Lua 5.4 sandbox");
 
     let commands = host.commands();
-    assert!(commands.iter().any(|c| c.name == "+am_command_palette"));
     assert!(commands.iter().any(|c| c.name == "palette"));
+    assert!(
+        !commands.iter().any(|c| c.name == "+am_command_palette"),
+        "palette.lua must not register duplicate +am_command_palette hold command"
+    );
     let binds = host.key_mappings();
     assert!(
-        binds
-            .iter()
-            .any(|b| b.command == "+am_command_palette" && b.key == "F3")
+        binds.is_empty(),
+        "palette.lua must not duplicate core F3 RegisterKeyMapping: {binds:?}"
     );
 
     // Firing `cta:resource_stopped` emits `am:palette:resource_stopped` cleanup event.
@@ -1242,4 +1244,84 @@ fn f01_highlighted_action_fails_closed_after_revocation_or_restart_and_preserves
     assert_eq!(ui.pending_palette_requests.len(), 1);
     assert_eq!(ui.pending_palette_requests[0].resource, "americasm-admin");
     assert_eq!(ui.pending_palette_requests[0].generation, g_admin_2);
+}
+
+#[test]
+fn qa_p1_1_live_client_resource_commands_metadata_generation_and_palette_prefs_persist() {
+    use americasm::client_resources::ClientResourceManager;
+    use americasm::command_palette::PalettePrefs;
+    use americasm::overlay_d3d12;
+    use americasm::overlay_ui::StandaloneOverlayUi;
+    use americasm_resources::ResourceBundle;
+
+    let tmp = std::env::temp_dir().join(format!("americasm_qa_p1_1_prefs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let res_dir = tmp.join("qa-garage");
+    std::fs::create_dir_all(res_dir.join("client")).unwrap();
+    std::fs::write(
+        res_dir.join("resource.toml"),
+        r#"[resource]
+api_version = 2
+name = "qa-garage"
+version = "1.0.0"
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        res_dir.join("client/main.lua"),
+        r#"
+RegisterCommand("qa_garage_park", function() end, false)
+TriggerEvent("am:palette:register_meta", {
+    resource = "qa-garage",
+    command = "qa_garage_park",
+    category = "Vehicles",
+    description = "Store current vehicle in garage",
+    usage = "/qa_garage_park",
+    aliases = { "qapark" },
+})
+"#,
+    )
+    .unwrap();
+
+    // 1. Live client Lua resource RegisterCommand + RegisterCommandMetadata -> live CommandCatalog.
+    let bundle = ResourceBundle::load_from_dir(&res_dir).expect("load qa-garage bundle");
+    let mut mgr = ClientResourceManager::new();
+    mgr.load_verified_bundle(bundle)
+        .expect("start qa-garage bundle");
+
+    let entry = overlay_d3d12::palette_command_entry("qa-garage", "qa_garage_park")
+        .expect("live client resource command must sync into overlay_d3d12 command_catalog");
+    assert_eq!(entry.description, "Store current vehicle in garage");
+    assert_eq!(entry.category, "Vehicles");
+    assert!(entry.aliases.iter().any(|a| a == "qapark"));
+
+    mgr.unload_resource("qa-garage");
+    assert!(
+        overlay_d3d12::palette_command_entry("qa-garage", "qa_garage_park").is_none(),
+        "unloading resource must remove its commands from live command_catalog"
+    );
+
+    // 2. PalettePrefs persists favorites/recents to <data-mp>\command_palette.json via configure_ui_storage_dir.
+    let mp_dir = tmp.join("data-mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+
+    let mut ui = StandaloneOverlayUi::new("");
+    ui.configure_ui_storage_dir(&mp_dir);
+    assert!(ui.palette_state.prefs.toggle_favorite("core", "photo"));
+    ui.palette_state
+        .prefs
+        .record_recent("core", "photo", "/photo", 1_700_000_001);
+    ui.save_palette_prefs();
+
+    let reloaded = PalettePrefs::load_from_dir(&mp_dir);
+    assert!(reloaded.is_favorite("core", "photo"));
+    assert_eq!(reloaded.recent_rank("core", "photo"), Some(0));
+
+    let mut ui2 = StandaloneOverlayUi::new("");
+    ui2.configure_ui_storage_dir(&mp_dir);
+    assert!(ui2.palette_state.prefs.is_favorite("core", "photo"));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

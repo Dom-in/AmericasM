@@ -1330,3 +1330,82 @@ fn resource_callbacks_are_scoped_per_resource_with_shared_fallback() {
     nui.unregister_resource("a");
     assert!(call(&nui, Some("a")).contains(r#""b""#));
 }
+
+#[test]
+fn f07_set_frame_hidden_encodes_coalesces_releases_focus_and_blocks_hidden_focus_grants() {
+    use americasm_nui::webview2::{BoundedNuiCommandQueue, encode_host_cmd_json};
+    use americasm_nui::{HOST_SHELL_CSS, HOST_SHELL_JS, NuiHostCmd, NuiLayer};
+
+    // 1. Envelope encoding + host shell CSS/JS contract.
+    let hide_json = encode_host_cmd_json(&NuiHostCmd::SetFrameHidden {
+        resource: "bank-ui".to_owned(),
+        hidden: true,
+    })
+    .expect("SetFrameHidden must encode");
+    assert_eq!(
+        hide_json,
+        r#"{"type":"__host:setFrameHidden","resource":"bank-ui","hidden":true}"#
+    );
+    let show_json = encode_host_cmd_json(&NuiHostCmd::SetFrameHidden {
+        resource: "bank-ui".to_owned(),
+        hidden: false,
+    })
+    .expect("SetFrameHidden false must encode");
+    assert_eq!(
+        show_json,
+        r#"{"type":"__host:setFrameHidden","resource":"bank-ui","hidden":false}"#
+    );
+    assert!(HOST_SHELL_CSS.contains(r#".nui-frame[data-privacy-hidden="true"]"#));
+    assert!(HOST_SHELL_JS.contains(r#"case "__host:setFrameHidden":"#));
+    audit_nui_asset_csp("__host__.css", HOST_SHELL_CSS).expect("host css passes CSP");
+    audit_nui_asset_csp("__host__.js", HOST_SHELL_JS).expect("host js passes CSP");
+
+    // 2. BoundedNuiCommandQueue coalesces repeated SetFrameHidden per resource and purges on Unmount.
+    let mut q = BoundedNuiCommandQueue::new();
+    q.push(NuiHostCmd::SetFrameHidden {
+        resource: "bank-ui".to_owned(),
+        hidden: true,
+    });
+    q.push(NuiHostCmd::SetFrameHidden {
+        resource: "bank-ui".to_owned(),
+        hidden: false,
+    });
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.coalesced_count(), 1);
+    q.push(NuiHostCmd::UnmountFrame {
+        resource: "bank-ui".to_owned(),
+    });
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.coalesced_count(), 2);
+
+    // 3. NuiManager hiding releases active focus and refuses focus grants while hidden.
+    let mut nui = NuiManager::new_headless();
+    nui.mount_frame(
+        "bank-ui",
+        "https://americasm-nui.local/bank-ui/ui/index.html",
+        NuiLayer::Modal,
+    )
+    .unwrap();
+    nui.set_nui_focus_for("bank-ui", true, true);
+    assert_eq!(nui.focus_owner(), Some("bank-ui"));
+    assert!(nui.focus().has_focus);
+
+    assert!(nui.set_frame_hidden("bank-ui", true));
+    assert!(!nui.set_frame_hidden("bank-ui", true), "idempotent hide");
+    assert!(nui.is_frame_hidden("bank-ui"));
+    assert!(!nui.focus().has_focus);
+    assert!(!nui.focus().has_cursor);
+    assert_eq!(nui.focus_owner(), None);
+
+    // While hidden, resource cannot grab focus back.
+    nui.set_nui_focus_for("bank-ui", true, true);
+    assert!(!nui.focus().has_focus);
+    assert_eq!(nui.focus_owner(), None);
+
+    // Restoring visibility allows focus cleanly again.
+    assert!(nui.set_frame_hidden("bank-ui", false));
+    assert!(!nui.is_frame_hidden("bank-ui"));
+    nui.set_nui_focus_for("bank-ui", true, true);
+    assert!(nui.focus().has_focus);
+    assert_eq!(nui.focus_owner(), Some("bank-ui"));
+}

@@ -535,11 +535,15 @@ fn f03_lua_and_js_resource_scripting_api_parsing_and_exclusion() {
         }
     );
 
-    // 5. Verify bundled Lua script exists and exposes required exports & keybind
+    // 5. Verify bundled Lua script exists, exposes required exports, and delegates F1/PGDN
+    //    keybinds exclusively to core `keybinds.rs` (zero duplicate RegisterKeyMapping collisions).
     let lua_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../resources/americasm-core-ui/client/notifications.lua");
     let lua_src = std::fs::read_to_string(&lua_path).expect("notifications.lua must exist");
-    assert!(lua_src.contains("RegisterKeyMapping"));
+    assert!(
+        !lua_src.contains("RegisterKeyMapping("),
+        "notifications.lua must not duplicate core F1/PGDN RegisterKeyMapping"
+    );
     assert!(lua_src.contains("exports(\"Notify\""));
     assert!(lua_src.contains("private_chat"));
     assert!(lua_src.contains("voice"));
@@ -1797,4 +1801,113 @@ fn f07_unclassified_nui_hidden_by_default_single_toggle_owner_and_clean_restorat
     assert!(!ui.streamer_mode.should_hide_nui_resource("legacy-phone"));
     assert!(!ui.streamer_mode.should_hide_nui_resource("bank-panel"));
     assert!(!ui.streamer_mode.should_hide_nui_resource("unknown-res"));
+}
+
+#[test]
+fn qa_p0_3_streamer_mode_hides_unclassified_and_sensitive_nui_frames_blocks_messages_and_restores() {
+    use americasm::client_resources::ClientResourceManager;
+    use americasm::overlay_d3d12;
+    use americasm::streamer_mode::StreamerScriptCommand;
+    use americasm_resources::ResourceBundle;
+
+    let tmp = std::env::temp_dir().join(format!("americasm_qa_p0_3_nui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let make_nui_bundle = |name: &str, privacy_str: &str, lua: &str| -> ResourceBundle {
+        let dir = tmp.join(name);
+        std::fs::create_dir_all(dir.join("client")).unwrap();
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            format!(
+                r#"[resource]
+api_version = 2
+name = "{name}"
+version = "1.0.0"
+
+[capabilities]
+nui = true
+
+[scripts]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "{privacy_str}"
+files = ["ui/index.html"]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("client/main.lua"), lua).unwrap();
+        std::fs::write(
+            dir.join("ui/index.html"),
+            "<!doctype html><html><body>ok</body></html>",
+        )
+        .unwrap();
+        ResourceBundle::load_from_dir(&dir).expect("load temp nui bundle")
+    };
+
+    // Ensure clean baseline: Streamer Mode OFF.
+    overlay_d3d12::apply_streamer_command(StreamerScriptCommand::SetEnabled(false));
+    let mut mgr = ClientResourceManager::new();
+    let ping_lua = r#"
+        AddEventHandler("qa:ping", function()
+            -- Untrusted third-party resource trying to turn Streamer Mode OFF must be ignored!
+            TriggerEvent("americasm:streamer:internal", "setEnabled", false)
+            SendNUIMessage({ type = "secret", token = "live-secret" })
+            SetNuiFocus(true, true)
+        end)
+    "#;
+    mgr.load_verified_bundle(make_nui_bundle("qa-safe-hud", "safe", ping_lua))
+        .expect("load safe nui");
+    mgr.load_verified_bundle(make_nui_bundle("qa-unclassified-phone", "unclassified", ping_lua))
+        .expect("load unclassified nui");
+    mgr.load_verified_bundle(make_nui_bundle("qa-sensitive-bank", "sensitive", ping_lua))
+        .expect("load sensitive nui");
+
+    assert!(!mgr.is_nui_frame_hidden("qa-safe-hud"));
+    assert!(!mgr.is_nui_frame_hidden("qa-unclassified-phone"));
+    assert!(!mgr.is_nui_frame_hidden("qa-sensitive-bank"));
+
+    // Enable Streamer Mode: Unclassified & Sensitive frames hide immediately; Safe stays visible!
+    overlay_d3d12::apply_streamer_command(StreamerScriptCommand::SetEnabled(true));
+    assert!(mgr.sync_streamer_nui_visibility());
+    assert!(!mgr.is_nui_frame_hidden("qa-safe-hud"));
+    assert!(mgr.is_nui_frame_hidden("qa-unclassified-phone"));
+    assert!(mgr.is_nui_frame_hidden("qa-sensitive-bank"));
+
+    // Drain any prior messages, then fire `qa:ping` across all 3 resources while Streamer Mode is ON.
+    let _ = mgr.nui_mut().drain_outbound_resource_messages();
+    let _ = mgr.dispatch_local_event("qa:ping", Vec::new());
+    let delivered = mgr.nui_mut().drain_outbound_resource_messages();
+    assert!(
+        delivered.iter().any(|(r, _)| r == "qa-safe-hud"),
+        "Safe NUI must still receive SendNUIMessage in Streamer Mode"
+    );
+    assert!(
+        !delivered.iter().any(|(r, _)| r == "qa-unclassified-phone"),
+        "Unclassified NUI must NOT receive SendNUIMessage while hidden in Streamer Mode"
+    );
+    assert!(
+        !delivered.iter().any(|(r, _)| r == "qa-sensitive-bank"),
+        "Sensitive NUI must NOT receive SendNUIMessage while hidden in Streamer Mode"
+    );
+    assert_ne!(mgr.nui().focus_owner(), Some("qa-unclassified-phone"));
+    assert_ne!(mgr.nui().focus_owner(), Some("qa-sensitive-bank"));
+    assert!(
+        overlay_d3d12::is_streamer_mode_enabled(),
+        "untrusted third-party resource must NOT be able to disable Streamer Mode via local bridge event"
+    );
+
+    // Turn Streamer Mode OFF -> all NUI frames restore cleanly!
+    overlay_d3d12::apply_streamer_command(StreamerScriptCommand::SetEnabled(false));
+    assert!(mgr.sync_streamer_nui_visibility());
+    assert!(!mgr.is_nui_frame_hidden("qa-safe-hud"));
+    assert!(!mgr.is_nui_frame_hidden("qa-unclassified-phone"));
+    assert!(!mgr.is_nui_frame_hidden("qa-sensitive-bank"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

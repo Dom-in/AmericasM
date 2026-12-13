@@ -29,9 +29,8 @@ local VALID_MODES = {
 local unreadCount = 0
 local resourceModes = {}
 
-if type(RegisterKeyMapping) == "function" then
-    RegisterKeyMapping("+am_notifications", "Toggle Notification Inbox", "keyboard", "F1")
-end
+-- Core `keybinds.rs` owns the authoritative `notification_inbox` (F1) keybind;
+-- do not register a duplicate `RegisterKeyMapping` here.
 
 -- Sandbox-safe two-pass single-quantifier trim (satisfies AmericasM Lua 5.4 ReDoS guard).
 local function trimWhitespace(v)
@@ -157,9 +156,6 @@ local function markAllRead()
 end
 
 if type(RegisterCommand) == "function" then
-    RegisterCommand("+am_notifications", function()
-        toggleInbox(nil)
-    end, false)
     RegisterCommand("notifications", function()
         toggleInbox(nil)
     end, false)
@@ -246,9 +242,8 @@ end
 local streamerModeActive = false
 local sensitiveUiRegistry = {}
 
-if type(RegisterKeyMapping) == "function" then
-    RegisterKeyMapping("+am_streamer_mode", "Toggle Streamer Mode", "keyboard", "PGDN")
-end
+-- Core `keybinds.rs` owns the authoritative `streamer_mode` (PGDN) keybind;
+-- do not register a duplicate `RegisterKeyMapping` here.
 
 local function sendStreamerMessage(action, payload)
     if type(SendNUIMessage) == "function" then
@@ -303,9 +298,6 @@ local function unregisterSensitiveUi(elementId)
 end
 
 if type(RegisterCommand) == "function" then
-    RegisterCommand("+am_streamer_mode", function()
-        setStreamerMode(not streamerModeActive)
-    end, false)
     RegisterCommand("streamermode", function()
         setStreamerMode(not streamerModeActive)
     end, false)

@@ -121,11 +121,19 @@ impl StandaloneOverlayUi {
         if self.chat_open { 44 } else { 14 }
     }
 
-    pub(super) fn render_chat(&mut self, canvas: &mut OverlayCanvas, y: i32) -> i32 {
+    pub(super) fn render_chat_at(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        x: i32,
+        y: i32,
+        max_width: i32,
+        opacity: f32,
+    ) -> i32 {
         if self.streamer_mode.is_enabled() {
-            return self.render_chat_redacted(canvas, y);
+            return self.render_chat_redacted_at(canvas, x, y, max_width, opacity);
         }
-        let width = 440.min(canvas.width as i32 - 40);
+        let max_avail = (canvas.width as i32 - x - 20).max(0);
+        let width = max_width.min(max_avail);
         let room = canvas.height as i32 - y - 64;
         if width < 50 || room < 44 {
             return y;
@@ -180,8 +188,11 @@ impl StandaloneOverlayUi {
         let visible = &layout.rows[end.saturating_sub(count)..end];
         let lines_h = visible.len() as i32 * 20;
         let height = lines_h + extra;
-        canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
-        canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
+        let surface = apply_hud_opacity(COL_BG_SURFACE, opacity);
+        let border = apply_hud_opacity(COL_BORDER, opacity);
+        let text_col = apply_hud_opacity(COL_TEXT_PRIMARY, opacity);
+        canvas.fill_rect(x, y, width, height, surface);
+        canvas.stroke_rect(x, y, width, height, 1, border);
         // A message taller than the viewport gets a sender row and an explicit
         // gap. Keep two rows at the tail so one wheel step reaches the gap.
         // Scrolling always uses the original, contiguous history.
@@ -198,35 +209,48 @@ impl StandaloneOverlayUi {
                 self.chat_history[*index][range.clone()].trim_end()
             };
             canvas.draw_text_clipped(
-                30,
+                x + 10,
                 y + 6 + row as i32 * 20,
                 width - 20,
                 text,
                 OverlayFont::SegoeUi,
                 15,
                 400,
-                COL_TEXT_PRIMARY,
+                text_col,
             );
         }
         if self.chat_open {
             let iy = y + lines_h + 8;
-            canvas.fill_rect(28, iy, width - 16, 28, COL_BG_ROW_ALT);
-            canvas.stroke_rect(28, iy, width - 16, 28, 1, COL_ACCENT_BLUE);
+            canvas.fill_rect(
+                x + 8,
+                iy,
+                width - 16,
+                28,
+                apply_hud_opacity(COL_BG_ROW_ALT, opacity),
+            );
+            canvas.stroke_rect(
+                x + 8,
+                iy,
+                width - 16,
+                28,
+                1,
+                apply_hud_opacity(COL_ACCENT_BLUE, opacity),
+            );
             let prompt = TextMetrics::new(canvas, width - 28, 15, 400).prompt(&self.chat_input);
             canvas.draw_text_clipped(
-                34,
+                x + 14,
                 iy + 6,
                 width - 28,
                 &prompt,
                 OverlayFont::SegoeUi,
                 15,
                 400,
-                COL_TEXT_PRIMARY,
+                text_col,
             );
             if self.chat_input.starts_with('/') {
                 let _ = crate::overlay_ui::palette::render_chat_autocomplete_popup(
                     canvas,
-                    28,
+                    x + 8,
                     iy + 32,
                     width - 16,
                     &self.chat_input,
@@ -240,10 +264,18 @@ impl StandaloneOverlayUi {
         y + height
     }
 
-    fn render_chat_redacted(&mut self, canvas: &mut OverlayCanvas, y: i32) -> i32 {
+    fn render_chat_redacted_at(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        x: i32,
+        y: i32,
+        max_width: i32,
+        opacity: f32,
+    ) -> i32 {
         use crate::streamer_mode::{PrivateChatPrivacyPolicy, is_private_chat_line};
 
-        let width = 440.min(canvas.width as i32 - 40);
+        let max_avail = (canvas.width as i32 - x - 20).max(0);
+        let width = max_width.min(max_avail);
         let room = canvas.height as i32 - y - 64;
         if width < 50 || room < 44 {
             return y;
@@ -294,8 +326,11 @@ impl StandaloneOverlayUi {
         let visible = &rows[end.saturating_sub(count)..end];
         let lines_h = visible.len() as i32 * 20;
         let height = lines_h + extra;
-        canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
-        canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
+        let surface = apply_hud_opacity(COL_BG_SURFACE, opacity);
+        let border = apply_hud_opacity(COL_BORDER, opacity);
+        let text_col = apply_hud_opacity(COL_TEXT_PRIMARY, opacity);
+        canvas.fill_rect(x, y, width, height, surface);
+        canvas.stroke_rect(x, y, width, height, 1, border);
         let show_gap = latest > count && count >= 4;
         for (row, entry) in visible.iter().enumerate() {
             let (index, range) = if show_gap && row == 0 {
@@ -309,20 +344,33 @@ impl StandaloneOverlayUi {
                 lines[*index][range.clone()].trim_end()
             };
             canvas.draw_text_clipped(
-                30,
+                x + 10,
                 y + 6 + row as i32 * 20,
                 width - 20,
                 text,
                 OverlayFont::SegoeUi,
                 15,
                 400,
-                COL_TEXT_PRIMARY,
+                text_col,
             );
         }
         if self.chat_open {
             let iy = y + lines_h + 8;
-            canvas.fill_rect(28, iy, width - 16, 28, COL_BG_ROW_ALT);
-            canvas.stroke_rect(28, iy, width - 16, 28, 1, COL_ACCENT_BLUE);
+            canvas.fill_rect(
+                x + 8,
+                iy,
+                width - 16,
+                28,
+                apply_hud_opacity(COL_BG_ROW_ALT, opacity),
+            );
+            canvas.stroke_rect(
+                x + 8,
+                iy,
+                width - 16,
+                28,
+                1,
+                apply_hud_opacity(COL_ACCENT_BLUE, opacity),
+            );
             let input_shown = if is_private_chat_line(&self.chat_input)
                 && policy != PrivateChatPrivacyPolicy::Show
             {
@@ -334,19 +382,19 @@ impl StandaloneOverlayUi {
             };
             let prompt = TextMetrics::new(canvas, width - 28, 15, 400).prompt(&input_shown);
             canvas.draw_text_clipped(
-                34,
+                x + 14,
                 iy + 6,
                 width - 28,
                 &prompt,
                 OverlayFont::SegoeUi,
                 15,
                 400,
-                COL_TEXT_PRIMARY,
+                text_col,
             );
             if self.chat_input.starts_with('/') {
                 let _ = crate::overlay_ui::palette::render_chat_autocomplete_popup(
                     canvas,
-                    28,
+                    x + 8,
                     iy + 32,
                     width - 16,
                     &self.chat_input,

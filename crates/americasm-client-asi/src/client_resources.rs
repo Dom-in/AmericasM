@@ -324,6 +324,8 @@ pub struct ClientResourceManager {
     /// The player's picks on resources' settings tabs for this server, and their file.
     settings_saved: americasm_scripting::settings_tabs::SavedValues,
     settings_saved_path: Option<PathBuf>,
+    /// Tracks `host.commands().len()` so lazily registered Lua commands sync into F01 Palette.
+    last_synced_command_count: usize,
 }
 
 impl Default for ClientResourceManager {
@@ -374,6 +376,7 @@ impl ClientResourceManager {
             failed_resources: BTreeMap::new(),
             settings_saved: Default::default(),
             settings_saved_path: None,
+            last_synced_command_count: 0,
         }
     }
 
@@ -754,6 +757,8 @@ impl ClientResourceManager {
             let _ = self.host.dispose_resource(name);
         }
         crate::settings_tabs::server_tabs::resource_stopped(name);
+        crate::overlay_d3d12::on_palette_resource_stopped(name);
+        crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         let focus_released = self.nui.unregister_resource(name);
         if let Some(cache) = &mut self.vfs_cache {
             self.vfs.unmount_resource_with_cache(name, cache);
@@ -1539,15 +1544,19 @@ impl ClientResourceManager {
         };
 
         let nui_privacy = bundle.manifest.nui.privacy;
+        let hud_widgets = bundle.manifest.hud.widgets.clone();
         if let Ok(mut guard) = self.shared_bundles.write() {
             guard.insert(name.clone(), bundle.clone());
         }
         self.active_bundles.insert(name.clone(), bundle);
+        crate::overlay_d3d12::register_manifest_hud_widgets(&name, &hud_widgets);
 
         if let Some((url, layer)) = nui_mount_spec {
             // F07: register manifest [nui].privacy class before mounting so Streamer Mode
-            // hides unclassified/sensitive NUI frames fail-closed.
+            // hides unclassified/sensitive NUI frames fail-closed with zero visible flash.
             crate::overlay_d3d12::register_nui_resource_privacy(&name, nui_privacy);
+            let hide_now = crate::overlay_d3d12::should_hide_nui_resource(&name);
+            self.nui.set_frame_hidden(&name, hide_now);
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
@@ -1573,6 +1582,9 @@ impl ClientResourceManager {
                     &self.host,
                 );
             }
+            // Sync F01 client commands BEFORE draining local events so start-time
+            // `RegisterCommandMetadata` enriches the freshly registered entries immediately.
+            self.sync_palette_commands_for_resource(&name);
             let startup = self.drain_flush();
             self.pending_notifications.extend(startup.notifications);
             self.pending_server_events.extend(startup.server_events);
@@ -1581,6 +1593,56 @@ impl ClientResourceManager {
             }
         }
         Ok(())
+    }
+
+    /// Synchronizes all mounted WebView2 NUI frames against live F07 Streamer Mode privacy policy,
+    /// hiding `Unclassified` (by default) and `Sensitive` frames and restoring them cleanly when
+    /// Streamer Mode turns off. Returns `true` if any frame's visibility changed.
+    pub fn sync_streamer_nui_visibility(&mut self) -> bool {
+        let frames = self.nui.mounted_frames();
+        let mut changed = false;
+        for frame in frames {
+            let hide = crate::overlay_d3d12::should_hide_nui_resource(&frame.resource);
+            if self.nui.set_frame_hidden(&frame.resource, hide) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.nui_focus_dirty = true;
+        }
+        changed
+    }
+
+    /// Returns `true` if `resource`'s mounted NUI frame is currently hidden by F07 Streamer Mode.
+    pub fn is_nui_frame_hidden(&self, resource: &str) -> bool {
+        self.nui.is_frame_hidden(resource)
+    }
+
+    fn sync_palette_commands_for_resource(&mut self, resource: &str) {
+        let all = self.host.commands();
+        self.last_synced_command_count = all.len();
+        let res_cmds: Vec<_> = all
+            .into_iter()
+            .filter(|c| c.resource.eq_ignore_ascii_case(resource))
+            .collect();
+        if !res_cmds.is_empty() {
+            crate::overlay_d3d12::sync_palette_resource_commands(resource, res_cmds);
+        }
+    }
+
+    fn sync_all_palette_commands_if_changed(&mut self) {
+        let all = self.host.commands();
+        if all.len() == self.last_synced_command_count {
+            return;
+        }
+        self.last_synced_command_count = all.len();
+        let mut by_res: BTreeMap<String, Vec<americasm_scripting::ScriptCommand>> = BTreeMap::new();
+        for cmd in all {
+            by_res.entry(cmd.resource.clone()).or_default().push(cmd);
+        }
+        for (res, cmds) in by_res {
+            crate::overlay_d3d12::sync_palette_resource_commands(&res, cmds);
+        }
     }
 
     fn sync_host_snapshot(
@@ -1710,6 +1772,9 @@ impl ClientResourceManager {
                     {
                         continue;
                     }
+                    if handle_core_ui_local_bridge_event(&resource, &name, &args) {
+                        continue;
+                    }
                     let _ = self.runtime.dispatch_event(
                         &ScriptEvent {
                             name,
@@ -1756,14 +1821,29 @@ impl ClientResourceManager {
         flush.client_world_ops = self.host.drain_client_world_ops();
         flush.logs.extend(self.host.drain_logs());
 
+        // Sync any lazily registered Lua commands into F01 Command Palette.
+        self.sync_all_palette_commands_if_changed();
+
+        // Enforce live F07 Streamer Mode NUI hiding before forwarding any outbound NUI traffic
+        // or focus grants so unclassified/sensitive frames stay hidden fail-closed.
+        self.sync_streamer_nui_visibility();
+
         // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.
         for msg in self.host.drain_nui_messages() {
+            if crate::overlay_d3d12::should_hide_nui_resource(&msg.resource) {
+                continue;
+            }
             let _ = self
                 .nui
                 .send_nui_message_to(&msg.resource, &msg.payload_json);
         }
         let mut focus_changed = std::mem::take(&mut self.nui_focus_dirty);
         for upd in self.host.drain_nui_focus_updates() {
+            if (upd.has_focus || upd.has_cursor)
+                && crate::overlay_d3d12::should_hide_nui_resource(&upd.resource)
+            {
+                continue;
+            }
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
             focus_changed = true;
@@ -1781,6 +1861,292 @@ impl ClientResourceManager {
             });
         }
         flush
+    }
+}
+
+fn sv_str(map: &BTreeMap<String, ScriptValue>, key: &str) -> Option<String> {
+    match map.get(key) {
+        Some(ScriptValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn sv_i32(map: &BTreeMap<String, ScriptValue>, key: &str, default: i32) -> i32 {
+    match map.get(key) {
+        Some(ScriptValue::Int(v)) => (*v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        Some(ScriptValue::Float(f)) if f.is_finite() => {
+            f.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+        }
+        _ => default,
+    }
+}
+
+fn sv_bool(map: &BTreeMap<String, ScriptValue>, key: &str, default: bool) -> bool {
+    match map.get(key) {
+        Some(ScriptValue::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn sv_string_list(map: &BTreeMap<String, ScriptValue>, key: &str) -> Option<Vec<String>> {
+    let ScriptValue::Array(items) = map.get(key)? else {
+        return None;
+    };
+    let out: Vec<String> = items
+        .iter()
+        .filter_map(|v| match v {
+            ScriptValue::Str(s) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    Some(out)
+}
+
+fn parse_palette_metadata_from_lua(
+    fallback_resource: &str,
+    map: &BTreeMap<String, ScriptValue>,
+) -> Option<(String, String, crate::command_palette::CommandMetadataPatch)> {
+    use crate::command_palette::{ArgKind, ArgSpec, CommandMetadataPatch};
+
+    let command = sv_str(map, "command")?;
+    if command.trim().is_empty() {
+        return None;
+    }
+    let requested_res = sv_str(map, "resource")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_resource.to_owned());
+    let resource = if fallback_resource == "americasm-core-ui" {
+        requested_res
+    } else {
+        // Untrusted third-party resources may only enrich their own commands.
+        fallback_resource.to_owned()
+    };
+
+    let args = match map.get("args") {
+        Some(ScriptValue::Array(items)) => {
+            let mut parsed = Vec::new();
+            for item in items {
+                let ScriptValue::Map(amap) = item else {
+                    continue;
+                };
+                let Some(arg_name) = sv_str(amap, "name").filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let kind_str = sv_str(amap, "kind").unwrap_or_else(|| "text".to_owned());
+                let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+                    "player" | "player_id" | "playerid" => ArgKind::PlayerId,
+                    "int" | "integer" => ArgKind::Integer {
+                        min: None,
+                        max: None,
+                    },
+                    "float" | "number" => ArgKind::Float {
+                        min: None,
+                        max: None,
+                    },
+                    "bool" | "boolean" => ArgKind::Bool,
+                    "resource" | "resource_name" => ArgKind::ResourceName,
+                    "coord" | "coordinate" | "vec3" => ArgKind::Coordinate,
+                    "enum" | "choice" => {
+                        ArgKind::Enum(sv_string_list(amap, "values").unwrap_or_default())
+                    }
+                    _ => ArgKind::Text,
+                };
+                let desc = sv_str(amap, "description").unwrap_or_default();
+                let mut spec = if sv_bool(amap, "required", true) {
+                    ArgSpec::required(arg_name, kind, desc)
+                } else {
+                    ArgSpec::optional(arg_name, kind, desc)
+                };
+                if let Some(def) = sv_str(amap, "default") {
+                    spec = spec.with_default(def);
+                }
+                parsed.push(spec);
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let patch = CommandMetadataPatch {
+        category: sv_str(map, "category"),
+        description: sv_str(map, "description"),
+        usage: sv_str(map, "usage"),
+        examples: sv_string_list(map, "examples"),
+        aliases: sv_string_list(map, "aliases"),
+        args,
+        required_ace: sv_str(map, "required_ace"),
+    };
+    Some((resource, command, patch))
+}
+
+fn parse_hud_widget_spec_from_lua(
+    fallback_resource: &str,
+    map: &BTreeMap<String, ScriptValue>,
+) -> Option<crate::hud_layout::HudWidgetSpec> {
+    use crate::hud_layout::{CollapsePolicy, HudAnchor, HudWidgetSpec};
+
+    let id = sv_str(map, "id")?;
+    if id.trim().is_empty() {
+        return None;
+    }
+    let requested_res = sv_str(map, "resource")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_resource.to_owned());
+    let resource = if fallback_resource == "americasm-core-ui" {
+        requested_res
+    } else {
+        // Untrusted third-party resources may only register widgets owned by themselves.
+        fallback_resource.to_owned()
+    };
+    let label = sv_str(map, "label").unwrap_or_else(|| id.clone());
+    let anchor = match sv_str(map, "anchor")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "top-center" => HudAnchor::TopCenter,
+        "top-right" => HudAnchor::TopRight,
+        "middle-left" => HudAnchor::MiddleLeft,
+        "center" => HudAnchor::Center,
+        "middle-right" => HudAnchor::MiddleRight,
+        "bottom-left" => HudAnchor::BottomLeft,
+        "bottom-center" => HudAnchor::BottomCenter,
+        "bottom-right" => HudAnchor::BottomRight,
+        _ => HudAnchor::TopLeft,
+    };
+    let collapse_policy = match sv_str(map, "collapsePolicy")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "collapse-on-pause" => CollapsePolicy::CollapseOnPause,
+        "collapse-on-creator" => CollapsePolicy::CollapseOnCreator,
+        "collapse-on-low-space" => CollapsePolicy::CollapseOnLowSpace,
+        "auto-hide-when-idle" => CollapsePolicy::AutoHideWhenIdle,
+        _ => CollapsePolicy::Never,
+    };
+    Some(HudWidgetSpec {
+        id,
+        resource,
+        label,
+        anchor,
+        default_offset_x: sv_i32(map, "offsetX", 0),
+        default_offset_y: sv_i32(map, "offsetY", 0),
+        default_w: sv_i32(map, "width", 220).max(48),
+        default_h: sv_i32(map, "height", 56).max(20),
+        min_w: sv_i32(map, "minWidth", 140).max(48),
+        min_h: sv_i32(map, "minHeight", 32).max(20),
+        max_w: sv_i32(map, "maxWidth", 640).max(120),
+        max_h: sv_i32(map, "maxHeight", 360).max(40),
+        resizable: sv_bool(map, "resizable", true),
+        allow_hide: sv_bool(map, "allowHide", true),
+        collapse_policy,
+        priority: sv_i32(map, "priority", 50).clamp(0, 200) as u8,
+        avoid_collisions: true,
+    })
+}
+
+/// Routes `americasm-core-ui` local Lua bridge events (F01 Palette, F03 Notifications,
+/// F04 HUD Editor, F07 Streamer Mode) directly into live `overlay_d3d12` handlers.
+/// Returns `true` for internal Rust-only bridge events that do not need Lua re-dispatch.
+fn handle_core_ui_local_bridge_event(resource: &str, name: &str, args: &[ScriptValue]) -> bool {
+    let is_core_ui = resource == "americasm-core-ui";
+    match name {
+        "am:palette:toggle" => {
+            if is_core_ui {
+                crate::overlay_d3d12::toggle_command_palette();
+            }
+            true
+        }
+        "am:palette:register_meta" => {
+            if let Some(ScriptValue::Map(map)) = args.first()
+                && let Some((res, cmd, patch)) = parse_palette_metadata_from_lua(resource, map)
+            {
+                crate::overlay_d3d12::apply_palette_command_metadata(&res, &cmd, patch);
+            }
+            true
+        }
+        "am:palette:resource_stopped" => {
+            if let Some(ScriptValue::Str(res)) = args.first()
+                && (is_core_ui || res.eq_ignore_ascii_case(resource))
+            {
+                crate::overlay_d3d12::on_palette_resource_stopped(res);
+            }
+            true
+        }
+        "americasm:notifications:internal" => {
+            if let Some(ScriptValue::Str(action)) = args.first() {
+                let empty = ScriptValue::Map(BTreeMap::new());
+                let payload = args.get(1).unwrap_or(&empty);
+                let in_creator = crate::overlay_d3d12::is_creator_open();
+                if let Ok(cmd) = crate::notification_center::parse_script_command(
+                    resource, action, payload, in_creator,
+                ) {
+                    let allowed = is_core_ui
+                        || matches!(
+                            cmd,
+                            crate::notification_center::ScriptNotificationCommand::Push(_)
+                        );
+                    if allowed {
+                        crate::overlay_d3d12::apply_notification_command(cmd);
+                    }
+                }
+            }
+            true
+        }
+        "americasm:streamer:internal" => {
+            if let Some(ScriptValue::Str(action)) = args.first() {
+                let empty = ScriptValue::Map(BTreeMap::new());
+                let payload = args.get(1).unwrap_or(&empty);
+                if let Ok(cmd) =
+                    crate::streamer_mode::parse_streamer_script_command(resource, action, payload)
+                {
+                    // Single-owner Streamer Mode toggle: untrusted third-party resources can NEVER
+                    // disable/toggle Streamer Mode to leak the player's identity on stream!
+                    let allowed = is_core_ui
+                        || !matches!(
+                            cmd,
+                            crate::streamer_mode::StreamerScriptCommand::SetEnabled(_)
+                        );
+                    if allowed {
+                        crate::overlay_d3d12::apply_streamer_command(cmd);
+                    }
+                }
+            }
+            true
+        }
+        "americasm:hud:internal" => {
+            if is_core_ui && let Some(ScriptValue::Str(action)) = args.first() {
+                let explicit = match action.trim().to_ascii_lowercase().as_str() {
+                    "open" => Some(true),
+                    "close" => Some(false),
+                    _ => None,
+                };
+                crate::overlay_d3d12::set_hud_editor_open(explicit);
+            }
+            true
+        }
+        "americasm:hud:widgetRegistered" => {
+            if let Some(ScriptValue::Map(map)) = args.first()
+                && let Some(spec) = parse_hud_widget_spec_from_lua(resource, map)
+            {
+                crate::overlay_d3d12::register_dynamic_hud_widget(spec);
+            }
+            false
+        }
+        "americasm:hud:widgetUnregistered" => {
+            if let Some(ScriptValue::Str(id)) = args.first() {
+                // Non-core resources may only unregister widgets scoped to their own prefix (`<res>:`).
+                let prefix = format!("{}:", resource.to_ascii_lowercase());
+                if is_core_ui || id.to_ascii_lowercase().starts_with(&prefix) {
+                    crate::overlay_d3d12::unregister_dynamic_hud_widget(id);
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 

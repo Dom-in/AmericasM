@@ -75,6 +75,12 @@ body,
 .nui-root[data-focused="true"][data-focus-owner=""] .nui-frame {
   pointer-events: auto;
 }
+
+.nui-frame[data-privacy-hidden="true"] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
 "#;
 
 /// Embedded read-only multi-frame host shell JS (`https://americasm-nui.local/__host__.js`).
@@ -87,6 +93,7 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
   const MAX_FRAME_QUEUE = 128;
   const MAX_FRAME_QUEUE_BYTES = 512 * 1024;
   const frames = new Map();
+  const hiddenFrames = new Set();
   let focusOwner = "";
 
   function parseShellGeneration() {
@@ -169,6 +176,7 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     iframe.dataset.resource = resource;
     iframe.dataset.layer = String(layer || "modal");
     iframe.dataset.focusOwner = focusOwner && resource === focusOwner ? "true" : "false";
+    iframe.dataset.privacyHidden = hiddenFrames.has(resource) ? "true" : "false";
     iframe.style.zIndex = String(Number(zIndex || 300));
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("allow", "");
@@ -211,7 +219,27 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
       entry.iframe.parentElement.removeChild(entry.iframe);
     }
     frames.delete(resource);
+    hiddenFrames.delete(resource);
     if (focusOwner === resource) {
+      applyFocusState(false, false, "");
+    }
+  }
+
+  function setFrameHidden(resource, hidden) {
+    if (typeof resource !== "string" || !resource) {
+      return;
+    }
+    const hide = Boolean(hidden);
+    if (hide) {
+      hiddenFrames.add(resource);
+    } else {
+      hiddenFrames.delete(resource);
+    }
+    const entry = frames.get(resource);
+    if (entry && entry.iframe) {
+      entry.iframe.dataset.privacyHidden = hide ? "true" : "false";
+    }
+    if (hide && focusOwner === resource) {
       applyFocusState(false, false, "");
     }
   }
@@ -333,6 +361,9 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
         break;
       case "__host:reloadFrame":
         reloadFrame(msg.resource, msg.rev);
+        break;
+      case "__host:setFrameHidden":
+        setFrameHidden(msg.resource, Boolean(msg.hidden));
         break;
       case "__host:postMessage": {
         const parsed = parseDataJson(msg.dataJson);

@@ -602,7 +602,14 @@ fn f04_nui_hud_editor_assets_pass_strict_csp_and_zero_gradient_audit() {
         .join("hud_editor.lua");
     let lua_src = fs::read_to_string(&lua_path).expect("hud_editor.lua exists");
     assert!(lua_src.contains("RegisterHudWidget"));
-    assert!(lua_src.contains("RegisterKeyMapping"));
+    assert!(
+        !lua_src.contains("RegisterKeyMapping("),
+        "hud_editor.lua must not duplicate core F12 RegisterKeyMapping"
+    );
+    assert!(
+        !lua_src.contains("SetNuiFocus(true"),
+        "hud_editor.lua must never trap NUI focus on index.html"
+    );
     assert!(lua_src.contains("RegisterNUICallback"));
 }
 
@@ -1190,4 +1197,145 @@ fn f04_real_core_ui_manifest_declares_hud_editor_script_and_nui_assets() {
             "missing {asset} in americasm-core-ui resource.toml"
         );
     }
+}
+
+#[test]
+fn qa_p0_2_core_ui_zero_keybind_collisions_and_hudedit_opens_native_editor_without_focus_trap() {
+    use americasm::client_resources::ClientResourceManager;
+    use americasm::keybinds::KeybindRegistry;
+    use americasm::overlay_d3d12;
+    use americasm::script_keybinds::ScriptKeyDispatcher;
+    use americasm_proto::PlayerId;
+    use americasm_resources::ResourceBundle;
+
+    let res_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-core-ui");
+    let bundle = ResourceBundle::load_from_dir(&res_dir)
+        .expect("load real americasm-core-ui bundle from disk");
+
+    let mut mgr = ClientResourceManager::new();
+    mgr.load_verified_bundle(bundle)
+        .expect("real americasm-core-ui must load cleanly");
+
+    // 1. Zero keybind collisions between core `KeybindRegistry` and `americasm-core-ui`!
+    let mut kb = KeybindRegistry::new();
+    let mut dispatcher = ScriptKeyDispatcher::new();
+    dispatcher.sync(&mgr.script_key_mappings(), &mut kb);
+    for core_key in ["F1", "F3", "F12", "PGDN"] {
+        let matches: Vec<_> = kb
+            .list()
+            .into_iter()
+            .filter(|m| m.bound_key.eq_ignore_ascii_case(core_key))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly 1 binding on {core_key}, found collisions: {matches:?}"
+        );
+    }
+
+    // 2. Executing `/hudedit` opens the real native overlay HUD editor and NEVER traps NUI focus!
+    overlay_d3d12::notify_entered_world();
+    overlay_d3d12::set_hud_editor_open(Some(false));
+    let (handled, _flush) = mgr.dispatch_chat_command(PlayerId(1), "hudedit", &[], "/hudedit");
+    assert!(handled, "/hudedit command must be handled by hud_editor.lua");
+    assert!(
+        !mgr.nui().focus().has_focus && !mgr.nui().focus().has_cursor,
+        "/hudedit must NEVER call SetNuiFocus(true, true) on index.html"
+    );
+    assert!(
+        overlay_d3d12::is_hud_editor_open(),
+        "/hudedit must open the native F04 HUD Layout Editor"
+    );
+    // Close cleanly so global state isn't left open for other tests.
+    overlay_d3d12::set_hud_editor_open(Some(false));
+}
+
+#[test]
+fn qa_p0_4_hud_persistence_server_binding_and_live_core_widget_positions() {
+    use americasm::hud_layout::{HudLayoutManager, HudRect, ViewportMetrics, WIDGET_SCOREBOARD};
+    use americasm::overlay_ui::{OverlayCanvas, StandaloneOverlayUi};
+
+    // 1. Storage dir + server binding persist `<data-mp>\hud_layouts.json` cleanly across restarts.
+    let tmp = std::env::temp_dir().join(format!("americasm_qa_p0_4_hud_{}", std::process::id()));
+    let mp_dir = tmp.join("data-mp");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&mp_dir).unwrap();
+
+    let vp = ViewportMetrics::from_physical(1280, 720);
+    let mut ui = StandaloneOverlayUi::new("");
+    ui.configure_ui_storage_dir(&mp_dir);
+    ui.begin_loading("203.0.113.42:30120", "QA RP Server");
+    ui.enter_world();
+    assert_eq!(
+        ui.hud_layout.active_server(),
+        Some("203.0.113.42:30120"),
+        "begin_loading must bind active server key for F04 Bind-to-Server"
+    );
+    ui.hud_layout
+        .create_profile("qa-custom", None)
+        .unwrap();
+    ui.hud_layout.select_profile("qa-custom").unwrap();
+    ui.hud_layout
+        .set_widget_rect(WIDGET_VOICE, HudRect::new(140, 440, 230, 28), vp)
+        .unwrap();
+    ui.hud_layout
+        .bind_server_profile("203.0.113.42:30120", "qa-custom")
+        .unwrap();
+    ui.hud_layout
+        .save()
+        .expect("configured storage dir must write hud_layouts.json");
+    assert!(mp_dir.join("hud_layouts.json").is_file());
+
+    let mut reloaded = HudLayoutManager::new();
+    reloaded.configure_storage_dir(&mp_dir);
+    reloaded.set_active_server(Some("203.0.113.42:30120"));
+    assert_eq!(reloaded.active_profile_name(), "qa-custom");
+
+    // 2. Moving core:voice, core:health_armor, core:chat, and core:scoreboard visibly moves their
+    //    live rendered pixels on OverlayCanvas!
+    let mut hud = sample_hud();
+    hud.voice_enabled = true;
+    hud.local_health = Some(85.0);
+    hud.peers = vec![(1, "Alice".to_owned()), (2, "Bob".to_owned())];
+    ui.push_chat_line("Alice: hello moved chat");
+    ui.scoreboard_open = true;
+
+    ui.hud_layout
+        .set_widget_rect(WIDGET_VOICE, HudRect::new(140, 440, 230, 28), vp)
+        .unwrap();
+    ui.hud_layout
+        .set_widget_rect(WIDGET_HEALTH_ARMOR, HudRect::new(420, 440, 230, 30), vp)
+        .unwrap();
+    ui.hud_layout
+        .set_widget_rect(WIDGET_CHAT, HudRect::new(520, 100, 360, 184), vp)
+        .unwrap();
+    ui.hud_layout
+        .set_widget_rect(WIDGET_SCOREBOARD, HudRect::new(80, 140, 400, 260), vp)
+        .unwrap();
+
+    let mut canvas = OverlayCanvas::new(1280, 720);
+    ui.render_if_dirty(&mut canvas, &hud, true);
+
+    let alpha_at = |c: &OverlayCanvas, x: u32, y: u32| -> u8 {
+        let idx = ((y * c.width + x) * 4 + 3) as usize;
+        c.pixels[idx]
+    };
+    // Moved core:voice at (140, 440)
+    assert!(alpha_at(&canvas, 150, 450) > 0, "moved core:voice must paint at new coordinates");
+    // Moved core:health_armor at (420, 440)
+    assert!(alpha_at(&canvas, 430, 450) > 0, "moved core:health_armor must paint at new coordinates");
+    // Moved core:chat at (520, 100)
+    assert!(alpha_at(&canvas, 540, 115) > 0, "moved core:chat must paint at new coordinates");
+    // Moved core:scoreboard at (80, 140)
+    assert!(alpha_at(&canvas, 100, 160) > 0, "moved core:scoreboard must paint at new coordinates");
+
+    // Old hardcoded bottom-right voice corner (1280 - 230 - 20 = 1030, 720 - 28 - 20 = 672) must be empty!
+    assert_eq!(
+        alpha_at(&canvas, 1060, 685),
+        0,
+        "old hardcoded bottom-right voice corner must stay empty after moving core:voice"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

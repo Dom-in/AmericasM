@@ -499,7 +499,11 @@ pub unsafe fn drain_on_script_thread() {
         PENDING_COUNT.store(q.len(), Ordering::Release);
         batch
     };
+    let streamer_on = crate::overlay_d3d12::is_streamer_mode_enabled();
     for item in batch {
+        if streamer_on {
+            continue;
+        }
         // SAFETY: script thread (caller); `fns` were checked at install.
         let id = unsafe { post_one(&fns, item.kind, &item.text) };
         match id {

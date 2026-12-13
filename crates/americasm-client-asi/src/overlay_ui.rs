@@ -2244,6 +2244,7 @@ pub struct StandaloneOverlayUi {
     pub palette_state: crate::command_palette::CommandPaletteState,
     pub palette_view: palette::PaletteOverlayView,
     pub palette_hotkey: crate::command_palette::PaletteHotkeyConfig,
+    pub palette_storage_dir: Option<std::path::PathBuf>,
     pub pending_palette_requests: Vec<crate::command_palette::ExecutionRequest>,
     pub help_text: Option<(String, Instant)>,
     pub hitmarker: Option<(bool, Instant)>,
@@ -2352,6 +2353,7 @@ impl StandaloneOverlayUi {
             palette_state: crate::command_palette::CommandPaletteState::new(),
             palette_view: palette::PaletteOverlayView::new(),
             palette_hotkey: crate::command_palette::PaletteHotkeyConfig::default(),
+            palette_storage_dir: None,
             pending_palette_requests: Vec::new(),
             help_text: None,
             hitmarker: None,
@@ -2372,7 +2374,8 @@ impl StandaloneOverlayUi {
     }
 
     /// Loads persisted Favorites & Recent Servers from `<data-mp>\known_servers.json`
-    /// (never touching Singleplayer `data\`).
+    /// (never touching Singleplayer `data\`) and binds F04 HUD layout & F01 Palette prefs storage
+    /// to `<data-mp>\`.
     pub fn configure_known_servers_path(&mut self, path: &Path) {
         let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
             return;
@@ -2380,6 +2383,37 @@ impl StandaloneOverlayUi {
         self.known_servers_path = Some(safe_path.clone());
         self.browser_store = ServerBrowserStore::load_or_empty(&safe_path);
         self.favorites = self.browser_store.favorite_endpoints();
+        if let Some(dir) = safe_path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            self.configure_ui_storage_dir(dir);
+        }
+    }
+
+    /// Configures `<data-mp>\` persistence for F04 HUD layouts (`hud_layouts.json`) and
+    /// F01 Command Palette preferences (`command_palette.json`).
+    pub fn configure_ui_storage_dir(&mut self, data_mp_dir: &Path) {
+        self.hud_layout.configure_storage_dir(data_mp_dir);
+        self.configure_palette_storage_dir(data_mp_dir);
+    }
+
+    /// Loads `<data-mp>\command_palette.json` and records the storage directory for future
+    /// pin/recent persistence.
+    pub fn configure_palette_storage_dir(&mut self, data_mp_dir: &Path) {
+        let probe = data_mp_dir.join(crate::command_palette::PALETTE_PREFS_FILENAME);
+        if crate::sp_isolation::guard_mp_write_path(&probe).is_err() {
+            return;
+        }
+        self.palette_storage_dir = Some(data_mp_dir.to_path_buf());
+        self.palette_state.prefs = crate::command_palette::PalettePrefs::load_from_dir(data_mp_dir);
+    }
+
+    /// Persists current F01 Command Palette pins & recents to `<data-mp>\command_palette.json`
+    /// when a storage directory has been configured.
+    pub fn save_palette_prefs(&self) {
+        if let Some(ref dir) = self.palette_storage_dir {
+            let _ = self.palette_state.prefs.save_to_dir(dir);
+        }
     }
 
     /// Clears a stale TOFU Ed25519 key pin for `endpoint` on explicit user confirmation
@@ -2432,6 +2466,25 @@ impl StandaloneOverlayUi {
             || self.hud_editor.is_open()
     }
 
+    /// Opens, closes, or toggles the F04 HUD Layout Editor in-world, respecting pause and
+    /// Character Creator suppression rules.
+    pub fn set_hud_editor_open(&mut self, explicit: Option<bool>) -> bool {
+        match explicit {
+            Some(false) => {
+                self.hud_editor.close();
+                false
+            }
+            Some(true) => {
+                if self.hud_editor.is_open() {
+                    true
+                } else {
+                    self.toggle_hud_editor()
+                }
+            }
+            None => self.toggle_hud_editor(),
+        }
+    }
+
     /// Toggles the F04 HUD Layout Editor in-world, respecting pause and Character Creator suppression.
     pub fn toggle_hud_editor(&mut self) -> bool {
         if self.hud_editor.is_open() {
@@ -2481,6 +2534,7 @@ impl StandaloneOverlayUi {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        let prev_prefs = self.palette_state.prefs.clone();
         let outcome = self.palette_view.handle_input(
             &mut self.palette_state,
             &self.command_catalog,
@@ -2489,6 +2543,9 @@ impl StandaloneOverlayUi {
             input,
             now_unix,
         );
+        if self.palette_state.prefs != prev_prefs {
+            self.save_palette_prefs();
+        }
         let cmd = outcome
             .action
             .and_then(|action| self.dispatch_palette_action(action));
@@ -3218,6 +3275,10 @@ impl StandaloneOverlayUi {
             // scoreboard and the Creator modal never carry over (the new server reopens the
             // Creator itself when this player has no character there).
             self.clear_session_panels();
+            if !self.loading_endpoint.is_empty() {
+                self.hud_layout
+                    .set_active_server(Some(&self.loading_endpoint));
+            }
             self.loading_stage = LoadingStage::Resolving;
             self.loading_started_at = Some(Instant::now());
             self.loading_stage_since = self.loading_started_at;
@@ -7093,6 +7154,41 @@ impl StandaloneOverlayUi {
         // Defaults in Settings): leave them out while it is open.
         let paused = crate::overlay_d3d12::is_game_paused();
 
+        // Keep F01 Palette online player completion context fresh when palette or slash-chat is active.
+        if self.palette_state.is_open() || (self.chat_open && self.chat_input.starts_with('/')) {
+            self.completion_context.players = hud
+                .peers
+                .iter()
+                .map(|(id, name)| crate::command_palette::PlayerSuggestion {
+                    id: *id,
+                    name: name.clone(),
+                })
+                .collect();
+        }
+
+        // Resolve F04 Movable HUD Widgets once per frame so all core widgets (weapon/ammo, voice,
+        // health/armor, chat, scoreboard) honor user moves, resizes, opacity, and visibility live.
+        let live_hud_ctx = crate::hud_layout::HudContext {
+            game_paused: paused,
+            creator_open: self.creator_open,
+            chat_open: self.chat_open,
+            scoreboard_open: self.scoreboard_open,
+            editor_open: false,
+            preview_mode: false,
+            idle: false,
+        };
+        let live_vp =
+            crate::hud_layout::ViewportMetrics::from_physical(canvas.phys_width, canvas.phys_height);
+        let mut resolved_hud = Vec::new();
+        self.hud_layout
+            .resolve_into(live_vp, live_hud_ctx, &mut resolved_hud);
+        let find_core_widget = |id: &str| -> Option<crate::hud_layout::ResolvedWidget> {
+            resolved_hud
+                .iter()
+                .find(|rw| self.hud_layout.spec_by_index(rw.spec_idx).id == id)
+                .copied()
+        };
+
         // 1b. Top-Right Weapon & Ammo HUD (`HUD-AMMO-01`): visible during live gameplay whenever
         //     holding an authorized firearm (hidden when unarmed, melee/gadget, paused, or in
         //     Character Creator; visible in F07 Streamer Mode; respects F04 HUD layout/opacity).
@@ -7101,25 +7197,7 @@ impl StandaloneOverlayUi {
             && !self.hud_editor.is_open()
             && let Some(ref weapon_name) = hud.held_weapon_name
         {
-            let ammo_ctx = crate::hud_layout::HudContext {
-                game_paused: paused,
-                creator_open: self.creator_open,
-                chat_open: self.chat_open,
-                scoreboard_open: self.scoreboard_open,
-                editor_open: false,
-                preview_mode: false,
-                idle: false,
-            };
-            let vp = crate::hud_layout::ViewportMetrics::from_physical(
-                canvas.phys_width,
-                canvas.phys_height,
-            );
-            let mut resolved = Vec::new();
-            self.hud_layout.resolve_into(vp, ammo_ctx, &mut resolved);
-            let layout_opt = resolved
-                .into_iter()
-                .find(|rw| self.hud_layout.spec_by_index(rw.spec_idx).id == crate::hud_layout::WIDGET_WEAPON_AMMO);
-            if let Some(rw) = layout_opt {
+            if let Some(rw) = find_core_widget(crate::hud_layout::WIDGET_WEAPON_AMMO) {
                 if rw.visible && !rw.collapsed {
                     let r = rw.rect;
                     let surface = apply_hud_opacity(COL_BG_SURFACE, rw.opacity);
@@ -7153,160 +7231,238 @@ impl StandaloneOverlayUi {
         // The character list also covers this corner in narrow windows.
         let show_status = !paused && !(self.creator_open && self.creator_browse_open);
 
-        // 2. Bottom-Right 3D Proximity Voice Indicator (`N` PTT), clear of the native bottom-left
-        //    street/zone name popups.
+        // 2. Proximity Voice Indicator (`N` PTT), positioned via F04 `core:voice` layout.
         if hud.voice_enabled && show_status {
-            let vw = 230;
-            let vh = 28;
-            let vx = w - vw - 20;
-            let vy = h - vh - 20;
-            canvas.fill_rect(vx, vy, vw, vh, COL_BG_SURFACE);
-            canvas.stroke_rect(vx, vy, vw, vh, 1, COL_BORDER);
-            let dot_col = if hud.voice_ptt {
-                COL_STATUS_ONLINE
-            } else {
-                COL_TEXT_MUTED
-            };
-            canvas.fill_rect(vx + 10, vy + 10, 8, 8, dot_col);
-            let range_str = match hud.voice_range {
-                VoiceRange::Whisper => "Whisper",
-                VoiceRange::Normal => "Normal",
-                VoiceRange::Shout => "Shout",
-            };
-            let label = if hud.voice_ptt {
-                format!("Voice: Talk ({range_str})")
-            } else {
-                format!("Voice [N]: {range_str}")
-            };
-            let (_, vth) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
-            canvas.draw_text_styled(
-                vx + 26,
-                vy + (vh - vth) / 2,
-                &label,
-                OverlayFont::SegoeUi,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
+            let voice_layout = find_core_widget(crate::hud_layout::WIDGET_VOICE);
+            let draw_voice = voice_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            if draw_voice {
+                let (vx, vy, vw, vh, v_opacity) = if let Some(rw) = voice_layout {
+                    (rw.rect.x, rw.rect.y, rw.rect.w, rw.rect.h, rw.opacity)
+                } else {
+                    (w - 230 - 20, h - 28 - 20, 230, 28, 1.0)
+                };
+                canvas.fill_rect(vx, vy, vw, vh, apply_hud_opacity(COL_BG_SURFACE, v_opacity));
+                canvas.stroke_rect(vx, vy, vw, vh, 1, apply_hud_opacity(COL_BORDER, v_opacity));
+                let dot_col = if hud.voice_ptt {
+                    COL_STATUS_ONLINE
+                } else {
+                    COL_TEXT_MUTED
+                };
+                canvas.fill_rect(
+                    vx + 10,
+                    vy + ((vh - 8) / 2).max(2),
+                    8,
+                    8,
+                    apply_hud_opacity(dot_col, v_opacity),
+                );
+                let range_str = match hud.voice_range {
+                    VoiceRange::Whisper => "Whisper",
+                    VoiceRange::Normal => "Normal",
+                    VoiceRange::Shout => "Shout",
+                };
+                let label = if hud.voice_ptt {
+                    format!("Voice: Talk ({range_str})")
+                } else {
+                    format!("Voice [N]: {range_str}")
+                };
+                let (_, vth) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
+                canvas.draw_text_clipped(
+                    vx + 26,
+                    vy + (vh - vth) / 2,
+                    (vw - 32).max(16),
+                    &label,
+                    OverlayFont::SegoeUi,
+                    14,
+                    600,
+                    apply_hud_opacity(COL_TEXT_PRIMARY, v_opacity),
+                );
+            }
         }
 
-        // 2b. Bottom-Right own health (and armor) bar, above the voice indicator. Only the
-        //     local player's own: nobody sees another player's health.
+        // 2b. Own health (and armor) bar, positioned via F04 `core:health_armor` layout.
+        //     Only the local player's own: nobody sees another player's health.
         if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && show_status) {
-            let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
-            let hw = 230;
-            let hh = if armor.is_some() { 30 } else { 22 };
-            let hx = w - hw - 20;
-            let hy = h - 20 - if hud.voice_enabled { 28 + 6 } else { 0 } - hh;
-            canvas.fill_rect(hx, hy, hw, hh, COL_BG_SURFACE);
-            canvas.stroke_rect(hx, hy, hw, hh, 1, COL_BORDER);
-            let value = format!("{:.0}", hp.max(0.0));
-            let (lw, lh) = OverlayCanvas::measure_text("HP", OverlayFont::SegoeUi, 12, 700);
-            canvas.draw_text_styled(
-                hx + 10,
-                hy + (22 - lh) / 2,
-                "HP",
-                OverlayFont::SegoeUi,
-                12,
-                700,
-                COL_TEXT_MUTED,
-            );
-            let (vw, _) = OverlayCanvas::measure_text(&value, OverlayFont::SegoeUi, 12, 700);
-            canvas.draw_text_styled(
-                hx + hw - 10 - vw,
-                hy + (22 - lh) / 2,
-                &value,
-                OverlayFont::SegoeUi,
-                12,
-                700,
-                COL_TEXT_PRIMARY,
-            );
-            let track_x = hx + 10 + lw + 8;
-            let track_w = (hw - (track_x - hx) - vw - 18).max(16);
-            let ratio = (hp / 100.0).clamp(0.0, 1.0);
-            let fill_w = ((track_w as f32) * ratio).round() as i32;
-            canvas.fill_rect(track_x, hy + 8, track_w, 6, COL_BG_ROW_ALT);
-            if fill_w > 0 {
+            let hp_layout = find_core_widget(crate::hud_layout::WIDGET_HEALTH_ARMOR);
+            let draw_hp = hp_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            if draw_hp {
+                let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
+                let min_hh = if armor.is_some() { 30 } else { 22 };
+                let (hx, hy, hw, hh, h_opacity) = if let Some(rw) = hp_layout {
+                    (rw.rect.x, rw.rect.y, rw.rect.w, rw.rect.h.max(min_hh), rw.opacity)
+                } else {
+                    let hw = 230;
+                    let hh = min_hh;
+                    (
+                        w - hw - 20,
+                        h - 20 - if hud.voice_enabled { 28 + 6 } else { 0 } - hh,
+                        hw,
+                        hh,
+                        1.0,
+                    )
+                };
+                canvas.fill_rect(hx, hy, hw, hh, apply_hud_opacity(COL_BG_SURFACE, h_opacity));
+                canvas.stroke_rect(hx, hy, hw, hh, 1, apply_hud_opacity(COL_BORDER, h_opacity));
+                let value = format!("{:.0}", hp.max(0.0));
+                let (lw, lh) = OverlayCanvas::measure_text("HP", OverlayFont::SegoeUi, 12, 700);
+                canvas.draw_text_styled(
+                    hx + 10,
+                    hy + (22 - lh) / 2,
+                    "HP",
+                    OverlayFont::SegoeUi,
+                    12,
+                    700,
+                    apply_hud_opacity(COL_TEXT_MUTED, h_opacity),
+                );
+                let (vw, _) = OverlayCanvas::measure_text(&value, OverlayFont::SegoeUi, 12, 700);
+                canvas.draw_text_styled(
+                    hx + hw - 10 - vw,
+                    hy + (22 - lh) / 2,
+                    &value,
+                    OverlayFont::SegoeUi,
+                    12,
+                    700,
+                    apply_hud_opacity(COL_TEXT_PRIMARY, h_opacity),
+                );
+                let track_x = hx + 10 + lw + 8;
+                let track_w = (hw - (track_x - hx) - vw - 18).max(16);
+                let ratio = (hp / 100.0).clamp(0.0, 1.0);
+                let fill_w = ((track_w as f32) * ratio).round() as i32;
                 canvas.fill_rect(
                     track_x,
                     hy + 8,
-                    fill_w.min(track_w),
+                    track_w,
                     6,
-                    health_bar_color(ratio),
+                    apply_hud_opacity(COL_BG_ROW_ALT, h_opacity),
                 );
-            }
-            if let Some(ap) = armor {
-                let afill = ((track_w as f32) * (ap / 100.0).clamp(0.0, 1.0)).round() as i32;
-                canvas.fill_rect(track_x, hy + 20, track_w, 4, COL_BG_ROW_ALT);
-                if afill > 0 {
-                    canvas.fill_rect(track_x, hy + 20, afill.min(track_w), 4, COL_ARMOR);
+                if fill_w > 0 {
+                    canvas.fill_rect(
+                        track_x,
+                        hy + 8,
+                        fill_w.min(track_w),
+                        6,
+                        apply_hud_opacity(health_bar_color(ratio), h_opacity),
+                    );
+                }
+                if let Some(ap) = armor {
+                    let afill = ((track_w as f32) * (ap / 100.0).clamp(0.0, 1.0)).round() as i32;
+                    canvas.fill_rect(
+                        track_x,
+                        hy + 20,
+                        track_w,
+                        4,
+                        apply_hud_opacity(COL_BG_ROW_ALT, h_opacity),
+                    );
+                    if afill > 0 {
+                        canvas.fill_rect(
+                            track_x,
+                            hy + 20,
+                            afill.min(track_w),
+                            4,
+                            apply_hud_opacity(COL_ARMOR, h_opacity),
+                        );
+                    }
                 }
             }
         }
 
-        // 3. Top-Left Chat (`T`) history + input box. The history waits while the pause menu is
-        //    open (it covers the menu's title); an open chat box still shows.
-        let show_chat =
-            (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open;
+        // 3. Chat (`T`) history + input box, positioned via F04 `core:chat` layout.
+        //    The history waits while the pause menu is open; an open chat box still shows.
+        let chat_layout_rw = find_core_widget(crate::hud_layout::WIDGET_CHAT);
+        let sb_layout = find_core_widget(crate::hud_layout::WIDGET_SCOREBOARD);
+        let chat_allowed_by_layout =
+            self.chat_open || chat_layout_rw.is_none_or(|rw| rw.visible && !rw.collapsed);
+        let show_chat = chat_allowed_by_layout
+            && ((!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open);
         let help_bottom = self.render_help(canvas, show_chat && w < 1400);
         let chat_bottom = if show_chat {
-            self.render_chat(canvas, if w < 1400 { help_bottom } else { 20 })
+            let (cx, cy, cw, c_opacity) = if let Some(rw) = chat_layout_rw {
+                let y = if w < 1400 && rw.rect.y <= 24 {
+                    rw.rect.y.max(help_bottom)
+                } else {
+                    rw.rect.y
+                };
+                (rw.rect.x, y, rw.rect.w, rw.opacity)
+            } else {
+                (20, if w < 1400 { help_bottom } else { 20 }, 440, 1.0)
+            };
+            self.render_chat_at(canvas, cx, cy, cw, c_opacity)
         } else {
             0
         };
 
-        // 4. Center Scoreboard (`Z` held).
+        // 4. Scoreboard (`Z` held), positioned via F04 `core:scoreboard` layout.
         if self.scoreboard_open {
-            let sw = 520;
-            let rows = hud.peers.len().min(16) as i32;
-            let sh = 90 + rows * 26;
-            let sx = (w - sw) / 2;
-            let sy = (h - sh) / 2;
-            canvas.fill_rect(sx, sy, sw, sh, COL_BG_SURFACE);
-            canvas.stroke_rect(sx, sy, sw, sh, 1, COL_BORDER);
-            let sb_server = self.display_server_name(&hud.server_name, &self.loading_endpoint);
-            let header = format!(
-                "{}   ({}/{})   {} ms",
-                sb_server, hud.player_count, hud.max_players, hud.rtt_ms
-            );
-            canvas.draw_text_clipped(
-                sx + 16,
-                sy + 14,
-                sw - 32,
-                &header,
-                OverlayFont::SegoeUi,
-                16,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-            canvas.fill_rect(sx, sy + 44, sw, 1, COL_BORDER);
-            let local_label = self.display_local_name(&hud.local_nickname);
-            canvas.draw_text_clipped(
-                sx + 16,
-                sy + 52,
-                sw - 32,
-                &format!("Local: {local_label}"),
-                OverlayFont::SegoeUi,
-                15,
-                600,
-                COL_ACCENT_BLUE,
-            );
-            for (i, (pid, nick)) in hud.peers.iter().take(16).enumerate() {
-                let ry = sy + 80 + (i as i32) * 26;
-                if i % 2 == 1 {
-                    canvas.fill_rect(sx + 8, ry - 2, sw - 16, 24, COL_BG_ROW_ALT);
-                }
-                let shown_nick = self.display_player_name(nick);
+            let draw_sb = sb_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            if draw_sb {
+                let rows = hud.peers.len().min(16) as i32;
+                let natural_sh = 90 + rows * 26;
+                let (sx, sy, sw, sh, sb_opacity) = if let Some(rw) = sb_layout {
+                    let sh = natural_sh.min((h - rw.rect.y - 20).max(90));
+                    (rw.rect.x, rw.rect.y, rw.rect.w, sh, rw.opacity)
+                } else {
+                    let sw = 520;
+                    let sh = natural_sh;
+                    ((w - sw) / 2, (h - sh) / 2, sw, sh, 1.0)
+                };
+                canvas.fill_rect(sx, sy, sw, sh, apply_hud_opacity(COL_BG_SURFACE, sb_opacity));
+                canvas.stroke_rect(sx, sy, sw, sh, 1, apply_hud_opacity(COL_BORDER, sb_opacity));
+                let sb_server = self.display_server_name(&hud.server_name, &self.loading_endpoint);
+                let header = format!(
+                    "{}   ({}/{})   {} ms",
+                    sb_server, hud.player_count, hud.max_players, hud.rtt_ms
+                );
                 canvas.draw_text_clipped(
                     sx + 16,
-                    ry + 2,
-                    sw - 32,
-                    &format!("#{pid}  {shown_nick}"),
+                    sy + 14,
+                    (sw - 32).max(16),
+                    &header,
+                    OverlayFont::SegoeUi,
+                    16,
+                    600,
+                    apply_hud_opacity(COL_TEXT_PRIMARY, sb_opacity),
+                );
+                canvas.fill_rect(
+                    sx,
+                    sy + 44,
+                    sw,
+                    1,
+                    apply_hud_opacity(COL_BORDER, sb_opacity),
+                );
+                let local_label = self.display_local_name(&hud.local_nickname);
+                canvas.draw_text_clipped(
+                    sx + 16,
+                    sy + 52,
+                    (sw - 32).max(16),
+                    &format!("Local: {local_label}"),
                     OverlayFont::SegoeUi,
                     15,
-                    400,
-                    COL_TEXT_PRIMARY,
+                    600,
+                    apply_hud_opacity(COL_ACCENT_BLUE, sb_opacity),
                 );
+                let max_visible_rows = ((sh - 80).max(0) / 26) as usize;
+                for (i, (pid, nick)) in hud.peers.iter().take(16.min(max_visible_rows)).enumerate() {
+                    let ry = sy + 80 + (i as i32) * 26;
+                    if i % 2 == 1 {
+                        canvas.fill_rect(
+                            sx + 8,
+                            ry - 2,
+                            (sw - 16).max(8),
+                            24,
+                            apply_hud_opacity(COL_BG_ROW_ALT, sb_opacity),
+                        );
+                    }
+                    let shown_nick = self.display_player_name(nick);
+                    canvas.draw_text_clipped(
+                        sx + 16,
+                        ry + 2,
+                        (sw - 32).max(16),
+                        &format!("#{pid}  {shown_nick}"),
+                        OverlayFont::SegoeUi,
+                        15,
+                        400,
+                        apply_hud_opacity(COL_TEXT_PRIMARY, sb_opacity),
+                    );
+                }
             }
         }
         // 5. Client Lua Toasts (`ShowNotification`) & F03 Notification Center inbox/toasts.

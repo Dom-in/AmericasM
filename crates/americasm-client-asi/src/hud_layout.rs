@@ -965,6 +965,26 @@ impl HudLayoutManager {
         removed
     }
 
+    /// Removes a single non-core dynamic widget spec by id while preserving saved placements.
+    pub fn unregister_widget(&mut self, id: &str) -> bool {
+        let Ok(key) = normalize_widget_id(id) else {
+            return false;
+        };
+        let Some(&idx) = self.spec_index.get(&key) else {
+            return false;
+        };
+        if self.specs.get(idx).is_some_and(|s| s.resource == "core") {
+            return false;
+        }
+        self.specs.remove(idx);
+        self.spec_index.clear();
+        for (i, s) in self.specs.iter().enumerate() {
+            self.spec_index.insert(s.id.clone(), i);
+        }
+        self.bump_revision();
+        true
+    }
+
     pub fn spec(&self, id: &str) -> Option<&HudWidgetSpec> {
         let idx = *self.spec_index.get(&id.trim().to_ascii_lowercase())?;
         self.specs.get(idx)
