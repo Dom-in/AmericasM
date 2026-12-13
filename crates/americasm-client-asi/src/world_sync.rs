@@ -1562,19 +1562,47 @@ struct RemoteAvatar {
 
 impl RemoteAvatar {
     fn begin_seat_request(&mut self, target: SeatTarget, now: Instant) -> SeatTry {
-        self.seated_veh = None;
-        match self.seat_try {
-            Some(t) if t.target == target => t,
-            _ => SeatTry::new(target, now),
+        if let Some(t) = self.seat_try
+            && t.target == target
+        {
+            return t;
         }
+        let mut next = SeatTry::new(target, now);
+        next.attachments = self.possible_vehicles();
+        self.seated_veh = None;
+        next
     }
 
-    /// An issued job can have seated the ped even if this tick's read failed.
-    /// This hint can delay cleanup. It never authorizes an engine call.
-    fn possible_vehicle(&self) -> Option<usize> {
-        self.seated_veh
-            .or_else(|| self.seat_try.filter(|t| t.sent).map(|t| t.target))
-            .map(|(_, _, car)| car)
+    /// Keep a transfer's last observed source and any issued destination.
+    /// These hints can delay cleanup. They never authorize an engine call.
+    fn possible_vehicles(&self) -> [Option<usize>; 2] {
+        if let Some((_, _, car)) = self.seated_veh {
+            return [Some(car), None];
+        }
+        self.seat_try.map_or([None; 2], |t| {
+            if t.sent {
+                [t.attachments[0], Some(t.target.2)]
+            } else {
+                t.attachments
+            }
+        })
+    }
+
+    fn leaving_retired(
+        &self,
+        fence: &SeatChangeFence,
+        read: impl FnOnce() -> PedSeatState,
+    ) -> bool {
+        if fence.is_idle()
+            || !self
+                .possible_vehicles()
+                .into_iter()
+                .flatten()
+                .any(|p| fence.is_parked(p))
+        {
+            return false;
+        }
+        matches!(read(), PedSeatState::InVehicle { veh, .. } if fence.is_parked(veh))
     }
 }
 
@@ -1611,6 +1639,8 @@ impl LocalSeat {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SeatTry {
     target: SeatTarget,
+    /// Last source and any previous job that could still attach this ped.
+    attachments: [Option<usize>; 2],
     /// An engine job has been dispatched for this target.
     sent: bool,
     /// Unconfirmed attempts so far.
@@ -1623,6 +1653,7 @@ impl SeatTry {
     fn new(target: SeatTarget, now: Instant) -> Self {
         Self {
             target,
+            attachments: [None; 2],
             sent: false,
             tries: 0,
             first_at: now,
@@ -4685,7 +4716,7 @@ impl StandaloneWorldSync {
                 && d.kind == DeferredKind::Vehicle
                 && local_veh_ptr != Some(d.ptr)
                 && self.avatars.values().any(|av| {
-                    av.possible_vehicle() == Some(d.ptr)
+                    av.possible_vehicles().contains(&Some(d.ptr))
                         && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
                 })
             {
@@ -4763,28 +4794,33 @@ impl StandaloneWorldSync {
                 is_known_live_vehicle(&self.vehicles, &self.seat_fence.parked, local_veh_ptr, veh)
             })
         };
-        let protect = if from_veh != 0 {
-            Some(from_veh)
-        } else {
-            match outcome {
-                // A missing component alone is common on simplified distant peds.
-                UnseatOutcome::Unknown => av.possible_vehicle(),
-                UnseatOutcome::Unavailable
-                | UnseatOutcome::VehicleGone
-                | UnseatOutcome::StillSeated => {
-                    // A seat was seen, but the exit could not run. Keep the ped
-                    // even if its vehicle vanished from our net bindings.
-                    match read_ped_seat_state(base, ext, av.ped_ptr, av.handle) {
-                        PedSeatState::InVehicle { veh, .. } => Some(veh),
-                        _ => Some(av.possible_vehicle().unwrap_or(0)),
-                    }
-                }
-                UnseatOutcome::OnFoot | UnseatOutcome::Unseated => None,
-            }
-        };
-        if let Some(car) = protect {
+        // A body can report on foot a frame before its seat is clear.
+        // Include both ends even if the transfer never reached its target.
+        let attachments = av.possible_vehicles();
+        for car in attachments.into_iter().flatten() {
             self.seat_fence
                 .record(av.ped_ptr, car, self.tick_counter, now);
+        }
+        if from_veh != 0 && !attachments.contains(&Some(from_veh)) {
+            self.seat_fence
+                .record(av.ped_ptr, from_veh, self.tick_counter, now);
+        } else if from_veh == 0
+            && matches!(
+                outcome,
+                UnseatOutcome::Unavailable
+                    | UnseatOutcome::VehicleGone
+                    | UnseatOutcome::StillSeated
+            )
+        {
+            // The component established occupancy even if no transfer was tracked.
+            let car = match read_ped_seat_state(base, ext, av.ped_ptr, av.handle) {
+                PedSeatState::InVehicle { veh, .. } => veh,
+                _ => 0,
+            };
+            if !attachments.contains(&Some(car)) {
+                self.seat_fence
+                    .record(av.ped_ptr, car, self.tick_counter, now);
+            }
         }
         if !matches!(outcome, UnseatOutcome::OnFoot | UnseatOutcome::Unknown) {
             crate::diag_log::log(
@@ -4851,7 +4887,7 @@ impl StandaloneWorldSync {
         now: Instant,
     ) {
         for (pid, av) in &mut self.avatars {
-            let tracked = av.possible_vehicle() == Some(veh_ptr);
+            let tracked = av.possible_vehicles().contains(&Some(veh_ptr));
             if !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
                 continue;
             }
@@ -4866,7 +4902,7 @@ impl StandaloneWorldSync {
                 outcome,
                 UnseatOutcome::StillSeated | UnseatOutcome::Unavailable
             ) || (tracked && outcome == UnseatOutcome::Unknown);
-            if from_veh != 0 || unresolved {
+            if from_veh != 0 || unresolved || tracked {
                 self.seat_fence
                     .record(av.ped_ptr, veh_ptr, self.tick_counter, now);
             }
@@ -4874,13 +4910,22 @@ impl StandaloneWorldSync {
                 if av.seated_veh.is_some_and(|(_, _, car)| car == veh_ptr) {
                     av.seated_veh = None;
                 }
-                if av.seat_try.is_some_and(|t| {
-                    t.target.2 == veh_ptr
+                if let Some(t) = &mut av.seat_try {
+                    for slot in &mut t.attachments {
+                        if *slot == Some(veh_ptr) {
+                            *slot = None;
+                        }
+                    }
+                    if t.target.2 == veh_ptr
                         && !(t.sent
                             && self.seat_fence.holds(av.ped_ptr)
                             && outcome == UnseatOutcome::OnFoot)
-                }) {
-                    av.seat_try = None;
+                    {
+                        t.sent = false;
+                        if t.attachments == [None; 2] {
+                            av.seat_try = None;
+                        }
+                    }
                 }
             }
             if !tracked
@@ -5220,9 +5265,10 @@ impl StandaloneWorldSync {
             let entry_pending = av.seat_try.is_some_and(|t| t.sent);
             // A replacement may already be in scope while this rider is
             // still tied to a retired source. Finish that exit first.
-            let leaving_retired = av
-                .possible_vehicle()
-                .is_some_and(|p| self.seat_fence.is_parked(p));
+            let leaving_retired = desired_seat.is_some()
+                && av.leaving_retired(&self.seat_fence, || {
+                    read_ped_seat_state(base, ext, av.ped_ptr, av.handle)
+                });
             if (desired_seat.is_none() || leaving_retired)
                 && !release_remote_occupant(&mut av.seated_veh, &mut av.seat_try, |vid| {
                     if let Some(observed) = ExitRetry::observe_only(
@@ -5367,6 +5413,16 @@ impl StandaloneWorldSync {
                                 )
                             };
                         if warped {
+                            // The old car is just as live as the destination while the
+                            // engine moves the rider. Only protect an observed source.
+                            t.attachments = [None; 2];
+                            if let PedSeatState::InVehicle { veh, .. } = before
+                                && veh != veh_ptr
+                            {
+                                t.attachments[0] = Some(veh);
+                                self.seat_fence
+                                    .record(av.ped_ptr, veh, self.tick_counter, now);
+                            }
                             // A seated warp queues an engine job that reads both a frame later.
                             self.seat_fence
                                 .record(av.ped_ptr, veh_ptr, self.tick_counter, now);
@@ -14728,6 +14784,86 @@ mod layout_tests {
             assert!(world.seat_fence.is_parked(av.ped_ptr));
             assert!(world.seat_fence.holds(target.2));
         }
+    }
+
+    #[test]
+    fn blocked_transfer_does_not_forget_the_car_still_holding_the_rider() {
+        let now = Instant::now();
+        let ext = ResolvedExtendedSync::default();
+        let cv = ResolvedCombatVehicleSync::default();
+        let pid = PlayerId(2);
+        let source = (NetEntityId(9), 1, 0x210000);
+        let destination = (NetEntityId(10), 0, 0x310000);
+        for confirmed in [true, false] {
+            let mut world = StandaloneWorldSync::new();
+            let mut ped = [0u8; 256];
+            let mut av = attached_avatar(now, &mut ped, source, confirmed);
+            let mut pending = av.begin_seat_request(destination, now);
+            assert!(pending.blocked(PedSeatState::Unknown, None, &world.vehicles));
+            pending.refused(now);
+            av.seat_try = Some(pending);
+            assert_eq!(av.begin_seat_request(destination, now), pending);
+            world.avatars.insert(pid, av);
+            // SAFETY: seat component unavailable. No native calls.
+            unsafe { world.unseat_avatars_from(0x100000, &ext, &cv, source.0, source.2, now) };
+            assert!(
+                world.seat_fence.holds(source.2),
+                "lost the source of a blocked transfer"
+            );
+            assert!(
+                !world.seat_fence.holds(destination.2),
+                "the destination was never entered"
+            );
+            assert_eq!(world.avatars[&pid].seat_try.unwrap().target, destination);
+        }
+    }
+
+    #[test]
+    fn changing_the_destination_preserves_only_the_two_possible_attachments() {
+        let now = Instant::now();
+        let mut ped = [0u8; 256];
+        let source = (NetEntityId(9), 1, 0x210000);
+        let destination = (NetEntityId(10), 0, 0x310000);
+        let next = (NetEntityId(11), 0, 0x410000);
+        let mut av = attached_avatar(now, &mut ped, source, true);
+        let mut pending = av.begin_seat_request(destination, now);
+        assert!(!pending.confirmed(PedSeatState::Unknown, true, None, &mut None));
+        av.seat_try = Some(pending);
+        assert_eq!(
+            av.possible_vehicles(),
+            [Some(source.2), Some(destination.2)]
+        );
+        let blocked = av.begin_seat_request(next, now);
+        assert!(!blocked.sent);
+        av.seat_try = Some(blocked);
+        assert_eq!(
+            av.possible_vehicles(),
+            [Some(source.2), Some(destination.2)]
+        );
+        let mut fence = SeatChangeFence::default();
+        fence.record(av.ped_ptr, source.2, 0, now);
+        assert!(fence.park_if_held(DeferredDestroy {
+            kind: DeferredKind::Vehicle,
+            ptr: source.2,
+            handle: 17,
+            vtable: 0x1_0000
+        }));
+        let inside = |veh| PedSeatState::InVehicle {
+            comp: 0x510000,
+            veh,
+        };
+        assert!(av.leaving_retired(&fence, || inside(source.2)));
+        assert!(
+            !av.leaving_retired(&fence, || inside(destination.2)),
+            "would unseat the rider from a live destination"
+        );
+        assert!(!av.leaving_retired(&fence, || PedSeatState::Unknown));
+        assert!(release_remote_occupant(
+            &mut av.seated_veh,
+            &mut av.seat_try,
+            |_| UnseatOutcome::OnFoot
+        ));
+        assert_eq!(av.possible_vehicles(), [None; 2]);
     }
 
     #[test]
