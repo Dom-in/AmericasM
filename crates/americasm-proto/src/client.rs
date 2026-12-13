@@ -2537,9 +2537,13 @@ impl ClientTransport {
                 player_id,
                 ped_model,
             } => {
+                if self.recently_left.contains_key(&player_id) {
+                    return;
+                }
                 if let Some(peer) = self.remote_players.get_mut(&player_id) {
                     peer.ped_model = ped_model;
                 }
+                self.discard_pending_emotes(player_id);
                 events.push(ClientEvent::ModelChanged {
                     player_id,
                     ped_model,
@@ -2666,6 +2670,9 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::AnimSync(anim) => {
+                if self.recently_left.contains_key(&anim.player_id) {
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::AnimSync(anim),
@@ -3443,6 +3450,138 @@ mod tests {
             })
             .collect();
         assert_eq!(clips, [11, 12]);
+    }
+
+    #[test]
+    fn model_change_discards_pre_swap_emotes_and_ignores_departed_peers() {
+        let now = Instant::now();
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let mut events = Vec::new();
+        let emote = |id, clip| {
+            ReliableMsg::AnimSync(AnimSync {
+                player_id: PlayerId(id),
+                dict_hash: 1,
+                clip_hash: clip,
+                phase: 0.,
+                speed: 1.,
+                flags: 0,
+            })
+        };
+        client.handle_reliable(emote(2, 10), now, 100, &mut events);
+        client.handle_reliable(emote(3, 11), now, 101, &mut events);
+        client.handle_reliable(
+            ReliableMsg::SetModel {
+                player_id: PlayerId(2),
+                ped_model: 0x2222,
+            },
+            now,
+            102,
+            &mut events,
+        );
+        client.handle_reliable(emote(2, 12), now, 103, &mut events);
+        let clips: Vec<_> = client
+            .drain_world_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips, [(PlayerId(3), 11), (PlayerId(2), 12)]);
+        assert_eq!(client.remote_player(PlayerId(2)).unwrap().ped_model, 0x2222);
+
+        // Departed peer must ignore late SetModel until rejoin.
+        events.clear();
+        client.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "quit".into(),
+            },
+            now,
+            104,
+            &mut events,
+        );
+        events.clear();
+        client.handle_reliable(
+            ReliableMsg::SetModel {
+                player_id: PlayerId(2),
+                ped_model: 0x3333,
+            },
+            now,
+            105,
+            &mut events,
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, ClientEvent::ModelChanged { player_id, .. } if *player_id == PlayerId(2))),
+            "stale SetModel leaked for departed peer: {events:?}"
+        );
+    }
+
+    #[test]
+    fn departed_peer_anim_sync_is_dropped_until_rejoin() {
+        let now = Instant::now();
+        for reason in ["quit", "routing_bucket"] {
+            let mut client = connected_client_with_peers(&[2, 3]);
+            let mut events = Vec::new();
+            let emote = |id, clip| {
+                ReliableMsg::AnimSync(AnimSync {
+                    player_id: PlayerId(id),
+                    dict_hash: 1,
+                    clip_hash: clip,
+                    phase: 0.,
+                    speed: 1.,
+                    flags: 0,
+                })
+            };
+            client.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: PlayerId(2),
+                    reason: reason.into(),
+                },
+                now,
+                100,
+                &mut events,
+            );
+            client.handle_reliable(emote(2, 20), now, 101, &mut events);
+            client.handle_reliable(emote(3, 21), now, 102, &mut events);
+            let before_rejoin: Vec<_> = client
+                .drain_world_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                before_rejoin,
+                [(PlayerId(3), 21)],
+                "departed peer AnimSync leaked ({reason})"
+            );
+            client.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id: PlayerId(2),
+                        nickname: "Back".into(),
+                        ped_model: 0x1234,
+                    },
+                },
+                now,
+                103,
+                &mut events,
+            );
+            client.handle_reliable(emote(2, 22), now, 104, &mut events);
+            let after_rejoin: Vec<_> = client
+                .drain_world_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(after_rejoin, [(PlayerId(2), 22)], "{reason}");
+        }
     }
 
     fn compact_peer_pose(id: u16, tick: u32, datagram: u32, x: f32) -> Packet {

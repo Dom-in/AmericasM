@@ -1789,13 +1789,12 @@ impl AsiRuntime {
 
     fn queue_respawn(&mut self, respawn: ServerRespawn) {
         self.pending_respawn = Some(respawn);
+        self.pending_force_teleport = None;
         self.downed_after_respawn = false;
         self.pending_local_health = None;
         self.env_death_at = None;
         self.death_loop_fix = None;
         self.last_respawn_exec = None;
-        // Match a legacy paired script move before a later teleport changes the destination.
-        self.prepare_downed_update();
     }
 
     fn queue_death(&mut self) {
@@ -2003,9 +2002,17 @@ impl AsiRuntime {
     /// The new ped can occupy the same address. No freeze, ragdoll, engine
     /// death or health reading on the previous body applies to this one.
     fn on_local_ped_recreated(&mut self) {
+        let local_pid = self.transport.local_player_id();
+        self.on_local_ped_recreated_for(local_pid);
+    }
+
+    fn on_local_ped_recreated_for(&mut self, local_pid: Option<PlayerId>) {
         self.reset_foot_motion();
         self.reset_local_seat();
         self.reset_body_inventory();
+        if let Some(pid) = local_pid {
+            self.world_sync.clear_ped_emotes(pid);
+        }
         self.band_guard_ped = 0;
         self.health_max_ped = 0;
         self.dead_threshold_at = None;
@@ -4505,6 +4512,9 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 if let Some(voice) = &mut rt.voice {
                     voice.remove_speaker(player_id, reason == "routing_bucket");
                 }
+            }
+            ClientEvent::ModelChanged { player_id, .. } => {
+                rt.world_sync.interrupt_emote(player_id);
             }
             ClientEvent::Chat {
                 sender_name,
@@ -9964,6 +9974,70 @@ mod tests {
     }
 
     #[test]
+    fn model_changed_event_interrupts_only_that_actors_emotes() {
+        let mut rt = AsiRuntime::new();
+        let pid = PlayerId(2);
+        let other = PlayerId(3);
+        let emote = |player_id, clip_hash| americasm_proto::AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        rt.world_sync.queue_anim_sync(emote(pid, 10));
+        rt.world_sync.queue_anim_sync(emote(other, 11));
+        {
+            let (_, active) = rt.world_sync.emote_state_for_test();
+            active.insert(pid, emote(pid, 8));
+            active.insert(other, emote(other, 9));
+        }
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::ModelChanged {
+                player_id: pid,
+                ped_model: 0x5678,
+            }],
+        );
+        let (pending, active) = rt.world_sync.emote_state_for_test();
+        let clips: Vec<_> = pending.iter().map(|a| (a.player_id, a.clip_hash)).collect();
+        assert_eq!(clips, [(other, 11)]);
+        assert!(!active.contains_key(&pid));
+        assert_eq!(active[&other].clip_hash, 9);
+    }
+
+    #[test]
+    fn local_ped_recreation_clears_local_emotes_without_touching_peers() {
+        let mut rt = AsiRuntime::new();
+        let local = PlayerId(1);
+        let peer = PlayerId(2);
+        let emote = |player_id, clip_hash| americasm_proto::AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        rt.world_sync.queue_anim_sync(emote(local, 10));
+        rt.world_sync.queue_anim_sync(emote(peer, 11));
+        {
+            let (_, active) = rt.world_sync.emote_state_for_test();
+            active.insert(local, emote(local, 8));
+            active.insert(peer, emote(peer, 9));
+        }
+        rt.world_sync.interrupt_emote(local);
+        rt.world_sync.queue_anim_sync(emote(local, 12));
+        rt.on_local_ped_recreated_for(Some(local));
+        let (pending, active) = rt.world_sync.emote_state_for_test();
+        let clips: Vec<_> = pending.iter().map(|a| (a.player_id, a.clip_hash)).collect();
+        assert_eq!(clips, [(peer, 11)]);
+        assert!(!active.contains_key(&local));
+        assert_eq!(active[&peer].clip_hash, 9);
+    }
+
+    #[test]
     fn peer_departure_releases_volume_and_mute_only_on_real_disconnect() {
         let mut rt = AsiRuntime::new();
         let pid = PlayerId(2);
@@ -10267,6 +10341,59 @@ mod tests {
         assert!(rt.local_downed);
         assert_eq!(rt.local_health, 0.);
         assert_eq!(rt.pending_local_health, Some((0., true)));
+    }
+
+    #[test]
+    fn life_order_respawn_supersedes_any_earlier_teleport_or_correction() {
+        let me = PlayerId(1);
+        for (reason, local_downed, same_pos) in [
+            ("correction", false, false),
+            ("script", false, false),
+            ("script", false, true),
+            ("death loop fix", true, false),
+        ] {
+            let mut rt = AsiRuntime::new();
+            rt.local_downed = local_downed;
+            let tp_a = americasm_proto::ForceTeleport {
+                pos: [10.0, 20.0, 30.0],
+                heading: 0.5,
+                reason: reason.into(),
+            };
+            let respawn_b = ServerRespawn {
+                player_id: me,
+                pos: if same_pos {
+                    tp_a.pos
+                } else {
+                    [100.0, 200.0, 30.0]
+                },
+                heading: 1.0,
+                health: 200.0,
+                ped_model: 0,
+            };
+            rt.queue_life_event(Some(me), LifeEvent::Teleport(tp_a));
+            rt.queue_life_event(Some(me), LifeEvent::Respawn(respawn_b.clone()));
+            assert!(
+                rt.pending_force_teleport.is_none(),
+                "stale Teleport(A) survived Respawn(B) for reason={reason} downed={local_downed} same_pos={same_pos}"
+            );
+            assert_eq!(
+                rt.pending_respawn.as_ref().map(|r| r.pos),
+                Some(respawn_b.pos)
+            );
+            // A later Teleport(C) arriving AFTER Respawn(B) folds into the pending respawn
+            // destination so the revived ped is placed once at C without an extra teleport.
+            let tp_c = americasm_proto::ForceTeleport {
+                pos: [300.0, 400.0, 30.0],
+                heading: 2.0,
+                reason: "script".into(),
+            };
+            rt.queue_life_event(Some(me), LifeEvent::Teleport(tp_c.clone()));
+            assert!(rt.pending_force_teleport.is_none());
+            assert_eq!(
+                rt.pending_respawn.as_ref().map(|r| (r.pos, r.heading)),
+                Some((tp_c.pos, tp_c.heading))
+            );
+        }
     }
 
     #[test]

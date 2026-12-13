@@ -3270,6 +3270,12 @@ impl StandaloneWorldSync {
         }
     }
 
+    pub(crate) fn clear_ped_emotes(&mut self, player_id: PlayerId) {
+        self.pending_anims.retain(|a| a.player_id != player_id);
+        self.active_anims.remove(&player_id);
+        self.interrupted_emotes.retain(|&id| id != player_id);
+    }
+
     fn flush_emote_stops(
         &mut self,
         local_player_id: Option<PlayerId>,
@@ -3302,10 +3308,7 @@ impl StandaloneWorldSync {
         self.pending_remote_shots
             .retain(|shot| shot.shooter_id != player_id);
         self.remote_shot_counts.remove(&player_id);
-        self.pending_anims
-            .retain(|anim| anim.player_id != player_id);
-        self.active_anims.remove(&player_id);
-        self.interrupted_emotes.retain(|&id| id != player_id);
+        self.clear_ped_emotes(player_id);
     }
 
     #[cfg(test)]
@@ -5176,6 +5179,8 @@ impl StandaloneWorldSync {
                 if let Some(old) = self.avatars.remove(&pid) {
                     self.wardrobe_mgr.cancel_ped(u64::from(pid.raw()));
                     self.applied_appearances.remove(&pid);
+                    self.clear_ped_emotes(pid);
+                    self.rider_positions.remove(&pid);
                     unsafe {
                         self.despawn_avatar_ped(base, ws, ext, cv, local_veh_ptr, pid, &old, now);
                     }
@@ -16990,6 +16995,39 @@ mod layout_tests {
             }
             world.flush_emote_stops(Some(local), MIN_USER_ADDR, |_| panic!("retired lifetime"));
         }
+    }
+
+    #[test]
+    fn clear_ped_emotes_retires_pending_active_and_interrupted_entries_for_respawned_actor() {
+        let respawned = PlayerId(2);
+        let bystander = PlayerId(3);
+        let mut world = StandaloneWorldSync::default();
+        let emote = |player_id, clip_hash| AnimSync {
+            player_id,
+            dict_hash: 3,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        world.active_anims.insert(respawned, emote(respawned, 10));
+        world.active_anims.insert(bystander, emote(bystander, 11));
+        world.interrupt_emote(respawned);
+        world.queue_anim_sync(emote(respawned, 12));
+        world.queue_anim_sync(emote(bystander, 13));
+        world.active_anims.insert(respawned, emote(respawned, 14));
+        world.clear_ped_emotes(respawned);
+        assert!(world.active_anim(respawned).is_none());
+        assert_eq!(world.active_anim(bystander).unwrap().clip_hash, 11);
+        let pending_clips: Vec<_> = world
+            .pending_anims
+            .iter()
+            .map(|a| (a.player_id, a.clip_hash))
+            .collect();
+        assert_eq!(pending_clips, [(bystander, 13)]);
+        world.flush_emote_stops(Some(respawned), MIN_USER_ADDR, |_| {
+            panic!("stale emote stop leaked after ped recreation")
+        });
     }
 
     #[test]
