@@ -8554,6 +8554,27 @@ impl Server {
             );
         }
 
+        // A player who dropped through the boot spawn spot before its ground streamed in is lifted
+        // straight back onto it by the client. Accept that one move instead of snapping the player
+        // back under the map.
+        if let Some(from) = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.guard.last_accepted_pos())
+            && americasm_proto::boot_spawn_recovery(from, state.pos)
+        {
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.guard.grant_teleport_grace(now + Duration::from_secs(2));
+                c.guard.reset_accepted_pos(state.pos, now);
+            }
+            self.anticheat_v2.grant_teleport_grace(
+                client_id,
+                state.pos,
+                now,
+                DEFAULT_TELEPORT_GRACE,
+            );
+        }
+
         // Resolve authoritative vehicle/passenger status EXCLUSIVELY from server-tracked
         // `entity_authority.player_seat(client_id)` in matching routing bucket (NEVER fall back
         // to untrusted client-reported `state.seat_idx`/`state.veh_net_id` — `SEC-02`).

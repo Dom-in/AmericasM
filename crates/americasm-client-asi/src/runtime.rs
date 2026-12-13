@@ -4494,10 +4494,8 @@ fn run_script_tick_inner(paused: bool) {
             if savefree_ready
                 && rt.landing_guard.is_none()
                 && let Some(spawn) = rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
-                && let Some(pos) = crate::world_sync::read_entity_pos(local_ped).filter(|p| {
-                    let d = [p[0] - spawn[0], p[1] - spawn[1], p[2] - spawn[2]];
-                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= 25.0
-                })
+                && let Some(ped) = crate::world_sync::read_entity_pos(local_ped)
+                && let Some(pos) = spawn_guard_spot(ped, spawn)
             {
                 let heading = crate::world_sync::read_entity_heading(local_ped).unwrap_or(0.0);
                 // SAFETY: main script tick thread with a valid `title`.
@@ -7520,6 +7518,18 @@ fn is_frontend_or_paused(base: usize, ext: &ResolvedExtendedSync) -> bool {
 /// Reads `weapon_hash` from the console `giveweapon` payload `{"weapon_hash":N}`.
 /// Where the server put the `/veh` car of `cta:vehicles:spawned` (`{owner, x, y, z, ...}`),
 /// when the car is `me`'s.
+/// Where the spawn landing guard should hold the player: the boot spawn spot when the ped is
+/// within 5 m of it across the ground. The height is not compared, because by world_ready a ped
+/// whose ground was not streamed in may already be tens of metres under it; a ped below the
+/// spawn height is held at the spawn height so the guard puts it back up.
+fn spawn_guard_spot(ped: [f32; 3], spawn: [f32; 3]) -> Option<[f32; 3]> {
+    let (dx, dy) = (ped[0] - spawn[0], ped[1] - spawn[1]);
+    if !dx.is_finite() || !dy.is_finite() || dx * dx + dy * dy > 25.0 || !ped[2].is_finite() {
+        return None;
+    }
+    Some([ped[0], ped[1], ped[2].max(spawn[2])])
+}
+
 fn own_vehicle_spawn_pos(args: &[ScriptValue], me: PlayerId) -> Option<[f32; 3]> {
     let Some(ScriptValue::Map(m)) = args.first() else {
         return None;
@@ -8407,6 +8417,17 @@ mod tests {
             Some([-5286.4, 3491.3, 66.0])
         );
         assert_eq!(own_vehicle_spawn_pos(&spawned(19), PlayerId(18)), None);
+        let spawn = [-5352.7, 3491.5, 66.8];
+        assert_eq!(
+            spawn_guard_spot([-5352.7, 3491.5, 20.2], spawn),
+            Some([-5352.7, 3491.5, 66.8])
+        );
+        assert_eq!(
+            spawn_guard_spot([-5351.0, 3492.0, 67.1], spawn),
+            Some([-5351.0, 3492.0, 67.1])
+        );
+        assert_eq!(spawn_guard_spot([-5340.0, 3491.5, 66.8], spawn), None);
+        assert_eq!(spawn_guard_spot([-5352.7, 3491.5, f32::NAN], spawn), None);
         assert_eq!(own_vehicle_spawn_pos(&[], PlayerId(18)), None);
         assert_eq!(parse_admin_weapon_hash(br#"{"weapon_hash": 7}"#), Some(7));
         assert_eq!(parse_admin_weapon_hash(br#"{"weapon_hash":0}"#), None);
