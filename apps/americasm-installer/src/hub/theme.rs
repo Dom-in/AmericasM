@@ -499,20 +499,30 @@ pub fn compute_shell_layout_with_footer(
     };
     let content_footer = LayoutRect::new(content_x, footer_top, content_w, (h - footer_top).max(0));
 
+    // Cap main content column at a crisp centered 1380px logical max width on wide 1440p/4K/ultrawide
+    // monitors so typography keeps editorial readability and the 2000px Hero art is always downsampled.
+    let inner_avail_w = (content_w - pad * 2).max(1);
+    let max_col_w = s(1380);
+    let (col_left, col_w) = if w > s(1440) && inner_avail_w > max_col_w {
+        (content_x + (content_w - max_col_w) / 2, max_col_w)
+    } else {
+        (content_x + pad, inner_avail_w)
+    };
+
     let status_bottom_gap = if footer_h > 0 { s(4) } else { s(8) };
     let status_top = (footer_top - status_h - status_bottom_gap).max(header_h + top_pad);
     let status_slot = LayoutRect::new(
-        content_x + pad,
+        col_left,
         status_top,
-        (content_w - pad * 2).max(1),
+        col_w,
         (footer_top - status_top).min(status_h).max(0),
     );
     let body_top = header_h + top_pad;
     let body_bottom = (status_slot.top - s(6)).max(body_top);
     let content_body = LayoutRect::new(
-        content_x + pad,
+        col_left,
         body_top,
-        (content_w - pad * 2).max(1),
+        col_w,
         (body_bottom - body_top).max(1),
     );
 

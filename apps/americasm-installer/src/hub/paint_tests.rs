@@ -54,6 +54,7 @@ fn state(dpi: u32) -> HubWindowState {
         anim_timer_running: false,
         last_anim_tick: None,
         watched_endpoints: Vec::new(),
+        cached_hero_bmp: None,
     };
     for (name, mode, n, ping) in [
         ("Harbor City", "Roleplay", 27, 38),
@@ -750,12 +751,12 @@ fn launcher_destinations_paint_cleanly_without_overflow_across_dpis() {
 }
 
 #[test]
-fn outfit_fonts_register_in_memory_and_clean_up() {
+fn inter_fonts_register_in_memory_and_clean_up() {
     let fonts = FontSet::create(96);
     assert_eq!(
         fonts.ui_face(),
-        "Outfit",
-        "embedded Outfit TTF weights must register cleanly via AddFontMemResourceEx"
+        "Inter",
+        "embedded Inter TTF weights must register cleanly via AddFontMemResourceEx"
     );
     assert!(!fonts.hero.is_null());
     assert!(!fonts.title.is_null());
@@ -897,17 +898,34 @@ fn mashup_c_v2_layout_and_hit_test_matrix_across_all_resolutions_and_views() {
 
 #[test]
 fn hero_cover_jpg_decodes_and_scales_proportionally_when_maximized() {
-    let img = hero_cover_image().expect("embedded docs/media/portwatch/cover.jpg must decode");
-    assert!(
-        img.width >= 1000 && img.height >= 400,
-        "unexpected Hero cover dimensions: {}x{}",
-        img.width,
-        img.height
+    // 1. Verify WS_CLIPCHILDREN is set on Hub window style so child EDIT controls never flicker.
+    assert_ne!(
+        HUB_WINDOW_STYLE & WS_CLIPCHILDREN,
+        0,
+        "HUB_WINDOW_STYLE must include WS_CLIPCHILDREN to prevent child EDIT flicker"
     );
+
+    // 2. Verify high-res 2000x624 banner.jpg decodes cleanly via GDI+.
+    let img = hero_cover_image().expect("embedded docs/media/banner.jpg must decode");
+    assert_eq!(
+        (img.width, img.height),
+        (2000, 624),
+        "expected crisp 2000x624 docs/media/banner.jpg"
+    );
+
+    // 3. Verify proportional Hero height, 1380px centered column cap on wide monitors, and
+    // cached HighQualityBicubic HBITMAP reuse across frames.
     for (w, h, min_hero_h) in [(1280, 800, 260), (1920, 1080, 340), (2560, 1440, 340)] {
         let mut st = state(96);
         st.nav = HubNav::Home;
         let shell = st.shell_layout(w, h);
+        if w > 1440 {
+            assert_eq!(
+                shell.content_body.width(),
+                1380,
+                "wide monitor {w}x{h} must cap main content column at 1380px so 2000px art is never upscaled"
+            );
+        }
         let home = theme::compute_home_layout(shell.content_body, 96);
         assert!(
             home.hero_card.height() >= min_hero_h,
@@ -916,6 +934,17 @@ fn hero_cover_jpg_decodes_and_scales_proportionally_when_maximized() {
         );
         offscreen(&format!("mashup-c-home-{w}x{h}"), w, h, |dc| unsafe {
             st.paint(dc, w, h);
+            let first_bmp = st
+                .cached_hero_bmp
+                .as_ref()
+                .map(|c| c.hbitmap)
+                .expect("HighQualityBicubic Hero bitmap must be cached after first paint");
+            st.paint(dc, w, h);
+            assert_eq!(
+                st.cached_hero_bmp.as_ref().map(|c| c.hbitmap),
+                Some(first_bmp),
+                "subsequent 60 FPS frames at identical size must reuse cached HBITMAP"
+            );
         });
     }
 }
