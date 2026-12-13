@@ -42,17 +42,18 @@ use americasm_scripting::settings_tabs;
 use americasm_scripting::{
     AceEngine, AppearancePatch, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest,
     CapabilityPolicy, ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge,
-    DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST,
-    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge,
-    KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES,
-    MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE,
-    OutboundEvent, PersistentTaskBridge, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability,
-    ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
-    ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, TYPED_EVENT_ENVELOPE_FIELDS_KEY, TYPED_EVENT_ENVELOPE_VERSION_KEY,
-    TypedEventRegistry, encode_typed_event_envelope, normalize_control_name,
-    parse_schedule_job_request, resource_db_table_prefix, validate_convar_key,
-    validate_economy_account_name, validate_resource_sql, validate_typed_event_args,
+    DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_NOTIFY, EVENT_RPC_REQUEST,
+    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, HudNotice, InMemoryKvpStore,
+    KvpBridge, KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
+    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS,
+    MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind, OutboundEvent, PersistentTaskBridge,
+    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, TYPED_EVENT_ENVELOPE_FIELDS_KEY,
+    TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventRegistry, encode_typed_event_envelope,
+    normalize_control_name, parse_schedule_job_request, resource_db_table_prefix,
+    validate_convar_key, validate_economy_account_name, validate_resource_sql,
+    validate_typed_event_args,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -357,7 +358,7 @@ struct BridgeState {
     marker_ops: Vec<MarkerOp>,
     world_text_ops: Vec<WorldTextOp>,
     client_world_ops: Vec<(Arc<str>, ClientWorldOp)>,
-    hud_notices: Vec<(Arc<str>, String, bool)>,
+    hud_notices: Vec<(Arc<str>, HudNotice, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
     world_ops: Vec<(Arc<str>, ServerWorldOp)>,
     deferral_actions: Vec<DeferralAction>,
@@ -839,11 +840,16 @@ impl BridgeState {
                 }
             }
         }
-        for (res, text, is_help) in self.hud_notices.drain(..) {
+        for (res, notice, is_help) in self.hud_notices.drain(..) {
             if is_help {
-                host.show_help_text(&res, &text)?;
+                host.show_help_text(&res, &notice.body)?;
+            } else if notice.title.is_empty()
+                && notice.kind == NoticeKind::Info
+                && notice.duration_ms == americasm_scripting::notice::DEFAULT_NOTICE_MS
+            {
+                host.show_notification(&res, &notice.body)?;
             } else {
-                host.show_notification(&res, &text)?;
+                host.show_notice(&res, &notice)?;
             }
         }
         for (res, op) in self.routing_bucket_ops.drain(..) {
@@ -3994,7 +4000,25 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, text: String| {
                     let mut br = bridge.lock_recover();
                     if br.hud_notices.len() < MAX_PENDING_OPS {
-                        br.hud_notices.push((Arc::clone(&res), text, false));
+                        br.hud_notices
+                            .push((Arc::clone(&res), HudNotice::text(&text), false));
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "Notify",
+                lua.create_function(move |_, v: Value| {
+                    let Some(notice) = lua_notice(&v) else {
+                        return Ok(());
+                    };
+                    let mut br = bridge.lock_recover();
+                    if br.hud_notices.len() < MAX_PENDING_OPS {
+                        br.hud_notices.push((Arc::clone(&res), notice, false));
                     }
                     Ok(())
                 })?,
@@ -4008,7 +4032,8 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, text: String| {
                     let mut br = bridge.lock_recover();
                     if br.hud_notices.len() < MAX_PENDING_OPS {
-                        br.hud_notices.push((Arc::clone(&res), text, true));
+                        br.hud_notices
+                            .push((Arc::clone(&res), HudNotice::text(&text), true));
                     }
                     Ok(())
                 })?,
@@ -4036,6 +4061,33 @@ impl LuaScriptRuntime {
         // 11b. Server-only bindings: routing bucket mutations (`SEC-25`), verified player identity
         //      (`SEC-05`), parameterized SQLite (`SEC-03`), webhooks, and server-authoritative economy.
         if self.side == ScriptSide::Server {
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "NotifyPlayer",
+                    lua.create_function(move |_, (target, v): (Value, Value)| {
+                        // -1 (or nothing) is every player, as TriggerClientEvent counts.
+                        let Some(target) = notice_target(&target) else {
+                            return Ok(false);
+                        };
+                        let Some(notice) = lua_notice(&v) else {
+                            return Ok(false);
+                        };
+                        let mut br = bridge.lock_recover();
+                        if br.outbound_events.len() >= MAX_PENDING_OPS {
+                            return Ok(false);
+                        }
+                        br.outbound_events.push(OutboundEvent::Client {
+                            resource: res.to_string(),
+                            name: EVENT_NOTIFY.to_owned(),
+                            target,
+                            args: notice.to_args(),
+                        });
+                        Ok(true)
+                    })?,
+                )?;
+            }
             {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
@@ -8270,6 +8322,65 @@ fn lua_whole(v: &Value) -> Option<i64> {
 fn identifier_player(v: Value) -> Option<PlayerId> {
     let n = lua_whole(&v)?;
     parse_lua_player_id(Value::Integer(n)).ok()
+}
+
+/// Who `NotifyPlayer` is for: a player id (a number or a string of one), or -1 / nil for every
+/// player, as `TriggerClientEvent` counts.
+fn notice_target(v: &Value) -> Option<EventTarget> {
+    let n = match v {
+        Value::Nil => return Some(EventTarget::Broadcast),
+        Value::Integer(n) => *n,
+        Value::Number(f) if f.is_finite() && f.fract() == 0.0 => *f as i64,
+        Value::String(s) => s.to_str().ok()?.trim().parse().ok()?,
+        _ => return None,
+    };
+    if n < 0 {
+        return Some(EventTarget::Broadcast);
+    }
+    u16::try_from(n)
+        .ok()
+        .filter(|&p| p > 0)
+        .map(|p| EventTarget::Player(PlayerId(p)))
+}
+
+/// A notice from `Notify` / `NotifyPlayer`: a text, or a table like ox_lib's
+/// `{ title = ..., description = ..., type = 'success', duration = 5000 }` (`text` / `message`
+/// for the body as other notify scripts name it). `None` when there is nothing to show.
+fn lua_notice(v: &Value) -> Option<HudNotice> {
+    let text = |v: Value| match v {
+        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+        Value::Integer(n) => Some(n.to_string()),
+        Value::Number(f) => Some(f.to_string()),
+        _ => None,
+    };
+    let notice = match v {
+        Value::Table(t) => {
+            let field = |k: &str| t.raw_get::<Value>(k).ok().and_then(text);
+            let body = field("description")
+                .or_else(|| field("text"))
+                .or_else(|| field("message"))
+                .unwrap_or_default();
+            let ms = t
+                .raw_get::<Value>("duration")
+                .ok()
+                .and_then(|d| match d {
+                    Value::Integer(n) => Some(n),
+                    Value::Number(f) if f.is_finite() => Some(f as i64),
+                    _ => None,
+                })
+                .map_or(americasm_scripting::notice::DEFAULT_NOTICE_MS, |d| {
+                    u32::try_from(d.max(0)).unwrap_or(u32::MAX)
+                });
+            HudNotice::new(
+                &field("title").unwrap_or_default(),
+                &body,
+                NoticeKind::from_word(&field("type").unwrap_or_default()),
+                ms,
+            )
+        }
+        other => HudNotice::text(&text(other.clone())?),
+    };
+    (!notice.is_empty()).then_some(notice)
 }
 
 fn parse_lua_player_id(v: Value) -> Result<PlayerId, String> {

@@ -413,7 +413,7 @@ impl StandaloneOverlayUi {
     pub(super) fn render_toasts(&mut self, canvas: &mut OverlayCanvas, paused: bool, top: i32) {
         let now = Instant::now();
         self.toasts
-            .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
+            .retain(|(n, created)| now.saturating_duration_since(*created) < toast_lifetime(n));
         let width = 420.min(canvas.width as i32 - 40);
         if paused || self.toasts.is_empty() || width < 40 {
             return;
@@ -421,26 +421,48 @@ impl StandaloneOverlayUi {
         let metrics = TextMetrics::new(canvas, width - 24, 14, 600);
         let mut bottom = canvas.height as i32 - 58;
         let mut rows = Vec::new();
-        for (text, _) in self.toasts.iter().rev().take(4) {
+        for (notice, _) in self.toasts.iter().rev().take(4) {
+            let titled = !notice.title.is_empty();
             rows.clear();
-            metrics.rows(text, |range| rows.push(range));
-            let height = 12 + rows.len() as i32 * 18;
+            metrics.rows(&notice.body, |range| rows.push(range));
+            let title_h = if titled { 19 } else { 0 };
+            let body_rows = rows.len().max(1) as i32;
+            let height = 12 + title_h + body_rows * 18;
             let y = bottom - height;
             if y < top + 6 {
                 break;
             }
+            let accent = match notice.kind {
+                NoticeKind::Info => COL_ACCENT_BLUE,
+                NoticeKind::Success => COL_STATUS_ONLINE,
+                NoticeKind::Warning => COL_HEALTH_MID,
+                NoticeKind::Error => COL_DANGER,
+            };
             canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
-            canvas.fill_rect(20, y, 3, height, COL_ACCENT_BLUE);
+            canvas.fill_rect(20, y, 3, height, accent);
             canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
+            if titled {
+                canvas.draw_text_clipped(
+                    32,
+                    y + 6,
+                    width - 24,
+                    &notice.title,
+                    OverlayFont::SegoeUi,
+                    14,
+                    700,
+                    accent,
+                );
+            }
+            let body_weight = if titled { 400 } else { 600 };
             for (i, range) in rows.iter().enumerate() {
                 canvas.draw_text_clipped(
                     32,
-                    y + 7 + i as i32 * 18,
+                    y + 7 + title_h + i as i32 * 18,
                     width - 24,
-                    text[range.clone()].trim_end(),
+                    notice.body[range.clone()].trim_end(),
                     OverlayFont::SegoeUi,
                     14,
-                    600,
+                    body_weight,
                     COL_TEXT_PRIMARY,
                 );
             }

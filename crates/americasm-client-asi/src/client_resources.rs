@@ -33,8 +33,8 @@ use americasm_resources::{
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, InMemoryHostApi,
-    KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
+    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, HudNotice,
+    InMemoryHostApi, KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
     MAX_CLIENT_KVP_KEYS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind,
     OwnedWeapon, ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi,
     ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
@@ -49,6 +49,8 @@ pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 pub const MAX_TOAST_TEXT_CHARS: usize = 180;
 pub const MAX_HELP_TEXT_CHARS: usize = 160;
+/// The longest notice title shown, in characters.
+pub const MAX_TOAST_TITLE_CHARS: usize = 48;
 
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
@@ -266,7 +268,7 @@ pub struct ClientScriptFlush {
     pub server_events: Vec<(String, Vec<u8>)>,
     pub state_bag_writes: Vec<(BagTarget, String, BagValue, bool)>,
     pub logs: Vec<(String, String)>,
-    pub notifications: Vec<String>,
+    pub notifications: Vec<HudNotice>,
     pub proximity_chat: Option<String>,
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
@@ -306,7 +308,7 @@ pub struct ClientResourceManager {
     last_lua_tick: Option<Instant>,
     downloaded_count: usize,
     cached_hit_count: usize,
-    pending_notifications: Vec<String>,
+    pending_notifications: Vec<HudNotice>,
     pending_help_text: Option<String>,
     /// An owner or browser changed outside a script flush. Refresh input routing next time.
     nui_focus_dirty: bool,
@@ -1595,11 +1597,19 @@ impl ClientResourceManager {
                 MAX_TOAST_TEXT_CHARS
             };
             let clean = sanitize_hud_text(&notice.text, limit);
-            if !clean.is_empty() {
-                if notice.is_help {
+            if notice.is_help {
+                if !clean.is_empty() {
                     flush.help_text = Some(clean);
-                } else {
-                    flush.notifications.push(clean);
+                }
+            } else {
+                let n = HudNotice::new(
+                    &sanitize_hud_text(&notice.title, MAX_TOAST_TITLE_CHARS),
+                    &clean,
+                    notice.kind,
+                    notice.duration_ms,
+                );
+                if !n.is_empty() {
+                    flush.notifications.push(n);
                 }
             }
         }
@@ -1644,11 +1654,19 @@ impl ClientResourceManager {
                 MAX_TOAST_TEXT_CHARS
             };
             let clean = sanitize_hud_text(&notice.text, limit);
-            if !clean.is_empty() {
-                if notice.is_help {
+            if notice.is_help {
+                if !clean.is_empty() {
                     flush.help_text = Some(clean);
-                } else {
-                    flush.notifications.push(clean);
+                }
+            } else {
+                let n = HudNotice::new(
+                    &sanitize_hud_text(&notice.title, MAX_TOAST_TITLE_CHARS),
+                    &clean,
+                    notice.kind,
+                    notice.duration_ms,
+                );
+                if !n.is_empty() {
+                    flush.notifications.push(n);
                 }
             }
         }
@@ -2766,9 +2784,9 @@ end)
             assert_eq!(
                 notices,
                 [
-                    "other".to_string(),
-                    format!("history {}", i + 1),
-                    "web other".to_string()
+                    HudNotice::text("other"),
+                    HudNotice::text(&format!("history {}", i + 1)),
+                    HudNotice::text("web other"),
                 ]
             );
         }
@@ -2831,7 +2849,10 @@ end)
             &payload,
         );
         assert!(warning.proximity_chat.is_none());
-        assert_eq!(warning.notifications, ["[RP-LOCK] invalid appearance"]);
+        assert_eq!(
+            warning.notifications,
+            [HudNotice::text("[RP-LOCK] invalid appearance")]
+        );
         // Old clients invoke this Lua bundle without a native-render flag.
         // Leave the original alert in place for them.
         let old = manager.dispatch_local_event(
@@ -2846,7 +2867,7 @@ end)
                 ScriptValue::Float(25.0),
             ],
         );
-        assert_eq!(old.notifications, ["* legacy"]);
+        assert_eq!(old.notifications, [HudNotice::text("* legacy")]);
     }
 }
 

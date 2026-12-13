@@ -425,7 +425,7 @@ fn nui_privacy_map() -> std::sync::MutexGuard<
 // mutexes, always taking the overlay first. Keep the same bounds as the HUD.
 struct PendingMessages {
     chat: std::collections::VecDeque<String>,
-    toasts: std::collections::VecDeque<String>,
+    toasts: std::collections::VecDeque<americasm_scripting::HudNotice>,
     notification_commands:
         std::collections::VecDeque<crate::notification_center::ScriptNotificationCommand>,
     streamer_commands: std::collections::VecDeque<crate::streamer_mode::StreamerScriptCommand>,
@@ -455,8 +455,36 @@ impl SharedOverlayState {
         for line in pending.chat.drain(..) {
             self.ui.push_chat_line(line);
         }
-        for text in pending.toasts.drain(..) {
-            self.ui.push_toast(text);
+        for notice in pending.toasts.drain(..) {
+            if self.proton_bridge.is_proton_dx12_fallback() {
+                let severity = match notice.kind {
+                    americasm_scripting::NoticeKind::Info => {
+                        americasm_nui::NotificationSeverity::Info
+                    }
+                    americasm_scripting::NoticeKind::Success => {
+                        americasm_nui::NotificationSeverity::Success
+                    }
+                    americasm_scripting::NoticeKind::Warning => {
+                        americasm_nui::NotificationSeverity::Warning
+                    }
+                    americasm_scripting::NoticeKind::Error => {
+                        americasm_nui::NotificationSeverity::Error
+                    }
+                };
+                let title = if notice.title.is_empty() {
+                    "Notification"
+                } else {
+                    notice.title.as_str()
+                };
+                self.proton_bridge.push_toast(
+                    severity,
+                    title,
+                    &notice.body,
+                    now_unix_ms(),
+                    u64::from(notice.duration_ms),
+                );
+            }
+            self.ui.push_notice(notice);
         }
         let mut flags_dirty = false;
         for (resource, class) in pending.nui_privacy_updates.drain(..) {
@@ -729,12 +757,24 @@ pub fn set_creator_character_rules(
 
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
-    if !text.trim().is_empty() {
+    push_notice(americasm_scripting::HudNotice::text(&text));
+}
+
+/// Pushes a script notice (`Notify`, `NotifyPlayer`, `ShowNotification`) to the in-world HUD
+/// (never dropped under D3D12 `Present()` lock contention).
+pub fn push_notice(notice: americasm_scripting::HudNotice) {
+    if notice.is_empty() {
+        return;
+    }
+    {
         let mut queue = pending_messages();
         if queue.toasts.len() >= crate::overlay_ui::MAX_TOASTS {
             queue.toasts.pop_front();
         }
-        queue.toasts.push_back(text);
+        queue.toasts.push_back(notice);
+    }
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
     }
 }
 
@@ -3302,7 +3342,7 @@ mod nui_emergency_release_tests {
             .retain(|line| line != "test chat during rasterization");
         st.ui
             .toasts
-            .retain(|(line, _)| line != "test toast during rasterization");
+            .retain(|(notice, _)| notice.body != "test toast during rasterization");
         let delivered = (
             before.0 - st.ui.chat_history.len(),
             before.1 - st.ui.toasts.len(),

@@ -16,6 +16,7 @@ pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
 pub mod mysql_compat;
+pub mod notice;
 pub mod ownership;
 pub mod persistent_scheduler;
 pub mod player_blocks_api;
@@ -65,6 +66,7 @@ pub use kvp::{
     MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
     validate_kvp_value,
 };
+pub use notice::{EVENT_NOTIFY, HudNotice, NoticeKind};
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use persistent_scheduler::{
     CleanupReport, DEFAULT_EXECUTION_TIMEOUT_MS, DEFAULT_MAX_CONSECUTIVE_OCCURRENCE_FAILURES,
@@ -459,6 +461,12 @@ pub trait ScriptHostApi: Send + Sync {
     /// Queues a bounded client HUD toast notification (`<= MAX_HUD_TEXT_BYTES`).
     fn show_notification(&self, _resource: &str, _text: &str) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    /// Queues a client notice with a title, type and time (`Notify`); a host that shows only
+    /// plain toasts shows its body.
+    fn show_notice(&self, resource: &str, notice: &HudNotice) -> Result<(), ScriptError> {
+        self.show_notification(resource, &notice.body)
     }
 
     /// Queues a bounded client HUD help prompt (`<= MAX_HUD_TEXT_BYTES`).

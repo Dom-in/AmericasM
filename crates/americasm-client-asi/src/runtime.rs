@@ -4762,8 +4762,8 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     if let Some(line) = flush.proximity_chat {
         crate::overlay_d3d12::push_incoming_chat(line);
     }
-    for toast in flush.notifications {
-        crate::overlay_d3d12::push_toast(toast);
+    for notice in flush.notifications {
+        crate::overlay_d3d12::push_notice(notice);
     }
     if let Some(help) = flush.help_text {
         crate::overlay_d3d12::set_help_text(help);
@@ -5032,6 +5032,27 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                                 neg.active_caps
                             ),
                         );
+                    }
+                    continue;
+                }
+                // A server script's `NotifyPlayer`: shown as it is, no client script involved.
+                if sender_id == PlayerId::SERVER && name == americasm_scripting::EVENT_NOTIFY {
+                    if let Ok(args) = decode_script_args(&payload)
+                        && let Some(notice) = americasm_scripting::HudNotice::from_args(&args)
+                    {
+                        let n = americasm_scripting::HudNotice::new(
+                            &crate::client_resources::sanitize_hud_text(
+                                &notice.title,
+                                crate::client_resources::MAX_TOAST_TITLE_CHARS,
+                            ),
+                            &crate::client_resources::sanitize_hud_text(
+                                &notice.body,
+                                crate::client_resources::MAX_TOAST_TEXT_CHARS,
+                            ),
+                            notice.kind,
+                            notice.duration_ms,
+                        );
+                        crate::overlay_d3d12::push_notice(n);
                     }
                     continue;
                 }

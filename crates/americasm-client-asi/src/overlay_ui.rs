@@ -29,6 +29,7 @@ use americasm_proto::ped_catalog::{
     PED_MODELS, PedGroup, PedModelInfo, is_creator_body, ped_model_info,
 };
 use americasm_proto::{ServerListing, ServerProfile, VoiceRange, normalize_server_endpoint};
+use americasm_scripting::{HudNotice, NoticeKind};
 
 /// Logical font family used by the standalone Design #2 overlay renderer.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -1953,7 +1954,8 @@ pub struct StandaloneOverlayUi {
     /// The server's `[characters]` rules: game characters allowed, and groups it locks.
     pub creator_game_characters: bool,
     pub creator_locked_groups: Vec<PedGroup>,
-    pub toasts: Vec<(String, Instant)>,
+    /// Script notices on screen (`ShowNotification`, `Notify`, `NotifyPlayer`), oldest first.
+    pub toasts: Vec<(HudNotice, Instant)>,
     pub notification_center: crate::notification_center::NotificationCenter,
     pub notification_inbox_ui: notifications::NotificationInboxUiState,
     pub streamer_mode: crate::streamer_mode::StreamerModeController,
@@ -2281,18 +2283,23 @@ impl StandaloneOverlayUi {
     }
 
     pub fn push_toast(&mut self, text: String) {
-        if text.trim().is_empty() {
+        self.push_notice(HudNotice::text(&text));
+    }
+
+    /// Shows a notice (the oldest goes when five are up).
+    pub fn push_notice(&mut self, notice: HudNotice) {
+        if notice.is_empty() {
             return;
         }
         let now_ms = self.monotonic_ms();
         let utc_secs = crate::notification_center::current_utc_secs();
         let busy = self.creator_open || crate::overlay_d3d12::is_game_paused();
         self.notification_center
-            .push_legacy_toast(&text, busy, now_ms, utc_secs);
+            .push_hud_notice(&notice, busy, now_ms, utc_secs);
         if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
-        self.toasts.push((text, Instant::now()));
+        self.toasts.push((notice, Instant::now()));
     }
 
     pub fn set_help_text(&mut self, text: String) {
@@ -4434,9 +4441,11 @@ impl StandaloneOverlayUi {
                 // Each entry stores its creation time; hash "still on screen" with the same
                 // lifetimes `render_in_world_hud` uses so an expiry re-rasterizes and the
                 // toast / prompt / hitmarker actually disappears on an otherwise idle HUD.
-                for (msg, created) in &self.toasts {
-                    h.str(msg);
-                    h.bool(now.saturating_duration_since(*created) < TOAST_LIFETIME);
+                for (notice, created) in &self.toasts {
+                    h.str(&notice.title);
+                    h.str(&notice.body);
+                    h.str(notice.kind.word());
+                    h.bool(now.saturating_duration_since(*created) < toast_lifetime(notice));
                 }
                 if let Some((ref msg, created)) = self.help_text {
                     h.str(msg);
@@ -6884,7 +6893,7 @@ impl StandaloneOverlayUi {
             self.render_toasts(canvas, paused, chat_bottom);
         } else {
             self.toasts
-                .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
+                .retain(|(n, created)| now.saturating_duration_since(*created) < toast_lifetime(n));
         }
 
         // 5b. F04 Movable HUD Widgets (live resource widgets + interactive HUD Layout Editor).
@@ -8515,7 +8524,10 @@ fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// On-screen lifetimes of the ephemeral in-world HUD elements (shared by the dirty fingerprint
 /// and `render_in_world_hud` so both always agree on when an element expires).
-const TOAST_LIFETIME: Duration = Duration::from_secs(6);
+/// How long a notice stays: its own time (`Notify`'s `duration`).
+fn toast_lifetime(notice: &HudNotice) -> Duration {
+    Duration::from_millis(u64::from(notice.duration_ms))
+}
 const HELP_TEXT_LIFETIME: Duration = Duration::from_millis(2600);
 const HITMARKER_LIFETIME: Duration = Duration::from_millis(180);
 
@@ -10292,7 +10304,7 @@ mod browser_perf_tests {
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
 
         ui.help_text = Some(("Press E".to_owned(), Instant::now()));
-        ui.toasts.push(("Saved".to_owned(), Instant::now()));
+        ui.push_toast("Saved".to_owned());
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
         ui.help_text = Some(("Press E".to_owned(), long_ago));

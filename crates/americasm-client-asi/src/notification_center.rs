@@ -694,6 +694,83 @@ impl NotificationCenter {
         PushOutcome::Inserted { id, show_toast }
     }
 
+    /// Bridge for structured `Notify` / `NotifyPlayer` notices (`HudNotice`), feeding them into
+    /// the F03 Notification Center inbox with full title, severity/category, and duration fidelity
+    /// while preserving PM exclusion, deduplication, and Streamer Mode redaction.
+    pub fn push_hud_notice(
+        &mut self,
+        notice: &americasm_scripting::HudNotice,
+        in_creator: bool,
+        now_ms: u64,
+        utc_secs: u64,
+    ) -> PushOutcome {
+        if notice.is_empty() {
+            return PushOutcome::RejectedEmpty;
+        }
+        // Plain untitled default-info notices (e.g. legacy `ShowNotification`) use the
+        // `title: body` heuristic so legacy callers behave identically.
+        if notice.title.is_empty()
+            && notice.kind == americasm_scripting::NoticeKind::Info
+            && notice.duration_ms == americasm_scripting::notice::DEFAULT_NOTICE_MS
+        {
+            return self.push_legacy_toast(&notice.body, in_creator, now_ms, utc_secs);
+        }
+        if crate::streamer_mode::is_private_chat_line(&notice.title)
+            || crate::streamer_mode::is_private_chat_line(&notice.body)
+        {
+            return PushOutcome::ExcludedChannel;
+        }
+        let title = if notice.title.is_empty() {
+            "Notice".to_owned()
+        } else {
+            notice.title.clone()
+        };
+        let body = if notice.body.is_empty() {
+            title.clone()
+        } else {
+            notice.body.clone()
+        };
+        let lower_body = body.to_ascii_lowercase();
+        let lower_title = title.to_ascii_lowercase();
+        let is_econ = lower_body.contains('$')
+            || lower_body.contains("bank")
+            || lower_body.contains("paid")
+            || lower_title.contains("bank");
+        let (category, priority) = match notice.kind {
+            americasm_scripting::NoticeKind::Error => {
+                (NotificationCategory::Error, NotificationPriority::Important)
+            }
+            americasm_scripting::NoticeKind::Warning => (
+                NotificationCategory::Warning,
+                NotificationPriority::Important,
+            ),
+            americasm_scripting::NoticeKind::Success | americasm_scripting::NoticeKind::Info => {
+                if is_econ {
+                    (NotificationCategory::Economy, NotificationPriority::Normal)
+                } else {
+                    (NotificationCategory::Resource, NotificationPriority::Normal)
+                }
+            }
+        };
+        self.push(
+            NotificationRequest {
+                resource: "server-script".to_owned(),
+                title,
+                body,
+                category,
+                channel_hint: None,
+                priority,
+                scope: NotificationScope::ServerSession,
+                sensitive: false,
+                group_key: None,
+                duration_ms: Some(u64::from(notice.duration_ms)),
+                missed_while_busy: in_creator,
+            },
+            now_ms,
+            utc_secs,
+        )
+    }
+
     /// Convenience bridge for legacy `ShowNotification(text)` calls so they seamlessly appear in
     /// the Notification Center history while preserving existing `title: body` conventions.
     pub fn push_legacy_toast(

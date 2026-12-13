@@ -541,6 +541,39 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "ShowNotification('Welcome to Harbor City!')",
     },
     ApiDocEntry {
+        name: "Notify",
+        category: "HUD",
+        side: "client",
+        summary: "Shows a notification above the minimap: a text, or a table as ox_lib's `lib.notify` takes it. `type` colours it (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the FiveM feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
+        params: &[ApiParamDoc {
+            name: "notice",
+            lua_type: "string|table",
+            description: "Text, or `{ title?, description (or text / message), type?, duration? }`.",
+        }],
+        returns: "nil",
+        example: "Notify({ title = 'Bank', description = 'Paid $50', type = 'success' })",
+    },
+    ApiDocEntry {
+        name: "NotifyPlayer",
+        category: "HUD",
+        side: "server",
+        summary: "Shows a notification on one player's screen, or every player's with -1, as `Notify` does on the client; no client script is needed. Returns false when the target or the notice is not valid.",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer",
+                description: "Connected player ID, or -1 for every player.",
+            },
+            ApiParamDoc {
+                name: "notice",
+                lua_type: "string|table",
+                description: "As `Notify` takes it.",
+            },
+        ],
+        returns: "boolean",
+        example: "NotifyPlayer(source, { title = 'Job', description = 'You are hired', type = 'success' })",
+    },
+    ApiDocEntry {
         name: "ShowHelpText",
         category: "HUD",
         side: "client",
