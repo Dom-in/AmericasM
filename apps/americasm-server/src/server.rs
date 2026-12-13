@@ -13348,6 +13348,19 @@ impl Server {
         true
     }
 
+    fn retire_player_bags(
+        bags: &mut StateBagStore,
+        pending: &mut BTreeMap<(BagTarget, String), StateBagDelta>,
+        client_id: PlayerId,
+    ) {
+        bags.remove_player(client_id);
+        let orphan_client_bags = bags.remove_client_owned_keys(client_id);
+        for delta in orphan_client_bags {
+            pending.insert((delta.target, delta.key.clone()), delta);
+        }
+        pending.retain(|(target, _), _| *target != BagTarget::Player(client_id));
+    }
+
     /// Ends a client's session. `client_quit` is set when the client itself said Disconnect.
     fn end_client_session(
         &mut self,
@@ -13366,14 +13379,11 @@ impl Server {
         self.lag_comp.remove_player(client_id);
         self.voice_router.remove_player(client_id);
         self.economy_bridge.unregister_player(client_id);
-        self.state_bags.remove_player(client_id);
-        let orphan_client_bags = self.state_bags.remove_client_owned_keys(client_id);
-        for delta in orphan_client_bags {
-            self.pending_state_bag_deltas
-                .insert((delta.target, delta.key.clone()), delta);
-        }
-        self.pending_state_bag_deltas
-            .retain(|(target, _), _| *target != BagTarget::Player(client_id));
+        Self::retire_player_bags(
+            &mut self.state_bags,
+            &mut self.pending_state_bag_deltas,
+            client_id,
+        );
         self.forget_peer(client_id, PeerDeparture::Disconnect);
         let _ = self.spatial_grid.remove_observer(client_id);
         self.anticheat_v2.remove_player(client_id);
