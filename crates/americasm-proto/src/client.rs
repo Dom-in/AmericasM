@@ -2390,6 +2390,14 @@ impl ClientTransport {
         }
     }
 
+    // A caller draining life events first cannot play pre-death emotes
+    // afterwards. Drop only the interrupted actor's earlier queue entries.
+    fn discard_pending_emotes(&mut self, player_id: PlayerId) {
+        self.pending_world_events.retain(
+            |ev| !matches!(ev, WorldSyncEvent::AnimSync(anim) if anim.player_id == player_id),
+        );
+    }
+
     fn handle_reliable(
         &mut self,
         msg: ReliableMsg,
@@ -2484,9 +2492,7 @@ impl ClientTransport {
                     PeerDeparture::Disconnected
                 };
                 // A rejoin can arrive before the next game tick drains either queue.
-                self.pending_world_events.retain(|ev| {
-                    !matches!(ev, WorldSyncEvent::AnimSync(anim) if anim.player_id == player_id)
-                });
+                self.discard_pending_emotes(player_id);
                 self.pending_voice_frames
                     .retain(|frame| frame.speaker_id != player_id || departure.allows_voice(frame));
                 for veh in self.vehicles.values_mut() {
@@ -2624,7 +2630,9 @@ impl ClientTransport {
             }
             ReliableMsg::PlayerDied(died) => {
                 if let Some(batch) = &mut self.life_batch {
+                    let player = died.player_id;
                     batch.push(LifeEvent::Death(died));
+                    self.discard_pending_emotes(player);
                     return;
                 }
                 push_bounded_vec(
@@ -2635,7 +2643,9 @@ impl ClientTransport {
             }
             ReliableMsg::ServerRespawn(respawn) => {
                 if let Some(batch) = &mut self.life_batch {
+                    let player = respawn.player_id;
                     batch.push(LifeEvent::Respawn(respawn));
+                    self.discard_pending_emotes(player);
                     return;
                 }
                 push_bounded_vec(
@@ -3281,6 +3291,94 @@ mod tests {
             };
             assert_eq!(accepted, expected, "{reason}");
         }
+    }
+
+    #[test]
+    fn life_order_only_post_boundary_emotes_survive_a_split_drain() {
+        let now = Instant::now();
+        let emote = |id, clip_hash| {
+            ReliableMsg::AnimSync(AnimSync {
+                player_id: PlayerId(id),
+                dict_hash: 3,
+                clip_hash,
+                phase: 0.,
+                speed: 1.,
+                flags: 0,
+            })
+        };
+        let died = ReliableMsg::PlayerDied(PlayerDied {
+            player_id: PlayerId(2),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [0.; 3],
+        });
+        let revived = ReliableMsg::ServerRespawn(ServerRespawn {
+            player_id: PlayerId(2),
+            pos: [1., 2., 3.],
+            heading: 0.,
+            ped_model: 9,
+            health: 100.,
+        });
+        for boundary in [
+            vec![died.clone()],
+            vec![revived.clone()],
+            vec![died, revived],
+        ] {
+            let mut client = connected_client_with_peers(&[2, 3]);
+            let (_, life) = client.collect_life_events(|client| {
+                let mut events = Vec::new();
+                client.handle_reliable(emote(2, 10), now, 101, &mut events);
+                client.handle_reliable(emote(3, 11), now, 102, &mut events);
+                for msg in &boundary {
+                    client.handle_reliable(msg.clone(), now, 103, &mut events);
+                }
+                client.handle_reliable(emote(2, 12), now, 104, &mut events);
+            });
+            assert_eq!(life.len(), boundary.len());
+            let clips: Vec<_> = client
+                .drain_world_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                clips,
+                [(PlayerId(3), 11), (PlayerId(2), 12)],
+                "{boundary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn life_order_a_single_world_drain_keeps_original_emote_order() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let emote = AnimSync {
+            player_id: PlayerId(2),
+            dict_hash: 3,
+            clip_hash: 10,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        let died = PlayerDied {
+            player_id: PlayerId(2),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [0.; 3],
+        };
+        client.handle_reliable(ReliableMsg::AnimSync(emote.clone()), now, 101, &mut events);
+        client.handle_reliable(ReliableMsg::PlayerDied(died.clone()), now, 102, &mut events);
+        assert_eq!(
+            client.drain_world_events(),
+            [
+                WorldSyncEvent::AnimSync(emote),
+                WorldSyncEvent::PlayerDied(died)
+            ]
+        );
     }
 
     #[test]
