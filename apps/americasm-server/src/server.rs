@@ -1844,6 +1844,26 @@ fn prune_ac_clips(dir: &std::path::Path, max_age: Duration) -> usize {
     kept
 }
 
+/// The game sends the driver immediately after its car. If the car is
+/// removed in between, that one pose must not register the same car again.
+struct AnonymousRegistration {
+    vehicle: NetEntityId,
+    packet_seq: u32,
+    model: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+impl AnonymousRegistration {
+    fn paired_driver(&self, state: &PlayerState, seq: u32, now: Instant) -> bool {
+        seq == self.packet_seq.wrapping_add(1).max(1)
+            && !state.veh_net_id.is_valid()
+            && state.veh_model == self.model
+            && now.saturating_duration_since(self.at) <= VEHICLE_STAMP_PAIR_WINDOW
+            && same_vehicle_frame(state.veh_pos, self.pos)
+    }
+}
+
 struct DriverFrame {
     vehicle: NetEntityId,
     /// Unreliable header of the pose used to position a car awaiting its first ID.
@@ -1896,6 +1916,7 @@ struct ClientSlot {
     vehicle_rx_seq: HashMap<NetEntityId, u32>,
     /// Last driver or vehicle packet for a deleted car while its ID was still in flight.
     retired_registration_seq: Option<u32>,
+    anonymous_registration: Option<AnonymousRegistration>,
     /// Maps this client's own clock (`PlayerState::tick_ms`) onto the server clock so relayed
     /// states can be projected to the relay instant (no send/tick aliasing for observers).
     send_timeline: SenderTimeline,
@@ -8513,6 +8534,7 @@ impl Server {
                 last_vehicle_update_at: HashMap::new(),
                 vehicle_rx_seq: HashMap::new(),
                 retired_registration_seq: None,
+                anonymous_registration: None,
                 send_timeline: SenderTimeline::new(),
                 latest_state_client_ms: 0,
                 pending_vehicle_stamp: None,
@@ -9176,7 +9198,18 @@ impl Server {
                         self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
                     }
                 }
-            } else if self.entity_authority.recently_retired(state.veh_net_id) {
+            } else if self.entity_authority.recently_retired(state.veh_net_id)
+                || (!state.veh_net_id.is_valid()
+                    && self
+                        .clients
+                        .get(&client_id)
+                        .and_then(|c| c.anonymous_registration.as_ref())
+                        .is_some_and(|frame| {
+                            frame.paired_driver(&state, pkt_seq, now)
+                                && self.entity_authority.vehicle(frame.vehicle).is_none()
+                                && self.entity_authority.recently_retired(frame.vehicle)
+                        }))
+            {
                 self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
             } else if state.veh_model != 0 {
                 // This packet describes the vehicle centre. The previous packet may
@@ -9622,6 +9655,7 @@ impl Server {
             }
             None => return,
         };
+        let update_model = state.model;
         let (update_pos, update_vel) = (state.pos, state.vel);
         // With anticheat off only the seated driver keeps the unchecked fast path. Adopting an
         // existing vehicle (or moving one obtained through a distance-migration claim) always
@@ -9652,6 +9686,15 @@ impl Server {
                 {
                     let authority = &self.entity_authority;
                     if let Some(c) = self.clients.get_mut(&client_id) {
+                        if created && !req_net_id.is_valid() && pkt_seq != 0 {
+                            c.anonymous_registration = Some(AnonymousRegistration {
+                                vehicle: net_id,
+                                packet_seq: pkt_seq,
+                                model: update_model,
+                                pos: update_pos,
+                                at: now,
+                            });
+                        }
                         // Stamp the car with the `tick_ms` of the LocalState from the same frame
                         // (matched on position, whichever datagram came first). Until that
                         // arrives, estimate it from how far the car moved since the driver's
@@ -16871,6 +16914,65 @@ mod tests {
             server.entity_authority.len(),
             1,
             "a new registration must still work"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn deleted_anonymous_vehicle_does_not_return_with_its_paired_driver_pose() {
+        use super::{ReliableChannel, UnreliableMsg};
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut channel = ReliableChannel::new();
+        let now = Instant::now();
+        let car = VehicleState {
+            owner: pid,
+            model: 0x1234,
+            pos: [1., 0., 30.],
+            ..VehicleState::default()
+        };
+        let first = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car.clone()));
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: car.pos,
+            veh_pos: car.pos,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        let paired = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: driver.clone(),
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        server.handle_client_packet(pid, first, now);
+        assert_eq!(server.entity_authority.len(), 1);
+        let net_id = server.entity_authority.vehicles_slice()[0].net_id;
+        server.process_server_world_ops(vec![ServerWorldOp::DeleteServerVehicle { net_id }], now);
+        server.flush_vehicle_removals(now);
+        assert!(server.entity_authority.is_empty());
+        server.handle_client_packet(pid, paired, now + Duration::from_millis(70));
+        assert!(
+            server.entity_authority.is_empty(),
+            "late paired pose created a copy"
+        );
+        let later = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: PlayerState {
+                seq: 2,
+                tick_ms: 200,
+                ..driver
+            },
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        server.handle_client_packet(pid, later, now + Duration::from_millis(100));
+        assert_eq!(
+            server.entity_authority.len(),
+            1,
+            "a new frame must still be able to register a car"
         );
         server.shutdown();
     }
