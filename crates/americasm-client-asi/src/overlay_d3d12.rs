@@ -54,6 +54,7 @@ float4 PSMain(VsOut i) : SV_Target {
 "#;
 
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_FRAME_RENDERED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CAPTURES_INPUT: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CREATOR_OPEN: AtomicBool = AtomicBool::new(false);
 static STREAMER_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -358,6 +359,33 @@ pub fn captured_game_hwnd() -> usize {
 /// Returns `true` when the standalone D3D12 overlay hooks are installed and active.
 pub fn is_overlay_active() -> bool {
     OVERLAY_HOOKS_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` only after the D3D12 overlay compositor has actually submitted at least one
+/// overlay frame to the live swapchain (`ExecuteCommandLists` ran on the resolved present queue).
+///
+/// Unlike [`is_overlay_active`] (which flips `true` as soon as DXGI/D3D12 detours are installed),
+/// this remains `false` if the host presents through an unhooked path or queue resolution is still
+/// waiting, preventing callers such as Character Creator gating from freezing the player behind an
+/// unrendered overlay (`M3-35-01`).
+pub fn has_rendered_overlay_frame() -> bool {
+    OVERLAY_FRAME_RENDERED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when standalone D3D12 overlay hooks are installed AND at least one composited
+/// overlay frame has been submitted to the live swapchain.
+pub fn is_overlay_rendering_ready() -> bool {
+    is_overlay_active() && has_rendered_overlay_frame()
+}
+
+#[inline]
+fn mark_overlay_frame_rendered() {
+    OVERLAY_FRAME_RENDERED.store(true, Ordering::Release);
+}
+
+#[inline]
+fn clear_overlay_frame_rendered() {
+    OVERLAY_FRAME_RENDERED.store(false, Ordering::Release);
 }
 
 /// Evaluates whether the standalone overlay is permitted to activate (requires MP enabled AND
@@ -935,6 +963,7 @@ pub fn handle_live_wndproc_message(
 
 struct OverlayHooks {
     _present: EntryDetour,
+    _present1: Option<EntryDetour>,
     _resize_buffers: EntryDetour,
     _execute_cmd_lists: EntryDetour,
 }
@@ -1008,14 +1037,18 @@ mod d3d12_backend {
         overlay_state_lock, sync_cursor_visibility,
     };
 
-    const VTABLE_SWAPCHAIN_PRESENT: usize = 8;
+    pub(super) const VTABLE_SWAPCHAIN_PRESENT: usize = 8;
     const VTABLE_SWAPCHAIN_RESIZE_BUFFERS: usize = 13;
+    /// `IDXGISwapChain1::Present1` COM vtable slot (IUnknown 0..2, IDXGIObject 3..6,
+    /// IDXGIDeviceSubObject 7, IDXGISwapChain 8..17, IDXGISwapChain1 18..21, Present1 = 22).
+    pub(super) const VTABLE_SWAPCHAIN1_PRESENT1: usize = 22;
     const VTABLE_CMDQUEUE_EXECUTE: usize = 10;
 
     /// Resolved D3D12 / DXGI vtable method addresses obtained via temporary dummy swapchain.
     #[derive(Copy, Clone, Debug)]
     pub struct ResolvedD3d12Vtable {
         pub present: usize,
+        pub present1: Option<usize>,
         pub resize_buffers: usize,
         pub execute_command_lists: usize,
     }
@@ -1072,12 +1105,19 @@ mod d3d12_backend {
                     .ok()?;
                 let sc: IDXGISwapChain = sc1.cast().ok()?;
 
+                let sc1_vtable = *(sc1.as_raw() as *const *const usize);
                 let sc_vtable = *(sc.as_raw() as *const *const usize);
                 let q_vtable = *(queue.as_raw() as *const *const usize);
                 if sc_vtable.is_null() || q_vtable.is_null() {
                     return None;
                 }
                 let present = *sc_vtable.add(VTABLE_SWAPCHAIN_PRESENT);
+                let present1 = if !sc1_vtable.is_null() {
+                    let addr = *sc1_vtable.add(VTABLE_SWAPCHAIN1_PRESENT1);
+                    (addr != 0 && addr != present).then_some(addr)
+                } else {
+                    None
+                };
                 let resize_buffers = *sc_vtable.add(VTABLE_SWAPCHAIN_RESIZE_BUFFERS);
                 let execute_command_lists = *q_vtable.add(VTABLE_CMDQUEUE_EXECUTE);
                 if present == 0 || resize_buffers == 0 || execute_command_lists == 0 {
@@ -1085,6 +1125,7 @@ mod d3d12_backend {
                 }
                 Some(ResolvedD3d12Vtable {
                     present,
+                    present1,
                     resize_buffers,
                     execute_command_lists,
                 })
@@ -1203,16 +1244,86 @@ mod d3d12_backend {
     static PRESENT_QUEUE_KNOWN: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Most recent confirmed `D3D12_COMMAND_LIST_TYPE_DIRECT` queue that executed a command list
+    /// on any thread while the present queue is still being resolved. Used as a fallback when a
+    /// multi-queue host (e.g. `larp-amd` FSR3) calls `Present`/`Present1` from a dedicated present
+    /// thread that never submits command lists itself (`LAST_SUBMIT_QUEUE == 0`).
+    static LAST_GLOBAL_DIRECT_QUEUE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(super) enum PresentEntryKind {
+        Present,
+        Present1,
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    struct LastPresentFrame {
+        entry: PresentEntryKind,
+        swapchain_raw: usize,
+        bb_idx: u32,
+        stack_addr: usize,
+        at: std::time::Instant,
+    }
+
+    const PRESENT_DELEGATION_WINDOW: std::time::Duration = std::time::Duration::from_millis(5);
+
     thread_local! {
         /// Last queue this thread submitted on. Fallback only: games usually submit the frame's
         /// final work on the present queue from the presenting thread.
         static LAST_SUBMIT_QUEUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Re-entrancy guard preventing nested compositing while `on_present_entry` is running.
+        static IN_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Tracks the most recent outer `Present`/`Present1` entry on this thread so pre-entry
+        /// `EntryDetour` hooks do not double-composite when `Present` delegates to `Present1`
+        /// (or vice versa) on the same swapchain and backbuffer before the flip completes.
+        static LAST_PRESENT_FRAME: std::cell::Cell<Option<LastPresentFrame>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) struct PresentReentrancyGuard;
+
+    impl Drop for PresentReentrancyGuard {
+        fn drop(&mut self) {
+            IN_PRESENT.with(|c| c.set(false));
+        }
+    }
+
+    pub(super) fn try_enter_present_guard() -> Option<PresentReentrancyGuard> {
+        IN_PRESENT.with(|c| {
+            if c.get() {
+                None
+            } else {
+                c.set(true);
+                Some(PresentReentrancyGuard)
+            }
+        })
+    }
+
+    pub(super) fn is_delegated_present_call(
+        prev: Option<(PresentEntryKind, usize, u32, usize, std::time::Instant)>,
+        entry: PresentEntryKind,
+        swapchain_raw: usize,
+        bb_idx: u32,
+        stack_addr: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some((prev_entry, prev_sc, prev_bb, prev_stack, prev_at)) = prev else {
+            return false;
+        };
+        prev_entry != entry
+            && prev_sc == swapchain_raw
+            && prev_bb == bb_idx
+            && stack_addr <= prev_stack
+            && now.saturating_duration_since(prev_at) < PRESENT_DELEGATION_WINDOW
     }
 
     /// Bytes of the DXGI swapchain object searched for the D3D12 queue it presents on. DXGI
-    /// keeps that pointer inside the object (0x140 on Windows 11 26300, other builds use other
-    /// offsets) and no API returns it: `GetDevice` refuses `ID3D12CommandQueue`.
-    const SWAPCHAIN_QUEUE_SCAN_BYTES: usize = 0x300;
+    /// keeps that pointer inside the object (0x140 on Windows 11 26300, deeper offsets on
+    /// wrapped/frame-gen swapchains like FSR3) and no API returns it: `GetDevice` refuses
+    /// `ID3D12CommandQueue`.
+    pub(super) const SWAPCHAIN_QUEUE_SCAN_BYTES: usize = 0x600;
+    const SWAPCHAIN_QUEUE_SCAN_MIN_BYTES: usize = 0x300;
     /// Distinct DIRECT queues remembered while looking for the present queue.
     const MAX_CANDIDATE_QUEUES: usize = 8;
     /// Presents to wait for a swapchain match before falling back to a heuristic.
@@ -1230,9 +1341,11 @@ mod d3d12_backend {
         slot.candidate_queues.clear();
         slot.unresolved_presents = 0;
         PRESENT_QUEUE_KNOWN.store(false, std::sync::atomic::Ordering::Release);
+        LAST_GLOBAL_DIRECT_QUEUE.store(0, std::sync::atomic::Ordering::Release);
     }
 
     pub fn shutdown_gpu_resources() {
+        super::clear_overlay_frame_rendered();
         if let Ok(mut slot) = renderer_lock().lock() {
             slot.compositor = None;
             forget_present_queue(&mut slot);
@@ -1241,15 +1354,46 @@ mod d3d12_backend {
 
     /// True when the DXGI swapchain object at `swapchain_raw` holds the pointer `queue_raw`.
     unsafe fn swapchain_holds_queue(swapchain_raw: usize, queue_raw: usize) -> bool {
-        if queue_raw == 0
-            || !crate::discovery::is_readable_range(swapchain_raw, SWAPCHAIN_QUEUE_SCAN_BYTES)
-        {
+        if queue_raw == 0 || swapchain_raw == 0 {
             return false;
         }
+        let scan_bytes =
+            if crate::discovery::is_readable_range(swapchain_raw, SWAPCHAIN_QUEUE_SCAN_BYTES) {
+                SWAPCHAIN_QUEUE_SCAN_BYTES
+            } else if crate::discovery::is_readable_range(
+                swapchain_raw,
+                SWAPCHAIN_QUEUE_SCAN_MIN_BYTES,
+            ) {
+                SWAPCHAIN_QUEUE_SCAN_MIN_BYTES
+            } else {
+                return false;
+            };
         let words = swapchain_raw as *const usize;
-        // SAFETY: the whole scanned range was just checked committed and readable.
-        (0..SWAPCHAIN_QUEUE_SCAN_BYTES / 8)
+        // SAFETY: the whole `scan_bytes` range was just checked committed and readable.
+        (0..scan_bytes / std::mem::size_of::<usize>())
             .any(|i| unsafe { ptr::read_volatile(words.add(i)) } == queue_raw)
+    }
+
+    /// Pure fallback queue selection once `PRESENT_QUEUE_FALLBACK_AFTER` frames pass without a
+    /// direct swapchain-object pointer match.
+    pub(super) fn select_fallback_present_queue(
+        candidates: &[usize],
+        thread_last: usize,
+        global_last: usize,
+    ) -> Option<(usize, &'static str)> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return Some((candidates[0], "only_direct_queue"));
+        }
+        if thread_last != 0 && candidates.contains(&thread_last) {
+            return Some((thread_last, "presenting_thread"));
+        }
+        if global_last != 0 && candidates.contains(&global_last) {
+            return Some((global_last, "last_global_direct_queue"));
+        }
+        None
     }
 
     /// Finds the queue `swapchain_raw` presents on among the DIRECT queues the game submitted
@@ -1291,15 +1435,17 @@ mod d3d12_backend {
             if slot.unresolved_presents < PRESENT_QUEUE_FALLBACK_AFTER {
                 return None;
             }
-            if candidates.len() == 1 {
-                method = "only_direct_queue";
-                found = candidates.first().cloned();
-            } else {
-                method = "presenting_thread";
-                let last = LAST_SUBMIT_QUEUE.with(std::cell::Cell::get);
+            let candidate_raws: Vec<usize> =
+                candidates.iter().map(|q| q.as_raw() as usize).collect();
+            let thread_last = LAST_SUBMIT_QUEUE.with(std::cell::Cell::get);
+            let global_last = LAST_GLOBAL_DIRECT_QUEUE.load(std::sync::atomic::Ordering::Acquire);
+            if let Some((picked_raw, picked_method)) =
+                select_fallback_present_queue(&candidate_raws, thread_last, global_last)
+            {
+                method = picked_method;
                 found = candidates
                     .iter()
-                    .find(|q| q.as_raw() as usize == last)
+                    .find(|q| q.as_raw() as usize == picked_raw)
                     .cloned();
             }
             if found.is_none() {
@@ -1345,13 +1491,20 @@ mod d3d12_backend {
         let Ok(mut slot) = renderer_lock().try_lock() else {
             return;
         };
-        if slot.present_queue.is_some()
-            || slot.candidate_queues.len() >= MAX_CANDIDATE_QUEUES
-            || slot
-                .candidate_queues
-                .iter()
-                .any(|(_, q)| q.as_raw() as usize == queue_raw)
+        if slot.present_queue.is_some() {
+            return;
+        }
+        if slot
+            .candidate_queues
+            .iter()
+            .any(|(_, q)| q.as_raw() as usize == queue_raw)
         {
+            // Already confirmed as a DIRECT queue: keep the global fallback pointing at the most
+            // recently active DIRECT queue for dedicated-present-thread hosts (M3-35-01).
+            LAST_GLOBAL_DIRECT_QUEUE.store(queue_raw, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if slot.candidate_queues.len() >= MAX_CANDIDATE_QUEUES {
             return;
         }
         // SAFETY: `queue_raw` is the live `this` pointer (`ID3D12CommandQueue*`) from `ExecuteCommandLists`.
@@ -1372,6 +1525,7 @@ mod d3d12_backend {
             };
             slot.candidate_queues
                 .push((dev.as_raw() as usize, q_ref.clone()));
+            LAST_GLOBAL_DIRECT_QUEUE.store(queue_raw, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1397,30 +1551,61 @@ mod d3d12_backend {
         }
     }
 
-    pub fn on_present(swapchain_raw: usize) {
+    pub(super) fn on_present_entry(
+        swapchain_raw: usize,
+        entry: PresentEntryKind,
+        stack_addr: usize,
+    ) -> bool {
+        let Some(_reentrancy) = try_enter_present_guard() else {
+            return false;
+        };
         if swapchain_raw == 0 || is_host_ui_active() || crate::runtime::is_detaching() {
-            return;
+            return true;
         }
         let Ok(mut slot) = renderer_lock().try_lock() else {
-            return;
+            return true;
         };
-        // SAFETY: `swapchain_raw` is the live `this` pointer (`IDXGISwapChain*`) from `Present`.
+        // SAFETY: `swapchain_raw` is the live `this` pointer (`IDXGISwapChain*`/`IDXGISwapChain1*`)
+        // from `Present` or `Present1` (single-inheritance COM layout at offset 0).
         unsafe {
             let raw_ptr = swapchain_raw as *mut c_void;
             let Some(sc_base) = IDXGISwapChain::from_raw_borrowed(&raw_ptr) else {
-                return;
+                return true;
             };
             let Ok(sc3): Result<IDXGISwapChain3, _> = sc_base.cast() else {
-                return;
+                return true;
             };
             let Ok(desc) = sc3.GetDesc1() else {
-                return;
+                return true;
             };
             if desc.Width == 0 || desc.Height == 0 {
-                return;
+                return true;
             }
+            let bb_idx_u32 = sc3.GetCurrentBackBufferIndex();
+            let now_present = std::time::Instant::now();
+            let prev_frame = LAST_PRESENT_FRAME.with(std::cell::Cell::get);
+            if is_delegated_present_call(
+                prev_frame.map(|f| (f.entry, f.swapchain_raw, f.bb_idx, f.stack_addr, f.at)),
+                entry,
+                swapchain_raw,
+                bb_idx_u32,
+                stack_addr,
+                now_present,
+            ) {
+                LAST_PRESENT_FRAME.with(|c| c.set(None));
+                return false;
+            }
+            LAST_PRESENT_FRAME.with(|c| {
+                c.set(Some(LastPresentFrame {
+                    entry,
+                    swapchain_raw,
+                    bb_idx: bb_idx_u32,
+                    stack_addr,
+                    at: now_present,
+                }))
+            });
             let Ok(full_desc) = sc3.GetDesc() else {
-                return;
+                return true;
             };
             let hwnd_val = full_desc.OutputWindow.0 as isize;
             if hwnd_val != 0 {
@@ -1429,7 +1614,7 @@ mod d3d12_backend {
             }
 
             let Ok(device): Result<ID3D12Device, _> = sc3.GetDevice() else {
-                return;
+                return true;
             };
             let dev_raw = device.as_raw() as usize;
             // After a GPU reset (TDR) the device is gone: record why once and stop drawing.
@@ -1441,12 +1626,13 @@ mod d3d12_backend {
                         &format!("reason=0x{:08X} overlay=stopped", e.code().0 as u32),
                     );
                 }
+                super::clear_overlay_frame_rendered();
                 slot.compositor = None;
                 forget_present_queue(&mut slot);
-                return;
+                return true;
             }
             let Some(queue) = resolve_present_queue(&mut slot, swapchain_raw, dev_raw) else {
-                return;
+                return true;
             };
 
             // Measure smoothed D3D12 Present() FPS for `F8 netgraph`.
@@ -1478,12 +1664,12 @@ mod d3d12_backend {
                     create_compositor(&device, dev_raw, desc.Format, desc.BufferCount);
             }
             let Some(ref mut comp) = slot.compositor else {
-                return;
+                return true;
             };
             if comp.backbuffers.len() != desc.BufferCount as usize
                 && !rebuild_backbuffer_rtvs(comp, &sc3, desc.BufferCount)
             {
-                return;
+                return true;
             }
             let upload_slots = comp.cmd_allocs.len().max(2);
             if (comp.tex_width != desc.Width
@@ -1492,21 +1678,21 @@ mod d3d12_backend {
                 || comp.upload_bufs.len() < upload_slots)
                 && !rebuild_overlay_texture(comp, desc.Width, desc.Height, upload_slots)
             {
-                return;
+                return true;
             }
 
-            let bb_idx = sc3.GetCurrentBackBufferIndex() as usize;
+            let bb_idx = bb_idx_u32 as usize;
             if bb_idx >= comp.backbuffers.len()
                 || bb_idx >= comp.cmd_allocs.len()
                 || bb_idx >= comp.frame_fence_values.len()
                 || bb_idx >= comp.upload_bufs.len()
                 || bb_idx >= comp.upload_mapped.len()
             {
-                return;
+                return true;
             }
             let upload_ptr = comp.upload_mapped[bb_idx];
             if upload_ptr.is_null() {
-                return;
+                return true;
             }
 
             // Wait ONLY if this specific backbuffer slot (2-3 frames old) is still in flight on GPU.
@@ -1517,7 +1703,7 @@ mod d3d12_backend {
                 // nothing that could reuse memory the GPU still reads.
                 comp.fence_value = comp.fence_value.wrapping_add(1).max(1);
                 if queue.Signal(&comp.fence, comp.fence_value).is_err() {
-                    return;
+                    return true;
                 }
                 comp.frame_fence_values.fill(comp.fence_value);
                 comp.unsignaled_submit = false;
@@ -1526,7 +1712,7 @@ mod d3d12_backend {
             let pending_fence = comp.frame_fence_values[bb_idx];
             if !wait_for_fence_value(&comp.fence, comp.fence_event, pending_fence) {
                 // Still on the GPU: skip this frame rather than reuse its upload/allocator.
-                return;
+                return true;
             }
 
             let need_initial_upload = !comp.tex_in_srv_state;
@@ -1541,7 +1727,7 @@ mod d3d12_backend {
             // rectangle that changed, and the GPU blends only the rectangle that holds pixels.
             let (width, height, want_cursor, upload_rect, content_rect) = {
                 let Ok(mut st) = overlay_state_lock().try_lock() else {
-                    return;
+                    return true;
                 };
                 st.drain_messages();
                 st.ui.poll_directory_results();
@@ -1655,7 +1841,7 @@ mod d3d12_backend {
             let do_gpu_upload = upload_rect.is_some();
             if !do_gpu_upload && !comp.tex_in_srv_state {
                 // Nothing uploaded yet: the texture holds no pixels and is not in a readable state.
-                return;
+                return true;
             }
             // Clip the blend to the boxes the canvas holds (and to the swapchain).
             let draw_rects = content_rect.clipped(desc.Width, desc.Height);
@@ -1663,22 +1849,22 @@ mod d3d12_backend {
             if !do_gpu_upload && draw_rects.is_empty() && qa_capture_req.is_none() {
                 // A fully transparent overlay with nothing new: no GPU work at all this frame.
                 crate::perf_stats::record_overlay_idle_frame();
-                return;
+                return true;
             }
             crate::perf_stats::record_overlay_blend(draw_rects.area());
 
             let bb = &comp.backbuffers[bb_idx];
             let cmd_alloc = &comp.cmd_allocs[bb_idx];
             let Some(ref tex) = comp.overlay_tex else {
-                return;
+                return true;
             };
             let upload = &comp.upload_bufs[bb_idx];
 
             if cmd_alloc.Reset().is_err() {
-                return;
+                return true;
             }
             if comp.cmd_list.Reset(cmd_alloc, Some(&comp.pso)).is_err() {
-                return;
+                return true;
             }
 
             // The backbuffer is only touched when something is blended or captured.
@@ -1884,12 +2070,13 @@ mod d3d12_backend {
                 record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
             }
             if comp.cmd_list.Close().is_err() {
-                return;
+                return true;
             }
 
             let list_base: ID3D12CommandList = comp.cmd_list.clone().into();
             queue.ExecuteCommandLists(&[Some(list_base)]);
-            // Crash-loop guard: first composited frame (lock-free; the file write is deferred).
+            // Honest rendered-frame readiness signal (M3-35-01) + crash-loop guard (lock-free).
+            super::mark_overlay_frame_rendered();
             crate::boot_guard::note_first_overlay_frame();
 
             // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
@@ -1912,6 +2099,7 @@ mod d3d12_backend {
                 }
             }
         }
+        true
     }
 
     /// `AMERICASM_OVERLAY_FULL_UPLOAD=1`: re-upload and blend the whole canvas on every change,
@@ -2745,8 +2933,31 @@ fn on_present_detour(regs: &mut HookRegs, _user: usize) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let entered = Instant::now();
-        d3d12_backend::on_present(regs.rcx as usize);
-        crate::perf_stats::record_present_hook(entered, entered.elapsed());
+        let stack_addr = (regs as *const HookRegs) as usize;
+        if d3d12_backend::on_present_entry(
+            regs.rcx as usize,
+            d3d12_backend::PresentEntryKind::Present,
+            stack_addr,
+        ) {
+            crate::perf_stats::record_present_hook(entered, entered.elapsed());
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = regs;
+}
+
+fn on_present1_detour(regs: &mut HookRegs, _user: usize) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let entered = Instant::now();
+        let stack_addr = (regs as *const HookRegs) as usize;
+        if d3d12_backend::on_present_entry(
+            regs.rcx as usize,
+            d3d12_backend::PresentEntryKind::Present1,
+            stack_addr,
+        ) {
+            crate::perf_stats::record_present_hook(entered, entered.elapsed());
+        }
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let _ = regs;
@@ -2787,11 +2998,20 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         let Some(vt) = d3d12_backend::resolve_vtable_targets() else {
             return false;
         };
-        // SAFETY: `vt` addresses were resolved from live OS `IDXGISwapChain`/`ID3D12CommandQueue` vtables.
+        // SAFETY: `vt` addresses were resolved from live OS `IDXGISwapChain`/`IDXGISwapChain1`/`ID3D12CommandQueue` vtables.
         let Ok(present) = (unsafe {
             EntryDetour::install_safe(vt.present, "asi::dxgi_present", on_present_detour, 0)
         }) else {
             return false;
+        };
+        let (present1, present1_log) = match vt.present1 {
+            Some(addr) => match unsafe {
+                EntryDetour::install_safe(addr, "asi::dxgi_present1", on_present1_detour, 0)
+            } {
+                Ok(detour) => (Some(detour), format!("0x{addr:x}")),
+                Err(_) => (None, format!("failed(0x{addr:x})")),
+            },
+            None => (None, "aliased_or_unavailable".to_owned()),
         };
         let Ok(resize_buffers) = (unsafe {
             EntryDetour::install_safe(
@@ -2813,8 +3033,10 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         }) else {
             return false;
         };
+        clear_overlay_frame_rendered();
         *guard = Some(OverlayHooks {
             _present: present,
+            _present1: present1,
             _resize_buffers: resize_buffers,
             _execute_cmd_lists: execute_cmd_lists,
         });
@@ -2822,8 +3044,8 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         crate::diag_log::log(
             "overlay_init",
             &format!(
-                "d3d12_hooks=installed present=0x{:x} resize=0x{:x} exec=0x{:x}",
-                vt.present, vt.resize_buffers, vt.execute_command_lists
+                "d3d12_hooks=installed present=0x{:x} present1={} resize=0x{:x} exec=0x{:x}",
+                vt.present, present1_log, vt.resize_buffers, vt.execute_command_lists
             ),
         );
         if let Ok(mut st) = overlay_state_lock().lock() {
@@ -2836,6 +3058,7 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
         let _ = (
             &mut *guard,
             on_present_detour,
+            on_present1_detour,
             on_resize_buffers_detour,
             on_execute_cmd_lists_detour,
         );
@@ -2843,10 +3066,11 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
     }
 }
 
-/// Unhooks D3D12 Present/ResizeBuffers/ExecuteCommandLists, releases GPU COM resources, and
-/// restores the original Win32 `WndProc` cleanly on detach/shutdown.
+/// Unhooks D3D12 Present/Present1/ResizeBuffers/ExecuteCommandLists, releases GPU COM resources,
+/// and restores the original Win32 `WndProc` cleanly on detach/shutdown.
 pub fn uninstall_overlay_hooks() {
     OVERLAY_HOOKS_INSTALLED.store(false, Ordering::Release);
+    clear_overlay_frame_rendered();
     uninstall_wndproc_hook();
     if let Some(cell) = HOOKS.get()
         && let Ok(mut guard) = cell.lock()
@@ -2869,6 +3093,162 @@ mod d3d12_regression_tests {
     #[test]
     fn overlay_draws_on_the_queue_the_swapchain_presents_on() {
         d3d12_backend::assert_swapchain_scan_finds_present_queue();
+    }
+
+    #[test]
+    fn m3_35_01_present1_vtable_slot_reentrancy_and_delegation_dedup() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(d3d12_backend::VTABLE_SWAPCHAIN_PRESENT, 8);
+        assert_eq!(d3d12_backend::VTABLE_SWAPCHAIN1_PRESENT1, 22);
+        assert_eq!(d3d12_backend::SWAPCHAIN_QUEUE_SCAN_BYTES, 0x600);
+
+        // Synchronous re-entrancy guard blocks nested calls and releases cleanly on Drop.
+        {
+            let guard = d3d12_backend::try_enter_present_guard();
+            assert!(guard.is_some(), "outer present entry must acquire guard");
+            assert!(
+                d3d12_backend::try_enter_present_guard().is_none(),
+                "nested present entry must be suppressed"
+            );
+        }
+        assert!(
+            d3d12_backend::try_enter_present_guard().is_some(),
+            "re-entrancy guard must release on Drop"
+        );
+
+        // Pre-entry EntryDetour delegation deduplication (`Present` <-> `Present1`).
+        let t0 = Instant::now();
+        let sc = 0x1234_5678usize;
+        let prev = Some((d3d12_backend::PresentEntryKind::Present, sc, 0, 0x7FF0_1000, t0));
+        assert!(
+            d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "Present -> Present1 on same swapchain/backbuffer/deeper stack must deduplicate"
+        );
+        assert!(
+            d3d12_backend::is_delegated_present_call(
+                Some((
+                    d3d12_backend::PresentEntryKind::Present1,
+                    sc,
+                    1,
+                    0x7FF0_1000,
+                    t0,
+                )),
+                d3d12_backend::PresentEntryKind::Present,
+                sc,
+                1,
+                0x7FF0_1000, // tail-call equal stack pointer
+                t0 + Duration::from_micros(10),
+            ),
+            "Present1 -> Present tail-call delegation must deduplicate"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present,
+                sc,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "same entry kind must not be treated as cross-entry delegation"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                1,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "advanced backbuffer index (next frame) must not be suppressed"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc + 0x100,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_micros(40),
+            ),
+            "different swapchain must not be suppressed"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                0,
+                0x7FF0_1080,
+                t0 + Duration::from_micros(40),
+            ),
+            "unwound higher stack address is not a nested delegation"
+        );
+        assert!(
+            !d3d12_backend::is_delegated_present_call(
+                prev,
+                d3d12_backend::PresentEntryKind::Present1,
+                sc,
+                0,
+                0x7FF0_0F80,
+                t0 + Duration::from_millis(10),
+            ),
+            "expired delegation window must not suppress later frames"
+        );
+
+        // Live OS DXGI vtable check when a D3D12 adapter is available on this host.
+        if let Some(vt) = d3d12_backend::resolve_vtable_targets() {
+            assert_ne!(vt.present, 0);
+            assert_ne!(vt.resize_buffers, 0);
+            assert_ne!(vt.execute_command_lists, 0);
+            if let Some(p1) = vt.present1 {
+                assert_ne!(p1, 0);
+                assert_ne!(p1, vt.present);
+            }
+        }
+    }
+
+    #[test]
+    fn m3_35_01_multi_queue_dedicated_present_thread_resolves_via_global_direct_queue() {
+        let q1 = 0x1000_0001usize;
+        let q2 = 0x2000_0002usize;
+
+        assert_eq!(d3d12_backend::select_fallback_present_queue(&[], q1, q2), None);
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1], 0, 0),
+            Some((q1, "only_direct_queue"))
+        );
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], q1, q2),
+            Some((q1, "presenting_thread")),
+            "presenting thread queue takes precedence over global queue when available"
+        );
+        // Dedicated present thread (e.g. larp-amd FSR3): thread_last == 0, >=2 DIRECT queues.
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], 0, q2),
+            Some((q2, "last_global_direct_queue")),
+            "multi-queue dedicated present thread must fall back to last confirmed DIRECT queue"
+        );
+        // Presenting thread last submitted on a non-DIRECT (COPY/COMPUTE) queue.
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], 0xDEAD_BEEF, q1),
+            Some((q1, "last_global_direct_queue")),
+            "non-DIRECT submit on presenting thread must fall back to last confirmed DIRECT queue"
+        );
+        assert_eq!(
+            d3d12_backend::select_fallback_present_queue(&[q1, q2], 0, 0xDEAD_BEEF),
+            None,
+            "unknown global queue not in device DIRECT candidates must not be selected"
+        );
     }
 }
 
@@ -3056,5 +3436,33 @@ mod nui_emergency_release_tests {
         assert!(!super::is_streamer_mode_enabled());
         assert!(!super::should_hide_nui_resource("legacy-phone-locktest"));
         assert!(!super::should_hide_nui_resource("bank-panel-locktest"));
+    }
+
+    #[test]
+    fn m3_35_01_rendered_frame_readiness_stays_false_until_composited_and_resets_on_uninstall() {
+        let _serial = OVERLAY_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_hooks = super::OVERLAY_HOOKS_INSTALLED.load(Ordering::Acquire);
+        let prev_rendered = super::OVERLAY_FRAME_RENDERED.load(Ordering::Acquire);
+
+        // Hooks installed alone MUST NOT claim an overlay frame has rendered (Issue #35 root cause).
+        super::clear_overlay_frame_rendered();
+        super::OVERLAY_HOOKS_INSTALLED.store(true, Ordering::Release);
+        assert!(super::is_overlay_active());
+        assert!(!super::has_rendered_overlay_frame());
+        assert!(!super::is_overlay_rendering_ready());
+
+        // First real composited frame flips readiness true.
+        super::mark_overlay_frame_rendered();
+        assert!(super::has_rendered_overlay_frame());
+        assert!(super::is_overlay_rendering_ready());
+
+        // Teardown resets both hook state and rendered-frame readiness cleanly.
+        super::uninstall_overlay_hooks();
+        assert!(!super::is_overlay_active());
+        assert!(!super::has_rendered_overlay_frame());
+        assert!(!super::is_overlay_rendering_ready());
+
+        super::OVERLAY_HOOKS_INSTALLED.store(prev_hooks, Ordering::Release);
+        super::OVERLAY_FRAME_RENDERED.store(prev_rendered, Ordering::Release);
     }
 }
