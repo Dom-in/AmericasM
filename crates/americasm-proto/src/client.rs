@@ -515,6 +515,9 @@ pub struct ClientTransport {
     reliable: ReliableChannel,
     remote_players: BTreeMap<PlayerId, RemotePlayer>,
     recently_left: BTreeMap<PlayerId, PeerDeparture>,
+    /// Last publication actually seen for a previous visit. Only active
+    /// and recently departed players can retain an entry in this session.
+    retired_pose_ticks: BTreeMap<PlayerId, u32>,
     state_bags: StateBagStore,
     pending_bag_deltas: Vec<StateBagDelta>,
     vehicles: BTreeMap<NetEntityId, VehicleState>,
@@ -622,6 +625,7 @@ impl ClientTransport {
             reliable: ReliableChannel::new(),
             remote_players: BTreeMap::new(),
             recently_left: BTreeMap::new(),
+            retired_pose_ticks: BTreeMap::new(),
             state_bags: StateBagStore::new(),
             pending_bag_deltas: Vec::new(),
             vehicles: BTreeMap::new(),
@@ -917,6 +921,7 @@ impl ClientTransport {
         self.reliable.reset();
         self.remote_players.clear();
         self.recently_left.clear();
+        self.retired_pose_ticks.clear();
         self.state_bags.clear();
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
@@ -2151,7 +2156,7 @@ impl ClientTransport {
                     }
                     let id = state.player_id;
                     // Never resurrect a recently-left or unknown peer from unreliable snapshots.
-                    if self.recently_left.contains_key(&id) {
+                    if self.reject_departed_update(id, server_tick) {
                         continue;
                     }
                     let Some(peer) = self.remote_players.get_mut(&id) else {
@@ -2243,11 +2248,11 @@ impl ClientTransport {
                     }
                     // Leave and movement travel independently. A later datagram
                     // can carry a newer pose but still list a departed driver.
-                    if !self.recently_left.is_empty() {
+                    if !self.recently_left.is_empty() || !self.retired_pose_ticks.is_empty() {
                         vehicle
                             .seat_occupants
-                            .retain(|&(_, pid)| !self.recently_left.contains_key(&pid));
-                        if self.recently_left.contains_key(&vehicle.owner) {
+                            .retain(|&(_, pid)| !self.reject_departed_update(pid, server_tick));
+                        if self.reject_departed_update(vehicle.owner, server_tick) {
                             vehicle.owner = PlayerId::NONE;
                         }
                     }
@@ -2356,6 +2361,7 @@ impl ClientTransport {
                 self.last_error = None;
                 self.last_ping_sent = now;
                 self.recently_left.clear();
+                self.retired_pose_ticks.clear();
                 // Tell the server which build this is. Servers that predate the event ignore it.
                 let build = self.reliable.queue_reliable(
                     ReliableMsg::NetEvent {
@@ -2409,7 +2415,14 @@ impl ClientTransport {
                 events.push(ClientEvent::PlayerJoined(player));
             }
             ReliableMsg::PlayerLeave { player_id, reason } => {
-                self.remote_players.remove(&player_id);
+                if let Some(tick) = self
+                    .remote_players
+                    .remove(&player_id)
+                    .and_then(|peer| peer.last_snapshot_tick)
+                {
+                    self.retired_pose_ticks.insert(player_id, tick);
+                }
+                self.pending_snapshot_seen.remove(&player_id);
                 // A routing-bucket hop is not a disconnect: the server never replays player bags
                 // on return, so keep appearance/health/downed instead of wiping them.
                 let departure = if reason == "routing_bucket" {
@@ -2431,9 +2444,11 @@ impl ClientTransport {
                     }
                 }
                 if self.recently_left.len() >= MAX_RECENTLY_LEFT
-                    && let Some(&oldest) = self.recently_left.keys().next()
+                    && !self.recently_left.contains_key(&player_id)
+                    && let Some(&evicted) = self.recently_left.keys().next()
                 {
-                    self.recently_left.remove(&oldest);
+                    self.recently_left.remove(&evicted);
+                    self.retired_pose_ticks.remove(&evicted);
                 }
                 self.recently_left.insert(player_id, departure);
                 events.push(ClientEvent::PlayerLeft { player_id, reason });
@@ -2749,6 +2764,16 @@ impl ClientTransport {
         }
     }
 
+    /// A later tick for another peer says nothing about this one's next
+    /// visit. An unseen, newer packet cannot be ordered against PlayerLeave.
+    fn reject_departed_update(&self, id: PlayerId, tick: u32) -> bool {
+        self.recently_left.contains_key(&id)
+            || self
+                .retired_pose_ticks
+                .get(&id)
+                .is_some_and(|&last| (tick.wrapping_sub(last) as i32) <= 0)
+    }
+
     fn promote_acked_snapshot_tick(&mut self, tick: u32) {
         note_tick_in_window(
             &mut self.last_rx_snapshot_tick,
@@ -2905,6 +2930,7 @@ impl ClientTransport {
         self.reliable.reset();
         self.remote_players.clear();
         self.recently_left.clear();
+        self.retired_pose_ticks.clear();
         self.state_bags.clear();
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
@@ -3326,6 +3352,141 @@ mod tests {
                 x
             );
         }
+    }
+
+    fn peer_two_returns(c: &mut ClientTransport, reason: &str, now: Instant) {
+        let mut events = Vec::new();
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: reason.into(),
+            },
+            now,
+            130,
+            &mut events,
+        );
+        c.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Back".into(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+            140,
+            &mut events,
+        );
+    }
+
+    #[test]
+    fn returning_peer_rejects_an_old_pose_without_discarding_another_players_tick() {
+        let now = Instant::now();
+        for reason in ["routing_bucket", "quit"] {
+            for (known, stale, fresh) in [
+                (100, 99, 103u32),
+                (100, 100, 103),
+                (0, u32::MAX, 1),
+                (u32::MAX, u32::MAX, 0),
+            ] {
+                let mut c = connected_client_with_peers(&[2, 3]);
+                let mut ev = Vec::new();
+                c.handle_packet(compact_peer_pose(2, known, 2, 12.), now, 100, &mut ev);
+                let newer = fresh.wrapping_add(1);
+                c.handle_packet(compact_peer_pose(3, newer, 5, 23.), now, 110, &mut ev);
+                peer_two_returns(&mut c, reason, now);
+                peer_two_returns(&mut c, reason, now);
+                c.handle_packet(compact_peer_pose(2, stale, 1, 11.), now, 150, &mut ev);
+                let peer = c.remote_player(PlayerId(2)).unwrap();
+                assert!(
+                    peer.latest_state().is_none(),
+                    "{reason}: tick {stale} seeded a new visit after {known}"
+                );
+                c.handle_packet(compact_peer_pose(2, fresh, 4, 90.), now, 160, &mut ev);
+                let peer = c.remote_player(PlayerId(2)).unwrap();
+                assert_eq!(peer.snapshot_count(), 1);
+                assert_eq!(peer.latest_state().unwrap().pos[0], 90.);
+                assert_eq!(
+                    c.remote_player(PlayerId(3))
+                        .unwrap()
+                        .latest_state()
+                        .unwrap()
+                        .pos[0],
+                    23.
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn returning_peer_rejects_old_car_claims_without_dropping_the_other_riders() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let mut ev = Vec::new();
+        let pid = PlayerId(2);
+        let vid = NetEntityId(9);
+        let car = VehicleState {
+            net_id: vid,
+            owner: pid,
+            seat_occupants: vec![(0, pid), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(compact_peer_pose(2, 100, 4, 12.), now, 100, &mut ev);
+        peer_two_returns(&mut c, "routing_bucket", now);
+        c.handle_packet(vehicle_update(100, vec![car.clone()]), now, 150, &mut ev);
+        assert_eq!(c.vehicles()[&vid].owner, PlayerId::NONE);
+        assert_eq!(c.vehicles()[&vid].seat_occupants, [(1, PlayerId(3))]);
+        assert_eq!(other_seats(&c, vid), [1]);
+        c.handle_packet(vehicle_update(102, vec![car.clone()]), now, 160, &mut ev);
+        assert_eq!(c.vehicles()[&vid], car);
+    }
+
+    #[test]
+    fn returning_peer_history_is_bounded_and_stays_with_its_connection() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        let mut events = Vec::new();
+        c.handle_packet(compact_peer_pose(2, 100, 1, 21.), now, 100, &mut events);
+        peer_two_returns(&mut c, "routing_bucket", now);
+        for n in 3..(MAX_RECENTLY_LEFT + 9) {
+            let id = u16::try_from(n).unwrap();
+            let player_id = PlayerId(id);
+            events.clear();
+            c.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id,
+                        nickname: "Temp".into(),
+                        ped_model: 0x1234,
+                    },
+                },
+                now,
+                150,
+                &mut events,
+            );
+            c.handle_packet(
+                compact_peer_pose(id, 120, u32::from(id), 11.),
+                now,
+                160,
+                &mut events,
+            );
+            c.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id,
+                    reason: "quit".into(),
+                },
+                now,
+                170,
+                &mut events,
+            );
+        }
+        assert_eq!(c.recently_left.len(), MAX_RECENTLY_LEFT);
+        assert_eq!(c.retired_pose_ticks.len(), MAX_RECENTLY_LEFT + 1);
+        assert!(c.reject_departed_update(PlayerId(2), 100));
+        assert!(!c.reject_departed_update(PlayerId(2), 101));
+        c.reset_disconnected(None);
+        assert!(!c.reject_departed_update(PlayerId(2), 1));
+        assert!(c.retired_pose_ticks.is_empty());
     }
 
     #[test]
