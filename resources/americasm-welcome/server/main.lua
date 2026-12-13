@@ -5,9 +5,11 @@
 local POLL_MS = 2000
 -- 30 minutes waiting for the character creator: a card shown earlier covers the creator.
 local MAX_POLLS = 900
+-- Process at most 16 due players per tick so a 128+ player burst join never spikes tick budget
+-- and uses 0 per-player SetTimeout coroutines (never hits MAX_THREADS_PER_VM = 64).
+local MAX_DUE_PER_TICK = 16
 local online = {}
-local pollGen = {}
-local nextPollGen = 0
+local pendingWelcome = {} -- [pid] = { phase = "wait_char"|"delay", remainingMs = number, polls = integer }
 local throttleBuckets = {}
 local throttleEntries = 0
 local MAX_THROTTLE_ENTRIES = 4096
@@ -122,35 +124,73 @@ local function characterReady(pid)
     return GetStateBag("player:" .. tostring(pid), "character:appearance") ~= nil
 end
 
-local function waitAndShow(pid, gen, polls)
-    if online[pid] ~= true or pollGen[pid] ~= gen then
-        return
+local function showDelayMs()
+    local ms = tonumber(WelcomeConfig.showDelayMs) or 2500
+    if ms ~= ms or ms < 0 then
+        return 0
     end
-    if alreadySeen(pid) then
-        return
-    end
-    if characterReady(pid) or polls >= MAX_POLLS then
-        SetTimeout(WelcomeConfig.showDelayMs, function()
-            if online[pid] == true and pollGen[pid] == gen and enabled() and not alreadySeen(pid) then
-                showTo(pid)
-            end
-        end)
-        return
-    end
-    SetTimeout(POLL_MS, function()
-        waitAndShow(pid, gen, polls + 1)
-    end)
+    return ms
 end
 
 local function startWaitAndShow(pid)
     if online[pid] ~= true or not enabled() or alreadySeen(pid) then
+        pendingWelcome[pid] = nil
         return
     end
-    nextPollGen = nextPollGen + 1
-    local gen = nextPollGen
-    pollGen[pid] = gen
-    waitAndShow(pid, gen, 0)
+    -- Overwriting pendingWelcome[pid] in place deduplicates playerJoining + ready without
+    -- spawning per-player SetTimeout coroutines.
+    if characterReady(pid) then
+        pendingWelcome[pid] = {
+            phase = "delay",
+            remainingMs = showDelayMs(),
+            polls = 0,
+        }
+    else
+        pendingWelcome[pid] = {
+            phase = "wait_char",
+            remainingMs = POLL_MS,
+            polls = 0,
+        }
+    end
 end
+
+OnTick(function(dtMs)
+    if next(pendingWelcome) == nil then
+        return
+    end
+    local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or 0
+    local due = {}
+    for pid, entry in pairs(pendingWelcome) do
+        entry.remainingMs = entry.remainingMs - stepMs
+        if entry.remainingMs <= 0 and #due < MAX_DUE_PER_TICK then
+            due[#due + 1] = pid
+        end
+    end
+    if #due == 0 then
+        return
+    end
+    local isEnabled = enabled()
+    for i = 1, #due do
+        local pid = due[i]
+        local entry = pendingWelcome[pid]
+        if entry ~= nil then
+            if online[pid] ~= true or not isEnabled or alreadySeen(pid) then
+                pendingWelcome[pid] = nil
+            elseif entry.phase == "delay" then
+                pendingWelcome[pid] = nil
+                showTo(pid)
+            else
+                entry.polls = entry.polls + 1
+                if characterReady(pid) or entry.polls >= MAX_POLLS then
+                    entry.phase = "delay"
+                    entry.remainingMs = showDelayMs()
+                else
+                    entry.remainingMs = POLL_MS
+                end
+            end
+        end
+    end
+end)
 
 AddEventHandler("playerJoining", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
@@ -165,7 +205,7 @@ AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
         online[pid] = nil
-        pollGen[pid] = nil
+        pendingWelcome[pid] = nil
         clearPlayerThrottle(pid)
     end
 end)
@@ -176,6 +216,7 @@ RegisterNetEvent("americasm:welcome:seen", function()
     if pid == nil or not allowWelcomeEvent("seen", pid, 2, 0.2) then
         return
     end
+    pendingWelcome[pid] = nil
     local key = seenKey(pid)
     if key ~= nil then
         SetResourceKvp(key, cardVersion())
