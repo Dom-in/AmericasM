@@ -462,6 +462,11 @@ admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
 web_panel_bind = "127.0.0.1:40120"
 
+# Optional shared secret authenticating delegated X-AmericasM-* operator headers from
+# americasm-webpanel (required for multi-admin F18 dual-approval across distinct WebPanel
+# accounts; may also be set via AMERICASM_WEBPANEL_DELEGATION_TOKEN or --delegation-token-file).
+# webpanel_delegation_token = "replace-with-random-32-byte-secret"
+
 [ace]
 # Persistent ACE principal inheritance links ("child -> parent" or "child parent"):
 # Example: ["identifier.cta:<hex> -> group.admin", "group.admin -> group.mod"]
@@ -1657,6 +1662,10 @@ pub struct ServerConfig {
     pub asset_cdn_url: Option<String>,
     /// Optional bearer token enabling the loopback-default Admin REST API (disabled unless set).
     pub admin_api_token: Option<String>,
+    /// Optional shared delegation secret authenticating `X-AmericasM-*` operator identity headers
+    /// forwarded by `americasm-webpanel` (`X-AmericasM-Delegation-Token`) for multi-admin F18
+    /// dual-approval workflows. May also be supplied via `AMERICASM_WEBPANEL_DELEGATION_TOKEN`.
+    pub webpanel_delegation_token: Option<String>,
     /// TCP bind address for the Admin REST API when `admin_api_token` is configured.
     pub admin_api_bind: String,
     /// Optional TCP bind address for the built-in localhost Web Admin Panel + `/setup` wizard
@@ -1841,6 +1850,10 @@ impl fmt::Debug for ServerConfig {
                 "admin_api_token",
                 &self.admin_api_token.as_ref().map(|_| "***"),
             )
+            .field(
+                "webpanel_delegation_token",
+                &self.webpanel_delegation_token.as_ref().map(|_| "***"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1890,6 +1903,7 @@ impl Default for ServerConfig {
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
             asset_cdn_url: None,
             admin_api_token: None,
+            webpanel_delegation_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
             web_panel_bind: None,
             config_path: None,
@@ -2229,6 +2243,9 @@ impl ServerConfig {
                 }
                 "admin_api_token" if !unquoted.is_empty() => {
                     cfg.admin_api_token = Some(unquoted.to_owned());
+                }
+                "webpanel_delegation_token" if !unquoted.is_empty() => {
+                    cfg.webpanel_delegation_token = Some(unquoted.to_owned());
                 }
                 "admin_api_bind" if !unquoted.is_empty() => {
                     cfg.admin_api_bind = unquoted.to_owned();
@@ -2830,6 +2847,9 @@ impl ServerConfig {
                 }
                 "admin_api_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.admin_api_token = Some(tokens[1].clone());
+                }
+                "webpanel_delegation_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.webpanel_delegation_token = Some(tokens[1].clone());
                 }
                 "admin_api_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.admin_api_bind = tokens[1].clone();

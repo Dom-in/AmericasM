@@ -553,6 +553,13 @@ impl AdminHttpServer {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("AMERICASM_WEBPANEL_DELEGATION_TOKEN_FILE")
+                    .ok()
+                    .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
             .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
         let allowed_origins = std::env::var("AMERICASM_ADMIN_ALLOWED_ORIGINS")
             .ok()
@@ -696,6 +703,11 @@ impl AdminHttpServer {
         } else {
             Some(*blake3::hash(trimmed.as_bytes()).as_bytes())
         };
+    }
+
+    /// Returns `true` if a WebPanel delegation secret is configured for multi-admin F18 delegation.
+    pub fn has_webpanel_delegation(&self) -> bool {
+        self.webpanel_delegation_hash.is_some()
     }
 
     /// Overrides the UTC wall clock used by feature stores (deterministic test helper).
@@ -2442,8 +2454,21 @@ impl AdminHttpServer {
                 );
                 Some(match outcome {
                     Ok(GateOutcome::ExecuteDirectly) => {
+                        let pol_enabled = self.features.approvals.lock().policy().enabled;
                         let pol_json = self.features.approvals.lock().policy().to_json();
-                        (200, format!(r#"{{"ok":true,"policy":{pol_json}}}"#))
+                        if pol_enabled && self.webpanel_delegation_hash.is_none() {
+                            tracing::warn!(
+                                "F18 dual-control enabled without webpanel_delegation_token / AMERICASM_WEBPANEL_DELEGATION_TOKEN; multi-admin WebPanel approvals will fail closed until a shared delegation secret is configured"
+                            );
+                            (
+                                200,
+                                format!(
+                                    r#"{{"ok":true,"warning":"webpanel_delegation_token not configured; configure webpanel_delegation_token in server.toml/server.cfg or AMERICASM_WEBPANEL_DELEGATION_TOKEN on both americasm-server and americasm-webpanel for multi-admin WebPanel approvals","policy":{pol_json}}}"#
+                                ),
+                            )
+                        } else {
+                            (200, format!(r#"{{"ok":true,"policy":{pol_json}}}"#))
+                        }
                     }
                     Ok(GateOutcome::ApprovalRequired(prop)) => {
                         self.features
