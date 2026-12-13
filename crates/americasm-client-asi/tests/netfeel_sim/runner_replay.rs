@@ -17,6 +17,8 @@ mod state_send;
 
 #[path = "runner_replay/planner.rs"]
 mod planner;
+#[path = "runner_replay/sampling.rs"]
+mod sampling;
 
 const CLEAN: Link = Link {
     name: "clean",
@@ -48,6 +50,7 @@ enum Pause {
     Brake,
     Server,
     Viewer,
+    Read(u64, sampling::Stall),
 }
 
 fn paused(ms: u64) -> bool {
@@ -102,6 +105,7 @@ fn send(pipe: &mut Pipe<Vec<u8>>, rng: &mut Rng, link: Link, ms: u64, packet: Ve
 }
 
 struct Tape {
+    delayed: Option<sampling::Sample>,
     arrivals: Vec<(f64, Vec<u8>)>,
     relay_peak_m: f32,
     // Source ms, last capture ms, projection age ms and excess cm beyond the known stop.
@@ -122,22 +126,43 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
     let mut pacer = state_send::StateSendPacer::new(start);
     let mut anchor = None;
     let mut seq = 0;
+    let mut delayed = None;
+    let mut reads = Vec::new();
     let (mut last_send, mut max_send_gap_ms) = (0, 0);
     for frame in 1..=30 * (END as u32 / 1000) {
         let elapsed = Duration::from_secs_f64(f64::from(frame) / 30.);
         let ms = elapsed.as_millis() as u64;
+        let Some((read, sent)) = sampling::schedule(pause, ms) else {
+            continue;
+        };
         if (pause == Pause::Sender && paused(ms))
             || (pause == Pause::Brake && (3400..3580).contains(&ms))
             || !pacer.due(start + elapsed)
         {
             continue;
         }
-        max_send_gap_ms = max_send_gap_ms.max(ms - last_send);
-        last_send = ms;
-        let mut state = route(ms);
+        max_send_gap_ms = max_send_gap_ms.max(sent - last_send);
+        last_send = sent;
+        let mut state = route(read);
+        reads.push(read);
         seq += 1;
         state.seq = seq;
-        state.tick_ms = SENDER_EPOCH + ms as u32;
+        // read_local_player_state returns the default zero tick. Model the transport's
+        // send_local_state rule on this connection clock without constructing a socket.
+        if matches!(pause, Pause::Read(_, sampling::Stall::StampAtRead)) {
+            state.tick_ms = SENDER_EPOCH + read as u32;
+        }
+        if state.tick_ms == 0 {
+            state.tick_ms = SENDER_EPOCH + sent as u32;
+        }
+        if sent != ms {
+            delayed = Some(sampling::Sample {
+                read,
+                sent,
+                stamp: u64::from(state.tick_ms - SENDER_EPOCH),
+                relay: None,
+            });
+        }
         let (vel, next) = blocked_foot_velocity(state.pos, state.vel, anchor, start + elapsed);
         anchor = Some(next);
         state.vel = vel;
@@ -150,7 +175,7 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
             }),
         };
         let bytes = encode_packet(&packet).unwrap();
-        send(&mut uplink, &mut tx, up, ms, bytes);
+        send(&mut uplink, &mut tx, up, sent, bytes);
     }
 
     let mut timeline = SenderTimeline::new();
@@ -179,7 +204,7 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
             if state.seq <= latest.seq {
                 continue;
             }
-            let capture = u64::from(state.tick_ms - SENDER_EPOCH);
+            let capture = reads[state.seq as usize - 1];
             assert_eq!(
                 state.pos,
                 route(capture).pos,
@@ -197,18 +222,21 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
         let age = relay_age_ms(&timeline, u64::from(latest.tick_ms), ms).unwrap();
         let state = resample_player_state(&latest, age);
         let source = ms - uplink_floor;
+        let read = reads[latest.seq as usize - 1];
+        if let Some(sample) = delayed.as_mut()
+            && sample.read == read
+        {
+            sample
+                .relay
+                .get_or_insert((source, age, (state.pos[0] - route(source).pos[0]) * 100.));
+        }
         if SPRINT.contains(&source) {
             relay_peak_m = relay_peak_m.max((state.pos[0] - route(source).pos[0]).abs());
         }
         if (3430..4000).contains(&source) {
             let excess = state.pos[0] - route(source).pos[0];
             if excess > 0.001 {
-                first_overshoot.get_or_insert((
-                    source,
-                    u64::from(latest.tick_ms - SENDER_EPOCH),
-                    age,
-                    excess * 100.,
-                ));
+                first_overshoot.get_or_insert((source, read, age, excess * 100.));
                 max_overshoot_m = max_overshoot_m.max(excess);
             }
         }
@@ -221,6 +249,7 @@ fn publish(up: Link, down: Link, pause: Pause, seed: u64, phase: u64) -> Tape {
         send(&mut downlink, &mut rx, down, ms, bytes);
     }
     Tape {
+        delayed,
         arrivals: downlink.recv_until(END as f64),
         relay_peak_m,
         first_overshoot,
