@@ -1588,6 +1588,13 @@ impl RemoteAvatar {
         })
     }
 
+    fn entry_pending(&self) -> bool {
+        // A superseded request can still run while the new destination
+        // is blocked. Its issued vehicle occupies the second slot.
+        self.seat_try
+            .is_some_and(|t| t.sent || t.attachments[1].is_some())
+    }
+
     fn leaving_retired(
         &self,
         fence: &SeatChangeFence,
@@ -5262,7 +5269,7 @@ impl StandaloneWorldSync {
 
             // Out of the vehicle (or the vehicle is gone here): take the ped out at once, or it
             // stays in the seat while its on-foot movement is applied.
-            let entry_pending = av.seat_try.is_some_and(|t| t.sent);
+            let entry_pending = av.entry_pending();
             // A replacement may already be in scope while this rider is
             // still tied to a retired source. Finish that exit first.
             let leaving_retired = desired_seat.is_some()
@@ -14836,6 +14843,11 @@ mod layout_tests {
         let blocked = av.begin_seat_request(next, now);
         assert!(!blocked.sent);
         av.seat_try = Some(blocked);
+        assert_eq!(
+            ExitRetry::observe_only(None, now, true, av.entry_pending(), || PedSeatState::OnFoot),
+            Some(UnseatOutcome::Unknown),
+            "still waiting on B while C has not been dispatched"
+        );
         assert_eq!(
             av.possible_vehicles(),
             [Some(source.2), Some(destination.2)]
