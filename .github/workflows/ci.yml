@@ -23,12 +23,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - name: Clippy (all 17 crates)
+      - name: Clippy (full workspace)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Test (all 17 crates)
+      - name: Test (full workspace)
         run: cargo test --locked --workspace
-      - name: Validate bundled 19-resource V2 RP pack
-        run: cargo run --locked -p americasm-cli -- validate resources
+      - name: Validate bundled 29-resource V2 RP pack & check conflicts
+        run: |
+          cargo run --locked -p americasm-cli -- validate resources
+          cargo run --locked -p americasm-cli -- conflicts resources
       - name: Design #2 Flat Industrial CSS lint (zero gradients in resources/)
         shell: pwsh
         run: |
@@ -106,5 +108,7 @@ jobs:
           -p americasm-pcap
           -p americasm-bench
           -- --test-threads=1
-      - name: Validate bundled 19-resource V2 RP pack
-        run: cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
+      - name: Validate bundled 29-resource V2 RP pack & check conflicts
+        run: |
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- conflicts resources

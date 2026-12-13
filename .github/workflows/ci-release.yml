@@ -20,6 +20,15 @@ jobs:
       HAS_RELEASE_SIGNING_KEY: ${{ secrets.AMERICASM_RELEASE_SIGNING_KEY_B64 != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify release tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value.Trim()
+          if (-not $ver) { throw "Could not extract workspace version from Cargo.toml" }
+          if ("${{ github.ref_name }}" -ne "v$ver") {
+            throw "Release tag '${{ github.ref_name }}' does not match Cargo.toml version 'v$ver'"
+          }
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -32,8 +41,10 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
-      - name: Validate 19-resource V2 RP pack
-        run: cargo run --locked -p americasm-cli -- validate resources
+      - name: Validate bundled 29-resource V2 RP pack & check conflicts
+        run: |
+          cargo run --locked -p americasm-cli -- validate resources
+          cargo run --locked -p americasm-cli -- conflicts resources
       - name: Build Windows release binaries (client ASI, AmericasM-Setup.exe, server, webpanel, cli, diag)
         run: >-
           cargo build --locked --release --target x86_64-pc-windows-msvc
@@ -54,7 +65,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $t = "target\x86_64-pc-windows-msvc\release"
           Copy-Item "$t\americasm.dll" "$dist\americasm.asi"
-          Copy-Item "$t\americasm.dll" "$dist\americasm.dll"
           Copy-Item "$t\americasm_proxy.dll" "$dist\americasm_proxy.dll"
           Copy-Item "$t\AmericasM-Setup.exe" "$dist\AmericasM-Setup.exe"
           Copy-Item "$t\americasm-server.exe" "$dist\americasm-server.exe"
@@ -67,7 +77,14 @@ jobs:
           # Release signing with the repository secret AMERICASM_RELEASE_SIGNING_KEY_B64 (base64
           # of the americasm-sign key file). A tag build is a release: it must be signed, so it
           # fails without the secret. A manual run without it builds unsigned files only.
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value.Trim()
+          if (-not $ver) {
+            throw "Could not extract workspace version from Cargo.toml"
+          }
           $isRelease = "${{ github.ref_type }}" -eq "tag"
+          if ($isRelease -and "${{ github.ref_name }}" -ne "v$ver") {
+            throw "Release tag '${{ github.ref_name }}' does not match Cargo.toml version 'v$ver'"
+          }
           if ($isRelease -and -not $env:AMERICASM_RELEASE_SIGNING_KEY_B64) {
             throw "AMERICASM_RELEASE_SIGNING_KEY_B64 is not set: a release cannot be published unsigned"
           }
@@ -75,7 +92,6 @@ jobs:
             $key = Join-Path $env:RUNNER_TEMP "release-signing.key"
             [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:AMERICASM_RELEASE_SIGNING_KEY_B64))
             try {
-              $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
               foreach ($f in "americasm.asi", "americasm_proxy.dll", "americasm-signatures.toml", "AmericasM-Setup.exe") {
                 cargo run --locked --release -p americasm-proto --bin americasm-sign -- sign "$dist\$f" --key $key --version $ver
                 if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
@@ -114,7 +130,7 @@ jobs:
           $dist = "dist\americasm-windows-x86_64"
           $out = "dist\release-assets"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value.Trim()
           $pubkey = (Select-String -Path apps\americasm-installer\src\locator.rs -Pattern 'None => "([0-9a-f]{64})"').Matches[0].Groups[1].Value
           if (-not $pubkey) { throw "release public key not found in locator.rs" }
           # Setup needs every one of these, each with its .sig.json.
@@ -178,6 +194,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify release tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        run: |
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
+          if [ -z "$VER" ]; then
+            echo "Could not extract workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "${{ github.ref_name }}" != "v$VER" ]; then
+            echo "Release tag '${{ github.ref_name }}' does not match Cargo.toml version 'v$VER'" >&2
+            exit 1
+          fi
       - name: Install Linux aarch64 cross-toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
@@ -209,6 +237,7 @@ jobs:
             -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
             -- --test-threads=1
           cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- conflicts resources
       - name: Build release server, webpanel, CLI & diag
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc

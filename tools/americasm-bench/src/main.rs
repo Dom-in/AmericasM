@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use americasm_proto::{
-    EntityDeltaFrame, EntitySnapshot, Lmp3Capabilities, UNCOMPRESSED_ENTITY_WIRE_SIZE,
+    EntityDelta, EntityDeltaFrame, EntitySnapshot, Lmp3Capabilities, UNCOMPRESSED_ENTITY_WIRE_SIZE,
     negotiate_capabilities,
 };
 use clap::Parser;
@@ -139,13 +139,40 @@ fn percentile_us(sorted_us: &[f64], pct: usize) -> f64 {
     sorted_us[idx]
 }
 
+/// Filters a sparse `EntityDeltaFrame` down to peers within `aoi_sq` of `current[viewer_idx]`,
+/// mapping each delta by its 1-based `entity_id` rather than its dense slice position.
+fn collect_aoi_deltas(
+    current: &[EntitySnapshot],
+    full_delta: &EntityDeltaFrame,
+    viewer_idx: usize,
+    aoi_sq: f32,
+    out: &mut Vec<EntityDelta>,
+) {
+    let origin = current[viewer_idx].pos;
+    out.clear();
+    for delta in &full_delta.deltas {
+        let Some(other_idx) = (delta.entity_id as usize).checked_sub(1) else {
+            continue;
+        };
+        if other_idx == viewer_idx || other_idx >= current.len() {
+            continue;
+        }
+        let p = current[other_idx].pos;
+        let dx = p[0] - origin[0];
+        let dy = p[1] - origin[1];
+        let dz = p[2] - origin[2];
+        if dx * dx + dy * dy + dz * dz <= aoi_sq {
+            out.push(*delta);
+        }
+    }
+}
+
 fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32) -> BenchMetrics {
-    // Verify LMP3 capability negotiation once up front.
-    let caps = Lmp3Capabilities::DELTA_BITPACK
-        | Lmp3Capabilities::QUANTIZED_QUAT
-        | Lmp3Capabilities::OWNERSHIP_EPOCH;
+    // Verify LMP3 capability negotiation once up front using only implemented capability bits.
+    let caps = Lmp3Capabilities::IMPLEMENTED;
     let neg = negotiate_capabilities(caps, caps);
     assert!(neg.is_lmp3());
+    assert_eq!(neg.active_caps, Lmp3Capabilities::IMPLEMENTED);
 
     let clients = clients.max(1);
     let ticks = ticks.max(1);
@@ -183,20 +210,7 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
 
         // 2. Spatial AOI fan-out serialization per client.
         for c_idx in 0..clients {
-            let origin = current[c_idx].pos;
-            aoi_deltas.clear();
-            for (other_idx, delta) in full_delta.deltas.iter().enumerate() {
-                if other_idx == c_idx {
-                    continue;
-                }
-                let p = current[other_idx].pos;
-                let dx = p[0] - origin[0];
-                let dy = p[1] - origin[1];
-                let dz = p[2] - origin[2];
-                if dx * dx + dy * dy + dz * dz <= aoi_sq {
-                    aoi_deltas.push(*delta);
-                }
-            }
+            collect_aoi_deltas(&current, &full_delta, c_idx, aoi_sq, &mut aoi_deltas);
             let peer_count = aoi_deltas.len();
             total_aoi_peers += peer_count as u64;
             total_uncompressed_bytes +=
@@ -336,5 +350,68 @@ mod tests {
         assert!(json.contains("\"clients\":64"));
         assert!(json.contains("\"tick_p99_us\":"));
         assert!(json.contains("\"bytes_per_sec_per_client\":"));
+    }
+
+    #[test]
+    fn sparse_delta_aoi_fanout_indexes_by_entity_id_and_excludes_self() {
+        // Regression for M3-BENCH-01: when entity 1 (slot 0) is stationary, `full_delta.deltas`
+        // is sparse and holds entity 2 at slice index 0 and entity 3 at slice index 1.
+        let baseline = vec![
+            EntitySnapshot {
+                entity_id: 1,
+                pos: [0.0, 0.0, 10.0],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0, 0.0, 0.0],
+                flags: 0x04,
+                owner_epoch: 1,
+            },
+            EntitySnapshot {
+                entity_id: 2,
+                pos: [10.0, 0.0, 10.0],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0, 0.0, 0.0],
+                flags: 0x04,
+                owner_epoch: 1,
+            },
+            EntitySnapshot {
+                entity_id: 3,
+                pos: [500.0, 0.0, 10.0],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0, 0.0, 0.0],
+                flags: 0x04,
+                owner_epoch: 1,
+            },
+        ];
+        let mut current = baseline.clone();
+        // Entity 1 stays stationary; entities 2 (nearby) and 3 (far) move.
+        current[1].pos[0] = 12.0;
+        current[2].pos[0] = 502.0;
+
+        let full_delta = EntityDeltaFrame::diff(&baseline, &current, 0, 1).unwrap();
+        assert_eq!(full_delta.deltas.len(), 2, "expected sparse delta frame");
+        assert_eq!(full_delta.deltas[0].entity_id, 2);
+        assert_eq!(full_delta.deltas[1].entity_id, 3);
+
+        let aoi_sq = 50.0f32 * 50.0f32;
+        let mut out = Vec::new();
+
+        // Viewer 0 (entity 1 at x=0) must see nearby entity 2, NOT far entity 3.
+        collect_aoi_deltas(&current, &full_delta, 0, aoi_sq, &mut out);
+        assert_eq!(
+            out.iter().map(|d| d.entity_id).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        // Viewer 1 (entity 2 at x=12) must exclude itself and NOT see far entity 3.
+        collect_aoi_deltas(&current, &full_delta, 1, aoi_sq, &mut out);
+        assert!(
+            out.is_empty(),
+            "viewer must never receive its own delta or out-of-AOI peers, got {:?}",
+            out.iter().map(|d| d.entity_id).collect::<Vec<_>>()
+        );
+
+        // Viewer 2 (entity 3 at x=502) must exclude itself and NOT see far entity 2.
+        collect_aoi_deltas(&current, &full_delta, 2, aoi_sq, &mut out);
+        assert!(out.is_empty());
     }
 }

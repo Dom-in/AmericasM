@@ -114,12 +114,13 @@ fn main() -> ExitCode {
                     println!("{}", report.to_json());
                 } else {
                     println!(
-                        "americasm-pcap replay {}: {} (delivered={}/{}, dropped={}, max_pos_err={:.4} m, max_ang_err={:.5} rad)",
+                        "americasm-pcap replay {}: {} (delivered={}/{}, dropped={}, jitter={}ms, max_pos_err={:.4} m, max_ang_err={:.5} rad)",
                         path.display(),
                         report.verdict(),
                         report.delivered,
                         report.total_sent,
                         report.dropped_frames,
+                        report.jitter_ms,
                         report.max_pos_error_m,
                         report.max_ang_error_rad,
                     );
