@@ -1029,6 +1029,7 @@ impl BridgeState {
     fn purge_resource_pending_ops(&mut self, name: &str) {
         self.resource_caps.remove(name);
         self.blips.retain(|_, owner| owner.as_ref() != name);
+        self.blip_looks.retain(|_, b| b.resource != name);
         self.world_markers.retain(|_, owner| owner.as_ref() != name);
         self.world_texts.retain(|_, owner| owner.as_ref() != name);
         self.kvp_find_handles.clear_resource(name);
@@ -1045,6 +1046,7 @@ impl BridgeState {
             BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
                 resource.as_ref() != name
             }
+            BlipOp::Put(blip) => blip.resource != name,
         });
         self.marker_ops.retain(|op| match op {
             MarkerOp::Add { resource, .. } | MarkerOp::Remove { resource, .. } => {
@@ -1345,6 +1347,7 @@ impl LuaScriptRuntime {
         {
             let mut br = self.bridge.lock_recover();
             br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.blip_looks.retain(|_, b| b.resource != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
@@ -1414,6 +1417,7 @@ impl LuaScriptRuntime {
         {
             let mut br = self.bridge.lock_recover();
             br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.blip_looks.retain(|_, b| b.resource != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
@@ -7571,6 +7575,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let mut br = self.bridge.lock_recover();
                     br.resource_caps.remove(&name);
                     br.blips.retain(|_, owner| owner.as_ref() != name.as_str());
+                    br.blip_looks.retain(|_, b| b.resource != name.as_str());
                     br.world_markers
                         .retain(|_, owner| owner.as_ref() != name.as_str());
                     br.world_texts
@@ -7672,6 +7677,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         }
         let mut br = self.bridge.lock_recover();
         br.blips.retain(|_, owner| owner.as_ref() != name);
+        br.blip_looks.retain(|_, b| b.resource != name);
         br.world_markers.retain(|_, owner| owner.as_ref() != name);
         br.world_texts.retain(|_, owner| owner.as_ref() != name);
         br.kvp_find_handles.clear_resource(name);

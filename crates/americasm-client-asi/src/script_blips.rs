@@ -27,7 +27,8 @@ use crate::overlay_ui::{COL_ACCENT_BLUE, RadarBlipRender};
 use crate::runtime::{mp_blip_allowlist_insert, mp_blip_allowlist_remove};
 use crate::world_sync::{
     BLIP_RANGE_ALWAYS, BLIP_RANGE_OFF, engine_create_area_blip, engine_create_coord_blip,
-    engine_remove_native_blip, engine_set_blip_name, is_plausible_user_ptr, read_u32_safe,
+    engine_remove_native_blip, engine_set_blip_name, is_plausible_user_ptr, is_valid_world_pos,
+    read_u32_safe,
 };
 
 /// Where a blip keeps its scale: two `f32`, 1.0 as the game draws it.
@@ -145,6 +146,11 @@ pub struct ScriptBlipSync {
 }
 
 impl ScriptBlipSync {
+    /// Clears cached applied blip state on session teardown so nothing lingers across disconnects.
+    pub fn clear(&mut self) {
+        self.applied.clear();
+    }
+
     fn log_once(&mut self, what: &'static str, detail: &str) {
         if self.logged.insert(what) {
             crate::diag_log::log("script_blips", &format!("{what}: {detail}"));
@@ -362,7 +368,7 @@ unsafe fn set_coords(base: usize, w3d: &ResolvedWorld3dSync, handle: u32, pos: [
     let Some(rva) = w3d.blip_set_coords else {
         return false;
     };
-    if handle == 0 || !is_plausible_user_ptr(base) {
+    if handle == 0 || !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) {
         return false;
     }
     let v = Vec4([pos[0], pos[1], pos[2], 0.0]);

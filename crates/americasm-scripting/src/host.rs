@@ -1921,7 +1921,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().expect("host lock");
         match st.blips.get_mut(&blip.id) {
             Some(cur) if cur.resource == blip.resource => {
-                let label = truncate_utf8(blip.label.trim(), 64).to_owned();
+                let label = crate::blips::clean_blip_name(&blip.label);
                 *cur = ScriptBlip { label, ..blip };
                 true
             }

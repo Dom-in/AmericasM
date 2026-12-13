@@ -5892,6 +5892,7 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
 /// engine. Disconnects run on the overlay, network-poll or caller thread, where calling into the
 /// blip pool could race the game's own use of it.
 fn release_native_blips_on_game_thread(rt: &mut AsiRuntime) {
+    rt.script_blip_sync.clear();
     if rt.title.is_none() {
         rt.script_to_native_blips.clear();
         mp_blip_allowlist_clear();

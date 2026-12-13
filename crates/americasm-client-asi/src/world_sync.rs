@@ -1290,7 +1290,12 @@ pub unsafe fn engine_create_area_blip(
     radius: f32,
     label: &str,
 ) -> Option<u32> {
-    if !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) || !radius.is_finite() {
+    if !is_plausible_user_ptr(base)
+        || !is_valid_world_pos(pos)
+        || !(radius.is_finite()
+            && radius > 0.0
+            && radius <= americasm_scripting::blips::MAX_BLIP_RADIUS)
+    {
         return None;
     }
     let vt_area_rva = w3d.vtable_blip_target_area?;

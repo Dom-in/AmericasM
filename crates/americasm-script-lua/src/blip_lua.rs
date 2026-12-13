@@ -13,11 +13,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use americasm_proto::PlayerId;
+use americasm_proto::{MAX_ACTION_COORD_ABS, PlayerId};
 use americasm_scripting::ScriptBlip;
 use americasm_scripting::blips::{
-    self, BlipLook, BlipNameBuilder, clamp_radius, clamp_scale, colour_rgb, fivem_sprite_for_style,
-    style_for_fivem_sprite,
+    self, BLIP_NAME_MAX_BYTES, BlipLook, BlipNameBuilder, clamp_radius, clamp_scale, colour_rgb,
+    fivem_sprite_for_style, style_for_fivem_sprite,
 };
 use mlua::{Lua, Table, Value};
 
@@ -87,8 +87,8 @@ fn queue_put(br: &mut BridgeState, blip: ScriptBlip) {
     }
 }
 
-/// Changes a blip of `res` with `f` and queues it. `false` for no such blip of `res`.
-fn edit(bridge: &Bridge, res: &str, id: &Value, f: impl FnOnce(&mut ScriptBlip)) -> bool {
+/// Changes a blip of `res` with `f` and queues it when `f` reports a valid change.
+fn edit(bridge: &Bridge, res: &str, id: &Value, f: impl FnOnce(&mut ScriptBlip) -> bool) -> bool {
     let Some(id) = blip_id(id) else {
         return false;
     };
@@ -100,10 +100,32 @@ fn edit(bridge: &Bridge, res: &str, id: &Value, f: impl FnOnce(&mut ScriptBlip))
     let Some(blip) = br.blip_looks.get_mut(&id) else {
         return false;
     };
-    f(blip);
+    if !f(blip) {
+        return false;
+    }
     let blip = blip.clone();
     queue_put(br, blip);
     true
+}
+
+/// Checks that world coordinates are finite and within `MAX_ACTION_COORD_ABS`.
+fn valid_coords(pos: [f32; 3]) -> bool {
+    pos.iter()
+        .all(|v| v.is_finite() && v.abs() <= MAX_ACTION_COORD_ABS)
+}
+
+/// Caps one text-command piece so a script cannot park unbounded strings in the Lua registry.
+fn cap_text_piece(s: &str) -> String {
+    let limit = BLIP_NAME_MAX_BYTES * 2;
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > limit {
+            break;
+        }
+        end = next;
+    }
+    s[..end].to_owned()
 }
 
 /// A copy of a blip of `res`.
@@ -118,7 +140,7 @@ fn read(bridge: &Bridge, res: &str, id: &Value) -> Option<ScriptBlip> {
 
 /// Adds a blip for `res`: the id, or 0 at the per-resource cap or when the queue is full.
 fn add(bridge: &Bridge, res: &Arc<str>, mut blip: ScriptBlip) -> u32 {
-    if !blip.pos.iter().all(|v| v.is_finite()) {
+    if !valid_coords(blip.pos) {
         return 0;
     }
     let mut guard = bridge.lock_recover();
@@ -296,9 +318,7 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         globals.set(
             name,
             lua.create_function(move |_, (id, a, b): (Value, Value, Value)| {
-                let mut ok = true;
-                let found = edit(&bridge, &res, &id, |blip| ok = f(blip, &a, &b));
-                Ok(found && ok)
+                Ok(edit(&bridge, &res, &id, |blip| f(blip, &a, &b)))
             })?,
         )
     };
@@ -421,13 +441,14 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
             "SetBlipCoords",
             lua.create_function(move |_, (id, x, y, z): (Value, f64, f64, f64)| {
                 let pos = [x as f32, y as f32, z as f32];
-                if !pos.iter().all(|v| v.is_finite()) {
+                if !valid_coords(pos) {
                     return Ok(false);
                 }
                 Ok(edit(&bridge, &res, &id, |blip| {
                     blip.pos = pos;
                     // A blip given a place stops following its entity.
                     blip.look.entity = None;
+                    true
                 }))
             })?,
         )?;
@@ -483,7 +504,7 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         "BeginTextCommandSetBlipName",
         lua.create_function(|lua, entry: Option<String>| {
             let cmd = lua.create_table()?;
-            cmd.set("entry", entry.unwrap_or_default())?;
+            cmd.set("entry", cap_text_piece(entry.as_deref().unwrap_or("")))?;
             cmd.set("parts", lua.create_table()?)?;
             lua.set_named_registry_value(TEXT_COMMAND_KEY, cmd)
         })?,
@@ -497,7 +518,7 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
             name,
             lua.create_function(|lua, text: Value| {
                 let text = match text {
-                    Value::String(s) => s.to_string_lossy(),
+                    Value::String(s) => cap_text_piece(&s.to_string_lossy()),
                     Value::Integer(i) => i.to_string(),
                     Value::Number(n) => n.to_string(),
                     _ => return Ok(()),
@@ -531,7 +552,10 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
                     name.push(&part?);
                 }
                 let label = name.finish();
-                Ok(edit(&bridge, &res, &id, |blip| blip.label = label))
+                Ok(edit(&bridge, &res, &id, |blip| {
+                    blip.label = label;
+                    true
+                }))
             })?,
         )?;
     }
