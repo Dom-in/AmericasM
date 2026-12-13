@@ -51,7 +51,7 @@ pub use host::{
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, normalize_control_name,
+    SpawnWorldPropOpts, WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -267,6 +267,16 @@ pub trait ScriptHostApi: Send + Sync {
     /// Returns the local client player's latest telemetry snapshot (client-side runtime).
     fn local_player_snapshot(&self) -> Option<LocalPlayerSnapshot> {
         None
+    }
+
+    /// The server's world clock and weather (server-side runtime).
+    fn world_env(&self) -> Option<WorldEnvView> {
+        None
+    }
+
+    /// Changes the server's world clock and weather for every player (server-side runtime).
+    fn set_world_env(&self, _resource: &str, _patch: WorldEnvPatch) -> Result<bool, ScriptError> {
+        Ok(false)
     }
 
     /// Returns a player's heading in radians, if known.

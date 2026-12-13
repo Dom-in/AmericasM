@@ -150,6 +150,27 @@ pub struct NuiFocusKeepInputUpdate {
     pub keep_input: bool,
 }
 
+/// The server's world clock and weather, as server scripts read them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldEnvView {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// Canonical weather preset name (`CLEAR`, `RAIN`, ...).
+    pub weather: String,
+    pub frozen: bool,
+}
+
+/// A change to the server's world clock and weather from a server script; `None` keeps a part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldEnvPatch {
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+    /// Weather preset name, upper case; the server checks it against its preset list.
+    pub weather: Option<String>,
+    pub frozen: Option<bool>,
+}
+
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalPlayerSnapshot {
@@ -402,6 +423,8 @@ pub enum ServerWorldOp {
         target_id: PlayerId,
         health: f32,
     },
+    /// Changes the world clock and weather for every player.
+    SetWorldEnv(WorldEnvPatch),
     GivePlayerWeapon {
         target_id: PlayerId,
         weapon_hash: u32,
@@ -671,6 +694,7 @@ struct HostState {
     next_entity_id: u32,
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
+    world_env: Option<WorldEnvView>,
     blips: BTreeMap<u32, ScriptBlip>,
     next_blip_id: u32,
     world_markers: BTreeMap<u32, ScriptWorldMarker>,
@@ -738,6 +762,7 @@ impl InMemoryHostApi {
                 next_entity_id: 1,
                 deferral_actions: Vec::new(),
                 local_player: None,
+                world_env: None,
                 blips: BTreeMap::new(),
                 next_blip_id: 1,
                 world_markers: BTreeMap::new(),
@@ -976,6 +1001,11 @@ impl InMemoryHostApi {
 
     pub fn set_player_snapshot(&self, players: BTreeMap<PlayerId, [f32; 3]>) {
         self.inner.lock().expect("host lock").players = players;
+    }
+
+    /// Replaces the world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
+    pub fn set_world_env_snapshot(&self, env: WorldEnvView) {
+        self.inner.lock().expect("host lock").world_env = Some(env);
     }
 
     /// Replaces the connected `PlayerId -> cta:<hex>` identity map exposed to server Lua `GetPlayerIdentifier`.
@@ -1349,6 +1379,22 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn local_player_snapshot(&self) -> Option<LocalPlayerSnapshot> {
         self.inner.lock().expect("host lock").local_player.clone()
+    }
+
+    fn world_env(&self) -> Option<WorldEnvView> {
+        self.inner.lock().expect("host lock").world_env.clone()
+    }
+
+    fn set_world_env(&self, _resource: &str, patch: WorldEnvPatch) -> Result<bool, ScriptError> {
+        if patch == WorldEnvPatch::default() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SetWorldEnv(patch));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn player_heading(&self, player_id: PlayerId) -> Option<f32> {

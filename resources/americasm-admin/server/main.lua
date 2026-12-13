@@ -293,6 +293,9 @@ RegisterCommand("time", function(src, args)
     local m = math.floor(minute)
     GlobalState.world_hour = h
     GlobalState.world_minute = m
+    if type(SetWorldTime) == "function" then
+        SetWorldTime(h, m)
+    end
     TriggerClientEvent("admin:setTime", -1, h, m)
     recordAdminAction(src, "time", "world", string.format("%02d:%02d", h, m))
     replyAdmin(src, string.format("World clock set to %02d:%02d.", h, m))
@@ -309,6 +312,9 @@ RegisterCommand("weather", function(src, args)
         return
     end
     GlobalState.world_weather = weather
+    if type(SetWorldWeather) == "function" then
+        SetWorldWeather(weather)
+    end
     TriggerClientEvent("admin:setWeather", -1, weather)
     recordAdminAction(src, "weather", "world", weather)
     replyAdmin(src, "World weather set to " .. weather .. ".")
