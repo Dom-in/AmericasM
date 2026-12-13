@@ -2219,6 +2219,73 @@ GlobalState.ev_cap_ok = (not ok_129th_ev)
 }
 
 #[test]
+fn player_identifiers_read_as_in_fivem() {
+    let (dir, bundle) = make_resource(
+        "fivem_ids",
+        "fivem-ids",
+        r#"
+AddEventHandler("check:ids", function()
+    local ids = GetPlayerIdentifiers("1")
+    GlobalState.all = table.concat(ids, ",")
+    GlobalState.count = GetNumPlayerIdentifiers(1)
+    GlobalState.first = GetPlayerIdentifier(1)
+    GlobalState.second = GetPlayerIdentifier(1, 1)
+    GlobalState.past_end = (GetPlayerIdentifier(1, 3) == nil)
+    GlobalState.negative = (GetPlayerIdentifier(1, -1) == nil)
+    GlobalState.discord = GetPlayerIdentifierByType(1, "Discord")
+    GlobalState.ip = GetPlayerIdentifierByType(1.0, "ip")
+    GlobalState.license = GetPlayerIdentifierByType(1, "license")
+    GlobalState.steam_nil = (GetPlayerIdentifierByType(1, "steam") == nil)
+    GlobalState.unknown_count = GetNumPlayerIdentifiers(999)
+    GlobalState.unknown_nil = (GetPlayerIdentifierByType(999, "ip") == nil)
+    GlobalState.bad_nil = (GetPlayerIdentifier("x") == nil)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_player_identifier(PlayerId(1), "cta:00ff".to_owned());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.sync_player_federated_identities(
+        [(
+            PlayerId(1),
+            vec!["discord:42".to_owned(), "ip:127.0.0.1".to_owned()],
+        )]
+        .into_iter()
+        .collect(),
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "check:ids".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let get = |k: &str| host.get_state_bag(BagTarget::Global, k);
+    let text = |v: &str| Some(BagValue::Str(v.to_owned()));
+    assert_eq!(get("all"), text("cta:00ff,discord:42,ip:127.0.0.1"));
+    assert_eq!(get("count"), Some(BagValue::Int(3)));
+    assert_eq!(get("first"), text("cta:00ff"));
+    assert_eq!(get("second"), text("discord:42"));
+    assert_eq!(get("discord"), text("discord:42"));
+    assert_eq!(get("ip"), text("ip:127.0.0.1"));
+    assert_eq!(get("license"), text("license:00ff"));
+    assert_eq!(get("unknown_count"), Some(BagValue::Int(0)));
+    for k in [
+        "past_end",
+        "negative",
+        "steam_nil",
+        "unknown_nil",
+        "bad_nil",
+    ] {
+        assert_eq!(get(k), Some(BagValue::Bool(true)), "{k}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sec05_sec07_sec25_player_identifier_restricted_commands_and_client_gating() {
     let (dir, bundle) = make_resource(
         "sec05_07_25",

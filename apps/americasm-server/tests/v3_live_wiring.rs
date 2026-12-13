@@ -632,6 +632,10 @@ end)
     );
     assert!(joined.contains("discord:12345678901234567"));
     assert!(joined.contains("steam:11000010abcdef12"));
+    assert!(
+        !joined.contains("ip:"),
+        "player addresses stay out of scripts unless script_player_ips is set: {joined}"
+    );
 
     // 4. Masterlist v2 SignedServerHeartbeat verification.
     let hb_v2 = server

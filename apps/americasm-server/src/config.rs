@@ -1725,6 +1725,9 @@ pub struct ServerConfig {
     pub anticheat: AntiCheatConfig,
     /// Require Ed25519 `.sig.json` resource pack signatures before loading resources (default `false` for V2 compat).
     pub require_signed_resources: bool,
+    /// List each player's `ip:<address>` in server Lua `GetPlayerIdentifiers` (default `false`:
+    /// player addresses stay out of scripts).
+    pub script_player_ips: bool,
     /// Trusted Ed25519 64-hex public keys allowed to sign resources when `require_signed_resources = true`.
     pub resource_signing_pubkeys: Vec<String>,
     /// Enable Masterlist v2 `SignedServerHeartbeat` emission when `masterlist_url` is configured.
@@ -1902,6 +1905,7 @@ impl Default for ServerConfig {
             has_capabilities_section: false,
             anticheat: AntiCheatConfig::default(),
             require_signed_resources: false,
+            script_player_ips: false,
             resource_signing_pubkeys: Vec::new(),
             masterlist_v2_enabled: false,
             masterlist_region: "US".to_owned(),
@@ -2466,6 +2470,11 @@ impl ServerConfig {
                 }
                 "resource_signing_pubkeys" => {
                     cfg.resource_signing_pubkeys = parse_string_list(val);
+                }
+                "script_player_ips" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.script_player_ips = b;
+                    }
                 }
                 "masterlist_v2_enabled" | "masterlist_v2" => {
                     if let Some(b) = parse_bool(unquoted) {
@@ -3286,6 +3295,13 @@ mod tests {
             vec!["1. Respect", "2. No RDM, VDM, or metagaming", "a, b"]
         );
         assert_eq!(parse_string_list("a, b"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn script_player_ips_is_off_unless_set() {
+        assert!(!ServerConfig::parse_toml(DEFAULT_SERVER_TOML).script_player_ips);
+        let on = ServerConfig::parse_toml("[resources]\nscript_player_ips = true\n");
+        assert!(on.script_player_ips);
     }
 
     #[test]
