@@ -7,6 +7,9 @@
 //!
 //! Run `cargo test -p americasm-client-asi --test netfeel_sim -- --nocapture` for the table.
 
+#[path = "netfeel_sim/runner_replay.rs"]
+mod runner_replay;
+
 use std::time::{Duration, Instant};
 
 use americasm::world_sync::VehicleInterpBuffer;
