@@ -84,7 +84,7 @@ gets loaded at all and where saves go.
 | Host | Program | Mods are read from | Extensions | Variables |
 |------|---------|--------------------|------------|-----------|
 | larp (upstream, CNF build, larp-dilih) | `larp.exe` | `<root>\mods`, `<exe dir>\mods`, `%LOCALAPPDATA%\larp\mods` | `.asi`, `.dll` | `LARP_*` |
-| VODKA | `vodka.exe` | `<exe dir>\mods`, plus `LARP_MODS_DIR` | `.asi`, `.dll` | `LARP_*` |
+| VODKA | `vodka.exe` (folder root in its zip; `bin\` works too) | `<exe dir>\mods`, plus `LARP_MODS_DIR` | `.asi`, `.dll` | `LARP_*` |
 | OceanDrive | `victory.exe` | `%LOCALAPPDATA%\victory\mods` only | `.dll` only | `VICTORY_*` |
 
 All four share the command line `<host> run <title.exe> --execute [--stream-budget MB] -- <args>`.
@@ -94,7 +94,9 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
 1. The installer and both generated launchers only knew `larp.exe`. On VODKA and OceanDrive the
    folder check warned, and "Play" failed with "larp.exe not found".
 2. The mod was only installed to `<root>\mods\americasm.asi`. VODKA with `vodka.exe` in `bin\`
-   never reads that folder. OceanDrive never reads it either and ignores `.asi` files.
+   never reads that folder. (VODKA's zip puts `vodka.exe` at the folder root, where `<root>\mods`
+   is already right; both layouts work, and the installer follows wherever the program is.)
+   OceanDrive never reads it either and ignores `.asi` files.
 3. Multiplayer save isolation set `LARP_DATA_DIR` only. OceanDrive reads `VICTORY_DATA_DIR`, so a
    multiplayer session there would have written into the singleplayer save folder.
 4. The mod resolved its own data folder from `LARP_DATA_DIR` only.
@@ -106,8 +108,9 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
 - `apps/americasm-installer/src/host.rs`: one profile per host (program name, mods folder, file
   name, variable prefix), detection, and the launch environment. Pure path logic, unit tested.
 - Install also places the verified mod where the detected host loads it
-  (`bin\mods\americasm.asi` for VODKA, `%LOCALAPPDATA%\victory\mods\americasm.dll` for
-  OceanDrive), with the signature profile beside it. No multiplayer marker is written there.
+  (`bin\mods\americasm.asi` for VODKA with `vodka.exe` in `bin\`,
+  `%LOCALAPPDATA%\victory\mods\americasm.dll` for OceanDrive), with the signature profile
+  beside it. No multiplayer marker is written there.
 - `Play-AmericasM.cmd`, `bin\launch-americasm.ps1` and the silent launcher pick whichever host
   program is present and set that host's data, cache and frame-rate variables.
 - The mod reads `VICTORY_DATA_DIR` when `LARP_DATA_DIR` is not set.
