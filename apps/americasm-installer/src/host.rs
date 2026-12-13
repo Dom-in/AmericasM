@@ -130,6 +130,41 @@ pub fn builtin_specs() -> Vec<HostSpec> {
             r"{localappdata}\victory\mods",
             ASI_AS_DLL_FILENAME,
         ),
+        // Hyperport (mr-zetra/hyperport) is built on VODKA: it prefers `HYPERPORT_*` over
+        // `LARP_*` (so content detection on its `larp-*` crates would miss `HYPERPORT_DATA_DIR`),
+        // inherits VODKA's dedicated raw-mouse thread (`LARP_MOUSE_RAW_THREAD=0`), and loads
+        // `.asi` / `.dll` mods from `<exe_dir>\mods` and `HYPERPORT_MODS_DIR`.
+        HostSpec {
+            mods_dirs: vec![r"{exe_dir}\mods".to_owned(), r"{root}\mods".to_owned()],
+            extra_env: vec!["LARP_MOUSE_RAW_THREAD=0".to_owned()],
+            ..spec(
+                "hyperport",
+                "hyperport.exe",
+                "HYPERPORT",
+                r"{exe_dir}\mods",
+                ASI_FILENAME,
+            )
+        },
+        // Ravana (iamsandakelum/ravana) is a clean-room Windows runtime with its own CLI
+        // (`ravana run --plain --game-dir <dir>`) and `RAVANA_SAVES` save isolation rather than
+        // `<PREFIX>_DATA_DIR` / `<PREFIX>_CACHE_DIR`. It has no built-in mod loader.
+        HostSpec {
+            name: "ravana".to_owned(),
+            exe_names: vec!["ravana.exe".to_owned()],
+            env_prefix: "RAVANA".to_owned(),
+            mods_dirs: vec![r"{root}\mods".to_owned()],
+            mod_files: vec![ASI_FILENAME.to_owned()],
+            launch_args: vec![
+                "run".to_owned(),
+                "--plain".to_owned(),
+                "--game-dir".to_owned(),
+                "{game_dir}".to_owned(),
+            ],
+            data_env: vec!["RAVANA_SAVES".to_owned()],
+            extra_env: Vec::new(),
+            mod_loader_known: false,
+            isolation_known: true,
+        },
     ]
 }
 
@@ -432,14 +467,18 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
                 .zip(c.iter().rev())
                 .take_while(|(a, b)| a == b)
                 .count();
-            // Kestrel Next uses KN_ for both paths. Keep the three-character
-            // minimum for other suffixes shared by unrelated variable names.
+            // Kestrel Next (`KN_`) and VI-AIO (`VI_`) use two-letter prefixes for both paths.
+            // Keep the three-character minimum for other suffixes unless a matching folder
+            // mod-loader variable (`<PREFIX>_NO_MODS`, `<PREFIX>_HOST_NAME`, `<PREFIX>_MODS_DIR`)
+            // confirms a real two-letter uppercase host prefix.
+            let prefix = &d[d.len() - common..];
             if common < 3
-                && !(common == 2 && d.ends_with(b"KN") && find(bytes, b"KN_NO_MODS").is_some())
+                && !(common == 2
+                    && prefix.iter().all(|b| b.is_ascii_uppercase())
+                    && has_folder_mod_loader_marker(bytes, prefix))
             {
                 continue;
             }
-            let prefix = &d[d.len() - common..];
             if best.is_some_and(|(_, p)| p == prefix) {
                 continue;
             }
@@ -453,12 +492,25 @@ pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
     }
     let (variables, prefix) = best?;
     let env_prefix = String::from_utf8(prefix.to_vec()).ok()?;
-    let no_mods = format!("{env_prefix}_NO_MODS");
     Some(ProgramTraits {
-        folder_mod_loader: count(bytes, no_mods.as_bytes()) > 0,
+        folder_mod_loader: has_folder_mod_loader_marker(bytes, env_prefix.as_bytes()),
         env_prefix,
         variables,
     })
+}
+
+/// Whether `bytes` carries a folder-based mod loader variable for `prefix`:
+/// `<PREFIX>_NO_MODS` (larp and most forks), `<PREFIX>_HOST_NAME` (delphinium, VI-AIO, ReVIve,
+/// sixmoon), or `<PREFIX>_MODS_DIR` (VODKA, Hyperport).
+fn has_folder_mod_loader_marker(bytes: &[u8], prefix: &[u8]) -> bool {
+    [b"_NO_MODS".as_slice(), b"_HOST_NAME", b"_MODS_DIR"]
+        .iter()
+        .any(|suffix| {
+            let mut needle = Vec::with_capacity(prefix.len() + suffix.len());
+            needle.extend_from_slice(prefix);
+            needle.extend_from_slice(suffix);
+            find(bytes, &needle).is_some()
+        })
 }
 
 /// The runs of capitals and digits (at most 16) right before each `suffix`.
@@ -474,7 +526,11 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
             start -= 1;
         }
         let run = &bytes[start..at];
-        if (run.len() >= 3 || run == b"KN") && !out.contains(&run) && out.len() < 32 {
+        if (run.len() >= 3
+            || (run.len() == 2 && run.iter().all(|b| b.is_ascii_uppercase())))
+            && !out.contains(&run)
+            && out.len() < 32
+        {
             out.push(run);
         }
         from = at + suffix.len();
@@ -486,12 +542,17 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
 /// (`D3D12SDKPath`); without it there is no D3D12 device and the window just closes.
 const VODKA_D3D12_CORE: [&str; 2] = ["D3D12", "D3D12Core.dll"];
 
-/// Checks the runtime files the host cannot start without. Only `vodka` has any: its zip leaves
-/// the runtimes to `vodka-launcher.exe` (or `scripts\get-runtimes.ps1`). Nothing is downloaded.
-/// A program that does not export `D3D12SDKPath` (an older build, or another fork that is just
-/// called `vodka.exe`) never looks in `D3D12\`, so it is not refused.
+/// Checks the runtime files the host cannot start without. `vodka` and `hyperport` both export a
+/// static `D3D12SDKPath` without OS fallback, so without `D3D12\D3D12Core.dll` beside the host
+/// program there is no D3D12 device. Nothing is downloaded. A program that does not export
+/// `D3D12SDKPath` (an older build, or another fork that is just called `vodka.exe`) never looks
+/// in `D3D12\`, so it is not refused.
 pub fn check_host_runtimes(host: &HostProfile) -> Result<(), crate::InstallerError> {
-    let Some(dir) = host.exe.parent().filter(|_| host.name == "vodka") else {
+    let Some(dir) = host
+        .exe
+        .parent()
+        .filter(|_| matches!(host.name.as_str(), "vodka" | "hyperport"))
+    else {
         return Ok(());
     };
     let core = dir.join(VODKA_D3D12_CORE[0]).join(VODKA_D3D12_CORE[1]);
@@ -499,7 +560,8 @@ pub fn check_host_runtimes(host: &HostProfile) -> Result<(), crate::InstallerErr
         .is_some_and(|bytes| find(&bytes, b"D3D12SDKPath").is_some());
     if uses_sdk_path && !core.is_file() {
         return Err(crate::InstallerError::Manifest(format!(
-            "vodka runtimes missing: '{}' not found",
+            "{} runtimes missing: '{}' not found",
+            host.name,
             core.display()
         )));
     }
@@ -858,12 +920,11 @@ impl HostProfile {
             text(target_dir.join(MODS_SUBDIR)),
         );
         // Controller trigger feedback and button prompts (DualSense-style) go under the host's
-        // own prefix and, as before, under the `LARP_` names for every host. VODKA is left without
-        // `DS_TRIGGERS`: unset, it turns them on only while a PlayStation pad is connected, and
-        // `1` would force the PS5 rumble curve on Xbox pads too (VODKA's own launcher leaves it
-        // unset for the same reason).
+        // own prefix and, as before, under the `LARP_` names for every host. VODKA and Hyperport
+        // (VODKA-derived) are left without `DS_TRIGGERS`: unset, they turn them on only while a
+        // PlayStation pad is connected, and `1` would force the PS5 rumble curve on Xbox pads too.
         for name in [prefix.as_str(), "LARP"] {
-            if self.name != "vodka" {
+            if !matches!(self.name.as_str(), "vodka" | "hyperport") {
                 env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
             }
             env.insert(format!("{name}_PROMPTS"), "auto".to_owned());
@@ -1392,11 +1453,90 @@ mod tests {
         let (host, env) = env_of("[[host]]\nexe = \"h.exe\"\ndata_env = \"H_SAVES\"\n");
         assert!(host.isolation_known && host.mod_loader_known);
         assert!(!env.contains_key("LOCALAPPDATA"));
-        // Built-in hosts are known on both counts.
+        // Built-in hosts are known on both counts (except clean-room Ravana, which has no built-in
+        // mod loader and therefore uses the proxy path while keeping RAVANA_SAVES isolation).
         let larp = detect("root", &["bin/larp.exe"]).unwrap();
         assert!(larp.isolation_known && larp.mod_loader_known);
         assert!(is_helper_program("Game-Launcher.exe"));
         assert!(is_helper_program("AmericasM-Setup.exe"));
         assert!(!is_helper_program("otherhost.exe"));
+    }
+
+    #[test]
+    fn two_letter_prefixes_and_host_name_mod_loaders_are_detected() {
+        // VI-AIO (`VI-SP.exe`) uses a two-letter `VI_` prefix alongside `VI_NO_MODS`.
+        let vi = scan_host_program(&program("VI", 40, true)).unwrap();
+        assert_eq!(vi.env_prefix, "VI");
+        assert!(vi.folder_mod_loader);
+
+        // Kestrel Next (`kestrel-next.exe`) keeps working via `KN_` + `KN_NO_MODS`.
+        let kn = scan_host_program(&program("KN", 40, true)).unwrap();
+        assert_eq!(kn.env_prefix, "KN");
+        assert!(kn.folder_mod_loader);
+
+        // Unrelated two-letter prefix without a folder mod-loader marker is still rejected.
+        assert_eq!(scan_host_program(&program("XY", 40, false)), None);
+
+        // Delphinium (`delphinium.exe`) has `DELPHINIUM_HOST_NAME` in `mods.rs` without `NO_MODS`.
+        let mut delph_bytes = program("DELPHINIUM", 40, false);
+        delph_bytes.extend_from_slice(b"DELPHINIUM_HOST_NAME");
+        let delph = scan_host_program(&delph_bytes).unwrap();
+        assert_eq!(delph.env_prefix, "DELPHINIUM");
+        assert!(delph.folder_mod_loader);
+        let spec = spec_from_traits("delphinium.exe", &delph);
+        assert!(spec.mod_loader_known);
+        assert_eq!(spec.mod_files, [ASI_FILENAME]);
+    }
+
+    #[test]
+    fn hyperport_and_ravana_builtins_configure_isolation_and_quirks() {
+        let root = Path::new("root");
+        let data = root.join("data-mp");
+        let cache = root.join("cache");
+        let game = Path::new("games").join("game_scarlett_master.exe");
+
+        let hyperport = detect("root", &["bin/hyperport.exe"]).unwrap();
+        assert_eq!(hyperport.name, "hyperport");
+        assert_eq!(hyperport.env_prefix, "HYPERPORT");
+        assert!(hyperport.mod_loader_known && hyperport.isolation_known);
+        let mut hp_env = BTreeMap::new();
+        hyperport.apply_launch_env(&mut hp_env, root, &data, &cache, "60");
+        hyperport.apply_extra_env(&mut hp_env);
+        assert_eq!(
+            hp_env.get("HYPERPORT_DATA_DIR"),
+            Some(&data.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            hp_env.get("HYPERPORT_CACHE_DIR"),
+            Some(&cache.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            hp_env.get("HYPERPORT_MODS_DIR"),
+            Some(&root.join(MODS_SUBDIR).to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            hp_env.get("LARP_MOUSE_RAW_THREAD").map(String::as_str),
+            Some("0")
+        );
+        assert!(!hp_env.contains_key("HYPERPORT_DS_TRIGGERS"));
+        assert!(!hp_env.contains_key("LARP_DS_TRIGGERS"));
+
+        let ravana = detect("root", &["ravana.exe"]).unwrap();
+        assert_eq!(ravana.name, "ravana");
+        assert_eq!(ravana.env_prefix, "RAVANA");
+        assert!(!ravana.mod_loader_known);
+        assert!(ravana.isolation_known);
+        assert_eq!(
+            ravana.custom_launch_args(&game, root).unwrap(),
+            ["run", "--plain", "--game-dir", "games"]
+        );
+        let mut rv_env = BTreeMap::new();
+        ravana.apply_launch_env(&mut rv_env, root, &data, &cache, "60");
+        assert_eq!(
+            rv_env.get("RAVANA_SAVES"),
+            Some(&data.to_string_lossy().into_owned())
+        );
+        assert!(!rv_env.contains_key("LOCALAPPDATA"));
+        assert!(!rv_env.contains_key("APPDATA"));
     }
 }

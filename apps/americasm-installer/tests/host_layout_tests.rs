@@ -117,3 +117,111 @@ fn guessed_host_uses_per_user_folders_in_the_selected_layout() {
     image[0x240..0x249].copy_from_slice(b"dxgi.dll\0");
     check_layout("guessed", &image, None, &[]);
 }
+
+#[test]
+fn ravana_saves_follow_the_selected_layout_without_moving_appdata() {
+    let root = std::env::temp_dir().join(format!(
+        "americasm_host_layout_ravana_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let runtime = root.join("Runtime");
+    let game = root.join("GameFiles");
+    let layout = AppDataLayout::from_root(root.join("Local AppData").join("AmericasM"));
+    fs::create_dir_all(runtime.join("data")).unwrap();
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    fs::write(
+        runtime.join("game-dir.txt"),
+        game.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    fs::write(runtime.join("ravana.exe"), b"MZ RAVANA_SAVES RAVANA_HOME").unwrap();
+    fs::write(runtime.join("data/save"), b"singleplayer").unwrap();
+
+    let target = parse_americasm_deep_link("americasm://connect/127.0.0.1:30120").unwrap();
+    let portable = runtime.join("data-mp");
+    for (mode, data) in [(None, &portable), (Some(&layout), &layout.data_mp_dir)] {
+        let spec =
+            build_game_launch_spec_with_appdata(&runtime, Some(&target), false, mode).unwrap();
+        assert_path(&spec, "AMERICASM_DATA_DIR", data);
+        assert_path(&spec, "RAVANA_SAVES", data);
+        assert_eq!(spec.env["AMERICASM_SERVER"], "127.0.0.1:30120");
+        assert!(!spec.env.contains_key("LOCALAPPDATA"));
+        assert!(!spec.env.contains_key("APPDATA"));
+        assert_eq!(
+            spec.args,
+            vec![
+                "run".to_owned(),
+                "--plain".to_owned(),
+                "--game-dir".to_owned(),
+                game.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    prepare_isolated_launch_dirs_with_appdata(&runtime, Some(&layout)).unwrap();
+    assert!(layout.data_mp_dir.is_dir());
+    assert!(runtime.join("cache").is_dir());
+    assert!(!portable.exists());
+    assert_eq!(
+        fs::read(runtime.join("data/save")).unwrap(),
+        b"singleplayer"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hyperport_dual_prefix_follows_the_selected_layout_and_shares_cache() {
+    let root = std::env::temp_dir().join(format!(
+        "americasm_host_layout_hyperport_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let runtime = root.join("Runtime");
+    let game = root.join("GameFiles");
+    let layout = AppDataLayout::from_root(root.join("Local AppData").join("AmericasM"));
+    fs::create_dir_all(runtime.join("data")).unwrap();
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    fs::write(
+        runtime.join("game-dir.txt"),
+        game.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("Hyperport.exe"),
+        b"MZ run execute console series-s series-x stream-budget HYPERPORT_DATA_DIR HYPERPORT_CACHE_DIR",
+    )
+    .unwrap();
+    fs::write(runtime.join("data/save"), b"singleplayer").unwrap();
+
+    let portable = runtime.join("data-mp");
+    for (mode, data) in [(None, &portable), (Some(&layout), &layout.data_mp_dir)] {
+        let spec = build_game_launch_spec_with_appdata(&runtime, None, true, mode).unwrap();
+        assert_path(&spec, "AMERICASM_DATA_DIR", data);
+        assert_path(&spec, "HYPERPORT_DATA_DIR", data);
+        assert_path(&spec, "LARP_DATA_DIR", data);
+        assert_path(&spec, "HYPERPORT_CACHE_DIR", &runtime.join("cache"));
+        assert_path(&spec, "LARP_CACHE_DIR", &runtime.join("cache"));
+        assert_eq!(spec.env["LARP_MOUSE_RAW_THREAD"], "0");
+        assert!(!spec.env.contains_key("LOCALAPPDATA"));
+        assert!(!spec.env.contains_key("APPDATA"));
+    }
+
+    prepare_isolated_launch_dirs_with_appdata(&runtime, Some(&layout)).unwrap();
+    assert!(layout.data_mp_dir.is_dir());
+    assert!(runtime.join("cache").is_dir());
+    assert!(!portable.exists());
+    assert_eq!(
+        fs::read(runtime.join("data/save")).unwrap(),
+        b"singleplayer"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
