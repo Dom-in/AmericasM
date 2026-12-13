@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::player_flags;
 
-/// In the motion component: the jump state (u32: 2 for the whole jump, else 0).
+/// In the motion component: the jump state, a set of bits. Bit [`MOTION_JUMP_STATE_ON`] is on for
+/// the whole jump; other bits can be on at the same time (in game: 8 standing, 10 jumping).
 pub const MOTION_JUMP_STATE_OFF: usize = 0x1708;
-/// [`MOTION_JUMP_STATE_OFF`] while jumping.
+/// The bit of [`MOTION_JUMP_STATE_OFF`] that is on while jumping.
 pub const MOTION_JUMP_STATE_ON: u32 = 2;
 /// In the motion component: "in the air" (u32: 1 from lift-off to landing, else 0).
 pub const MOTION_IN_AIR_OFF: usize = 0x1b8c;
@@ -66,7 +67,7 @@ pub struct MotionReading {
 
 impl MotionReading {
     pub fn jumping(&self) -> bool {
-        self.jump_state == MOTION_JUMP_STATE_ON
+        self.jump_state & MOTION_JUMP_STATE_ON != 0
     }
 }
 
@@ -402,6 +403,18 @@ mod tests {
             got,
             [(1, LocalActionEvent::Jump), (16, LocalActionEvent::Land)]
         );
+        assert_eq!(r.t.flags(), 0);
+    }
+
+    #[test]
+    fn the_jump_bit_counts_whatever_else_is_set() {
+        // In game on b99f876b: 8 while standing after a respawn, 10 through the jump.
+        let mut r = Run::ready(66.7);
+        assert_eq!(r.tick(66.7, 0.0, m(8, 0)), None);
+        assert_eq!(r.tick(66.7, 0.0, m(10, 0)), Some(LocalActionEvent::Jump));
+        assert_eq!(r.tick(67.1, 0.2, m(10, 1)), None);
+        assert_eq!(r.t.flags(), player_flags::JUMPING);
+        assert_eq!(r.tick(66.8, -0.5, m(8, 0)), Some(LocalActionEvent::Land));
         assert_eq!(r.t.flags(), 0);
     }
 
