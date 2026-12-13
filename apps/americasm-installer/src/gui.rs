@@ -18,8 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use americasm_installer::hub::{
+    alerts::{
+        AlertBannerViewModel, AvailabilityAlertKind, AvailabilityAlertTracker,
+        JoinConfirmationViewModel, PendingJoinConfirmation, WindowsDesktopNotifier,
+        availability_alerts_path_for_target, load_alert_config, save_alert_config,
+    },
     catalog::confirms_selection,
     refresh::{self, Update},
 };
@@ -4360,6 +4366,7 @@ unsafe extern "system" fn splash_wndproc(
 // -----------------------------------------------------------------------------
 
 const WM_APP_HUB_PING: u32 = WM_APP + 2;
+const HUB_ALERT_POLL_TIMER_ID: usize = 2010;
 const EDIT_HUB_SEARCH_ID: i32 = 2001;
 const EDIT_HUB_DIRECT_ID: i32 = 2002;
 const HUB_CLIENT_W: i32 = 720;
@@ -4390,6 +4397,10 @@ enum HubControlId {
     BtnRestoreId,
     EditSearch,
     EditDirect,
+    BtnAlertJoin(u64),
+    BtnAlertDismiss(u64),
+    BtnAlertConfirmJoin(u64),
+    BtnAlertCancelJoin(u64),
 }
 
 impl HubControlId {
@@ -4454,6 +4465,9 @@ struct HubWindowState {
     tab_counts: [usize; 5],
     /// The game Quick Play started, followed in the launcher window once Quick Play closes.
     launched: Option<(LaunchedGame, Option<ConnectTarget>)>,
+    alerts_config_path: Option<PathBuf>,
+    alert_tracker: AvailabilityAlertTracker,
+    pending_alert_join: Option<PendingJoinConfirmation>,
 }
 
 impl HubWindowState {
@@ -4639,11 +4653,46 @@ impl HubWindowState {
         }
     }
 
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn resolve_alerts_config_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.alerts_config_path {
+            return Some(p.clone());
+        }
+        if let Some(ref ks) = self.known_servers_path
+            && let Some(parent) = ks.parent()
+        {
+            let candidate = parent.join("availability_alerts.json");
+            if guard_installer_mp_write_path(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+        self.target_dir
+            .as_deref()
+            .and_then(|d| availability_alerts_path_for_target(d).ok())
+    }
+
+    fn persist_alerts(&self) {
+        if let Some(path) = self.resolve_alerts_config_path() {
+            let _ = save_alert_config(&path, &self.alert_tracker.to_snapshot());
+        }
+    }
+
     fn apply_updates(&mut self) {
+        self.apply_updates_at(Self::now_unix_secs());
+    }
+
+    fn apply_updates_at(&mut self, now_unix: u64) {
         let Some(rx) = &self.updates else { return };
         let mut changed = false;
         let mut finished = false;
         let mut issue = None;
+        let mut any_fired = false;
         for update in rx.try_iter() {
             match &update {
                 Update::Discovered {
@@ -4667,11 +4716,24 @@ impl HubWindowState {
                 Update::Finished => finished = true,
                 Update::Status(_) => {}
             }
+            let fired = self.alert_tracker.ingest_refresh_update(&update, now_unix);
+            if !fired.is_empty() {
+                any_fired = true;
+                if !self.hwnd.is_null() {
+                    let notifier = WindowsDesktopNotifier;
+                    let _ = self
+                        .alert_tracker
+                        .dispatch_desktop_notifications(&fired, now_unix, &notifier);
+                }
+            }
             update.apply(&mut self.all_entries);
             changed = true;
         }
         if !changed {
             return;
+        }
+        if any_fired {
+            self.persist_alerts();
         }
         if finished {
             self.updates = None;
@@ -4710,6 +4772,13 @@ impl HubWindowState {
                 e.favorite = new_fav;
                 e.saved = true;
             }
+        }
+        if self
+            .alert_tracker
+            .on_favorite_toggled(&entry.endpoint, entry.display_name(), new_fav)
+            .is_ok()
+        {
+            self.persist_alerts();
         }
         self.refresh_filtered();
         let text = if new_fav {
@@ -4986,6 +5055,75 @@ impl HubWindowState {
                 SetFocus(self.direct_edit);
                 SendMessageW(self.direct_edit, EM_SETSEL, 0, -1);
             },
+            HubControlId::BtnAlertDismiss(alert_id) => {
+                if self.alert_tracker.dismiss_alert(alert_id).is_ok() {
+                    if self
+                        .pending_alert_join
+                        .as_ref()
+                        .is_some_and(|p| p.alert_id == alert_id)
+                    {
+                        self.pending_alert_join = None;
+                    }
+                    self.persist_alerts();
+                    self.set_status(
+                        "Alert dismissed. Watch disarmed for this server.",
+                        false,
+                    );
+                }
+            }
+            HubControlId::BtnAlertJoin(alert_id) => {
+                match self
+                    .alert_tracker
+                    .request_join_from_alert(alert_id, Self::now_unix_secs())
+                {
+                    Ok(pending) => {
+                        let name = pending.server_name.clone();
+                        self.pending_alert_join = Some(pending);
+                        self.set_status(
+                            format!("Confirm joining {name} before launching."),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Couldn't prepare server join: {err}"), true);
+                    }
+                }
+            }
+            HubControlId::BtnAlertConfirmJoin(alert_id) => {
+                let Some(pending) = self.pending_alert_join.take() else {
+                    return;
+                };
+                if pending.alert_id != alert_id {
+                    self.pending_alert_join = Some(pending);
+                    return;
+                }
+                match self.alert_tracker.confirm_join_from_alert(
+                    alert_id,
+                    &pending.confirmation_token,
+                    Self::now_unix_secs(),
+                ) {
+                    Ok(confirmed) => {
+                        self.persist_alerts();
+                        let addr = confirmed.connect_target.to_server_addr();
+                        self.set_direct_text(&addr);
+                        self.handle_connect_now();
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Join confirmation failed: {err}"), true);
+                    }
+                }
+            }
+            HubControlId::BtnAlertCancelJoin(alert_id) => {
+                self.alert_tracker.cancel_join_confirmation(alert_id);
+                if self
+                    .pending_alert_join
+                    .as_ref()
+                    .is_some_and(|p| p.alert_id == alert_id)
+                {
+                    self.pending_alert_join = None;
+                }
+                self.set_status("Server join cancelled.", false);
+            }
         }
     }
 
@@ -5491,7 +5629,113 @@ impl HubWindowState {
                 rect: l.series,
             });
 
-            if !self.status_line.is_empty() {
+            if let Some(pending) = self.pending_alert_join.clone() {
+                let vm = JoinConfirmationViewModel::from_pending(&pending);
+                draw_flat_box(hdc, &l.status, COL_BG_SURFACE, COL_ACCENT_BLUE);
+                let btn_h = self.s(26);
+                let btn_y = l.status.top + (l.status.bottom - l.status.top - btn_h) / 2;
+                let gap = self.s(6);
+                let cancel_w =
+                    button_width(hdc, &self.fonts, vm.cancel_label, BtnKind::Secondary, self.dpi);
+                let confirm_w =
+                    button_width(hdc, &self.fonts, vm.confirm_label, BtnKind::Primary, self.dpi);
+                let cancel_r = mk_rect(
+                    l.status.right - self.s(6) - cancel_w,
+                    btn_y,
+                    cancel_w,
+                    btn_h,
+                );
+                let confirm_r = mk_rect(cancel_r.left - gap - confirm_w, btn_y, confirm_w, btn_h);
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertConfirmJoin(pending.alert_id),
+                    confirm_r,
+                    vm.confirm_label,
+                    BtnKind::Primary,
+                );
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertCancelJoin(pending.alert_id),
+                    cancel_r,
+                    vm.cancel_label,
+                    BtnKind::Secondary,
+                );
+                let msg_text = format!("{}: {}", vm.heading, vm.prompt);
+                let msg_r = mk_rect(
+                    l.status.left + self.s(10),
+                    l.status.top,
+                    (confirm_r.left - l.status.left - self.s(18)).max(0),
+                    l.status.bottom - l.status.top,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_PRIMARY,
+                    &msg_text,
+                    msg_r,
+                    single | DT_END_ELLIPSIS,
+                );
+            } else if let Some(alert) = self.alert_tracker.active_alerts().into_iter().next() {
+                let vm = AlertBannerViewModel::from_alert(&alert);
+                let border = match alert.kind {
+                    AvailabilityAlertKind::ServerCameOnline => COL_STATUS_OK,
+                    AvailabilityAlertKind::SlotAvailable { .. } => COL_ACCENT_BLUE,
+                };
+                draw_flat_box(hdc, &l.status, COL_BG_SURFACE, border);
+                let btn_h = self.s(26);
+                let btn_y = l.status.top + (l.status.bottom - l.status.top - btn_h) / 2;
+                let gap = self.s(6);
+                let dismiss_w = button_width(
+                    hdc,
+                    &self.fonts,
+                    vm.secondary_action_label,
+                    BtnKind::Secondary,
+                    self.dpi,
+                );
+                let join_w = button_width(
+                    hdc,
+                    &self.fonts,
+                    vm.primary_action_label,
+                    BtnKind::Primary,
+                    self.dpi,
+                );
+                let dismiss_r = mk_rect(
+                    l.status.right - self.s(6) - dismiss_w,
+                    btn_y,
+                    dismiss_w,
+                    btn_h,
+                );
+                let join_r = mk_rect(dismiss_r.left - gap - join_w, btn_y, join_w, btn_h);
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertJoin(alert.alert_id),
+                    join_r,
+                    vm.primary_action_label,
+                    BtnKind::Primary,
+                );
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertDismiss(alert.alert_id),
+                    dismiss_r,
+                    vm.secondary_action_label,
+                    BtnKind::Secondary,
+                );
+                let banner_text = format!("[{}] {}", vm.badge_label, vm.title);
+                let text_r = mk_rect(
+                    l.status.left + self.s(10),
+                    l.status.top,
+                    (join_r.left - l.status.left - self.s(18)).max(0),
+                    l.status.bottom - l.status.top,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_PRIMARY,
+                    &banner_text,
+                    text_r,
+                    single | DT_END_ELLIPSIS,
+                );
+            } else if !self.status_line.is_empty() {
                 draw_text(
                     hdc,
                     self.fonts.small,
@@ -5578,6 +5822,21 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         .as_deref()
         .and_then(|p| load_hub_servers(p).ok())
         .unwrap_or_default();
+    let alerts_config_path = known_servers_path
+        .as_deref()
+        .and_then(|p| p.parent().map(|dir| dir.join("availability_alerts.json")))
+        .filter(|p| guard_installer_mp_write_path(p).is_ok())
+        .or_else(|| {
+            target_dir
+                .as_deref()
+                .and_then(|d| availability_alerts_path_for_target(d).ok())
+        });
+    let mut alert_tracker = alerts_config_path
+        .as_deref()
+        .and_then(|p| load_alert_config(p).ok())
+        .map(AvailabilityAlertTracker::from_snapshot)
+        .unwrap_or_default();
+    alert_tracker.sync_favorites_from_hub_entries(&all_entries);
     let series_s_mode = active_appdata
         .as_ref()
         .and_then(|layout| read_appdata_launcher_config(layout).ok())
@@ -5667,6 +5926,9 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             updates: None,
             tab_counts: [0; 5],
             launched: None,
+            alerts_config_path,
+            alert_tracker,
+            pending_alert_join: None,
         });
         state.refresh_filtered();
         let state_ptr = Box::into_raw(state);
@@ -5797,6 +6059,14 @@ unsafe extern "system" fn hub_wndproc(
                 }
                 st.layout_edits();
                 st.refresh_servers();
+                let poll_ms = st
+                    .alert_tracker
+                    .preferences()
+                    .poll_interval_secs
+                    .max(10)
+                    .saturating_mul(1000)
+                    .min(u64::from(u32::MAX)) as u32;
+                SetTimer(hwnd, HUB_ALERT_POLL_TIMER_ID, poll_ms, None);
                 0
             }
             WM_DPICHANGED => {
@@ -5988,6 +6258,12 @@ unsafe extern "system" fn hub_wndproc(
                 st.apply_updates();
                 0
             }
+            WM_TIMER => {
+                if wparam == HUB_ALERT_POLL_TIMER_ID {
+                    st.refresh_servers();
+                }
+                0
+            }
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &raw mut ps);
@@ -6013,6 +6289,7 @@ unsafe extern "system" fn hub_wndproc(
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, HUB_ALERT_POLL_TIMER_ID);
                 PostQuitMessage(0);
                 0
             }
