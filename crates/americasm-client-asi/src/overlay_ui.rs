@@ -6659,13 +6659,14 @@ impl StandaloneOverlayUi {
                 );
             }
         }
-        // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
+        // 5. Client Lua Toasts (`ShowNotification`, `Notify`) stacked bottom-left, above the game's
+        // minimap.
         let now = Instant::now();
         self.toasts
             .retain(|(n, created)| now.saturating_duration_since(*created) < toast_lifetime(n));
         let shown = if paused { 0 } else { 4 };
         // Newest at the bottom; a notice with a title is two lines high.
-        let mut bottom = h - 58;
+        let mut bottom = notice_stack_bottom(w, h);
         for (notice, _) in self.toasts.iter().rev().take(shown) {
             let tw = 420;
             let titled = !notice.title.is_empty();
@@ -8285,6 +8286,20 @@ fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// On-screen lifetimes of the ephemeral in-world HUD elements (shared by the dirty fingerprint
 /// and `render_in_world_hud` so both always agree on when an element expires).
 /// How long a notice stays: its own time (`Notify`'s `duration`).
+/// The game lays its HUD out on a 3840 x 2160 screen, scaled to the window and letter-boxed to
+/// 16:9. The top of its minimap there (bottom-left), and the gap kept above it.
+const MINIMAP_TOP_LAYOUT: f32 = 1760.0;
+const MINIMAP_GAP_LAYOUT: f32 = 24.0;
+
+/// Where the notice stack ends (its newest notice's bottom edge) on a `w` x `h` window: just
+/// above the game's minimap, which sits under the stack's left edge.
+fn notice_stack_bottom(w: i32, h: i32) -> i32 {
+    let scale = (w as f32 / 3840.0).min(h as f32 / 2160.0);
+    let oy = (h as f32 - 2160.0 * scale) / 2.0;
+    let bottom = oy + (MINIMAP_TOP_LAYOUT - MINIMAP_GAP_LAYOUT) * scale;
+    (bottom as i32).clamp(60, (h - 58).max(60))
+}
+
 fn toast_lifetime(notice: &HudNotice) -> Duration {
     Duration::from_millis(u64::from(notice.duration_ms))
 }
@@ -9982,6 +9997,24 @@ mod browser_perf_tests {
             cam_fwd: [0.0, 1.0, 0.0],
         });
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+
+    #[test]
+    fn notices_stack_above_the_minimap() {
+        // The minimap's top edge: 81.5% of a 16:9 window.
+        for (w, h) in [(1920, 1080), (1280, 720), (3840, 2160)] {
+            let b = notice_stack_bottom(w, h);
+            let top = h as f32 * 1760.0 / 2160.0;
+            let gap = 40.0 * h as f32 / 2160.0;
+            assert!((b as f32) < top && (b as f32) > top - gap, "{w}x{h}: {b}");
+        }
+        // Letter-boxed (a taller window): the bars push the minimap down with the picture.
+        let b = notice_stack_bottom(1280, 1024);
+        let oy = (1024.0 - 720.0) / 2.0;
+        assert!(
+            (b as f32) < oy + 720.0 * 0.815 && (b as f32) > oy + 720.0 * 0.78,
+            "{b}"
+        );
     }
 
     #[test]
