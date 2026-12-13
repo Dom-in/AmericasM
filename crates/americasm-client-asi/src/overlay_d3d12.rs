@@ -551,7 +551,21 @@ pub fn notify_disconnected(reason: Option<String>) {
 
 /// Shows the Flat Industrial **Reconnect / Back to Browser** card after an unexpected disconnect or server restart.
 pub fn notify_unexpected_disconnect(endpoint: String, server_name: String, reason: String) {
-    crate::process_audio::set_muted(true);
+    notify_unexpected_disconnect_with_audio(endpoint, server_name, reason, true);
+}
+
+/// Shows the Flat Industrial **Reconnect / Back to Browser** card, muting process audio only when
+/// `mute_audio` is `true` (so failed initial connects from the Startup Server Browser never mute
+/// Windows Volume Mixer before any world session has started — Issue #49 / SND-03).
+pub fn notify_unexpected_disconnect_with_audio(
+    endpoint: String,
+    server_name: String,
+    reason: String,
+    mute_audio: bool,
+) {
+    if mute_audio {
+        crate::process_audio::set_muted(true);
+    }
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.drain_messages();
         st.ui.show_disconnect_card(endpoint, server_name, reason);

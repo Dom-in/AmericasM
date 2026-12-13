@@ -2763,6 +2763,7 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
     }
     if let Some(dir) = crash_dir {
         let _ = crate::crash::install_veh_crash_handler(&dir);
+        crate::process_audio::init_and_recover_on_boot(&dir);
     }
     if enabled && let Some(reg_fn) = register_tick {
         // SAFETY: host supplied a valid C-ABI `register_tick_cb` in `HostAbi`.
@@ -2882,6 +2883,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
         if let Some(mp_dir) = ini_path.parent() {
             let _ = crate::crash::install_veh_crash_handler(mp_dir);
+            crate::process_audio::init_and_recover_on_boot(mp_dir);
             // Crash-loop guard: record this start and read how the previous one ended.
             let boot_prev = crate::boot_guard::begin(mp_dir, rt.config.auto_connect);
             crate::diag_log::log(
@@ -3667,6 +3669,7 @@ pub fn leave_on_window_close() {
     if SENT.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     for _ in 0..20 {
         if let Ok(mut rt) = runtime_lock().try_lock() {
             crate::diag_log::log("disconnect", "reason=game window closed");
@@ -3759,6 +3762,7 @@ pub fn mark_detaching() {
 /// (see [`pin_self_module`]), so `FreeLibrary` cannot unmap live hook or VEH targets.
 pub fn detach() {
     crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit);
+    crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     mark_detaching();
     crate::discovery::bump_page_cache_epoch();
     crate::overlay_d3d12::set_live_camera_source(None);
@@ -3906,11 +3910,15 @@ fn drain_overlay_commands() {
                 let _ = std::thread::Builder::new()
                     .name("cta-asi-connect".to_owned())
                     .spawn(move || {
-                        let (nick, model) = {
+                        let (nick, model, world_was_entered) = {
                             let Ok(rt) = runtime_lock().lock() else {
                                 return;
                             };
-                            (rt.config.nickname.clone(), rt.config.ped_model)
+                            (
+                                rt.config.nickname.clone(),
+                                rt.config.ped_model,
+                                rt.entered_world_notified,
+                            )
                         };
                         if !connect_request(attempt, &endpoint, &nick, model) {
                             let err = runtime_lock()
@@ -3921,10 +3929,11 @@ fn drain_overlay_commands() {
                             if CONNECT_REQUEST.load(Ordering::SeqCst) != attempt {
                                 return;
                             }
-                            crate::overlay_d3d12::notify_unexpected_disconnect(
+                            crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(
                                 endpoint,
                                 server_name,
                                 err,
+                                world_was_entered,
                             );
                         }
                     });
@@ -4746,6 +4755,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 let log_path = rt.diag_log_path();
                 append_diag_log(&log_path, "disconnected", &reason);
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));
+                let was_in_world = rt.entered_world_notified;
                 // Possibly on the network poll thread: `end_session_state` makes no engine calls.
                 rt.end_session_state();
                 crate::overlay_d3d12::set_nui_focus_state(false, false, false);
@@ -4760,7 +4770,12 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 } else {
                     rt.last_connected_server_name.clone()
                 };
-                crate::overlay_d3d12::notify_unexpected_disconnect(ep, srv_name, reason);
+                crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(
+                    ep,
+                    srv_name,
+                    reason,
+                    was_in_world,
+                );
             }
             _ => {}
         }
@@ -4901,7 +4916,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         rt.end_session_state();
         rt.last_error = Some(reason.clone());
         let ep = rt.last_connected_endpoint.clone();
-        crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
+        crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(ep.clone(), ep, reason, false);
         return;
     }
     if rt.transport.status() == ConnectionStatus::Connected
@@ -4910,6 +4925,9 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         && rt.last_script_tick.is_some()
     {
         rt.entered_world_notified = true;
+        // SND-02: Unmute process audio unconditionally on world entry even if the D3D12 overlay
+        // has not presented yet (avoid latching entered_world_notified while skipping unmute).
+        crate::process_audio::set_muted(false);
         if crate::overlay_d3d12::is_overlay_active() {
             crate::overlay_d3d12::notify_loading_stage(LoadingStage::EnteringWorld);
             crate::overlay_d3d12::notify_entered_world();
