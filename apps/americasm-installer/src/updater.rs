@@ -1250,7 +1250,6 @@ pub(crate) fn commit_verified_release_with(
     }
 
     fs::create_dir_all(&mods_dir)?;
-    fs::create_dir_all(data_mp_dir.join("cache"))?;
     fs::create_dir_all(data_mp_dir.join("config"))?;
 
     // Ordered swap plan: payload first, version files last.

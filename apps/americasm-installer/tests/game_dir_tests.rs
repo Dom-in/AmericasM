@@ -101,6 +101,31 @@ fn game_dir_line(target: &Path) -> Option<String> {
 }
 
 #[test]
+fn install_and_repair_keep_the_runtime_shader_cache_in_one_place() {
+    let root = temp_dir("cache");
+    let g = game(&root, "GTA");
+    let target = vodka_root(&root, Some(&g));
+    let rel = release(&root, "1.0.0");
+    let cache = target.join("cache");
+    let legacy = target.join("data-mp/cache");
+    fs::create_dir_all(cache.join("pipelines")).unwrap();
+    let warm = cache.join("pipelines/warm");
+    fs::write(&warm, b"compiled").unwrap();
+
+    install(&rel, &target);
+    let spec = build_game_launch_spec(&target).unwrap();
+    assert_eq!(spec.env["LARP_CACHE_DIR"], cache.to_string_lossy());
+    assert!(!legacy.exists(), "setup created an unused shader cache");
+
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("existing"), b"keep").unwrap();
+    install(&rel, &target);
+    assert_eq!(fs::read(warm).unwrap(), b"compiled");
+    assert_eq!(fs::read(legacy.join("existing")).unwrap(), b"keep");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn installing_into_a_vodka_folder_writes_game_dir_txt() {
     let root = temp_dir("install_vodka");
     let g = game(&root, "GTA");
