@@ -23,14 +23,18 @@
 //! names a file of scripted mouse steps for the map (see [`crate::map_mouse::Script`]), and
 //! `AMERICASM_PAD_TRACE=1` logs the hook's readings every two seconds.
 //!
-//! The map's "Set Destination" is the pad's A, but larp's mouse-and-keyboard controls
-//! (`LARP_CONTROLS=mnk`, `LARP_MNK=1`) ignore an injected A there and take Space instead. So in
-//! that mode a map click also taps Space (tagged `SendInput`, as hold-to-run does);
-//! `AMERICASM_MAP_SPACE=1` or `0` forces it on or off.
+//! The map's "Set Destination" is the pad's A, but larp's mouse-and-keyboard controls ignore an
+//! injected A there and take Space instead, and Space right after a working A takes the
+//! destination away again. Which one works cannot be told from larp's settings (`auto`), so a map
+//! click presses A, watches the blips, and taps Space (tagged `SendInput`, as hold-to-run does)
+//! only when no destination came within [`SPACE_AFTER_MS`]. A click with the reticle on the
+//! current destination presses nothing. `AMERICASM_MAP_SPACE=1` uses Space only, `=0` A only.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::Instant;
 
 use americasm_hook::trampoline::TrampolineMem;
@@ -193,37 +197,158 @@ static PRESSED: [AtomicBool; 3] = [
 ];
 /// A map click was seen (pad thread); the tick then notes the blips as they were.
 static CLICKED: AtomicBool = AtomicBool::new(false);
-/// When A was last pressed for a click (ms on [`now_ms`]'s clock).
+/// When A, or Space, was last pressed for a click (ms on [`now_ms`]'s clock).
 static CLICK_A_AT: AtomicU64 = AtomicU64::new(0);
-/// A map click also taps Space (larp's mouse-and-keyboard "Set Destination"), see
-/// [`space_for_destination`].
-static SPACE_FOR_DESTINATION: AtomicBool = AtomicBool::new(false);
-/// How long that Space is held (ms): over one pad/key read of the title (about 100 ms).
+static CLICK_SPACE_AT: AtomicU64 = AtomicU64::new(0);
+/// The tick's word on the current click: not given yet, press, or skip (the reticle rests on the
+/// current destination, and pressing again would take it away).
+static CLICK_VERDICT: AtomicU8 = AtomicU8::new(VERDICT_PENDING);
+const VERDICT_PENDING: u8 = 0;
+const VERDICT_PRESS: u8 = 1;
+const VERDICT_SKIP: u8 = 2;
+/// The destination blip a click last set (its handle), 0 when none is known.
+static DEST_HANDLE: AtomicU32 = AtomicU32::new(0);
+/// [`DestMode`] as set at install.
+static DEST_MODE: AtomicU8 = AtomicU8::new(DestMode::Auto as u8);
+/// How long the Space fallback is held (ms): over one key read of the title (about 100 ms).
 const DEST_SPACE_MS: u64 = 150;
+/// After A, how long to wait for the destination blip before tapping Space instead (ms): three
+/// or four pad readings (A set it within 90 ms where it works).
+pub const SPACE_AFTER_MS: u64 = 350;
+/// How long after a click the tick looks for the destination blip (ms).
+pub const PROBE_MS: u64 = 3_000;
 
-/// Whether larp runs its mouse-and-keyboard controls (`LARP_CONTROLS=mnk` or `LARP_MNK=1`).
+/// How a map click sets the destination. Which press works depends on larp's controls: with its
+/// pad (or `auto`) controls the pad's A does, with its mouse-and-keyboard controls the injected A
+/// is ignored and Space does, and Space right after a working A takes the destination away again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DestMode {
+    /// A, then Space only when no destination came within [`SPACE_AFTER_MS`].
+    Auto = 0,
+    /// Space only (`AMERICASM_MAP_SPACE=1`).
+    SpaceOnly = 1,
+    /// A only (`AMERICASM_MAP_SPACE=0`).
+    PadOnly = 2,
+}
+
+impl DestMode {
+    /// From `AMERICASM_MAP_SPACE`.
+    pub fn from_env(over: Option<&str>) -> Self {
+        match over.map(str::trim) {
+            Some("1") => Self::SpaceOnly,
+            Some("0") => Self::PadOnly,
+            _ => Self::Auto,
+        }
+    }
+}
+
+fn dest_mode() -> DestMode {
+    match DEST_MODE.load(Ordering::Relaxed) {
+        1 => DestMode::SpaceOnly,
+        2 => DestMode::PadOnly,
+        _ => DestMode::Auto,
+    }
+}
+
+/// Whether larp says it runs its mouse-and-keyboard controls (`LARP_CONTROLS=mnk` or
+/// `LARP_MNK=1`). Only logged: with `auto` controls this cannot tell.
 pub fn larp_mnk(controls: Option<&str>, mnk: Option<&str>) -> bool {
     controls.is_some_and(|c| c.trim().eq_ignore_ascii_case("mnk"))
         || mnk.is_some_and(|m| m.trim() == "1")
 }
 
-/// Whether a map click taps Space as well as the pad's A: with larp's mouse-and-keyboard
-/// controls, unless `AMERICASM_MAP_SPACE` (`over`) says `0` or `1`.
-pub fn space_for_destination(over: Option<&str>, mnk: bool) -> bool {
-    match over.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => mnk,
-    }
+/// What a click did to the blips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DestChange {
+    /// A blip came, or moved, to a world position: the destination.
+    Set { handle: u32, pos: [f32; 3] },
+    /// A blip went away, or to the origin: the destination taken away.
+    Cleared { handle: u32 },
 }
 
-/// How long after a click the tick looks for the destination blip (ms).
-const PROBE_MS: u64 = 3_000;
+/// The first destination change between `before` and `now`.
+pub fn dest_change(before: &HashMap<u32, [f32; 3]>, now: &[(u32, [f32; 3])]) -> Option<DestChange> {
+    let at_origin = |p: &[f32; 3]| p.iter().all(|v| v.abs() < 0.01);
+    if let Some(&(handle, pos)) = changed_blips(before, now)
+        .iter()
+        .find(|(_, p)| !at_origin(p))
+    {
+        return Some(DestChange::Set { handle, pos });
+    }
+    for (&handle, p) in before {
+        if at_origin(p) {
+            continue;
+        }
+        match now.iter().find(|(h, _)| *h == handle) {
+            None => return Some(DestChange::Cleared { handle }),
+            Some((_, q)) if at_origin(q) => return Some(DestChange::Cleared { handle }),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What the tick does next for a click.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeStep {
+    Wait,
+    /// A brought nothing in time: tap Space.
+    TapSpace,
+    /// Settled: what changed (by Space when it was tapped), or nothing within [`PROBE_MS`].
+    Done {
+        change: Option<DestChange>,
+        by_space: bool,
+    },
+}
 
 /// After a map click: the blips before it, to find the destination blip it makes.
-struct ClickProbe {
-    at_ms: u64,
-    before: HashMap<u32, [f32; 3]>,
+#[derive(Debug)]
+pub struct ClickProbe {
+    pub at_ms: u64,
+    pub before: HashMap<u32, [f32; 3]>,
+    pub mode: DestMode,
+    pub space_at: Option<u64>,
+}
+
+impl ClickProbe {
+    /// One tick at `now`: `a_at` / `space_at` when A / Space was pressed for this click, `blips`
+    /// the live blips.
+    pub fn step(
+        &mut self,
+        now: u64,
+        a_at: Option<u64>,
+        space_at: Option<u64>,
+        blips: &[(u32, [f32; 3])],
+    ) -> ProbeStep {
+        if space_at.is_some() {
+            self.space_at = self.space_at.or(space_at);
+        }
+        let by_space = self.space_at.is_some();
+        if (a_at.is_some() || by_space)
+            && let Some(change) = dest_change(&self.before, blips)
+        {
+            return ProbeStep::Done {
+                change: Some(change),
+                by_space,
+            };
+        }
+        if self.mode == DestMode::Auto
+            && !by_space
+            && let Some(a) = a_at
+            && now.saturating_sub(a) >= SPACE_AFTER_MS
+        {
+            self.space_at = Some(now);
+            return ProbeStep::TapSpace;
+        }
+        if now.saturating_sub(self.at_ms) >= PROBE_MS {
+            return ProbeStep::Done {
+                change: None,
+                by_space,
+            };
+        }
+        ProbeStep::Wait
+    }
 }
 
 static PROBE: Mutex<Option<ClickProbe>> = Mutex::new(None);
@@ -244,6 +369,8 @@ struct MouseState {
     test: Option<(Script, Option<Instant>)>,
     events: Vec<Event>,
     map_was_open: bool,
+    /// The current click's A is not pressed (see [`Event::Waypoint`] handling).
+    suppress_a: bool,
 }
 
 static MOUSE: Mutex<Option<MouseState>> = Mutex::new(None);
@@ -314,14 +441,18 @@ pub fn install(base: usize, site_rva: usize) -> Result<(), String> {
     let controls = std::env::var("LARP_CONTROLS").ok();
     let mnk_env = std::env::var("LARP_MNK").ok();
     let mnk = larp_mnk(controls.as_deref(), mnk_env.as_deref());
-    let space = space_for_destination(std::env::var("AMERICASM_MAP_SPACE").ok().as_deref(), mnk);
-    SPACE_FOR_DESTINATION.store(space, Ordering::Relaxed);
+    let mode = DestMode::from_env(std::env::var("AMERICASM_MAP_SPACE").ok().as_deref());
+    DEST_MODE.store(mode as u8, Ordering::Relaxed);
     note(format!(
         "larp controls: mouse_and_keyboard={mnk} (LARP_CONTROLS={} LARP_MNK={}); map destination \
          by {}",
         controls.as_deref().unwrap_or("unset"),
         mnk_env.as_deref().unwrap_or("unset"),
-        if space { "Space and pad A" } else { "pad A" }
+        match mode {
+            DestMode::Auto => "A, then Space if A set nothing within 350 ms",
+            DestMode::SpaceOnly => "Space only (AMERICASM_MAP_SPACE=1)",
+            DestMode::PadOnly => "A only (AMERICASM_MAP_SPACE=0)",
+        }
     ));
     let code = build_thunk(
         pad_get_state as PadGetStateFn as usize,
@@ -463,7 +594,7 @@ fn map_step(
         note(format!("map {}", if open { "open" } else { "shut" }));
     }
     let mut events = std::mem::take(&mut m.events);
-    let out = m
+    let mut out = m
         .map
         .step(open, sample, dt, (aspect / 2.0, 0.5), &mut events);
     for e in events.drain(..) {
@@ -471,6 +602,8 @@ fn map_step(
             Event::DragStart => format!("drag from {:.3} {:.3}", sample.x, sample.y),
             Event::DragEnd => format!("drag ended at {:.3} {:.3}", sample.x, sample.y),
             Event::Click(x, y) => {
+                m.suppress_a = false;
+                CLICK_VERDICT.store(VERDICT_PENDING, Ordering::Release);
                 CLICKED.store(true, Ordering::Release);
                 if m.map.slides() {
                     format!("click at {x:.3} {y:.3}: moving it under the reticle")
@@ -479,13 +612,19 @@ fn map_step(
                 }
             }
             Event::Waypoint => {
-                CLICK_A_AT.store(now_ms(), Ordering::Release);
-                if SPACE_FOR_DESTINATION.load(Ordering::Relaxed) {
-                    // larp's mouse-and-keyboard controls ignore the pad's A on the map: its
-                    // "Set Destination" is Space, read from the keyboard.
+                let now = now_ms();
+                if CLICK_VERDICT.load(Ordering::Acquire) == VERDICT_SKIP {
+                    // Pressing again would take the destination away.
+                    m.suppress_a = true;
+                    "set destination: the reticle is on the current destination, nothing pressed"
+                        .into()
+                } else if dest_mode() == DestMode::SpaceOnly {
+                    m.suppress_a = true;
+                    CLICK_SPACE_AT.store(now, Ordering::Release);
                     crate::sprint_assist::tap_space_for(DEST_SPACE_MS);
-                    "set destination: A pressed, Space tapped".into()
+                    "set destination: Space tapped (AMERICASM_MAP_SPACE=1)".into()
                 } else {
+                    CLICK_A_AT.store(now, Ordering::Release);
                     "set destination: A pressed".into()
                 }
             }
@@ -494,6 +633,9 @@ fn map_step(
         });
     }
     m.events = events;
+    if m.suppress_a {
+        out.accept = false;
+    }
     merge_map_out(state, &out);
 }
 
@@ -518,6 +660,7 @@ fn mouse_init() -> MouseState {
         test,
         events: Vec::new(),
         map_was_open: false,
+        suppress_a: false,
     }
 }
 
@@ -681,51 +824,92 @@ pub fn sync_from_tick(base: usize, blip_pool_global: usize) {
 fn probe_click(base: usize, blip_pool_global: usize) {
     let Ok(mut probe) = PROBE.lock() else { return };
     let now = now_ms();
+    let log = |s: String| crate::diag_log::log("pad_mouse", &s);
     if CLICKED.swap(false, Ordering::AcqRel) {
         let hovered = crate::pause_ui::map_hovered_blip_handle(base);
-        let before: HashMap<u32, [f32; 3]> = live_blips(blip_pool_global).into_iter().collect();
-        crate::diag_log::log(
-            "pad_mouse",
-            &format!(
-                "click: reticle on blip {} ({} blips before)",
-                hovered.map_or("none".to_owned(), |h| format!("{h:#x}")),
-                before.len()
-            ),
+        let blips = live_blips(blip_pool_global);
+        let before: HashMap<u32, [f32; 3]> = blips.iter().map(|&(h, p, _)| (h, p)).collect();
+        let dest = DEST_HANDLE.load(Ordering::Acquire);
+        let on_dest = dest != 0
+            && hovered == Some(dest)
+            && before
+                .get(&dest)
+                .is_some_and(|p| p.iter().any(|v| v.abs() >= 0.01));
+        CLICK_VERDICT.store(
+            if on_dest { VERDICT_SKIP } else { VERDICT_PRESS },
+            Ordering::Release,
         );
-        *probe = Some(ClickProbe { at_ms: now, before });
+        log(format!(
+            "click: reticle on blip {} ({} blips before{})",
+            hovered.map_or("none".to_owned(), |h| format!("{h:#x}")),
+            before.len(),
+            if on_dest {
+                "; it is the current destination: no press"
+            } else {
+                ""
+            }
+        ));
+        *probe = (!on_dest).then_some(ClickProbe {
+            at_ms: now,
+            before,
+            mode: dest_mode(),
+            space_at: None,
+        });
         return;
     }
-    let Some(p) = probe.as_ref() else { return };
-    let a_at = CLICK_A_AT.load(Ordering::Acquire);
-    if a_at >= p.at_ms {
-        let changed = changed_blips(&p.before, &live_blips(blip_pool_global));
-        if !changed.is_empty() {
-            for (h, [x, y, z]) in changed.iter().take(4) {
-                crate::diag_log::log(
-                    "pad_mouse",
-                    &format!(
-                        "destination: blip {h:#x} at world {x:.1} {y:.1} {z:.1} ({} ms after A)",
-                        now.saturating_sub(a_at)
-                    ),
-                );
-            }
-            *probe = None;
-            return;
+    let Some(p) = probe.as_mut() else { return };
+    let since = |t: u64| (t >= p.at_ms).then_some(t);
+    let a_at = since(CLICK_A_AT.load(Ordering::Acquire));
+    let space_at = since(CLICK_SPACE_AT.load(Ordering::Acquire));
+    let blips = live_blips(blip_pool_global);
+    let now_blips: Vec<(u32, [f32; 3])> = blips.iter().map(|&(h, p, _)| (h, p)).collect();
+    match p.step(now, a_at, space_at, &now_blips) {
+        ProbeStep::Wait => {}
+        ProbeStep::TapSpace => {
+            crate::sprint_assist::tap_space_for(DEST_SPACE_MS);
+            log(format!(
+                "destination: A set nothing within {SPACE_AFTER_MS} ms, Space tapped"
+            ));
         }
-    }
-    if now.saturating_sub(p.at_ms) >= PROBE_MS {
-        crate::diag_log::log(
-            "pad_mouse",
-            &format!(
-                "destination: no blip came or moved within {PROBE_MS} ms of the click (A {})",
-                if a_at >= p.at_ms {
-                    "pressed"
-                } else {
-                    "not pressed"
+        ProbeStep::Done { change, by_space } => {
+            let by = if by_space { "Space" } else { "A" };
+            let pressed = p.space_at.or(a_at).unwrap_or(p.at_ms);
+            let after = now.saturating_sub(pressed);
+            let hash = |h: u32| blips.iter().find(|b| b.0 == h).map_or(0, |b| b.2);
+            log(match change {
+                Some(DestChange::Set {
+                    handle,
+                    pos: [x, y, z],
+                }) => {
+                    DEST_HANDLE.store(handle, Ordering::Release);
+                    format!(
+                        "destination set by {by}: blip {handle:#x} (name hash {:#010x}) at world \
+                         {x:.1} {y:.1} {z:.1} ({after} ms after the press)",
+                        hash(handle)
+                    )
                 }
-            ),
-        );
-        *probe = None;
+                Some(DestChange::Cleared { handle }) => {
+                    let _ = DEST_HANDLE.compare_exchange(
+                        handle,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    format!("destination cleared by {by}: blip {handle:#x} ({after} ms after)")
+                }
+                None => format!(
+                    "destination: no blip came or moved within {PROBE_MS} ms of the click (A {}, \
+                     Space {})",
+                    if a_at.is_some() {
+                        "pressed"
+                    } else {
+                        "not pressed"
+                    },
+                    if by_space { "tapped" } else { "not tapped" }
+                ),
+            });
+            *probe = None;
+        }
     }
 }
 
@@ -747,14 +931,16 @@ pub fn changed_blips(
 
 /// Blip slot layout (build b99f876b; the same reads as the story-blip sweep): pool pointer at the
 /// global (low 4 bits tagged), storage +0, stride +8, capacity +0xc, slot flags +0x28, allocated
-/// mask +0x30; in a blip, world position +0xd0, handle +0x140, pending delete +0x14a.
+/// mask +0x30; in a blip, name hash +0x88, world position +0xd0, handle +0x140, pending delete
+/// +0x14a.
 const BLIP_STRIDE: usize = 0x150;
 const BLIP_POS_OFF: usize = 0xd0;
 const BLIP_HANDLE_OFF: usize = 0x140;
 const BLIP_PENDING_DELETE_OFF: usize = 0x14a;
+const BLIP_NAME_HASH_OFF: usize = 0x88;
 
-/// Every live blip: handle and world position.
-fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3])> {
+/// Every live blip: handle, world position and name hash (+0x88, the blip's kind).
+fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3], u32)> {
     use crate::discovery::is_readable_range;
     let rd64 = |a: usize| {
         // SAFETY: each caller checks the range first.
@@ -799,7 +985,7 @@ fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3])> {
             continue;
         }
         let pos = [0, 4, 8].map(|o| f32::from_bits(rd32(b + BLIP_POS_OFF + o)));
-        out.push((rd32(b + BLIP_HANDLE_OFF), pos));
+        out.push((rd32(b + BLIP_HANDLE_OFF), pos, rd32(b + BLIP_NAME_HASH_OFF)));
     }
     out
 }
@@ -818,12 +1004,100 @@ mod tests {
     }
 
     #[test]
-    fn space_follows_the_mode_unless_forced() {
-        assert!(space_for_destination(None, true));
-        assert!(!space_for_destination(None, false));
-        assert!(space_for_destination(Some("1"), false));
-        assert!(!space_for_destination(Some("0"), true));
-        assert!(space_for_destination(Some("x"), true));
+    fn the_space_override_picks_the_mode() {
+        assert_eq!(DestMode::from_env(None), DestMode::Auto);
+        assert_eq!(DestMode::from_env(Some("1")), DestMode::SpaceOnly);
+        assert_eq!(DestMode::from_env(Some(" 0")), DestMode::PadOnly);
+        assert_eq!(DestMode::from_env(Some("x")), DestMode::Auto);
+    }
+
+    const WP: u32 = 0x502;
+    const SPOT: [f32; 3] = [-5166.5, 3651.7, 55.8];
+
+    fn probe(mode: DestMode, before: &[(u32, [f32; 3])]) -> ClickProbe {
+        ClickProbe {
+            at_ms: 1_000,
+            before: before.iter().copied().collect(),
+            mode,
+            space_at: None,
+        }
+    }
+
+    #[test]
+    fn a_that_sets_the_destination_gets_no_space() {
+        let mut p = probe(DestMode::Auto, &[(WP, [0.0; 3]), (7, [1.0, 2.0, 3.0])]);
+        let still = [(WP, [0.0; 3]), (7, [1.0, 2.0, 3.0])];
+        assert_eq!(p.step(1_100, None, None, &still), ProbeStep::Wait);
+        assert_eq!(p.step(1_200, Some(1_150), None, &still), ProbeStep::Wait);
+        let set = [(WP, SPOT), (7, [1.0, 2.0, 3.0])];
+        assert_eq!(
+            p.step(1_240, Some(1_150), None, &set),
+            ProbeStep::Done {
+                change: Some(DestChange::Set {
+                    handle: WP,
+                    pos: SPOT
+                }),
+                by_space: false
+            }
+        );
+    }
+
+    #[test]
+    fn space_follows_only_when_a_set_nothing() {
+        let mut p = probe(DestMode::Auto, &[(WP, [0.0; 3])]);
+        let still = [(WP, [0.0; 3])];
+        assert_eq!(p.step(1_300, Some(1_150), None, &still), ProbeStep::Wait);
+        assert_eq!(
+            p.step(1_150 + SPACE_AFTER_MS, Some(1_150), None, &still),
+            ProbeStep::TapSpace
+        );
+        // Only once.
+        assert_eq!(p.step(1_600, Some(1_150), None, &still), ProbeStep::Wait);
+        assert_eq!(
+            p.step(1_700, Some(1_150), None, &[(WP, SPOT)]),
+            ProbeStep::Done {
+                change: Some(DestChange::Set {
+                    handle: WP,
+                    pos: SPOT
+                }),
+                by_space: true
+            }
+        );
+    }
+
+    #[test]
+    fn forced_modes_never_add_the_other_press() {
+        for mode in [DestMode::PadOnly, DestMode::SpaceOnly] {
+            let mut p = probe(mode, &[]);
+            let (a, s) = match mode {
+                DestMode::PadOnly => (Some(1_150), None),
+                _ => (None, Some(1_150)),
+            };
+            for t in (1_200..1_000 + PROBE_MS).step_by(50) {
+                assert_eq!(p.step(t, a, s, &[]), ProbeStep::Wait, "{mode:?} at {t}");
+            }
+            assert_eq!(
+                p.step(1_000 + PROBE_MS, a, s, &[]),
+                ProbeStep::Done {
+                    change: None,
+                    by_space: mode == DestMode::SpaceOnly
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_destination_going_to_the_origin_or_away_is_cleared() {
+        let before: HashMap<u32, [f32; 3]> = [(WP, SPOT)].into_iter().collect();
+        assert_eq!(
+            dest_change(&before, &[(WP, [0.0; 3])]),
+            Some(DestChange::Cleared { handle: WP })
+        );
+        assert_eq!(
+            dest_change(&before, &[]),
+            Some(DestChange::Cleared { handle: WP })
+        );
+        assert_eq!(dest_change(&before, &[(WP, SPOT)]), None);
     }
 
     #[test]
