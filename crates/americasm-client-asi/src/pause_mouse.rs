@@ -28,6 +28,18 @@ const ROW_H: f32 = 96.0;
 
 /// Entries the menu shows by default (`AMERICASM_PAUSE_MOUSE_ROWS` changes it).
 pub const DEFAULT_ROWS: usize = 6;
+/// Entries the trimmed menu shows (Map, Settings; see [`crate::pause_trim`]).
+pub const TRIMMED_ROWS: usize = 2;
+
+/// The entries the menu shows: the count set by `AMERICASM_PAUSE_MOUSE_ROWS` (`set`, 0 when
+/// none), else 2 while the menu is trimmed, else [`DEFAULT_ROWS`].
+pub fn menu_rows(set: usize, trimmed: bool) -> usize {
+    match set {
+        0 if trimmed => TRIMMED_ROWS,
+        0 => DEFAULT_ROWS,
+        n => n,
+    }
+}
 
 /// A pad button the player held counts as pressed again only after this long unseen (ms). One
 /// frame can read several devices (larp's keyboard pad, a real pad), so a held button is seen
@@ -240,6 +252,52 @@ mod tests {
         let (lx, _) = to_layout(240.0, 0.0, 2400.0, 1080.0).unwrap();
         assert_eq!(lx, 0.0);
         assert_eq!(to_layout(1.0, 1.0, 0.0, 1080.0), None);
+    }
+
+    #[test]
+    fn the_trimmed_menu_has_two_rows_unless_set() {
+        assert_eq!(menu_rows(0, false), DEFAULT_ROWS);
+        assert_eq!(menu_rows(0, true), 2);
+        assert_eq!(menu_rows(4, true), 4);
+        assert_eq!(menu_rows(3, false), 3);
+    }
+
+    #[test]
+    fn two_rows_wrap_round() {
+        let mut m = PauseMouse::default();
+        m.step(true, true, 2, BTN_DOWN, 0, None, true);
+        assert_eq!(m.selected(), 1);
+        m.step(true, true, 2, BTN_DOWN, 100, None, true);
+        assert_eq!(m.selected(), 0);
+        m.step(true, true, 2, BTN_UP, 200, None, true);
+        assert_eq!(m.selected(), 1);
+        // The pointer below Settings is on no entry.
+        let a = m.step(
+            true,
+            true,
+            2,
+            0,
+            300,
+            at(200.0, row_y(2), false, false),
+            true,
+        );
+        assert_eq!(a, None);
+        let a = m.step(
+            true,
+            true,
+            2,
+            0,
+            316,
+            at(200.0, row_y(0), true, false),
+            true,
+        );
+        assert_eq!(
+            a,
+            Some(Act::Pick {
+                row: 0,
+                taps: vec![BTN_UP, BTN_A]
+            })
+        );
     }
 
     #[test]

@@ -2395,6 +2395,26 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             }
         }
 
+        // The pause menu trimmed to Map and Settings, without the Photo Studio prompt: MP only,
+        // and only with every pattern resolved. `AMERICASM_PAUSE_TRIM=0` keeps the full menu.
+        if rt.enabled {
+            let off = std::env::var("AMERICASM_PAUSE_TRIM").as_deref() == Ok("0");
+            match title.pause_trim {
+                _ if off => crate::diag_log::log("pause_trim", "off (AMERICASM_PAUSE_TRIM=0)"),
+                None => crate::diag_log::log("pause_trim", "off (patterns not resolved)"),
+                Some(ref r) => {
+                    // SAFETY: `title.base` is the running title the patterns were uniquely
+                    // resolved in; no pause menu has been built yet.
+                    match unsafe { crate::pause_trim::install(title.base, r) } {
+                        Ok(n) => {
+                            crate::diag_log::log("pause_trim", &format!("installed slots={n}"))
+                        }
+                        Err(e) => crate::diag_log::log("pause_trim", &format!("failed: {e}")),
+                    }
+                }
+            }
+        }
+
         // Install AOB-resolved SP Story Purge & SP currency wallet hide hooks.
         let story_purge_hooks = unsafe {
             StoryPurgeHooks::install(
@@ -4551,6 +4571,10 @@ fn run_script_tick_inner(paused: bool) {
 
     // Which pause screens are up, for the mouse on the pause map and menu.
     crate::pad_input::sync_from_tick(title.base, title.base + title.resolved.g_blip_pool);
+    // What the trimmed pause menu hid, once per menu build.
+    if crate::pause_trim::active() {
+        crate::pause_trim::tick(crate::pause_ui::pause_menu_visible(title.base));
+    }
 
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
@@ -8870,6 +8894,7 @@ mod tests {
             stability_hooks: crate::discovery::ResolvedStabilityHooks::default(),
             stream_content: crate::discovery::ResolvedStreamContent::default(),
             settings_tabs: None,
+            pause_trim: None,
         };
 
         assert!(
