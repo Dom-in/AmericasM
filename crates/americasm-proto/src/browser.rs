@@ -885,32 +885,60 @@ fn is_globally_routable_ip(ip: IpAddr) -> bool {
     match canon {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
+            let is_this_network = octets[0] == 0;
             let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
             let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
-            !(v4.is_unspecified()
+            let is_reserved = octets[0] >= 240;
+            !(is_this_network
+                || v4.is_unspecified()
                 || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || is_cgnat
-                || is_benchmark)
+                || is_ietf_protocol
+                || is_benchmark
+                || is_reserved)
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
+            let is_ipv4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_ipv4_translated = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0xffff
+                && segs[5] == 0;
+            let is_6to4 = segs[0] == 0x2002;
             let is_ula = (segs[0] & 0xfe00) == 0xfc00;
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
             let is_nat64 = (segs[0] == 0x0064 && segs[1] == 0xff9b)
                 && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
                     || segs[2] == 0x0001);
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
             let is_teredo_or_ietf = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0;
+            let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
             !(v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
+                || is_ipv4_compat
+                || is_ipv4_translated
+                || is_6to4
                 || is_ula
                 || is_link_local
+                || is_site_local
                 || is_nat64
-                || is_teredo_or_ietf)
+                || is_discard
+                || is_teredo_or_ietf
+                || is_documentation)
         }
     }
 }

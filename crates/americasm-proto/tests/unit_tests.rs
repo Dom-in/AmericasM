@@ -2635,14 +2635,38 @@ fn signed_heartbeat_optional_metadata_backwards_compat_and_sanitization() {
         "javascript:alert(1)",
         "http://cdn.example.com/icon.png",
         "https://127.0.0.1/icon.png",
+        "https://0.0.0.1/icon.png",
+        "https://192.0.0.1/icon.png",
+        "https://198.18.0.1/icon.png",
+        "https://240.0.0.1/icon.png",
         "https://localhost/icon.png",
         "https://169.254.169.254/latest",
+        "https://[::127.0.0.1]/icon.png",
+        "https://[::169.254.169.254]/icon.png",
         "https://[::ffff:127.0.0.1]/icon.png",
+        "https://[::ffff:0:127.0.0.1]/icon.png",
+        "https://[2002:7f00:1::]/icon.png",
+        "https://[fec0::1]/icon.png",
+        "https://[100::1]/icon.png",
+        "https://[64:ff9b::127.0.0.1]/icon.png",
+        "https://[64:ff9b:1::1]/icon.png",
+        "https://[2001:db8::1]/icon.png",
         "https://2130706433/icon.png",
         "https://0x7f000001/icon.png",
     ] {
-        assert_eq!(sanitize_https_public_url(bad, MAX_SERVER_IMAGE_URL_LEN), None);
+        assert_eq!(
+            sanitize_https_public_url(bad, MAX_SERVER_IMAGE_URL_LEN),
+            None,
+            "unsafe URL must be rejected: {bad}"
+        );
     }
+    assert_eq!(
+        sanitize_https_public_url(
+            "https://[2606:4700:4700::1111]/icon.png",
+            MAX_SERVER_IMAGE_URL_LEN
+        ),
+        Some("https://[2606:4700:4700::1111]/icon.png".to_owned())
+    );
     assert_eq!(
         sanitize_https_public_url(
             &format!("https://example.com/{}", "a".repeat(MAX_SERVER_WEBSITE_URL_LEN)),
