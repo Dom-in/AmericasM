@@ -8514,6 +8514,18 @@ impl Server {
         );
 
         let mut extra_msgs: Vec<ReliableMsg> = Vec::with_capacity(overflow_peers.len() + 16);
+        // Sequence unversioned snapshots before a join callback can send a newer
+        // clock or appearance, even when the remaining baseline spans many ticks.
+        extra_msgs.push(ReliableMsg::WorldEnvState(self.world_state.env().clone()));
+        if let Some(app) = &persisted_char {
+            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
+                accepted: true,
+                locked: true,
+                appearance: Some(app.clone()),
+                reason: "loaded persisted character".to_owned(),
+            }));
+        }
+
         for peer in overflow_peers {
             extra_msgs.push(ReliableMsg::PlayerJoin { player: peer });
         }
@@ -8571,18 +8583,8 @@ impl Server {
                 extra_msgs.push(msg);
             }
         }
-        extra_msgs.push(ReliableMsg::WorldEnvState(self.world_state.env().clone()));
         for door in self.world_state.doors_in_bucket(initial_bucket) {
             extra_msgs.push(ReliableMsg::DoorState(door));
-        }
-
-        if let Some(app) = &persisted_char {
-            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
-                accepted: true,
-                locked: true,
-                appearance: Some(app.clone()),
-                reason: "loaded persisted character".to_owned(),
-            }));
         }
 
         // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
@@ -12772,6 +12774,20 @@ impl Server {
             for _ in 0..JOIN_DRAIN_PER_TICK {
                 let Some(msg) = c.pending_join_msgs.pop_front() else {
                     break;
+                };
+                // A move or script may have changed the door since the initial
+                // snapshot. A move already reset doors absent in the new bucket.
+                let msg = match msg {
+                    ReliableMsg::DoorState(old) => {
+                        let Some(door) = self
+                            .world_state
+                            .door_in_bucket(c.routing_bucket, old.door_hash)
+                        else {
+                            continue;
+                        };
+                        ReliableMsg::DoorState(door.clone())
+                    }
+                    msg => msg,
                 };
                 to_send.push((c.player_id, msg));
             }
@@ -18665,6 +18681,171 @@ mod tests {
             // Public player bags still reach everyone, live and on join.
             assert!(other.get_state_bag(target, "job:title").is_some());
         }
+    }
+
+    fn join_tail(server: &Server, pid: PlayerId) -> &VecDeque<ReliableMsg> {
+        &server.clients.get(&pid).unwrap().pending_join_msgs
+    }
+
+    #[test]
+    fn reconnect_join_tail_cannot_restore_an_older_frozen_clock() {
+        let mut server = review_server();
+        for i in 0..256 {
+            server.state_bags.apply_authoritative(
+                BagTarget::Global,
+                format!("join:{i}"),
+                BagValue::Bytes(vec![0; 512]),
+                true,
+            );
+        }
+        let (pid, mut client) = review_connect(&mut server);
+        assert!(!join_tail(&server, pid).is_empty());
+        let current = server.set_world_env(WorldEnvState {
+            hour: 3,
+            minute: 17,
+            freeze_clock: true,
+            ..Default::default()
+        });
+        servernet_pump(&mut server, &mut [&mut client]);
+        assert!(join_tail(&server, pid).is_empty());
+        assert_eq!(client.world_env(), &current);
+    }
+
+    #[test]
+    fn reconnect_join_tail_cannot_restore_an_older_character() {
+        use americasm_proto::{CharacterAppearance, CharacterCreateRequest, WorldSyncEvent};
+        use americasm_scripting::AppearancePatch;
+
+        let mut server = review_server();
+        let (first, mut client) = review_connect(&mut server);
+        let identity = server.client_identity(first).unwrap().clone();
+        let request = CharacterCreateRequest {
+            appearance: CharacterAppearance {
+                first_name: "Alex".to_owned(),
+                last_name: "Rivera".to_owned(),
+                ped_model: 0x1234_5678,
+                hair_style: 1,
+                ..Default::default()
+            },
+        };
+        let saved = server
+            .character_store
+            .create_character(identity.as_str(), &request);
+        assert!(saved.accepted, "{}", saved.reason);
+        client.disconnect("rejoin");
+        servernet_pump(&mut server, &mut []);
+        assert!(server.clients.get(&first).is_none());
+
+        // Keep the join tail open past Welcome and the first drain ticks.
+        for door_hash in 1..=120 {
+            server.world_state.set_door(DoorState {
+                door_hash,
+                locked: true,
+                open_ratio: 0.0,
+            });
+        }
+        client
+            .connect(&server.local_addr().to_string(), "Tester", 1)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.local_player_id().is_none() && Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let pid = client.local_player_id().unwrap();
+        assert_eq!(server.client_identity(pid), Some(&identity));
+        assert!(!join_tail(&server, pid).is_empty());
+        server.apply_script_appearance(
+            pid,
+            &AppearancePatch {
+                hair_style: Some(7),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        servernet_pump(&mut server, &mut [&mut client]);
+
+        assert!(join_tail(&server, pid).is_empty());
+        let expected = &server
+            .character_store
+            .get(identity.as_str())
+            .unwrap()
+            .appearance;
+        assert_eq!(expected.hair_style, 7);
+        assert_eq!(client.character(), Some(expected));
+        let last = client
+            .drain_world_events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                WorldSyncEvent::CharacterResult(result) if result.accepted => result.appearance,
+                _ => None,
+            });
+        assert_eq!(last.as_ref(), Some(expected));
+    }
+
+    #[test]
+    fn reconnect_join_tail_cannot_restore_an_old_instance_door() {
+        let mut server = review_server();
+        let open = |door_hash| DoorState {
+            door_hash,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        let locked = |door_hash| DoorState {
+            door_hash,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        for hash in 1..=144 {
+            server.world_state.set_door(open(hash));
+        }
+        // Door 145 has no destination state and must revert to its default.
+        assert_eq!(
+            server
+                .world_state
+                .validate_and_set_door(open(145), None, true, 0),
+            Ok(Some(open(145)))
+        );
+        assert_eq!(
+            server
+                .world_state
+                .validate_and_set_door(locked(144), None, true, 7),
+            Ok(Some(locked(144)))
+        );
+        let (pid, mut client) = review_connect(&mut server);
+        assert!(
+            join_tail(&server, pid)
+                .iter()
+                .any(|m| matches!(m, ReliableMsg::DoorState(d) if d.door_hash == 145))
+        );
+        assert!(server.set_player_routing_bucket(pid, 7));
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetDoorState {
+                door_hash: 143,
+                locked: true,
+                open_ratio: 0.0,
+            }],
+            Instant::now(),
+        );
+        servernet_pump(&mut server, &mut [&mut client]);
+        assert!(join_tail(&server, pid).is_empty());
+        let seen = |hash| client.doors().get(&hash).cloned();
+        assert_eq!(
+            seen(142),
+            Some(open(142)),
+            "unchanged global still needs its baseline"
+        );
+        assert_eq!(
+            seen(145),
+            Some(DoorState {
+                open_ratio: 0.0,
+                ..open(145)
+            })
+        );
+        assert_eq!(seen(144), Some(locked(144)), "destination override");
+        assert_eq!(seen(143), Some(locked(143)), "newer global script change");
     }
 
     #[test]
