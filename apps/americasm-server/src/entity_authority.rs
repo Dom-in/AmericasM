@@ -10,8 +10,17 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use americasm_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState, vehicle_flags};
 pub use americasm_scripting::EntityOrphanMode;
+use americasm_scripting::RoutingBucketOp;
 
 use crate::interest::DEFAULT_ROUTING_BUCKET;
+
+/// One script dispatch can move an entire car and its riders in either order.
+#[derive(Default)]
+pub(crate) struct BucketChanges {
+    pub players: BTreeMap<PlayerId, u32>,
+    pub entities: BTreeMap<NetEntityId, u32>,
+    pub detached: Vec<(PlayerId, NetEntityId)>,
+}
 
 /// Distance threshold (meters) beyond which vehicle ownership migrates to a closer peer.
 pub const OWNERSHIP_MIGRATION_DISTANCE_M: f32 = 200.0;
@@ -1116,6 +1125,46 @@ impl EntityAuthority {
 
     /// Assigns `net_id` to `bucket`. Returns `true` if `net_id` is a tracked vehicle or world prop.
     pub fn set_entity_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
+        self.apply_bucket_moves([RoutingBucketOp::Entity(net_id, bucket)])
+            .entities
+            .contains_key(&net_id)
+    }
+
+    /// Final destinations decide seat continuity. Preserve a whole vehicle
+    /// transfer even when the script queues the player move first.
+    pub(crate) fn apply_bucket_moves(
+        &mut self,
+        ops: impl IntoIterator<Item = RoutingBucketOp>,
+    ) -> BucketChanges {
+        let mut moves = BucketChanges::default();
+        for op in ops {
+            match op {
+                RoutingBucketOp::Player(pid, bucket) => {
+                    moves.players.insert(pid, bucket);
+                }
+                RoutingBucketOp::Entity(id, bucket) => {
+                    moves.entities.insert(id, bucket);
+                }
+            }
+        }
+        for (&pid, &(car, _)) in &self.player_seat {
+            let from = self.bucket_of(car);
+            let player_to = moves.players.get(&pid).copied().unwrap_or(from);
+            let car_to = moves.entities.get(&car).copied().unwrap_or(from);
+            if player_to != car_to {
+                moves.detached.push((pid, car));
+            }
+        }
+        for &(pid, _) in &moves.detached {
+            self.release_player_seat(pid);
+        }
+        moves
+            .entities
+            .retain(|&id, bucket| self.move_entity_bucket(id, *bucket));
+        moves
+    }
+
+    fn move_entity_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
         let is_veh = self.find_idx(net_id).is_ok();
         let is_prop = if let Some(prop) = self.props.get_mut(&net_id) {
             prop.routing_bucket = bucket;
@@ -2410,6 +2459,90 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn vehicle_bucket_change_cannot_carry_players_left_in_the_old_world() {
+        let mut auth = EntityAuthority::new();
+        let mut next = 1;
+        let pos = [10., 20., 30.];
+        let car = auth
+            .spawn_server_vehicle(NetEntityId(10), 123, pos, 0., 4, 0, &mut next)
+            .unwrap();
+        let driver = PlayerId(1);
+        let passenger = PlayerId(2);
+        auth.try_reserve_seat_checked(driver, 4, pos, car, 0)
+            .unwrap();
+        auth.try_reserve_seat_checked(passenger, 4, pos, car, 1)
+            .unwrap();
+        assert!(auth.set_entity_bucket(car, 4));
+        assert_eq!(auth.player_seat(driver), Some((car, 0)));
+        assert!(auth.set_entity_bucket(car, 7));
+        assert!(auth.vehicle(car).unwrap().seat_occupants.is_empty());
+        for (seat, pid) in [(0, driver), (1, passenger)] {
+            assert_eq!(auth.player_seat(pid), None);
+            assert_eq!(auth.seat_occupant(car, seat), None);
+            assert!(
+                auth.try_reserve_seat_checked(pid, 4, pos, car, seat)
+                    .is_err()
+            );
+            auth.try_reserve_seat_checked(PlayerId(pid.raw() + 2), 7, pos, car, seat)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn bucket_batch_preserves_only_riders_moving_with_the_car_in_either_order() {
+        for car_first in [true, false] {
+            let mut auth = EntityAuthority::new();
+            let mut next = 1;
+            let pos = [10., 20., 30.];
+            let driver = PlayerId(1);
+            let passenger = PlayerId(2);
+            let car = auth
+                .ensure_driver_vehicle(driver, 4, 123, pos, 0., &mut next)
+                .unwrap();
+            auth.try_reserve_seat_checked(passenger, 4, pos, car, 1)
+                .unwrap();
+            let epoch = auth.owner_epoch(car);
+            let mut ops = [
+                RoutingBucketOp::Entity(car, 7),
+                RoutingBucketOp::Player(driver, 7),
+                RoutingBucketOp::Player(passenger, 7),
+            ];
+            if !car_first {
+                ops.reverse();
+            }
+            assert!(auth.apply_bucket_moves(ops).detached.is_empty());
+            assert_eq!(auth.bucket_of(car), 7);
+            assert_eq!(
+                auth.vehicle(car).unwrap().seat_occupants,
+                [(0, driver), (1, passenger)]
+            );
+            assert_eq!(auth.owner_epoch(car), epoch);
+
+            // Last write wins for a rider who ends in a different world.
+            let moves = auth.apply_bucket_moves([
+                RoutingBucketOp::Player(passenger, 9),
+                RoutingBucketOp::Entity(car, 9),
+                RoutingBucketOp::Player(driver, 9),
+                RoutingBucketOp::Player(passenger, 0),
+            ]);
+            assert_eq!(moves.detached, [(passenger, car)]);
+            assert_eq!(auth.player_seat(passenger), None);
+            assert_eq!(auth.seat_occupant(car, 1), None);
+            assert_eq!(auth.player_seat(driver), Some((car, 0)));
+            assert_eq!(auth.vehicle(car).unwrap().seat_occupants, [(0, driver)]);
+
+            let moves = auth.apply_bucket_moves([RoutingBucketOp::Player(driver, 0)]);
+            assert_eq!(moves.detached, [(driver, car)]);
+            assert!(auth.vehicle(car).unwrap().seat_occupants.is_empty());
+            assert_eq!(auth.player_seat(driver), None);
+            assert_eq!(auth.seat_occupant(car, 0), None);
+            auth.try_reserve_seat_checked(PlayerId(3), 9, pos, car, 0)
+                .unwrap();
+            assert_eq!(auth.owner_of(car), Some(PlayerId(3)));
+        }
     }
 
     #[test]

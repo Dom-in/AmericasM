@@ -3400,6 +3400,10 @@ impl Server {
     /// visibility deltas between old and new buckets and resetting peer/vehicle first-sync bitsets
     /// so re-entering any bucket immediately delivers full models (0 invisible players & 0 frozen ghosts!).
     pub fn set_player_routing_bucket(&mut self, player_id: PlayerId, bucket: u32) -> bool {
+        self.apply_bucket_moves([RoutingBucketOp::Player(player_id, bucket)])
+    }
+
+    fn move_player_bucket(&mut self, player_id: PlayerId, bucket: u32) -> bool {
         let mut old_bucket = None;
         let mut moved_peer: Option<PeerInfo> = None;
         let mut is_real_client = false;
@@ -3663,9 +3667,42 @@ impl Server {
 
     /// Moves a networked vehicle entity into routing bucket `bucket`.
     pub fn set_entity_routing_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
-        if !self.entity_authority.set_entity_bucket(net_id, bucket) {
-            return false;
+        self.apply_bucket_moves([RoutingBucketOp::Entity(net_id, bucket)])
+    }
+
+    fn apply_bucket_moves(&mut self, ops: impl IntoIterator<Item = RoutingBucketOp>) -> bool {
+        let ops = ops.into_iter().filter(|op| match op {
+            RoutingBucketOp::Player(pid, _) => {
+                self.clients.contains_key(pid) || self.bots.contains_key(pid)
+            }
+            RoutingBucketOp::Entity(..) => true,
+        });
+        let moves = self.entity_authority.apply_bucket_moves(ops);
+        for (pid, car) in moves.detached {
+            if self.owner_vehicle.get(&pid) == Some(&car) {
+                self.park_owner_vehicle(pid);
+            }
+            if let Some(client) = self.clients.get_mut(&pid) {
+                Self::clear_player_seat(&mut client.latest_state);
+                client.recent_seated_frames.clear();
+                client.pending_vehicle_stamp = None;
+            } else if let Some(bot) = self.bots.get_mut(&pid) {
+                Self::clear_player_seat(&mut bot.latest_state);
+            }
         }
+        // Players now see the final vehicle buckets. Notify old observers
+        // only after the riders have moved, avoiding a spurious removal.
+        let mut handled = !moves.entities.is_empty();
+        for (pid, bucket) in moves.players {
+            handled |= self.move_player_bucket(pid, bucket);
+        }
+        for (id, bucket) in moves.entities {
+            self.announce_entity_bucket(id, bucket);
+        }
+        handled
+    }
+
+    fn announce_entity_bucket(&mut self, net_id: NetEntityId, bucket: u32) {
         let raw_vid = net_id.raw();
         // Observers outside the new bucket that were shown the car are told to drop it now;
         // everyone's seen bit is cleared so the new bucket gets a fresh first sync.
@@ -3680,7 +3717,6 @@ impl Server {
             self.send_scoped_vehicle_removals(&removals, Instant::now());
         }
         tracing::info!(%net_id, bucket, "updated entity routing bucket");
-        true
     }
 
     /// Sends each listed client a `VehicleRemoved` event for its own list of cars (one event per
@@ -4982,15 +5018,8 @@ impl Server {
                 self.log_buffer.push("INFO", &format!("lua:{res}"), &msg);
             }
         }
-        for op in flush.routing_bucket_ops {
-            match op {
-                RoutingBucketOp::Player(pid, bucket) => {
-                    let _ = self.set_player_routing_bucket(pid, bucket);
-                }
-                RoutingBucketOp::Entity(nid, bucket) => {
-                    let _ = self.set_entity_routing_bucket(nid, bucket);
-                }
-            }
+        if !flush.routing_bucket_ops.is_empty() {
+            self.apply_bucket_moves(flush.routing_bucket_ops);
         }
         // Bridge snapshots precede queued world edits. Publish them first so
         // inventory mutations read and mirror the latest balances.
