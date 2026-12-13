@@ -504,12 +504,21 @@ where
                     command: None,
                 };
             }
-            // UNBLOCKABLE ESCAPE HATCH #1: F8 (or remapped console key) ALWAYS fires before WebView2 focus gating!
+            // UNBLOCKABLE ESCAPE HATCH #1: F8 ALWAYS fires before WebView2 focus gating.
+            // A remapped console key only fires during text entry or focused NUI if it is NOT a
+            // printable text-entry key, so binding console to a letter/digit never steals typing.
             let console_vk = BOUND_VK_CONSOLE.load(Ordering::Relaxed);
-            if vk == VK_F8 || vk == console_vk {
+            let console_shortcut_allowed = vk == VK_F8
+                || (vk == console_vk
+                    && (!crate::keybinds::is_text_entry_vk(console_vk)
+                        || (!capturing && !nui.has_focus)));
+            if console_shortcut_allowed {
+                let was_open = ui.console_open;
                 ui.toggle_console();
                 if !ui.console_open {
                     tracker.reset_modifiers();
+                } else if !was_open && crate::keybinds::is_text_entry_vk(vk) {
+                    tracker.skip_next_char = true;
                 }
                 return InputDispatchResult {
                     consumed: true,
@@ -789,7 +798,11 @@ where
             // Always consume F8 / console keyup so closing the console never leaks to the host game,
             // and the release of the Enter/Escape that just closed a text input.
             let closed_input = tracker.swallow_keyup_vk.take_if(|v| *v == vk).is_some();
-            if vk == VK_F8 || vk == console_vk || closed_input {
+            let is_console_keyup = vk == VK_F8
+                || (vk == console_vk
+                    && (!crate::keybinds::is_text_entry_vk(console_vk)
+                        || (!capturing && !nui.has_focus)));
+            if is_console_keyup || closed_input {
                 return InputDispatchResult {
                     consumed: true,
                     command: None,
@@ -813,19 +826,23 @@ where
         WM_CHAR => {
             if tracker.skip_next_char {
                 tracker.skip_next_char = false;
-                let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
-                let palette_vk = BOUND_VK_PALETTE.load(Ordering::Relaxed);
-                if let Some(ch) = char::from_u32(wparam as u32) {
-                    let upper = ch.to_ascii_uppercase() as u32;
-                    let matches_chat = (0x30..=0x5A).contains(&chat_vk) && upper == chat_vk;
-                    let matches_palette =
-                        (0x30..=0x5A).contains(&palette_vk) && upper == palette_vk;
-                    if matches_chat || matches_palette || ch == '\u{000B}' {
-                        return InputDispatchResult {
-                            consumed: true,
-                            command: None,
-                        };
-                    }
+                let opener_vk = if ui.console_open {
+                    BOUND_VK_CONSOLE.load(Ordering::Relaxed)
+                } else if ui.is_palette_open() {
+                    BOUND_VK_PALETTE.load(Ordering::Relaxed)
+                } else {
+                    BOUND_VK_CHAT.load(Ordering::Relaxed)
+                };
+                if let Some(ch) = char::from_u32(wparam as u32)
+                    && (((0x30..=0x5A).contains(&opener_vk)
+                        && ch.to_ascii_uppercase() as u32 == opener_vk)
+                        || (opener_vk == 0x20 && ch == ' ')
+                        || ch == '\u{000B}')
+                {
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
                 }
             }
             if !capturing {
@@ -1879,5 +1896,159 @@ mod qa_fix_tests {
         assert!(send(&mut ui, WM_KEYUP, VK_RETURN as usize).consumed);
         // Later Enter releases reach the game again.
         assert!(!send(&mut ui, WM_KEYUP, VK_RETURN as usize).consumed);
+    }
+
+    #[test]
+    fn u14_console_bound_to_text_key_does_not_steal_chat_or_nui_text_entry() {
+        struct RestoreConsoleVk;
+        impl Drop for RestoreConsoleVk {
+            fn drop(&mut self) {
+                BOUND_VK_CONSOLE.store(VK_F8, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreConsoleVk;
+        const VK_K: u32 = b'K' as u32;
+        BOUND_VK_CONSOLE.store(VK_K, Ordering::Relaxed);
+
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+
+        // 1. Open chat and type "ok": 'K' must NOT open the console or steal the character.
+        ui.chat_open = true;
+        for &(msg, wp) in &[
+            (WM_KEYDOWN, b'O' as usize),
+            (WM_CHAR, 'o' as usize),
+            (WM_KEYDOWN, VK_K as usize),
+            (WM_CHAR, 'k' as usize),
+            (WM_KEYUP, VK_K as usize),
+        ] {
+            let _ = process_window_message_with_nui(
+                &mut ui,
+                &mut tracker,
+                NuiInputGate::default(),
+                msg,
+                wp,
+                1,
+                None,
+                (1920, 1080),
+                now,
+                || None,
+            );
+        }
+        assert!(
+            !ui.console_open,
+            "text-entry key bound to console must not toggle console while typing in chat"
+        );
+        assert_eq!(ui.chat_input, "ok", "chat must receive 'k' without stealing");
+
+        // 2. Focused NUI (e.g. NUI text input): 'K' must NOT toggle console, while F8 still does.
+        ui.chat_open = false;
+        let nui = NuiInputGate {
+            has_focus: true,
+            has_cursor: true,
+            keep_input: false,
+            game_paused: false,
+        };
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            nui,
+            WM_KEYDOWN,
+            VK_K as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(
+            !ui.console_open,
+            "text-entry key bound to console must not steal focus from NUI"
+        );
+        // Unblockable F8 escape hatch still works even when NUI has focus.
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            nui,
+            WM_KEYDOWN,
+            VK_F8 as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(ui.console_open, "F8 must remain unblockable in NUI");
+        // Close via F8.
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_F8 as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(!ui.console_open);
+
+        // 3. In-world (not in text entry): pressing 'K' opens console and suppresses its own WM_CHAR('k'),
+        // then typing 'k' inside the open console types 'k' instead of closing the console.
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_K as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(ui.console_open, "'K' should open console when not in text entry");
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            'k' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert_eq!(ui.console_input, "", "opener 'k' char must not leak into console input");
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_K as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            'k' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
+        );
+        assert!(ui.console_open, "typing 'k' inside console must not close console");
+        assert_eq!(ui.console_input, "k");
     }
 }
