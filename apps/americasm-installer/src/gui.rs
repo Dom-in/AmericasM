@@ -10,18 +10,15 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use americasm_installer::hub::{
     alerts::{
@@ -30,28 +27,24 @@ use americasm_installer::hub::{
         availability_alerts_path_for_target, load_alert_config, save_alert_config,
     },
     catalog::confirms_selection,
-    media,
-    news::{self, NewsFeed, NewsSource, ReaderLineKind},
-    preflight::{self, PreflightCheck, PreflightReport, PreflightTone},
     refresh::{self, Update},
-    theme::{self, LayoutRect},
 };
 use americasm_installer::{
-    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry, HubTab,
-    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, SignedInstallState,
-    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, auto_detect_install_dirs,
-    backup_player_id, build_game_launch_spec_with_appdata, build_shortcut_specs,
-    cleanup_stale_old_files, default_saved_path_file, export_redacted_crash_bundle,
-    filter_hub_servers, friendly_error, guard_installer_mp_write_path, inspect_install,
-    inspect_signed_install_state, is_portable_mode_enabled, known_servers_path_for_target,
-    launch_watch, load_hub_servers, load_saved_install_path, most_recent_hub_server,
-    perform_signed_github_update_with_progress, player_id_key_path,
+    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry,
+    HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
+    SignedInstallState, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
+    auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
+    build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
+    export_redacted_crash_bundle, filter_hub_servers, friendly_error,
+    guard_installer_mp_write_path, inspect_install, inspect_signed_install_state,
+    is_portable_mode_enabled, known_servers_path_for_target, launch_watch, load_hub_servers,
+    load_saved_install_path, perform_signed_github_update_with_progress, player_id_key_path,
     prepare_isolated_launch_dirs_with_appdata, program, read_appdata_launcher_config,
     read_launcher_config, read_player_id, refresh_keeps_shortcut,
     resolve_active_appdata_for_target, resolve_effective_launch_settings,
     resolve_effective_launch_settings_with, resolve_release_pubkey, restore_player_id,
     sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite, shortcut_belongs_to,
-    summarize_hub_live, uninstall, write_appdata_launcher_config, write_launcher_config,
+    uninstall, write_appdata_launcher_config, write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -66,21 +59,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{
-    COLORREF, FreeLibrary, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT,
-    RECT, SIZE, WPARAM,
+    COLORREF, GlobalFree, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    BLENDFUNCTION, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GdiAlphaBlend, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH,
-    HFONT, IntersectClipRect, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polygon, Rectangle,
-    RemoveFontMemResourceEx, RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn,
-    SelectObject, SetBkColor, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
-    StretchDIBits, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetTextExtentPoint32W, HBRUSH, HFONT, InvalidateRect, PAINTSTRUCT, PS_SOLID, Polygon,
+    Rectangle, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows_sys::Win32::System::Console::{
@@ -89,13 +76,10 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
-    GetDpiForWindow, SetProcessDpiAwarenessContext,
-};
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
@@ -104,54 +88,43 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, EN_CHANGE,
     EN_KILLFOCUS, EN_SETFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW, GetParent,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MINMAXINFO,
-    MSG, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
-    WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_THICKFRAME,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MSG,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 // -----------------------------------------------------------------------------
-// Color tokens (sourced from hub::theme — AmericasM Design #2 official brand palette)
+// Color tokens (flat fills only: no gradients, no glow)
 // -----------------------------------------------------------------------------
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    theme::rgb(r, g, b)
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const COL_BG_SIDEBAR: COLORREF = theme::COL_BG_SIDEBAR;
-const COL_BG_TOPBAR: COLORREF = theme::COL_BG_TOPBAR;
-const COL_BG_CANVAS: COLORREF = theme::COL_BG_CANVAS;
-const COL_BG_SURFACE: COLORREF = theme::COL_BG_SURFACE;
-const COL_BG_SURFACE_HOVER: COLORREF = theme::COL_BG_SURFACE_HOVER;
-const COL_BG_INSET: COLORREF = theme::COL_BG_INSET;
-const COL_BG_PILL_PLAY: COLORREF = theme::COL_BG_PILL_PLAY;
-const COL_BG_PILL_ACCENT: COLORREF = theme::COL_BG_PILL_ACCENT;
-const COL_BG_PILL_OK: COLORREF = theme::COL_BG_PILL_OK;
-const COL_BG_PILL_WARN: COLORREF = theme::COL_BG_PILL_WARN;
-const COL_BORDER: COLORREF = theme::COL_BORDER;
-const COL_BORDER_SUBTLE: COLORREF = theme::COL_BORDER_SUBTLE;
-const COL_BORDER_ACTIVE: COLORREF = theme::COL_BORDER_ACTIVE;
-const COL_TEXT_PRIMARY: COLORREF = theme::COL_TEXT_PRIMARY;
-const COL_TEXT_SECONDARY: COLORREF = theme::COL_TEXT_SECONDARY;
-const COL_TEXT_MUTED: COLORREF = theme::COL_TEXT_MUTED;
-const COL_TEXT_ON_ACCENT: COLORREF = theme::COL_TEXT_ON_ACCENT;
-const COL_ACCENT_PLAY: COLORREF = theme::COL_ACCENT_PLAY;
-const COL_ACCENT_PLAY_HOVER: COLORREF = theme::COL_ACCENT_PLAY_HOVER;
-const COL_ACCENT_PLAY_PRESS: COLORREF = theme::COL_ACCENT_PLAY_PRESS;
-const COL_ACCENT_LIME: COLORREF = theme::COL_ACCENT_LIME;
-const COL_ACCENT_BLUE: COLORREF = theme::COL_ACCENT_BLUE;
-const COL_ACCENT_DANGER: COLORREF = theme::COL_ACCENT_DANGER;
-const COL_ACCENT_DANGER_HOVER: COLORREF = theme::COL_ACCENT_DANGER_HOVER;
-const COL_STATUS_OK: COLORREF = theme::COL_STATUS_OK;
-const COL_STATUS_WARN: COLORREF = theme::COL_STATUS_WARN;
-const COL_STATUS_DANGER: COLORREF = theme::COL_STATUS_DANGER;
+const COL_BG_TOPBAR: COLORREF = rgb(16, 24, 33);
+const COL_BG_CANVAS: COLORREF = rgb(22, 34, 48);
+const COL_BG_SURFACE: COLORREF = rgb(32, 48, 66);
+const COL_BG_SURFACE_HOVER: COLORREF = rgb(43, 64, 85);
+const COL_BG_INSET: COLORREF = rgb(13, 22, 32);
+const COL_BORDER: COLORREF = rgb(59, 80, 100);
+const COL_BORDER_SUBTLE: COLORREF = rgb(38, 57, 76);
+const COL_TEXT_PRIMARY: COLORREF = rgb(244, 247, 251);
+const COL_TEXT_SECONDARY: COLORREF = rgb(196, 210, 223);
+const COL_TEXT_MUTED: COLORREF = rgb(165, 185, 203);
+const COL_ACCENT_PLAY: COLORREF = rgb(173, 226, 100);
+const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(193, 238, 133);
+const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(154, 207, 83);
+const COL_ACCENT_BLUE: COLORREF = rgb(149, 198, 240);
+const COL_STATUS_OK: COLORREF = rgb(138, 220, 171);
+const COL_STATUS_WARN: COLORREF = rgb(255, 202, 114);
+const COL_STATUS_DANGER: COLORREF = rgb(255, 149, 135);
+const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
 
 #[path = "cover.rs"]
 mod cover;
@@ -165,7 +138,6 @@ const DT_RIGHT: u32 = 0x0000_0002;
 const DT_VCENTER: u32 = 0x0000_0004;
 const DT_WORDBREAK: u32 = 0x0000_0010;
 const DT_SINGLELINE: u32 = 0x0000_0020;
-const DT_CALCRECT: u32 = 0x0000_0400;
 const DT_NOPREFIX: u32 = 0x0000_0800;
 const DT_EDITCONTROL: u32 = 0x0000_2000;
 const DT_PATH_ELLIPSIS: u32 = 0x0000_4000;
@@ -182,10 +154,6 @@ const ICON_STAR_FILL: &str = "\u{E735}";
 const ICON_COMPLETED: &str = "\u{E930}";
 const ICON_ERROR: &str = "\u{E783}";
 const ICON_SEARCH: &str = "\u{E721}";
-const ICON_HOME: &str = "\u{E80F}";
-const ICON_SERVERS: &str = "\u{E774}";
-const ICON_DIRECT: &str = "\u{E71B}";
-const ICON_SETTINGS: &str = "\u{E713}";
 
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const TIMER_SMOOTH_PROGRESS: usize = 1;
@@ -822,829 +790,6 @@ fn outer_window_size(w: i32, h: i32, style: u32, dpi: u32) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-/// Enables Per-Monitor DPI Awareness v2 for crisp native scaling on every display (100%-200%+).
-fn enable_per_monitor_dpi_v2() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-}
-
-/// Returns the usable monitor work area (`rcWork`, excluding taskbar) for `hwnd` (or primary).
-fn monitor_work_area_for(hwnd: HWND) -> LayoutRect {
-    unsafe {
-        if !hwnd.is_null() {
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            if !mon.is_null() {
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(mon, &raw mut info) != 0 {
-                    let w = info.rcWork;
-                    return LayoutRect {
-                        left: w.left,
-                        top: w.top,
-                        right: w.right,
-                        bottom: w.bottom,
-                    };
-                }
-            }
-        }
-        let mut work = mk_rect(0, 0, 1920, 1080);
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
-        LayoutRect {
-            left: work.left,
-            top: work.top,
-            right: work.right,
-            bottom: work.bottom,
-        }
-    }
-}
-
-/// Queries Windows' client-area animation preference (`SPI_GETCLIENTAREAANIMATION`).
-fn system_animations_enabled() -> bool {
-    let mut enabled: i32 = 1;
-    unsafe {
-        let ok = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&raw mut enabled).cast(),
-            0,
-        );
-        ok == 0 || enabled != 0
-    }
-}
-
-/// Safely opens a strictly validated public `https://` website or Discord invite in the default browser.
-fn open_validated_external_url(url: &str, is_discord: bool) -> bool {
-    let clean = if is_discord {
-        media::validate_discord_invite_url(url)
-    } else {
-        media::validate_website_url(url)
-    };
-    let Some(clean) = clean else {
-        return false;
-    };
-    if clean.contains('"') || clean.contains('\'') {
-        return false;
-    }
-    Command::new("rundll32.exe")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(&clean)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
-/// Decoded 32-bit BGRA raster image for server icons and banners (max 2048x2048).
-struct DecodedImage {
-    width: i32,
-    height: i32,
-    bgra: Vec<u8>,
-}
-
-/// Decodes a validated PNG or JPEG buffer into top-down 32-bit BGRA using Windows' built-in
-/// `gdiplus.dll` + `ole32.dll` (zero external crates; returns `None` cleanly on any failure).
-fn decode_image_bgra(bytes: &[u8]) -> Option<DecodedImage> {
-    media::detect_image_kind(bytes)?;
-
-    #[repr(C)]
-    struct GdiplusStartupInput {
-        gdiplus_version: u32,
-        debug_event_callback: usize,
-        suppress_background_thread: i32,
-        suppress_external_codecs: i32,
-    }
-    #[repr(C)]
-    struct GpRect {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    }
-    #[repr(C)]
-    struct BitmapData {
-        width: u32,
-        height: u32,
-        stride: i32,
-        pixel_format: i32,
-        scan0: *mut u8,
-        reserved: usize,
-    }
-    #[repr(C)]
-    struct IUnknownVtbl {
-        _qi: usize,
-        _add_ref: usize,
-        release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
-    }
-
-    type FnStartup = unsafe extern "system" fn(
-        *mut usize,
-        *const GdiplusStartupInput,
-        *mut core::ffi::c_void,
-    ) -> i32;
-    type FnShutdown = unsafe extern "system" fn(usize);
-    type FnCreateFromStream =
-        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
-    type FnGetDim = unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> i32;
-    type FnLockBits = unsafe extern "system" fn(
-        *mut core::ffi::c_void,
-        *const GpRect,
-        u32,
-        i32,
-        *mut BitmapData,
-    ) -> i32;
-    type FnUnlockBits =
-        unsafe extern "system" fn(*mut core::ffi::c_void, *mut BitmapData) -> i32;
-    type FnDispose = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
-    type FnCreateStreamOnHGlobal =
-        unsafe extern "system" fn(HANDLE, i32, *mut *mut core::ffi::c_void) -> i32;
-
-    const MAX_DIM: u32 = 2048;
-    const IMAGE_LOCK_MODE_READ: u32 = 1;
-    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
-
-    unsafe {
-        let gdiplus = LoadLibraryW(to_wide("gdiplus.dll").as_ptr());
-        if gdiplus.is_null() {
-            return None;
-        }
-        let ole32 = LoadLibraryW(to_wide("ole32.dll").as_ptr());
-        if ole32.is_null() {
-            FreeLibrary(gdiplus);
-            return None;
-        }
-
-        let startup: Option<FnStartup> = GetProcAddress(gdiplus, c"GdiplusStartup".as_ptr().cast())
-            .map(|p| std::mem::transmute(p));
-        let shutdown: Option<FnShutdown> =
-            GetProcAddress(gdiplus, c"GdiplusShutdown".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let create_from_stream: Option<FnCreateFromStream> =
-            GetProcAddress(gdiplus, c"GdipCreateBitmapFromStream".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let get_w: Option<FnGetDim> =
-            GetProcAddress(gdiplus, c"GdipGetImageWidth".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let get_h: Option<FnGetDim> =
-            GetProcAddress(gdiplus, c"GdipGetImageHeight".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let lock_bits: Option<FnLockBits> =
-            GetProcAddress(gdiplus, c"GdipBitmapLockBits".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let unlock_bits: Option<FnUnlockBits> =
-            GetProcAddress(gdiplus, c"GdipBitmapUnlockBits".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let dispose: Option<FnDispose> =
-            GetProcAddress(gdiplus, c"GdipDisposeImage".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let create_stream: Option<FnCreateStreamOnHGlobal> =
-            GetProcAddress(ole32, c"CreateStreamOnHGlobal".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-
-        let (
-            Some(startup),
-            Some(shutdown),
-            Some(create_from_stream),
-            Some(get_w),
-            Some(get_h),
-            Some(lock_bits),
-            Some(unlock_bits),
-            Some(dispose),
-            Some(create_stream),
-        ) = (
-            startup,
-            shutdown,
-            create_from_stream,
-            get_w,
-            get_h,
-            lock_bits,
-            unlock_bits,
-            dispose,
-            create_stream,
-        )
-        else {
-            FreeLibrary(ole32);
-            FreeLibrary(gdiplus);
-            return None;
-        };
-
-        let mut token: usize = 0;
-        let input = GdiplusStartupInput {
-            gdiplus_version: 1,
-            debug_event_callback: 0,
-            suppress_background_thread: 0,
-            suppress_external_codecs: 0,
-        };
-        if startup(&raw mut token, &raw const input, null_mut()) != 0 {
-            FreeLibrary(ole32);
-            FreeLibrary(gdiplus);
-            return None;
-        }
-
-        let mut decoded = None;
-        let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-        if !hglobal.is_null() {
-            let locked = GlobalLock(hglobal);
-            if !locked.is_null() {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast::<u8>(), bytes.len());
-                GlobalUnlock(hglobal);
-                let mut stream: *mut core::ffi::c_void = null_mut();
-                if create_stream(hglobal, 1, &raw mut stream) == 0 && !stream.is_null() {
-                    let mut bitmap: *mut core::ffi::c_void = null_mut();
-                    if create_from_stream(stream, &raw mut bitmap) == 0 && !bitmap.is_null() {
-                        let (mut w, mut h) = (0u32, 0u32);
-                        if get_w(bitmap, &raw mut w) == 0
-                            && get_h(bitmap, &raw mut h) == 0
-                            && (1..=MAX_DIM).contains(&w)
-                            && (1..=MAX_DIM).contains(&h)
-                        {
-                            let rect = GpRect {
-                                x: 0,
-                                y: 0,
-                                width: w as i32,
-                                height: h as i32,
-                            };
-                            let mut bd: BitmapData = std::mem::zeroed();
-                            if lock_bits(
-                                bitmap,
-                                &raw const rect,
-                                IMAGE_LOCK_MODE_READ,
-                                PIXEL_FORMAT_32BPP_ARGB,
-                                &raw mut bd,
-                            ) == 0
-                            {
-                                let row_bytes = (w as usize) * 4;
-                                let mut bgra = vec![0u8; row_bytes * (h as usize)];
-                                if !bd.scan0.is_null() && bd.stride != 0 {
-                                    for y in 0..(h as usize) {
-                                        let src = if bd.stride > 0 {
-                                            bd.scan0.add(y * (bd.stride as usize))
-                                        } else {
-                                            bd.scan0.sub(y * ((-bd.stride) as usize))
-                                        };
-                                        std::ptr::copy_nonoverlapping(
-                                            src,
-                                            bgra.as_mut_ptr().add(y * row_bytes),
-                                            row_bytes,
-                                        );
-                                    }
-                                    decoded = Some(DecodedImage {
-                                        width: w as i32,
-                                        height: h as i32,
-                                        bgra,
-                                    });
-                                }
-                                let _ = unlock_bits(bitmap, &raw mut bd);
-                            }
-                        }
-                        let _ = dispose(bitmap);
-                    }
-                    // Release COM IStream (owns hglobal because fDeleteOnRelease == 1).
-                    let vtbl = *(stream.cast::<*const IUnknownVtbl>());
-                    ((*vtbl).release)(stream);
-                } else {
-                    GlobalFree(hglobal);
-                }
-            } else {
-                GlobalFree(hglobal);
-            }
-        }
-
-        shutdown(token);
-        FreeLibrary(ole32);
-        FreeLibrary(gdiplus);
-        decoded
-    }
-}
-
-/// High-resolution 2000x624 Hero artwork (`docs/media/banner.jpg`, right unobstructed coastal scene).
-const HERO_BANNER_JPEG: &[u8] = include_bytes!("../../../docs/media/banner.jpg");
-
-/// Decodes the embedded 2000x624 Hero banner JPEG once per process via GDI+.
-fn hero_cover_image() -> Option<&'static DecodedImage> {
-    static HERO: OnceLock<Option<DecodedImage>> = OnceLock::new();
-    HERO.get_or_init(|| decode_image_bgra(HERO_BANNER_JPEG)).as_ref()
-}
-
-/// Scales a sub-rectangle `(sx, sy, sw, sh)` of `src` to `(dst_w, dst_h)` using GDI+
-/// `InterpolationModeHighQualityBicubic` (7) and `PixelOffsetModeHighQuality` (4).
-fn scale_image_bicubic_bgra(
-    src: &DecodedImage,
-    sx: i32,
-    sy: i32,
-    sw: i32,
-    sh: i32,
-    dst_w: i32,
-    dst_h: i32,
-) -> Option<DecodedImage> {
-    if dst_w <= 0 || dst_h <= 0 || sw <= 0 || sh <= 0 || src.width <= 0 || src.height <= 0 {
-        return None;
-    }
-    #[repr(C)]
-    struct GdiplusStartupInput {
-        gdiplus_version: u32,
-        debug_event_callback: usize,
-        suppress_background_thread: i32,
-        suppress_external_codecs: i32,
-    }
-    #[repr(C)]
-    struct GpRect {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    }
-    #[repr(C)]
-    struct BitmapData {
-        width: u32,
-        height: u32,
-        stride: i32,
-        pixel_format: i32,
-        scan0: *mut u8,
-        reserved: usize,
-    }
-
-    type FnStartup = unsafe extern "system" fn(
-        *mut usize,
-        *const GdiplusStartupInput,
-        *mut core::ffi::c_void,
-    ) -> i32;
-    type FnShutdown = unsafe extern "system" fn(usize);
-    type FnCreateFromScan0 = unsafe extern "system" fn(
-        i32,
-        i32,
-        i32,
-        i32,
-        *const u8,
-        *mut *mut core::ffi::c_void,
-    ) -> i32;
-    type FnGetGraphics =
-        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
-    type FnSetMode = unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32;
-    type FnDrawRectRectI = unsafe extern "system" fn(
-        *mut core::ffi::c_void,
-        *mut core::ffi::c_void,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        i32,
-        *const core::ffi::c_void,
-        *const core::ffi::c_void,
-        *const core::ffi::c_void,
-    ) -> i32;
-    type FnDeleteGraphics = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
-    type FnLockBits = unsafe extern "system" fn(
-        *mut core::ffi::c_void,
-        *const GpRect,
-        u32,
-        i32,
-        *mut BitmapData,
-    ) -> i32;
-    type FnUnlockBits =
-        unsafe extern "system" fn(*mut core::ffi::c_void, *mut BitmapData) -> i32;
-    type FnDispose = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
-
-    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
-    const INTERPOLATION_HIGH_QUALITY_BICUBIC: i32 = 7;
-    const PIXEL_OFFSET_HIGH_QUALITY: i32 = 4;
-    const UNIT_PIXEL: i32 = 2;
-    const IMAGE_LOCK_MODE_READ: u32 = 1;
-
-    unsafe {
-        let gdiplus = LoadLibraryW(to_wide("gdiplus.dll").as_ptr());
-        if gdiplus.is_null() {
-            return None;
-        }
-        let startup: Option<FnStartup> = GetProcAddress(gdiplus, c"GdiplusStartup".as_ptr().cast())
-            .map(|p| std::mem::transmute(p));
-        let shutdown: Option<FnShutdown> =
-            GetProcAddress(gdiplus, c"GdiplusShutdown".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let create_scan0: Option<FnCreateFromScan0> =
-            GetProcAddress(gdiplus, c"GdipCreateBitmapFromScan0".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let get_gfx: Option<FnGetGraphics> =
-            GetProcAddress(gdiplus, c"GdipGetImageGraphicsContext".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let set_interp: Option<FnSetMode> =
-            GetProcAddress(gdiplus, c"GdipSetInterpolationMode".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let set_offset: Option<FnSetMode> =
-            GetProcAddress(gdiplus, c"GdipSetPixelOffsetMode".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let draw_rr: Option<FnDrawRectRectI> =
-            GetProcAddress(gdiplus, c"GdipDrawImageRectRectI".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let del_gfx: Option<FnDeleteGraphics> =
-            GetProcAddress(gdiplus, c"GdipDeleteGraphics".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let lock_bits: Option<FnLockBits> =
-            GetProcAddress(gdiplus, c"GdipBitmapLockBits".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let unlock_bits: Option<FnUnlockBits> =
-            GetProcAddress(gdiplus, c"GdipBitmapUnlockBits".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-        let dispose: Option<FnDispose> =
-            GetProcAddress(gdiplus, c"GdipDisposeImage".as_ptr().cast())
-                .map(|p| std::mem::transmute(p));
-
-        let (
-            Some(startup),
-            Some(shutdown),
-            Some(create_scan0),
-            Some(get_gfx),
-            Some(set_interp),
-            Some(set_offset),
-            Some(draw_rr),
-            Some(del_gfx),
-            Some(lock_bits),
-            Some(unlock_bits),
-            Some(dispose),
-        ) = (
-            startup,
-            shutdown,
-            create_scan0,
-            get_gfx,
-            set_interp,
-            set_offset,
-            draw_rr,
-            del_gfx,
-            lock_bits,
-            unlock_bits,
-            dispose,
-        )
-        else {
-            FreeLibrary(gdiplus);
-            return None;
-        };
-
-        let mut token: usize = 0;
-        let input = GdiplusStartupInput {
-            gdiplus_version: 1,
-            debug_event_callback: 0,
-            suppress_background_thread: 0,
-            suppress_external_codecs: 0,
-        };
-        if startup(&raw mut token, &raw const input, null_mut()) != 0 {
-            FreeLibrary(gdiplus);
-            return None;
-        }
-
-        let mut result = None;
-        let mut src_bmp: *mut core::ffi::c_void = null_mut();
-        let mut dst_bmp: *mut core::ffi::c_void = null_mut();
-        if create_scan0(
-            src.width,
-            src.height,
-            src.width * 4,
-            PIXEL_FORMAT_32BPP_ARGB,
-            src.bgra.as_ptr(),
-            &raw mut src_bmp,
-        ) == 0
-            && !src_bmp.is_null()
-            && create_scan0(
-                dst_w,
-                dst_h,
-                0,
-                PIXEL_FORMAT_32BPP_ARGB,
-                null(),
-                &raw mut dst_bmp,
-            ) == 0
-            && !dst_bmp.is_null()
-        {
-            let mut gfx: *mut core::ffi::c_void = null_mut();
-            if get_gfx(dst_bmp, &raw mut gfx) == 0 && !gfx.is_null() {
-                let _ = set_interp(gfx, INTERPOLATION_HIGH_QUALITY_BICUBIC);
-                let _ = set_offset(gfx, PIXEL_OFFSET_HIGH_QUALITY);
-                if draw_rr(
-                    gfx,
-                    src_bmp,
-                    0,
-                    0,
-                    dst_w,
-                    dst_h,
-                    sx,
-                    sy,
-                    sw,
-                    sh,
-                    UNIT_PIXEL,
-                    null(),
-                    null(),
-                    null(),
-                ) == 0
-                {
-                    let rect = GpRect {
-                        x: 0,
-                        y: 0,
-                        width: dst_w,
-                        height: dst_h,
-                    };
-                    let mut bd: BitmapData = std::mem::zeroed();
-                    if lock_bits(
-                        dst_bmp,
-                        &raw const rect,
-                        IMAGE_LOCK_MODE_READ,
-                        PIXEL_FORMAT_32BPP_ARGB,
-                        &raw mut bd,
-                    ) == 0
-                    {
-                        let row_bytes = (dst_w as usize) * 4;
-                        let mut bgra = vec![0u8; row_bytes * (dst_h as usize)];
-                        if !bd.scan0.is_null() && bd.stride != 0 {
-                            for y in 0..(dst_h as usize) {
-                                let row_ptr = if bd.stride > 0 {
-                                    bd.scan0.add(y * (bd.stride as usize))
-                                } else {
-                                    bd.scan0.sub(y * ((-bd.stride) as usize))
-                                };
-                                std::ptr::copy_nonoverlapping(
-                                    row_ptr,
-                                    bgra.as_mut_ptr().add(y * row_bytes),
-                                    row_bytes,
-                                );
-                            }
-                            result = Some(DecodedImage {
-                                width: dst_w,
-                                height: dst_h,
-                                bgra,
-                            });
-                        }
-                        let _ = unlock_bits(dst_bmp, &raw mut bd);
-                    }
-                }
-                let _ = del_gfx(gfx);
-            }
-        }
-        if !dst_bmp.is_null() {
-            let _ = dispose(dst_bmp);
-        }
-        if !src_bmp.is_null() {
-            let _ = dispose(src_bmp);
-        }
-        shutdown(token);
-        FreeLibrary(gdiplus);
-        result
-    }
-}
-
-/// Computes an exact `object-fit: cover` crop inside source `region`.
-fn compute_cover_crop_in_region(
-    region: LayoutRect,
-    dst: (i32, i32),
-    focus: (f32, f32),
-) -> (i32, i32, i32, i32) {
-    let (rx, ry, rw, rh) = (region.left, region.top, region.width(), region.height());
-    let (dst_w, dst_h) = dst;
-    let (x_focus, y_focus) = focus;
-    let (dw, dh) = (i64::from(dst_w.max(1)), i64::from(dst_h.max(1)));
-    let (iw, ih) = (i64::from(rw.max(1)), i64::from(rh.max(1)));
-    if dw * ih > dh * iw {
-        let sw = rw.max(1);
-        let sh = ((iw * dh) / dw).clamp(1, ih) as i32;
-        let max_y = (rh - sh).max(0);
-        let sy = ry + ((max_y as f32) * y_focus.clamp(0.0, 1.0)).round() as i32;
-        (rx, sy.clamp(ry, ry + max_y), sw, sh)
-    } else {
-        let sh = rh.max(1);
-        let sw = ((ih * dw) / dh).clamp(1, iw) as i32;
-        let max_x = (rw - sw).max(0);
-        let sx = rx + ((max_x as f32) * x_focus.clamp(0.0, 1.0)).round() as i32;
-        (sx.clamp(rx, rx + max_x), ry, sw, sh)
-    }
-}
-
-/// Cached pre-scaled `HighQualityBicubic` GDI bitmap for the Hero artwork so 60 FPS hover
-/// animations never re-scale the 2000px banner unless `(dst_w, dst_h)` actually changes.
-struct CachedHeroBitmap {
-    dst_w: i32,
-    dst_h: i32,
-    hbitmap: *mut core::ffi::c_void,
-}
-
-impl Drop for CachedHeroBitmap {
-    fn drop(&mut self) {
-        if !self.hbitmap.is_null() {
-            unsafe {
-                DeleteObject(self.hbitmap);
-            }
-            self.hbitmap = null_mut();
-        }
-    }
-}
-
-/// Builds a 32-bit DIB section `HBITMAP` from a top-down BGRA `DecodedImage`.
-unsafe fn create_hbitmap_from_bgra(
-    hdc: *mut core::ffi::c_void,
-    img: &DecodedImage,
-) -> *mut core::ffi::c_void {
-    if img.width <= 0 || img.height <= 0 {
-        return null_mut();
-    }
-    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: img.width,
-        biHeight: -img.height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        ..Default::default()
-    };
-    let mut bits = null_mut();
-    let dib = unsafe {
-        CreateDIBSection(hdc, &raw const bmi, DIB_RGB_COLORS, &raw mut bits, null_mut(), 0)
-    };
-    if !dib.is_null() && !bits.is_null() {
-        let expected = (img.width as usize) * (img.height as usize) * 4;
-        if img.bgra.len() >= expected {
-            unsafe {
-                std::ptr::copy_nonoverlapping(img.bgra.as_ptr(), bits.cast::<u8>(), expected);
-            }
-        }
-    }
-    dib
-}
-
-/// Draws a `DecodedImage` into `rect` using GDI+ `HighQualityBicubic` scaling with true
-/// aspect-preserving `object-fit: cover` cropping (falling back to `HALFTONE` `StretchDIBits`).
-unsafe fn draw_decoded_image_cover(
-    hdc: *mut core::ffi::c_void,
-    rect: RECT,
-    img: &DecodedImage,
-    x_focus: f32,
-    y_focus: f32,
-) -> bool {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if w <= 0 || h <= 0 || img.width <= 0 || img.height <= 0 {
-        return false;
-    }
-    let (sx, sy, sw, sh) = compute_cover_crop_in_region(
-        LayoutRect::new(0, 0, img.width, img.height),
-        (w, h),
-        (x_focus, y_focus),
-    );
-    if let Some(scaled) = scale_image_bicubic_bgra(img, sx, sy, sw, sh, w, h) {
-        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: scaled.width,
-            biHeight: -scaled.height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..Default::default()
-        };
-        return unsafe {
-            StretchDIBits(
-                hdc,
-                rect.left,
-                rect.top,
-                w,
-                h,
-                0,
-                0,
-                scaled.width,
-                scaled.height,
-                scaled.bgra.as_ptr().cast(),
-                &raw const bmi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            ) != 0
-        };
-    }
-
-    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: img.width,
-        biHeight: -img.height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        ..Default::default()
-    };
-    unsafe {
-        let saved = SaveDC(hdc);
-        if saved == 0 {
-            return false;
-        }
-        let ok = SetStretchBltMode(hdc, HALFTONE) != 0
-            && SetBrushOrgEx(hdc, 0, 0, null_mut()) != 0
-            && StretchDIBits(
-                hdc,
-                rect.left,
-                rect.top,
-                w,
-                h,
-                sx,
-                sy,
-                sw,
-                sh,
-                img.bgra.as_ptr().cast(),
-                &raw const bmi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            ) != 0;
-        RestoreDC(hdc, saved);
-        ok
-    }
-}
-
-/// Draws a `DecodedImage` centered with `object-fit: cover`.
-unsafe fn draw_decoded_image(hdc: *mut core::ffi::c_void, rect: RECT, img: &DecodedImage) -> bool {
-    unsafe { draw_decoded_image_cover(hdc, rect, img, 0.5, 0.5) }
-}
-
-/// Paints a smooth premultiplied alpha gradient scrim over Hero/Banner artwork using `GdiAlphaBlend`.
-unsafe fn paint_alpha_scrim(
-    hdc: *mut core::ffi::c_void,
-    rect: RECT,
-    base_color: COLORREF,
-    horizontal: bool,
-) {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let (src_w, src_h) = if horizontal { (256, 1) } else { (1, 64) };
-    let r = (base_color & 0xFF) as f32;
-    let g = ((base_color >> 8) & 0xFF) as f32;
-    let b = ((base_color >> 16) & 0xFF) as f32;
-    unsafe {
-        let mem = CreateCompatibleDC(hdc);
-        if mem.is_null() {
-            return;
-        }
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: src_w,
-            biHeight: -src_h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..Default::default()
-        };
-        let mut bits = null_mut();
-        let dib = CreateDIBSection(mem, &raw const bmi, DIB_RGB_COLORS, &raw mut bits, null_mut(), 0);
-        if !dib.is_null() && !bits.is_null() {
-            let count = (src_w * src_h) as usize;
-            let px = std::slice::from_raw_parts_mut(bits.cast::<u8>(), count * 4);
-            for i in 0..count {
-                let t = i as f32 / (count.saturating_sub(1).max(1) as f32);
-                let alpha = if horizontal {
-                    // Solid-to-transparent left scrim: 100% solid behind left Hero text/buttons
-                    // (0%..34%), melting smoothly across the coastal seam to 0% transparent by 60%
-                    // so the 2000px orange car, white car, palms, and skyline shine razor-sharp.
-                    let a255 = if t < 0.34 {
-                        255.0
-                    } else if t < 0.48 {
-                        let u = (t - 0.34) / 0.14;
-                        255.0 - u * 155.0
-                    } else if t < 0.62 {
-                        let u = (t - 0.48) / 0.14;
-                        100.0 - u * 100.0
-                    } else {
-                        0.0
-                    };
-                    a255 / 255.0
-                } else {
-                    // Subtle bottom vignette grounding Hero / Server Banner edges cleanly.
-                    if t < 0.60 {
-                        0.0
-                    } else {
-                        let u = (t - 0.60) / 0.40;
-                        u * u * 0.38
-                    }
-                };
-                let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-                let pm = f32::from(a) / 255.0;
-                px[i * 4] = (b * pm).round() as u8;
-                px[i * 4 + 1] = (g * pm).round() as u8;
-                px[i * 4 + 2] = (r * pm).round() as u8;
-                px[i * 4 + 3] = a;
-            }
-            let old = SelectObject(mem, dib);
-            let bf = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = GdiAlphaBlend(hdc, rect.left, rect.top, w, h, mem, 0, 0, src_w, src_h, bf);
-            SelectObject(mem, old);
-            DeleteObject(dib);
-        }
-        DeleteDC(mem);
-    }
-}
-
 /// Top-left corner that centers a `w`×`h` window in the primary work area.
 fn centered_origin(w: i32, h: i32) -> (i32, i32) {
     let mut work = mk_rect(0, 0, 1920, 1080);
@@ -1757,72 +902,7 @@ fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
     }
 }
 
-fn to_rect(r: LayoutRect) -> RECT {
-    RECT {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    }
-}
-
-/// Embedded Inter TTF weights (SIL OFL 1.1) registered in-memory via `AddFontMemResourceEx`.
-const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
-const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
-const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
-
-/// RAII handle for in-memory Inter font registration (`AddFontMemResourceEx` /
-/// `RemoveFontMemResourceEx`). Never installs anything system-wide and cleans up on Drop.
-struct InterFontPack {
-    handles: Vec<HANDLE>,
-}
-
-impl InterFontPack {
-    fn load() -> Self {
-        let mut handles = Vec::with_capacity(3);
-        for bytes in [INTER_REGULAR_TTF, INTER_MEDIUM_TTF, INTER_SEMIBOLD_TTF] {
-            let mut installed = 0u32;
-            let h = unsafe {
-                AddFontMemResourceEx(
-                    bytes.as_ptr().cast(),
-                    bytes.len() as u32,
-                    null_mut(),
-                    &raw mut installed,
-                )
-            };
-            if !h.is_null() && installed > 0 {
-                handles.push(h);
-            }
-        }
-        Self { handles }
-    }
-
-    fn face_name(&self) -> &'static str {
-        if self.handles.is_empty() {
-            "Segoe UI"
-        } else {
-            "Inter"
-        }
-    }
-}
-
-impl Drop for InterFontPack {
-    fn drop(&mut self) {
-        for h in self.handles.drain(..) {
-            if !h.is_null() {
-                unsafe {
-                    RemoveFontMemResourceEx(h);
-                }
-            }
-        }
-    }
-}
-
 struct FontSet {
-    _inter: InterFontPack,
-    #[cfg(test)]
-    ui_face: &'static str,
-    hero: HFONT,
     title: HFONT,
     section: HFONT,
     body: HFONT,
@@ -1837,8 +917,6 @@ struct FontSet {
 
 impl FontSet {
     fn create(dpi: u32) -> Self {
-        let inter = InterFontPack::load();
-        let ui_face = inter.face_name();
         let make = |face: &str, px: i32, weight: i32| -> HFONT {
             let face_w = to_wide(face);
             unsafe {
@@ -1861,32 +939,23 @@ impl FontSet {
             }
         };
         Self {
-            _inter: inter,
-            #[cfg(test)]
-            ui_face,
-            hero: make(ui_face, 30, 700),
-            title: make(ui_face, 22, 700),
-            section: make(ui_face, 17, 700),
-            body: make(ui_face, 15, 400),
-            body_bold: make(ui_face, 15, 600),
-            small: make(ui_face, 14, 400),
-            micro: make(ui_face, 12, 600),
-            mono: make("Consolas", 13, 400),
-            icon_small: make(ICON_FONT_FACE, 12, 400),
-            icon: make(ICON_FONT_FACE, 16, 400),
+            title: make("Segoe UI", 21, 600),
+            section: make("Segoe UI", 15, 600),
+            body: make("Segoe UI", 13, 400),
+            body_bold: make("Segoe UI", 13, 600),
+            small: make("Segoe UI", 12, 400),
+            micro: make("Segoe UI", 11, 700),
+            mono: make("Consolas", 12, 400),
+            icon_small: make(ICON_FONT_FACE, 11, 400),
+            icon: make(ICON_FONT_FACE, 15, 400),
             icon_large: make(ICON_FONT_FACE, 40, 400),
         }
-    }
-    #[cfg(test)]
-    fn ui_face(&self) -> &'static str {
-        self.ui_face
     }
 }
 
 impl Drop for FontSet {
     fn drop(&mut self) {
         for f in [
-            self.hero,
             self.title,
             self.section,
             self.body,
@@ -1910,46 +979,6 @@ unsafe fn fill_solid(hdc: *mut core::ffi::c_void, r: &RECT, col: COLORREF) {
         let br = CreateSolidBrush(col);
         FillRect(hdc, r, br);
         DeleteObject(br);
-    }
-}
-
-unsafe fn draw_rounded_box(
-    hdc: *mut core::ffi::c_void,
-    r: &RECT,
-    fill: COLORREF,
-    border: COLORREF,
-    radius: i32,
-) {
-    let rad = (radius * 2).max(2);
-    unsafe {
-        let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, 1, border);
-        let old_br = SelectObject(hdc, br);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
-}
-
-unsafe fn draw_rounded_outline(
-    hdc: *mut core::ffi::c_void,
-    r: &RECT,
-    border: COLORREF,
-    radius: i32,
-) {
-    let rad = (radius * 2).max(2);
-    unsafe {
-        let null_br = GetStockObject(NULL_BRUSH);
-        let pen = CreatePen(PS_SOLID, 1, border);
-        let old_br = SelectObject(hdc, null_br);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
     }
 }
 
@@ -1982,11 +1011,7 @@ unsafe fn draw_frame(hdc: *mut core::ffi::c_void, r: &RECT, col: COLORREF, t: i3
 }
 
 unsafe fn draw_hline(hdc: *mut core::ffi::c_void, x1: i32, x2: i32, y: i32, col: COLORREF) {
-    unsafe { fill_solid(hdc, &mk_rect(x1, y, (x2 - x1).max(0), 1), col) };
-}
-
-unsafe fn draw_vline(hdc: *mut core::ffi::c_void, x: i32, y1: i32, y2: i32, col: COLORREF) {
-    unsafe { fill_solid(hdc, &mk_rect(x, y1, 1, (y2 - y1).max(0)), col) };
+    unsafe { fill_solid(hdc, &mk_rect(x1, y, x2 - x1, 1), col) };
 }
 
 unsafe fn draw_text(
@@ -2022,66 +1047,6 @@ unsafe fn measure_text(hdc: *mut core::ffi::c_void, font: HFONT, text: &str) -> 
         SelectObject(hdc, old_font);
         size.cx
     }
-}
-
-unsafe fn measure_wrapped_height(
-    hdc: *mut core::ffi::c_void,
-    font: HFONT,
-    text: &str,
-    max_width: i32,
-) -> i32 {
-    if max_width <= 4 || text.is_empty() {
-        return 0;
-    }
-    unsafe {
-        let old_font = SelectObject(hdc, font);
-        let w = to_wide(text);
-        let mut rc = mk_rect(0, 0, max_width, 0);
-        DrawTextW(
-            hdc,
-            w.as_ptr(),
-            (w.len() - 1) as i32,
-            &raw mut rc,
-            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
-        );
-        SelectObject(hdc, old_font);
-        (rc.bottom - rc.top).max(1)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PillStyle {
-    fill: COLORREF,
-    border: COLORREF,
-    text: COLORREF,
-}
-
-/// Paints a compact status/version pill badge and returns its total width.
-unsafe fn paint_pill(
-    hdc: *mut core::ffi::c_void,
-    font: HFONT,
-    dpi: u32,
-    origin: (i32, i32, i32),
-    label: &str,
-    style: PillStyle,
-) -> i32 {
-    let (x, y, h) = origin;
-    let tw = unsafe { measure_text(hdc, font, label) };
-    let pad_x = scale(8, dpi);
-    let w = tw + pad_x * 2;
-    let r = mk_rect(x, y, w, h);
-    unsafe {
-        draw_flat_box(hdc, &r, style.fill, style.border);
-        draw_text(
-            hdc,
-            font,
-            style.text,
-            label,
-            r,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-    }
-    w
 }
 
 /// Draws the app icon, or a flat "A" emblem when no icon resource is available.
@@ -2146,7 +1111,6 @@ enum BtnKind {
 #[derive(Clone, Copy, Default)]
 struct BtnState {
     hovered: bool,
-    hover_t: f32,
     pressed: bool,
     focused: bool,
     disabled: bool,
@@ -2176,11 +1140,6 @@ unsafe fn paint_button(
     kind: BtnKind,
     st: BtnState,
 ) {
-    let ht = if st.hovered {
-        if st.hover_t > 0.0 { st.hover_t } else { 1.0 }
-    } else {
-        0.0
-    };
     let (fill, border, text) = if st.disabled {
         (Some(COL_BG_INSET), COL_BORDER_SUBTLE, COL_TEXT_MUTED)
     } else {
@@ -2188,47 +1147,43 @@ unsafe fn paint_button(
             BtnKind::Primary => {
                 let f = if st.pressed {
                     COL_ACCENT_PLAY_PRESS
-                } else if ht > 0.0 {
-                    theme::lerp_colorref(COL_ACCENT_PLAY, COL_ACCENT_PLAY_HOVER, ht)
+                } else if st.hovered {
+                    COL_ACCENT_PLAY_HOVER
                 } else {
                     COL_ACCENT_PLAY
                 };
-                (Some(f), f, COL_TEXT_ON_ACCENT)
+                (Some(f), f, COL_BG_INSET)
             }
             BtnKind::Danger => {
-                let f = if st.pressed {
-                    COL_ACCENT_DANGER_HOVER
-                } else if ht > 0.0 {
-                    theme::lerp_colorref(COL_ACCENT_DANGER, COL_ACCENT_DANGER_HOVER, ht)
+                let f = if st.hovered || st.pressed {
+                    COL_STATUS_DANGER_HOVER
                 } else {
-                    COL_ACCENT_DANGER
+                    COL_STATUS_DANGER
                 };
-                (Some(f), f, COL_TEXT_ON_ACCENT)
+                (Some(f), f, COL_BG_INSET)
             }
             BtnKind::Secondary => {
                 let f = if st.pressed {
                     COL_BG_INSET
-                } else if ht > 0.0 {
-                    theme::lerp_colorref(COL_BG_SURFACE, COL_BG_SURFACE_HOVER, ht)
+                } else if st.hovered {
+                    COL_BG_SURFACE_HOVER
                 } else {
                     COL_BG_SURFACE
                 };
-                let b = if ht > 0.0 {
-                    theme::lerp_colorref(COL_BORDER, COL_TEXT_MUTED, ht)
+                let b = if st.hovered {
+                    COL_TEXT_MUTED
                 } else {
                     COL_BORDER
                 };
                 (Some(f), b, COL_TEXT_PRIMARY)
             }
             BtnKind::Ghost => {
-                if st.pressed || ht > 0.0 {
-                    let f = if st.pressed {
-                        COL_BG_SURFACE_HOVER
-                    } else {
-                        theme::lerp_colorref(COL_BG_CANVAS, COL_BG_SURFACE_HOVER, ht)
-                    };
-                    let txt = theme::lerp_colorref(COL_ACCENT_BLUE, COL_TEXT_PRIMARY, ht);
-                    (Some(f), f, txt)
+                if st.hovered || st.pressed {
+                    (
+                        Some(COL_BG_SURFACE_HOVER),
+                        COL_BG_SURFACE_HOVER,
+                        COL_TEXT_PRIMARY,
+                    )
                 } else {
                     (None, COL_BORDER, COL_ACCENT_BLUE)
                 }
@@ -2237,22 +1192,15 @@ unsafe fn paint_button(
     };
     unsafe {
         if let Some(fill) = fill {
-            draw_rounded_box(hdc, r, fill, border, scale(8, dpi));
+            draw_flat_box(hdc, r, fill, border);
         }
-        let pad_x = scale(8, dpi);
-        let text_r = RECT {
-            left: (r.left + pad_x).min(r.right),
-            top: r.top,
-            right: (r.right - pad_x).max(r.left),
-            bottom: r.bottom,
-        };
         draw_text(
             hdc,
             fonts.body_bold,
             text,
             label,
-            text_r,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            *r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         if st.focused {
             draw_frame(hdc, &inflate(r, scale(3, dpi)), COL_ACCENT_BLUE, 1);
@@ -3001,7 +1949,6 @@ impl WizardWindowState {
             pressed: enabled && self.pressed == Some(id),
             focused: enabled && self.is_focused(id),
             disabled: !enabled,
-            ..Default::default()
         };
         unsafe { paint_button(hdc, &self.fonts, self.dpi, &r, label, kind, st) };
         if enabled {
@@ -4978,7 +3925,6 @@ impl SplashState {
             pressed: self.pressed == Some(id),
             focused: self.focus_visible && self.focus == Some(id),
             disabled: false,
-            ..Default::default()
         };
         unsafe { paint_button(hdc, &self.fonts, self.dpi, &r, label, kind, st) };
         self.hits.push((id, r));
@@ -5538,55 +4484,25 @@ unsafe extern "system" fn splash_wndproc(
 }
 
 // -----------------------------------------------------------------------------
-// AmericasM 2.0 Launcher Hub: Sidebar Nav, Home (Hero + Preflight + Patch Notes),
-// Servers Browser, Direct Connect, and Settings & Repair
+// Quick Play: Internet, LAN, favorites, recent servers and direct connect
 // -----------------------------------------------------------------------------
 
 const WM_APP_HUB_PING: u32 = WM_APP + 2;
 const HUB_ALERT_POLL_TIMER_ID: usize = 2010;
-const WM_APP_HUB_NEWS: u32 = WM_APP + 3;
-const WM_APP_HUB_PREFLIGHT: u32 = WM_APP + 4;
-const WM_APP_HUB_MEDIA: u32 = WM_APP + 5;
-const TIMER_HUB_ANIM: usize = 3;
-const HUB_ANIM_INTERVAL_MS: u32 = 16;
 const EDIT_HUB_SEARCH_ID: i32 = 2001;
 const EDIT_HUB_DIRECT_ID: i32 = 2002;
-const HUB_CLIENT_W: i32 = theme::LAUNCHER_CLIENT_W;
-const HUB_CLIENT_H: i32 = theme::LAUNCHER_CLIENT_H;
-const HUB_WINDOW_STYLE: u32 = WS_OVERLAPPED
-    | WS_CAPTION
-    | WS_SYSMENU
-    | WS_MINIMIZEBOX
-    | WS_MAXIMIZEBOX
-    | WS_THICKFRAME
-    | WS_CLIPCHILDREN;
-const HUB_ROW_H: i32 = 58;
+const HUB_CLIENT_W: i32 = 720;
+const HUB_CLIENT_H: i32 = 548;
+const HUB_HEADER_H: i32 = 64;
+const HUB_FOOTER_H: i32 = 68;
+const HUB_PAD: i32 = 24;
+const HUB_ROW_H: i32 = 44;
 const HUB_VISIBLE_ROWS: usize = 5;
-const HUB_DIRECT_VISIBLE_RECENTS: usize = 5;
 const HUB_CHECKING_STATUS: &str = "Checking servers...";
 const HUB_NO_INSTALL_STATUS: &str = "AmericasM isn't installed yet. Run AmericasM Setup first.";
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum HubNav {
-    #[default]
-    Home,
-    Servers,
-    DirectConnect,
-    Settings,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HubControlId {
-    NavHome,
-    NavServers,
-    NavDirectConnect,
-    NavSettings,
-    SidebarStatusPill,
-    BtnHomePlay,
-    BtnHomeResume,
-    BtnRefreshNews,
-    NewsCard(usize),
-    PreflightPill(usize),
     TabAll,
     TabInternet,
     TabLan,
@@ -5595,26 +4511,12 @@ enum HubControlId {
     BtnRefreshPing,
     RowSelect(usize),
     RowFavToggle(usize),
-    DetailBack,
-    DetailCopyAddress,
-    DetailJoin,
-    DetailFavorite,
-    DetailWatch,
-    DetailApply,
-    DetailWebsite,
-    DetailDiscord,
-    RecentRowSelect(usize),
-    RecentRowFav(usize),
     CheckSeriesS,
     BtnConnectNow,
     BtnLaunchBrowser,
     BtnExportCrash,
     BtnBackupId,
     BtnRestoreId,
-    BtnSettingsPickFolder,
-    BtnSettingsRepair,
-    BtnSettingsRecheck,
-    BtnSettingsOpenLogs,
     EditSearch,
     EditDirect,
     BtnAlertJoin(u64),
@@ -5633,13 +4535,7 @@ impl HubControlId {
     }
 
     fn in_tab_order(self) -> bool {
-        !matches!(
-            self,
-            Self::RowSelect(_)
-                | Self::RowFavToggle(_)
-                | Self::RecentRowSelect(_)
-                | Self::RecentRowFav(_)
-        )
+        !matches!(self, Self::RowSelect(_) | Self::RowFavToggle(_))
     }
 }
 
@@ -5699,48 +4595,6 @@ struct HubWindowState {
     alerts_config_path: Option<PathBuf>,
     alert_tracker: AvailabilityAlertTracker,
     pending_alert_join: Option<PendingJoinConfirmation>,
-    /// Active left-sidebar navigation destination.
-    nav: HubNav,
-    /// Optional path to `%LOCALAPPDATA%\AmericasM\news-cache.json`.
-    news_cache_path: Option<PathBuf>,
-    /// Current Patch Notes & News feed (cached/offline immediately, updated live off-thread).
-    news_feed: NewsFeed,
-    /// Index of the active patch note shown in the Home reader pane.
-    selected_news: usize,
-    /// Pixel vertical scroll offset inside the Home Patch Notes reader pane.
-    news_scroll_px: i32,
-    /// Computed maximum scroll offset from the last Home paint.
-    news_max_scroll_px: i32,
-    /// Background live news fetch receiver.
-    news_updates: Option<std::sync::mpsc::Receiver<Result<NewsFeed, String>>>,
-    /// Latest non-blocking preflight readiness snapshot.
-    preflight: PreflightReport,
-    /// Background preflight evaluation receiver.
-    preflight_updates: Option<std::sync::mpsc::Receiver<PreflightReport>>,
-    /// Scroll offset for the Recent Servers list in Direct Connect.
-    direct_recents_scroll: usize,
-    /// When `Some(endpoint)` on `HubNav::Servers`, displays the Mashup C v2 Server Detail Page.
-    detail_endpoint: Option<String>,
-    /// Local `%LOCALAPPDATA%\AmericasM\media-cache` directory for server icons & banners.
-    media_cache_dir: Option<PathBuf>,
-    /// Decoded GDI+ bitmaps keyed by validated `https://` URL (`None` = unavailable/failed).
-    decoded_media: HashMap<String, Option<DecodedImage>>,
-    /// URLs currently being fetched off-thread so we never duplicate downloads.
-    media_in_flight: HashMap<String, ()>,
-    /// Background media receiver (`(url, Option<raw_bytes>)`).
-    media_updates: Option<std::sync::mpsc::Receiver<(String, Option<Vec<u8>>)>>,
-    /// Sender cloned into off-thread media download workers.
-    media_tx: Option<std::sync::mpsc::Sender<(String, Option<Vec<u8>>)>>,
-    /// On-demand 60 FPS animation state (auto-stops at 0.0% idle CPU).
-    anim: theme::HubAnimator,
-    /// Whether `TIMER_HUB_ANIM` is currently armed on `self.hwnd`.
-    anim_timer_running: bool,
-    /// Timestamp of last animation frame for smooth dt clamping.
-    last_anim_tick: Option<Instant>,
-    /// Endpoints currently watched for open slots (F05 seam).
-    watched_endpoints: Vec<String>,
-    /// Pre-scaled GDI+ HighQualityBicubic Hero artwork cache keyed by `(dst_w, dst_h)`.
-    cached_hero_bmp: Option<CachedHeroBitmap>,
 }
 
 impl HubWindowState {
@@ -5756,39 +4610,24 @@ impl HubWindowState {
         (rc.right - rc.left, rc.bottom - rc.top)
     }
 
-    fn shell_layout(&self, w: i32, h: i32) -> theme::LauncherShellLayout {
-        let footer_h = match self.nav {
-            HubNav::Home | HubNav::Settings => theme::CONTENT_FOOTER_SLIM_H,
-            HubNav::Servers if self.detail_endpoint.is_some() => theme::CONTENT_FOOTER_SLIM_H,
-            HubNav::Servers | HubNav::DirectConnect => theme::CONTENT_FOOTER_H,
-        };
-        theme::compute_shell_layout_with_footer(w, h, self.dpi, footer_h)
-    }
-
-    fn visible_server_rows_for_list(&self, list: RECT) -> usize {
-        let row_h = self.s(HUB_ROW_H).max(1);
-        (((list.bottom - list.top - 2).max(row_h)) / row_h).max(1) as usize
-    }
-
     fn layout(&self, w: i32, h: i32) -> HubLayout {
-        let shell = self.shell_layout(w, h);
-        let body = shell.content_body;
-        let tabs_y = body.top;
-        let search_w = self.s(220);
-        let search = mk_rect(body.right - search_w, tabs_y, search_w, self.s(34));
-        let list_top = tabs_y + self.s(34) + self.s(26);
-        let direct_block_h = self.s(12) + self.s(20) + self.s(36);
-        let avail_list_h = (body.bottom - list_top - direct_block_h).max(self.s(HUB_ROW_H) + 2);
-        let row_h = self.s(HUB_ROW_H).max(1);
-        let rows = ((avail_list_h - 2) / row_h).max(HUB_VISIBLE_ROWS as i32);
-        let list_h = (rows * row_h + 2).min(avail_list_h);
-        let list = mk_rect(body.left, list_top, body.width(), list_h);
+        let pad = self.s(HUB_PAD);
+        let tabs_y = self.s(HUB_HEADER_H) + self.s(16);
+        let search_w = self.s(188);
+        let search = mk_rect(w - pad - search_w, tabs_y, search_w, self.s(34));
+        let list_top = tabs_y + self.s(34) + self.s(28);
+        let list = mk_rect(
+            pad,
+            list_top,
+            w - pad * 2,
+            self.s(HUB_ROW_H) * HUB_VISIBLE_ROWS as i32 + 2,
+        );
         let addr_label_y = list.bottom + self.s(12);
-        let series_w = self.s(176);
+        let series_w = self.s(170);
         let addr = mk_rect(
-            body.left,
+            pad,
             addr_label_y + self.s(20),
-            (body.width() - series_w - self.s(12)).max(self.s(140)),
+            w - pad * 2 - series_w - self.s(12),
             self.s(36),
         );
         let series = mk_rect(
@@ -5797,7 +4636,7 @@ impl HubWindowState {
             series_w,
             addr.bottom - addr.top,
         );
-        let status = to_rect(shell.status_slot);
+        let status = mk_rect(pad, addr.bottom + self.s(10), w - pad * 2, self.s(34));
         HubLayout {
             tabs_y,
             search,
@@ -5806,7 +4645,7 @@ impl HubWindowState {
             addr,
             series,
             status,
-            footer_top: shell.content_footer.top,
+            footer_top: h - self.s(HUB_FOOTER_H),
         }
     }
 
@@ -5815,54 +4654,30 @@ impl HubWindowState {
             return;
         }
         let (w, h) = self.client_size();
-        let shell = self.shell_layout(w, h);
         let l = self.layout(w, h);
-        let dc = theme::compute_direct_connect_layout(shell.content_body, self.dpi);
         let eh = self.s(20);
         unsafe {
-            let show_search = self.nav == HubNav::Servers && self.detail_endpoint.is_none();
             if !self.search_edit.is_null() {
-                if show_search {
-                    let x = l.search.left + self.s(34);
-                    MoveWindow(
-                        self.search_edit,
-                        x,
-                        l.search.top + (l.search.bottom - l.search.top - eh) / 2,
-                        (l.search.right - self.s(10) - x).max(20),
-                        eh,
-                        1,
-                    );
-                    ShowWindow(self.search_edit, SW_SHOW);
-                } else {
-                    if GetFocus() == self.search_edit {
-                        SetFocus(self.hwnd);
-                    }
-                    ShowWindow(self.search_edit, SW_HIDE);
-                }
+                let x = l.search.left + self.s(34);
+                MoveWindow(
+                    self.search_edit,
+                    x,
+                    l.search.top + (l.search.bottom - l.search.top - eh) / 2,
+                    l.search.right - self.s(10) - x,
+                    eh,
+                    1,
+                );
             }
             if !self.direct_edit.is_null() {
-                let target_box = match self.nav {
-                    HubNav::Servers if self.detail_endpoint.is_none() => Some(l.addr),
-                    HubNav::DirectConnect => Some(to_rect(dc.address_box)),
-                    HubNav::Home | HubNav::Settings | HubNav::Servers => None,
-                };
-                if let Some(box_r) = target_box {
-                    let x = box_r.left + self.s(12);
-                    MoveWindow(
-                        self.direct_edit,
-                        x,
-                        box_r.top + (box_r.bottom - box_r.top - eh) / 2,
-                        (box_r.right - self.s(10) - x).max(20),
-                        eh,
-                        1,
-                    );
-                    ShowWindow(self.direct_edit, SW_SHOW);
-                } else {
-                    if GetFocus() == self.direct_edit {
-                        SetFocus(self.hwnd);
-                    }
-                    ShowWindow(self.direct_edit, SW_HIDE);
-                }
+                let x = l.addr.left + self.s(12);
+                MoveWindow(
+                    self.direct_edit,
+                    x,
+                    l.addr.top + (l.addr.bottom - l.addr.top - eh) / 2,
+                    l.addr.right - self.s(10) - x,
+                    eh,
+                    1,
+                );
             }
         }
     }
@@ -5882,190 +4697,6 @@ impl HubWindowState {
             }
         }
         drop(old);
-    }
-
-    fn nav_index(nav: HubNav) -> usize {
-        match nav {
-            HubNav::Home => 0,
-            HubNav::Servers => 1,
-            HubNav::DirectConnect => 2,
-            HubNav::Settings => 3,
-        }
-    }
-
-    fn sync_anim_timer(&mut self) {
-        if self.hwnd.is_null() {
-            return;
-        }
-        if self.anim.is_active() {
-            if !self.anim_timer_running {
-                unsafe {
-                    SetTimer(self.hwnd, TIMER_HUB_ANIM, HUB_ANIM_INTERVAL_MS, None);
-                }
-                self.anim_timer_running = true;
-                self.last_anim_tick = Some(Instant::now());
-            }
-        } else {
-            self.stop_anim_timer();
-        }
-    }
-
-    fn stop_anim_timer(&mut self) {
-        if self.anim_timer_running && !self.hwnd.is_null() {
-            unsafe {
-                KillTimer(self.hwnd, TIMER_HUB_ANIM);
-            }
-        }
-        self.anim_timer_running = false;
-        self.last_anim_tick = None;
-    }
-
-    fn on_anim_tick(&mut self) {
-        let now = Instant::now();
-        let dt = self
-            .last_anim_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.016);
-        self.last_anim_tick = Some(now);
-        let still_active = self.anim.step(dt);
-        self.news_scroll_px = self.anim.scroll_px().clamp(0, self.news_max_scroll_px);
-        if !still_active {
-            self.stop_anim_timer();
-        }
-        self.invalidate();
-    }
-
-    fn ensure_media_loaded(&mut self, url: &str) {
-        if self.hwnd.is_null() || self.decoded_media.contains_key(url) || self.media_in_flight.contains_key(url) {
-            return;
-        }
-        let Some((clean_url, _)) = media::validate_media_url(url) else {
-            self.decoded_media.insert(url.to_owned(), None);
-            return;
-        };
-        if let Some(ref dir) = self.media_cache_dir
-            && let Some(bytes) = media::load_cached_media_bytes(dir, &clean_url)
-        {
-            self.decoded_media.insert(url.to_owned(), decode_image_bgra(&bytes));
-            return;
-        }
-        let tx = match &self.media_tx {
-            Some(tx) => tx.clone(),
-            None => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.media_updates = Some(rx);
-                self.media_tx = Some(tx.clone());
-                tx
-            }
-        };
-        self.media_in_flight.insert(url.to_owned(), ());
-        let key = url.to_owned();
-        let cache_dir = self.media_cache_dir.clone();
-        let window = self.hwnd as usize;
-        let _ = thread::Builder::new()
-            .name("americasm-media".to_owned())
-            .spawn(move || {
-                let res = media::fetch_server_media_bytes(
-                    &clean_url,
-                    cache_dir.as_deref(),
-                    media::MEDIA_FETCH_TIMEOUT,
-                )
-                .ok();
-                let _ = tx.send((key, res));
-                unsafe {
-                    PostMessageW(window as HWND, WM_APP_HUB_MEDIA, 0, 0);
-                }
-            });
-    }
-
-    fn apply_media_updates(&mut self) {
-        let mut arrived = Vec::new();
-        if let Some(ref rx) = self.media_updates {
-            while let Ok(item) = rx.try_recv() {
-                arrived.push(item);
-            }
-        }
-        if arrived.is_empty() {
-            return;
-        }
-        for (url, bytes) in arrived {
-            self.media_in_flight.remove(&url);
-            let decoded = bytes.as_deref().and_then(decode_image_bgra);
-            self.decoded_media.insert(url, decoded);
-        }
-        self.invalidate();
-    }
-
-    fn open_server_detail(&mut self, endpoint: String) {
-        self.nav = HubNav::Servers;
-        self.detail_endpoint = Some(endpoint.clone());
-        self.selected_endpoint = Some(endpoint.clone());
-        self.set_direct_text(&endpoint);
-        self.hovered = None;
-        self.pressed = None;
-        self.focus = None;
-        self.anim.trigger_tab_reveal(self.s(6) as f32);
-        if let Some(entry) = self
-            .all_entries
-            .iter()
-            .find(|e| e.endpoint.eq_ignore_ascii_case(&endpoint))
-            .cloned()
-        {
-            if let Some(ref u) = entry.icon_url {
-                self.ensure_media_loaded(u);
-            }
-            if let Some(ref u) = entry.banner_url {
-                self.ensure_media_loaded(u);
-            }
-        }
-        self.layout_edits();
-        self.sync_anim_timer();
-        self.invalidate();
-    }
-
-    fn close_server_detail(&mut self) {
-        if self.detail_endpoint.take().is_some() {
-            self.hovered = None;
-            self.pressed = None;
-            self.focus = None;
-            self.anim.trigger_tab_reveal(self.s(5) as f32);
-            self.layout_edits();
-            self.sync_anim_timer();
-            self.invalidate();
-        }
-    }
-
-    fn active_detail_server(&self) -> Option<&HubServerEntry> {
-        let ep = self.detail_endpoint.as_deref()?;
-        self.all_entries
-            .iter()
-            .find(|e| e.endpoint.eq_ignore_ascii_case(ep))
-            .or_else(|| self.filtered_entries.first())
-    }
-
-    fn set_nav(&mut self, next: HubNav) {
-        if self.nav == next && self.detail_endpoint.is_none() {
-            return;
-        }
-        self.nav = next;
-        self.detail_endpoint = None;
-        self.hovered = None;
-        self.pressed = None;
-        self.focus = None;
-        let (w, h) = self.client_size();
-        if w > 0 && h > 0 {
-            let shell = self.shell_layout(w, h);
-            let target_y = shell.nav_items[Self::nav_index(next)].top as f32;
-            self.anim.set_nav_indicator_target(target_y);
-        }
-        self.anim.trigger_tab_reveal(self.s(6) as f32);
-        self.layout_edits();
-        self.sync_anim_timer();
-        self.invalidate();
-    }
-
-    fn recent_servers(&self) -> Vec<HubServerEntry> {
-        filter_hub_servers(&self.all_entries, "", HubTab::Recents)
     }
 
     fn refresh_filtered(&mut self) {
@@ -6098,10 +4729,6 @@ impl HubWindowState {
         }
         let max_scroll = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS);
         self.scroll = self.scroll.min(max_scroll);
-        let max_recents = self
-            .tab_counts[4]
-            .saturating_sub(HUB_DIRECT_VISIBLE_RECENTS);
-        self.direct_recents_scroll = self.direct_recents_scroll.min(max_recents);
     }
 
     fn invalidate(&self) {
@@ -6183,76 +4810,6 @@ impl HubWindowState {
         }
     }
 
-    fn refresh_news(&mut self) {
-        if self.news_updates.is_some() || self.hwnd.is_null() {
-            return;
-        }
-        let window = self.hwnd as usize;
-        if let Ok(rx) = news::start_news_refresh(self.news_cache_path.clone(), move || unsafe {
-            PostMessageW(window as HWND, WM_APP_HUB_NEWS, 0, 0);
-        }) {
-            self.news_updates = Some(rx);
-            self.invalidate();
-        }
-    }
-
-    fn refresh_preflight(&mut self) {
-        if self.hwnd.is_null() {
-            let appdata = self
-                .target_dir
-                .as_deref()
-                .and_then(|d| resolve_active_appdata_for_target(d, false));
-            self.preflight =
-                preflight::evaluate_preflight(self.target_dir.as_deref(), appdata.as_ref());
-            return;
-        }
-        self.preflight = PreflightReport::checking();
-        let window = self.hwnd as usize;
-        if let Ok(rx) = preflight::start_preflight_check(self.target_dir.clone(), move || unsafe {
-            PostMessageW(window as HWND, WM_APP_HUB_PREFLIGHT, 0, 0);
-        }) {
-            self.preflight_updates = Some(rx);
-            self.invalidate();
-        }
-    }
-
-    fn apply_news_updates(&mut self) {
-        let Some(rx) = self.news_updates.take() else {
-            return;
-        };
-        if let Ok(result) = rx.try_recv() {
-            if let Ok(feed) = result
-                && !feed.items.is_empty()
-            {
-                let selected_id = self
-                    .news_feed
-                    .items
-                    .get(self.selected_news)
-                    .map(|item| item.id.clone());
-                self.news_feed = feed;
-                self.selected_news = selected_id
-                    .and_then(|id| self.news_feed.items.iter().position(|item| item.id == id))
-                    .unwrap_or(0);
-                self.news_scroll_px = 0;
-            }
-            self.invalidate();
-        } else {
-            self.news_updates = Some(rx);
-        }
-    }
-
-    fn apply_preflight_updates(&mut self) {
-        let Some(rx) = self.preflight_updates.take() else {
-            return;
-        };
-        if let Ok(report) = rx.try_recv() {
-            self.preflight = report;
-            self.invalidate();
-        } else {
-            self.preflight_updates = Some(rx);
-        }
-    }
-
     fn apply_updates(&mut self) {
         self.apply_updates_at(Self::now_unix_secs());
     }
@@ -6319,7 +4876,10 @@ impl HubWindowState {
         self.invalidate();
     }
 
-    fn toggle_favorite_entry(&mut self, entry: &HubServerEntry) {
+    fn toggle_favorite(&mut self, idx: usize) {
+        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
+            return;
+        };
         let new_fav = !entry.favorite;
         let Some(ks_path) = &self.known_servers_path else {
             self.set_status(
@@ -6329,7 +4889,7 @@ impl HubWindowState {
             return;
         };
         if let Err(err) =
-            set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
+                set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
         {
             self.set_status(format!("Couldn't save your favorite: {err}"), true);
             return;
@@ -6356,21 +4916,6 @@ impl HubWindowState {
         self.set_status(text, false);
     }
 
-    fn toggle_favorite(&mut self, idx: usize) {
-        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
-            return;
-        };
-        self.toggle_favorite_entry(&entry);
-    }
-
-    fn toggle_recent_favorite(&mut self, idx: usize) {
-        let recents = self.recent_servers();
-        let Some(entry) = recents.get(idx).cloned() else {
-            return;
-        };
-        self.toggle_favorite_entry(&entry);
-    }
-
     fn selected_index(&self) -> Option<usize> {
         let sel = self.selected_endpoint.as_deref()?;
         self.filtered_entries
@@ -6378,26 +4923,11 @@ impl HubWindowState {
             .position(|e| e.endpoint.eq_ignore_ascii_case(sel))
     }
 
-    fn current_visible_server_rows(&self) -> usize {
-        if self.hwnd.is_null() {
-            let (w, h) = (self.s(HUB_CLIENT_W), self.s(HUB_CLIENT_H));
-            let l = self.layout(w, h);
-            return self.visible_server_rows_for_list(l.list);
-        }
-        let (w, h) = self.client_size();
-        if w <= 0 || h <= 0 {
-            return HUB_VISIBLE_ROWS;
-        }
-        let l = self.layout(w, h);
-        self.visible_server_rows_for_list(l.list)
-    }
-
     fn ensure_visible(&mut self, idx: usize) {
-        let vis = self.current_visible_server_rows();
         if idx < self.scroll {
             self.scroll = idx;
-        } else if idx >= self.scroll + vis {
-            self.scroll = idx + 1 - vis;
+        } else if idx >= self.scroll + HUB_VISIBLE_ROWS {
+            self.scroll = idx + 1 - HUB_VISIBLE_ROWS;
         }
     }
 
@@ -6414,32 +4944,7 @@ impl HubWindowState {
         );
     }
 
-    fn select_recent_row(&mut self, idx: usize) {
-        let recents = self.recent_servers();
-        let Some(entry) = recents.get(idx).cloned() else {
-            return;
-        };
-        self.selected_endpoint = Some(entry.endpoint.clone());
-        self.set_direct_text(&entry.endpoint);
-        self.set_status(
-            format!("Press Connect to join {}.", entry.display_name()),
-            false,
-        );
-    }
-
     fn move_selection(&mut self, delta: i32) {
-        if self.nav == HubNav::Home {
-            if !self.news_feed.items.is_empty() {
-                let last = self.news_feed.items.len() as i32 - 1;
-                let next = (self.selected_news as i32 + delta).clamp(0, last) as usize;
-                if next != self.selected_news {
-                    self.selected_news = next;
-                    self.news_scroll_px = 0;
-                    self.invalidate();
-                }
-            }
-            return;
-        }
         if self.filtered_entries.is_empty() {
             return;
         }
@@ -6452,53 +4957,20 @@ impl HubWindowState {
     }
 
     fn scroll_by(&mut self, rows: i32) {
-        match self.nav {
-            HubNav::Home => {
-                let step = self.s(42);
-                let base = if self.anim.enabled {
-                    self.anim.scroll_target_px()
-                } else {
-                    self.news_scroll_px
-                };
-                let next = (base + rows * step).clamp(0, self.news_max_scroll_px);
-                if next != base || next != self.news_scroll_px {
-                    self.anim.set_scroll_target(next, false);
-                    if !self.anim.enabled {
-                        self.news_scroll_px = next;
-                    }
-                    self.sync_anim_timer();
-                    self.invalidate();
-                }
-            }
-            HubNav::Servers if self.detail_endpoint.is_none() => {
-                let vis = self.current_visible_server_rows();
-                let max = self.filtered_entries.len().saturating_sub(vis) as i32;
-                let next = (self.scroll as i32 + rows).clamp(0, max) as usize;
-                if next != self.scroll {
-                    self.scroll = next;
-                    self.invalidate();
-                }
-            }
-            HubNav::DirectConnect => {
-                let max = self
-                    .tab_counts[4]
-                    .saturating_sub(HUB_DIRECT_VISIBLE_RECENTS) as i32;
-                let next = (self.direct_recents_scroll as i32 + rows).clamp(0, max) as usize;
-                if next != self.direct_recents_scroll {
-                    self.direct_recents_scroll = next;
-                    self.invalidate();
-                }
-            }
-            HubNav::Settings | HubNav::Servers => {}
+        let max = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS) as i32;
+        let next = (self.scroll as i32 + rows).clamp(0, max) as usize;
+        if next != self.scroll {
+            self.scroll = next;
+            self.invalidate();
         }
     }
 
-    fn handle_connect_endpoint(&mut self, raw: &str) {
+    fn handle_connect_now(&mut self) {
         let Some(target_dir) = self.target_dir.clone() else {
             self.set_status(HUB_NO_INSTALL_STATUS, true);
             return;
         };
-        let raw = raw.trim().to_owned();
+        let raw = self.direct_addr.trim().to_owned();
         if raw.is_empty() {
             self.set_status(
                 "Enter a server address first, or pick a server from the list.",
@@ -6510,7 +4982,7 @@ impl HubWindowState {
             Ok(t) => t,
             Err(_) => {
                 self.set_status(
-                    "That address doesn't look right. Use host:port or americasm://join/host:port.",
+                    "That address doesn't look right. Use host:port, for example play.example.com:30120.",
                     true,
                 );
                 return;
@@ -6557,19 +5029,6 @@ impl HubWindowState {
         }
     }
 
-    fn handle_connect_now(&mut self) {
-        let addr = self.direct_addr.clone();
-        self.handle_connect_endpoint(&addr);
-    }
-
-    fn handle_resume_last_server(&mut self) {
-        if let Some(last) = most_recent_hub_server(&self.all_entries).cloned() {
-            self.handle_connect_endpoint(&last.endpoint);
-        } else {
-            self.handle_launch_browser();
-        }
-    }
-
     fn handle_launch_browser(&mut self) {
         let Some(target_dir) = self.target_dir.clone() else {
             self.set_status(HUB_NO_INSTALL_STATUS, true);
@@ -6597,70 +5056,6 @@ impl HubWindowState {
                 pending_recent: None,
             });
             DestroyWindow(self.hwnd);
-        }
-    }
-
-    fn handle_pick_target_folder(&mut self) {
-        let init = self.target_dir.as_deref().filter(|p| p.is_dir());
-        let Some(chosen) = pick_folder_modern(self.hwnd, init) else {
-            return;
-        };
-        if let Some(sf) = default_saved_path_file() {
-            let _ = save_install_path(&sf, &chosen);
-        }
-        if let Some(layout) = resolve_active_appdata_for_target(&chosen, true) {
-            let mut cfg = read_appdata_launcher_config(&layout).unwrap_or_default();
-            cfg.target_runtime_dir = Some(chosen.clone());
-            let _ = write_appdata_launcher_config(&layout, &cfg);
-        }
-        self.target_dir = Some(chosen.clone());
-        let active_appdata = resolve_active_appdata_for_target(&chosen, true);
-        self.known_servers_path = if let Some(ref layout) = active_appdata {
-            let p = layout.known_servers_path();
-            guard_installer_mp_write_path(&p).ok().map(|()| p)
-        } else {
-            known_servers_path_for_target(&chosen).ok()
-        };
-        self.all_entries = self
-            .known_servers_path
-            .as_deref()
-            .and_then(|p| load_hub_servers(p).ok())
-            .unwrap_or_default();
-        self.refresh_filtered();
-        self.refresh_preflight();
-        self.set_status(
-            format!("Game folder updated to {}.", chosen.display()),
-            false,
-        );
-    }
-
-    fn handle_open_logs_folder(&mut self) {
-        let logs_dir = self
-            .target_dir
-            .as_deref()
-            .and_then(|d| resolve_active_appdata_for_target(d, true))
-            .map(|l| l.logs_dir)
-            .or_else(|| AppDataLayout::resolve().map(|l| l.logs_dir))
-            .or_else(|| self.target_dir.as_ref().map(|d| d.join("logs")));
-
-        let Some(dir) = logs_dir else {
-            self.set_status("No logs folder found yet. Launch the game once first.", true);
-            return;
-        };
-        let target = if dir.is_dir() {
-            dir
-        } else if let Some(parent) = dir.parent().filter(|p| p.is_dir()) {
-            parent.to_path_buf()
-        } else {
-            self.set_status(
-                format!("Logs folder does not exist yet: {}", dir.display()),
-                true,
-            );
-            return;
-        };
-        match Command::new("explorer.exe").arg(&target).spawn() {
-            Ok(_) => self.set_status(format!("Opened logs folder: {}", target.display()), false),
-            Err(err) => self.set_status(format!("Couldn't open logs folder: {err}"), true),
         }
     }
 
@@ -6745,44 +5140,6 @@ impl HubWindowState {
 
     fn handle_click(&mut self, id: HubControlId) {
         match id {
-            HubControlId::NavHome => self.set_nav(HubNav::Home),
-            HubControlId::NavServers => self.set_nav(HubNav::Servers),
-            HubControlId::NavDirectConnect => self.set_nav(HubNav::DirectConnect),
-            HubControlId::NavSettings | HubControlId::SidebarStatusPill => {
-                self.set_nav(HubNav::Settings)
-            }
-            HubControlId::BtnHomePlay => self.handle_launch_browser(),
-            HubControlId::BtnHomeResume => self.handle_resume_last_server(),
-            HubControlId::BtnRefreshNews => {
-                self.refresh_news();
-                self.set_status("Refreshing patch notes and news...", false);
-            }
-            HubControlId::NewsCard(idx) => {
-                if idx < self.news_feed.items.len() {
-                    self.selected_news = idx;
-                    self.news_scroll_px = 0;
-                    self.anim.set_scroll_target(0, true);
-                    self.invalidate();
-                }
-            }
-            HubControlId::PreflightPill(idx) => {
-                let detail = self
-                    .preflight
-                    .checks
-                    .get(idx)
-                    .map(|c| format!("{}: {}", c.label, c.detail));
-                let is_warn = self
-                    .preflight
-                    .checks
-                    .get(idx)
-                    .is_some_and(|c| c.tone == PreflightTone::Warn);
-                if is_warn {
-                    self.set_nav(HubNav::Settings);
-                }
-                if let Some(msg) = detail {
-                    self.set_status(msg, is_warn);
-                }
-            }
             HubControlId::TabAll
             | HubControlId::TabInternet
             | HubControlId::TabLan
@@ -6799,137 +5156,9 @@ impl HubWindowState {
                 self.refresh_filtered();
                 self.invalidate();
             }
-            HubControlId::BtnRefreshPing => {
-                self.refresh_servers();
-                if self.nav == HubNav::Home {
-                    self.refresh_news();
-                    self.refresh_preflight();
-                }
-            }
-            HubControlId::RowSelect(idx) => {
-                self.select_row(idx);
-                if let Some(ep) = self.filtered_entries.get(idx).map(|e| e.endpoint.clone()) {
-                    self.open_server_detail(ep);
-                }
-            }
+            HubControlId::BtnRefreshPing => self.refresh_servers(),
+            HubControlId::RowSelect(idx) => self.select_row(idx),
             HubControlId::RowFavToggle(idx) => self.toggle_favorite(idx),
-            HubControlId::DetailBack => self.close_server_detail(),
-            HubControlId::DetailCopyAddress => {
-                if let Some(ep) = self.active_detail_server().map(|e| e.endpoint.clone()) {
-                    if copy_text_to_clipboard(self.hwnd, &ep) {
-                        self.set_status(format!("Copied {ep} to clipboard."), false);
-                    } else {
-                        self.set_status(format!("Server address: {ep}"), false);
-                    }
-                }
-            }
-            HubControlId::DetailJoin => {
-                if let Some(ep) = self.active_detail_server().map(|e| e.endpoint.clone()) {
-                    self.handle_connect_endpoint(&ep);
-                } else {
-                    self.handle_connect_now();
-                }
-            }
-            HubControlId::DetailFavorite => {
-                if let Some(ep) = self.active_detail_server().map(|e| e.endpoint.clone()) {
-                    if let Some(pos) = self
-                        .filtered_entries
-                        .iter()
-                        .position(|e| e.endpoint.eq_ignore_ascii_case(&ep))
-                    {
-                        self.toggle_favorite(pos);
-                    } else if let Some(entry) = self
-                        .all_entries
-                        .iter_mut()
-                        .find(|e| e.endpoint.eq_ignore_ascii_case(&ep))
-                    {
-                        entry.favorite = !entry.favorite;
-                        let fav = entry.favorite;
-                        let name = entry.display_name().to_owned();
-                        if let Some(ref ks_path) = self.known_servers_path {
-                            let _ = set_hub_server_favorite(ks_path, &ep, fav, Some(name.as_str()));
-                        }
-                        self.refresh_filtered();
-                        self.invalidate();
-                    }
-                }
-            }
-            HubControlId::DetailWatch => {
-                if let Some((ep, name)) = self
-                    .active_detail_server()
-                    .map(|e| (e.endpoint.clone(), e.display_name().to_owned()))
-                {
-                    if let Some(pos) = self
-                        .watched_endpoints
-                        .iter()
-                        .position(|x| x.eq_ignore_ascii_case(&ep))
-                    {
-                        self.watched_endpoints.remove(pos);
-                        self.set_status(format!("Stopped watching {name}."), false);
-                    } else {
-                        self.watched_endpoints.push(ep);
-                        self.set_status(
-                            format!("Watching {name} — we'll notify you when a slot opens."),
-                            false,
-                        );
-                    }
-                }
-            }
-            HubControlId::DetailApply => {
-                if let Some((name, site, disc)) = self.active_detail_server().map(|e| {
-                    (
-                        e.display_name().to_owned(),
-                        e.website.clone(),
-                        e.discord.clone(),
-                    )
-                }) {
-                    let opened = site
-                        .as_deref()
-                        .is_some_and(|u| open_validated_external_url(u, false))
-                        || disc
-                            .as_deref()
-                            .is_some_and(|u| open_validated_external_url(u, true));
-                    if opened {
-                        self.set_status(
-                            format!("Opened whitelist community link for {name}."),
-                            false,
-                        );
-                    } else {
-                        self.set_status(
-                            format!(
-                                "{name} uses whitelist access — connect to submit or verify your Player ID."
-                            ),
-                            false,
-                        );
-                    }
-                }
-            }
-            HubControlId::DetailWebsite => {
-                if let Some(url) = self
-                    .active_detail_server()
-                    .and_then(|e| e.website.clone())
-                {
-                    if open_validated_external_url(&url, false) {
-                        self.set_status(format!("Opened {url}"), false);
-                    } else {
-                        self.set_status("Website link was blocked by HTTPS safety rules.", true);
-                    }
-                }
-            }
-            HubControlId::DetailDiscord => {
-                if let Some(url) = self
-                    .active_detail_server()
-                    .and_then(|e| e.discord.clone())
-                {
-                    if open_validated_external_url(&url, true) {
-                        self.set_status(format!("Opened Discord invite: {url}"), false);
-                    } else {
-                        self.set_status("Discord invite link was blocked by safety rules.", true);
-                    }
-                }
-            }
-            HubControlId::RecentRowSelect(idx) => self.select_recent_row(idx),
-            HubControlId::RecentRowFav(idx) => self.toggle_recent_favorite(idx),
             HubControlId::CheckSeriesS => {
                 self.series_s_mode = !self.series_s_mode;
                 if let Some(ref target_dir) = self.target_dir {
@@ -6953,19 +5182,6 @@ impl HubWindowState {
             HubControlId::BtnExportCrash => self.handle_export_crash_bundle(),
             HubControlId::BtnBackupId => self.handle_backup_player_id(),
             HubControlId::BtnRestoreId => self.handle_restore_player_id(),
-            HubControlId::BtnSettingsPickFolder => self.handle_pick_target_folder(),
-            HubControlId::BtnSettingsRepair => {
-                if open_setup_window() {
-                    self.set_status("Opened AmericasM Setup for install, repair, or verify.", false);
-                } else {
-                    self.set_status("Couldn't open AmericasM Setup.", true);
-                }
-            }
-            HubControlId::BtnSettingsRecheck => {
-                self.refresh_preflight();
-                self.set_status("Re-checking host runtime and install readiness...", false);
-            }
-            HubControlId::BtnSettingsOpenLogs => self.handle_open_logs_folder(),
             HubControlId::EditSearch => unsafe {
                 SetFocus(self.search_edit);
             },
@@ -7103,10 +5319,8 @@ impl HubWindowState {
         label: &str,
         kind: BtnKind,
     ) {
-        let hovered = self.hovered == Some(id);
         let st = BtnState {
-            hovered,
-            hover_t: if hovered { self.anim.hover_eased() } else { 0.0 },
+            hovered: self.hovered == Some(id),
             pressed: self.pressed == Some(id),
             focused: self.is_focused(id),
             disabled: false,
@@ -7124,7 +5338,7 @@ impl HubWindowState {
     ) {
         let focused = !edit.is_null() && unsafe { GetFocus() } == edit;
         let border = if focused {
-            COL_BORDER_ACTIVE
+            COL_ACCENT_BLUE
         } else if self.hovered == Some(id) {
             COL_TEXT_MUTED
         } else {
@@ -7133,1285 +5347,73 @@ impl HubWindowState {
         unsafe { draw_flat_box(hdc, r, COL_BG_INSET, border) };
     }
 
-    unsafe fn paint_sidebar(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        let sb = to_rect(shell.sidebar);
+    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
+        self.hits.clear();
+        let l = self.layout(w, h);
+        let pad = self.s(HUB_PAD);
+        let header_h = self.s(HUB_HEADER_H);
         let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-        unsafe {
-            fill_solid(hdc, &sb, COL_BG_SIDEBAR);
-            // Crisp 1px vertical divider between sidebar and canvas.
-            fill_solid(
-                hdc,
-                &mk_rect(sb.right - 1, sb.top, 1, sb.bottom - sb.top),
-                COL_BORDER,
-            );
 
-            // Top Brand Lockup
-            let brand = to_rect(shell.sidebar_brand);
-            let icon_sz = self.s(28);
-            draw_brand_mark(
+        unsafe {
+            fill_solid(hdc, &mk_rect(0, 0, w, h), COL_BG_CANVAS);
+
+            // Header
+            fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
+            draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
+            draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
+            let refresh_label = if self.updates.is_some() {
+                "Refreshing..."
+            } else {
+                "Refresh"
+            };
+            let rbw = button_width(
                 hdc,
-                self.icon_small,
-                brand.left,
-                brand.top + (brand.bottom - brand.top - icon_sz) / 2,
-                icon_sz,
-            );
-            let tx = brand.left + icon_sz + self.s(10);
-            draw_text(
-                hdc,
-                self.fonts.section,
-                COL_TEXT_PRIMARY,
-                "AmericasM",
-                mk_rect(tx, brand.top + self.s(2), brand.right - tx, self.s(22)),
-                single,
-            );
-            paint_pill(
-                hdc,
-                self.fonts.micro,
+                &self.fonts,
+                refresh_label,
+                BtnKind::Secondary,
                 self.dpi,
-                (tx, brand.top + self.s(26), self.s(18)),
-                "2.0",
-                PillStyle {
-                    fill: COL_BG_PILL_PLAY,
-                    border: COL_ACCENT_PLAY,
-                    text: COL_STATUS_OK,
-                },
             );
-
-            // Nav Items — Mashup C slim sidebar with smooth animated green active bar & hover lerp
-            let active_idx = Self::nav_index(self.nav);
-            let target_ind_y = shell.nav_items[active_idx].top as f32;
-            self.anim.set_nav_indicator_target(target_ind_y);
-            let ind_y = self.anim.nav_indicator_y(shell.nav_items[active_idx].top);
-
-            let live_summary = summarize_hub_live(&self.all_entries);
-            let nav_specs = [
-                (HubControlId::NavHome, HubNav::Home, ICON_HOME, "Home", None),
-                (
-                    HubControlId::NavServers,
-                    HubNav::Servers,
-                    ICON_SERVERS,
-                    "Servers",
-                    (live_summary.online_servers > 0)
-                        .then(|| live_summary.online_servers.to_string()),
-                ),
-                (
-                    HubControlId::NavDirectConnect,
-                    HubNav::DirectConnect,
-                    ICON_DIRECT,
-                    "Direct Connect",
-                    None,
-                ),
-                (
-                    HubControlId::NavSettings,
-                    HubNav::Settings,
-                    ICON_SETTINGS,
-                    "Settings",
-                    (self.preflight.warning_count() > 0)
-                        .then(|| self.preflight.warning_count().to_string()),
-                ),
-            ];
-            for (i, (id, nav, glyph, label, badge)) in nav_specs.iter().enumerate() {
-                let r = to_rect(shell.nav_items[i]);
-                let active = self.nav == *nav;
-                let hovered = self.hovered == Some(*id);
-                if active {
-                    draw_flat_box(hdc, &r, COL_BG_SURFACE, COL_BORDER);
-                } else if hovered {
-                    let ht = self.anim.hover_eased();
-                    let hfill = theme::lerp_colorref(COL_BG_SIDEBAR, COL_BG_SURFACE_HOVER, ht);
-                    let hborder = theme::lerp_colorref(COL_BG_SIDEBAR, COL_BORDER_SUBTLE, ht);
-                    draw_flat_box(hdc, &r, hfill, hborder);
-                }
-                let icon_col = if active {
-                    COL_ACCENT_LIME
-                } else if hovered {
-                    COL_TEXT_PRIMARY
-                } else {
-                    COL_TEXT_MUTED
-                };
-                let text_col = if active || hovered {
-                    COL_TEXT_PRIMARY
-                } else {
-                    COL_TEXT_SECONDARY
-                };
-                draw_text(
-                    hdc,
-                    self.fonts.icon,
-                    icon_col,
-                    glyph,
-                    mk_rect(r.left + self.s(12), r.top, self.s(20), r.bottom - r.top),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                let mut text_right = r.right - self.s(10);
-                if let Some(count) = badge {
-                    let pill_col = if *nav == HubNav::Settings {
-                        (COL_BG_PILL_WARN, COL_STATUS_WARN, COL_STATUS_WARN)
-                    } else {
-                        (COL_BG_PILL_ACCENT, COL_BORDER, COL_ACCENT_BLUE)
-                    };
-                    let bw = measure_text(hdc, self.fonts.micro, count) + self.s(14);
-                    let ph = self.s(18);
-                    let px = r.right - self.s(8) - bw;
-                    let py = r.top + (r.bottom - r.top - ph) / 2;
-                    let pr = mk_rect(px, py, bw, ph);
-                    draw_flat_box(hdc, &pr, pill_col.0, pill_col.1);
-                    draw_text(
-                        hdc,
-                        self.fonts.micro,
-                        pill_col.2,
-                        count,
-                        pr,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    text_right = px - self.s(6);
-                }
-                draw_text(
-                    hdc,
-                    if active {
-                        self.fonts.body_bold
-                    } else {
-                        self.fonts.body
-                    },
-                    text_col,
-                    label,
-                    mk_rect(
-                        r.left + self.s(38),
-                        r.top,
-                        (text_right - (r.left + self.s(38))).max(0),
-                        r.bottom - r.top,
-                    ),
-                    single | DT_END_ELLIPSIS,
-                );
-                if self.is_focused(*id) {
-                    draw_frame(hdc, &r, COL_ACCENT_BLUE, 1);
-                }
-                self.hits.push(HubHitRegion { id: *id, rect: r });
-            }
-            // Smooth sliding green active-tab indicator bar
-            let ind_ref = to_rect(shell.nav_items[active_idx]);
-            fill_solid(
-                hdc,
-                &mk_rect(
-                    ind_ref.left,
-                    ind_y + self.s(6),
-                    self.s(3),
-                    (ind_ref.bottom - ind_ref.top - self.s(12)).max(self.s(8)),
-                ),
-                COL_ACCENT_PLAY,
-            );
-
-            // Bottom Sidebar Host / Status Pill — clickable to jump straight to Settings
-            let foot = to_rect(shell.sidebar_footer);
-            let foot_hovered = self.hovered == Some(HubControlId::SidebarStatusPill);
-            let foot_bg = if foot_hovered {
-                theme::lerp_colorref(COL_BG_INSET, COL_BG_SURFACE_HOVER, self.anim.hover_eased())
-            } else {
-                COL_BG_INSET
-            };
-            draw_flat_box(
-                hdc,
-                &foot,
-                foot_bg,
-                if foot_hovered { COL_TEXT_MUTED } else { COL_BORDER },
-            );
-            let (host_label, _ver_text, tone) =
-                self.preflight.sidebar_summary(env!("CARGO_PKG_VERSION"));
-            let short_label = if tone == PreflightTone::Ready {
-                match self.preflight.host_name.as_deref() {
-                    Some(h) => format!("{} · Ready", h.to_ascii_uppercase()),
-                    None => "Ready".to_owned(),
-                }
-            } else {
-                host_label
-            };
-            let dot_sz = self.s(8);
-            let dot_col = match tone {
-                PreflightTone::Ready => COL_STATUS_OK,
-                PreflightTone::Info => COL_ACCENT_BLUE,
-                PreflightTone::Warn => COL_STATUS_WARN,
-            };
-            let foot_h = (foot.bottom - foot.top).max(1);
-            fill_solid(
-                hdc,
-                &mk_rect(
-                    foot.left + self.s(12),
-                    foot.top + (foot_h - dot_sz) / 2,
-                    dot_sz,
-                    dot_sz,
-                ),
-                dot_col,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                if tone == PreflightTone::Warn {
-                    COL_STATUS_WARN
-                } else {
-                    COL_TEXT_PRIMARY
-                },
-                &short_label,
-                mk_rect(
-                    foot.left + self.s(26),
-                    foot.top,
-                    (foot.right - foot.left - self.s(34)).max(1),
-                    foot_h,
-                ),
-                single | DT_END_ELLIPSIS,
-            );
-            if self.is_focused(HubControlId::SidebarStatusPill) {
-                draw_frame(hdc, &foot, COL_ACCENT_BLUE, 1);
-            }
-            self.hits.push(HubHitRegion {
-                id: HubControlId::SidebarStatusPill,
-                rect: foot,
-            });
-        }
-    }
-
-    unsafe fn paint_content_header(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        if shell.content_header.height() <= 0 {
-            return;
-        }
-        let hdr = to_rect(shell.content_header);
-        let pad = self.s(theme::CONTENT_PAD);
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-        unsafe {
-            fill_solid(hdc, &hdr, COL_BG_TOPBAR);
-            draw_hline(hdc, hdr.left, hdr.right, hdr.bottom - 1, COL_BORDER);
-
-            let (title, sub, action_id, action_label) = match self.nav {
-                HubNav::Home => (
-                    "Home",
-                    "AmericasM 2.0 · Multiplayer Launcher".to_owned(),
-                    HubControlId::BtnRefreshPing,
-                    if self.updates.is_some() {
-                        "Refreshing..."
-                    } else {
-                        "Refresh"
-                    },
-                ),
-                HubNav::Servers => (
-                    "Servers",
-                    match &self.target_dir {
-                        Some(p) => format!("Game folder: {}", p.display()),
-                        None => HUB_NO_INSTALL_STATUS.to_owned(),
-                    },
-                    HubControlId::BtnRefreshPing,
-                    if self.updates.is_some() {
-                        "Refreshing..."
-                    } else {
-                        "Refresh"
-                    },
-                ),
-                HubNav::DirectConnect => (
-                    "Direct Connect",
-                    "Join by host:port or paste an americasm://join/ invite link".to_owned(),
-                    HubControlId::BtnRefreshPing,
-                    if self.updates.is_some() {
-                        "Refreshing..."
-                    } else {
-                        "Refresh"
-                    },
-                ),
-                HubNav::Settings => (
-                    "Settings & Repair",
-                    "Host runtime, verified installation, launch options, and logs".to_owned(),
-                    HubControlId::BtnSettingsRecheck,
-                    "Re-check",
-                ),
-            };
-
-            let rbw = button_width(hdc, &self.fonts, action_label, BtnKind::Secondary, self.dpi);
-            let btn_h = self.s(32);
-            let btn_r = mk_rect(
-                hdr.right - pad - rbw,
-                hdr.top + (hdr.bottom - hdr.top - btn_h) / 2,
-                rbw,
-                btn_h,
-            );
-            let text_x = hdr.left + pad;
-            let text_w = (btn_r.left - text_x - self.s(12)).max(1);
+            let refresh_r = mk_rect(w - pad - rbw, (header_h - self.s(34)) / 2, rbw, self.s(34));
+            let text_x = pad + self.s(40);
+            let text_w = refresh_r.left - text_x - self.s(12);
             draw_text(
                 hdc,
                 self.fonts.title,
                 COL_TEXT_PRIMARY,
-                title,
-                mk_rect(text_x, hdr.top + self.s(6), text_w, self.s(26)),
+                "Quick Play",
+                mk_rect(text_x, self.s(6), text_w, self.s(28)),
                 single,
             );
+            let sub = match &self.target_dir {
+                Some(p) => format!("Game folder: {}", p.display()),
+                None => HUB_NO_INSTALL_STATUS.to_owned(),
+            };
             draw_text(
                 hdc,
                 self.fonts.small,
                 COL_TEXT_MUTED,
                 &sub,
-                mk_rect(text_x, hdr.top + self.s(32), text_w, self.s(18)),
+                mk_rect(text_x, self.s(34), text_w, self.s(18)),
                 single | DT_PATH_ELLIPSIS,
             );
-            self.button(hdc, action_id, btn_r, action_label, BtnKind::Secondary);
-        }
-    }
-
-    /// Clean, modular status / alert banner slot right above the footer (`l.status`).
-    /// Preserves the exact `layout.status` seam for F05 availability alert banners & F02 actions.
-    unsafe fn paint_status_slot(&mut self, hdc: *mut core::ffi::c_void, status_rect: RECT) {
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-        unsafe {
-            if let Some(pending) = self.pending_alert_join.clone() {
-                let vm = JoinConfirmationViewModel::from_pending(&pending);
-                draw_flat_box(hdc, &status_rect, COL_BG_SURFACE, COL_ACCENT_BLUE);
-                let avail_h = (status_rect.bottom - status_rect.top).max(0);
-                let btn_h = self.s(26).min((avail_h - self.s(2)).max(0)).max(avail_h.min(self.s(18))).min(avail_h);
-                let btn_y = status_rect.top + (avail_h - btn_h) / 2;
-                let gap = self.s(6);
-                let cancel_w =
-                    button_width(hdc, &self.fonts, vm.cancel_label, BtnKind::Secondary, self.dpi);
-                let confirm_w =
-                    button_width(hdc, &self.fonts, vm.confirm_label, BtnKind::Primary, self.dpi);
-                let cancel_r = mk_rect(
-                    status_rect.right - self.s(6) - cancel_w,
-                    btn_y,
-                    cancel_w,
-                    btn_h,
-                );
-                let confirm_r = mk_rect(cancel_r.left - gap - confirm_w, btn_y, confirm_w, btn_h);
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertConfirmJoin(pending.alert_id),
-                    confirm_r,
-                    vm.confirm_label,
-                    BtnKind::Primary,
-                );
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertCancelJoin(pending.alert_id),
-                    cancel_r,
-                    vm.cancel_label,
-                    BtnKind::Secondary,
-                );
-                let msg_text = format!("{}: {}", vm.heading, vm.prompt);
-                let msg_r = mk_rect(
-                    status_rect.left + self.s(10),
-                    status_rect.top,
-                    (confirm_r.left - status_rect.left - self.s(18)).max(0),
-                    status_rect.bottom - status_rect.top,
-                );
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    COL_TEXT_PRIMARY,
-                    &msg_text,
-                    msg_r,
-                    single | DT_END_ELLIPSIS,
-                );
-            } else if let Some(alert) = self.alert_tracker.active_alerts().into_iter().next() {
-                let vm = AlertBannerViewModel::from_alert(&alert);
-                let border = match alert.kind {
-                    AvailabilityAlertKind::ServerCameOnline => COL_STATUS_OK,
-                    AvailabilityAlertKind::SlotAvailable { .. } => COL_ACCENT_BLUE,
-                };
-                draw_flat_box(hdc, &status_rect, COL_BG_SURFACE, border);
-                let avail_h = (status_rect.bottom - status_rect.top).max(0);
-                let btn_h = self.s(26).min((avail_h - self.s(2)).max(0)).max(avail_h.min(self.s(18))).min(avail_h);
-                let btn_y = status_rect.top + (avail_h - btn_h) / 2;
-                let gap = self.s(6);
-                let dismiss_w = button_width(
-                    hdc,
-                    &self.fonts,
-                    vm.secondary_action_label,
-                    BtnKind::Secondary,
-                    self.dpi,
-                );
-                let join_w = button_width(
-                    hdc,
-                    &self.fonts,
-                    vm.primary_action_label,
-                    BtnKind::Primary,
-                    self.dpi,
-                );
-                let dismiss_r = mk_rect(
-                    status_rect.right - self.s(6) - dismiss_w,
-                    btn_y,
-                    dismiss_w,
-                    btn_h,
-                );
-                let join_r = mk_rect(dismiss_r.left - gap - join_w, btn_y, join_w, btn_h);
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertJoin(alert.alert_id),
-                    join_r,
-                    vm.primary_action_label,
-                    BtnKind::Primary,
-                );
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertDismiss(alert.alert_id),
-                    dismiss_r,
-                    vm.secondary_action_label,
-                    BtnKind::Secondary,
-                );
-                let banner_text = format!("[{}] {}", vm.badge_label, vm.title);
-                let text_r = mk_rect(
-                    status_rect.left + self.s(10),
-                    status_rect.top,
-                    (join_r.left - status_rect.left - self.s(18)).max(0),
-                    status_rect.bottom - status_rect.top,
-                );
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    COL_TEXT_PRIMARY,
-                    &banner_text,
-                    text_r,
-                    single | DT_END_ELLIPSIS,
-                );
-            } else if !self.status_line.is_empty() {
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    if self.status_is_error {
-                        COL_STATUS_DANGER
-                    } else {
-                        COL_TEXT_SECONDARY
-                    },
-                    &self.status_line,
-                    status_rect,
-                    single | DT_END_ELLIPSIS,
-                );
-            }
-        }
-    }
-
-    unsafe fn paint_home(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        let reveal_y = self.anim.tab_reveal_offset_px();
-        let mut body = shell.content_body;
-        body.top = (body.top + reveal_y).min(body.bottom);
-        let home = theme::compute_home_layout(body, self.dpi);
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
-        unsafe {
-            // 1. Mashup C Breathing Hero Banner (`docs/media/banner.jpg` 2000x624 unobstructed right
-            // coastal scene, cached GDI+ HighQualityBicubic HBITMAP, solid-to-transparent left scrim, 8px radius)
-            let hero = to_rect(home.hero_card);
-            let rad = self.s(8);
-            draw_rounded_box(hdc, &hero, COL_BG_INSET, COL_BORDER, rad);
-            let art_r = to_rect(home.hero_artwork);
-            let art_w = (art_r.right - art_r.left).max(1);
-            let art_h = (art_r.bottom - art_r.top).max(1);
-            // Position the unobstructed right coastal art (`x = 900..2000` of 2000x624) on the right
-            // ~68% of the banner so it is ALWAYS downsampled and never collides with left Hero copy.
-            let scene_left = art_r.left + (art_w * 32) / 100;
-            let scene_w = (art_r.right - scene_left).max(1);
-            let saved_hero = SaveDC(hdc);
-            let rgn = CreateRoundRectRgn(
-                hero.left + 1,
-                hero.top + 1,
-                hero.right,
-                hero.bottom,
-                rad * 2,
-                rad * 2,
-            );
-            if !rgn.is_null() {
-                SelectClipRgn(hdc, rgn);
-            }
-            fill_solid(hdc, &art_r, theme::COL_HERO_SCRIM);
-            let cache_hit = self
-                .cached_hero_bmp
-                .as_ref()
-                .is_some_and(|c| c.dst_w == scene_w && c.dst_h == art_h && !c.hbitmap.is_null());
-            if !cache_hit
-                && let Some(src) = hero_cover_image()
-            {
-                // Unobstructed coastal artwork starts right after the baked-in left logo panel (`x >= 900`).
-                let region_x = ((src.width * 45) / 100).min(src.width.saturating_sub(1));
-                let region_w = (src.width - region_x).max(1);
-                let (sx, sy, sw, sh) = compute_cover_crop_in_region(
-                    LayoutRect::new(region_x, 0, region_w, src.height),
-                    (scene_w, art_h),
-                    (0.50, 0.52),
-                );
-                if let Some(scaled) = scale_image_bicubic_bgra(src, sx, sy, sw, sh, scene_w, art_h) {
-                    let hbmp = create_hbitmap_from_bgra(hdc, &scaled);
-                    if !hbmp.is_null() {
-                        self.cached_hero_bmp = Some(CachedHeroBitmap {
-                            dst_w: scene_w,
-                            dst_h: art_h,
-                            hbitmap: hbmp,
-                        });
-                    }
-                }
-            }
-            let drew_hero = if let Some(ref cached) = self.cached_hero_bmp
-                && cached.dst_w == scene_w
-                && cached.dst_h == art_h
-                && !cached.hbitmap.is_null()
-            {
-                let mem = CreateCompatibleDC(hdc);
-                if !mem.is_null() {
-                    let old = SelectObject(mem, cached.hbitmap);
-                    let ok = BitBlt(hdc, scene_left, art_r.top, scene_w, art_h, mem, 0, 0, SRCCOPY) != 0;
-                    SelectObject(mem, old);
-                    DeleteDC(mem);
-                    ok
-                } else {
-                    false
-                }
-            } else {
-                cover::draw(hdc, art_r)
-            };
-            if drew_hero {
-                paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, true);
-                paint_alpha_scrim(hdc, art_r, theme::COL_HERO_SCRIM, false);
-            }
-            RestoreDC(hdc, saved_hero);
-            if !rgn.is_null() {
-                DeleteObject(rgn);
-            }
-            draw_rounded_outline(hdc, &hero, COL_BORDER, rad);
-
-            // Clean Mashup C Hero stack: lime eyebrow + bold Play title + live stats + CTAs
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_ACCENT_LIME,
-                "AMERICASM 2.0",
-                to_rect(home.hero_pills),
-                single | DT_END_ELLIPSIS,
-            );
-
-            let live = summarize_hub_live(&self.all_entries);
-            let summary_line = if live.online_servers > 0 {
-                let s_word = if live.online_servers == 1 {
-                    "server"
-                } else {
-                    "servers"
-                };
-                let p_word = if live.total_players == 1 {
-                    "player"
-                } else {
-                    "players"
-                };
-                format!(
-                    "{} {s_word} online · {} {p_word} active right now",
-                    live.online_servers, live.total_players
-                )
-            } else if self.updates.is_some() {
-                "Scanning Internet and LAN servers in the background...".to_owned()
-            } else {
-                "Isolated multiplayer ready · Singleplayer saves stay untouched".to_owned()
-            };
-
-            draw_text(
-                hdc,
-                self.fonts.hero,
-                COL_TEXT_PRIMARY,
-                "Play AmericasM",
-                to_rect(home.hero_title),
-                single | DT_END_ELLIPSIS,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_SECONDARY,
-                &summary_line,
-                to_rect(home.hero_subtitle),
-                single | DT_END_ELLIPSIS,
-            );
-
-            let actions_r = to_rect(home.hero_actions);
-            let btn_h = actions_r.bottom - actions_r.top;
-            let play_label = "▶  Play";
-            let play_w = button_width(hdc, &self.fonts, play_label, BtnKind::Primary, self.dpi)
-                .max(self.s(144));
-            let play_r = mk_rect(actions_r.left, actions_r.top, play_w, btn_h);
-            self.button(hdc, HubControlId::BtnHomePlay, play_r, play_label, BtnKind::Primary);
-
-            let recent = most_recent_hub_server(&self.all_entries).cloned();
-            let (sec_id, sec_label) = match recent {
-                Some(ref r) => (
-                    HubControlId::BtnHomeResume,
-                    format!("Resume {}", r.display_name()),
-                ),
-                None => (HubControlId::NavServers, "Browse Servers".to_owned()),
-            };
-            let avail_sec_w = (actions_r.right - (play_r.right + self.s(12))).max(0);
-            let sec_w = button_width(hdc, &self.fonts, &sec_label, BtnKind::Secondary, self.dpi)
-                .min(avail_sec_w);
-            if sec_w >= self.s(96) {
-                let sec_r = mk_rect(play_r.right + self.s(12), actions_r.top, sec_w, btn_h);
-                self.button(hdc, sec_id, sec_r, &sec_label, BtnKind::Secondary);
-            }
-
-            // 2. Mashup C Unified Calm Patch Notes Card (header tabs + full-width scrollable notes)
-            let card = to_rect(home.news_card);
-            let hdr = to_rect(home.news_header);
-            draw_flat_box(hdc, &card, COL_BG_SURFACE, COL_BORDER);
-            draw_hline(hdc, card.left + 1, card.right - 1, hdr.bottom - 1, COL_BORDER_SUBTLE);
-
-            let pad_x = self.s(20);
-            let hdr_h = (hdr.bottom - hdr.top).max(1);
-            let heading_w = measure_text(hdc, self.fonts.section, "Patch Notes");
-            draw_text(
-                hdc,
-                self.fonts.section,
-                COL_TEXT_PRIMARY,
-                "Patch Notes",
-                mk_rect(hdr.left + pad_x, hdr.top, heading_w + self.s(6), hdr_h),
-                single,
-            );
-            let mut left_x = hdr.left + pad_x + heading_w + self.s(10);
-            let ver_w = paint_pill(
-                hdc,
-                self.fonts.micro,
-                self.dpi,
-                (left_x, hdr.top + (hdr_h - self.s(20)) / 2, self.s(20)),
-                "2.0",
-                PillStyle {
-                    fill: COL_BG_PILL_PLAY,
-                    border: COL_ACCENT_PLAY,
-                    text: COL_ACCENT_LIME,
-                },
-            );
-            left_x += ver_w + self.s(8);
-
-            let src = self.news_feed.source;
-            if src != NewsSource::BuiltIn {
-                let (sf, sb, st) = match src {
-                    NewsSource::Live => (COL_BG_PILL_OK, COL_STATUS_OK, COL_STATUS_OK),
-                    NewsSource::Cached => (COL_BG_PILL_ACCENT, COL_ACCENT_BLUE, COL_ACCENT_BLUE),
-                    NewsSource::BuiltIn => (COL_BG_SURFACE, COL_BORDER, COL_TEXT_MUTED),
-                };
-                let sw = paint_pill(
-                    hdc,
-                    self.fonts.micro,
-                    self.dpi,
-                    (left_x, hdr.top + (hdr_h - self.s(20)) / 2, self.s(20)),
-                    src.badge_label(),
-                    PillStyle {
-                        fill: sf,
-                        border: sb,
-                        text: st,
-                    },
-                );
-                left_x += sw + self.s(8);
-            }
-
-            // Right-aligned release switcher tabs + quiet Refresh action inside the header bar
-            let items = self.news_feed.items.clone();
-            let news_btn_label = if self.news_updates.is_some() {
-                "Checking..."
-            } else {
-                "Refresh"
-            };
-            let nbw = button_width(hdc, &self.fonts, news_btn_label, BtnKind::Ghost, self.dpi);
-            let mut right_x = hdr.right - pad_x;
-            let tab_h = self.s(28).min(hdr_h);
-            let tab_y = hdr.top + (hdr_h - tab_h) / 2;
-            if right_x - nbw >= left_x + self.s(8) {
-                self.button(
-                    hdc,
-                    HubControlId::BtnRefreshNews,
-                    mk_rect(right_x - nbw, tab_y, nbw, tab_h),
-                    news_btn_label,
-                    BtnKind::Ghost,
-                );
-                right_x -= nbw + self.s(6);
-            }
-            for idx in (0..items.len().min(3)).rev() {
-                let item = &items[idx];
-                let lbl = if !item.version.is_empty() {
-                    item.version.as_str()
-                } else {
-                    item.tag.as_str()
-                };
-                let selected = idx == self.selected_news;
-                let tab_font = if selected {
-                    self.fonts.body_bold
-                } else {
-                    self.fonts.small
-                };
-                let tw = (measure_text(hdc, tab_font, lbl) + self.s(22)).max(self.s(52));
-                if right_x - tw < left_x + self.s(6) {
-                    continue;
-                }
-                let tr = mk_rect(right_x - tw, tab_y, tw, tab_h);
-                let id = HubControlId::NewsCard(idx);
-                let hovered = self.hovered == Some(id);
-                if selected {
-                    draw_flat_box(hdc, &tr, COL_BG_INSET, COL_BORDER);
-                } else if hovered {
-                    draw_flat_box(
-                        hdc,
-                        &tr,
-                        theme::lerp_colorref(COL_BG_SURFACE, COL_BG_SURFACE_HOVER, self.anim.hover_eased()),
-                        COL_BORDER_SUBTLE,
-                    );
-                }
-                draw_text(
-                    hdc,
-                    if selected {
-                        self.fonts.body_bold
-                    } else {
-                        self.fonts.small
-                    },
-                    if selected || hovered {
-                        COL_TEXT_PRIMARY
-                    } else {
-                        COL_TEXT_SECONDARY
-                    },
-                    lbl,
-                    tr,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                if self.is_focused(id) {
-                    draw_frame(hdc, &tr, COL_ACCENT_BLUE, 1);
-                }
-                self.hits.push(HubHitRegion { id, rect: tr });
-                right_x -= tw + self.s(6);
-            }
-
-            // Full-width scrollable Patch Notes reader body
-            let reader = to_rect(home.news_reader);
-            if let Some(active) = items.get(self.selected_news).or_else(|| items.first()) {
-                let rx = reader.left + pad_x;
-                let rw = (reader.right - reader.left - pad_x * 2 - self.s(14)).max(1);
-                let viewport = mk_rect(
-                    reader.left + 1,
-                    reader.top,
-                    (reader.right - reader.left - 2).max(1),
-                    (reader.bottom - reader.top - 1).max(1),
-                );
-                let view_h = (viewport.bottom - viewport.top).max(1);
-                let lines = news::build_reader_lines(active);
-
-                let header_block_h = self.s(40);
-                let bullet_indent = self.s(18);
-                let mut total_h = self.s(18) + header_block_h;
-                let mut heights = Vec::with_capacity(lines.len());
-                for line in &lines {
-                    let h = match line.kind {
-                        ReaderLineKind::Summary => {
-                            measure_wrapped_height(hdc, self.fonts.body, &line.text, rw)
-                                + self.s(14)
-                        }
-                        ReaderLineKind::SectionHeading => self.s(28),
-                        ReaderLineKind::Bullet => {
-                            measure_wrapped_height(
-                                hdc,
-                                self.fonts.small,
-                                &line.text,
-                                (rw - bullet_indent).max(1),
-                            ) + self.s(11)
-                        }
-                        ReaderLineKind::Spacer => self.s(12),
-                    };
-                    heights.push(h);
-                    total_h += h;
-                }
-                total_h += self.s(16);
-                self.news_max_scroll_px = (total_h - view_h).max(0);
-                self.anim.clamp_scroll(self.news_max_scroll_px);
-                self.news_scroll_px = if self.anim.enabled {
-                    self.anim.scroll_px().clamp(0, self.news_max_scroll_px)
-                } else {
-                    self.news_scroll_px.clamp(0, self.news_max_scroll_px)
-                };
-
-                let saved = SaveDC(hdc);
-                IntersectClipRect(
-                    hdc,
-                    viewport.left,
-                    viewport.top,
-                    viewport.right,
-                    viewport.bottom,
-                );
-                let mut y = viewport.top + self.s(16) - self.news_scroll_px;
-                // Release title + date on first row
-                let date_w = if active.date.is_empty() {
-                    0
-                } else {
-                    measure_text(hdc, self.fonts.small, &active.date) + self.s(16)
-                };
-                draw_text(
-                    hdc,
-                    self.fonts.title,
-                    COL_TEXT_PRIMARY,
-                    &active.title,
-                    mk_rect(rx, y, (rw - date_w).max(1), self.s(28)),
-                    single | DT_END_ELLIPSIS,
-                );
-                if date_w > 0 {
-                    draw_text(
-                        hdc,
-                        self.fonts.small,
-                        COL_TEXT_MUTED,
-                        &active.date,
-                        mk_rect(rx + rw - date_w, y, date_w, self.s(28)),
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                    );
-                }
-                y += header_block_h;
-
-                for (line, line_h) in lines.iter().zip(&heights) {
-                    let row_bottom = y + *line_h;
-                    if row_bottom >= viewport.top && y <= viewport.bottom {
-                        match line.kind {
-                            ReaderLineKind::Summary => {
-                                draw_text(
-                                    hdc,
-                                    self.fonts.body,
-                                    COL_TEXT_SECONDARY,
-                                    &line.text,
-                                    mk_rect(rx, y, rw, *line_h),
-                                    DT_LEFT | DT_WORDBREAK,
-                                );
-                            }
-                            ReaderLineKind::SectionHeading => {
-                                draw_text(
-                                    hdc,
-                                    self.fonts.micro,
-                                    COL_TEXT_MUTED,
-                                    &line.text.to_ascii_uppercase(),
-                                    mk_rect(rx, y, rw, *line_h),
-                                    single | DT_END_ELLIPSIS,
-                                );
-                            }
-                            ReaderLineKind::Bullet => {
-                                let dot = self.s(5);
-                                fill_solid(
-                                    hdc,
-                                    &mk_rect(rx + self.s(2), y + self.s(7), dot, dot),
-                                    COL_STATUS_OK,
-                                );
-                                draw_text(
-                                    hdc,
-                                    self.fonts.small,
-                                    COL_TEXT_PRIMARY,
-                                    &line.text,
-                                    mk_rect(
-                                        rx + bullet_indent,
-                                        y,
-                                        (rw - bullet_indent).max(1),
-                                        *line_h,
-                                    ),
-                                    DT_LEFT | DT_WORDBREAK,
-                                );
-                            }
-                            ReaderLineKind::Spacer => {}
-                        }
-                    }
-                    y = row_bottom;
-                }
-                RestoreDC(hdc, saved);
-
-                if self.news_max_scroll_px > 0 {
-                    let track = mk_rect(
-                        reader.right - self.s(10),
-                        viewport.top + self.s(8),
-                        self.s(4),
-                        (view_h - self.s(16)).max(1),
-                    );
-                    fill_solid(hdc, &track, COL_BORDER_SUBTLE);
-                    let track_h = (track.bottom - track.top).max(1);
-                    let thumb_h = ((track_h * view_h) / total_h.max(1))
-                        .clamp(self.s(22).min(track_h), track_h);
-                    let thumb_y = track.top
-                        + ((track_h - thumb_h) * self.news_scroll_px)
-                            / self.news_max_scroll_px.max(1);
-                    fill_solid(
-                        hdc,
-                        &mk_rect(track.left, thumb_y, self.s(4), thumb_h),
-                        COL_TEXT_MUTED,
-                    );
-                }
-            }
-        }
-    }
-
-    unsafe fn paint_server_icon(
-        &self,
-        hdc: *mut core::ffi::c_void,
-        rect: RECT,
-        entry: &HubServerEntry,
-        border_col: COLORREF,
-    ) {
-        let drawn_remote = entry
-            .icon_url
-            .as_deref()
-            .and_then(|u| self.decoded_media.get(u))
-            .and_then(|opt| opt.as_ref())
-            .is_some_and(|img| unsafe { draw_decoded_image(hdc, rect, img) });
-        unsafe {
-            if !drawn_remote {
-                let badge = media::monogram_for_server(entry.display_name(), &entry.endpoint);
-                draw_flat_box(hdc, &rect, badge.bg_color, border_col);
-                let font = if rect.right - rect.left >= self.s(48) {
-                    self.fonts.title
-                } else {
-                    self.fonts.body_bold
-                };
-                draw_text(
-                    hdc,
-                    font,
-                    badge.fg_color,
-                    &badge.initials,
-                    rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            } else {
-                draw_frame(hdc, &rect, border_col, 1);
-            }
-        }
-    }
-
-    unsafe fn paint_server_detail(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        let Some(entry) = self.active_detail_server().cloned() else {
-            self.detail_endpoint = None;
-            return;
-        };
-        let mut body = shell.content_body;
-        body.top = (body.top + self.anim.tab_reveal_offset_px()).min(body.bottom);
-        let d = theme::compute_server_detail_layout(body, self.dpi);
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
-        unsafe {
-            // 1. Top back bar (`← Back to Servers` + `Copy address`)
-            let back_r = to_rect(d.back_bar);
-            let back_lbl = "← Back to Servers";
-            let back_w = button_width(hdc, &self.fonts, back_lbl, BtnKind::Ghost, self.dpi);
             self.button(
                 hdc,
-                HubControlId::DetailBack,
-                mk_rect(back_r.left, back_r.top, back_w, back_r.bottom - back_r.top),
-                back_lbl,
-                BtnKind::Ghost,
-            );
-            let copy_lbl = "Copy address";
-            let copy_w = button_width(hdc, &self.fonts, copy_lbl, BtnKind::Secondary, self.dpi);
-            if back_r.right - copy_w > back_r.left + back_w + self.s(8) {
-                self.button(
-                    hdc,
-                    HubControlId::DetailCopyAddress,
-                    mk_rect(
-                        back_r.right - copy_w,
-                        back_r.top,
-                        copy_w,
-                        back_r.bottom - back_r.top,
-                    ),
-                    copy_lbl,
-                    BtnKind::Secondary,
-                );
-            }
-
-            // 2. Full-width Server Banner (remote banner_url w/ HALFTONE or built-in cover fallback)
-            let banner = to_rect(d.banner);
-            draw_flat_box(hdc, &banner, COL_BG_INSET, COL_BORDER);
-            let banner_inner = mk_rect(
-                banner.left + 1,
-                banner.top + 1,
-                (banner.right - banner.left - 2).max(1),
-                (banner.bottom - banner.top - 2).max(1),
-            );
-            let drew_banner = entry
-                .banner_url
-                .as_deref()
-                .and_then(|u| self.decoded_media.get(u))
-                .and_then(|opt| opt.as_ref())
-                .is_some_and(|img| draw_decoded_image(hdc, banner_inner, img));
-            if !drew_banner {
-                let _ = cover::draw(hdc, banner_inner);
-            }
-            paint_alpha_scrim(hdc, banner_inner, theme::COL_HERO_SCRIM, false);
-            draw_frame(hdc, &banner, COL_BORDER, 1);
-
-            // 3. Identity & Actions Row + Overlapping 60x60 Server Icon
-            let hero_r = to_rect(d.hero_row);
-            draw_hline(hdc, hero_r.left, hero_r.right, hero_r.bottom - 1, COL_BORDER_SUBTLE);
-            let icon_r = to_rect(d.icon);
-            let cutout = inflate(&icon_r, self.s(3));
-            fill_solid(hdc, &cutout, COL_BG_CANVAS);
-            self.paint_server_icon(hdc, icon_r, &entry, COL_BORDER);
-
-            // Right-aligned actions: ONE primary `#5B8E1C` Join Server + quiet Favorite / Watch / Apply
-            let btn_h = self.s(36).min((hero_r.bottom - hero_r.top - self.s(8)).max(self.s(24)));
-            let btn_y = hero_r.top + ((hero_r.bottom - hero_r.top) - btn_h) / 2;
-            let mut rx = hero_r.right - self.s(8);
-
-            let join_lbl = "Join Server";
-            let join_w = button_width(hdc, &self.fonts, join_lbl, BtnKind::Primary, self.dpi)
-                .max(self.s(122));
-            let join_r = mk_rect(rx - join_w, btn_y, join_w, btn_h);
-            self.button(hdc, HubControlId::DetailJoin, join_r, join_lbl, BtnKind::Primary);
-            rx = join_r.left - self.s(8);
-
-            let is_watched = self
-                .watched_endpoints
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(&entry.endpoint));
-            let watch_lbl = if is_watched { "Watching" } else { "Watch" };
-            let watch_w = button_width(hdc, &self.fonts, watch_lbl, BtnKind::Secondary, self.dpi);
-            if rx - watch_w > icon_r.right + self.s(220) {
-                self.button(
-                    hdc,
-                    HubControlId::DetailWatch,
-                    mk_rect(rx - watch_w, btn_y, watch_w, btn_h),
-                    watch_lbl,
-                    BtnKind::Secondary,
-                );
-                rx -= watch_w + self.s(8);
-            }
-
-            let is_whitelist = entry
-                .tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("whitelist"));
-            if is_whitelist {
-                let apply_lbl = "Apply";
-                let apply_w =
-                    button_width(hdc, &self.fonts, apply_lbl, BtnKind::Secondary, self.dpi);
-                if rx - apply_w > icon_r.right + self.s(220) {
-                    self.button(
-                        hdc,
-                        HubControlId::DetailApply,
-                        mk_rect(rx - apply_w, btn_y, apply_w, btn_h),
-                        apply_lbl,
-                        BtnKind::Secondary,
-                    );
-                    rx -= apply_w + self.s(8);
-                }
-            }
-
-            let fav_lbl = if entry.favorite { "★ Favorited" } else { "☆ Favorite" };
-            let fav_w = button_width(hdc, &self.fonts, fav_lbl, BtnKind::Secondary, self.dpi);
-            if rx - fav_w > icon_r.right + self.s(200) {
-                self.button(
-                    hdc,
-                    HubControlId::DetailFavorite,
-                    mk_rect(rx - fav_w, btn_y, fav_w, btn_h),
-                    fav_lbl,
-                    BtnKind::Secondary,
-                );
-                rx -= fav_w + self.s(12);
-            }
-
-            // Server Name + Live Telemetry left of action buttons
-            let title_x = icon_r.right + self.s(16);
-            let title_w = (rx - title_x).max(self.s(80));
-            draw_text(
-                hdc,
-                self.fonts.title,
-                COL_TEXT_PRIMARY,
-                entry.display_name(),
-                mk_rect(title_x, hero_r.top + self.s(12), title_w, self.s(28)),
-                single | DT_END_ELLIPSIS,
-            );
-            let players_str = match entry.players {
-                Some((cur, max)) => format!("{cur} / {max} players"),
-                None => "Live status pending".to_owned(),
-            };
-            let ping_str = match (entry.online, entry.ping_ms) {
-                (Some(true), Some(ms)) => format!("{ms} ms"),
-                (Some(false), _) => "Offline".to_owned(),
-                _ => "Listed".to_owned(),
-            };
-            let mode_str = if entry.gamemode.is_empty() {
-                "Multiplayer"
-            } else {
-                entry.gamemode.as_str()
-            };
-            let stats_line = format!("{players_str}  ·  {ping_str}  ·  {mode_str}");
-            draw_text(
-                hdc,
-                self.fonts.small,
-                COL_TEXT_SECONDARY,
-                &stats_line,
-                mk_rect(title_x, hero_r.top + self.s(42), title_w, self.s(20)),
-                single | DT_END_ELLIPSIS,
+                HubControlId::BtnRefreshPing,
+                refresh_r,
+                refresh_label,
+                BtnKind::Secondary,
             );
 
-            // 4. Calm 2-Column Body: About (left) + Server Info & Links (right)
-            let about = to_rect(d.about_col);
-            draw_text(
-                hdc,
-                self.fonts.section,
-                COL_TEXT_PRIMARY,
-                "About",
-                mk_rect(about.left, about.top, about.right - about.left, self.s(24)),
-                single,
-            );
-            let desc_text = entry
-                .description
-                .as_deref()
-                .and_then(media::sanitize_server_description)
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} is an AmericasM 2.0 {} server. Join with one click — your singleplayer saves stay completely untouched.",
-                        entry.display_name(),
-                        mode_str
-                    )
-                });
-            let desc_w = (about.right - about.left).max(1);
-            let desc_h = measure_wrapped_height(hdc, self.fonts.body, &desc_text, desc_w)
-                .min((about.bottom - about.top - self.s(64)).max(self.s(24)));
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_SECONDARY,
-                &desc_text,
-                mk_rect(about.left, about.top + self.s(32), desc_w, desc_h),
-                DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
-            );
-
-            // Quiet Tag Chips
-            let tag_y = about.top + self.s(44) + desc_h;
-            if tag_y + self.s(24) <= about.bottom {
-                let mut tx = about.left;
-                let display_tags: Vec<&str> = if entry.tags.is_empty() {
-                    vec![mode_str, if entry.lan { "LAN" } else { "AmericasM 2.0" }]
-                } else {
-                    entry.tags.iter().map(String::as_str).take(6).collect()
-                };
-                for tag in display_tags {
-                    let tw = measure_text(hdc, self.fonts.small, tag) + self.s(18);
-                    if tx + tw > about.right {
-                        break;
-                    }
-                    let tr = mk_rect(tx, tag_y, tw, self.s(24));
-                    draw_flat_box(hdc, &tr, COL_BG_SURFACE, COL_BORDER);
-                    draw_text(
-                        hdc,
-                        self.fonts.small,
-                        COL_TEXT_SECONDARY,
-                        tag,
-                        tr,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    tx += tw + self.s(8);
-                }
-            }
-
-            // Right Info Column separated by crisp vertical hairline
-            let info = to_rect(d.info_col);
-            draw_vline(hdc, info.left - self.s(14), info.top, info.bottom, COL_BORDER_SUBTLE);
-            draw_text(
-                hdc,
-                self.fonts.section,
-                COL_TEXT_PRIMARY,
-                "Server Info",
-                mk_rect(info.left, info.top, info.right - info.left, self.s(24)),
-                single,
-            );
-            let info_w = (info.right - info.left).max(1);
-            let mut iy = info.top + self.s(34);
-            let access_str = if is_whitelist { "Whitelist" } else { "Open" };
-            let net_str = if entry.lan { "Local LAN" } else { "Public Directory" };
-            for (k, v, is_mono) in [
-                ("Address", entry.endpoint.as_str(), true),
-                ("Mode", mode_str, false),
-                ("Network", net_str, false),
-                ("Access", access_str, false),
-            ] {
-                if iy + self.s(22) > info.bottom {
-                    break;
-                }
-                let kw = self.s(74);
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    COL_TEXT_MUTED,
-                    k,
-                    mk_rect(info.left, iy, kw, self.s(20)),
-                    single,
-                );
-                draw_text(
-                    hdc,
-                    if is_mono {
-                        self.fonts.mono
-                    } else {
-                        self.fonts.small
-                    },
-                    COL_TEXT_PRIMARY,
-                    v,
-                    mk_rect(info.left + kw, iy, (info_w - kw).max(1), self.s(20)),
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                iy += self.s(24);
-            }
-
-            // Validated Website & Discord External Link Buttons
-            let valid_site = entry.website.as_deref().and_then(media::validate_website_url);
-            let valid_discord = entry
-                .discord
-                .as_deref()
-                .and_then(media::validate_discord_invite_url);
-            if (valid_site.is_some() || valid_discord.is_some()) && iy + self.s(46) <= info.bottom {
-                iy += self.s(8);
-                draw_hline(hdc, info.left, info.right, iy, COL_BORDER_SUBTLE);
-                iy += self.s(12);
-                if valid_site.is_some() && iy + self.s(32) <= info.bottom {
-                    self.button(
-                        hdc,
-                        HubControlId::DetailWebsite,
-                        mk_rect(info.left, iy, info_w, self.s(32)),
-                        "Open Website ↗",
-                        BtnKind::Secondary,
-                    );
-                    iy += self.s(40);
-                }
-                if valid_discord.is_some() && iy + self.s(32) <= info.bottom {
-                    self.button(
-                        hdc,
-                        HubControlId::DetailDiscord,
-                        mk_rect(info.left, iy, info_w, self.s(32)),
-                        "Join Discord ↗",
-                        BtnKind::Secondary,
-                    );
-                }
-            }
-        }
-    }
-
-    unsafe fn paint_servers(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        w: i32,
-        h: i32,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        if self.detail_endpoint.is_some() {
-            unsafe { self.paint_server_detail(hdc, shell) };
-            return;
-        }
-        let l = self.layout(w, h);
-        let pad_left = shell.content_body.left;
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
-        unsafe {
-            // Filter Tabs
+            // Tabs
             let tab_h = self.s(34);
             draw_hline(
                 hdc,
-                pad_left,
-                l.search.left - self.s(14),
+                pad,
+                l.search.left - self.s(16),
                 l.tabs_y + tab_h - 1,
                 COL_BORDER_SUBTLE,
             );
-            let mut x = pad_left - self.s(7);
+            let mut x = pad - self.s(7);
             for (id, label, tab, ci) in [
                 (HubControlId::TabAll, "All", HubTab::All, 0usize),
                 (HubControlId::TabInternet, "Internet", HubTab::Internet, 1),
@@ -8493,7 +5495,7 @@ impl HubWindowState {
                 rect: l.search,
             });
 
-            // Server table
+            // Server list
             draw_flat_box(hdc, &l.list, COL_BG_INSET, COL_BORDER);
             let row_h = self.s(HUB_ROW_H);
             let total = self.filtered_entries.len();
@@ -8528,21 +5530,14 @@ impl HubWindowState {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
             } else {
-                let vis_rows = self.visible_server_rows_for_list(l.list);
-                let scrollable = total > vis_rows;
+                let scrollable = total > HUB_VISIBLE_ROWS;
                 let sb_w = if scrollable { self.s(12) } else { 0 };
-                let chev_w = self.s(18);
-                let star_w = self.s(30);
-                let stat_w = self.s(76);
-                let chev_x = l.list.right - 1 - sb_w - self.s(10) - chev_w;
-                let star_x = chev_x - self.s(4) - star_w;
-                let ping_x = star_x - self.s(8) - stat_w;
+                let stat_w = self.s(84);
+                let ping_x = l.list.right - 1 - sb_w - self.s(14) - stat_w;
                 let players_x = ping_x - self.s(8) - stat_w;
-                let mode_x = players_x - self.s(118);
-                let icon_sz = self.s(36).min((row_h - self.s(10)).max(self.s(20)));
-                let icon_x = l.list.left + 1 + self.s(12);
-                let server_x = icon_x + icon_sz + self.s(12);
-                let name_w = (mode_x - server_x - self.s(12)).max(self.s(40));
+                let mode_x = players_x - self.s(134);
+                let server_x = l.list.left + 1 + self.s(8) + self.s(30) + self.s(8);
+                let name_w = mode_x - server_x - self.s(12);
                 let numeric = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
                 for (title, left, width, flags) in [
                     ("Server", server_x, name_w, single),
@@ -8555,18 +5550,14 @@ impl HubWindowState {
                         self.fonts.small,
                         COL_TEXT_MUTED,
                         title,
-                        mk_rect(left, l.list.top - self.s(24), width, self.s(20)),
+                        mk_rect(left, l.list.top - self.s(25), width, self.s(22)),
                         flags,
                     );
                 }
-                let entries = self.filtered_entries.clone();
-                let clamped_scroll = self.scroll.min(total.saturating_sub(vis_rows));
-                let end = (clamped_scroll + vis_rows).min(total);
-                for (vis, idx) in (clamped_scroll..end).enumerate() {
+                let entries = &self.filtered_entries;
+                let end = (self.scroll + HUB_VISIBLE_ROWS).min(total);
+                for (vis, idx) in (self.scroll..end).enumerate() {
                     let e = &entries[idx];
-                    if let Some(ref icon_url) = e.icon_url {
-                        self.ensure_media_loaded(icon_url);
-                    }
                     let row = mk_rect(
                         l.list.left + 1,
                         l.list.top + 1 + (vis as i32) * row_h,
@@ -8584,7 +5575,7 @@ impl HubWindowState {
                     let bg = if selected {
                         COL_BG_SURFACE_HOVER
                     } else if row_hovered {
-                        theme::lerp_colorref(COL_BG_INSET, COL_BG_SURFACE, self.anim.hover_eased())
+                        COL_BG_SURFACE
                     } else {
                         COL_BG_INSET
                     };
@@ -8592,12 +5583,15 @@ impl HubWindowState {
                     if vis > 0 {
                         draw_hline(hdc, row.left, row.right, row.top, COL_BORDER_SUBTLE);
                     }
+                    if selected {
+                        fill_solid(
+                            hdc,
+                            &mk_rect(row.left, row.top, self.s(3), row_h),
+                            COL_ACCENT_PLAY,
+                        );
+                    }
 
-                    // Crisp 36x36 Server Icon (decoded icon_url or deterministic monogram badge)
-                    let icon_r = mk_rect(icon_x, row.top + (row_h - icon_sz) / 2, icon_sz, icon_sz);
-                    self.paint_server_icon(hdc, icon_r, e, COL_BORDER);
-
-                    let star = mk_rect(star_x, row.top, star_w, row_h);
+                    let star = mk_rect(row.left + self.s(8), row.top, self.s(30), row_h);
                     let star_hovered = self.hovered == Some(HubControlId::RowFavToggle(idx));
                     draw_text(
                         hdc,
@@ -8617,22 +5611,10 @@ impl HubWindowState {
                         star,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
-                    draw_text(
-                        hdc,
-                        self.fonts.body,
-                        if row_hovered || selected {
-                            COL_TEXT_SECONDARY
-                        } else {
-                            COL_TEXT_MUTED
-                        },
-                        "›",
-                        mk_rect(chev_x, row.top, chev_w, row_h),
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
 
                     let ping_r = mk_rect(ping_x, row.top, stat_w, row_h);
                     let players_r = mk_rect(players_x, row.top, stat_w, row_h);
-                    let mode_r = mk_rect(mode_x, row.top, (players_x - mode_x - self.s(8)).max(1), row_h);
+                    let mode_r = mk_rect(mode_x, row.top, players_x - mode_x - self.s(8), row_h);
                     draw_text(
                         hdc,
                         self.fonts.body,
@@ -8646,6 +5628,7 @@ impl HubWindowState {
                         single | DT_END_ELLIPSIS,
                     );
                     if e.name.trim().is_empty() {
+                        // No name saved yet: the address alone, on one line.
                         draw_text(
                             hdc,
                             self.fonts.mono,
@@ -8655,31 +5638,26 @@ impl HubWindowState {
                             single | DT_END_ELLIPSIS,
                         );
                     } else {
-                        let snippet = e
-                            .description
-                            .as_deref()
-                            .and_then(media::sanitize_server_description)
-                            .unwrap_or_else(|| e.endpoint.clone());
                         draw_text(
                             hdc,
                             self.fonts.body_bold,
                             COL_TEXT_PRIMARY,
                             e.display_name(),
-                            mk_rect(server_x, row.top + self.s(8), name_w, self.s(19)),
+                            mk_rect(server_x, row.top + self.s(5), name_w, self.s(18)),
                             single | DT_END_ELLIPSIS,
                         );
                         draw_text(
                             hdc,
-                            self.fonts.small,
+                            self.fonts.mono,
                             COL_TEXT_MUTED,
-                            &snippet,
-                            mk_rect(server_x, row.top + self.s(28), name_w, self.s(18)),
+                            &e.endpoint,
+                            mk_rect(server_x, row.top + self.s(23), name_w, self.s(16)),
                             single | DT_END_ELLIPSIS,
                         );
                     }
 
                     let (players, players_col) = match e.players {
-                        Some((cur, max)) => (format!("{cur} / {max}"), COL_TEXT_PRIMARY),
+                        Some((cur, max)) => (format!("{cur}/{max}"), COL_TEXT_PRIMARY),
                         None => ("—".to_owned(), COL_TEXT_MUTED),
                     };
                     draw_text(
@@ -8721,15 +5699,15 @@ impl HubWindowState {
                         l.list.right - self.s(9),
                         l.list.top + self.s(4),
                         self.s(4),
-                        (l.list.bottom - l.list.top - self.s(8)).max(1),
+                        (l.list.bottom - l.list.top) - self.s(8),
                     );
                     fill_solid(hdc, &track, COL_BORDER_SUBTLE);
-                    let track_h = (track.bottom - track.top).max(1);
+                    let track_h = track.bottom - track.top;
                     let thumb_h =
-                        ((track_h * vis_rows as i32) / total as i32).clamp(self.s(20).min(track_h), track_h);
-                    let max_scroll = (total - vis_rows) as i32;
+                        ((track_h * HUB_VISIBLE_ROWS as i32) / total as i32).max(self.s(20));
+                    let max_scroll = (total - HUB_VISIBLE_ROWS) as i32;
                     let thumb_y =
-                        track.top + ((track_h - thumb_h) * clamped_scroll as i32) / max_scroll.max(1);
+                        track.top + ((track_h - thumb_h) * self.scroll as i32) / max_scroll.max(1);
                     fill_solid(
                         hdc,
                         &mk_rect(track.left, thumb_y, self.s(4), thumb_h),
@@ -8738,13 +5716,13 @@ impl HubWindowState {
                 }
             }
 
-            // Quick Direct Connect strip below table
+            // Direct connect
             draw_text(
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "DIRECT CONNECT",
-                mk_rect(pad_left, l.addr_label_y, self.s(260), self.s(14)),
+                "Direct connect",
+                mk_rect(pad, l.addr_label_y, self.s(300), self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
             self.edit_frame(hdc, &l.addr, HubControlId::EditDirect, self.direct_edit);
@@ -8784,607 +5762,148 @@ impl HubWindowState {
                 id: HubControlId::CheckSeriesS,
                 rect: l.series,
             });
-        }
-    }
 
-    unsafe fn paint_direct_connect(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        let dc = theme::compute_direct_connect_layout(shell.content_body, self.dpi);
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
-        unsafe {
-            // Connect Card
-            let card = to_rect(dc.connect_card);
-            draw_flat_box(hdc, &card, COL_BG_SURFACE, COL_BORDER);
-            fill_solid(
-                hdc,
-                &mk_rect(card.left + 1, card.top + 1, card.right - card.left - 2, self.s(2)),
-                COL_ACCENT_PLAY,
-            );
-            let inner_x = card.left + self.s(18);
-            let inner_w = card.right - card.left - self.s(36);
-            draw_text(
-                hdc,
-                self.fonts.section,
-                COL_TEXT_PRIMARY,
-                "Server Address or Invite Link",
-                mk_rect(inner_x, card.top + self.s(14), inner_w, self.s(20)),
-                single,
-            );
-            draw_text(
-                hdc,
-                self.fonts.small,
-                COL_TEXT_MUTED,
-                "Supports host:port, IPv4/IPv6, americasm://join/..., and automatic double-paste cleanup.",
-                mk_rect(inner_x, card.top + self.s(34), inner_w, self.s(16)),
-                single | DT_END_ELLIPSIS,
-            );
-
-            let addr_r = to_rect(dc.address_box);
-            self.edit_frame(hdc, &addr_r, HubControlId::EditDirect, self.direct_edit);
-            self.hits.push(HubHitRegion {
-                id: HubControlId::EditDirect,
-                rect: addr_r,
-            });
-            self.button(
-                hdc,
-                HubControlId::BtnConnectNow,
-                to_rect(dc.connect_cta),
-                "Connect",
-                BtnKind::Primary,
-            );
-
-            // Live sanitized preview pill
-            let hint_r = to_rect(dc.validation_hint);
-            let trimmed = self.direct_addr.trim();
-            if trimmed.is_empty() {
+            if let Some(pending) = self.pending_alert_join.clone() {
+                let vm = JoinConfirmationViewModel::from_pending(&pending);
+                draw_flat_box(hdc, &l.status, COL_BG_SURFACE, COL_ACCENT_BLUE);
+                let btn_h = self.s(26);
+                let btn_y = l.status.top + (l.status.bottom - l.status.top - btn_h) / 2;
+                let gap = self.s(6);
+                let cancel_w =
+                    button_width(hdc, &self.fonts, vm.cancel_label, BtnKind::Secondary, self.dpi);
+                let confirm_w =
+                    button_width(hdc, &self.fonts, vm.confirm_label, BtnKind::Primary, self.dpi);
+                let cancel_r = mk_rect(
+                    l.status.right - self.s(6) - cancel_w,
+                    btn_y,
+                    cancel_w,
+                    btn_h,
+                );
+                let confirm_r = mk_rect(cancel_r.left - gap - confirm_w, btn_y, confirm_w, btn_h);
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertConfirmJoin(pending.alert_id),
+                    confirm_r,
+                    vm.confirm_label,
+                    BtnKind::Primary,
+                );
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertCancelJoin(pending.alert_id),
+                    cancel_r,
+                    vm.cancel_label,
+                    BtnKind::Secondary,
+                );
+                let msg_text = format!("{}: {}", vm.heading, vm.prompt);
+                let msg_r = mk_rect(
+                    l.status.left + self.s(10),
+                    l.status.top,
+                    (confirm_r.left - l.status.left - self.s(18)).max(0),
+                    l.status.bottom - l.status.top,
+                );
                 draw_text(
                     hdc,
                     self.fonts.small,
-                    COL_TEXT_MUTED,
-                    "Example: play.americasm.tech:30120 or americasm://join/127.0.0.1:30120",
-                    hint_r,
+                    COL_TEXT_PRIMARY,
+                    &msg_text,
+                    msg_r,
                     single | DT_END_ELLIPSIS,
                 );
-            } else {
-                match sanitize_direct_connect_addr(trimmed) {
-                    Ok(target) => {
-                        let msg = format!("Ready to join {}", target.to_server_addr());
-                        draw_text(
-                            hdc,
-                            self.fonts.small,
-                            COL_STATUS_OK,
-                            &msg,
-                            hint_r,
-                            single | DT_END_ELLIPSIS,
-                        );
-                    }
-                    Err(_) => {
-                        draw_text(
-                            hdc,
-                            self.fonts.small,
-                            COL_STATUS_WARN,
-                            "Enter a valid host:port or americasm://join/ link.",
-                            hint_r,
-                            single | DT_END_ELLIPSIS,
-                        );
-                    }
-                }
-            }
-
-            // Series S toggle
-            let series_r = to_rect(dc.series_s_toggle);
-            let series_hovered = self.hovered == Some(HubControlId::CheckSeriesS);
-            let cy = series_r.top + (series_r.bottom - series_r.top) / 2;
-            paint_checkbox(
-                hdc,
-                &self.fonts,
-                self.dpi,
-                series_r.left + self.s(6),
-                cy,
-                self.series_s_mode,
-                series_hovered,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_PRIMARY,
-                "Series S mode",
-                mk_rect(
-                    series_r.left + self.s(34),
-                    series_r.top,
-                    series_r.right - series_r.left - self.s(34),
-                    series_r.bottom - series_r.top,
-                ),
-                single,
-            );
-            if self.is_focused(HubControlId::CheckSeriesS) {
-                draw_frame(hdc, &series_r, COL_ACCENT_BLUE, 1);
-            }
-            self.hits.push(HubHitRegion {
-                id: HubControlId::CheckSeriesS,
-                rect: series_r,
-            });
-
-            // Recent Servers History
-            let rh = to_rect(dc.recents_header);
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                "RECENT SERVERS",
-                rh,
-                single,
-            );
-            let list_r = to_rect(dc.recents_list);
-            draw_flat_box(hdc, &list_r, COL_BG_INSET, COL_BORDER);
-
-            let recents = self.recent_servers();
-            if recents.is_empty() {
-                draw_text(
-                    hdc,
-                    self.fonts.body,
-                    COL_TEXT_MUTED,
-                    "No recent servers yet. Servers you connect to will appear here for one-click rejoin.",
-                    inflate(&list_r, -self.s(16)),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            } else {
-                let row_h = self.s(42);
-                let visible = ((list_r.bottom - list_r.top - 2) / row_h).max(1) as usize;
-                let max_scroll = recents.len().saturating_sub(visible);
-                let scroll = self.direct_recents_scroll.min(max_scroll);
-                let end = (scroll + visible).min(recents.len());
-                for (vis, idx) in (scroll..end).enumerate() {
-                    let e = &recents[idx];
-                    let row = mk_rect(
-                        list_r.left + 1,
-                        list_r.top + 1 + (vis as i32) * row_h,
-                        (list_r.right - list_r.left) - 2,
-                        row_h,
-                    );
-                    let selected = self
-                        .selected_endpoint
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&e.endpoint));
-                    let hovered = matches!(
-                        self.hovered,
-                        Some(HubControlId::RecentRowSelect(i) | HubControlId::RecentRowFav(i)) if i == idx
-                    );
-                    let bg = if selected {
-                        COL_BG_SURFACE_HOVER
-                    } else if hovered {
-                        COL_BG_SURFACE
-                    } else {
-                        COL_BG_INSET
-                    };
-                    fill_solid(hdc, &row, bg);
-                    if vis > 0 {
-                        draw_hline(hdc, row.left, row.right, row.top, COL_BORDER_SUBTLE);
-                    }
-                    if selected {
-                        fill_solid(
-                            hdc,
-                            &mk_rect(row.left, row.top, self.s(3), row_h),
-                            COL_ACCENT_PLAY,
-                        );
-                    }
-                    let star = mk_rect(row.left + self.s(8), row.top, self.s(30), row_h);
-                    draw_text(
-                        hdc,
-                        self.fonts.icon,
-                        if e.favorite {
-                            COL_STATUS_WARN
-                        } else {
-                            COL_TEXT_MUTED
-                        },
-                        if e.favorite {
-                            ICON_STAR_FILL
-                        } else {
-                            ICON_STAR
-                        },
-                        star,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    let name_x = row.left + self.s(44);
-                    let right_stat_w = self.s(120);
-                    let name_w = (row.right - right_stat_w - name_x - self.s(12)).max(1);
-                    draw_text(
-                        hdc,
-                        self.fonts.body_bold,
-                        COL_TEXT_PRIMARY,
-                        e.display_name(),
-                        mk_rect(name_x, row.top + self.s(4), name_w, self.s(18)),
-                        single | DT_END_ELLIPSIS,
-                    );
-                    draw_text(
-                        hdc,
-                        self.fonts.mono,
-                        COL_TEXT_MUTED,
-                        &e.endpoint,
-                        mk_rect(name_x, row.top + self.s(22), name_w, self.s(16)),
-                        single | DT_END_ELLIPSIS,
-                    );
-                    let stat = match (e.players, e.ping_ms) {
-                        (Some((c, m)), Some(ms)) => format!("{c}/{m} · {ms} ms"),
-                        (Some((c, m)), None) => format!("{c}/{m} players"),
-                        (None, Some(ms)) => format!("{ms} ms"),
-                        (None, None) => "Saved".to_owned(),
-                    };
-                    draw_text(
-                        hdc,
-                        self.fonts.small,
-                        COL_TEXT_SECONDARY,
-                        &stat,
-                        mk_rect(row.right - right_stat_w - self.s(12), row.top, right_stat_w, row_h),
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    self.hits.push(HubHitRegion {
-                        id: HubControlId::RecentRowSelect(idx),
-                        rect: row,
-                    });
-                    self.hits.push(HubHitRegion {
-                        id: HubControlId::RecentRowFav(idx),
-                        rect: star,
-                    });
-                }
-            }
-        }
-    }
-
-    unsafe fn paint_settings(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-    ) {
-        let cfg = theme::compute_settings_layout(shell.content_body, self.dpi);
-        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
-        unsafe {
-            // 0. Live 4-Pill Preflight Readiness Strip (cleanly grouped at top of Settings)
-            let checks: Vec<PreflightCheck> = self.preflight.checks.clone();
-            for (i, pill_layout) in cfg.preflight_pills.iter().enumerate() {
-                let Some(check) = checks.get(i) else {
-                    break;
+            } else if let Some(alert) = self.alert_tracker.active_alerts().into_iter().next() {
+                let vm = AlertBannerViewModel::from_alert(&alert);
+                let border = match alert.kind {
+                    AvailabilityAlertKind::ServerCameOnline => COL_STATUS_OK,
+                    AvailabilityAlertKind::SlotAvailable { .. } => COL_ACCENT_BLUE,
                 };
-                let r = to_rect(*pill_layout);
-                let id = HubControlId::PreflightPill(i);
-                let hovered = self.hovered == Some(id);
-                let (dot_col, val_col, border_col) = match check.tone {
-                    PreflightTone::Ready => (
-                        COL_STATUS_OK,
-                        COL_TEXT_PRIMARY,
-                        if hovered { COL_STATUS_OK } else { COL_BORDER },
-                    ),
-                    PreflightTone::Info => (
-                        COL_ACCENT_BLUE,
-                        COL_TEXT_PRIMARY,
-                        if hovered { COL_ACCENT_BLUE } else { COL_BORDER },
-                    ),
-                    PreflightTone::Warn => (
-                        COL_STATUS_WARN,
-                        COL_STATUS_WARN,
-                        if hovered { COL_STATUS_WARN } else { COL_BORDER },
-                    ),
-                };
-                let fill = if hovered {
-                    theme::lerp_colorref(COL_BG_SURFACE, COL_BG_SURFACE_HOVER, self.anim.hover_eased())
-                } else {
-                    COL_BG_SURFACE
-                };
-                draw_flat_box(hdc, &r, fill, border_col);
-                let dot = self.s(7);
-                fill_solid(
+                draw_flat_box(hdc, &l.status, COL_BG_SURFACE, border);
+                let btn_h = self.s(26);
+                let btn_y = l.status.top + (l.status.bottom - l.status.top - btn_h) / 2;
+                let gap = self.s(6);
+                let dismiss_w = button_width(
                     hdc,
-                    &mk_rect(r.left + self.s(10), r.top + self.s(12), dot, dot),
-                    dot_col,
-                );
-                draw_text(
-                    hdc,
-                    self.fonts.micro,
-                    COL_TEXT_MUTED,
-                    &check.label,
-                    mk_rect(
-                        r.left + self.s(22),
-                        r.top + self.s(8),
-                        (r.right - r.left - self.s(30)).max(1),
-                        self.s(15),
-                    ),
-                    single | DT_END_ELLIPSIS,
-                );
-                draw_text(
-                    hdc,
-                    self.fonts.body_bold,
-                    val_col,
-                    &check.value,
-                    mk_rect(
-                        r.left + self.s(10),
-                        r.top + self.s(26),
-                        (r.right - r.left - self.s(20)).max(1),
-                        self.s(20),
-                    ),
-                    single | DT_END_ELLIPSIS,
-                );
-                if self.is_focused(id) {
-                    draw_frame(hdc, &r, COL_ACCENT_BLUE, 1);
-                }
-                self.hits.push(HubHitRegion { id, rect: r });
-            }
-
-            // 1. Host Runtime & Installation Card
-            let ic = to_rect(cfg.install_card);
-            draw_flat_box(hdc, &ic, COL_BG_SURFACE, COL_BORDER);
-            let ix = ic.left + self.s(16);
-            let iw = ic.right - ic.left - self.s(32);
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                "HOST RUNTIME & INSTALLATION",
-                mk_rect(ix, ic.top + self.s(12), iw, self.s(14)),
-                single,
-            );
-            let host_str = self
-                .preflight
-                .host_name
-                .as_deref()
-                .unwrap_or("No host detected");
-            let pill_w = paint_pill(
-                hdc,
-                self.fonts.micro,
-                self.dpi,
-                (ix, ic.top + self.s(32), self.s(20)),
-                host_str,
-                PillStyle {
-                    fill: if self.preflight.host_name.is_some() {
-                        COL_BG_PILL_OK
-                    } else {
-                        COL_BG_PILL_WARN
-                    },
-                    border: if self.preflight.host_name.is_some() {
-                        COL_STATUS_OK
-                    } else {
-                        COL_STATUS_WARN
-                    },
-                    text: if self.preflight.host_name.is_some() {
-                        COL_STATUS_OK
-                    } else {
-                        COL_STATUS_WARN
-                    },
-                },
-            );
-            let folder_display = self
-                .target_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "No game folder selected yet".to_owned());
-            draw_text(
-                hdc,
-                self.fonts.mono,
-                COL_TEXT_PRIMARY,
-                &folder_display,
-                mk_rect(
-                    ix + pill_w + self.s(10),
-                    ic.top + self.s(31),
-                    (iw - pill_w - self.s(10)).max(1),
-                    self.s(22),
-                ),
-                single | DT_PATH_ELLIPSIS,
-            );
-            let summary_line = self
-                .preflight
-                .checks
-                .iter()
-                .find(|c| c.tone == PreflightTone::Warn)
-                .map(|c| format!("{}: {}", c.label, c.detail))
-                .unwrap_or_else(|| {
-                    "Signed multiplayer files verified · Singleplayer data stays isolated."
-                        .to_owned()
-                });
-            draw_text(
-                hdc,
-                self.fonts.small,
-                if self.preflight.warning_count() > 0 {
-                    COL_STATUS_WARN
-                } else {
-                    COL_TEXT_SECONDARY
-                },
-                &summary_line,
-                mk_rect(ix, ic.top + self.s(60), iw, self.s(18)),
-                single | DT_END_ELLIPSIS,
-            );
-            let btn_y = ic.bottom - self.s(14) - self.s(34);
-            let mut bx = ix;
-            for (id, label, kind) in [
-                (
-                    HubControlId::BtnSettingsPickFolder,
-                    "Change Folder...",
+                    &self.fonts,
+                    vm.secondary_action_label,
                     BtnKind::Secondary,
-                ),
-                (
-                    HubControlId::BtnSettingsRepair,
-                    "Install / Repair / Verify",
+                    self.dpi,
+                );
+                let join_w = button_width(
+                    hdc,
+                    &self.fonts,
+                    vm.primary_action_label,
                     BtnKind::Primary,
-                ),
+                    self.dpi,
+                );
+                let dismiss_r = mk_rect(
+                    l.status.right - self.s(6) - dismiss_w,
+                    btn_y,
+                    dismiss_w,
+                    btn_h,
+                );
+                let join_r = mk_rect(dismiss_r.left - gap - join_w, btn_y, join_w, btn_h);
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertJoin(alert.alert_id),
+                    join_r,
+                    vm.primary_action_label,
+                    BtnKind::Primary,
+                );
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertDismiss(alert.alert_id),
+                    dismiss_r,
+                    vm.secondary_action_label,
+                    BtnKind::Secondary,
+                );
+                let banner_text = format!("[{}] {}", vm.badge_label, vm.title);
+                let text_r = mk_rect(
+                    l.status.left + self.s(10),
+                    l.status.top,
+                    (join_r.left - l.status.left - self.s(18)).max(0),
+                    l.status.bottom - l.status.top,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_PRIMARY,
+                    &banner_text,
+                    text_r,
+                    single | DT_END_ELLIPSIS,
+                );
+            } else if !self.status_line.is_empty() {
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    if self.status_is_error {
+                        COL_STATUS_DANGER
+                    } else {
+                        COL_TEXT_SECONDARY
+                    },
+                    &self.status_line,
+                    l.status,
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                );
+            }
+
+            // Footer
+            let foot_h = self.s(HUB_FOOTER_H);
+            fill_solid(hdc, &mk_rect(0, l.footer_top, w, foot_h), COL_BG_TOPBAR);
+            draw_hline(hdc, 0, w, l.footer_top, COL_BORDER);
+            let btn_h = self.s(36);
+            let by = l.footer_top + (foot_h - btn_h) / 2;
+            let mut right = w - pad;
+            for (id, label, kind) in [
+                (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
                 (
-                    HubControlId::BtnSettingsRecheck,
-                    "Re-run Checks",
+                    HubControlId::BtnLaunchBrowser,
+                    "Open in-game browser",
                     BtnKind::Secondary,
                 ),
             ] {
                 let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
-                if bx + bw <= ic.right - self.s(12) {
-                    self.button(hdc, id, mk_rect(bx, btn_y, bw, self.s(34)), label, kind);
-                    bx += bw + self.s(10);
-                }
-            }
-
-            // 2. Launch Options Card
-            let oc = to_rect(cfg.options_card);
-            draw_flat_box(hdc, &oc, COL_BG_SURFACE, COL_BORDER);
-            let ox = oc.left + self.s(16);
-            let ow = oc.right - oc.left - self.s(32);
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                "LAUNCH OPTIONS",
-                mk_rect(ox, oc.top + self.s(12), ow, self.s(14)),
-                single,
-            );
-            let series_row = mk_rect(ox, oc.top + self.s(32), ow, self.s(28));
-            paint_checkbox(
-                hdc,
-                &self.fonts,
-                self.dpi,
-                series_row.left,
-                series_row.top + self.s(14),
-                self.series_s_mode,
-                self.hovered == Some(HubControlId::CheckSeriesS),
-            );
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                COL_TEXT_PRIMARY,
-                "Series S Performance Mode",
-                mk_rect(series_row.left + self.s(28), series_row.top, self.s(220), self.s(28)),
-                single,
-            );
-            draw_text(
-                hdc,
-                self.fonts.small,
-                COL_TEXT_MUTED,
-                "Lower-memory preset for smoother framerates on modest GPUs",
-                mk_rect(
-                    series_row.left + self.s(236),
-                    series_row.top,
-                    (ow - self.s(236)).max(1),
-                    self.s(28),
-                ),
-                single | DT_END_ELLIPSIS,
-            );
-            if self.is_focused(HubControlId::CheckSeriesS) {
-                draw_frame(hdc, &series_row, COL_ACCENT_BLUE, 1);
-            }
-            self.hits.push(HubHitRegion {
-                id: HubControlId::CheckSeriesS,
-                rect: series_row,
-            });
-
-            draw_hline(
-                hdc,
-                ox,
-                oc.right - self.s(16),
-                oc.top + self.s(68),
-                COL_BORDER_SUBTLE,
-            );
-            let upd_summary = if self.preflight.auto_update_enabled {
-                "Auto-updates: On (checked safely before launch)   ·   Singleplayer saves: Protected"
-            } else {
-                "Auto-updates: Manual (update via Setup)   ·   Singleplayer saves: Protected"
-            };
-            draw_text(
-                hdc,
-                self.fonts.small,
-                COL_TEXT_SECONDARY,
-                upd_summary,
-                mk_rect(ox, oc.top + self.s(76), ow, self.s(20)),
-                single | DT_END_ELLIPSIS,
-            );
-
-            // 3. Diagnostics & Player Identity Card
-            let dc = to_rect(cfg.diagnostics_card);
-            draw_flat_box(hdc, &dc, COL_BG_SURFACE, COL_BORDER);
-            let dx = dc.left + self.s(16);
-            let dw = dc.right - dc.left - self.s(32);
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                "DIAGNOSTICS & PLAYER IDENTITY",
-                mk_rect(dx, dc.top + self.s(12), dw, self.s(14)),
-                single,
-            );
-            draw_text(
-                hdc,
-                self.fonts.small,
-                COL_TEXT_SECONDARY,
-                "Open logs for troubleshooting, export a redacted crash bundle, or back up your persistent Player ID.",
-                mk_rect(dx, dc.top + self.s(30), dw, self.s(18)),
-                single | DT_END_ELLIPSIS,
-            );
-            let dbtn_y = (dc.top + self.s(54)).min(dc.bottom - self.s(10) - self.s(32));
-            let mut dbx = dx;
-            for (id, label) in [
-                (HubControlId::BtnSettingsOpenLogs, "Open Logs Folder"),
-                (HubControlId::BtnExportCrash, "Export Crash Report"),
-                (HubControlId::BtnBackupId, "Back up Player ID"),
-                (HubControlId::BtnRestoreId, "Restore Player ID"),
-            ] {
-                let bw = button_width(hdc, &self.fonts, label, BtnKind::Secondary, self.dpi);
-                if dbx + bw <= dc.right - self.s(12) {
-                    self.button(
-                        hdc,
-                        id,
-                        mk_rect(dbx, dbtn_y, bw, self.s(32)),
-                        label,
-                        BtnKind::Secondary,
-                    );
-                    dbx += bw + self.s(8);
-                }
-            }
-        }
-    }
-
-    unsafe fn paint_footer(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        shell: &theme::LauncherShellLayout,
-        footer_top: i32,
-    ) {
-        if shell.content_footer.height() <= 0 || self.detail_endpoint.is_some() {
-            return;
-        }
-        let foot = mk_rect(
-            shell.content_footer.left,
-            footer_top,
-            shell.content_footer.width(),
-            (shell.content_footer.bottom - footer_top).max(1),
-        );
-        let pad = self.s(theme::CONTENT_PAD);
-        let foot_h = foot.bottom - foot.top;
-        let btn_h = self.s(36);
-        unsafe {
-            fill_solid(hdc, &foot, COL_BG_TOPBAR);
-            draw_hline(hdc, foot.left, foot.right, foot.top, COL_BORDER);
-
-            let mut right = foot.right - pad;
-            let primary_buttons: Vec<(HubControlId, &str, BtnKind)> = match self.nav {
-                HubNav::Home | HubNav::Settings => Vec::new(),
-                HubNav::Servers | HubNav::DirectConnect => vec![
-                    (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
-                    (
-                        HubControlId::BtnLaunchBrowser,
-                        "Open in-game browser",
-                        BtnKind::Secondary,
-                    ),
-                ],
-            };
-            let btn_h_adj = if primary_buttons.is_empty() {
-                self.s(30)
-            } else {
-                btn_h
-            };
-            let by_adj = foot.top + (foot_h - btn_h_adj) / 2;
-            for (id, label, kind) in primary_buttons {
-                let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
-                self.button(hdc, id, mk_rect(right - bw, by_adj, bw, btn_h_adj), label, kind);
+                self.button(hdc, id, mk_rect(right - bw, by, bw, btn_h), label, kind);
                 right -= bw + self.s(10);
             }
-            let mut left = foot.left + pad - self.s(12);
+            let mut left = pad - self.s(12);
             for (id, label) in [
                 (HubControlId::BtnExportCrash, "Crash report"),
                 (HubControlId::BtnBackupId, "Back up player ID"),
@@ -9394,44 +5913,15 @@ impl HubWindowState {
                 if left + bw > right {
                     break;
                 }
-                self.button(
-                    hdc,
-                    id,
-                    mk_rect(left, by_adj, bw, btn_h_adj),
-                    label,
-                    BtnKind::Ghost,
-                );
+                self.button(hdc, id, mk_rect(left, by, bw, btn_h), label, BtnKind::Ghost);
                 left += bw;
             }
         }
     }
-
-    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
-        self.hits.clear();
-        let shell = self.shell_layout(w, h);
-        let l = self.layout(w, h);
-        unsafe {
-            fill_solid(hdc, &mk_rect(0, 0, w, h), COL_BG_CANVAS);
-            self.paint_sidebar(hdc, &shell);
-            self.paint_content_header(hdc, &shell);
-
-            match self.nav {
-                HubNav::Home => self.paint_home(hdc, &shell),
-                HubNav::Servers => self.paint_servers(hdc, w, h, &shell),
-                HubNav::DirectConnect => self.paint_direct_connect(hdc, &shell),
-                HubNav::Settings => self.paint_settings(hdc, &shell),
-            }
-
-            self.paint_status_slot(hdc, l.status);
-            self.paint_footer(hdc, &shell, l.footer_top);
-        }
-    }
 }
 
-/// Opens the AmericasM 2.0 Native Launcher: Home (Hero Play, Preflight readiness, Patch Notes),
-/// Servers browser, Direct Connect, and Settings & Repair.
+/// Opens Quick Play: Internet and LAN servers with live ping, favorites, recent servers and direct connect.
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
-    enable_per_monitor_dpi_v2();
     let appdata_from_env = AppDataLayout::resolve();
     let target_dir = target_override
         .or_else(|| {
@@ -9492,9 +5982,6 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
                 .unwrap_or(false)
         });
 
-    let news_cache_path = news::default_news_cache_path();
-    let initial_news = news::load_initial_news(news_cache_path.as_deref());
-
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide("AmericasMQuickPlayHubWnd");
@@ -9519,11 +6006,9 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         RegisterClassExW(&raw const wc);
 
         let dpi = GetDpiForSystem().max(96);
-        let style = HUB_WINDOW_STYLE;
-        let (raw_w, raw_h) = outer_window_size(HUB_CLIENT_W, HUB_CLIENT_H, style, dpi);
-        let work = monitor_work_area_for(null_mut());
-        let clamped = theme::clamp_outer_to_work_area(raw_w, raw_h, work);
-        let (x, y, win_w, win_h) = (clamped.left, clamped.top, clamped.width(), clamped.height());
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (win_w, win_h) = outer_window_size(HUB_CLIENT_W, HUB_CLIENT_H, style, dpi);
+        let (x, y) = centered_origin(win_w, win_h);
         let icon_header = load_app_icon(hinstance, scale(28, dpi));
 
         let initial_direct = all_entries
@@ -9533,8 +6018,10 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         let initial_sel = all_entries.first().map(|e| e.endpoint.clone());
         let initial_status = if target_dir.is_none() {
             HUB_NO_INSTALL_STATUS
+        } else if all_entries.is_empty() {
+            "Enter a server address to connect, or open the in-game server browser."
         } else {
-            "Welcome to AmericasM 2.0. Click Play or explore Servers."
+            "Pick a server and press Connect, or double-click it."
         };
         let status_is_error = target_dir.is_none();
 
@@ -9575,32 +6062,11 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             alerts_config_path,
             alert_tracker,
             pending_alert_join: None,
-            nav: HubNav::Home,
-            news_cache_path,
-            news_feed: initial_news,
-            selected_news: 0,
-            news_scroll_px: 0,
-            news_max_scroll_px: 0,
-            news_updates: None,
-            preflight: PreflightReport::checking(),
-            preflight_updates: None,
-            direct_recents_scroll: 0,
-            detail_endpoint: None,
-            media_cache_dir: media::default_media_cache_dir(),
-            decoded_media: HashMap::new(),
-            media_in_flight: HashMap::new(),
-            media_updates: None,
-            media_tx: None,
-            anim: theme::HubAnimator::new(system_animations_enabled()),
-            anim_timer_running: false,
-            last_anim_tick: None,
-            watched_endpoints: Vec::new(),
-            cached_hero_bmp: None,
         });
         state.refresh_filtered();
         let state_ptr = Box::into_raw(state);
 
-        let title = to_wide("AmericasM 2.0");
+        let title = to_wide("AmericasM Quick Play");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -9618,7 +6084,7 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         if hwnd.is_null() {
             let final_state = Box::from_raw(state_ptr);
             DeleteObject(final_state.edit_bg_brush);
-            anyhow::bail!("failed to create the AmericasM launcher window");
+            anyhow::bail!("failed to create the AmericasM Quick Play window");
         }
 
         apply_dark_titlebar(hwnd);
@@ -9655,20 +6121,6 @@ unsafe extern "system" fn hub_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match catch_unwind(AssertUnwindSafe(|| unsafe {
-        hub_wndproc_inner(hwnd, msg, wparam, lparam)
-    })) {
-        Ok(res) => res,
-        Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-unsafe fn hub_wndproc_inner(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE {
             let cs =
@@ -9692,17 +6144,12 @@ unsafe fn hub_wndproc_inner(
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 if dpi != st.dpi {
                     st.set_dpi(dpi);
-                    let (rw, rh) = outer_window_size(HUB_CLIENT_W, HUB_CLIENT_H, HUB_WINDOW_STYLE, dpi);
-                    let work = monitor_work_area_for(hwnd);
-                    let clamped = theme::clamp_outer_to_work_area(rw, rh, work);
-                    SetWindowPos(
+                    fit_window_to_dpi(
                         hwnd,
-                        null_mut(),
-                        clamped.left,
-                        clamped.top,
-                        clamped.width(),
-                        clamped.height(),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        HUB_CLIENT_W,
+                        HUB_CLIENT_H,
+                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                        dpi,
                     );
                 }
                 let edit_cls = to_wide("EDIT");
@@ -9712,7 +6159,7 @@ unsafe fn hub_wndproc_inner(
                     0,
                     edit_cls.as_ptr(),
                     to_wide("").as_ptr(),
-                    WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                     0,
                     0,
                     100,
@@ -9726,7 +6173,7 @@ unsafe fn hub_wndproc_inner(
                     0,
                     edit_cls.as_ptr(),
                     to_wide(&st.direct_addr).as_ptr(),
-                    WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                     0,
                     0,
                     100,
@@ -9744,7 +6191,7 @@ unsafe fn hub_wndproc_inner(
                 }
                 if !st.direct_edit.is_null() {
                     SendMessageW(st.direct_edit, WM_SETFONT, st.fonts.mono as WPARAM, 1);
-                    let cue = to_wide("host:port or americasm://join/host:port");
+                    let cue = to_wide("host:port, for example play.example.com:30120");
                     SendMessageW(st.direct_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
                 st.layout_edits();
@@ -9757,30 +6204,6 @@ unsafe fn hub_wndproc_inner(
                     .saturating_mul(1000)
                     .min(u64::from(u32::MAX)) as u32;
                 SetTimer(hwnd, HUB_ALERT_POLL_TIMER_ID, poll_ms, None);
-                st.refresh_news();
-                st.refresh_preflight();
-                0
-            }
-            WM_GETMINMAXINFO => {
-                if lparam != 0 {
-                    let mmi = &mut *(lparam as *mut MINMAXINFO);
-                    let (raw_min_w, raw_min_h) = outer_window_size(
-                        theme::LAUNCHER_MIN_CLIENT_W,
-                        theme::LAUNCHER_MIN_CLIENT_H,
-                        HUB_WINDOW_STYLE,
-                        st.dpi,
-                    );
-                    let work = monitor_work_area_for(hwnd);
-                    let (min_w, min_h) =
-                        theme::clamp_min_track_to_work_area(raw_min_w, raw_min_h, work);
-                    mmi.ptMinTrackSize.x = min_w;
-                    mmi.ptMinTrackSize.y = min_h;
-                }
-                0
-            }
-            WM_SIZE => {
-                st.layout_edits();
-                st.invalidate();
                 0
             }
             WM_DPICHANGED => {
@@ -9825,15 +6248,17 @@ unsafe fn hub_wndproc_inner(
                                 st.refresh_filtered();
                                 st.invalidate();
                             } else {
+                                // Typing another address deselects the list row it no longer
+                                // matches.
                                 if st
                                     .selected_endpoint
                                     .as_deref()
                                     .is_some_and(|s| !s.eq_ignore_ascii_case(text.trim()))
                                 {
                                     st.selected_endpoint = None;
+                                    st.invalidate();
                                 }
                                 st.direct_addr = text;
-                                st.invalidate();
                             }
                         }
                         EN_SETFOCUS => {
@@ -9861,8 +6286,6 @@ unsafe fn hub_wndproc_inner(
                 let hit = st.hit_test(x, y);
                 if hit != st.hovered {
                     st.hovered = hit;
-                    st.anim.on_hover_changed(hit.is_some());
-                    st.sync_anim_timer();
                     st.invalidate();
                 }
                 0
@@ -9871,17 +6294,7 @@ unsafe fn hub_wndproc_inner(
                 st.tracking_mouse = false;
                 if st.hovered.is_some() {
                     st.hovered = None;
-                    st.anim.on_hover_changed(false);
-                    st.sync_anim_timer();
                     st.invalidate();
-                }
-                0
-            }
-            WM_TIMER => {
-                if wparam == TIMER_HUB_ANIM {
-                    st.on_anim_tick();
-                } else if wparam == HUB_ALERT_POLL_TIMER_ID {
-                    st.refresh_servers();
                 }
                 0
             }
@@ -9929,16 +6342,8 @@ unsafe fn hub_wndproc_inner(
                             st.select_row(idx);
                         }
                     }
-                    Some(HubControlId::RecentRowSelect(idx)) => {
-                        let recents = st.recent_servers();
-                        if confirms_selection(&recents, idx, st.selected_endpoint.as_deref()) {
-                            st.select_recent_row(idx);
-                            st.handle_connect_now();
-                        } else {
-                            st.select_recent_row(idx);
-                        }
-                    }
                     Some(id) => {
+                        // Any other control: a fast second click counts as a normal click.
                         st.pressed = Some(id);
                         SetCapture(hwnd);
                         st.invalidate();
@@ -9968,11 +6373,7 @@ unsafe fn hub_wndproc_inner(
                     }
                     VK_RETURN => match st.focus {
                         Some(id) if st.focus_visible && !id.is_edit() => st.handle_click(id),
-                        _ => match st.nav {
-                            HubNav::Home => st.handle_launch_browser(),
-                            HubNav::Servers | HubNav::DirectConnect => st.handle_connect_now(),
-                            HubNav::Settings => {}
-                        },
+                        _ => st.handle_connect_now(),
                     },
                     VK_SPACE => {
                         if let Some(id) = st.focus
@@ -9994,16 +6395,10 @@ unsafe fn hub_wndproc_inner(
                 st.apply_updates();
                 0
             }
-            WM_APP_HUB_NEWS => {
-                st.apply_news_updates();
-                0
-            }
-            WM_APP_HUB_PREFLIGHT => {
-                st.apply_preflight_updates();
-                0
-            }
-            WM_APP_HUB_MEDIA => {
-                st.apply_media_updates();
+            WM_TIMER => {
+                if wparam == HUB_ALERT_POLL_TIMER_ID {
+                    st.refresh_servers();
+                }
                 0
             }
             WM_PAINT => {
@@ -10011,12 +6406,8 @@ unsafe fn hub_wndproc_inner(
                 let hdc = BeginPaint(hwnd, &raw mut ps);
                 let mut rc = mk_rect(0, 0, 0, 0);
                 GetClientRect(hwnd, &raw mut rc);
-                if rc.right <= rc.left || rc.bottom <= rc.top {
-                    EndPaint(hwnd, &raw const ps);
-                    return 0;
-                }
-                let cw = rc.right - rc.left;
-                let ch = rc.bottom - rc.top;
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
                 let mem_dc = CreateCompatibleDC(hdc);
                 let bmp = CreateCompatibleBitmap(hdc, cw, ch);
                 let old_bmp = SelectObject(mem_dc, bmp);
@@ -10036,7 +6427,6 @@ unsafe fn hub_wndproc_inner(
             }
             WM_DESTROY => {
                 KillTimer(hwnd, HUB_ALERT_POLL_TIMER_ID);
-                st.stop_anim_timer();
                 PostQuitMessage(0);
                 0
             }
