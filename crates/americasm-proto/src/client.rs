@@ -1087,11 +1087,7 @@ impl ClientTransport {
             client_time_ms: self.elapsed_ms_u32(now),
         });
         let sent = self.send_packet(&pkt).is_ok();
-        if self.reliable.needs_ack() {
-            for ack_pkt in self.reliable.build_all_pending_acks() {
-                let _ = self.send_packet(&ack_pkt);
-            }
-        }
+        self.flush_pending_acks();
         sent
     }
 
@@ -1761,9 +1757,17 @@ impl ClientTransport {
         }
 
         // 5. Retransmit any unacked reliable packets over encrypted session.
-        let resends = self.reliable.collect_resends(now, self.resend_interval);
+        let mut resends = Vec::new();
+        self.reliable.prepare_resends_into(
+            now,
+            self.resend_interval,
+            &mut resends,
+            crate::reliability::MAX_RETRANSMITS_PER_TICK,
+        );
         for pkt in resends {
-            let _ = self.send_packet(&pkt);
+            if self.try_send_packet(&pkt).is_ok() {
+                self.reliable.commit_resend(pkt.header, now);
+            }
         }
         if self.reliable.is_overflowed() {
             let reason = "Reliable send queue overflow.".to_owned();
@@ -1812,11 +1816,7 @@ impl ClientTransport {
         }
 
         // 8. Flush pending ACKs across ALL dirty reliable lanes promptly.
-        if self.reliable.needs_ack() {
-            for ack_pkt in self.reliable.build_all_pending_acks() {
-                let _ = self.send_packet(&ack_pkt);
-            }
-        }
+        self.flush_pending_acks();
 
         PollOutput {
             events,
@@ -2795,7 +2795,27 @@ impl ClientTransport {
         }
     }
 
+    fn flush_pending_acks(&mut self) {
+        while self.reliable.needs_ack() {
+            let header = self.reliable.prepare_ack_only_header();
+            let packet = Packet { header, payload: PacketPayload::AckOnly };
+            if self.try_send_packet(&packet).is_err() {
+                break;
+            }
+            self.reliable.commit_ack(header);
+        }
+    }
+
     fn send_packet(&mut self, pkt: &Packet) -> Result<(), TransportError> {
+        match self.try_send_packet(pkt) {
+            // Preserve the best-effort contract for new traffic. Resends and
+            // ACK-only frames need the actual socket result before committing.
+            Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result,
+        }
+    }
+
+    fn try_send_packet(&mut self, pkt: &Packet) -> Result<(), TransportError> {
         encode_packet_into(pkt, &mut self.tx_buf)?;
         let HandshakeState::Established(cipher) = &mut self.handshake else {
             return Err(TransportError::NotConnected);
@@ -2804,11 +2824,8 @@ impl ClientTransport {
         let (Some(socket), Some(addr)) = (&mut self.socket, self.server_addr) else {
             return Err(TransportError::NotConnected);
         };
-        match socket.send_to(&self.wire_tx_buf, addr, Instant::now()) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
-            Err(e) => Err(TransportError::Io(e)),
-        }
+        socket.send_to(&self.wire_tx_buf, addr, Instant::now())?;
+        Ok(())
     }
 
     fn send_wire_bytes(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
@@ -5591,6 +5608,28 @@ mod tests {
     }
 
     /// A newer server's unknown reliable message must not block the lane behind it.
+    #[test]
+    fn client_refused_resend_keeps_pending_ack_and_original_deadline() {
+        let mut client = connected_client_with_peers(&[2]);
+        client.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        client.socket = None;
+        let now = Instant::now();
+        client.last_ping_sent = now;
+        client.reliable.reset();
+        client.reliable.try_queue_reliable(
+            ReliableMsg::Ping { nonce: 5, client_time_ms: 0 },
+            now - DEFAULT_RESEND_INTERVAL,
+        ).unwrap();
+        client.handle_packet(chat_packet(1, "hello"), now, 100, &mut Vec::new());
+        assert!(client.reliable.needs_ack());
+        client.poll();
+        assert_eq!(
+            (client.reliable.needs_ack(), client.reliable.collect_resends(now, DEFAULT_RESEND_INTERVAL).len()),
+            (true, 1)
+        );
+    }
+
     #[test]
     fn crossplay_unknown_reliable_tag_is_acked_and_lane_keeps_flowing() {
         let mut client = connected_client_with_peers(&[2]);

@@ -378,16 +378,30 @@ impl ReliableChannel {
     /// Clears `ack_dirty` for the next dirty lane and returns an ack-only [`PacketHeader`].
     #[inline]
     pub fn next_ack_only_header(&mut self) -> PacketHeader {
+        let header = self.prepare_ack_only_header();
+        self.commit_ack(header);
+        header
+    }
+
+    /// Build an ACK without losing it if encoding or the socket fails.
+    pub fn prepare_ack_only_header(&mut self) -> PacketHeader {
         let ack_lane = self.select_ack_lane();
-        let state = &mut self.lanes[ack_lane.as_index()];
-        state.ack_dirty = false;
-        let (ack, ack_bits) = state.ack_pair();
+        let (ack, ack_bits) = self.lanes[ack_lane.as_index()].ack_pair();
         PacketHeader {
             version: PROTOCOL_VERSION,
             flags: header_flags::ACK_ONLY | ack_lane.to_flag_bits(),
             seq: 0,
             ack,
             ack_bits,
+        }
+    }
+
+    /// Clear only the receive state actually covered by a sent header.
+    pub fn commit_ack(&mut self, header: PacketHeader) {
+        let lane = ReliableLane::from_flag_bits(header.flags);
+        let state = &mut self.lanes[lane.as_index()];
+        if state.ack_pair() == (header.ack, header.ack_bits) {
+            state.ack_dirty = false;
         }
     }
 
@@ -593,6 +607,21 @@ impl ReliableChannel {
         out: &mut Vec<Packet>,
         remaining: usize,
     ) {
+        self.prepare_resends_into(now, interval, out, remaining);
+        for packet in out.iter() {
+            self.commit_resend(packet.header, now);
+        }
+    }
+
+    /// Select due packets without changing retry deadlines or pending acknowledgements.
+    /// Call commit_resend for each packet accepted by the transport.
+    pub fn prepare_resends_into(
+        &self,
+        now: Instant,
+        interval: Duration,
+        out: &mut Vec<Packet>,
+        remaining: usize,
+    ) {
         out.clear();
         let limit = remaining.min(MAX_RETRANSMITS_PER_TICK);
         if limit == 0 {
@@ -601,22 +630,18 @@ impl ReliableChannel {
         let start = self.resend_rr_cursor % ReliableLane::COUNT;
         for offset in 0..ReliableLane::COUNT {
             let lane = ReliableLane::ALL[(start + offset) % ReliableLane::COUNT];
-            let state = &mut self.lanes[lane.as_index()];
+            let state = &self.lanes[lane.as_index()];
             if state.in_flight.is_empty() {
                 continue;
             }
             let (ack, ack_bits) = state.ack_pair();
-            let mut sent_any_on_lane = false;
-            for (&seq, entry) in &mut state.in_flight {
+            for (&seq, entry) in &state.in_flight {
                 if out.len() >= limit {
                     break;
                 }
                 let shift = entry.retries.min(4);
                 let backoff = interval.saturating_mul(1u32 << shift);
                 if now.saturating_duration_since(entry.last_sent) >= backoff {
-                    entry.last_sent = now;
-                    entry.retries = entry.retries.saturating_add(1);
-                    sent_any_on_lane = true;
                     out.push(Packet {
                         header: PacketHeader {
                             version: PROTOCOL_VERSION,
@@ -629,14 +654,21 @@ impl ReliableChannel {
                     });
                 }
             }
-            if sent_any_on_lane {
-                state.ack_dirty = false;
-                self.resend_rr_cursor = (lane.as_index() + 1) % ReliableLane::COUNT;
-            }
             if out.len() >= limit {
                 break;
             }
         }
+    }
+
+    /// Start backoff only after a prepared resend reaches the local transport.
+    pub fn commit_resend(&mut self, header: PacketHeader, now: Instant) {
+        let lane = ReliableLane::from_flag_bits(header.flags);
+        if let Some(entry) = self.lanes[lane.as_index()].in_flight.get_mut(&header.seq) {
+            entry.last_sent = now;
+            entry.retries = entry.retries.saturating_add(1);
+            self.resend_rr_cursor = (lane.as_index() + 1) % ReliableLane::COUNT;
+        }
+        self.commit_ack(header);
     }
 
     /// Collects unacknowledged reliable packets due for retransmission.

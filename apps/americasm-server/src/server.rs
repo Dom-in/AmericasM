@@ -7192,7 +7192,7 @@ impl Server {
                 if ran_tick {
                     client.resends_remaining = americasm_proto::MAX_RETRANSMITS_PER_TICK;
                 }
-                client.reliable.collect_resends_limited_into(
+                client.reliable.prepare_resends_into(
                     now,
                     DEFAULT_RESEND_INTERVAL,
                     scratch_resends,
@@ -7212,11 +7212,12 @@ impl Server {
                         client.addr,
                         &mut client.cipher,
                     ) {
+                        client.reliable.commit_resend(pkt.header, now);
                         charge_non_motion_egress(client, wire_tx_buf.len());
                     }
                 }
                 while client.reliable.needs_ack() {
-                    let hdr = client.reliable.next_ack_only_header();
+                    let hdr = client.reliable.prepare_ack_only_header();
                     if encode_ack_only_into(hdr, tx_buf).is_ok()
                         && send_tx_buf_encrypted(
                             socket,
@@ -7227,7 +7228,11 @@ impl Server {
                             &mut client.cipher,
                         )
                     {
+                        client.reliable.commit_ack(hdr);
                         charge_non_motion_egress(client, wire_tx_buf.len());
+                    } else {
+                        // Leave the ACK dirty for a later poll without spinning here.
+                        break;
                     }
                 }
             }
@@ -19462,6 +19467,39 @@ mod tests {
         );
         assert_eq!(c.egress_bytes_sent, 0);
         assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
+    }
+
+    #[test]
+    fn servernet_refused_resend_keeps_pending_ack_and_original_deadline() {
+        let (mut server, pid, _rx, _peer) = servernet_capture_client();
+        let sent = server.next_broadcast_at();
+        server.step(sent);
+        let due = sent + DEFAULT_RESEND_INTERVAL;
+        // Keep this poll between simulated ticks to isolate the resend and ACK-only paths.
+        server.last_broadcast = due;
+        let c = server.clients.get_mut(&pid).unwrap();
+        let good = c.addr;
+        c.addr = "[::1]:9".parse().unwrap(); // IPv6 target on our IPv4 socket
+        c.reliable.reset();
+        let ping = ReliableMsg::Ping { nonce: 3, client_time_ms: 0 };
+        c.reliable.try_queue_reliable_on_lane(ReliableLane::Resources, ping.clone(), sent).unwrap();
+        c.reliable.on_receive_reliable_on_lane(ReliableLane::Resources, 1, ping.clone());
+        c.reliable.on_receive_reliable_on_lane(ReliableLane::Events, 1, ping);
+
+        server.step(due);
+        assert_eq!(server.scratch_resends.len(), 1);
+        let c = server.clients.get_mut(&pid).unwrap();
+        let pending_after_refusal = c.reliable.needs_ack();
+        c.addr = good;
+        server.step(due + Duration::from_millis(1));
+        assert_eq!(
+            (pending_after_refusal, server.scratch_resends.len()),
+            (true, 1),
+            "a refused datagram cannot deliver an ACK or start retry backoff"
+        );
+        assert!(!server.clients.get(&pid).unwrap().reliable.needs_ack());
+        server.step(due + Duration::from_millis(2));
+        assert!(server.scratch_resends.is_empty(), "a successful resend must back off");
     }
 
     #[test]
