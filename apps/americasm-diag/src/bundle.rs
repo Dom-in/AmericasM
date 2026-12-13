@@ -702,8 +702,7 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
             report.client_clean_exit = state
                 .lines()
                 .filter_map(|line| line.split_once('='))
-                .filter(|(key, _)| key.trim() == "stage")
-                .next_back()
+                .rfind(|(key, _)| key.trim() == "stage")
                 .and_then(|(_, value)| match value.trim() {
                     "clean_exit" => Some(true),
                     "attached"
