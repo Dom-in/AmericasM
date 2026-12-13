@@ -530,6 +530,7 @@ pub struct ClientTransport {
     character: Option<CharacterAppearance>,
     character_locked: bool,
     pending_world_events: Vec<WorldSyncEvent>,
+    receive_voice: bool,
     pending_voice_frames: Vec<VoiceFrame>,
     authenticated_manifests: BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>,
     manifest_meta: BTreeMap<String, ManifestAssemblyMeta>,
@@ -632,6 +633,7 @@ impl ClientTransport {
             character: None,
             character_locked: false,
             pending_world_events: Vec::new(),
+            receive_voice: true,
             pending_voice_frames: Vec::new(),
             authenticated_manifests: BTreeMap::new(),
             manifest_meta: BTreeMap::new(),
@@ -1154,6 +1156,15 @@ impl ClientTransport {
     /// Drains all world-sync, combat, environment, and RP character events received since last call.
     pub fn drain_world_events(&mut self) -> Vec<WorldSyncEvent> {
         std::mem::take(&mut self.pending_world_events)
+    }
+
+    /// Stop retaining speech while this listener has voice disabled. Network
+    /// polling continues during silence, including on the background thread.
+    pub fn set_voice_reception(&mut self, enabled: bool) {
+        self.receive_voice = enabled;
+        if !enabled {
+            self.pending_voice_frames.clear();
+        }
     }
 
     /// Drains all encrypted LMP2 positional/radio voice frames received since last call.
@@ -2266,7 +2277,7 @@ impl ClientTransport {
                 }
             }
             PacketPayload::Unreliable(UnreliableMsg::VoiceFrame(frame)) => {
-                if self.status != ConnectionStatus::Connected {
+                if !self.receive_voice || self.status != ConnectionStatus::Connected {
                     return;
                 }
                 if Some(frame.speaker_id) != self.local_player_id
@@ -3103,6 +3114,49 @@ mod tests {
         assert_eq!(seen, vec![(PlayerId(2), 1., 5_040)]);
         assert_eq!(client.take_interp_stats().samples, 1);
         assert_eq!(client.take_interp_stats().samples, 0);
+    }
+
+    #[test]
+    fn disabled_voice_drops_pending_and_new_audio_without_suppressing_fresh_speech() {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut client = connected_client_with_peers(&[2]);
+        let mut sender = ReliableChannel::new();
+        let mut send = |client: &mut ClientTransport, seq| {
+            let frame = VoiceFrame {
+                speaker_id: PlayerId(2),
+                seq,
+                codec_id: 2,
+                sample_rate: 16_000,
+                channels: 1,
+                range: crate::VoiceRange::Normal,
+                radio_freq: if seq % 2 == 0 { 42 } else { 0 },
+                data: vec![1; 16],
+            };
+            let packet = sender.build_unreliable(UnreliableMsg::VoiceFrame(frame));
+            client.handle_packet(packet, now, u64::from(seq), &mut events);
+        };
+        send(&mut client, 1);
+        assert_eq!(client.pending_voice_frames.len(), 1);
+        client.set_voice_reception(false);
+        assert!(
+            client.pending_voice_frames.is_empty(),
+            "queued before disabling"
+        );
+        for seq in 2..=301 {
+            send(&mut client, seq);
+        }
+        assert!(
+            client.pending_voice_frames.is_empty(),
+            "queued during silence"
+        );
+        client.set_voice_reception(true);
+        assert!(client.drain_voice_frames().is_empty());
+        send(&mut client, 302);
+        client.set_voice_reception(true);
+        send(&mut client, 303);
+        let seqs: Vec<_> = client.drain_voice_frames().iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, [302, 303], "new speech on either route");
     }
 
     #[test]

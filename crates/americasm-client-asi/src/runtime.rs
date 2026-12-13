@@ -2356,6 +2356,7 @@ impl AsiRuntime {
             americasm_nui::nui_profile_dir_for_server(&root, &self.last_connected_endpoint)
         });
         self.transport = connected;
+        self.transport.set_voice_reception(self.enable_voice);
     }
 
     fn new() -> Self {
@@ -2364,6 +2365,8 @@ impl AsiRuntime {
             .ok()
             .or_else(|| std::env::var("CTA_MP_VOICE").ok());
         let enable_voice = voice_enabled_from_env(voice_env.as_deref());
+        let mut transport = ClientTransport::new();
+        transport.set_voice_reception(enable_voice);
         Self {
             dll_dir: None,
             host_abi: None,
@@ -2378,7 +2381,7 @@ impl AsiRuntime {
             voice_ptt: false,
             voice_range: VoiceRange::Normal,
             voice_radio_freq: 0,
-            transport: ClientTransport::new(),
+            transport,
             world_sync: StandaloneWorldSync::new(),
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
@@ -3329,13 +3332,19 @@ pub fn set_voice_enabled(enabled: bool) -> bool {
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
+    apply_voice_enabled(&mut rt, enabled);
+    true
+}
+
+fn apply_voice_enabled(rt: &mut AsiRuntime, enabled: bool) {
     rt.enable_voice = enabled;
+    rt.transport.set_voice_reception(enabled);
     if !enabled {
+        rt.active_speakers.clear();
         rt.voice = None;
     } else if rt.enabled && rt.voice_ptt && rt.transport.status() == ConnectionStatus::Connected {
         rt.ensure_voice_initialized();
     }
-    true
 }
 
 /// Sets Push-to-Talk state for 48 kHz Opus proximity/radio voice transmission.
@@ -8740,6 +8749,36 @@ mod tests {
             // Exit, unreadable seat, model change or new life next frame.
             riders.clear();
         }
+    }
+
+    #[test]
+    fn disabling_voice_retires_both_speaking_routes_before_reenable() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        apply_voice_enabled(&mut rt, true);
+        rt.voice = Some(LiveAudioEngine::headless());
+        apply_voice_channel(&mut rt, VoiceRange::Normal, 42);
+        let incoming = [0, 42].map(|radio_freq| americasm_proto::VoiceFrame {
+            speaker_id: PlayerId(if radio_freq == 0 { 2 } else { 3 }),
+            seq: 1,
+            codec_id: americasm_voice::CODEC_PCM16,
+            sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        });
+        note_speaker_activity(&mut rt.active_speakers, &incoming, 42, now);
+        rt.voice.as_mut().unwrap().ingest_rx_frames(incoming, now);
+        apply_voice_enabled(&mut rt, true);
+        assert!(rt.voice.is_some());
+        assert_eq!(rt.active_speakers.len(), 2);
+        apply_voice_enabled(&mut rt, false);
+        assert!(rt.voice.is_none());
+        assert!(rt.active_speakers.is_empty());
+        apply_voice_enabled(&mut rt, true);
+        assert!(rt.active_speakers.is_empty());
+        assert_eq!(rt.voice_radio_freq, 42);
     }
 
     #[test]
