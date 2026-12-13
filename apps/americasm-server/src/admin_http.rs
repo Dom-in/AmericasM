@@ -994,6 +994,7 @@ impl AdminHttpServer {
         if self
             .check_admin_origin(
                 extract_header(&headers, "origin"),
+                extract_header(&headers, "host"),
                 extract_header(&headers, "x-forwarded-proto"),
                 ip,
             )
@@ -1214,6 +1215,7 @@ impl AdminHttpServer {
             && path.starts_with("/v1/")
             && let Err(hint) = self.check_admin_origin(
                 extract_header(header_str, "origin"),
+                extract_header(header_str, "host"),
                 extract_header(header_str, "x-forwarded-proto"),
                 ip,
             )
@@ -4278,6 +4280,7 @@ fn parse_content_length_strict(headers: &[u8]) -> Result<usize, &'static str> {
 fn has_duplicate_security_header(headers: &str) -> bool {
     let mut seen_host = false;
     let mut seen_auth = false;
+    let mut seen_origin = false;
     for line in headers.lines().skip(1) {
         if let Some((k, _)) = line.split_once(':') {
             let name = k.trim();
@@ -4291,6 +4294,11 @@ fn has_duplicate_security_header(headers: &str) -> bool {
                     return true;
                 }
                 seen_auth = true;
+            } else if name.eq_ignore_ascii_case("origin") {
+                if seen_origin {
+                    return true;
+                }
+                seen_origin = true;
             }
         }
     }
@@ -4377,6 +4385,7 @@ impl AdminHttpServer {
     fn check_admin_origin(
         &self,
         origin_header: Option<&str>,
+        host_header: Option<&str>,
         forwarded_proto: Option<&str>,
         peer_ip: IpAddr,
     ) -> Result<(), &'static str> {
@@ -4390,8 +4399,32 @@ impl AdminHttpServer {
         if is_loopback_or_local_origin(&parsed, self.local_addr) {
             return Ok(());
         }
+        // Issue #55: when explicitly bound to a non-loopback interface (e.g. 0.0.0.0:40120 in
+        // Docker/LAN), allow strict same-origin requests whose Origin authority matches the
+        // validated Host header (case-insensitive, IPv6-safe, default-port normalized). Cross-origin
+        // requests (different host or port) remain blocked with 403 to preserve CSRF protection.
+        if !self.local_addr.ip().is_loopback()
+            && host_header.is_some_and(|h| origin_matches_host(&parsed, h))
+        {
+            if parsed.scheme == "https"
+                && let Some(proto) = forwarded_proto.map(str::trim).filter(|s| !s.is_empty())
+                && !proto.eq_ignore_ascii_case("https")
+            {
+                return Err(
+                    "reverse proxy sent non-https X-Forwarded-Proto; terminate TLS before forwarding",
+                );
+            }
+            if !self.trusted_proxies.is_empty() && !self.trusted_proxies.contains(&peer_ip) {
+                return Err("request peer is not listed in AMERICASM_ADMIN_TRUSTED_PROXIES");
+            }
+            return Ok(());
+        }
         if !self.allowed_origins.iter().any(|allowed| allowed == &parsed) {
-            return Err("origin is not listed in AMERICASM_ADMIN_ALLOWED_ORIGINS (use loopback or configure an explicit https:// origin)");
+            return Err(if self.local_addr.ip().is_loopback() {
+                "origin is not listed in AMERICASM_ADMIN_ALLOWED_ORIGINS (use loopback or configure an explicit https:// origin)"
+            } else {
+                "origin must match the Host header (same-origin) or be listed in AMERICASM_ADMIN_ALLOWED_ORIGINS"
+            });
         }
         if let Some(proto) = forwarded_proto.map(str::trim).filter(|s| !s.is_empty())
             && !proto.eq_ignore_ascii_case("https")
@@ -4483,15 +4516,23 @@ fn split_host_and_port(rest: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-fn host_matches_allowed_origin(host_header: &str, allowed_origins: &[ParsedOrigin]) -> bool {
-    if host_header.bytes().any(|b| {
-        b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'*')
-    }) {
+/// Strict same-origin check comparing a parsed `http`/`https` `Origin` header against a
+/// `Host` header (`host[:port]`, case-insensitive, IPv6-bracket safe, default-port normalized).
+fn origin_matches_host(parsed: &ParsedOrigin, host_header: &str) -> bool {
+    let raw = host_header.trim();
+    if raw.is_empty()
+        || raw.bytes().any(|b| {
+            b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'*')
+        })
+    {
         return false;
     }
-    let Some((host, port_str)) = split_host_and_port(host_header) else {
+    let Some((host, port_str)) = split_host_and_port(raw) else {
         return false;
     };
+    if host.is_empty() || (!host.starts_with('[') && host.contains(':')) {
+        return false;
+    }
     let port = match port_str {
         Some(p) => match p.parse::<u16>() {
             Ok(v) if v > 0 => Some(v),
@@ -4499,17 +4540,20 @@ fn host_matches_allowed_origin(host_header: &str, allowed_origins: &[ParsedOrigi
         },
         None => None,
     };
-    let host_lc = host.to_ascii_lowercase();
-    allowed_origins.iter().any(|allowed| {
-        if allowed.host != host_lc {
-            return false;
-        }
-        let norm_port = match (allowed.scheme, port) {
-            ("https", Some(443)) | ("http", Some(80)) => None,
-            (_, other) => other,
-        };
-        allowed.port == norm_port
-    })
+    if parsed.host != host.to_ascii_lowercase() {
+        return false;
+    }
+    let norm_port = match (parsed.scheme, port) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        (_, other) => other,
+    };
+    parsed.port == norm_port
+}
+
+fn host_matches_allowed_origin(host_header: &str, allowed_origins: &[ParsedOrigin]) -> bool {
+    allowed_origins
+        .iter()
+        .any(|allowed| origin_matches_host(allowed, host_header))
 }
 
 fn is_loopback_or_local_origin(parsed: &ParsedOrigin, local_addr: SocketAddr) -> bool {
@@ -5292,7 +5336,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
   function describe(r) {
     if (r.status === 0) { return "Can't reach the server. Check that americasm-server is still running."; }
-    if (r.status === 401 || r.status === 403) { return "That admin token isn't right. Copy it again from admin_token.txt."; }
+    if (r.status === 401) { return "That admin token isn't right. Copy it again from admin_token.txt."; }
+    if (r.status === 403) {
+      const err = (r.data && r.data.error) ? String(r.data.error) : "access forbidden";
+      const hint = (r.data && r.data.hint) ? (" " + String(r.data.hint)) : "";
+      return "Request blocked (HTTP 403: " + err + ")." + hint;
+    }
     if (r.status === 429) { return "Too many wrong tokens. Wait a minute, then try again."; }
     return String((r.data && r.data.error) || ("Request failed (HTTP " + r.status + ")."));
   }
@@ -5323,7 +5372,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
       sessionStorage.setItem(KEY, token);
       const r = await api("GET", "/v1/setup");
-      if (r.status === 401 || r.status === 403) { sessionStorage.removeItem(KEY); }
+      if (r.status === 401) { sessionStorage.removeItem(KEY); }
       if (!r.ok) { setMsg(msg, describe(r), "err"); return; }
       const d = r.data || {};
       if (d.name) { el("s-name").value = d.name; }
@@ -5348,7 +5397,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const r = await api("POST", "/v1/setup", { starter });
       starterBtn.disabled = false;
       if (r.ok && r.data && r.data.restart_required === true) {
-        setMsg(msg, "Saved " + starter + " for next start. Running resources are unchanged.", "ok");
+        el("active-starter").textContent = starter + " (restart required)";
+        setMsg(msg, "Saved " + starter + " to server.toml. Restart required to apply — running resources are unchanged.", "ok");
       } else {
         setMsg(msg, r.ok ? "The server did not confirm the startup list." : describe(r), "err");
       }
@@ -5373,6 +5423,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       saveBtn.textContent = "Save Configuration";
       if (r.ok && r.data && r.data.saved_file === false) {
         setMsg(msg, "Applied to the running server, but not saved: this server reads server.cfg (or its config file is not writable). Put the same values in that file to keep them after a restart.", "err");
+      } else if (r.ok && r.data && r.data.restart_required === true) {
+        setMsg(msg, "Saved to server.toml. Restart required for changes to take effect.", "ok");
       } else if (r.ok) {
         setMsg(msg, "Saved to server.toml.", "ok");
       } else {
@@ -5416,7 +5468,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
     const st = await api("GET", "/v1/status");
-    if (st.status === 401 || st.status === 403) {
+    if (st.status === 401) {
       token = "";
       sessionStorage.removeItem(KEY);
     }
@@ -6186,5 +6238,162 @@ mod tests {
             out.starts_with("HTTP/1.1 403") && out.contains("hint"),
             "peer outside trusted_proxies must be denied with diagnostic hint: {out}"
         );
+    }
+
+    #[test]
+    fn issue_55_lan_same_origin_post_allowed_and_cross_origin_csrf_blocked() {
+        let mut srv = AdminHttpServer::bind_web_panel("0.0.0.0:0", "issue55-lan-token")
+            .expect("bind wildcard admin panel");
+        let connect_addr = SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            srv.local_addr().port(),
+        );
+        let t0 = Instant::now();
+
+        let post = |srv: &mut AdminHttpServer, host: &str, extra_hdrs: &str| -> (u16, String) {
+            let mut s = TcpStream::connect(connect_addr).expect("connect to wildcard panel");
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let body = r#"{"starter":"rp-starter"}"#;
+            let req = format!(
+                "POST /v1/setup HTTP/1.1\r\nHost: {host}\r\n{extra_hdrs}Authorization: Bearer issue55-lan-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            for _ in 0..40 {
+                srv.poll(t0, |_| {
+                    (200, r#"{"ok":true,"restart_required":true}"#.to_owned())
+                });
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            let status = out
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            (status, out)
+        };
+
+        // 1. Docker/LAN same-origin POST must succeed (exact Issue #55 reproduction).
+        let (st_lan, body_lan) = post(
+            &mut srv,
+            "10.0.0.157:40120",
+            "Origin: http://10.0.0.157:40120\r\n",
+        );
+        assert_eq!(st_lan, 200, "LAN same-origin POST must succeed: {body_lan}");
+
+        // 2. Case-insensitive hostname, default-port normalization (:80 / :443), and IPv6 brackets.
+        let (st_http80, body_http80) = post(
+            &mut srv,
+            "MyServer.LAN:80",
+            "Origin: http://myserver.lan\r\n",
+        );
+        assert_eq!(st_http80, 200, "http default :80 normalization must match: {body_http80}");
+
+        let (st_https443, body_https443) = post(
+            &mut srv,
+            "panel.lan",
+            "Origin: https://PANEL.LAN:443\r\n",
+        );
+        assert_eq!(st_https443, 200, "https default :443 normalization must match: {body_https443}");
+
+        let (st_v6, body_v6) = post(
+            &mut srv,
+            "[FD00::10]:40120",
+            "Origin: http://[fd00::10]:40120\r\n",
+        );
+        assert_eq!(st_v6, 200, "IPv6 bracket same-origin must match: {body_v6}");
+
+        // 3. Cross-origin CSRF attempts MUST be blocked with 403 even on 0.0.0.0 bind!
+        let (st_evil, body_evil) = post(
+            &mut srv,
+            "10.0.0.157:40120",
+            "Origin: https://evil.attacker.com\r\n",
+        );
+        assert_eq!(st_evil, 403, "cross-origin evil Origin must be blocked: {body_evil}");
+        assert!(body_evil.contains("forbidden origin") && body_evil.contains("same-origin"), "{body_evil}");
+
+        let (st_port_mismatch, body_port) = post(
+            &mut srv,
+            "10.0.0.157:40120",
+            "Origin: http://10.0.0.157:9999\r\n",
+        );
+        assert_eq!(st_port_mismatch, 403, "cross-port same-host Origin must be blocked: {body_port}");
+
+        let (st_scheme_port, body_sp) = post(
+            &mut srv,
+            "10.0.0.157:80",
+            "Origin: https://10.0.0.157\r\n",
+        );
+        assert_eq!(st_scheme_port, 403, "https default port must not match Host :80: {body_sp}");
+
+        let (st_null, _) = post(&mut srv, "10.0.0.157:40120", "Origin: null\r\n");
+        assert_eq!(st_null, 403, "opaque null Origin must be blocked");
+
+        let (st_dup, body_dup) = post(
+            &mut srv,
+            "10.0.0.157:40120",
+            "Origin: http://10.0.0.157:40120\r\nOrigin: https://evil.attacker.com\r\n",
+        );
+        assert_eq!(st_dup, 400, "duplicate Origin header must be rejected: {body_dup}");
+
+        // 4. Loopback bind MUST remain strictly loopback-only (never accept non-loopback Origin
+        //    even if Origin matches Host).
+        let loopback_srv = AdminHttpServer::bind_web_panel("127.0.0.1:0", "issue55-loop-token")
+            .expect("bind loopback panel");
+        let loop_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(
+            loopback_srv
+                .check_admin_origin(
+                    Some("http://10.0.0.157:40120"),
+                    Some("10.0.0.157:40120"),
+                    None,
+                    loop_ip,
+                )
+                .is_err(),
+            "loopback bind must reject non-loopback Origin even when Host matches"
+        );
+        assert!(
+            loopback_srv
+                .check_admin_origin(
+                    Some("http://127.0.0.1:40120"),
+                    Some("127.0.0.1:40120"),
+                    None,
+                    loop_ip,
+                )
+                .is_ok(),
+            "loopback bind must continue allowing loopback Origin"
+        );
+    }
+
+    #[test]
+    fn issue_55_builtin_panel_js_separates_403_from_401_and_surfaces_restart_required() {
+        // 403 must never be lumped with 401 or blame the admin token / wipe sessionStorage.
+        assert!(
+            !BUILTIN_PANEL_JS.contains("401 || r.status === 403")
+                && !BUILTIN_PANEL_JS.contains("401 || st.status === 403"),
+            "BUILTIN_PANEL_JS must keep 403 distinct from 401"
+        );
+        assert!(
+            BUILTIN_PANEL_JS.contains("if (r.status === 401) { return \"That admin token isn't right."),
+            "401 must retain the wrong-token diagnostic"
+        );
+        assert!(
+            BUILTIN_PANEL_JS.contains("if (r.status === 403)")
+                && BUILTIN_PANEL_JS.contains("Request blocked (HTTP 403:"),
+            "403 must report the blocked request error/hint instead of blaming the token"
+        );
+        // Both /setup save handlers must explicitly surface restart_required: true.
+        assert!(
+            BUILTIN_PANEL_JS.contains("Restart required to apply")
+                && BUILTIN_PANEL_JS.contains("(restart required)")
+                && BUILTIN_PANEL_JS.contains("Restart required for changes to take effect."),
+            "BUILTIN_PANEL_JS must clearly surface restart_required: true on /setup"
+        );
+        // Preserve strict CSP & Flat Design #2 invariants.
+        assert!(!BUILTIN_PANEL_JS.contains("innerHTML"));
+        assert!(!BUILTIN_PANEL_JS.to_ascii_lowercase().contains("gradient("));
     }
 }
