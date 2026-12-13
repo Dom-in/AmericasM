@@ -205,6 +205,149 @@ pub fn merge_lan_discovery(
     sort_hub_entries(entries);
 }
 
+/// Retains existing Internet rows after a directory outage without presenting stale player counts
+/// or online status as current live occupancy.
+pub fn mark_internet_stale(entries: &mut [HubServerEntry]) {
+    for row in entries.iter_mut() {
+        if row.listed && !row.lan {
+            row.players = None;
+            row.online = None;
+        }
+    }
+}
+
+/// Retains existing LAN rows after a LAN scan error without presenting stale ping/occupancy as live.
+pub fn mark_lan_stale(entries: &mut [HubServerEntry]) {
+    for row in entries.iter_mut() {
+        if row.lan {
+            row.ping_ms = None;
+            row.online = None;
+            if !row.listed {
+                row.players = None;
+            }
+        }
+    }
+}
+
+/// Status of one discovery source (Internet directory or LAN) after an update.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SourceStatus {
+    pub stale: bool,
+    pub sample_unix: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// Source-specific last-good cache preventing cross-source leakage on masterlist URL changes
+/// while retaining stale rows on outage and replacing them on a successful empty response.
+#[derive(Clone, Debug, Default)]
+pub struct DiscoverySourceCache {
+    internet_source: Option<String>,
+    internet_listings: Vec<ServerListing>,
+    internet_status: SourceStatus,
+    lan_entries: Option<Vec<LanDiscoveryEntry>>,
+    lan_status: SourceStatus,
+}
+
+impl DiscoverySourceCache {
+    fn normalize_source_url(raw: &str) -> String {
+        americasm_browser::parse_masterlist_base_url(raw)
+            .map(|ep| ep.canonical_source_url())
+            .unwrap_or_else(|_| raw.trim().trim_end_matches('/').to_ascii_lowercase())
+    }
+
+    pub fn internet_status(&self) -> &SourceStatus {
+        &self.internet_status
+    }
+
+    pub fn lan_status(&self) -> &SourceStatus {
+        &self.lan_status
+    }
+
+    /// Applies an Internet directory refresh outcome for `source_url`.
+    /// - `Ok(listings)` (including empty `vec![]`) replaces the cached list and clears stale status.
+    /// - `Err(err)` retains the last-good list with `stale = true` ONLY when `source_url` matches
+    ///   the cached source; if the user switched masterlist URLs, old rows are dropped so no row
+    ///   crosses sources.
+    pub fn apply_internet_result(
+        &mut self,
+        entries: &mut Vec<HubServerEntry>,
+        source_url: &str,
+        result: Result<Vec<ServerListing>, String>,
+        now_unix: u64,
+    ) -> SourceStatus {
+        let key = Self::normalize_source_url(source_url);
+        match result {
+            Ok(listings) => {
+                let capped: Vec<ServerListing> =
+                    listings.into_iter().take(MAX_LISTED).collect();
+                self.internet_source = Some(key);
+                self.internet_listings = capped.clone();
+                self.internet_status = SourceStatus {
+                    stale: false,
+                    sample_unix: Some(now_unix),
+                    last_error: None,
+                };
+                merge_internet_discovery(entries, capped);
+            }
+            Err(err) => {
+                if self.internet_source.as_deref() == Some(key.as_str()) {
+                    self.internet_status.stale = true;
+                    self.internet_status.last_error = Some(err);
+                    merge_internet_discovery(entries, self.internet_listings.clone());
+                    mark_internet_stale(entries);
+                } else {
+                    // Switched masterlist URL and the new URL failed: never leak old source rows.
+                    self.internet_source = Some(key);
+                    self.internet_listings.clear();
+                    self.internet_status = SourceStatus {
+                        stale: false,
+                        sample_unix: None,
+                        last_error: Some(err),
+                    };
+                    merge_internet_discovery(entries, Vec::new());
+                }
+            }
+        }
+        self.internet_status.clone()
+    }
+
+    /// Applies a LAN scan outcome. A successful empty scan replaces the old LAN list; an error
+    /// retains the last-good LAN rows as stale without presenting stale live occupancy as current.
+    pub fn apply_lan_result(
+        &mut self,
+        entries: &mut Vec<HubServerEntry>,
+        result: Result<Vec<LanDiscoveryEntry>, String>,
+        now_unix: u64,
+    ) -> SourceStatus {
+        match result {
+            Ok(local) => {
+                self.lan_entries = Some(local.clone());
+                self.lan_status = SourceStatus {
+                    stale: false,
+                    sample_unix: Some(now_unix),
+                    last_error: None,
+                };
+                merge_lan_discovery(entries, local);
+            }
+            Err(err) => {
+                if let Some(cached) = &self.lan_entries {
+                    self.lan_status.stale = true;
+                    self.lan_status.last_error = Some(err);
+                    merge_lan_discovery(entries, cached.clone());
+                    mark_lan_stale(entries);
+                } else {
+                    self.lan_status = SourceStatus {
+                        stale: false,
+                        sample_unix: None,
+                        last_error: Some(err),
+                    };
+                }
+            }
+        }
+        self.lan_status.clone()
+    }
+}
+
 /// Finds the current index of `selected` by canonical endpoint after any list reorder.
 pub fn find_selected_index(rows: &[HubServerEntry], selected: Option<&str>) -> Option<usize> {
     let target = canonical_endpoint_key(selected?);
@@ -356,5 +499,51 @@ mod tests {
         );
         assert!(!confirms_selection(&rows, 0, Some("Play.Example")));
         assert!(confirms_selection(&rows, 1, Some("Play.Example")));
+    }
+
+    #[test]
+    fn f10_discovery_source_cache_handles_outage_url_switch_empty_and_recovery() {
+        let mut cache = DiscoverySourceCache::default();
+        let mut rows = Vec::new();
+        let url_a = "https://master-a.example";
+        let url_b = "https://master-b.example";
+
+        // 1. Healthy refresh on master A.
+        let s1 = cache.apply_internet_result(&mut rows, url_a, Ok(vec![listing("a.example:30120")]), 1_000);
+        assert!(!s1.stale);
+        assert_eq!(s1.sample_unix, Some(1_000));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].players, Some((2, 64)));
+
+        // 2. Outage on master A retains row as stale without stale occupancy.
+        let s2 = cache.apply_internet_result(&mut rows, url_a, Err("timeout".into()), 1_030);
+        assert!(s2.stale);
+        assert_eq!(s2.sample_unix, Some(1_000));
+        assert_eq!(s2.last_error.as_deref(), Some("timeout"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].endpoint, "a.example:30120");
+        assert_eq!(rows[0].players, None);
+
+        // 3. Recovery on master A clears stale status and restores live count.
+        let mut recovered = listing("a.example:30120");
+        recovered.players = 19;
+        let s3 = cache.apply_internet_result(&mut rows, url_a, Ok(vec![recovered]), 1_060);
+        assert!(!s3.stale);
+        assert_eq!(s3.sample_unix, Some(1_060));
+        assert_eq!(rows[0].players, Some((19, 64)));
+
+        // 4. Switching to master B during an outage must NEVER leak master A's rows.
+        let s4 = cache.apply_internet_result(&mut rows, url_b, Err("dns failed".into()), 1_090);
+        assert!(!s4.stale);
+        assert_eq!(s4.sample_unix, None);
+        assert!(rows.is_empty(), "rows from {url_a} leaked into {url_b}: {rows:?}");
+
+        // 5. Healthy refresh on master B then successful empty directory replaces old list.
+        let _ = cache.apply_internet_result(&mut rows, url_b, Ok(vec![listing("b.example:30120")]), 1_120);
+        assert_eq!(rows.len(), 1);
+        let s5 = cache.apply_internet_result(&mut rows, url_b, Ok(vec![]), 1_150);
+        assert!(!s5.stale);
+        assert_eq!(s5.sample_unix, Some(1_150));
+        assert!(rows.is_empty(), "successful empty directory must replace old list");
     }
 }

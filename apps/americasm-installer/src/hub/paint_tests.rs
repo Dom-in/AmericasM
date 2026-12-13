@@ -333,7 +333,7 @@ fn status_refresh_does_not_cancel_a_click_on_an_unchanged_row() {
         scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![],
         local: vec![],
-        directory_failed: true,
+        directory_failed: false,
         lan_failed: false,
     })
     .unwrap();
@@ -341,6 +341,38 @@ fn status_refresh_does_not_cancel_a_click_on_an_unchanged_row() {
     assert_eq!(st.pressed, None);
     assert_eq!(st.filtered_entries.len(), 1);
     assert_eq!(st.filtered_entries[0].name, "Harbor City");
+}
+
+#[test]
+fn directory_failure_retains_cached_internet_rows_without_stale_counts() {
+    let mut st = state(96);
+    let (tx, rx) = std::sync::mpsc::channel();
+    st.updates = Some(rx);
+    tx.send(Update::Discovered {
+        generation: 1,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Internet,
+        listings: vec![],
+        local: vec![],
+        directory_failed: true,
+        lan_failed: false,
+    })
+    .unwrap();
+    st.apply_updates();
+    // All 4 Internet rows + 1 LAN row stay visible, while stale Internet rows clear stale occupancy.
+    assert_eq!(st.filtered_entries.len(), 5);
+    let coastline = st
+        .filtered_entries
+        .iter()
+        .find(|e| e.name == "Coastline")
+        .expect("cached Internet row should remain on outage");
+    assert_eq!(coastline.players, None);
+    assert_eq!(coastline.online, None);
+    let studio = st
+        .filtered_entries
+        .iter()
+        .find(|e| e.name == "Studio")
+        .expect("LAN row should remain untouched");
+    assert_eq!(studio.players, Some((2, 64)));
 }
 
 #[test]

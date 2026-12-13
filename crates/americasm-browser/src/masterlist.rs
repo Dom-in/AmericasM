@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_proto::{DEFAULT_MASTERLIST_PORT, ServerListing, parse_server_listings_json};
 
@@ -38,6 +38,16 @@ impl MasterlistEndpoint {
     /// Returns the primary server-list request path (`<base_path>/v1/servers`).
     pub fn servers_path(&self) -> String {
         format!("{}/v1/servers", self.base_path.trim_end_matches('/'))
+    }
+
+    /// Canonical source identifier used to scope last-good cache entries to one masterlist URL.
+    pub fn canonical_source_url(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        format!(
+            "{scheme}://{}{}",
+            self.host_port().to_ascii_lowercase(),
+            self.servers_path()
+        )
     }
 }
 
@@ -153,22 +163,37 @@ pub fn fetch_masterlist_servers(
 pub struct MasterlistResult {
     pub servers: Vec<ServerListing>,
     pub stale: bool,
+    pub fetched_unix: Option<u64>,
 }
 
-/// Like [`fetch_masterlist_servers`], but keeps a last-good copy at `cache_path` (atomic write).
-/// Sends `If-None-Match`/`If-Modified-Since` (plain HTTP only) and uses the cache on 304; on any
-/// fetch/parse failure returns the cached list with `stale = true` if a valid cache exists.
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Like [`fetch_masterlist_servers`], but keeps a source-scoped last-good copy at `cache_path`
+/// (atomic write). Sends `If-None-Match`/`If-Modified-Since` (plain HTTP only) and uses the cache
+/// on 304; on any fetch/parse failure returns the cached list with `stale = true` ONLY if a valid
+/// cache exists for the same canonical masterlist URL. A successful empty directory replaces the
+/// cached list.
 pub fn fetch_masterlist_servers_cached(
     base_url: &str,
     timeout: Duration,
     cache_path: &Path,
 ) -> Result<MasterlistResult, BrowserError> {
-    let cache = load_cache(cache_path);
+    let endpoint = parse_masterlist_base_url(base_url)?;
+    let source_url = endpoint.canonical_source_url();
+    let cache = load_cache(cache_path)
+        .filter(|c| c.source.as_deref() == Some(source_url.as_str()));
     let fresh = |body: &str| parse_listings(body);
-    let cached_ok = |c: &Cache, stale| {
-        fresh(&c.body)
-            .ok()
-            .map(|servers| MasterlistResult { servers, stale })
+    let cached_ok = |c: &Cache, stale, fetched_unix| {
+        fresh(&c.body).ok().map(|servers| MasterlistResult {
+            servers,
+            stale,
+            fetched_unix,
+        })
     };
     let validators = cache
         .as_ref()
@@ -176,7 +201,20 @@ pub fn fetch_masterlist_servers_cached(
     let fetched = fetch_body(base_url, timeout, validators.as_ref());
     let err = match fetched {
         Ok(Fetched::NotModified) => {
-            if let Some(r) = cache.as_ref().and_then(|c| cached_ok(c, false)) {
+            let now = current_unix_secs();
+            if let Some(c) = cache.as_ref()
+                && let Some(r) = cached_ok(c, false, Some(now))
+            {
+                let _ = save_cache(
+                    cache_path,
+                    &Cache {
+                        source: Some(source_url.clone()),
+                        fetched_unix: Some(now),
+                        etag: c.etag.clone(),
+                        last_modified: c.last_modified.clone(),
+                        body: c.body.clone(),
+                    },
+                );
                 return Ok(r);
             }
             BrowserError::HttpStatus { status: 304 }
@@ -187,9 +225,12 @@ pub fn fetch_masterlist_servers_cached(
             last_modified,
         }) => match parse_listings(&body) {
             Ok(servers) => {
+                let now = current_unix_secs();
                 let _ = save_cache(
                     cache_path,
                     &Cache {
+                        source: Some(source_url),
+                        fetched_unix: Some(now),
                         etag,
                         last_modified,
                         body,
@@ -198,13 +239,17 @@ pub fn fetch_masterlist_servers_cached(
                 return Ok(MasterlistResult {
                     servers,
                     stale: false,
+                    fetched_unix: Some(now),
                 });
             }
             Err(e) => e,
         },
         Err(e) => e,
     };
-    cache.as_ref().and_then(|c| cached_ok(c, true)).ok_or(err)
+    cache
+        .as_ref()
+        .and_then(|c| cached_ok(c, true, c.fetched_unix))
+        .ok_or(err)
 }
 
 fn parse_listings(body: &str) -> Result<Vec<ServerListing>, BrowserError> {
@@ -223,12 +268,15 @@ enum Fetched {
 }
 
 struct Cache {
+    source: Option<String>,
+    fetched_unix: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
     body: String,
 }
 
-/// Cache file: `etag: ..\nlast-modified: ..\n\n<body>`; any malformed/oversized file is ignored.
+/// Cache file: `source: ..\nfetched-unix: ..\netag: ..\nlast-modified: ..\n\n<body>`; any
+/// malformed or oversized file is ignored.
 fn load_cache(path: &Path) -> Option<Cache> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > (MAX_MASTERLIST_RESPONSE_BYTES + 4096) as u64 {
@@ -237,15 +285,23 @@ fn load_cache(path: &Path) -> Option<Cache> {
     let text = std::fs::read_to_string(path).ok()?;
     let (head, body) = text.split_once("\n\n")?;
     let mut c = Cache {
+        source: None,
+        fetched_unix: None,
         etag: None,
         last_modified: None,
         body: body.to_owned(),
     };
     for l in head.lines() {
-        if let Some(v) = l.strip_prefix("etag: ") {
+        if let Some(v) = l.strip_prefix("source: ") {
+            c.source = Some(v.to_owned());
+        } else if let Some(v) = l.strip_prefix("fetched-unix: ") {
+            c.fetched_unix = Some(v.parse::<u64>().ok()?);
+        } else if let Some(v) = l.strip_prefix("etag: ") {
             c.etag = Some(v.to_owned());
+        } else if let Some(v) = l.strip_prefix("last-modified: ") {
+            c.last_modified = Some(v.to_owned());
         } else {
-            c.last_modified = Some(l.strip_prefix("last-modified: ")?.to_owned());
+            return None;
         }
     }
     Some(c)
@@ -256,6 +312,12 @@ fn save_cache(path: &Path, c: &Cache) -> std::io::Result<()> {
         return Ok(());
     }
     let mut out = String::new();
+    if let Some(v) = &c.source {
+        out += &format!("source: {v}\n");
+    }
+    if let Some(v) = c.fetched_unix {
+        out += &format!("fetched-unix: {v}\n");
+    }
     if let Some(v) = &c.etag {
         out += &format!("etag: {v}\n");
     }
@@ -674,4 +736,94 @@ fn fetch_https_body(
     Err(BrowserError::InvalidMasterlistUrl(
         "https:// masterlist fetch requires Windows WinHTTP TLS".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use americasm_proto::{ServerProfile, encode_server_listings_json};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn serve_once(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for resp in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                reqs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            reqs
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn f10_masterlist_cache_is_scoped_by_source_url_and_empty_replaces_old() {
+        let cache = std::env::temp_dir().join(format!(
+            "am_f10_ml_cache_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cache);
+
+        let sample = vec![ServerListing {
+            server_id: "srv-a".into(),
+            name: "Alpha".into(),
+            endpoint: "198.51.100.10:30120".into(),
+            profile: ServerProfile::High,
+            players: 12,
+            max_players: 64,
+            tags: vec!["rp".into()],
+            last_seen_unix: 1_750_000_000,
+        }];
+        let body_a = encode_server_listings_json(&sample);
+        let resp_a = format!("HTTP/1.0 200 OK\r\nETag: \"v-a\"\r\n\r\n{body_a}");
+
+        // 1. Healthy refresh from masterlist A populates cache.
+        let (url_a, h_a) = serve_once(vec![resp_a]);
+        let r1 = fetch_masterlist_servers_cached(&url_a, Duration::from_secs(2), &cache).unwrap();
+        assert!(!r1.stale);
+        assert_eq!(r1.servers.len(), 1);
+        assert_eq!(r1.servers[0].name, "Alpha");
+        let _ = h_a.join().unwrap();
+
+        // 2. Outage on same masterlist A returns cached list as stale.
+        let r2 = fetch_masterlist_servers_cached(&url_a, Duration::from_millis(200), &cache).unwrap();
+        assert!(r2.stale);
+        assert_eq!(r2.servers.len(), 1);
+        assert_eq!(r2.servers[0].name, "Alpha");
+
+        // 3. Switching to a DIFFERENT unreachable masterlist URL must NOT leak A's cached rows!
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url_b = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let cross = fetch_masterlist_servers_cached(&dead_url_b, Duration::from_millis(200), &cache);
+        assert!(
+            cross.is_err(),
+            "cache from {url_a} leaked into different masterlist {dead_url_b}: {cross:?}"
+        );
+
+        // 4. Healthy empty directory from masterlist B must not send A's ETag and replaces old cache.
+        let (url_b, h_b) = serve_once(vec!["HTTP/1.0 200 OK\r\n\r\n[]".to_owned()]);
+        let r3 = fetch_masterlist_servers_cached(&url_b, Duration::from_secs(2), &cache).unwrap();
+        assert!(!r3.stale);
+        assert!(r3.servers.is_empty());
+        let reqs_b = h_b.join().unwrap();
+        assert!(
+            !reqs_b[0].contains("If-None-Match: \"v-a\""),
+            "ETag from masterlist A leaked to masterlist B: {}",
+            reqs_b[0]
+        );
+
+        // 5. Outage on B now returns B's empty cached list (stale=true), never A's rows.
+        let r4 = fetch_masterlist_servers_cached(&url_b, Duration::from_millis(200), &cache).unwrap();
+        assert!(r4.stale);
+        assert!(r4.servers.is_empty());
+
+        let _ = std::fs::remove_file(&cache);
+    }
 }

@@ -1,8 +1,8 @@
 //! Network work for one Quick Play refresh. The window owns the only receiver.
 //! A closed window drops the receiver, so late results cannot target a recycled HWND.
 use super::catalog::{
-    canonical_endpoint_key, find_selected_index, merge_discovery, merge_internet_discovery,
-    merge_lan_discovery,
+    canonical_endpoint_key, find_selected_index, mark_internet_stale, mark_lan_stale,
+    merge_internet_discovery, merge_lan_discovery,
 };
 use super::{
     HubPingResult, HubServerEntry, apply_ping_result, mark_ping_offline, probe_server_udp,
@@ -60,11 +60,48 @@ impl Update {
                 scope,
                 listings,
                 local,
+                directory_failed,
+                lan_failed,
                 ..
             } => match scope {
-                DiscoveryScope::Both => merge_discovery(entries, listings, local),
-                DiscoveryScope::Lan => merge_lan_discovery(entries, local),
-                DiscoveryScope::Internet => merge_internet_discovery(entries, listings),
+                DiscoveryScope::Both => {
+                    if directory_failed {
+                        if !listings.is_empty() {
+                            merge_internet_discovery(entries, listings);
+                        }
+                        mark_internet_stale(entries);
+                    } else {
+                        merge_internet_discovery(entries, listings);
+                    }
+                    if lan_failed {
+                        if !local.is_empty() {
+                            merge_lan_discovery(entries, local);
+                        }
+                        mark_lan_stale(entries);
+                    } else {
+                        merge_lan_discovery(entries, local);
+                    }
+                }
+                DiscoveryScope::Lan => {
+                    if lan_failed {
+                        if !local.is_empty() {
+                            merge_lan_discovery(entries, local);
+                        }
+                        mark_lan_stale(entries);
+                    } else {
+                        merge_lan_discovery(entries, local);
+                    }
+                }
+                DiscoveryScope::Internet => {
+                    if directory_failed {
+                        if !listings.is_empty() {
+                            merge_internet_discovery(entries, listings);
+                        }
+                        mark_internet_stale(entries);
+                    } else {
+                        merge_internet_discovery(entries, listings);
+                    }
+                }
             },
             Self::Status(batch) => {
                 for result in batch {
@@ -267,7 +304,11 @@ pub(crate) fn start_with_sources(
                     SourceDone::Lan(local_opt) => {
                         lan_failed = local_opt.is_none();
                         let local = local_opt.unwrap_or_default();
-                        merge_lan_discovery(&mut candidates, local.clone());
+                        if lan_failed {
+                            mark_lan_stale(&mut candidates);
+                        } else {
+                            merge_lan_discovery(&mut candidates, local.clone());
+                        }
                         if !deliver(Update::Discovered {
                             generation,
                             scope: DiscoveryScope::Lan,
@@ -286,7 +327,11 @@ pub(crate) fn start_with_sources(
                             .into_iter()
                             .take(super::catalog::MAX_LISTED)
                             .collect::<Vec<_>>();
-                        merge_internet_discovery(&mut candidates, listings.clone());
+                        if directory_failed {
+                            mark_internet_stale(&mut candidates);
+                        } else {
+                            merge_internet_discovery(&mut candidates, listings.clone());
+                        }
                         if !deliver(Update::Discovered {
                             generation,
                             scope: DiscoveryScope::Internet,
@@ -523,5 +568,85 @@ mod tests {
                 .any(|e| e.endpoint == "play.example:30120" && e.listed),
             "stale generation wiped current Internet rows"
         );
+    }
+
+    #[test]
+    fn f10_directory_error_retains_last_good_rows_without_stale_occupancy_while_empty_replaces() {
+        use americasm_proto::ServerProfile;
+
+        let mut entries = Vec::new();
+        let inet_row = ServerListing {
+            name: "Harbor RP".into(),
+            endpoint: "play.example:30120".into(),
+            profile: ServerProfile::High,
+            players: 42,
+            max_players: 64,
+            tags: vec!["rp".into()],
+            server_id: "srv-1".into(),
+            last_seen_unix: 100,
+        };
+        let lan_row = LanDiscoveryEntry {
+            addr: "192.168.1.50:30120".parse().unwrap(),
+            profile: ServerProfile::High,
+            players: 3,
+            max_players: 32,
+            name: "Local Studio".into(),
+            rtt_ms: 4,
+        };
+
+        // 1. Healthy refresh seeds Internet + LAN rows.
+        Update::Discovered {
+            generation: 1,
+            scope: DiscoveryScope::Both,
+            listings: vec![inet_row],
+            local: vec![lan_row],
+            directory_failed: false,
+            lan_failed: false,
+        }
+        .apply(&mut entries);
+        assert_eq!(entries.len(), 2);
+
+        // 2. Internet outage (directory_failed = true) must retain last-good Internet row
+        //    WITHOUT presenting stale player occupancy as current live occupancy.
+        Update::Discovered {
+            generation: 2,
+            scope: DiscoveryScope::Internet,
+            listings: vec![],
+            local: vec![],
+            directory_failed: true,
+            lan_failed: false,
+        }
+        .apply(&mut entries);
+
+        let inet = entries
+            .iter()
+            .find(|e| e.endpoint == "play.example:30120")
+            .expect("directory outage dropped last-good Internet row");
+        assert!(inet.listed);
+        assert_eq!(
+            inet.players, None,
+            "stale Internet row must not present stale occupancy as current"
+        );
+        let lan = entries
+            .iter()
+            .find(|e| e.endpoint == "192.168.1.50:30120")
+            .expect("LAN row should remain untouched");
+        assert_eq!(lan.players, Some((3, 32)));
+
+        // 3. A successful empty directory (directory_failed = false, listings = []) MUST replace old list.
+        Update::Discovered {
+            generation: 3,
+            scope: DiscoveryScope::Internet,
+            listings: vec![],
+            local: vec![],
+            directory_failed: false,
+            lan_failed: false,
+        }
+        .apply(&mut entries);
+        assert!(
+            !entries.iter().any(|e| e.endpoint == "play.example:30120"),
+            "successful empty directory must replace old Internet rows"
+        );
+        assert!(entries.iter().any(|e| e.endpoint == "192.168.1.50:30120"));
     }
 }
