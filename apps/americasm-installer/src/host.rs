@@ -216,16 +216,13 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
             .filter(|v| is_variable_name(v))
             .collect();
         let extra_env = parse_extra_env(take("extra_env"), &data_env);
-        let given_prefix = take("env_prefix");
+        let given_prefix = take("env_prefix").into_iter().next().filter(|prefix| {
+            prefix.starts_with(|c: char| c.is_ascii_alphabetic()) && is_variable_name(prefix)
+        });
         // Saves are known to be kept apart only when the profile names the variable.
-        let isolation_known = !given_prefix.is_empty() || !data_env.is_empty();
+        let isolation_known = given_prefix.is_some() || !data_env.is_empty();
         let given_dirs = take("mods_dir");
         let use_proxy = first_or(take("load"), "").eq_ignore_ascii_case("proxy");
-        let prefix: String = first_or(given_prefix, "LARP")
-            .to_ascii_uppercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
         let mod_files: Vec<String> = or_default(take("mod_file"), ASI_FILENAME)
             .into_iter()
             .filter(|f| is_plain_file_name(f))
@@ -233,11 +230,7 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
         specs.push(HostSpec {
             name: first_or(take("name"), &default_name),
             exe_names,
-            env_prefix: if prefix.is_empty() {
-                "LARP".to_owned()
-            } else {
-                prefix
-            },
+            env_prefix: given_prefix.as_deref().unwrap_or("LARP").to_ascii_uppercase(),
             mods_dirs: or_default(given_dirs, r"{root}\mods"),
             mod_files: if mod_files.is_empty() {
                 vec![ASI_FILENAME.to_owned()]
@@ -656,10 +649,6 @@ fn is_helper_program(file_name: &str) -> bool {
 fn guess_host(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(u64, PathBuf)> = None;
     for path in programs_in(target_dir) {
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        if is_helper_program(&name) {
-            continue;
-        }
         let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES) else {
             continue;
         };
@@ -695,13 +684,21 @@ fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        // A runtime package can have hundreds of DLLs. Only count potential hosts.
+        let start = out.len();
         out.extend(
             entries
                 .flatten()
-                .map(|e| e.path())
-                .take(MAX_PROGRAMS_PER_DIR)
-                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))),
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    (path.extension()?.eq_ignore_ascii_case("exe")
+                        && !is_helper_program(&entry.file_name().to_string_lossy())
+                        && entry.file_type().ok()?.is_file())
+                    .then_some(path)
+                })
+                .take(MAX_PROGRAMS_PER_DIR),
         );
+        out[start..].sort_unstable();
     }
     out
 }
@@ -710,33 +707,18 @@ fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
 /// variables.
 fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(ProgramTraits, PathBuf)> = None;
-    for dir in [target_dir.join("bin"), target_dir.to_path_buf()] {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    for path in programs_in(target_dir) {
+        let Some(traits) =
+            read_capped(&path, MAX_SCAN_BYTES).and_then(|bytes| scan_host_program(&bytes))
+        else {
             continue;
         };
-        for path in entries
-            .flatten()
-            .map(|e| e.path())
-            .take(MAX_PROGRAMS_PER_DIR)
+        if traits.variables >= MIN_HOST_VARIABLES
+            && best
+                .as_ref()
+                .is_none_or(|(b, _)| traits.variables > b.variables)
         {
-            let is_exe = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-            if !is_exe {
-                continue;
-            }
-            let Some(traits) =
-                read_capped(&path, MAX_SCAN_BYTES).and_then(|bytes| scan_host_program(&bytes))
-            else {
-                continue;
-            };
-            if traits.variables >= MIN_HOST_VARIABLES
-                && best
-                    .as_ref()
-                    .is_none_or(|(b, _)| traits.variables > b.variables)
-            {
-                best = Some((traits, path));
-            }
+            best = Some((traits, path));
         }
     }
     let (traits, exe) = best?;
@@ -1157,6 +1139,44 @@ mod tests {
         }
         text.push_str("PIPELINE_CACHE_DIRSOME_DATA_DIR");
         text.into_bytes()
+    }
+
+    #[test]
+    fn issue35_finds_renamed_runtime_in_a_crowded_package() {
+        let root = std::env::temp_dir().join(format!("am35-crowded-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..MAX_PROGRAMS_PER_DIR + 10 {
+            fs::write(root.join(format!("{i:03}.dll")), b"library").unwrap();
+        }
+        let exe = root.join("z-runtime.exe");
+        fs::write(&exe, program("LARP", 40, true)).unwrap();
+        let detected = detect_host_in(&root, None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(detected.unwrap().exe, exe);
+    }
+
+    #[test]
+    fn issue35_launcher_markers_cannot_outrank_the_runtime() {
+        let root = std::env::temp_dir().join(format!("am35-helper-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let exe = root.join("renamed.exe");
+        fs::write(root.join("fork-launcher.exe"), program("LARP", 90, true)).unwrap();
+        fs::write(&exe, program("LARP", 40, true)).unwrap();
+        let detected = detect_host_in(&root, None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(detected.unwrap().exe, exe);
+    }
+
+    #[test]
+    fn issue35_invalid_prefix_does_not_claim_save_isolation() {
+        for prefix in ["___", "bad name", "bad-name", ""] {
+            let profile = format!("[[host]]\nexe = 'fork.exe'\nenv_prefix = '{prefix}'\n");
+            let spec = &parse_profiles(&profile)[0];
+            assert!(!spec.isolation_known, "prefix {prefix:?}");
+            assert_eq!(spec.env_prefix, "LARP");
+            let explicit = format!("{profile}data_env = 'FORK_SAVE_PATH'\n");
+            assert!(parse_profiles(&explicit)[0].isolation_known);
+        }
     }
 
     #[test]
