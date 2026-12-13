@@ -254,7 +254,7 @@ local function markPlayerDowned(playerId, x, y, z)
     return true, entry
 end
 
-local function revivePlayer(medicSrc, targetPlayerId)
+local function revivePlayer(medicSrc, targetPlayerId, fromCpr)
     if not hasMedicalPermission(medicSrc) then
         return false, "missing EMS/admin revive permission (medical.revive)"
     end
@@ -265,6 +265,9 @@ local function revivePlayer(medicSrc, targetPlayerId)
     if downedPlayers[targetPid] == nil then
         return false, "target player is not downed"
     end
+    if fromCpr and GetPlayerRoutingBucket(medicSrc) ~= GetPlayerRoutingBucket(targetPid) then
+        return false, "CPR requires the same instance."
+    end
     clearDownedState(targetPid)
     if type(RevivePlayer) == "function" then
         RevivePlayer(targetPid, 100.0)
@@ -273,6 +276,26 @@ local function revivePlayer(medicSrc, targetPlayerId)
     TriggerClientEvent("cta:ui:chatMessage", targetPid, "Medical", "You have been revived by medical personnel.")
     return true, "revived #" .. tostring(targetPid)
 end
+
+local function requestRevive(src, target, fromCpr)
+    local ok, msg = revivePlayer(src, target, fromCpr)
+    local pid = parsePlayerId(src)
+    if pid ~= nil then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", ok and msg or ("[DENIED] " .. tostring(msg)))
+    end
+end
+
+-- CPR completes asynchronously. Use the actual sender and recheck both players' current world.
+RegisterNetEvent("cta:death:requestRevive", function(target)
+    local src = source
+    if math.type(src) ~= "integer" or src < 1 or src > 65535 then
+        return
+    end
+    if math.type(target) ~= "integer" or target < 1 or target > 65535 then
+        return
+    end
+    requestRevive(src, target, true)
+end)
 
 -- EMS/Admin /revive <player_id>
 RegisterCommand("revive", function(src, args)
@@ -284,11 +307,7 @@ RegisterCommand("revive", function(src, args)
         end
         return
     end
-    local ok, msg = revivePlayer(src, target)
-    local pid = parsePlayerId(src)
-    if pid ~= nil then
-        TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", ok and msg or ("[DENIED] " .. tostring(msg)))
-    end
+    requestRevive(src, target)
 end, false)
 
 -- /respawn : respects RP respawn countdown unless freeroam instant-respawn mode is active.
