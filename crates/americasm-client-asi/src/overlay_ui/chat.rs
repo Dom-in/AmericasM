@@ -419,7 +419,7 @@ impl StandaloneOverlayUi {
             return;
         }
         let metrics = TextMetrics::new(canvas, width - 24, 14, 600);
-        let mut bottom = canvas.height as i32 - 58;
+        let mut bottom = notice_stack_bottom(canvas.width as i32, canvas.height as i32);
         let mut rows = Vec::new();
         for (notice, _) in self.toasts.iter().rev().take(4) {
             let titled = !notice.title.is_empty();
