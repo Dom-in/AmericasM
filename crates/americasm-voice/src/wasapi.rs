@@ -26,6 +26,7 @@ pub enum AudioBackendMode {
 pub struct WasapiBackend {
     mode: AudioBackendMode,
     stop: Arc<AtomicBool>,
+    capture_desired: Arc<AtomicBool>,
     capture_active: Arc<AtomicBool>,
     playback_active: Arc<AtomicBool>,
     capture_thread: Option<JoinHandle<()>>,
@@ -33,17 +34,26 @@ pub struct WasapiBackend {
 }
 
 impl WasapiBackend {
-    /// Starts the audio backend according to `mode`.
-    ///
-    /// In [`AudioBackendMode::AutoWasapi`] on Windows, spawns dedicated capture and playback
-    /// threads that open the default communications/console endpoints (falling back cleanly
-    /// without panicking if no hardware is attached).
+    /// Starts the audio backend according to `mode` with capture initially closed (listen-only
+    /// until [`Self::set_capture_desired`] enables capture).
     pub fn start(
         mode: AudioBackendMode,
         capture_ring: Arc<SpscPcmRing>,
         playback_ring: Arc<SpscPcmRing>,
     ) -> Self {
+        Self::start_with_capture_desired(mode, capture_ring, playback_ring, false)
+    }
+
+    /// Starts the audio backend according to `mode` with an explicit initial `capture_desired`
+    /// demand flag so listen-only / PTT key-up never opens the microphone endpoint.
+    pub fn start_with_capture_desired(
+        mode: AudioBackendMode,
+        capture_ring: Arc<SpscPcmRing>,
+        playback_ring: Arc<SpscPcmRing>,
+        initial_capture_desired: bool,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let capture_desired = Arc::new(AtomicBool::new(initial_capture_desired));
         let capture_active = Arc::new(AtomicBool::new(false));
         let playback_active = Arc::new(AtomicBool::new(false));
 
@@ -51,6 +61,7 @@ impl WasapiBackend {
             return Self {
                 mode,
                 stop,
+                capture_desired,
                 capture_active,
                 playback_active,
                 capture_thread: None,
@@ -61,11 +72,12 @@ impl WasapiBackend {
         #[cfg(windows)]
         {
             let stop_cap = Arc::clone(&stop);
+            let des_cap = Arc::clone(&capture_desired);
             let act_cap = Arc::clone(&capture_active);
             let capture_thread = thread::Builder::new()
                 .name("americasm-voice-capture".to_owned())
                 .spawn(move || {
-                    win_wasapi::run_capture_loop(capture_ring, stop_cap, act_cap);
+                    win_wasapi::run_capture_loop(capture_ring, stop_cap, des_cap, act_cap);
                 })
                 .ok();
 
@@ -81,6 +93,7 @@ impl WasapiBackend {
             Self {
                 mode,
                 stop,
+                capture_desired,
                 capture_active,
                 playback_active,
                 capture_thread,
@@ -94,6 +107,7 @@ impl WasapiBackend {
             Self {
                 mode: AudioBackendMode::Headless,
                 stop,
+                capture_desired,
                 capture_active,
                 playback_active,
                 capture_thread: None,
@@ -104,6 +118,16 @@ impl WasapiBackend {
 
     pub fn mode(&self) -> AudioBackendMode {
         self.mode
+    }
+
+    /// Updates whether microphone capture is desired (`false` closes/withholds capture hardware).
+    pub fn set_capture_desired(&self, desired: bool) {
+        self.capture_desired.store(desired, Ordering::Release);
+    }
+
+    /// Returns whether microphone capture is currently requested by the transmit mode.
+    pub fn is_capture_desired(&self) -> bool {
+        self.capture_desired.load(Ordering::Acquire)
     }
 
     /// Returns `true` when the live WASAPI microphone capture stream is actively running.
@@ -123,6 +147,7 @@ impl WasapiBackend {
 
     /// Signals background WASAPI threads to exit and joins them cleanly.
     pub fn shutdown(&mut self) {
+        self.capture_desired.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.capture_thread.take() {
             let _ = h.join();
@@ -351,6 +376,7 @@ mod win_wasapi {
     pub fn run_capture_loop(
         ring: Arc<SpscPcmRing>,
         stop: Arc<AtomicBool>,
+        desired: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
     ) {
         let Some(_com) = ComGuard::init() else {
@@ -361,19 +387,31 @@ mod win_wasapi {
         };
         let _timer = TimePeriodGuard::new(1);
 
-        // SAFETY: COM initialized above; all WASAPI pointers are released before exit.
-        let res = unsafe { capture_session(&ring, &stop, &active) };
-        active.store(false, Ordering::Release);
-        if let Err(err) = res
-            && !stop.load(Ordering::Acquire)
-        {
-            tracing::info!(error = %err, "americasm-voice: WASAPI mic unavailable; running headless");
+        while !stop.load(Ordering::Acquire) {
+            if !desired.load(Ordering::Acquire) {
+                active.store(false, Ordering::Release);
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            ring.request_clear();
+            // SAFETY: COM initialized above; all WASAPI pointers are released before exit.
+            let res = unsafe { capture_session(&ring, &stop, &desired, &active) };
+            active.store(false, Ordering::Release);
+            ring.request_clear();
+            if let Err(err) = res
+                && !stop.load(Ordering::Acquire)
+                && desired.load(Ordering::Acquire)
+            {
+                tracing::info!(error = %err, "americasm-voice: WASAPI mic unavailable; waiting before retry");
+                thread::sleep(Duration::from_millis(250));
+            }
         }
     }
 
     unsafe fn capture_session(
         ring: &SpscPcmRing,
         stop: &AtomicBool,
+        desired: &AtomicBool,
         active: &AtomicBool,
     ) -> windows::core::Result<()> {
         // SAFETY: COM is active on this thread; buffers are only read between `GetBuffer` and `ReleaseBuffer`.
@@ -403,9 +441,12 @@ mod win_wasapi {
             let mut mono_native = Vec::with_capacity(2048);
             let mut mono_48k = Vec::with_capacity(2048);
 
-            while !stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) && desired.load(Ordering::Acquire) {
                 let mut pkt_frames = capture.GetNextPacketSize()?;
-                while pkt_frames > 0 && !stop.load(Ordering::Acquire) {
+                while pkt_frames > 0
+                    && !stop.load(Ordering::Acquire)
+                    && desired.load(Ordering::Acquire)
+                {
                     let mut data_ptr = std::ptr::null_mut();
                     let mut num_frames = 0u32;
                     let mut flags = 0u32;

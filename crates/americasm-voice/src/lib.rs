@@ -33,7 +33,7 @@ pub use dsp::{
 };
 pub use engine::{
     DEFAULT_CAPTURE_RING_SAMPLES, DEFAULT_PLAYBACK_RING_SAMPLES, LiveAudioConfig, LiveAudioEngine,
-    LiveAudioStatus, MAX_CONCURRENT_SPEAKERS,
+    LiveAudioStatus, MAX_CONCURRENT_SPEAKERS, VoiceTxMode,
 };
 pub use jitter::{DEFAULT_JITTER_TARGET_FRAMES, JitterBuffer, JitterPlayout, MAX_JITTER_FRAMES};
 pub use opus::{

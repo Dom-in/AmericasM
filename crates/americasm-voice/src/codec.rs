@@ -387,6 +387,7 @@ pub struct VadGate {
     hangover_frames: u32,
     remaining_hangover: u32,
     push_to_talk: bool,
+    vad_enabled: bool,
 }
 
 impl Default for VadGate {
@@ -402,17 +403,43 @@ impl VadGate {
             hangover_frames,
             remaining_hangover: 0,
             push_to_talk: false,
+            vad_enabled: true,
         }
     }
 
     pub fn set_push_to_talk(&mut self, active: bool) {
+        if !active {
+            self.remaining_hangover = 0;
+        }
         self.push_to_talk = active;
     }
 
-    /// Returns `true` if `pcm` should be transmitted (PTT active OR loudness >= threshold / hangover).
+    /// Enables or disables loudness-triggered VAD. When `false`, only explicit Push-to-Talk
+    /// transmits and any pending hangover is cleared immediately.
+    pub fn set_vad_enabled(&mut self, enabled: bool) {
+        self.vad_enabled = enabled;
+        if !enabled {
+            self.remaining_hangover = 0;
+        }
+    }
+
+    pub fn vad_enabled(&self) -> bool {
+        self.vad_enabled
+    }
+
+    /// Clears any pending VAD hangover frames immediately.
+    pub fn reset(&mut self) {
+        self.remaining_hangover = 0;
+    }
+
+    /// Returns `true` if `pcm` should be transmitted (PTT active, OR VAD enabled and loudness >= threshold / hangover).
     pub fn should_transmit(&mut self, pcm: &[i16]) -> bool {
         if self.push_to_talk {
             return true;
+        }
+        if !self.vad_enabled {
+            self.remaining_hangover = 0;
+            return false;
         }
         if compute_rms_db(pcm) >= self.threshold_db {
             self.remaining_hangover = self.hangover_frames;

@@ -2308,6 +2308,7 @@ impl AsiRuntime {
     /// script tick through `pending_despawn_all`. Callable from any thread: no engine calls.
     fn end_session_state(&mut self) {
         self.reset_foot_motion();
+        self.voice_ptt = false;
         self.voice = None;
         // The next server sets its own channel; never carry a radio channel across sessions.
         self.voice_range = VoiceRange::Normal;
@@ -2545,7 +2546,11 @@ impl AsiRuntime {
     /// Lazily initializes `cta-voice` (48 kHz Opus + WASAPI with headless fallback) ONLY when
     /// MP is active and `enable_voice` is true (never touches audio hardware in dormant SP!).
     fn ensure_voice_initialized(&mut self) {
-        if !self.enabled || !self.enable_voice || self.voice.is_some() {
+        if !self.enabled
+            || !self.enable_voice
+            || self.voice.is_some()
+            || self.transport.status() != ConnectionStatus::Connected
+        {
             return;
         }
         if let Some(mut eng) = init_voice_engine(true, AudioBackendMode::AutoWasapi) {
@@ -3387,6 +3392,7 @@ fn apply_voice_enabled(rt: &mut AsiRuntime, enabled: bool) {
     rt.transport.set_voice_reception(enabled);
     if !enabled {
         rt.active_speakers.clear();
+        rt.voice_ptt = false;
         rt.voice = None;
     } else if rt.enabled && rt.voice_ptt && rt.transport.status() == ConnectionStatus::Connected {
         rt.ensure_voice_initialized();
@@ -3398,8 +3404,14 @@ pub fn set_push_to_talk(active: bool) -> bool {
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
+    // A held key or delayed input from a previous connection is not consent
+    // to start capturing in the next session.
+    let active = active
+        && rt.enabled
+        && rt.enable_voice
+        && rt.transport.status() == ConnectionStatus::Connected;
     rt.voice_ptt = active;
-    if active && rt.enable_voice && rt.transport.status() == ConnectionStatus::Connected {
+    if active {
         rt.ensure_voice_initialized();
     }
     if let Some(ref mut voice) = rt.voice {
@@ -8945,6 +8957,32 @@ mod tests {
             // Exit, unreadable seat, model change or new life next frame.
             riders.clear();
         }
+    }
+
+    #[test]
+    fn push_to_talk_release_blocks_loud_audio_with_open_mic_off() {
+        let mut engine = init_voice_engine(true, AudioBackendMode::Headless).unwrap();
+        engine.set_vad_enabled(false);
+        let loud = [16_000i16; americasm_voice::OPUS_FRAME_SAMPLES];
+        engine.set_push_to_talk(true);
+        engine.push_capture_pcm(&loud);
+        assert!(engine.poll_tx_frame(PlayerId(1)).is_some());
+        engine.set_push_to_talk(false);
+        for _ in 0..10 {
+            engine.push_capture_pcm(&loud);
+            assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
+        }
+    }
+
+    #[test]
+    fn push_to_talk_cannot_survive_disable_or_disconnect() {
+        let mut rt = AsiRuntime::new();
+        rt.voice_ptt = true;
+        apply_voice_enabled(&mut rt, false);
+        assert!(!rt.voice_ptt);
+        rt.voice_ptt = true;
+        rt.end_session_state();
+        assert!(!rt.voice_ptt);
     }
 
     #[test]
