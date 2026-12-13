@@ -2405,10 +2405,15 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                 Some(ref r) => {
                     // SAFETY: `title.base` is the running title the patterns were uniquely
                     // resolved in; no pause menu has been built yet.
-                    match unsafe { crate::pause_trim::install(title.base, r) } {
-                        Ok(n) => {
-                            crate::diag_log::log("pause_trim", &format!("installed slots={n}"))
-                        }
+                    let parts = crate::pause_trim::Parts::from_env();
+                    match unsafe { crate::pause_trim::install(title.base, r, parts) } {
+                        Ok(n) => crate::diag_log::log(
+                            "pause_trim",
+                            &format!(
+                                "installed slots={n} entries={} prompt={} trace={}",
+                                parts.entries, parts.prompt, parts.trace
+                            ),
+                        ),
                         Err(e) => crate::diag_log::log("pause_trim", &format!("failed: {e}")),
                     }
                 }
@@ -4572,7 +4577,7 @@ fn run_script_tick_inner(paused: bool) {
     // Which pause screens are up, for the mouse on the pause map and menu.
     crate::pad_input::sync_from_tick(title.base, title.base + title.resolved.g_blip_pool);
     // What the trimmed pause menu hid, once per menu build.
-    if crate::pause_trim::active() {
+    if crate::pause_trim::installed() {
         crate::pause_trim::tick(crate::pause_ui::pause_menu_visible(title.base));
     }
 
