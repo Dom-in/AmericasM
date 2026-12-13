@@ -5,7 +5,8 @@
 
 local playerInventories = {} -- [ownerCtaId] = { [itemId] = count }
 local activeCtaByPid = {}    -- [playerId] = ownerCtaId
-local dbReady = false
+local storage = "unloaded"
+local DB_UNAVAILABLE = "inventory database unavailable, please try again"
 -- [ownerCtaId] = { [itemId] = qty } lying in world drops. These items stay counted in the
 -- owner's persisted row until someone picks them up, so a resource restart or crash returns
 -- them to the owner instead of destroying them.
@@ -75,23 +76,31 @@ local function resolvePlayerIdentity(rawPlayerId)
 end
 
 local function initInventoryDb()
+    if storage == "memory" or storage == "sqlite" then return storage == "sqlite" end
     if type(DbExecute) ~= "function" or type(DbQuery) ~= "function" then
-        dbReady = false
+        if storage == "unloaded" then storage = "memory" end
         return false
     end
-    local ok = pcall(
+    local ok, result = pcall(
         DbExecute,
         "CREATE TABLE IF NOT EXISTS res_americasm_inventory_items (owner_cta_id TEXT NOT NULL, item_id TEXT NOT NULL, qty INTEGER NOT NULL, PRIMARY KEY (owner_cta_id, item_id))",
         {}
     )
-    dbReady = ok == true
-    return dbReady
+    if ok and type(result) == "number" then
+        storage = "sqlite"
+    elseif storage == "unloaded" and not ok
+        and string.find(tostring(result), "database bridge is not available on this server", 1, true) then
+        -- The Lua host registers DbExecute even for standalone runtimes without a bridge.
+        storage = "memory"
+    else
+        storage = "unavailable"
+    end
+    return storage == "sqlite"
 end
 
 local function persistItemRow(ownerCtaId, itemId, qty)
-    if not dbReady or type(ownerCtaId) ~= "string" or ownerCtaId == "" then
-        return true
-    end
+    if storage == "memory" then return true end
+    if storage ~= "sqlite" or type(ownerCtaId) ~= "string" or ownerCtaId == "" then return false end
     qty = qty + escrowOf(ownerCtaId, itemId)
     local ok, res
     if qty <= 0 then
@@ -111,26 +120,25 @@ local function persistItemRow(ownerCtaId, itemId, qty)
 end
 
 local function loadInventoryFromDb(ownerCtaId)
+    if storage == "unloaded" or storage == "unavailable" then initInventoryDb() end
+    if storage == "memory" then return {} end
+    if storage ~= "sqlite" then return nil end
     local inv = {}
-    if not dbReady or type(ownerCtaId) ~= "string" or ownerCtaId == "" then
-        return inv
-    end
     local ok, rows = pcall(
         DbQuery,
         "SELECT item_id, qty FROM res_americasm_inventory_items WHERE owner_cta_id = ?",
         { ownerCtaId }
     )
-    if ok and type(rows) == "table" then
-        for _, row in ipairs(rows) do
-            if type(row) == "table" then
-                local itemId = NormalizeInventoryItemId(row.item_id)
-                local qty = parseQuantity(row.qty)
-                if itemId ~= nil and qty ~= nil then
-                    -- The persisted row still counts this owner's items lying in world drops.
-                    qty = qty - escrowOf(ownerCtaId, itemId)
-                    if qty > 0 then
-                        inv[itemId] = qty
-                    end
+    if not ok or type(rows) ~= "table" then return nil end
+    for _, row in ipairs(rows) do
+        if type(row) == "table" then
+            local itemId = NormalizeInventoryItemId(row.item_id)
+            local qty = parseQuantity(row.qty)
+            if itemId ~= nil and qty ~= nil then
+                -- The persisted row still counts this owner's items lying in world drops.
+                qty = qty - escrowOf(ownerCtaId, itemId)
+                if qty > 0 then
+                    inv[itemId] = qty
                 end
             end
         end
@@ -155,10 +163,11 @@ end
 local function ensureInventory(playerId)
     local pid, ctaId = resolvePlayerIdentity(playerId)
     if pid == nil or ctaId == nil then
-        return nil, nil, nil
+        return nil, nil, nil, "player identity unavailable"
     end
     if playerInventories[ctaId] == nil then
         playerInventories[ctaId] = loadInventoryFromDb(ctaId)
+        if playerInventories[ctaId] == nil then return nil, pid, ctaId, DB_UNAVAILABLE end
     end
     return playerInventories[ctaId], pid, ctaId
 end
@@ -213,12 +222,10 @@ local function syncInventoryState(pid)
 end
 
 local function addItem(playerId, rawItemId, rawQty)
-    local inv, pid, ctaId = ensureInventory(playerId)
+    local inv, pid, ctaId, err = ensureInventory(playerId)
+    if not inv then return false, err end
     local itemId = NormalizeInventoryItemId(rawItemId)
     local qty = parseQuantity(rawQty)
-    if inv == nil or pid == nil or ctaId == nil then
-        return false, "player identity unavailable"
-    end
     if itemId == nil or qty == nil then
         return false, "invalid item id or quantity (must be integer 1..100000)"
     end
@@ -248,12 +255,10 @@ local function addItem(playerId, rawItemId, rawQty)
 end
 
 local function removeItem(playerId, rawItemId, rawQty)
-    local inv, pid, ctaId = ensureInventory(playerId)
+    local inv, pid, ctaId, err = ensureInventory(playerId)
+    if not inv then return false, err end
     local itemId = NormalizeInventoryItemId(rawItemId)
     local qty = parseQuantity(rawQty)
-    if inv == nil or pid == nil or ctaId == nil then
-        return false, "player identity unavailable"
-    end
     if itemId == nil or qty == nil then
         return false, "invalid item id or quantity"
     end
@@ -278,20 +283,19 @@ local function removeItem(playerId, rawItemId, rawQty)
 end
 
 local function hasItem(playerId, rawItemId, rawMinQty)
-    local inv = ensureInventory(playerId)
+    local inv, _, _, err = ensureInventory(playerId)
+    if not inv then return false, err end
     local itemId = NormalizeInventoryItemId(rawItemId)
     local minQty = parseQuantity(rawMinQty or 1)
-    if inv == nil or itemId == nil or minQty == nil then
+    if itemId == nil or minQty == nil then
         return false
     end
     return (inv[itemId] or 0) >= minQty
 end
 
 local function getInventory(playerId)
-    local inv = ensureInventory(playerId)
-    if inv == nil then
-        return nil
-    end
+    local inv, _, _, err = ensureInventory(playerId)
+    if not inv then return nil, err end
     local slots, weightGrams = computeInventoryStats(inv)
     local itemsCopy = {}
     for itemId, count in pairs(inv) do
@@ -319,8 +323,9 @@ local function transferItem(fromPlayerId, toPlayerId, rawItemId, rawQty)
     if fromPid == toPid or fromCtaId == toCtaId or itemId == nil or qty == nil then
         return false, "invalid transfer parameters"
     end
-    if not hasItem(fromPid, itemId, qty) then
-        return false, "sender lacks required item quantity"
+    local enough, err = hasItem(fromPid, itemId, qty)
+    if not enough then
+        return false, err or "sender lacks required item quantity"
     end
     local okAdd, errAdd = addItem(toPid, itemId, qty)
     if not okAdd then
@@ -340,9 +345,9 @@ RegisterCommand("inv", function(src, _args)
     if pid == nil then
         return
     end
-    local snap = getInventory(pid)
+    local snap, err = getInventory(pid)
     if snap == nil then
-        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] Player identity unavailable.")
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] " .. err)
         return
     end
     local parts = {}
@@ -379,8 +384,9 @@ local function useItem(playerId, rawItemId)
     if heal == nil or not isFiniteNumber(heal) or heal <= 0 then
         return false, (def and def.label or itemId) .. " cannot be used"
     end
-    if not hasItem(pid, itemId, 1) then
-        return false, "you have no " .. def.label
+    local enough, err = hasItem(pid, itemId, 1)
+    if not enough then
+        return false, err or ("you have no " .. def.label)
     end
     if type(GetPlayerHealth) ~= "function" or type(SetPlayerHealth) ~= "function" then
         return false, "health service unavailable"
@@ -563,10 +569,8 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
         return false, "player coordinates unavailable"
     end
     -- Load the cached inventory before the escrow changes (loadInventoryFromDb subtracts escrow).
-    local inv, _, ownerCtaId = ensureInventory(pid)
-    if inv == nil or ownerCtaId == nil then
-        return false, "player identity unavailable"
-    end
+    local inv, _, ownerCtaId, err = ensureInventory(pid)
+    if not inv then return false, err end
     -- Refuse instead of evicting: eviction destroyed another player's items.
     if countWorldDrops() >= MAX_WORLD_DROPS then
         return false, "too many dropped items in the world; pick some up first"
@@ -648,13 +652,14 @@ local function pickupWorldDrop(playerId, rawDropId)
     end
     -- Load the picker's cache, then read the owner's live count, before the escrow changes
     -- (loadInventoryFromDb subtracts escrow).
-    ensureInventory(pid)
-    local pickerCtaId = activeCtaByPid[pid]
+    local pickerInv, _, pickerCtaId, err = ensureInventory(pid)
+    if not pickerInv then return false, err end
     local ownerCtaId = dropOwners[drop.id]
     local bucket = dropBuckets[drop.id]
     local ownerInv = nil
     if ownerCtaId ~= nil then
         ownerInv = playerInventories[ownerCtaId] or loadInventoryFromDb(ownerCtaId)
+        if not ownerInv then return false, DB_UNAVAILABLE end
     end
     -- Write order: (1) take the drop out of the world and release the owner's escrow, checking
     -- the owner's row write; (2) only then credit the picker; (3) put everything back if the
@@ -779,7 +784,7 @@ exports("RemoveItem", function(src, itemId, qty)
 end)
 
 exports("GetInventory", function(src)
-    return getInventory(src)
+    return (getInventory(src))
 end)
 
 exports("UseItem", function(src, itemId)
@@ -788,7 +793,7 @@ exports("UseItem", function(src, itemId)
 end)
 
 exports("HasItem", function(src, itemId, minQty)
-    return hasItem(src, itemId, minQty)
+    return (hasItem(src, itemId, minQty))
 end)
 
 exports("TransferItem", function(fromSrc, toSrc, itemId, qty)
@@ -812,7 +817,7 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.inventory_addon_enabled = InventoryConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:inventory:get", function(src)
-                return getInventory(src)
+                return (getInventory(src))
             end)
         end
         print("americasm-inventory v2 ready (sqlite=" .. tostring(persisted) .. ", WorldProp drops, /inv, /giveitem, /dropitem)")

@@ -1597,6 +1597,8 @@ struct MockResourceDb {
     jobs: Mutex<BTreeMap<String, String>>,
     /// Owners whose inventory row writes fail (simulated database error).
     failing_inventory_owners: Mutex<Vec<String>>,
+    fail_inventory_init: Mutex<bool>,
+    fail_inventory_read: Mutex<bool>,
     /// When set, garage row UPDATEs fail.
     fail_garage_updates: Mutex<bool>,
     garage_insert_result: Mutex<Option<Result<u64, String>>>,
@@ -1605,6 +1607,9 @@ struct MockResourceDb {
 impl DbBridge for MockResourceDb {
     fn query(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, String> {
         if resource == "americasm-inventory" && sql.contains("res_americasm_inventory_items") {
+            if *self.fail_inventory_read.lock().unwrap() {
+                return Err("simulated inventory read timeout".to_owned());
+            }
             let Some(DbValue::Text(owner_cta_id)) = params.first() else {
                 return Err("expected owner_cta_id text param".to_owned());
             };
@@ -1693,6 +1698,9 @@ impl DbBridge for MockResourceDb {
     fn execute(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<u64, String> {
         let up = sql.trim().to_ascii_uppercase();
         if up.starts_with("CREATE TABLE") {
+            if resource == "americasm-inventory" && *self.fail_inventory_init.lock().unwrap() {
+                return Err("simulated inventory initialization failure".to_owned());
+            }
             self.created_tables
                 .lock()
                 .unwrap()
@@ -1855,6 +1863,152 @@ fn boot_persistence_runtime(
         }
     }
     (rt, host)
+}
+
+fn inventory_grant_after_outage(fail_init: bool) {
+    let db = Arc::new(MockResourceDb::default());
+    let owner = "cta:aaaa0000000000000000000000000001";
+    let key = (owner.to_owned(), "water_bottle".to_owned());
+    db.inv_items.lock().unwrap().insert(key.clone(), 7);
+    *db.fail_inventory_init.lock().unwrap() = fail_init;
+    *db.fail_inventory_read.lock().unwrap() = !fail_init;
+    let (mut rt, host) = boot_persistence_runtime(Default::default(), Arc::clone(&db));
+    host.set_player_identifier(PlayerId(1), owner.to_owned());
+    let inv = "americasm-inventory";
+    let grant = |rt: &mut LuaScriptRuntime| {
+        rt.call_export(
+            inv,
+            "AddItem",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str(key.1.clone()),
+                ScriptValue::Int(2),
+            ],
+            &host,
+        )
+        .unwrap()
+    };
+    let refused = grant(&mut rt);
+    assert_eq!(db.inv_items.lock().unwrap()[&key], 7, "{refused:?}");
+    assert_purchase_ok(&refused, false);
+    assert_eq!(
+        rt.call_export(inv, "GetInventory", vec![ScriptValue::Int(1)], &host)
+            .unwrap(),
+        ScriptValue::Null
+    );
+    rt.dispatch_command(PlayerId(1), "inv", &[], "/inv", &host)
+        .unwrap();
+    let events = host.drain_outbound_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OutboundEvent::Client { name, .. }
+        if name == "cta:inventory:updated"))
+    );
+    assert!(events.iter().any(|e| matches!(e, OutboundEvent::Client { name, args, .. }
+        if name == "cta:ui:chatMessage" && matches!(args.last(), Some(ScriptValue::Str(s)) if s.contains("database")))));
+
+    *db.fail_inventory_init.lock().unwrap() = false;
+    *db.fail_inventory_read.lock().unwrap() = false;
+    assert_purchase_ok(&grant(&mut rt), true);
+    assert_eq!(db.inv_items.lock().unwrap()[&key], 9);
+    let (mut fresh, host) = boot_persistence_runtime(Default::default(), db);
+    host.set_player_identifier(PlayerId(2), owner.to_owned());
+    let ScriptValue::Map(snapshot) = fresh
+        .call_export(inv, "GetInventory", vec![ScriptValue::Int(2)], &host)
+        .unwrap()
+    else {
+        panic!("missing inventory after reconnect")
+    };
+    let ScriptValue::Map(items) = &snapshot["items"] else {
+        panic!("missing items after reconnect")
+    };
+    assert_eq!(items["water_bottle"], ScriptValue::Int(9));
+}
+
+#[test]
+fn d03_failed_inventory_query_does_not_replace_persisted_items() {
+    inventory_grant_after_outage(false);
+}
+
+#[test]
+fn d03_failed_inventory_initialization_does_not_acknowledge_ephemeral_grants() {
+    inventory_grant_after_outage(true);
+}
+
+#[test]
+fn d03_inventory_without_a_db_bridge_still_accepts_in_memory_grants() {
+    let (mut rt, host) = boot_all_server_resources(None);
+    host.set_player_identifier(PlayerId(1), "cta:aaaa0000000000000000000000000001".into());
+    let grant = rt
+        .call_export(
+            "americasm-inventory",
+            "AddItem",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("water_bottle".into()),
+                ScriptValue::Int(2),
+            ],
+            &host,
+        )
+        .unwrap();
+    assert_purchase_ok(&grant, true);
+}
+
+#[test]
+fn d03_failed_offline_owner_read_preserves_drop_and_escrow() {
+    let db = Arc::new(MockResourceDb::default());
+    let (mut rt, host) = boot_persistence_runtime(Default::default(), Arc::clone(&db));
+    let owner = "cta:aaaa0000000000000000000000000001";
+    let picker = "cta:bbbb0000000000000000000000000002";
+    let key = (owner.to_owned(), "water_bottle".to_owned());
+    db.inv_items.lock().unwrap().insert(key.clone(), 7);
+    host.set_player_identifier(PlayerId(1), owner.to_owned());
+    host.set_player_identifier(PlayerId(2), picker.to_owned());
+    let pos = [0.0, 0.0, 70.0];
+    rt.sync_host_cache([(PlayerId(1), pos), (PlayerId(2), pos)].into(), []);
+    let inv = "americasm-inventory";
+    let drop = rt
+        .call_export(
+            inv,
+            "DropItem",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str(key.1.clone()),
+                ScriptValue::Int(2),
+            ],
+            &host,
+        )
+        .unwrap();
+    assert_purchase_ok(&drop, true);
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDropped".into(),
+            source: None,
+            args: vec![ScriptValue::Int(1)],
+        },
+        &host,
+    )
+    .unwrap();
+    // The picker already has a valid cache. Only the absent owner's read fails.
+    rt.call_export(inv, "GetInventory", vec![ScriptValue::Int(2)], &host)
+        .unwrap();
+    let pickup = |rt: &mut LuaScriptRuntime| {
+        rt.call_export(
+            inv,
+            "PickupDrop",
+            vec![ScriptValue::Int(2), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap()
+    };
+    *db.fail_inventory_read.lock().unwrap() = true;
+    assert_purchase_ok(&pickup(&mut rt), false);
+    assert_eq!(db.inv_items.lock().unwrap()[&key], 7);
+    *db.fail_inventory_read.lock().unwrap() = false;
+    assert_purchase_ok(&pickup(&mut rt), true);
+    assert_eq!(db.inv_items.lock().unwrap()[&key], 5);
+    assert_eq!(db.inv_items.lock().unwrap()[&(picker.to_owned(), key.1)], 2);
 }
 
 #[test]
