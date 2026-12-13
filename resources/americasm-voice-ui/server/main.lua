@@ -92,22 +92,23 @@ local function setPlayerRadio(playerId, freq, checkAccess)
     return true, "Radio tuned to channel " .. tostring(f)
 end
 
--- /radio <freq|off>
+-- /radio [freq|off] — no args opens the client Radio UI.
 RegisterCommand("radio", function(src, args)
-    local pid = math.floor(tonumber(src) or 0)
-    if pid <= 0 then
+    local pid = parsePlayerId(src)
+    if pid == nil then
         return
     end
     local raw = args and args[1]
-    if raw == nil then
-        local st = ensureVoiceState(pid)
-        local text = st.radioFreq > 0 and ("Active radio channel: " .. tostring(st.radioFreq)) or "Radio is OFF."
-        TriggerClientEvent("cta:ui:chatMessage", pid, "Voice", text)
+    if raw == nil or tostring(raw) == "" then
+        TriggerClientEvent("cta:voice:openRadio", pid)
         return
     end
     local freq = (string.lower(tostring(raw)) == "off") and 0 or tonumber(raw)
     local ok, msg = setPlayerRadio(pid, freq, true)
     TriggerClientEvent("cta:ui:chatMessage", pid, "Voice", (ok and "[OK] " or "[ERROR] ") .. tostring(msg))
+    if not ok then
+        TriggerClientEvent("cta:voice:radioResult", pid, false, tostring(msg))
+    end
 end, false)
 
 -- /voicerange <whisper|normal|shout>
@@ -128,10 +129,16 @@ RegisterNetEvent("cta:voice:setRange", function(rangeId)
 end)
 
 RegisterNetEvent("cta:voice:setRadio", function(freq)
-    local src = source
-    if src and src > 0 then
-        setPlayerRadio(src, freq, true)
+    local pid = parsePlayerId(source)
+    if pid == nil then
+        return
     end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("voice:radio", pid, 6, 2) then
+        TriggerClientEvent("cta:voice:radioResult", pid, false, "Slow down — wait before changing radio channel.")
+        return
+    end
+    local ok, msg = setPlayerRadio(pid, freq, true)
+    TriggerClientEvent("cta:voice:radioResult", pid, ok, tostring(msg))
 end)
 
 AddEventHandler("playerDropped", function(playerId)

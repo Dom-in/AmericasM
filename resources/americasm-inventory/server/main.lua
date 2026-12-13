@@ -369,7 +369,7 @@ RegisterCommand("inv", function(src, _args)
     TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", msg)
 end, false)
 
--- /use <item_id> : consumes one item that heals (water, food, bandage, first aid kit).
+-- /use <item_id> : activates usable tools (e.g. radio_handset) or consumes healing items.
 local function useItem(playerId, rawItemId)
     local pid = parsePlayerId(playerId)
     local itemId = NormalizeInventoryItemId(rawItemId)
@@ -380,6 +380,17 @@ local function useItem(playerId, rawItemId)
         return false, "unknown item"
     end
     local def = InventoryConfig.items[itemId]
+    if def and def.usable == "radio" then
+        local enough, err = hasItem(pid, itemId, 1)
+        if not enough then
+            return false, err or ("you have no " .. def.label)
+        end
+        local inv = ensureInventory(pid)
+        local remaining = (inv and inv[itemId]) or 1
+        TriggerClientEvent("cta:voice:openRadio", pid)
+        TriggerEvent("cta:inventory:itemUsed", pid, itemId, nil)
+        return true, { itemId = itemId, label = def.label, action = "radio", remaining = remaining }
+    end
     local heal = def and tonumber(def.heal) or nil
     if heal == nil or not isFiniteNumber(heal) or heal <= 0 then
         return false, (def and def.label or itemId) .. " cannot be used"
@@ -417,6 +428,13 @@ local function useItem(playerId, rawItemId)
     return true, { itemId = itemId, label = def.label, health = target, remaining = remaining }
 end
 
+local function formatUseSuccess(res)
+    if res.action == "radio" then
+        return "Opened " .. tostring(res.label) .. "."
+    end
+    return string.format("Used %s: health %d (left: %d).", res.label, math.floor(res.health + 0.5), res.remaining)
+end
+
 RegisterCommand("use", function(src, args)
     local pid = parsePlayerId(src)
     if pid == nil then
@@ -428,17 +446,12 @@ RegisterCommand("use", function(src, args)
     end
     local itemId = args and args[1]
     if itemId == nil then
-        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "Usage: /use <item_id> (water_bottle, harbor_burger, bandage, medkit)")
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "Usage: /use <item_id> (radio_handset, water_bottle, harbor_burger, bandage, medkit)")
         return
     end
     local ok, res = useItem(pid, itemId)
     if ok then
-        TriggerClientEvent(
-            "cta:ui:chatMessage",
-            pid,
-            "Inventory",
-            string.format("Used %s: health %d (left: %d).", res.label, math.floor(res.health + 0.5), res.remaining)
-        )
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", formatUseSuccess(res))
     else
         TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] " .. tostring(res))
     end
@@ -726,6 +739,25 @@ RegisterCommand("dropitem", function(src, args)
         TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] " .. tostring(res))
     end
 end, false)
+
+RegisterNetEvent("cta:inventory:use", function(rawItemId)
+    local pid = parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    if not lib.throttle("inventory:use", pid, 3, 1) then
+        TriggerClientEvent("cta:inventory:useResult", pid, false, "Slow down.")
+        return
+    end
+    local ok, res = useItem(pid, rawItemId)
+    if ok then
+        if res.action ~= "radio" then
+            TriggerClientEvent("cta:inventory:useResult", pid, true, formatUseSuccess(res))
+        end
+    else
+        TriggerClientEvent("cta:inventory:useResult", pid, false, tostring(res))
+    end
+end)
 
 RegisterNetEvent("cta:inventory:drop", function(itemId, qty)
     local pid = parsePlayerId(source)

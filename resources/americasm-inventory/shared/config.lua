@@ -17,7 +17,7 @@ InventoryConfig = {
         bandage = { label = "Medical Bandage", weightGrams = 150, stackable = true, maxStack = 25, heal = 20 },
         medkit = { label = "First Aid Kit", weightGrams = 1800, stackable = true, maxStack = 5, heal = 100 },
         repair_kit = { label = "Vehicle Repair Kit", weightGrams = 3500, stackable = true, maxStack = 3 },
-        radio_handset = { label = "Handheld Radio", weightGrams = 600, stackable = false, maxStack = 1 },
+        radio_handset = { label = "Handheld Radio", weightGrams = 600, stackable = false, maxStack = 1, usable = "radio" },
         id_card = { label = "Citizen ID Card", weightGrams = 20, stackable = false, maxStack = 1 },
         toolkit = { label = "Mechanic Toolkit", weightGrams = 4200, stackable = false, maxStack = 1 },
     },
