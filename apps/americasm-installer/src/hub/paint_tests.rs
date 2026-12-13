@@ -329,6 +329,8 @@ fn status_refresh_does_not_cancel_a_click_on_an_unchanged_row() {
     st.apply_updates();
     assert_eq!(st.pressed, Some(id));
     tx.send(Update::Discovered {
+        generation: 1,
+        scope: americasm_installer::hub::refresh::DiscoveryScope::Both,
         listings: vec![],
         local: vec![],
         directory_failed: true,

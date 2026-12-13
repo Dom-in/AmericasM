@@ -1,10 +1,17 @@
 //! Combine one discovery round with Quick Play's local metadata, never with trust keys.
 use super::{HubServerEntry, sanitize_direct_connect_addr, sort_hub_entries};
 use americasm_browser::{LanDiscoveryEntry, validate_direct_connect};
-use americasm_proto::{MAX_ALLOWED_PLAYERS, ServerListing};
+use americasm_proto::{KnownServersStore, MAX_ALLOWED_PLAYERS, ServerListing};
 use std::collections::BTreeMap;
 
 pub(super) const MAX_LISTED: usize = 512;
+
+/// Canonical lowercase endpoint key (`host:port` with default `:30120` when omitted).
+pub fn canonical_endpoint_key(raw: &str) -> String {
+    validate_direct_connect(raw)
+        .map(|target| target.endpoint.to_ascii_lowercase())
+        .unwrap_or_else(|_| KnownServersStore::canonical_endpoint(raw))
+}
 
 fn gamemode(tags: &[String]) -> String {
     for tag in tags {
@@ -47,27 +54,14 @@ fn accepted_endpoint(raw: &str) -> Option<String> {
     (target.to_server_addr() == endpoint).then_some(endpoint)
 }
 
-/// Replace transient results. A single address can belong to both live tabs, plus
-/// Favorites and Recent. Directory membership alone is not a successful UDP ping.
-pub fn merge_discovery(
-    entries: &mut Vec<HubServerEntry>,
+fn is_persistent(entry: &HubServerEntry) -> bool {
+    entry.saved || entry.favorite || entry.last_connected_unix != 0
+}
+
+fn apply_listings(
+    by_endpoint: &mut BTreeMap<String, HubServerEntry>,
     listings: Vec<ServerListing>,
-    lan: Vec<LanDiscoveryEntry>,
 ) {
-    let mut by_endpoint = BTreeMap::new();
-    for mut saved in entries.drain(..) {
-        if !saved.saved && !saved.favorite && saved.last_connected_unix == 0 {
-            continue;
-        }
-        saved.listed = false;
-        saved.lan = false;
-        saved.players = None;
-        saved.ping_ms = None;
-        saved.online = None;
-        saved.tags.clear();
-        saved.gamemode.clear();
-        by_endpoint.insert(saved.endpoint.to_ascii_lowercase(), saved);
-    }
     for listing in listings.into_iter().take(MAX_LISTED) {
         if !(1..=MAX_ALLOWED_PLAYERS).contains(&listing.max_players)
             || listing.players > listing.max_players
@@ -77,8 +71,9 @@ pub fn merge_discovery(
         let Some(endpoint) = accepted_endpoint(&listing.endpoint) else {
             continue;
         };
+        let key = canonical_endpoint_key(&endpoint);
         let row = by_endpoint
-            .entry(endpoint.clone())
+            .entry(key)
             .or_insert_with(|| HubServerEntry {
                 endpoint,
                 ..Default::default()
@@ -90,11 +85,21 @@ pub fn merge_discovery(
         if row.name.is_empty() {
             row.name = label(&listing.name);
         }
-        row.profile = listing.profile.to_string();
-        row.players = Some((listing.players, listing.max_players));
+        if !row.lan {
+            row.profile = listing.profile.to_string();
+            row.players = Some((listing.players, listing.max_players));
+        } else if row.profile.is_empty() {
+            row.profile = listing.profile.to_string();
+        }
         row.tags = listing.tags.iter().take(32).map(|s| label(s)).collect();
         row.gamemode = gamemode(&row.tags);
     }
+}
+
+fn apply_lan(
+    by_endpoint: &mut BTreeMap<String, HubServerEntry>,
+    lan: Vec<LanDiscoveryEntry>,
+) {
     for local in lan {
         if !(1..=MAX_ALLOWED_PLAYERS).contains(&local.max_players)
             || local.players > local.max_players
@@ -104,8 +109,9 @@ pub fn merge_discovery(
         let Some(endpoint) = accepted_endpoint(&local.addr.to_string()) else {
             continue;
         };
+        let key = canonical_endpoint_key(&endpoint);
         let row = by_endpoint
-            .entry(endpoint.clone())
+            .entry(key)
             .or_insert_with(|| HubServerEntry {
                 endpoint,
                 ..Default::default()
@@ -119,14 +125,101 @@ pub fn merge_discovery(
         row.online = Some(true);
         row.ping_ms = Some(local.rtt_ms);
     }
+}
+
+/// Replace transient results from both Internet and LAN sources. A single address can belong to
+/// both live tabs, plus Favorites and Recent. Directory membership alone is not a successful UDP ping.
+pub fn merge_discovery(
+    entries: &mut Vec<HubServerEntry>,
+    listings: Vec<ServerListing>,
+    lan: Vec<LanDiscoveryEntry>,
+) {
+    let mut by_endpoint = BTreeMap::new();
+    for mut saved in entries.drain(..) {
+        if !is_persistent(&saved) {
+            continue;
+        }
+        saved.listed = false;
+        saved.lan = false;
+        saved.players = None;
+        saved.ping_ms = None;
+        saved.online = None;
+        saved.tags.clear();
+        saved.gamemode.clear();
+        by_endpoint.insert(canonical_endpoint_key(&saved.endpoint), saved);
+    }
+    apply_listings(&mut by_endpoint, listings);
+    apply_lan(&mut by_endpoint, lan);
     entries.extend(by_endpoint.into_values());
     sort_hub_entries(entries);
 }
 
+/// Replace only the Internet directory source, preserving existing LAN and saved/favorite rows.
+pub fn merge_internet_discovery(
+    entries: &mut Vec<HubServerEntry>,
+    listings: Vec<ServerListing>,
+) {
+    let mut by_endpoint = BTreeMap::new();
+    for mut row in entries.drain(..) {
+        if !row.lan && !is_persistent(&row) {
+            continue;
+        }
+        row.listed = false;
+        row.tags.clear();
+        row.gamemode.clear();
+        if !row.lan {
+            row.players = None;
+            row.ping_ms = None;
+            row.online = None;
+        }
+        by_endpoint.insert(canonical_endpoint_key(&row.endpoint), row);
+    }
+    apply_listings(&mut by_endpoint, listings);
+    entries.extend(by_endpoint.into_values());
+    sort_hub_entries(entries);
+}
+
+/// Replace only the LAN discovery source, preserving existing Internet and saved/favorite rows.
+pub fn merge_lan_discovery(
+    entries: &mut Vec<HubServerEntry>,
+    lan: Vec<LanDiscoveryEntry>,
+) {
+    let mut by_endpoint = BTreeMap::new();
+    for mut row in entries.drain(..) {
+        if !row.listed && !is_persistent(&row) {
+            continue;
+        }
+        let was_lan = row.lan;
+        row.lan = false;
+        if was_lan {
+            row.ping_ms = None;
+            row.online = None;
+            if !row.listed {
+                row.players = None;
+            }
+        }
+        by_endpoint.insert(canonical_endpoint_key(&row.endpoint), row);
+    }
+    apply_lan(&mut by_endpoint, lan);
+    entries.extend(by_endpoint.into_values());
+    sort_hub_entries(entries);
+}
+
+/// Finds the current index of `selected` by canonical endpoint after any list reorder.
+pub fn find_selected_index(rows: &[HubServerEntry], selected: Option<&str>) -> Option<usize> {
+    let target = canonical_endpoint_key(selected?);
+    rows.iter()
+        .position(|row| canonical_endpoint_key(&row.endpoint) == target)
+}
+
 /// Window updates can reorder rows between the two clicks of a double click.
 pub fn confirms_selection(rows: &[HubServerEntry], index: usize, selected: Option<&str>) -> bool {
+    let Some(sel) = selected else {
+        return false;
+    };
+    let target = canonical_endpoint_key(sel);
     rows.get(index)
-        .is_some_and(|row| selected == Some(row.endpoint.as_str()))
+        .is_some_and(|row| canonical_endpoint_key(&row.endpoint) == target)
 }
 
 #[cfg(test)]
@@ -243,5 +336,25 @@ mod tests {
         assert_eq!(rows[0].ping_ms, None);
         merge_discovery(&mut rows, vec![], vec![]);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn f09_confirms_selection_matches_canonical_endpoint_across_reorders() {
+        let mut rows = vec![];
+        merge_discovery(&mut rows, vec![listing("play.example:30120")], vec![]);
+        // Selection stored with uppercase host or omitted default port must match canonically.
+        assert!(confirms_selection(&rows, 0, Some("Play.Example")));
+        assert!(confirms_selection(&rows, 0, Some("PLAY.EXAMPLE:30120")));
+
+        // After another row sorts ahead, index 0 is no longer the selected endpoint, index 1 is.
+        let mut earlier = listing("alpha.example:30120");
+        earlier.name = "Alpha".into();
+        merge_discovery(
+            &mut rows,
+            vec![earlier, listing("play.example:30120")],
+            vec![],
+        );
+        assert!(!confirms_selection(&rows, 0, Some("Play.Example")));
+        assert!(confirms_selection(&rows, 1, Some("Play.Example")));
     }
 }

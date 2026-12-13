@@ -1,6 +1,9 @@
 //! Network work for one Quick Play refresh. The window owns the only receiver.
 //! A closed window drops the receiver, so late results cannot target a recycled HWND.
-use super::catalog::merge_discovery;
+use super::catalog::{
+    canonical_endpoint_key, find_selected_index, merge_discovery, merge_internet_discovery,
+    merge_lan_discovery,
+};
 use super::{
     HubPingResult, HubServerEntry, apply_ping_result, mark_ping_offline, probe_server_udp,
 };
@@ -9,12 +12,31 @@ use americasm_browser::{
 };
 use americasm_proto::{DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a strictly increasing refresh generation identifier.
+pub fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Which discovery source(s) an [`Update::Discovered`] event replaces.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum DiscoveryScope {
+    #[default]
+    Both,
+    Lan,
+    Internet,
+}
+
 pub enum Update {
     Discovered {
+        generation: u64,
+        scope: DiscoveryScope,
         listings: Vec<ServerListing>,
         local: Vec<LanDiscoveryEntry>,
         directory_failed: bool,
@@ -25,11 +47,25 @@ pub enum Update {
 }
 
 impl Update {
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Discovered { generation, .. } => Some(*generation),
+            Self::Status(_) | Self::Finished => None,
+        }
+    }
+
     pub fn apply(self, entries: &mut Vec<HubServerEntry>) {
         match self {
             Self::Discovered {
-                listings, local, ..
-            } => merge_discovery(entries, listings, local),
+                scope,
+                listings,
+                local,
+                ..
+            } => match scope {
+                DiscoveryScope::Both => merge_discovery(entries, listings, local),
+                DiscoveryScope::Lan => merge_lan_discovery(entries, local),
+                DiscoveryScope::Internet => merge_internet_discovery(entries, listings),
+            },
             Self::Status(batch) => {
                 for result in batch {
                     match result {
@@ -40,6 +76,56 @@ impl Update {
             }
             Self::Finished => {}
         }
+    }
+}
+
+/// Tracks the active refresh generation and canonical selected endpoint across incremental updates.
+#[derive(Clone, Debug, Default)]
+pub struct RefreshTracker {
+    current_generation: u64,
+    selected_endpoint: Option<String>,
+}
+
+impl RefreshTracker {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            current_generation: generation,
+            selected_endpoint: None,
+        }
+    }
+
+    pub fn begin_refresh(&mut self, generation: u64) {
+        if generation > self.current_generation {
+            self.current_generation = generation;
+        }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.current_generation
+    }
+
+    pub fn set_selected(&mut self, endpoint: Option<&str>) {
+        self.selected_endpoint = endpoint.map(canonical_endpoint_key);
+    }
+
+    pub fn selected_endpoint(&self) -> Option<&str> {
+        self.selected_endpoint.as_deref()
+    }
+
+    pub fn selected_index(&self, rows: &[HubServerEntry]) -> Option<usize> {
+        find_selected_index(rows, self.selected_endpoint.as_deref())
+    }
+
+    /// Applies `update` unless it belongs to an older refresh generation. Returns `true` if applied.
+    pub fn apply(&mut self, entries: &mut Vec<HubServerEntry>, update: Update) -> bool {
+        if let Update::Discovered { generation, .. } = &update {
+            if *generation < self.current_generation {
+                return false;
+            }
+            self.current_generation = *generation;
+        }
+        update.apply(entries);
+        true
     }
 }
 
@@ -99,8 +185,36 @@ fn should_probe(row: &HubServerEntry) -> bool {
     }
 }
 
+enum SourceDone {
+    Lan(Option<Vec<LanDiscoveryEntry>>),
+    Internet(Option<Vec<ServerListing>>),
+}
+
 pub fn start(
     entries: Vec<HubServerEntry>,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> std::io::Result<Receiver<Update>> {
+    let url = masterlist_url();
+    let generation = next_generation();
+    start_with_sources(
+        entries,
+        generation,
+        move || fetch_masterlist_servers(&url, Duration::from_secs(3)).ok(),
+        move || {
+            let target = SocketAddr::from(([255; 4], CTA_LAN_PING_PORT));
+            scan(target).ok()
+        },
+        |endpoint| probe_server_udp(endpoint, Duration::from_millis(550)),
+        notify,
+    )
+}
+
+pub(crate) fn start_with_sources(
+    entries: Vec<HubServerEntry>,
+    generation: u64,
+    fetch_directory: impl FnOnce() -> Option<Vec<ServerListing>> + Send + 'static,
+    scan_lan: impl FnOnce() -> Option<Vec<LanDiscoveryEntry>> + Send + 'static,
+    probe_udp: impl Fn(&str) -> Option<HubPingResult> + Send + Sync + 'static,
     notify: impl Fn() + Send + Sync + 'static,
 ) -> std::io::Result<Receiver<Update>> {
     let (tx, rx) = mpsc::channel();
@@ -114,33 +228,79 @@ pub fn start(
                 notify();
                 true
             };
-            let target = SocketAddr::from(([255; 4], CTA_LAN_PING_PORT));
-            let local = thread::Builder::new()
+            let (done_tx, done_rx) = mpsc::channel::<SourceDone>();
+
+            let lan_tx = done_tx.clone();
+            let lan_spawned = thread::Builder::new()
                 .name("quick-play-lan".into())
-                .spawn(move || scan(target));
-            let listing = fetch_masterlist_servers(&masterlist_url(), Duration::from_secs(3));
-            let local = local
-                .ok()
-                .and_then(|task| task.join().ok())
-                .and_then(Result::ok);
-            let directory_failed = listing.is_err();
-            let lan_failed = local.is_none();
-            let listings = listing
-                .unwrap_or_default()
-                .into_iter()
-                .take(super::catalog::MAX_LISTED)
-                .collect::<Vec<_>>();
-            let local = local.unwrap_or_default();
-            let mut candidates = entries;
-            merge_discovery(&mut candidates, listings.clone(), local.clone());
-            if !deliver(Update::Discovered {
-                listings,
-                local,
-                directory_failed,
-                lan_failed,
-            }) {
-                return;
+                .spawn(move || {
+                    let _ = lan_tx.send(SourceDone::Lan(scan_lan()));
+                })
+                .is_ok();
+            if !lan_spawned {
+                let _ = done_tx.send(SourceDone::Lan(None));
             }
+
+            let inet_tx = done_tx.clone();
+            let inet_spawned = thread::Builder::new()
+                .name("quick-play-internet".into())
+                .spawn(move || {
+                    let _ = inet_tx.send(SourceDone::Internet(fetch_directory()));
+                })
+                .is_ok();
+            if !inet_spawned {
+                let _ = done_tx.send(SourceDone::Internet(None));
+            }
+            drop(done_tx);
+
+            let mut candidates = entries;
+            let mut directory_failed = false;
+            let mut lan_failed = false;
+            let mut completed = 0u8;
+
+            while completed < 2 {
+                let Ok(done) = done_rx.recv() else {
+                    break;
+                };
+                completed += 1;
+                match done {
+                    SourceDone::Lan(local_opt) => {
+                        lan_failed = local_opt.is_none();
+                        let local = local_opt.unwrap_or_default();
+                        merge_lan_discovery(&mut candidates, local.clone());
+                        if !deliver(Update::Discovered {
+                            generation,
+                            scope: DiscoveryScope::Lan,
+                            listings: Vec::new(),
+                            local,
+                            directory_failed,
+                            lan_failed,
+                        }) {
+                            return;
+                        }
+                    }
+                    SourceDone::Internet(listing_opt) => {
+                        directory_failed = listing_opt.is_none();
+                        let listings = listing_opt
+                            .unwrap_or_default()
+                            .into_iter()
+                            .take(super::catalog::MAX_LISTED)
+                            .collect::<Vec<_>>();
+                        merge_internet_discovery(&mut candidates, listings.clone());
+                        if !deliver(Update::Discovered {
+                            generation,
+                            scope: DiscoveryScope::Internet,
+                            listings,
+                            local: Vec::new(),
+                            directory_failed,
+                            lan_failed,
+                        }) {
+                            return;
+                        }
+                    }
+                }
+            }
+
             // Keep the existing 32-probe limit. Four lanes bound concurrency. Send
             // small batches so slow endpoints do not force a redraw per datagram.
             let targets = candidates
@@ -148,14 +308,14 @@ pub fn start(
                 .filter(|row| should_probe(row))
                 .take(32)
                 .collect::<Vec<_>>();
+            let probe_ref = &probe_udp;
             thread::scope(|scope| {
                 for group in targets.chunks(8) {
                     scope.spawn(move || {
                         let mut batch = Vec::new();
                         for entry in group {
                             let result =
-                                probe_server_udp(&entry.endpoint, Duration::from_millis(550))
-                                    .ok_or_else(|| entry.endpoint.clone());
+                                probe_ref(&entry.endpoint).ok_or_else(|| entry.endpoint.clone());
                             batch.push(result);
                             if batch.len() == 2
                                 && !deliver(Update::Status(std::mem::take(&mut batch)))
@@ -228,5 +388,140 @@ mod tests {
         assert!(entries[0].players.is_none());
         assert_eq!(entries[0].last_connected_unix, 12);
         assert!(entries[0].favorite);
+    }
+
+    #[test]
+    fn f09_lan_discovery_is_not_blocked_by_or_wiped_by_internet_update() {
+        use americasm_proto::ServerProfile;
+        use std::sync::mpsc;
+
+        let lan_row = LanDiscoveryEntry {
+            addr: "192.168.1.44:30120".parse().unwrap(),
+            profile: ServerProfile::High,
+            players: 3,
+            max_players: 32,
+            name: "Living Room LAN".into(),
+            rtt_ms: 2,
+        };
+        let inet_row = ServerListing {
+            name: "AAA Internet".into(),
+            endpoint: "play.example:30120".into(),
+            profile: ServerProfile::High,
+            players: 18,
+            max_players: 64,
+            tags: vec!["freeroam".into()],
+            server_id: "inet-1".into(),
+            last_seen_unix: 100,
+        };
+
+        // Pause Internet directory behind a barrier while LAN responds immediately.
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let lan_clone = lan_row.clone();
+        let inet_clone = inet_row.clone();
+        let gen_id = 42;
+        let rx = start_with_sources(
+            Vec::new(),
+            gen_id,
+            move || {
+                let _ = unblock_rx.recv();
+                Some(vec![inet_clone])
+            },
+            move || Some(vec![lan_clone]),
+            |_| None,
+            || {},
+        )
+        .unwrap();
+
+        let mut entries = Vec::new();
+        let mut tracker = RefreshTracker::new(gen_id);
+
+        // LAN MUST arrive promptly even while Internet is still paused.
+        let first = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("LAN update blocked waiting for paused Internet directory");
+        assert_eq!(first.generation(), Some(gen_id));
+        assert!(matches!(
+            first,
+            Update::Discovered {
+                scope: DiscoveryScope::Lan,
+                ..
+            }
+        ));
+        assert!(tracker.apply(&mut entries, first));
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].lan);
+
+        // Select the LAN row using non-canonical form (missing default port).
+        tracker.set_selected(Some("192.168.1.44"));
+        assert_eq!(tracker.selected_index(&entries), Some(0));
+
+        // Unblock Internet directory returning a row that sorts BEFORE the LAN row.
+        unblock_tx.send(()).unwrap();
+        let second = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("Internet update did not arrive after unblocking");
+        assert_eq!(second.generation(), Some(gen_id));
+        assert!(matches!(
+            second,
+            Update::Discovered {
+                scope: DiscoveryScope::Internet,
+                ..
+            }
+        ));
+        assert!(tracker.apply(&mut entries, second));
+
+        // Both sources coexist and canonical selection follows the reordered LAN row.
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.endpoint == "192.168.1.44:30120" && e.lan),
+            "LAN row was wiped when Internet discovery arrived: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.endpoint == "play.example:30120" && e.listed),
+            "Internet row missing after discovery: {entries:?}"
+        );
+        let sel_idx = tracker
+            .selected_index(&entries)
+            .expect("selection lost after Internet reorder");
+        assert_eq!(entries[sel_idx].endpoint, "192.168.1.44:30120");
+        assert!(crate::hub::catalog::confirms_selection(
+            &entries,
+            sel_idx,
+            Some("192.168.1.44"),
+        ));
+
+        // Drain Finished.
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(500)) {
+            if matches!(ev, Update::Finished) {
+                saw_finished = true;
+                break;
+            }
+            tracker.apply(&mut entries, ev);
+        }
+        assert!(saw_finished);
+
+        // A stale update from an older refresh generation must be ignored.
+        let applied = tracker.apply(
+            &mut entries,
+            Update::Discovered {
+                generation: gen_id - 1,
+                scope: DiscoveryScope::Internet,
+                listings: vec![],
+                local: vec![],
+                directory_failed: false,
+                lan_failed: false,
+            },
+        );
+        assert!(!applied, "stale refresh generation must be rejected");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.endpoint == "play.example:30120" && e.listed),
+            "stale generation wiped current Internet rows"
+        );
     }
 }
