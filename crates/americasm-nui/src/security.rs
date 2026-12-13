@@ -35,11 +35,12 @@ pub const STRICT_NUI_HOST_CSP: &str = "default-src 'none'; script-src https://am
 /// the virtual host; zero `unsafe-inline`, zero `unsafe-eval`, and frameable ONLY by the local
 /// `https://americasm-nui.local` host shell (`frame-ancestors https://americasm-nui.local`).
 ///
-/// This is NOT zero network access: CSP and `WebResourceRequested` do not cover WebRTC, so
-/// `RTCPeerConnection` ICE/STUN/TURN traffic can still reach any host. Closing that needs
-/// `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` passed through
-/// `ICoreWebView2EnvironmentOptions::put_AdditionalBrowserArguments`, which this crate does not
-/// bind (environment options are passed as null).
+/// WebRTC defense-in-depth (`SEC-MED-09`): CSP and `WebResourceRequested` alone do not govern
+/// ICE/STUN/TURN sockets, so [`crate::webview2`] unconditionally forces
+/// `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` in
+/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (overriding any weaker pre-existing flag) AND injects
+/// [`crate::webview2::WEBRTC_DISABLE_INIT_SCRIPT`] via `AddScriptToExecuteOnDocumentCreated` to
+/// freeze/disable `RTCPeerConnection` and friends before any resource JavaScript runs.
 pub const STRICT_NUI_FRAME_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors https://americasm-nui.local; object-src 'none'; sandbox allow-scripts allow-forms;";
 
 /// Backward-compatible alias for [`STRICT_NUI_FRAME_CSP`].

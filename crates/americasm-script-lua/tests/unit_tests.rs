@@ -5660,7 +5660,21 @@ fn death_ems_cpr_requires_a_real_medic_and_integer_patient_in_the_same_bucket() 
     )
     .unwrap();
     assert!(host.drain_world_ops().is_empty());
-    // The existing command still applies its own permission and targeting rules.
+    // Non-admin EMS `/revive` also enforces same-bucket & 8m proximity (`SEC-MED-06`):
+    // cross-bucket `/revive 1` is denied for both unprivileged PlayerId(2) and EMS `medic`.
+    for sender in [PlayerId(2), medic] {
+        assert!(
+            rt.dispatch_command(sender, "revive", &["1".into()], "/revive 1", &host)
+                .unwrap()
+        );
+        assert_eq!(host.drain_world_ops().len(), 0);
+    }
+    // Once `medic` is in the same bucket and within 8 m of the patient, `/revive 1` succeeds once.
+    rt.sync_routing_buckets([(medic, 3), (PlayerId(1), 3)].into());
+    rt.sync_host_cache(
+        [(medic, [10.0, 10.0, 20.0]), (PlayerId(1), [12.0, 10.0, 20.0])].into(),
+        Vec::new(),
+    );
     for (sender, expected) in [(PlayerId(2), 0), (medic, 1), (medic, 0)] {
         assert!(
             rt.dispatch_command(sender, "revive", &["1".into()], "/revive 1", &host)

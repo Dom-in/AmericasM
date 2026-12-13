@@ -948,3 +948,77 @@ fn unchanged_state_bag_sync_keeps_the_copy_and_any_change_on_either_side_rebuild
     host.sync_state_bags_from(&fresh);
     assert_eq!(read(&host), Some(BagValue::Int(7)));
 }
+
+#[test]
+fn sec_crit_01_sql_alias_comma_join_and_core_tables_are_rejected() {
+    // Keyword aliases (both `AS <kw>` and bare `<kw>`) must NEVER pop `table_list_depths`
+    // and let a comma-joined core server or cross-resource table slip through.
+    let alias_bypasses = [
+        "SELECT * FROM res_evil__t AS offset, player_block_meta",
+        "SELECT * FROM res_evil__t offset, player_block_meta",
+        "SELECT * FROM res_evil__t AS offset, player_blocks",
+        "SELECT * FROM res_evil__t AS offset, resource_kvp",
+        "SELECT * FROM res_evil__t AS offset, ace_rules",
+        "SELECT * FROM res_evil__t AS where, world_vehicles",
+        "SELECT * FROM res_evil__t AS limit, world_props",
+        "SELECT * FROM res_evil__t AS group, server_meta",
+        "SELECT * FROM res_evil__t AS order, res_other__secrets",
+        "SELECT * FROM res_evil__t AS having, ace_principals",
+        "SELECT * FROM res_evil__t AS union, whitelist_applications",
+        "SELECT * FROM res_evil__t a, player_block_meta",
+        "SELECT * FROM res_evil__t a JOIN res_evil__u b ON a.id = b.id, player_block_meta",
+    ];
+    for sql in alias_bypasses {
+        assert!(
+            validate_resource_sql("evil", sql, 0, true).is_err(),
+            "SEC-CRIT-01 alias/comma-join bypass must be rejected: {sql}"
+        );
+    }
+
+    // Every core server SQLite table must be explicitly rejected even on direct access.
+    let core_tables = [
+        "player_block_meta",
+        "player_blocks",
+        "resource_kvp",
+        "resource_kv",
+        "ace_principals",
+        "ace_rules",
+        "world_vehicles",
+        "world_props",
+        "server_meta",
+        "staff_history",
+        "players",
+        "resource_config_values",
+        "resource_config_meta",
+        "resource_config_history",
+        "resource_config_snapshots",
+        "server_rules_config",
+        "server_rules_versions",
+        "server_rules_acceptances",
+        "persistent_scheduled_tasks",
+        "persistent_task_history",
+        "webhook_deliveries",
+        "webhook_attempt_history",
+        "whitelist_app_config",
+        "whitelist_applications",
+        "whitelist_app_notifications",
+    ];
+    for tbl in core_tables {
+        let q = format!("SELECT * FROM {tbl}");
+        assert!(
+            validate_resource_sql("evil", &q, 0, true).is_err(),
+            "SEC-CRIT-01 core server table must be rejected: {tbl}"
+        );
+    }
+
+    // Legitimate resource SQL with normal aliases & LIMIT/OFFSET must continue to pass!
+    assert!(
+        validate_resource_sql(
+            "shop",
+            "SELECT a.id FROM res_shop__items AS a JOIN res_shop__prices b ON a.id = b.id WHERE a.id = ? ORDER BY a.id LIMIT 10 OFFSET 5",
+            1,
+            true
+        )
+        .is_ok()
+    );
+}

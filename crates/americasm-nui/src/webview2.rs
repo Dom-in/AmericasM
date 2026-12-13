@@ -93,6 +93,34 @@ pub enum RawInputQueryResult {
 /// (no variations seed yet) the first join showed raw unstyled HTML over the game.
 pub const ISOLATE_SANDBOXED_IFRAMES_FEATURE: &str = "IsolateSandboxedIframes";
 
+/// Mandatory Chromium WebRTC privacy switch forced onto WebView2 to block non-proxied UDP /
+/// local-IP ICE leaks (`SEC-MED-09`).
+pub const WEBRTC_IP_POLICY_FLAG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+/// Pre-document initialization script injected via `AddScriptToExecuteOnDocumentCreated` so
+/// runtime WebRTC APIs cannot be reached even via computed property lookups (`window["RTC"+"PeerConnection"]`).
+pub const WEBRTC_DISABLE_INIT_SCRIPT: &str = "(function(){try{var b=function(){throw new Error('WebRTC disabled by AmericasM NUI security policy');};var ks=['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'];for(var i=0;i<ks.length;i++){try{Object.defineProperty(window,ks[i],{value:b,writable:false,configurable:false});}catch(_){}}}catch(_){}})();";
+
+/// Computes the hardened `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value from `current`:
+/// 1. Ensures `IsolateSandboxedIframes` is present in `--disable-features=...`.
+/// 2. Unconditionally strips any pre-existing `--force-webrtc-ip-handling-policy*` switch (case-
+///    insensitively, preventing an environment variable from weakening the policy) and appends
+///    [`WEBRTC_IP_POLICY_FLAG`] (`SEC-MED-09`).
+pub fn browser_args_for_nui_security(current: &str) -> String {
+    let base = browser_args_keeping_frames_in_process(current)
+        .unwrap_or_else(|| current.to_owned());
+    let mut args: Vec<&str> = base
+        .split_whitespace()
+        .filter(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower != "--force-webrtc-ip-handling-policy"
+                && !lower.starts_with("--force-webrtc-ip-handling-policy=")
+        })
+        .collect();
+    args.push(WEBRTC_IP_POLICY_FLAG);
+    args.join(" ")
+}
+
 /// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value that keeps NUI frames in-process: `current`
 /// with [`ISOLATE_SANDBOXED_IFRAMES_FEATURE`] added to its `--disable-features` list (or a new
 /// switch). Returns `None` when `current` already disables it.
@@ -910,15 +938,7 @@ mod win_impl {
                 String::from_utf16_lossy(&buf[..(written as usize).min(buf.len())])
             }
         };
-        let mut next = super::browser_args_keeping_frames_in_process(&current)
-            .unwrap_or_else(|| current.clone());
-        const WEBRTC_FLAG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
-        if !next.split_whitespace().any(|a| a.starts_with("--force-webrtc-ip-handling-policy=")) {
-            if !next.is_empty() {
-                next.push(' ');
-            }
-            next.push_str(WEBRTC_FLAG);
-        }
+        let next = super::browser_args_for_nui_security(&current);
         if next != current {
             let value = to_wide(&next);
             unsafe {
@@ -1322,7 +1342,8 @@ mod win_impl {
         add_process_failed:
             unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
         remove_process_failed: *const c_void,
-        add_script_to_execute_on_document_created: *const c_void,
+        add_script_to_execute_on_document_created:
+            unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> HResult,
         remove_script_to_execute_on_document_created: *const c_void,
         execute_script: *const c_void,
         capture_preview: *const c_void,
@@ -1368,6 +1389,12 @@ mod win_impl {
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_starting) == 7 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_completed) == 15 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_process_failed) == 25 * PTR);
+        assert!(
+            std::mem::offset_of!(
+                ICoreWebView2Vtbl,
+                add_script_to_execute_on_document_created
+            ) == 27 * PTR
+        );
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, post_web_message_as_json) == 32 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_message_received) == 34 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_new_window_requested) == 44 * PTR);
@@ -2538,6 +2565,14 @@ mod win_impl {
             let mut tok = EventRegistrationToken { value: 0 };
             let _ = ((*wv_vtbl).add_web_resource_requested)(webview, res_handler, &mut tok);
             com_release(res_handler);
+
+            // Runtime WebRTC lockdown before any NUI document script executes (`SEC-MED-09`).
+            let webrtc_init_w = to_wide(super::WEBRTC_DISABLE_INIT_SCRIPT);
+            let _ = ((*wv_vtbl).add_script_to_execute_on_document_created)(
+                webview,
+                webrtc_init_w.as_ptr(),
+                ptr::null_mut(),
+            );
 
             // NavigationStarting handler: hard-cancel any non-virtual-host navigation.
             let nav_handler =
