@@ -87,13 +87,25 @@ pub fn parse_boot_step(text: &str) -> Option<BootStep> {
     Some(step)
 }
 
+/// Maximum coarse filesystem timestamp lag relative to `SystemTime::now()` that still counts as
+/// belonging to the current launch.
+///
+/// On Windows NTFS, `LastWriteTime` tracks the coarse system timer tick (~15.6 ms) while
+/// `SystemTime::now()` uses the precise clock. A 50 ms tolerance covers that tick skew without
+/// accepting a `boot-state.txt` left behind by a previous session that exited 100 ms–2 s earlier
+/// (M3-INST-01). Note that `boot-state.txt` must not be deleted before launch because
+/// `americasm-client-asi`'s `boot_guard` reads the previous run's file to track crash streaks.
+pub const MTIME_CLOCK_TOLERANCE: Duration = Duration::from_millis(50);
+
 /// The step of the start that began at `started`, from `<data_dir>\boot-state.txt`. A file
 /// older than the start belongs to an earlier one and gives `None`.
 pub fn read_boot_step(data_dir: &Path, started: SystemTime) -> Option<BootStep> {
     let path = data_dir.join(BOOT_STATE_FILENAME);
     let modified = fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    // File times can trail the clock a little on some file systems.
-    if modified + Duration::from_secs(2) < started {
+    if started
+        .duration_since(modified)
+        .is_ok_and(|age| age > MTIME_CLOCK_TOLERANCE)
+    {
         return None;
     }
     let mut text = String::new();
@@ -215,15 +227,51 @@ mod tests {
     fn a_report_from_an_earlier_start_is_ignored() {
         let dir = std::env::temp_dir().join(format!("americasm_watch_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join(BOOT_STATE_FILENAME),
-            "stage=overlay_first_present\noverlay_active=1\n",
-        )
-        .unwrap();
+        let path = dir.join(BOOT_STATE_FILENAME);
+        fs::write(&path, "stage=overlay_first_present\noverlay_active=1\n").unwrap();
         let now = SystemTime::now();
         assert_eq!(read_boot_step(&dir, now), Some(BootStep::Open));
         assert_eq!(read_boot_step(&dir, now + Duration::from_secs(60)), None);
         assert_eq!(read_boot_step(&dir.join("missing"), now), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_boot_state_within_two_seconds_of_relaunch_is_ignored() {
+        // Regression for M3-INST-01: clicking Play again within 2 s of exiting/crashing must NOT
+        // treat the previous session's `boot-state.txt` (`stage=clean_exit` or
+        // `stage=overlay_first_present`) as `BootStep::Open` for the new launch.
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_watch_stale_2s_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(BOOT_STATE_FILENAME);
+        for content in [
+            "stage=clean_exit\noverlay_active=1\n",
+            "stage=overlay_first_present\noverlay_active=1\n",
+        ] {
+            fs::write(&path, content).unwrap();
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            // Stale reports from 100 ms, 500 ms, 1 s, and 1.9 s before launch are all rejected.
+            for lag_ms in [100u64, 500, 1000, 1900] {
+                assert_eq!(
+                    read_boot_step(&dir, modified + Duration::from_millis(lag_ms)),
+                    None,
+                    "stale boot-state.txt written {lag_ms}ms before launch must be ignored"
+                );
+            }
+            // Fresh reports written at or after launch (or within the coarse NTFS tick) are read.
+            assert_eq!(read_boot_step(&dir, modified), Some(BootStep::Open));
+            assert_eq!(
+                read_boot_step(&dir, modified + Duration::from_millis(15)),
+                Some(BootStep::Open)
+            );
+            assert_eq!(
+                read_boot_step(&dir, modified - Duration::from_millis(10)),
+                Some(BootStep::Open)
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
