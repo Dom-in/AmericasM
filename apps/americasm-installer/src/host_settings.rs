@@ -345,8 +345,188 @@ fn json_f64_field(config: &str, section: &str, key: &str) -> Option<f64> {
     }
 }
 
-/// The variables VODKA's launcher sets from its launch options and `settings.ini`, strictly
-/// validated against VODKA's allowlisted graphics options. Never trusts paths from config JSON.
+/// VODKA's Play-page launch options with VODKA's own defaults (`LaunchOptions::default` in
+/// VODKA's launcher). Some options (such as `rt = "hardware"` and `subrender_workers = 8`) are
+/// always passed by VODKA's launcher even when `launcher-config.json` is missing or omits them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VodkaLaunchOptions {
+    pub resolution: Option<String>,
+    pub dlss_preset: Option<String>,
+    pub dlss_int8: Option<String>,
+    pub rt: String,
+    pub subrender_workers: u32,
+    pub lazy_pipelines: bool,
+    pub perf_overlay: bool,
+    pub hide_pipeline_banner: bool,
+    pub ultrawide: bool,
+    pub allow_tearing: bool,
+    pub vsync: bool,
+    pub async_compute: bool,
+    pub weather_fix: bool,
+    pub use_mfg_unlocker: bool,
+    pub mip_bias: Option<f64>,
+    pub kept_mips_mb: Option<u64>,
+    pub dstorage_cache_gb: Option<u64>,
+}
+
+impl Default for VodkaLaunchOptions {
+    fn default() -> Self {
+        Self {
+            resolution: None,
+            dlss_preset: None,
+            dlss_int8: None,
+            rt: "hardware".to_owned(),
+            subrender_workers: 8,
+            lazy_pipelines: false,
+            perf_overlay: false,
+            hide_pipeline_banner: false,
+            ultrawide: false,
+            allow_tearing: true,
+            vsync: false,
+            async_compute: true,
+            weather_fix: false,
+            use_mfg_unlocker: true,
+            mip_bias: None,
+            kept_mips_mb: None,
+            dstorage_cache_gb: None,
+        }
+    }
+}
+
+fn is_valid_rt_mode(rt: &str) -> bool {
+    matches!(
+        rt.to_ascii_lowercase().as_str(),
+        "hardware" | "software" | "off" | "none"
+    )
+}
+
+fn is_valid_dlss_int8(mode: &str) -> bool {
+    matches!(
+        mode,
+        "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf"
+    )
+}
+
+/// Parses VODKA's `launch` section from `launcher-config.json` with VODKA's defaults for missing,
+/// malformed, or out-of-range fields (zero external dependencies).
+pub fn parse_vodka_launch(config: &str) -> VodkaLaunchOptions {
+    let mut out = VodkaLaunchOptions {
+        resolution: json_str_field(config, "launch", "resolution")
+            .filter(|r| is_valid_resolution(r)),
+        dlss_preset: json_str_field(config, "launch", "dlssPreset")
+            .filter(|p| is_valid_dlss_preset(p)),
+        dlss_int8: json_str_field(config, "launch", "dlssInt8").filter(|m| is_valid_dlss_int8(m)),
+        mip_bias: json_f64_field(config, "launch", "mipBias")
+            .filter(|v| v.abs() <= f64::from(f32::MAX)),
+        kept_mips_mb: json_u64_field(config, "launch", "keptMipsMb")
+            .filter(|v| *v <= (u64::MAX >> 20)),
+        dstorage_cache_gb: json_u64_field(config, "launch", "dstorageCacheGb")
+            .filter(|v| *v <= (u64::MAX >> 30)),
+        ..VodkaLaunchOptions::default()
+    };
+    if let Some(rt) = json_str_field(config, "launch", "rt").filter(|v| is_valid_rt_mode(v)) {
+        out.rt = rt.to_ascii_lowercase();
+    }
+    if let Some(workers) =
+        json_u64_field(config, "launch", "subrenderWorkers").filter(|n| (1..=64).contains(n))
+    {
+        out.subrender_workers = workers as u32;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "lazyPipelines") {
+        out.lazy_pipelines = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "perfOverlay") {
+        out.perf_overlay = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "hidePipelineBanner") {
+        out.hide_pipeline_banner = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "ultrawide") {
+        out.ultrawide = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "allowTearing") {
+        out.allow_tearing = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "vsync") {
+        out.vsync = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "asyncCompute") {
+        out.async_compute = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "weatherFix") {
+        out.weather_fix = v;
+    }
+    if let Some(v) = json_bool_field(config, "launch", "useMfgUnlocker") {
+        out.use_mfg_unlocker = v;
+    }
+    out
+}
+
+/// Converts parsed [`VodkaLaunchOptions`] + optional `settings.ini` into the full set of `LARP_*`
+/// variables VODKA's launcher sets (including its always-set performance defaults like
+/// `LARP_RT=hardware` and `LARP_SUBRENDER_WORKERS=8`).
+pub fn vodka_launch_options_env(
+    o: &VodkaLaunchOptions,
+    settings_ini: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let on = |b: bool| if b { "1" } else { "0" }.to_owned();
+    if let Some(resolution) = &o.resolution {
+        out.push(("LARP_RESOLUTION".to_owned(), resolution.clone()));
+    }
+    if let Some(preset) = &o.dlss_preset {
+        out.push(("LARP_DLSS_PRESET".to_owned(), preset.clone()));
+    }
+    out.push(("LARP_RT".to_owned(), o.rt.clone()));
+    out.push((
+        "LARP_SUBRENDER_WORKERS".to_owned(),
+        o.subrender_workers.to_string(),
+    ));
+    out.push(("LARP_LAZY_PIPELINES".to_owned(), on(o.lazy_pipelines)));
+    out.push(("LARP_PERF_OVERLAY".to_owned(), on(o.perf_overlay)));
+    out.push(("LARP_ULTRAWIDE".to_owned(), on(o.ultrawide)));
+    if o.hide_pipeline_banner {
+        out.push(("LARP_HIDE_PIPELINE_BANNER".to_owned(), "1".to_owned()));
+    }
+    if !o.allow_tearing {
+        out.push(("LARP_NO_TEARING".to_owned(), "1".to_owned()));
+    }
+    if o.vsync {
+        out.push(("LARP_VSYNC".to_owned(), "1".to_owned()));
+    }
+    if !o.async_compute {
+        out.push(("LARP_ASYNC_COMPUTE".to_owned(), "0".to_owned()));
+    }
+    if o.weather_fix {
+        out.push(("LARP_WEATHER_FIX".to_owned(), "1".to_owned()));
+    }
+    if let Some(bias) = o.mip_bias {
+        out.push(("LARP_MIP_BIAS".to_owned(), bias.to_string()));
+    }
+    if let Some(mb) = o.kept_mips_mb {
+        out.push(("LARP_KEPT_MIPS_MB".to_owned(), mb.to_string()));
+    }
+    if let Some(gb) = o.dstorage_cache_gb {
+        out.push(("LARP_DSTORAGE_CACHE_GB".to_owned(), gb.to_string()));
+    }
+    if let Some(ini) = settings_ini
+        && ini_value(ini, "frame_generator").is_some_and(|v| v.eq_ignore_ascii_case("xess"))
+        && let Some(mult) = ini_value(ini, "frame_generation").and_then(|v| {
+            match v.to_ascii_lowercase().as_str() {
+                "2x" | "2" => Some("2"),
+                "3x" | "3" => Some("3"),
+                "4x" | "4" => Some("4"),
+                _ => None,
+            }
+        })
+    {
+        out.push(("LARP_XESS_FG".to_owned(), mult.to_owned()));
+    }
+    out
+}
+
+/// The explicit non-default variables VODKA's launcher sets from its launch options and
+/// `settings.ini`, strictly validated against VODKA's allowlisted graphics options.
 pub fn vodka_launch_env(config: &str, settings_ini: Option<&str>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(resolution) =
@@ -381,7 +561,7 @@ pub fn vodka_launch_env(config: &str, settings_ini: Option<&str>) -> Vec<(String
         out.push(("LARP_MIP_BIAS".to_owned(), bias.to_string()));
     }
     for (key, name, range) in [
-        ("subrenderWorkers", "LARP_SUBRENDER_WORKERS", 5u64..=8),
+        ("subrenderWorkers", "LARP_SUBRENDER_WORKERS", 1u64..=64),
         ("keptMipsMb", "LARP_KEPT_MIPS_MB", 0..=(u64::MAX >> 20)),
         (
             "dstorageCacheGb",
@@ -406,14 +586,66 @@ pub fn vodka_launch_env(config: &str, settings_ini: Option<&str>) -> Vec<(String
             out.push((name.to_owned(), value.to_owned()));
         }
     }
-    if json_str_field(config, "launch", "rt").is_some_and(|v| v.eq_ignore_ascii_case("hardware")) {
-        out.push(("LARP_RT".to_owned(), "hardware".to_owned()));
+    if let Some(rt) = json_str_field(config, "launch", "rt").filter(|v| is_valid_rt_mode(v)) {
+        out.push(("LARP_RT".to_owned(), rt.to_ascii_lowercase()));
     }
     out
 }
 
-/// Discovers VODKA's local upscaler / Streamline / shader-replace runtime folders strictly beside
-/// the host executable and `<game_dir>\bin` (never trusting search paths from JSON config).
+/// Discovers local frame-generation & upscaler runtimes beside `host_dir` and `<game_dir>\bin`
+/// (never trusting paths from JSON config), emitted under both `<env_prefix>_*` and `LARP_*`
+/// as in PR #47 (`STREAMLINE_DIR`, `MFG_UNLOCKER`, `XESS_PATH`, `DLSS_PATH`, `FSR_PATH`).
+/// `MFG_UNLOCKER` (`mfg\MFGUnlocker.dll`) is only emitted when `streamline\sl.interposer.dll`
+/// is also installed (it works through Streamline).
+pub fn host_runtime_env(
+    host_dir: &Path,
+    game_dir: Option<&Path>,
+    env_prefix: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let game_bin = game_dir.map(|g| g.join("bin"));
+    let runtime = |dir: &str, marker: &str| {
+        [Some(host_dir.join(dir)), game_bin.as_ref().map(|b| b.join(dir))]
+            .into_iter()
+            .flatten()
+            .find(|p| p.join(marker).is_file())
+    };
+    let mut prefixes = Vec::new();
+    let own = env_prefix.trim().to_ascii_uppercase();
+    if !own.is_empty() && own != "LARP" {
+        prefixes.push(own);
+    }
+    prefixes.push("LARP".to_owned());
+
+    let push_all = |out: &mut Vec<(String, String)>, suffix: &str, path: &Path| {
+        let value = path.to_string_lossy().into_owned();
+        for p in &prefixes {
+            out.push((format!("{p}_{suffix}"), value.clone()));
+        }
+    };
+
+    if let Some(dlss) = runtime("dlss", "nvngx_dlss.dll") {
+        push_all(&mut out, "DLSS_PATH", &dlss);
+    }
+    if let Some(fsr) = runtime("fsr", "amd_fidelityfx_loader_dx12.dll") {
+        push_all(&mut out, "FSR_PATH", &fsr);
+    }
+    if let Some(xess) =
+        runtime("xess", "libxess.dll").or_else(|| runtime("xess", "libxess_fg.dll"))
+    {
+        push_all(&mut out, "XESS_PATH", &xess);
+    }
+    if let Some(streamline) = runtime("streamline", "sl.interposer.dll") {
+        push_all(&mut out, "STREAMLINE_DIR", &streamline);
+        if let Some(mfg_dir) = runtime("mfg", "MFGUnlocker.dll") {
+            push_all(&mut out, "MFG_UNLOCKER", &mfg_dir.join("MFGUnlocker.dll"));
+        }
+    }
+    out
+}
+
+/// Discovers VODKA's local upscaler / Streamline / MFG-Unlocker / shader-replace runtime folders
+/// strictly beside the host executable and `<game_dir>\bin` (never trusting paths from JSON).
 pub fn vodka_runtime_env(
     host_dir: &Path,
     game_dir: Option<&Path>,
@@ -427,37 +659,19 @@ pub fn vodka_runtime_env(
             shaders.to_string_lossy().into_owned(),
         ));
     }
+    out.extend(host_runtime_env(host_dir, game_dir, "LARP"));
     let game_bin = game_dir.map(|g| g.join("bin"));
-    let runtime = |dir: &str, marker: &str| {
-        [Some(host_dir.join(dir)), game_bin.as_ref().map(|b| b.join(dir))]
-            .into_iter()
-            .flatten()
-            .find(|p| p.join(marker).is_file())
-    };
-    for (name, dir) in [
-        ("LARP_DLSS_PATH", runtime("dlss", "nvngx_dlss.dll")),
-        ("LARP_FSR_PATH", runtime("fsr", "amd_fidelityfx_loader_dx12.dll")),
-        (
-            "LARP_XESS_PATH",
-            runtime("xess", "libxess.dll").or_else(|| runtime("xess", "libxess_fg.dll")),
-        ),
-        (
-            "LARP_STREAMLINE_DIR",
-            runtime("streamline", "sl.interposer.dll"),
-        ),
-    ] {
-        if let Some(path) = dir {
-            out.push((name.to_owned(), path.to_string_lossy().into_owned()));
-        }
-    }
-    if let Some(mode) = parse_vodka_field(config, "launch", "dlssInt8")
-        && matches!(
-            mode.trim(),
-            "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf"
-        )
-        && let Some(dir) = runtime("dlss-int8", "dlssg_sm86.dll")
+    let dlss_int8_dir = [
+        Some(host_dir.join("dlss-int8")),
+        game_bin.as_ref().map(|b| b.join("dlss-int8")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.join("dlssg_sm86.dll").is_file());
+    if let Some(mode) = json_str_field(config, "launch", "dlssInt8").filter(|m| is_valid_dlss_int8(m))
+        && let Some(dir) = dlss_int8_dir
     {
-        out.push(("LARP_DLSS_INT8".to_owned(), mode.trim().to_owned()));
+        out.push(("LARP_DLSS_INT8".to_owned(), mode));
         out.push((
             "LARP_DLSS_INT8_DIR".to_owned(),
             dir.to_string_lossy().into_owned(),
@@ -529,17 +743,33 @@ pub fn apply(
         });
     }
     let mut passed = Vec::new();
+    let host_root = host_dir.unwrap_or(install_dir);
+    // Frame-generation & upscaler runtimes (Streamline, MFG-Unlocker, XeSS, DLSS, FSR) apply to
+    // any host whose folder holds them (PR #47), emitted under `<PREFIX>_*` and `LARP_*`.
+    let runtime_vars = if vodka {
+        let cfg_text = config.as_ref().map_or("", |(_, t)| t.as_str());
+        vodka_runtime_env(host_root, game_dir.as_deref(), cfg_text)
+    } else {
+        host_runtime_env(host_root, game_dir.as_deref(), &host.env_prefix)
+    };
+    for (k, v) in runtime_vars {
+        if !env.keys().any(|e| e.eq_ignore_ascii_case(&k)) {
+            passed.push(k.clone());
+            env.insert(k, v);
+        }
+    }
     if vodka {
         let cfg_text = config.as_ref().map_or("", |(_, t)| t.as_str());
-        let host_root = host_dir.unwrap_or(install_dir);
-        for (k, v) in vodka_runtime_env(host_root, game_dir.as_deref(), cfg_text)
-            .into_iter()
-            .chain(vodka_launch_env(cfg_text, mp_ini.as_deref()))
-        {
+        let opts = parse_vodka_launch(cfg_text);
+        for (k, v) in vodka_launch_options_env(&opts, mp_ini.as_deref()) {
             if !env.keys().any(|e| e.eq_ignore_ascii_case(&k)) {
                 passed.push(k.clone());
                 env.insert(k, v);
             }
+        }
+        if !opts.use_mfg_unlocker {
+            env.retain(|k, _| !k.to_ascii_uppercase().ends_with("_MFG_UNLOCKER"));
+            passed.retain(|k| !k.to_ascii_uppercase().ends_with("_MFG_UNLOCKER"));
         }
     }
     match (sp, action) {
@@ -828,6 +1058,90 @@ mod tests {
         let _ = apply(&install, &host, &mp, Some(&appdata), &mut env);
         assert_eq!(env.get("LARP_FRAME_RATE").map(String::as_str), Some("40"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pr47_mfg_unlocker_requires_streamline_and_pr48_defaults_and_toggle_off_work() {
+        let root = temp("pr47-pr48");
+        let install = root.join("install");
+        let mp = root.join("data-mp");
+        let appdata = root.join("appdata");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&mp).unwrap();
+        fs::write(install.join("vodka.exe"), b"MZ").unwrap();
+        let host = crate::host::detect_host(&install).expect("detect vodka");
+
+        // 1. MFGUnlocker.dll alone (without streamline\sl.interposer.dll) must NOT be passed.
+        fs::create_dir_all(install.join("mfg")).unwrap();
+        fs::write(install.join("mfg").join("MFGUnlocker.dll"), b"MZ").unwrap();
+        let mut env = BTreeMap::new();
+        let _ = apply(&install, &host, &mp, Some(&appdata), &mut env);
+        assert!(!env.contains_key("LARP_STREAMLINE_DIR"));
+        assert!(!env.contains_key("LARP_MFG_UNLOCKER"));
+        // Even with no launcher-config.json, VODKA's 5 always-set defaults are applied (PR #48).
+        assert_eq!(env.get("LARP_RT").map(String::as_str), Some("hardware"));
+        assert_eq!(
+            env.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
+            Some("8")
+        );
+        assert_eq!(
+            env.get("LARP_LAZY_PIPELINES").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(env.get("LARP_PERF_OVERLAY").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_ULTRAWIDE").map(String::as_str), Some("0"));
+
+        // 2. With streamline\sl.interposer.dll present, both STREAMLINE_DIR & MFG_UNLOCKER pass.
+        fs::create_dir_all(install.join("streamline")).unwrap();
+        fs::write(install.join("streamline").join("sl.interposer.dll"), b"MZ").unwrap();
+        let mut env = BTreeMap::new();
+        let _ = apply(&install, &host, &mp, Some(&appdata), &mut env);
+        assert_eq!(
+            env.get("LARP_STREAMLINE_DIR").map(PathBuf::from),
+            Some(install.join("streamline"))
+        );
+        assert_eq!(
+            env.get("LARP_MFG_UNLOCKER").map(PathBuf::from),
+            Some(install.join("mfg").join("MFGUnlocker.dll"))
+        );
+
+        // 3. Player turns off useMfgUnlocker in launcher-config.json -> MFG_UNLOCKER stripped,
+        // and custom subrenderWorkers = 12 passes through while existing env vars are kept.
+        fs::write(
+            install.join(VODKA_CONFIG_FILENAME),
+            r#"{"launch":{"useMfgUnlocker":false,"subrenderWorkers":12,"allowTearing":false}}"#,
+        )
+        .unwrap();
+        let mut env = BTreeMap::from([
+            ("LARP_MFG_UNLOCKER".to_owned(), "preset".to_owned()),
+            ("LARP_RT".to_owned(), "custom".to_owned()),
+        ]);
+        let _ = apply(&install, &host, &mp, Some(&appdata), &mut env);
+        assert!(!env.contains_key("LARP_MFG_UNLOCKER"));
+        assert_eq!(env.get("LARP_RT").map(String::as_str), Some("custom"));
+        assert_eq!(
+            env.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
+            Some("12")
+        );
+        assert_eq!(env.get("LARP_NO_TEARING").map(String::as_str), Some("1"));
+
+        // 4. Non-LARP prefix fork gets both <PREFIX>_* and LARP_* for PR #47 runtimes.
+        let rt: BTreeMap<String, String> = host_runtime_env(&install, None, "VICTORY")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            rt.get("VICTORY_STREAMLINE_DIR").map(PathBuf::from),
+            Some(install.join("streamline"))
+        );
+        assert_eq!(
+            rt.get("VICTORY_MFG_UNLOCKER").map(PathBuf::from),
+            Some(install.join("mfg").join("MFGUnlocker.dll"))
+        );
+        assert_eq!(
+            rt.get("LARP_MFG_UNLOCKER").map(PathBuf::from),
+            Some(install.join("mfg").join("MFGUnlocker.dll"))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
