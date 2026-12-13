@@ -199,4 +199,4 @@ The bridge checks itself on start; run `exports["americasm-compat-framework"]:Se
 - `data_file` game data other than vehicle names (handling, carcols, carvariations, layouts, audio, weapons, map data).
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.
-- JavaScript and C# server scripts (Lua 5.4 only).
+- JavaScript server scripts (Lua 5.4 only). C# server scripts run on .NET 8 when the server allows them: see [CSHARP.md](CSHARP.md).

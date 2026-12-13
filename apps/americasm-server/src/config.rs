@@ -477,6 +477,10 @@ allow_http_resources = []
 # Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
 
+# Resources allowed to run C# (compiled .dll server scripts). .NET code is not sandboxed: it can
+# do anything the server process can, so list only resources you trust. Needs .NET 8.
+allow_csharp_resources = []
+
 # Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
 # (story characters, police, gangs, locals, workers) as well as the four player bodies.
 # false = the four player bodies only.
@@ -640,6 +644,7 @@ rules = []
 [capabilities]
 allow_http_resources = []
 allow_ace_mutate_resources = ["americasm-permissions"]
+allow_csharp_resources = []
 
 # Clothing stores and barbers: the only places a locked character can change clothes, hair or
 # beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
@@ -721,6 +726,7 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let ace_rules = format_toml_string_list(&ace_rules_vec);
     let allow_http_resources = format_toml_string_list(&cfg.allow_http_resources);
     let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
+    let allow_csharp_resources = format_toml_string_list(&cfg.allow_csharp_resources);
     let shop_zones = if cfg.shop_zones.is_empty() {
         String::new()
     } else {
@@ -831,6 +837,7 @@ rules = {ace_rules}
 [capabilities]
 allow_http_resources = {allow_http_resources}
 allow_ace_mutate_resources = {allow_ace_mutate_resources}
+allow_csharp_resources = {allow_csharp_resources}
 {characters}{shop_zones}"#,
         profile = cfg.profile,
         max_players = cfg.max_players.clamp(1, MAX_ALLOWED_PLAYERS),
@@ -1719,6 +1726,9 @@ pub struct ServerConfig {
     pub allow_http_resources: Vec<String>,
     /// Server-level allowlist of resources (any `api_version`) permitted to call `AddAce` / `AddPrincipal`.
     pub allow_ace_mutate_resources: Vec<String>,
+    /// Resources allowed to run C# (compiled `.dll` server scripts, unsandboxed .NET); empty
+    /// (the default) runs none.
+    pub allow_csharp_resources: Vec<String>,
     /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
     pub has_capabilities_section: bool,
     /// V3 Anti-Cheat v2 `[anticheat]` configuration (default enabled in `Warn`/`Log` safe mode).
@@ -1899,6 +1909,7 @@ impl Default for ServerConfig {
             ace_rules: Vec::new(),
             allow_http_resources: Vec::new(),
             allow_ace_mutate_resources: Vec::new(),
+            allow_csharp_resources: Vec::new(),
             has_capabilities_section: false,
             anticheat: AntiCheatConfig::default(),
             require_signed_resources: false,
@@ -2408,6 +2419,11 @@ impl ServerConfig {
                 "allow_ace_mutate_resources" => {
                     cfg.has_capabilities_section = true;
                     cfg.allow_ace_mutate_resources = parse_string_list(val);
+                }
+                // Not part of the capability policy: C# runs only where listed, whatever else
+                // `[capabilities]` holds.
+                "allow_csharp_resources" => {
+                    cfg.allow_csharp_resources = parse_string_list(val);
                 }
                 "anticheat_enabled" | "ac_enabled" => {
                     if let Some(b) = parse_bool(unquoted) {
@@ -3607,6 +3623,7 @@ disabled_resources = ["americasm-economy"]
         )];
         custom.ace_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
         custom.allow_http_resources = vec!["my-webhook".to_owned()];
+        custom.allow_csharp_resources = vec!["my-cs".to_owned()];
         custom.resources_dir = PathBuf::from("custom_resources");
         custom.weather = "RAIN".to_owned();
         custom.traffic_density = 0.45;
@@ -3622,6 +3639,7 @@ disabled_resources = ["americasm-economy"]
         assert_eq!(reloaded.ace_principals, custom.ace_principals);
         assert_eq!(reloaded.ace_rules, custom.ace_rules);
         assert_eq!(reloaded.allow_http_resources, vec!["my-webhook".to_owned()]);
+        assert_eq!(reloaded.allow_csharp_resources, vec!["my-cs".to_owned()]);
         assert_eq!(reloaded.resources_dir, PathBuf::from("custom_resources"));
         assert_eq!(reloaded.weather, "RAIN");
         assert!((reloaded.traffic_density - 0.45).abs() < 1e-4);
