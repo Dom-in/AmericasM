@@ -1191,5 +1191,3 @@ fn unchanged_or_regressed_directory_heartbeat_cannot_double_confirm_or_regress()
         Some(120_035)
     );
 }
-
-
