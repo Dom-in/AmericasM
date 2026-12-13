@@ -15,6 +15,7 @@
 //!   set aside once, so both start from the same defaults.
 //! - `AMERICASM_KEEP_MP_SETTINGS=1` leaves multiplayer's file alone.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -157,13 +158,43 @@ fn same_place(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The host's data folder for this run (`LARP_DATA_DIR`, or `VICTORY_DATA_DIR` for that host).
-pub fn host_data_dir_from_env() -> Option<PathBuf> {
-    ["LARP_DATA_DIR", "VICTORY_DATA_DIR"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .find(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// The MP data folder for this run, as the launcher set it, and whether it came from the host's
+/// own variable.
+///
+/// The host's own `LARP_DATA_DIR` (larp, VODKA) or `VICTORY_DATA_DIR` (OceanDrive) comes first:
+/// it is the folder the game reads its settings from. A host with another variable prefix only
+/// has the launcher's `AMERICASM_DATA_DIR` (or an older launcher's `CTA_MP_DATA_DIR`), which the
+/// launcher sets to the same folder. Unlike [`crate::isolation::resolve_data_dir`] there is no
+/// `%LOCALAPPDATA%` / dll-dir fallback: without any of these the mirror stays off.
+pub fn host_data_dir_from_env() -> Option<(PathBuf, bool)> {
+    let get = |name: &str| std::env::var_os(name);
+    host_data_dir_from_vars(
+        get("LARP_DATA_DIR"),
+        get("VICTORY_DATA_DIR"),
+        get("AMERICASM_DATA_DIR"),
+        get("CTA_MP_DATA_DIR"),
+    )
+}
+
+/// Deterministic core of [`host_data_dir_from_env`]: the first non-blank value wins, trimmed like
+/// `isolation::resolve_data_dir` trims it; `true` when it is one of the host's own variables.
+fn host_data_dir_from_vars(
+    larp: Option<OsString>,
+    victory: Option<OsString>,
+    americasm: Option<OsString>,
+    cta_mp: Option<OsString>,
+) -> Option<(PathBuf, bool)> {
+    [
+        (larp, true),
+        (victory, true),
+        (americasm, false),
+        (cta_mp, false),
+    ]
+    .into_iter()
+    .filter_map(|(value, own)| value.map(|v| (v, own)))
+    .map(|(v, own)| (v.to_string_lossy().trim().to_owned(), own))
+    .find(|(v, _)| !v.is_empty())
+    .map(|(v, own)| (PathBuf::from(v), own))
 }
 
 /// Singleplayer's data folder: `data\` beside the `mods\` folder the mod was loaded from.
@@ -171,12 +202,20 @@ pub fn sp_data_dir_for(dll_dir: &Path) -> Option<PathBuf> {
     dll_dir.parent().map(|root| root.join("data"))
 }
 
+/// Singleplayer's data folder for this run. `data\` beside `mods\` is the larp line's layout, so
+/// when the MP folder only came from the launcher's variable (a host with another prefix) the
+/// mirror runs only if that folder is really there: a guess must not set the MP settings aside.
+fn sp_data_dir_for_run(dll_dir: &Path, from_host_variable: bool) -> Option<PathBuf> {
+    sp_data_dir_for(dll_dir).filter(|sp| from_host_variable || sp.is_dir())
+}
+
 /// Runs the mirror for this process, logging what happened. Never fails the start.
 pub fn mirror_for_this_run(dll_dir: Option<&Path>) {
-    let (Some(dll_dir), Some(mp_data)) = (dll_dir, host_data_dir_from_env()) else {
+    let (Some(dll_dir), Some((mp_data, from_host_variable))) = (dll_dir, host_data_dir_from_env())
+    else {
         return;
     };
-    let Some(sp_data) = sp_data_dir_for(dll_dir) else {
+    let Some(sp_data) = sp_data_dir_for_run(dll_dir, from_host_variable) else {
         return;
     };
     let keep = std::env::var(KEEP_ENV).is_ok_and(|v| v.trim() == "1");
@@ -330,6 +369,62 @@ mod tests {
             MirrorAction::Keep
         );
         assert!(mp_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn os(s: &str) -> Option<OsString> {
+        Some(OsString::from(s))
+    }
+
+    #[test]
+    fn data_dir_takes_the_host_variable_first() {
+        // larp / VODKA and OceanDrive: their own variable, as before, whatever else is set.
+        assert_eq!(
+            host_data_dir_from_vars(os(r"K:\Larp Game\data-mp"), None, os(r"K:\A"), None),
+            Some((PathBuf::from(r"K:\Larp Game\data-mp"), true))
+        );
+        assert_eq!(
+            host_data_dir_from_vars(None, os(r"C:\Victory\data"), os(r"K:\A"), os(r"K:\C")),
+            Some((PathBuf::from(r"C:\Victory\data"), true))
+        );
+        assert_eq!(
+            host_data_dir_from_vars(os(r"K:\L"), os(r"C:\Victory"), None, None),
+            Some((PathBuf::from(r"K:\L"), true))
+        );
+        assert_eq!(host_data_dir_from_vars(None, None, None, None), None);
+    }
+
+    #[test]
+    fn data_dir_falls_back_to_the_launcher_variable_for_other_hosts() {
+        // A host with an unknown variable prefix: only the launcher's variable is set.
+        assert_eq!(
+            host_data_dir_from_vars(None, None, os(r"K:\Game\data-mp"), None),
+            Some((PathBuf::from(r"K:\Game\data-mp"), false))
+        );
+        assert_eq!(
+            host_data_dir_from_vars(None, None, None, os(r"K:\Old\data-mp")),
+            Some((PathBuf::from(r"K:\Old\data-mp"), false))
+        );
+        // Blank values are skipped and values trimmed, like `isolation::resolve_data_dir`.
+        assert_eq!(
+            host_data_dir_from_vars(os("  "), os(""), os(r" K:\A "), None),
+            Some((PathBuf::from(r"K:\A"), false))
+        );
+    }
+
+    #[test]
+    fn a_guessed_sp_folder_must_exist_before_the_mirror_runs() {
+        let root = std::env::temp_dir().join(format!("americasm_mirror_sp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        fs::create_dir_all(&mods).expect("create mods");
+        let sp = root.join("data");
+        // The host's own variable keeps the old behaviour, folder or not.
+        assert_eq!(sp_data_dir_for_run(&mods, true), Some(sp.clone()));
+        // Only the launcher's variable: no `data\` beside `mods\`, no mirror.
+        assert_eq!(sp_data_dir_for_run(&mods, false), None);
+        fs::create_dir_all(&sp).expect("create data");
+        assert_eq!(sp_data_dir_for_run(&mods, false), Some(sp));
         let _ = fs::remove_dir_all(&root);
     }
 
