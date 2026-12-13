@@ -53,6 +53,9 @@ pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 /// connected clients unload ONLY that resource without disconnecting.
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 
+/// Player flags by which a script takes responsibility for bringing a dead player back.
+pub(crate) const RESPAWN_FLAGS: [&str; 2] = ["player:downed", "death:respawnPending"];
+
 /// Result of flushing script side-effects at a tick or command boundary.
 #[derive(Default)]
 pub struct ScriptFlush {
@@ -129,6 +132,8 @@ fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
 pub struct ResourceManager {
     catalog: ResourceCatalog,
     runtime: LuaScriptRuntime,
+    /// Fraction of a millisecond left after the last tick, in units of 1 / tick_rate_hz.
+    script_ms_remainder: u32,
     js_runtime: JsScriptRuntime,
     wasm_runtime: WasmScriptRuntime,
     resource_runtimes: HashMap<String, ResourceRuntimeKind>,
@@ -143,13 +148,16 @@ pub struct ResourceManager {
 
 impl ResourceManager {
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
+        let host = InMemoryHostApi::new();
+        host.watch_player_flags(&RESPAWN_FLAGS);
         Self {
             catalog: ResourceCatalog::new(resources_dir),
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
+            script_ms_remainder: 0,
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
             resource_runtimes: HashMap::new(),
-            host: InMemoryHostApi::new(),
+            host,
             require_signed_resources: false,
             trusted_signing_pubkeys: Vec::new(),
             signed_version_floor: BTreeMap::new(),
@@ -766,20 +774,45 @@ impl ResourceManager {
         self.host.set_shop_zones(shop_zones);
         self.host.sync_state_bags_from(state_bags);
 
-        // Sync ALL State Bags (including `replicated == false` server-private bags) so server Lua VMs
-        // never lose private state on tick refresh (`P1-02`).
-        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
+        // Sync ALL State Bags (including `replicated == false` server-private bags) from the full
+        // authoritative snapshot so server Lua VMs keep private state (`P1-02`) while pruning
+        // deleted keys and departed player targets.
+        let bag_entries: Vec<(BagTarget, String, BagValue, bool)> = state_bags
             .all_entries_snapshot()
             .into_iter()
-            .map(|d| (d.target, d.key, d.value))
+            .map(|d| (d.target, d.key, d.value, d.replicated))
             .collect();
-        self.runtime.sync_host_cache(player_map, bag_entries);
+        self.runtime.replace_host_cache_full(player_map, bag_entries);
         self.runtime.sync_routing_buckets(bucket_map);
+    }
+
+    /// Number of distinct [`BagTarget`] keys currently held in the Lua bridge State Bag cache.
+    pub fn lua_bag_cache_target_count(&self) -> usize {
+        self.runtime.bag_cache_target_count()
     }
 
     /// Synchronizes each connected player's server-authoritative health for `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
         self.runtime.sync_player_healths(healths);
+    }
+
+    pub(crate) fn track_spawned_vehicle(
+        &self,
+        resource: &str,
+        id: americasm_proto::NetEntityId,
+        pos: [f32; 3],
+        bucket: u32,
+    ) {
+        self.runtime
+            .track_spawned_vehicle(resource, id, pos, bucket);
+    }
+
+    pub(crate) fn sync_spawned_vehicles(
+        &self,
+        authority: &crate::entity_authority::EntityAuthority,
+    ) {
+        self.runtime
+            .sync_spawned_vehicles(|id| Some((authority.vehicle(id)?, authority.bucket_of(id))));
     }
 
     /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
@@ -911,6 +944,14 @@ impl ResourceManager {
                 (scope == americasm_scripting::ConVarScope::ServerInfo).then_some((k, v))
             })
             .collect()
+    }
+
+    /// Advance the scheduler once per server tick, including fixed-phase catch-up ticks.
+    pub(crate) fn tick_fixed(&mut self, tick_rate_hz: u16) -> Result<(), ScriptError> {
+        let rate = u32::from(tick_rate_hz).max(1);
+        let numerator = self.script_ms_remainder + 1000;
+        self.script_ms_remainder = numerator % rate;
+        self.tick(numerator / rate)
     }
 
     /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).
@@ -1100,6 +1141,100 @@ mod tests {
     }
 
     #[test]
+    fn fixed_ticks_keep_lua_timers_on_the_simulation_clock() {
+        let root = make_temp_bundle_root("fixed_clock");
+        std::fs::write(
+            root.join("signed_demo/server/main.lua"),
+            r#"
+            local elapsed, frames, fired = 0, 0, 0
+            OnTick(function(dt)
+                elapsed = elapsed + dt
+                frames = frames + 1
+            end)
+            SetTimeout(1000, function() fired = fired + 1 end)
+            SetTimeout(5000, function() fired = fired + 1 end)
+            exports("clock", function() return {elapsed, frames, fired} end)
+            "#,
+        )
+        .unwrap();
+        let mut failures = Vec::new();
+        for hz in [5_u16, 25, 30, 60, 120] {
+            let mut mgr = ResourceManager::new(
+                &root,
+                LuaSandboxConfig {
+                    hard_budget_us: 200_000,
+                    ..LuaSandboxConfig::default()
+                },
+            );
+            mgr.start("signed_demo").unwrap();
+            let rate = i64::from(hz);
+            for frame in 1..=5 * rate + 1 {
+                mgr.tick_fixed(hz).unwrap();
+                let observed = mgr.call_export("signed_demo", "clock", vec![]).unwrap();
+                let elapsed = frame * 1000 / rate;
+                let fired = i64::from(elapsed >= 1000) + i64::from(elapsed >= 5000);
+                let expected = ScriptValue::Array(vec![
+                    ScriptValue::Int(elapsed),
+                    ScriptValue::Int(frame),
+                    ScriptValue::Int(fired),
+                ]);
+                if observed != expected {
+                    failures.push((hz, frame, observed));
+                    break;
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(failures.is_empty(), "Lua clock drift: {failures:?}");
+    }
+
+    #[test]
+    fn quarantine_releases_both_pending_and_already_downed_players() {
+        let root = make_temp_bundle_root("downed");
+        std::fs::write(
+            root.join("signed_demo/server/main.lua"),
+            r#"
+            AddEventHandler("playerDied", function(pid)
+                if pid == 1 then
+                    SetStateBag("player:1", "player:downed", true, true)
+                else
+                    SetStateBag("player:2", "death:respawnPending", true, false)
+                    while true do end
+                end
+            end)
+        "#,
+        )
+        .unwrap();
+        let sandbox = LuaSandboxConfig {
+            hard_budget_us: 50_000,
+            ..LuaSandboxConfig::default()
+        };
+        let mut mgr = ResourceManager::new(&root, sandbox);
+        assert!(mgr.refresh().1.is_empty());
+        mgr.start("signed_demo").unwrap();
+        mgr.dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(1)])
+            .unwrap();
+        assert_eq!(mgr.drain_flush().dirty_state_bags.len(), 1);
+        assert!(mgr.host().drain_abandoned_player_flags().is_empty());
+        let err = mgr
+            .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
+        assert!(mgr.runtime().is_quarantined("signed_demo"));
+        let _ = mgr.drain_flush();
+        let mut lost = mgr.host().drain_abandoned_player_flags();
+        lost.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            lost,
+            vec![
+                (PlayerId(1), "player:downed"),
+                (PlayerId(2), "death:respawnPending")
+            ]
+        );
+    }
+
+    #[test]
     fn signed_resource_verification_rejects_script_tampering_and_manifest_only_sigs() {
         let root = make_temp_bundle_root("tamper");
         let res_dir = root.join("signed_demo");
@@ -1264,5 +1399,325 @@ mod tests {
         assert!(mgr2.start("signed_demo").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_snapshot_prunes_departed_players_over_1200_reconnect_cycles() {
+        let root = std::env::temp_dir().join(format!(
+            "am_resmgr_bag_cache_soak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(
+            BagTarget::Global,
+            "world:weather",
+            BagValue::Str("CLEAR".to_owned()),
+            true,
+        );
+
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "economy:balance",
+                BagValue::Int(500),
+                true,
+            );
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "server:private_note",
+                BagValue::Bool(true),
+                false,
+            );
+            let players = BTreeMap::from([(pid, [1.0, 2.0, 30.0])]);
+            let buckets = BTreeMap::from([(pid, 0u32)]);
+            mgr.sync_snapshot(players, buckets, &bags, Vec::new());
+            // Player disconnects and server clears their StateBagStore entries.
+            bags.remove_player(pid);
+            mgr.sync_snapshot(BTreeMap::new(), BTreeMap::new(), &bags, Vec::new());
+        }
+
+        let targets = mgr.lua_bag_cache_target_count();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            targets <= 1,
+            "departed player entries leaked in Lua bag_cache: {targets} targets after 1,200 cycles"
+        );
+    }
+
+    #[test]
+    fn soak_23res_permissions_and_compat_framework_stay_bounded_across_400_unique_joins() {
+        let res_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        assert!(res_root.is_dir(), "workspace resources/ missing");
+
+        let mut mgr = ResourceManager::new(
+            &res_root,
+            LuaSandboxConfig {
+                hard_budget_us: 200_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        let _ = mgr.refresh();
+        mgr.start("americasm-permissions")
+            .expect("americasm-permissions must start");
+        mgr.start("americasm-compat-framework")
+            .expect("americasm-compat-framework must start");
+        let _ = mgr.drain_flush();
+
+        let baseline_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        let mut mem_at_50 = 0usize;
+
+        for cycle in 1..=400u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:soak-{cycle:04}");
+            let mut idents = BTreeMap::new();
+            idents.insert(pid, cta);
+            mgr.sync_player_identities(idents);
+            mgr.dispatch_player_joining(pid, "SoakBot");
+            let _ = mgr.drain_flush();
+
+            // Mirrors end_client_session: client is removed from active roster before playerDropped.
+            mgr.sync_player_identities(BTreeMap::new());
+            mgr.dispatch_player_dropped(pid, "quit");
+            let _ = mgr.drain_flush();
+            if cycle % 10 == 0 {
+                let _ = mgr.tick_fixed(25);
+                let _ = mgr.drain_flush();
+            }
+            if cycle == 50 {
+                mem_at_50 = mgr
+                    .metrics("americasm-compat-framework")
+                    .expect("compat-framework metrics")
+                    .memory_bytes;
+            }
+        }
+
+        // Flush incremental Lua GC so dead tables are collected before measuring heap delta.
+        for _ in 0..40 {
+            let _ = mgr.tick_fixed(25);
+            let _ = mgr.drain_flush();
+        }
+        let mem_at_400 = mgr
+            .metrics("americasm-compat-framework")
+            .expect("compat-framework metrics")
+            .memory_bytes;
+
+        let after_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        assert_eq!(
+            after_ace, baseline_ace,
+            "americasm-permissions leaked ephemeral ACE principals: baseline={baseline_ace} after_400={after_ace}"
+        );
+
+        // Player #401 joining after 400 unique cycles must still receive its native ACE principal
+        // (would fail at MAX_EPHEMERAL_ACE_PER_RESOURCE=256 without cleanup), and drop cleanly.
+        let pid_401 = PlayerId(401);
+        mgr.sync_player_identities(BTreeMap::from([(pid_401, "cta:soak-0401".to_owned())]));
+        mgr.dispatch_player_joining(pid_401, "Soak401");
+        let _ = mgr.drain_flush();
+        let active_ace = mgr
+            .ace()
+            .lock()
+            .unwrap()
+            .ephemeral_count_for("americasm-permissions");
+        assert_eq!(
+            active_ace,
+            baseline_ace + 1,
+            "player #401 must receive its native ACE principal past 256 unique joins"
+        );
+        // Modified compat-framework player state must still survive disconnect + reconnect.
+        let set_job_ok = mgr
+            .call_export(
+                "americasm-compat-framework",
+                "SetJob",
+                vec![
+                    ScriptValue::Int(401),
+                    ScriptValue::Str("police".to_owned()),
+                    ScriptValue::Int(2),
+                ],
+            )
+            .unwrap();
+        assert_eq!(set_job_ok, ScriptValue::Bool(true));
+        mgr.sync_player_identities(BTreeMap::new());
+        mgr.dispatch_player_dropped(pid_401, "quit");
+        let _ = mgr.drain_flush();
+        assert_eq!(
+            mgr.ace()
+                .lock()
+                .unwrap()
+                .ephemeral_count_for("americasm-permissions"),
+            baseline_ace
+        );
+        let pid_402 = PlayerId(402);
+        mgr.sync_player_identities(BTreeMap::from([(pid_402, "cta:soak-0401".to_owned())]));
+        mgr.dispatch_player_joining(pid_402, "Soak401Rejoined");
+        let _ = mgr.drain_flush();
+        let job_rejoined = mgr
+            .call_export(
+                "americasm-compat-framework",
+                "GetPlayerData",
+                vec![ScriptValue::Int(402)],
+            )
+            .unwrap();
+        assert!(
+            format!("{job_rejoined:?}").contains("police"),
+            "modified job must survive disconnect/reconnect: got {job_rejoined:?}"
+        );
+
+        let growth = mem_at_400.saturating_sub(mem_at_50);
+        assert!(
+            growth <= 64 * 1024,
+            "americasm-compat-framework Lua heap leaked across 350 unique join/drop cycles: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
+        );
+    }
+
+    #[test]
+    fn soak_character_creator_evicts_db_backed_grants_on_drop_and_reloads_from_sqlite() {
+        let res_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        assert!(res_root.is_dir(), "workspace resources/ missing");
+
+        let db_dir = std::env::temp_dir().join(format!(
+            "am_resmgr_char_creator_f1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&db_dir);
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("creator_f1.sqlite");
+        let (mut db, _snap) = crate::db::ServerDb::open(&db_path, None, None, None)
+            .expect("open temp ServerDb");
+
+        let mut mgr = ResourceManager::new(
+            &res_root,
+            LuaSandboxConfig {
+                hard_budget_us: 200_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        mgr.set_db_bridge(Some(Arc::new(db.handle())));
+        let _ = mgr.refresh();
+        mgr.start("americasm-character-creator")
+            .expect("americasm-character-creator must start");
+        let _ = mgr.drain_flush();
+
+        let mut bags = StateBagStore::new();
+        let mut mem_at_50 = 0usize;
+
+        for cycle in 1..=400u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:cc-{cycle:04}");
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "character:appearance",
+                BagValue::Str(format!(
+                    r#"{{"first":"Alex","last":"User{cycle}","model":"mp_m_freemode_01"}}"#
+                )),
+                true,
+            );
+            let players = BTreeMap::from([(pid, [0.0, 0.0, 30.0])]);
+            let buckets = BTreeMap::from([(pid, 0u32)]);
+            mgr.sync_player_identities(BTreeMap::from([(pid, cta)]));
+            mgr.sync_snapshot(players, buckets, &bags, Vec::new());
+
+            let done = mgr
+                .call_export(
+                    "americasm-character-creator",
+                    "CompleteCreator",
+                    vec![
+                        ScriptValue::Int(i64::from(cycle)),
+                        ScriptValue::Str("Alex".to_owned()),
+                        ScriptValue::Str(format!("User{cycle}")),
+                        ScriptValue::Str("mp_m_freemode_01".to_owned()),
+                    ],
+                )
+                .unwrap();
+            assert!(
+                format!("{done:?}").contains("ok\": Bool(true)")
+                    || format!("{done:?}").contains("(\"ok\", Bool(true))"),
+                "CompleteCreator failed at cycle {cycle}: {done:?}"
+            );
+            let _ = mgr.drain_flush();
+
+            // Mirrors end_client_session: client removed from roster before playerDropped.
+            bags.remove_player(pid);
+            mgr.sync_player_identities(BTreeMap::new());
+            mgr.sync_snapshot(BTreeMap::new(), BTreeMap::new(), &bags, Vec::new());
+            mgr.dispatch_player_dropped(pid, "quit");
+            let _ = mgr.drain_flush();
+
+            if cycle % 10 == 0 {
+                let _ = mgr.tick_fixed(25);
+                let _ = mgr.drain_flush();
+            }
+            if cycle == 50 {
+                for _ in 0..20 {
+                    let _ = mgr.tick_fixed(25);
+                    let _ = mgr.drain_flush();
+                }
+                mem_at_50 = mgr
+                    .metrics("americasm-character-creator")
+                    .expect("character-creator metrics")
+                    .memory_bytes;
+            }
+        }
+
+        for _ in 0..40 {
+            let _ = mgr.tick_fixed(25);
+            let _ = mgr.drain_flush();
+        }
+        let mem_at_400 = mgr
+            .metrics("americasm-character-creator")
+            .expect("character-creator metrics")
+            .memory_bytes;
+
+        // Reconnect cta:cc-0001 on a fresh PlayerId WITHOUT character:appearance bag;
+        // must still be RP-locked via SQLite loadLockedFromDb reload!
+        let pid_rejoin = PlayerId(500);
+        mgr.sync_player_identities(BTreeMap::from([(pid_rejoin, "cta:cc-0001".to_owned())]));
+        mgr.sync_snapshot(
+            BTreeMap::from([(pid_rejoin, [0.0, 0.0, 30.0])]),
+            BTreeMap::from([(pid_rejoin, 0u32)]),
+            &bags,
+            Vec::new(),
+        );
+        let locked = mgr
+            .call_export(
+                "americasm-character-creator",
+                "IsCharacterLocked",
+                vec![ScriptValue::Int(500)],
+            )
+            .unwrap();
+        assert_eq!(
+            locked,
+            ScriptValue::Bool(true),
+            "evicted DB-backed grant must reload as RP-locked on reconnect"
+        );
+        mgr.sync_player_identities(BTreeMap::new());
+        mgr.dispatch_player_dropped(pid_rejoin, "quit");
+        let _ = mgr.drain_flush();
+
+        drop(mgr);
+        let _ = db.shutdown();
+        let _ = std::fs::remove_dir_all(&db_dir);
+
+        let growth = mem_at_400.saturating_sub(mem_at_50);
+        assert!(
+            growth <= 40 * 1024,
+            "americasm-character-creator Lua heap leaked across 350 unique character creations: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
+        );
     }
 }

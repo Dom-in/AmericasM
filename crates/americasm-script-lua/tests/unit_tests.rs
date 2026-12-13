@@ -4230,6 +4230,113 @@ fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi,
     }
 }
 
+fn run_chat(command: &str, msg: &str) -> Vec<(EventTarget, String, Vec<ScriptValue>)> {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    load_real_server_resources(&mut rt, &host, &["americasm-lib", "americasm-chat"]);
+    let sender = PlayerId(7);
+    let character = americasm_proto::CharacterAppearance {
+        first_name: "  Märta ".into(),
+        last_name: "von \"Älg\"".into(),
+        ..Default::default()
+    };
+    rt.sync_host_cache(
+        [
+            (sender, [100.0, 40.0, 21.0]),
+            (PlayerId(8), [115.0, 60.0, 21.0]),  // exactly 25 m
+            (PlayerId(9), [115.0, 60.0, 22.0]),  // above the 3D boundary
+            (PlayerId(10), [100.0, 40.0, 21.0]), // same spot, other world
+        ]
+        .into(),
+        [(
+            BagTarget::Player(sender),
+            "character:appearance".to_string(),
+            BagValue::Str(character.to_state_bag_json()),
+        )],
+    );
+    rt.sync_routing_buckets([(sender, 12), (PlayerId(8), 12), (PlayerId(9), 12)].into());
+    host.drain_outbound_events();
+    assert!(
+        rt.dispatch_command_checked(
+            sender,
+            false,
+            command,
+            &[msg.into()],
+            &format!("/{command} {msg}"),
+            &host
+        )
+        .unwrap()
+    );
+    host.drain_outbound_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            OutboundEvent::Client {
+                target, name, args, ..
+            } => Some((target, name, args)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rp_chat_obeys_three_dimensional_radius_and_routing_bucket() {
+    for command in ["me", "do"] {
+        let messages = run_chat(command, "vinkar");
+        let recipients: Vec<_> = messages
+            .iter()
+            .filter(|(_, name, _)| name == "cta:chat:proximity")
+            .map(|(target, _, _)| *target)
+            .collect();
+        assert_eq!(
+            recipients,
+            [
+                EventTarget::Player(PlayerId(7)),
+                EventTarget::Player(PlayerId(8))
+            ],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn rp_chat_uses_the_authoritative_character_name() {
+    for command in ["me", "do"] {
+        let messages = run_chat(command, "vinkar");
+        assert!(messages.iter().any(|(_, name, args)| name == "cta:chat:proximity" &&
+            matches!(args.get(2), Some(ScriptValue::Str(body)) if body.contains("Märta von \"Älg\"") && body.contains("vinkar"))), "{messages:?}");
+    }
+}
+
+#[test]
+fn rp_chat_keeps_valid_multibyte_text_past_the_old_default() {
+    for msg in [
+        format!("{}Ö", "a".repeat(239)),
+        format!("{}Ö", "a".repeat(americasm_proto::MAX_STRING_LEN - 2)),
+    ] {
+        let messages = run_chat("ooc", &msg);
+        assert!(
+            messages
+                .iter()
+                .any(|(_, name, args)| name == "cta:ui:chatMessage"
+                    && args.last() == Some(&ScriptValue::Str(msg.clone()))),
+            "{messages:?}"
+        );
+    }
+}
+
+#[test]
+fn rp_chat_does_not_cut_a_utf8_character_at_the_byte_limit() {
+    let prefix = "a".repeat(americasm_proto::MAX_STRING_LEN - 1);
+    let messages = run_chat("ooc", &format!("{prefix}Ö"));
+    assert!(
+        messages
+            .iter()
+            .any(|(_, name, args)| name == "cta:ui:chatMessage"
+                && args.last() == Some(&ScriptValue::Str(prefix.clone()))),
+        "{messages:?}"
+    );
+}
+
 #[test]
 fn death_respawn_console_revive_export_only_for_trusted_callers_and_lib_hides_callback_errors() {
     let host = InMemoryHostApi::new();
@@ -5059,4 +5166,651 @@ end)
     assert_eq!(global("owner_player_ped"), Some(BagValue::Int(5)));
     assert_eq!(global("owner_unknown"), Some(BagValue::Int(-1)));
     let _ = fs::remove_dir_all(dir);
+}
+
+fn ems_session() -> (LuaScriptRuntime, InMemoryHostApi) {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_convars([("world_preset".into(), "freeroam".into(), true)]);
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &[
+            "americasm-lib",
+            "americasm-chat",
+            "americasm-permissions",
+            "americasm-death-respawn",
+            "americasm-spawnmanager",
+        ],
+    );
+    let positions = (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.]));
+    host.set_player_snapshot(positions.clone().collect());
+    rt.sync_host_cache(positions.collect(), []);
+    let ids = (1..=64).map(|p| (PlayerId(p), format!("cta:{p:064x}")));
+    host.set_player_identifiers(ids.clone().collect());
+    rt.sync_player_identifiers(ids.collect());
+    (rt, host)
+}
+
+fn ems_group(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, player: i64, group: &str) {
+    let status = rt
+        .call_export(
+            "americasm-permissions",
+            "SetGroup",
+            vec![ScriptValue::Int(player), ScriptValue::Str(group.into())],
+            host,
+        )
+        .unwrap();
+    assert_eq!(status, ScriptValue::Bool(true));
+}
+
+fn ems_death(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, patient: i64) {
+    let (_, errors) = rt
+        .dispatch_event_cancellable_detailed(
+            &ScriptEvent {
+                name: "playerDied".into(),
+                source: None,
+                args: vec![
+                    ScriptValue::Int(patient),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Float(10.),
+                    ScriptValue::Float(1.),
+                    ScriptValue::Float(2.),
+                ],
+            },
+            host,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn ems_cpr_client(target: &str, completed: bool) -> (bool, Vec<ScriptEvent>) {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &["americasm-lib", "americasm-death-respawn"],
+    );
+    let medic = PlayerId(64);
+    assert!(
+        rt.dispatch_command(
+            medic,
+            "emsrevive",
+            &[target.into()],
+            &format!("/emsrevive {target}"),
+            &host
+        )
+        .unwrap()
+    );
+    // Simulate the NUI reply for the exact progress operation the resource opened.
+    let mut started = false;
+    for ev in host.drain_outbound_events() {
+        assert!(
+            !matches!(ev, OutboundEvent::Server { .. }),
+            "request before CPR finished"
+        );
+        if let OutboundEvent::Local { name, args, .. } = ev
+            && name == "americasm:lib:nui:send"
+            && let [ScriptValue::Str(action), ScriptValue::Map(data)] = args.as_slice()
+            && action == "progressStart"
+        {
+            started = true;
+            assert_eq!(
+                data["caller"],
+                ScriptValue::Str("americasm-death-respawn".into())
+            );
+            let ScriptValue::Int(id) = data["id"] else {
+                panic!("missing progress id")
+            };
+            let reply = format!(
+                r#"{{"caller":"americasm-death-respawn","id":{id},"completed":{completed}}}"#
+            );
+            let (ok, result) = rt
+                .dispatch_nui_callback(Some("americasm-lib"), "lib:progressComplete", &reply, &host)
+                .unwrap();
+            assert!(ok, "{result}");
+        }
+    }
+    for ev in host.drain_outbound_events() {
+        if let OutboundEvent::Local { name, args, .. } = ev {
+            rt.dispatch_event(
+                &ScriptEvent {
+                    name,
+                    args,
+                    source: None,
+                },
+                &host,
+            )
+            .unwrap();
+        }
+    }
+    let requests = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Server { name, args, .. } => {
+                let payload = americasm_scripting::encode_script_args(&args).unwrap();
+                let args = americasm_scripting::decode_script_args(&payload).unwrap();
+                Some(ScriptEvent {
+                    name,
+                    args,
+                    source: Some(medic),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    (started, requests)
+}
+
+#[test]
+fn death_ems_cpr_completion_revives_only_the_patient_without_public_chat() {
+    let (started, requests) = ems_cpr_client("1", true);
+    assert!(started);
+    assert_eq!(requests.len(), 1);
+    let (mut rt, host) = ems_session();
+    rt.sync_routing_buckets([(PlayerId(64), 7), (PlayerId(1), 7)].into());
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    host.drain_outbound_events();
+    host.drain_world_ops();
+    rt.dispatch_event(&requests[0], &host).unwrap();
+    let events = host.drain_outbound_events();
+    let mut revived = Vec::new();
+    for event in &events {
+        if let OutboundEvent::Client { target, name, .. } = event {
+            if name == "cta:death:revived" {
+                revived.push(*target);
+            }
+            assert!(
+                matches!(target, EventTarget::Player(PlayerId(1 | 64))),
+                "{event:?}"
+            );
+        }
+    }
+    assert_eq!(requests[0].name, "cta:death:requestRevive");
+    assert_eq!(requests[0].args, [ScriptValue::Int(1)]);
+    assert_eq!(revived, [EventTarget::Player(PlayerId(1))]);
+    assert_eq!(
+        host.drain_world_ops(),
+        [americasm_scripting::ServerWorldOp::RevivePlayer {
+            target_id: PlayerId(1),
+            health: 100.
+        }]
+    );
+    rt.dispatch_event(&requests[0], &host).unwrap();
+    assert!(host.drain_world_ops().is_empty(), "already revived");
+}
+
+#[test]
+fn death_ems_cpr_canceled_or_invalid_input_never_requests_a_revive() {
+    let (started, canceled) = ems_cpr_client("1", false);
+    assert!(started && canceled.is_empty());
+    for target in ["1.5", "0", "65536", "unknown"] {
+        let (started, requests) = ems_cpr_client(target, true);
+        assert!(!started && requests.is_empty(), "{target}");
+    }
+}
+
+#[test]
+fn death_ems_cpr_requires_a_real_medic_and_integer_patient_in_the_same_bucket() {
+    let (mut rt, host) = ems_session();
+    let medic = PlayerId(64);
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    host.drain_world_ops();
+    host.drain_outbound_events();
+    let mut deny = |source, target| {
+        let request = ScriptEvent {
+            name: "cta:death:requestRevive".into(),
+            source,
+            args: vec![target],
+        };
+        rt.dispatch_event(&request, &host).unwrap();
+        assert!(host.drain_world_ops().is_empty(), "{request:?}");
+        assert_eq!(
+            host.get_state_bag(BagTarget::Player(PlayerId(1)), "player:downed"),
+            Some(BagValue::Bool(true))
+        );
+    };
+    for source in [None, Some(PlayerId::SERVER), Some(PlayerId(2))] {
+        deny(source, ScriptValue::Int(1));
+    }
+    for target in [
+        ScriptValue::Int(0),
+        ScriptValue::Int(-1),
+        ScriptValue::Int(65536),
+        ScriptValue::Float(1.5),
+        ScriptValue::Str("1".into()),
+    ] {
+        deny(Some(medic), target);
+    }
+    rt.sync_routing_buckets([(medic, 2), (PlayerId(1), 3)].into());
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "cta:death:requestRevive".into(),
+            source: Some(medic),
+            args: vec![ScriptValue::Int(1)],
+        },
+        &host,
+    )
+    .unwrap();
+    assert!(host.drain_world_ops().is_empty());
+    // The existing command still applies its own permission and targeting rules.
+    for (sender, expected) in [(PlayerId(2), 0), (medic, 1), (medic, 0)] {
+        assert!(
+            rt.dispatch_command(sender, "revive", &["1".into()], "/revive 1", &host)
+                .unwrap()
+        );
+        assert_eq!(host.drain_world_ops().len(), expected);
+    }
+}
+
+fn distress_targets(host: &InMemoryHostApi) -> Vec<u16> {
+    host.drain_outbound_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OutboundEvent::Client { target, name, .. } if name == "cta:death:emsDistress" => {
+                let EventTarget::Player(p) = target else {
+                    panic!("distress must never broadcast")
+                };
+                Some(p.0)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn death_ems_bounds_responder_work_and_delivers_each_alert_once() {
+    let (mut rt, host) = ems_session();
+    for player in 1..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    // Getting a countdown must not depend on scanning the entire responder ACL.
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(PlayerId(1)), "player:downed"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(distress_targets(&host), [1]);
+    let mut targets = Vec::new();
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+        let batch = distress_targets(&host);
+        assert!(batch.len() <= 8, "{batch:?}");
+        targets.extend(batch);
+    }
+    targets.sort_unstable();
+    assert_eq!(targets, (2..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_rechecks_roles_and_drops_stale_patients_and_sessions() {
+    let (mut rt, host) = ems_session();
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_group(&mut rt, &host, 63, "admin");
+    ems_group(&mut rt, &host, 62, "ems");
+    for id in 1..=3 {
+        ems_death(&mut rt, &host, id);
+    }
+    assert_eq!(distress_targets(&host), [1, 2, 3]);
+    ems_group(&mut rt, &host, 64, "user");
+    rt.call_export(
+        "americasm-death-respawn",
+        "RevivePlayer",
+        vec![ScriptValue::Int(0), ScriptValue::Int(2)],
+        &host,
+    )
+    .unwrap();
+    for id in [3, 62] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".into(),
+                source: None,
+                args: vec![ScriptValue::Int(id)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    // A new connection reusing a slot must not inherit the previous responder's alerts.
+    ems_group(&mut rt, &host, 62, "ems");
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host), [63]);
+}
+
+#[test]
+fn death_ems_resumes_burst_without_duplicate_or_stale_alerts() {
+    let (mut rt, host) = ems_session();
+    // One responder has more queued patients than a single tick may notify.
+    ems_group(&mut rt, &host, 64, "ems");
+    for id in 1..=20 {
+        ems_death(&mut rt, &host, id);
+    }
+    assert_eq!(distress_targets(&host), (1..=20).collect::<Vec<_>>());
+    let mut total = 0;
+    for _ in 0..12 {
+        rt.tick(40, &host).unwrap();
+        let batch = distress_targets(&host);
+        assert!(batch.len() <= 16);
+        assert!(batch.iter().all(|target| *target == 64));
+        total += batch.len();
+    }
+    assert_eq!(total, 20);
+    ems_death(&mut rt, &host, 21);
+    for enabled in [false, true] {
+        rt.call_export(
+            "americasm-death-respawn",
+            "SetRpDownedEnabled",
+            vec![ScriptValue::Bool(enabled)],
+            &host,
+        )
+        .unwrap();
+    }
+    for _ in 0..12 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host), [21]);
+}
+
+#[test]
+fn death_ems_duplicate_report_does_not_repeat_alerts_before_revive() {
+    let (mut rt, host) = ems_session();
+    ems_group(&mut rt, &host, 64, "ems");
+    let report = |rt: &mut LuaScriptRuntime| {
+        ems_death(rt, &host, 1);
+        for _ in 0..10 {
+            rt.tick(40, &host).unwrap();
+        }
+        distress_targets(&host)
+    };
+    assert_eq!(report(&mut rt), [1, 64]);
+    // The local engine can report death before the server's death reaches the client.
+    assert_eq!(report(&mut rt), Vec::<u16>::new());
+    rt.call_export(
+        "americasm-death-respawn",
+        "RevivePlayer",
+        vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+        &host,
+    )
+    .unwrap();
+    assert_eq!(report(&mut rt), [1, 64]);
+}
+
+fn ems_marker_clients(host: &InMemoryHostApi) -> impl FnMut() -> [Vec<String>; 2] + '_ {
+    let mut clients = [1, 64].map(|id| {
+        let local = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+        load_real_server_resources(
+            &mut rt,
+            &local,
+            &["americasm-lib", "americasm-death-respawn"],
+        );
+        (PlayerId(id), rt, local)
+    });
+    move || {
+        for event in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = event
+                && name.starts_with("cta:death:")
+            {
+                let EventTarget::Player(pid) = target else {
+                    panic!("medical events must be private: {name}");
+                };
+                if let Some((_, rt, local)) = clients.iter_mut().find(|(id, ..)| *id == pid) {
+                    rt.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: Some(PlayerId::SERVER),
+                            args,
+                        },
+                        local,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        clients.each_ref().map(|(_, _, local)| {
+            let mut labels: Vec<_> = local
+                .blips()
+                .into_iter()
+                .filter_map(|b| b.label.strip_prefix("EMS Distress #").map(str::to_owned))
+                .collect();
+            labels.sort();
+            labels
+        })
+    }
+}
+
+#[test]
+fn death_ems_delivered_markers_belong_to_the_original_world() {
+    for (patient, medic) in [(12, 9), (9, 12), (12, 12), (9, 9)] {
+        let (mut rt, host) = ems_session();
+        ems_group(&mut rt, &host, 64, "ems");
+        let mut deliver = ems_marker_clients(&host);
+        let buckets = |p, m| [(PlayerId(1), p), (PlayerId(2), 9), (PlayerId(64), m)].into();
+        rt.sync_routing_buckets(buckets(9, 9));
+        ems_death(&mut rt, &host, 1);
+        ems_death(&mut rt, &host, 2);
+        for _ in 0..10 {
+            rt.tick(40, &host).unwrap();
+        }
+        assert_eq!(deliver(), [vec!["1"], vec!["1", "2"]]);
+        rt.sync_routing_buckets(buckets(patient, medic));
+        for _ in 0..4 {
+            rt.tick(40, &host).unwrap();
+        }
+        let own = if patient == 9 { vec!["1"] } else { vec![] };
+        let alerts = match (patient, medic) {
+            (9, 9) => vec!["1", "2"],
+            (_, 9) => vec!["2"],
+            _ => vec![],
+        };
+        assert_eq!(deliver(), [own, alerts], "patient {patient}, medic {medic}");
+        rt.call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+        rt.tick(40, &host).unwrap();
+        let other = if medic == 9 { vec!["2"] } else { vec![] };
+        assert_eq!(deliver(), [vec![], other]);
+    }
+}
+
+#[test]
+fn death_ems_delivered_marker_cleanup_shares_the_dispatch_budget() {
+    let (mut rt, host) = ems_session();
+    for player in 2..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host).len(), 64);
+    rt.sync_routing_buckets([(PlayerId(1), 9)].into());
+    ems_death(&mut rt, &host, 2);
+    assert_eq!(distress_targets(&host), [2]);
+    let mut cleared = Vec::new();
+    let mut alerted = Vec::new();
+    for tick in 0..20 {
+        rt.tick(40, &host).unwrap();
+        if tick == 0 {
+            // Return before all 64 clears fit. The original coordinates are still stale.
+            rt.sync_routing_buckets([(PlayerId(1), 0)].into());
+        }
+        let mut sent = 0;
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = ev
+            {
+                let EventTarget::Player(id) = target else {
+                    panic!("broadcast: {name}")
+                };
+                match name.as_str() {
+                    "cta:death:clearDistress" => {
+                        assert_eq!(args, [ScriptValue::Int(1)]);
+                        cleared.push(id.0);
+                    }
+                    "cta:death:emsDistress" => alerted.push(id.0),
+                    _ => continue,
+                }
+                sent += 1;
+            }
+        }
+        assert!(sent <= 16, "{sent} alerts and clears in one tick");
+    }
+    cleared.sort_unstable();
+    alerted.sort_unstable();
+    assert_eq!(cleared, (1..=64).collect::<Vec<_>>());
+    assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_removes_only_the_resolved_patients_markers() {
+    let (mut server, host) = ems_session();
+    ems_group(&mut server, &host, 64, "ems");
+    let mut deliver = ems_marker_clients(&host);
+    ems_death(&mut server, &host, 1);
+    ems_death(&mut server, &host, 2);
+    for _ in 0..10 {
+        server.tick(40, &host).unwrap();
+    }
+    assert_eq!(deliver(), [vec!["1"], vec!["1", "2"]]);
+    server
+        .call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+    // The patient clears immediately. Responder work shares the per-tick alert budget.
+    assert!(deliver()[0].is_empty());
+    server.tick(40, &host).unwrap();
+    assert_eq!(deliver(), [vec![], vec!["2"]]);
+    server
+        .call_export(
+            "americasm-death-respawn",
+            "RespawnPlayer",
+            vec![ScriptValue::Int(2), ScriptValue::Bool(true)],
+            &host,
+        )
+        .unwrap();
+    server.tick(40, &host).unwrap();
+    assert!(deliver().iter().all(Vec::is_empty));
+}
+
+#[test]
+fn death_ems_bounds_cleanup_and_preserves_a_reused_patients_new_alert() {
+    let (mut rt, host) = ems_session();
+    for player in 3..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    ems_death(&mut rt, &host, 1);
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    assert_eq!(distress_targets(&host).len(), 63);
+    for id in [1, 64] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".into(),
+                source: None,
+                args: vec![ScriptValue::Int(id)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    // Both slots return while old cleanup is pending. The new responder never saw the old marker.
+    ems_group(&mut rt, &host, 64, "ems");
+    ems_death(&mut rt, &host, 1);
+    assert_eq!(distress_targets(&host), [1]);
+    let mut cleared = Vec::new();
+    let mut alerted = Vec::new();
+    for _ in 0..16 {
+        rt.tick(40, &host).unwrap();
+        let mut sent = 0;
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Client {
+                target, name, args, ..
+            } = ev
+                && name.starts_with("cta:death:")
+            {
+                let EventTarget::Player(pid) = target else {
+                    panic!("unexpected broadcast: {name}");
+                };
+                sent += 1;
+                match name.as_str() {
+                    "cta:death:clearDistress" => {
+                        assert_eq!(args, [ScriptValue::Int(1)]);
+                        assert!(!alerted.contains(&pid.0), "late clear for {pid:?}");
+                        cleared.push(pid.0);
+                    }
+                    "cta:death:emsDistress" => alerted.push(pid.0),
+                    _ => panic!("unexpected medical event: {name}"),
+                }
+            }
+        }
+        assert!(sent <= 16, "{sent} medical messages in one tick");
+    }
+    cleared.sort_unstable();
+    alerted.sort_unstable();
+    assert_eq!(cleared, (3..=63).collect::<Vec<_>>());
+    assert_eq!(alerted, (3..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn death_ems_coordinates_stay_in_the_patients_original_routing_bucket() {
+    let (mut rt, host) = ems_session();
+    for player in 61..=64 {
+        ems_group(&mut rt, &host, player, "ems");
+    }
+    let mut buckets = [
+        (PlayerId(1), 9),
+        (PlayerId(2), 9),
+        (PlayerId(61), 9),
+        (PlayerId(62), 9),
+        (PlayerId(63), 12),
+    ];
+    rt.sync_routing_buckets(buckets.into());
+    ems_death(&mut rt, &host, 1);
+    ems_death(&mut rt, &host, 2);
+    assert_eq!(distress_targets(&host), [1, 2]);
+    // The second patient and one responder switch worlds before the first dispatch.
+    // Even in their new shared world, the old coordinates belong to world 9.
+    buckets[1].1 = 12;
+    buckets[3].1 = 12;
+    rt.sync_routing_buckets(buckets.into());
+    for _ in 0..10 {
+        rt.tick(40, &host).unwrap();
+    }
+    let mut delivered = Vec::new();
+    for event in host.drain_outbound_events() {
+        if let OutboundEvent::Client {
+            target, name, args, ..
+        } = event
+            && name == "cta:death:emsDistress"
+        {
+            let [ScriptValue::Map(info)] = args.as_slice() else {
+                panic!("unexpected distress payload: {args:?}");
+            };
+            delivered.push((target, info["patientId"].clone()));
+        }
+    }
+    assert_eq!(
+        delivered,
+        [(EventTarget::Player(PlayerId(61)), ScriptValue::Int(1))]
+    );
 }

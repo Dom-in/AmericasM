@@ -1173,6 +1173,78 @@ fn anticheat_rejects_invalid_coords_spoof_and_impossible_teleport() {
 }
 
 #[test]
+fn public_player_bag_retired_after_disconnect_in_another_bucket() {
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".into(),
+        asset_http_bind: None,
+        allow_loopback_admin: false,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let addr = server.local_addr().to_string();
+    let mut rider = ClientTransport::new();
+    let mut viewer = ClientTransport::new();
+    rider.connect(&addr, "Rider", 0).unwrap();
+    viewer.connect(&addr, "Viewer", 0).unwrap();
+    let mut logs = [Vec::new(), Vec::new()];
+    let wait = Duration::from_secs(2);
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut rider, &mut viewer],
+        &mut logs,
+        wait,
+        |_, clients, _| clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+            && clients[1]
+                .remote_player(clients[0].local_player_id().unwrap())
+                .is_some()
+    ));
+    let id = rider.local_player_id().unwrap();
+    let target = BagTarget::Player(id);
+    let key = "player:custom:outfit";
+    let value = BagValue::Str("blue".into());
+    rider
+        .set_state_bag(target, key, value.clone(), true)
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut rider, &mut viewer],
+        &mut logs,
+        wait,
+        |_, clients, _| clients[1].get_state_bag(target, key) == Some(&value)
+    ));
+    assert!(server.set_player_routing_bucket(id, 7));
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut rider, &mut viewer],
+        &mut logs,
+        wait,
+        |_, clients, _| clients[1].remote_player(id).is_none()
+    ));
+    assert_eq!(viewer.get_state_bag(target, key), Some(&value));
+    rider.disconnect("quit");
+    let mut received = [Vec::new()];
+    assert!(
+        pump_until(
+            &mut server,
+            &mut [&mut viewer],
+            &mut received,
+            wait,
+            |s, clients, _| s.client_count() == 1
+                && s.state_bags().get(target, key).is_none()
+                && clients[0].get_state_bag(target, key).is_none()
+        ),
+        "viewer retained a public player bag after a disconnect outside its bucket"
+    );
+    assert!(
+        !received[0]
+            .iter()
+            .any(|e| matches!(e, ClientEvent::PlayerLeft { player_id, .. } if *player_id == id))
+    );
+}
+
+#[test]
 fn state_bags_full_sync_owner_auth_and_replication() {
     let mut cfg = ServerConfig::parse_cfg(
         r#"
@@ -8468,4 +8540,409 @@ fn new_character_lands_at_airport_without_snap_back() {
         "walking from the airport landing spot was snapped back"
     );
     let _ = std::fs::remove_file(&key);
+}
+
+fn conflicting_driver_report(
+    initial_passenger: bool,
+) -> (PlayerState, Option<(NetEntityId, i8)>, NetEntityId) {
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let addr = server.local_addr().to_string();
+    let mut driver = ClientTransport::new();
+    let mut rider = ClientTransport::new();
+    driver.connect(&addr, "Driver", 1).unwrap();
+    rider.connect(&addr, "Rider", 2).unwrap();
+    let mut clients = [&mut driver, &mut rider];
+    let mut logs = [Vec::new(), Vec::new()];
+    let wait = Duration::from_secs(2);
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |_, cs, _| cs.iter().all(|c| c.status() == ConnectionStatus::Connected)
+    ));
+    let a = clients[0].local_player_id().unwrap();
+    let b = clients[1].local_player_id().unwrap();
+    let pos = [100., 200., 30.];
+    for c in &mut clients {
+        c.send_local_state(&PlayerState {
+            pos,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    }
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |_, cs, _| cs[0]
+            .remote_players()
+            .get(&b)
+            .and_then(|r| r.latest_state())
+            .is_some()
+    ));
+    clients[0]
+        .send_vehicle_state(&VehicleState {
+            model: 55,
+            pos,
+            ..VehicleState::default()
+        })
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |s, _, _| s.entity_authority().len() == 1
+    ));
+    let vehicle = server.entity_authority().vehicles_slice()[0].net_id;
+    let mut claim = PlayerState {
+        pos,
+        veh_net_id: vehicle,
+        veh_model: 55,
+        veh_pos: pos,
+        seat_idx: 0,
+        flags: player_flags::IN_VEHICLE,
+        ..PlayerState::default()
+    };
+    clients[0].send_local_state(&claim).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |s, _, _| s.entity_authority().seat_occupant(vehicle, 0) == Some(a)
+    ));
+    if initial_passenger {
+        clients[1]
+            .send_local_state(&PlayerState {
+                seat_idx: 1,
+                veh_model: 0,
+                ..claim.clone()
+            })
+            .unwrap();
+        assert!(pump_until(
+            &mut server,
+            &mut clients,
+            &mut logs,
+            wait,
+            |s, cs, _| s.entity_authority().seat_occupant(vehicle, 1) == Some(b)
+                && cs[0].remote_players()[&b]
+                    .latest_state()
+                    .is_some_and(|p| p.seat_idx == 1)
+        ));
+    }
+    // A seat transition can briefly report the occupied driver seat.
+    // Wait for that exact update, not the last successful reservation.
+    claim.heading = 1.;
+    clients[1].send_local_state(&claim).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut clients,
+        &mut logs,
+        wait,
+        |_, cs, _| cs[0].remote_players()[&b]
+            .latest_state()
+            .is_some_and(|p| p.heading > 0.9)
+    ));
+    assert_eq!(server.entity_authority().seat_occupant(vehicle, 0), Some(a));
+    let sent = clients[0].remote_players()[&b]
+        .latest_state()
+        .unwrap()
+        .clone();
+    let reserved = server.entity_authority().player_seat(b);
+    server.shutdown();
+    (sent, reserved, vehicle)
+}
+
+#[test]
+fn rejected_driver_claim_keeps_the_riders_actual_seat_on_both_clients() {
+    let (sent, reserved, vehicle) = conflicting_driver_report(true);
+    assert_eq!(reserved, Some((vehicle, 1)));
+    assert_eq!((sent.veh_net_id, sent.seat_idx), (vehicle, 1));
+    assert_ne!(sent.flags & player_flags::IN_VEHICLE, 0);
+    assert_eq!(sent.veh_model, 0);
+}
+
+#[test]
+fn rejected_driver_claim_without_a_seat_is_fully_on_foot() {
+    let (sent, reserved, _) = conflicting_driver_report(false);
+    assert!(reserved.is_none());
+    assert_eq!(sent.seat_idx, -1);
+    assert!(!sent.veh_net_id.is_valid());
+    assert_eq!(sent.flags & player_flags::IN_VEHICLE, 0);
+    assert_eq!(sent.veh_model, 0);
+}
+
+fn observed_seat_pair(car: &VehicleState, driver: &PlayerState, rider: &PlayerState) -> bool {
+    car.owner == driver.player_id
+        && car.seat_occupants.len() == 2
+        && driver.player_id != rider.player_id
+        && [(0, driver), (1, rider)].iter().all(|&(seat, p)| {
+            p.seat_idx == seat
+                && p.flags & player_flags::IN_VEHICLE != 0
+                && p.veh_net_id == car.net_id
+                && car.seat_occupants.contains(&(seat, p.player_id))
+        })
+}
+
+#[test]
+fn seat_soak_rejects_stale_or_conflicting_snapshots() {
+    let driver = PlayerState {
+        player_id: PlayerId(1),
+        veh_net_id: NetEntityId(3),
+        flags: player_flags::IN_VEHICLE,
+        seat_idx: 0,
+        ..PlayerState::default()
+    };
+    let mut rider = PlayerState {
+        player_id: PlayerId(2),
+        seat_idx: 1,
+        ..driver.clone()
+    };
+    let mut car = VehicleState {
+        net_id: driver.veh_net_id,
+        owner: driver.player_id,
+        seat_occupants: vec![(1, rider.player_id), (0, driver.player_id)],
+        ..VehicleState::default()
+    };
+    assert!(observed_seat_pair(&car, &driver, &rider));
+    car.owner = rider.player_id;
+    assert!(!observed_seat_pair(&car, &driver, &rider));
+    car.owner = driver.player_id;
+    car.seat_occupants[0].1 = PlayerId(9);
+    assert!(!observed_seat_pair(&car, &driver, &rider));
+    car.seat_occupants[0].1 = rider.player_id;
+    rider.veh_net_id = NetEntityId(4);
+    assert!(!observed_seat_pair(&car, &driver, &rider));
+    rider.veh_net_id = car.net_id;
+    rider.flags = 0;
+    assert!(!observed_seat_pair(&car, &driver, &rider));
+}
+
+// Keep the harness's event history bounded to a single wait, including in an hour-long run.
+#[track_caller]
+fn soak_wait(
+    server: &mut Server,
+    peers: &mut [&mut ClientTransport; 3],
+    ready: impl FnMut(&Server, &[&mut ClientTransport]) -> bool,
+) {
+    let mut ready = ready;
+    assert!(pump_until(
+        server,
+        peers,
+        &mut [Vec::new(), Vec::new(), Vec::new()],
+        Duration::from_secs(3),
+        |s, cs, _| ready(s, cs)
+    ));
+    for peer in peers {
+        assert!(peer.drain_force_teleports().is_empty());
+        assert_eq!(peer.vehicle_motion_overflows(), 0);
+        peer.drain_vehicle_motion().for_each(drop);
+        drop(peer.drain_world_events());
+        drop(peer.drain_state_bag_deltas());
+    }
+}
+
+#[test]
+#[ignore = "encrypted loopback, exclusive server slot. AM_SEAT_SOAK_SECONDS=3600 for one hour"]
+fn encrypted_seat_handoff_reconnect_soak() {
+    let seconds = std::env::var("AM_SEAT_SOAK_SECONDS")
+        .map_or_else(|_| 10, |s| s.parse::<u64>().expect("integer seconds"));
+    assert!((1..=3600).contains(&seconds));
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".into(),
+        asset_http_bind: None,
+        enable_anticheat: true,
+        tick_rate_hz: 25,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let addr = server.local_addr().to_string();
+    let mut clients = std::array::from_fn::<_, 3, _>(|_| ClientTransport::new());
+    let mut peers = clients.each_mut();
+    let connected = |s: &Server, cs: &[&mut ClientTransport]| {
+        s.client_count() == 3
+            && cs
+                .iter()
+                .all(|c| c.status() == ConnectionStatus::Connected && c.is_encrypted())
+    };
+    for (peer, name) in peers.iter_mut().zip(["Left", "Right", "Observer"]) {
+        peer.connect(&addr, name, 1).unwrap();
+    }
+    soak_wait(&mut server, &mut peers, connected);
+    let mut pos = [100., 200., 30.];
+    for peer in &mut peers {
+        peer.send_local_state(&PlayerState {
+            pos,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    }
+    soak_wait(&mut server, &mut peers, |_, cs| {
+        cs.iter().all(|c| {
+            c.remote_players()
+                .values()
+                .filter(|p| p.latest_state().is_some())
+                .count()
+                == 2
+        })
+    });
+    let mut car = VehicleState {
+        model: 55,
+        pos,
+        ..VehicleState::default()
+    };
+    peers[0].send_vehicle_state(&car).unwrap();
+    soak_wait(&mut server, &mut peers, |s, _| {
+        s.entity_authority().len() == 1
+    });
+    let id = server.entity_authority().vehicles_slice()[0].net_id;
+    car.net_id = id;
+    let claim = |seat_idx, pos| PlayerState {
+        pos,
+        veh_pos: pos,
+        veh_net_id: id,
+        seat_idx,
+        veh_model: if seat_idx == 0 { 55 } else { 0 },
+        flags: player_flags::IN_VEHICLE,
+        ..PlayerState::default()
+    };
+    let paired = |s: &Server, cs: &[&mut ClientTransport]| {
+        let auth = s.entity_authority();
+        let driver = cs[0].local_player_id().unwrap();
+        let rider = cs[1].local_player_id().unwrap();
+        let view = &cs[2];
+        let pose = |pid| view.remote_player(pid).and_then(|p| p.latest_state());
+        connected(s, cs)
+            && auth.len() == 1
+            && auth.owner_of(id) == Some(driver)
+            && auth.player_seat(driver) == Some((id, 0))
+            && auth.player_seat(rider) == Some((id, 1))
+            && view.remote_players().len() == 2
+            && view.vehicles().len() == 1
+            && matches!((view.vehicles().get(&id), pose(driver), pose(rider)),
+                (Some(v), Some(d), Some(r)) if observed_seat_pair(v, d, r))
+    };
+    let start = Instant::now();
+    let end = start + Duration::from_secs(seconds);
+    let mut cycles = 0;
+    loop {
+        peers[0].send_local_state(&claim(0, pos)).unwrap();
+        peers[1].send_local_state(&claim(1, pos)).unwrap();
+        soak_wait(&mut server, &mut peers, paired);
+        if cycles > 0 && Instant::now() >= end {
+            break;
+        }
+        // Even a short tail needs several ticks to distinguish fresh motion from the join.
+        let drive_until = end.clamp(
+            Instant::now() + Duration::from_millis(500),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let car_before = peers[2].vehicle_server_time_ms(id).unwrap();
+        let driver = peers[0].local_player_id().unwrap();
+        let before = peers[2]
+            .remote_player(driver)
+            .unwrap()
+            .latest_server_time_ms();
+        let mut worst_age = 0;
+        let mut worst_step = Duration::ZERO;
+        // Move at walking speed, keeping the spectator inside the near tier.
+        while Instant::now() < drive_until {
+            let frame = Instant::now();
+            let t = start.elapsed().as_secs_f32();
+            pos[0] = 100. + t.sin();
+            car.pos = pos;
+            car.vel[0] = t.cos();
+            peers[0].send_vehicle_state(&car).unwrap();
+            peers[0].send_local_state(&claim(0, pos)).unwrap();
+            peers[1].send_local_state(&claim(1, pos)).unwrap();
+            soak_wait(&mut server, &mut peers, |_, _| {
+                frame.elapsed() >= Duration::from_millis(40)
+            });
+            assert!(paired(&server, &peers), "lost seat in cycle {cycles}");
+            let view = &mut peers[2];
+            let sampled = view.sample_remote_players();
+            assert_eq!(sampled.len(), 2);
+            let newest = view.remote_player(driver).unwrap().latest_server_time_ms();
+            worst_age = worst_age.max(
+                view.estimated_server_time_ms()
+                    .unwrap()
+                    .saturating_sub(newest),
+            );
+            worst_step = worst_step.max(frame.elapsed());
+        }
+        let view = &peers[2];
+        let remote = view.remote_player(driver).unwrap();
+        assert!(remote.latest_server_time_ms() > before);
+        assert!(view.vehicle_server_time_ms(id).unwrap() > car_before);
+        eprintln!(
+            "seat_soak cycle={cycles} elapsed_s={} snapshots={} max_driver_age_ms={worst_age} max_paced_frame_us={} deadline_misses={} bags={}",
+            start.elapsed().as_secs(),
+            remote.snapshot_count(),
+            worst_step.as_micros(),
+            server.tick_deadline_misses(),
+            server.state_bags().replicated_snapshot().len()
+        );
+
+        peers[0]
+            .send_local_state(&PlayerState {
+                pos,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        soak_wait(&mut server, &mut peers, |s, _| {
+            s.entity_authority().seat_occupant(id, 0).is_none()
+        });
+        peers.swap(0, 1);
+        peers[0].send_local_state(&claim(0, pos)).unwrap();
+        soak_wait(&mut server, &mut peers, |s, cs| {
+            s.entity_authority().seat_occupant(id, 0) == cs[0].local_player_id()
+        });
+        peers[1].send_local_state(&claim(1, pos)).unwrap();
+        soak_wait(&mut server, &mut peers, paired);
+
+        // Disconnect the former driver while seated as a passenger. Reuse its in-memory identity.
+        let name = peers[1].nickname().to_owned();
+        let identity = peers[1].identity_id().unwrap().clone();
+        peers[1].disconnect("planned seat soak reconnect");
+        assert!(peers[1].vehicles().is_empty() && peers[1].remote_players().is_empty());
+        soak_wait(&mut server, &mut peers, |s, cs| {
+            let auth = s.entity_authority();
+            s.client_count() == 2
+                && auth.player_seat(driver).is_none()
+                && auth.seat_occupant(id, 1).is_none()
+                && auth.owner_of(id) == cs[0].local_player_id()
+                && [0, 2]
+                    .iter()
+                    .all(|&i| cs[i].remote_player(driver).is_none())
+                && cs[2]
+                    .vehicles()
+                    .get(&id)
+                    .is_some_and(|v| !v.seat_occupants.iter().any(|&(_, pid)| pid == driver))
+        });
+        peers[1].connect(&addr, name, 1).unwrap();
+        soak_wait(&mut server, &mut peers, connected);
+        assert!(peers[1].identity_id() == Some(&identity));
+        assert!(
+            server
+                .entity_authority()
+                .player_seat(peers[1].local_player_id().unwrap())
+                .is_none()
+        );
+        cycles += 1;
+    }
+    for peer in &mut peers {
+        peer.disconnect("seat soak finished");
+    }
+    soak_wait(&mut server, &mut peers, |s, _| s.client_count() == 0);
+    assert!(server.entity_authority().seat_occupant(id, 0).is_none());
+    assert!(server.entity_authority().seat_occupant(id, 1).is_none());
+    server.shutdown();
 }

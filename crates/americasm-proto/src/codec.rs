@@ -711,7 +711,7 @@ pub fn append_compact_vehicle_state_wire(
         w.bytes(&quantize_ang_vel_i16(v.ang_vel[2]).to_le_bytes());
     }
     if has_steer {
-        w.i8((v.steer_angle * 64.0).round().clamp(-127.0, 127.0) as i8);
+        w.i8(quantize_steer_i8(v.steer_angle));
     }
     if (mask & CV_HAS_FLAGS) != 0 {
         w.u16(v.flags);
@@ -2344,6 +2344,21 @@ fn quantize_vel_i16(v: f32) -> i16 {
 #[inline]
 fn quantize_vel_i8(v: f32) -> i8 {
     (v * 8.0).round().clamp(-127.0, 127.0) as i8
+}
+
+/// Steering and angular velocity as observed by a nearby client. Use the
+/// same quantization when deciding whether a stationary car needs a packet.
+#[inline]
+pub fn quantized_vehicle_controls(v: &VehicleState) -> (i8, [i16; 3]) {
+    (
+        quantize_steer_i8(v.steer_angle),
+        v.ang_vel.map(quantize_ang_vel_i16),
+    )
+}
+
+#[inline]
+fn quantize_steer_i8(v: f32) -> i8 {
+    (v * 64.0).round().clamp(-127.0, 127.0) as i8
 }
 
 #[inline]

@@ -14,6 +14,9 @@ pub const MAX_EXTRAPOLATION_MS: u64 = 150;
 /// Maximum number of recent snapshots retained per remote player.
 const MAX_SNAPSHOT_HISTORY: usize = 16;
 
+// A pair of adjacent reports at 60 Hz can come from the same input frame.
+const STOP_CONFIRM_MS: u64 = 40;
+
 /// Squared displacement threshold (5.0 m) above which on-foot / transition interpolation snaps.
 const TELEPORT_SNAP_ON_FOOT_SQ: f32 = 25.0;
 
@@ -28,6 +31,25 @@ struct TimedSnapshot {
     recv_ms: u64,
     server_time_ms: u64,
     state: PlayerState,
+    stride: Option<Stride>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stride {
+    pos: [f32; 2],
+    vel: [f32; 2],
+}
+
+impl TimedSnapshot {
+    fn for_render(&self) -> std::borrow::Cow<'_, PlayerState> {
+        let Some(stride) = self.stride else {
+            return std::borrow::Cow::Borrowed(&self.state);
+        };
+        let mut pose = self.state.clone();
+        pose.pos[..2].copy_from_slice(&stride.pos);
+        pose.vel[..2].copy_from_slice(&stride.vel);
+        std::borrow::Cow::Owned(pose)
+    }
 }
 
 /// Smoothly interpolated/extrapolated render transform for a remote player.
@@ -75,6 +97,8 @@ pub struct RemotePlayer {
     pub last_seq: u32,
     pub last_recv_ms: u64,
     last_server_time_ms: u64,
+    /// Tick of the last accepted player pose, comparable to vehicle snapshots.
+    pub(crate) last_snapshot_tick: Option<u32>,
     interp_delay_ms: u64,
     snapshot_interval_ms: u64,
     snapshots: VecDeque<TimedSnapshot>,
@@ -89,6 +113,7 @@ impl RemotePlayer {
             last_seq: 0,
             last_recv_ms: 0,
             last_server_time_ms: 0,
+            last_snapshot_tick: None,
             interp_delay_ms: DEFAULT_INTERP_DELAY_MS,
             snapshot_interval_ms: DEFAULT_SNAPSHOT_INTERVAL_MS,
             snapshots: VecDeque::with_capacity(MAX_SNAPSHOT_HISTORY),
@@ -151,10 +176,28 @@ impl RemotePlayer {
     /// authoritative wire server timeline (`server_time_ms`), preserving spacing across bursts.
     pub fn push_snapshot_with_server_time(
         &mut self,
-        mut state: PlayerState,
+        state: PlayerState,
         recv_ms: u64,
         server_time_ms: u64,
     ) {
+        self.push_snapshot_at_tick(state, recv_ms, server_time_ms, None);
+    }
+
+    pub(crate) fn push_snapshot_at_tick(
+        &mut self,
+        mut state: PlayerState,
+        recv_ms: u64,
+        server_time_ms: u64,
+        server_tick: Option<u32>,
+    ) {
+        // A compact snapshot uses the server tick as its sequence. Zero is
+        // a real publication after wrap, even though unticked samples use
+        // sequence zero to mean that no local sequence was supplied.
+        if let (Some(tick), Some(last)) = (server_tick, self.last_snapshot_tick)
+            && (tick.wrapping_sub(last) as i32) <= 0
+        {
+            return;
+        }
         if self.last_seq != 0
             && state.seq != 0
             && (state.seq.wrapping_sub(self.last_seq) as i32) <= 0
@@ -170,6 +213,7 @@ impl RemotePlayer {
             state.ped_model = self.ped_model;
         }
         self.last_recv_ms = recv_ms;
+        self.last_snapshot_tick = server_tick;
         self.last_server_time_ms = self.last_server_time_ms.max(server_time_ms);
 
         // Keep server timeline monotonic; if two packets arrive in the same local ms burst,
@@ -203,6 +247,7 @@ impl RemotePlayer {
                 recv_ms: ts_recv.saturating_sub(interval).max(prev.recv_ms),
                 server_time_ms: ts_server - interval,
                 state: prev.state.clone(),
+                stride: None,
             })
         });
         if let Some(hold) = hold {
@@ -219,7 +264,9 @@ impl RemotePlayer {
             recv_ms: ts_recv,
             server_time_ms: ts_server,
             state,
+            stride: None,
         });
+        self.bridge_stride();
     }
 
     /// Samples an interpolated (or short-window extrapolated) state at local `now_ms`.
@@ -239,6 +286,215 @@ impl RemotePlayer {
         self.sample_on_timeline(render_server_time_ms, |s| s.server_time_ms)
     }
 
+    // When the sender goes quiet the relay stops projecting after 120 ms.
+    // The following live sample can already be in the playout buffer. Use
+    // it only when two measured strides or a confirmed delayed stop explain
+    // the whole displacement.
+    // Do not edit the received history or extend the extrapolation horizon.
+    fn bridge_stride(&mut self) {
+        let moving = |s: &PlayerState| s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] >= 0.25;
+        let newest = self.snapshots.len() - 1;
+        let braking = !moving(&self.snapshots[newest].state);
+        let right = if braking {
+            // A held relay position can be followed by a jump to the real
+            // stop. Require two equal samples on either side of that jump.
+            let stationary_pair = |end: usize| {
+                let a = &self.snapshots[end - 1].state;
+                let b = &self.snapshots[end].state;
+                vel_sq(a.vel) < 0.05 * 0.05
+                    && vel_sq(b.vel) < 0.05 * 0.05
+                    && dist_sq(a.pos, b.pos) < 1e-6
+            };
+            if newest < 4
+                || self.snapshots[newest]
+                    .server_time_ms
+                    .saturating_sub(self.snapshots[newest - 1].server_time_ms)
+                    < STOP_CONFIRM_MS
+                || !stationary_pair(newest)
+                || dist_sq(
+                    self.snapshots[newest - 1].state.pos,
+                    self.snapshots[newest - 2].state.pos,
+                ) < 1e-6
+                || !stationary_pair(newest - 2)
+            {
+                return;
+            }
+            newest - 1
+        } else {
+            newest
+        };
+        if right < 2 || moving(&self.snapshots[right - 1].state) {
+            return;
+        }
+        let mut left = right - 2;
+        while !moving(&self.snapshots[left].state) {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+        }
+        let first = &self.snapshots[left];
+        let last = &self.snapshots[right];
+        let start = first.server_time_ms;
+        let interval = last.server_time_ms.saturating_sub(start);
+        // At 25 Hz one lost relay tick can leave 240 ms between two
+        // confirmed strides. Bound the interpolation to two relay horizons.
+        let max_gap = 2 * crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS;
+        if !(1..=max_gap).contains(&interval) {
+            return;
+        }
+        let a = &first.state;
+        let b = &last.state;
+        let dt = interval as f32 * 0.001;
+        let dx = b.pos[0] - a.pos[0];
+        let dy = b.pos[1] - a.pos[1];
+        let distance = dx.hypot(dy);
+        if !(0.04..=2.5).contains(&distance) {
+            return;
+        }
+        let mut initial_travel = distance;
+        if braking {
+            // Never front-load a normal restart. Only absorb a forward
+            // discontinuity that would require accelerating above the
+            // original speed, and that fits a monotonic braking curve.
+            let held = &self.snapshots[right - 1];
+            let jump_dt = last.server_time_ms.saturating_sub(held.server_time_ms) as f32 * 0.001;
+            let jump = (b.pos[0] - held.state.pos[0]).hypot(b.pos[1] - held.state.pos[1]);
+            let speed = a.vel[0].hypot(a.vel[1]);
+            initial_travel = speed * dt;
+            if held
+                .server_time_ms
+                .saturating_sub(self.snapshots[left + 1].server_time_ms)
+                < STOP_CONFIRM_MS
+                || jump <= speed * jump_dt + 0.02
+                || !(0.5 * initial_travel..=initial_travel).contains(&distance)
+                || dx * a.vel[0] + dy * a.vel[1] < 0.92 * distance * speed
+                || self
+                    .snapshots
+                    .range(left + 1..right)
+                    .any(|s| dist_sq(s.state.pos, held.state.pos) > 1e-6)
+            {
+                return;
+            }
+        } else {
+            for state in [a, b] {
+                // The older velocity can be tangent to the start of the bend.
+                // Test speed and alignment separately so a real pause or reversal
+                // cannot be hidden by the allowance for turning.
+                let speed = state.vel[0].hypot(state.vel[1]);
+                if (speed * dt - distance).abs() > 0.12 * distance + 0.01
+                    || dx * state.vel[0] + dy * state.vel[1] < 0.92 * distance * speed
+                {
+                    return;
+                }
+            }
+        }
+        // The relay projects a moving anchor up to one horizon ahead.
+        // A newer zero-velocity step is sent unprojected and may therefore
+        // trail that anchor. Only bridge it with a confirmed end pose and
+        // within the distance the relay itself could have added.
+        let overlap = a.vel[0].hypot(a.vel[1])
+            * (crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS as f32 * 0.001);
+        let mut previous_along = -overlap * distance;
+        for sample in self.snapshots.range(left..=newest) {
+            let state = &sample.state;
+            if state.seat_idx >= 0
+                || state.veh_net_id.is_valid()
+                || state.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                || state.ped_model != a.ped_model
+                || (state.pos[2] - a.pos[2]).abs() > 1.0
+            {
+                return;
+            }
+            // A stop or teleport away from the segment must not turn into a shortcut.
+            let x = state.pos[0] - a.pos[0];
+            let y = state.pos[1] - a.pos[1];
+            let along = x * dx + y * dy;
+            if along < previous_along - 0.02 * distance
+                || along > (distance + 0.02) * distance
+                || (x * dy - y * dx).abs() > 0.12 * distance
+                || state.vel[0] * dx + state.vel[1] * dy < -0.05 * distance
+            {
+                return;
+            }
+            if sample.server_time_ms != start {
+                previous_along = along;
+            }
+        }
+        // Save the visual samples once. The left anchor may leave the ring
+        // before these frames are played, which must not undo the repair.
+        let (p0, p1, v0, v1) = (a.pos, b.pos, a.vel, b.vel);
+        for sample in self.snapshots.range_mut(left + 1..right) {
+            let t = sample.server_time_ms.saturating_sub(start) as f32 / interval as f32;
+            // Quadratic ease out from the measured speed. Equal distances
+            // reduce to linear interpolation for uninterrupted strides.
+            let fraction = t + (initial_travel / distance - 1.0) * t * (1.0 - t);
+            sample.stride = Some(Stride {
+                pos: [
+                    p0[0] + fraction * (p1[0] - p0[0]),
+                    p0[1] + fraction * (p1[1] - p0[1]),
+                ],
+                vel: [v0[0] + t * (v1[0] - v0[0]), v0[1] + t * (v1[1] - v0[1])],
+            });
+        }
+    }
+
+    // A server can project a moving pose past the point at which the
+    // sender stopped. Only brake early when the buffer already contains
+    // two matching resting positions, not just a missing velocity read.
+    fn cap_at_stop(&self, left: usize, rendered: &mut InterpolatedState) {
+        let start = &self.snapshots[left];
+        let [vx, vy, _] = start.state.vel;
+        let speed_sq = vx * vx + vy * vy;
+        if speed_sq < 0.25 || start.stride.is_some() {
+            return;
+        }
+        let latest = &self.snapshots[self.snapshots.len() - 1];
+        let resting = |s: &PlayerState| s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] < 0.05 * 0.05;
+        if !resting(&latest.state) {
+            return;
+        }
+        let horizon = crate::net_timeline::MAX_RELAY_EXTRAPOLATION_MS;
+        let dx = rendered.pos[0] - latest.state.pos[0];
+        let dy = rendered.pos[1] - latest.state.pos[1];
+        if dx * vx + dy * vy <= 0.0
+            || dx * dx + dy * dy > speed_sq * (horizon as f32 * 0.001).powi(2)
+            || (dx * vy - dy * vx).powi(2) > 0.10 * 0.10 * speed_sq
+        {
+            return;
+        }
+        let mut stop_ms = None;
+        for next in self.snapshots.range(left..) {
+            let pose = &next.state;
+            if next.stride.is_some()
+                || pose.seat_idx >= 0
+                || pose.veh_net_id.is_valid()
+                || pose.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                || pose.ped_model != start.state.ped_model
+                || (pose.pos[2] - start.state.pos[2]).abs() > 0.5
+            {
+                return;
+            }
+            if resting(pose) {
+                if (pose.pos[0] - latest.state.pos[0]).hypot(pose.pos[1] - latest.state.pos[1])
+                    >= 0.02
+                {
+                    return;
+                }
+                stop_ms.get_or_insert(next.server_time_ms);
+            } else if stop_ms.is_some() || vx * pose.vel[0] + vy * pose.vel[1] <= 0.0 {
+                return;
+            }
+        }
+        if let Some(at) = stop_ms
+            && at.saturating_sub(start.server_time_ms) <= horizon + self.snapshot_interval_ms
+            && latest.server_time_ms.saturating_sub(at) >= STOP_CONFIRM_MS
+        {
+            rendered.pos[..2].copy_from_slice(&latest.state.pos[..2]);
+            rendered.vel[..2].fill(0.0);
+        }
+    }
+
     fn sample_on_timeline<F: Fn(&TimedSnapshot) -> u64>(
         &self,
         target_ms: u64,
@@ -252,7 +508,7 @@ impl RemotePlayer {
         // Before oldest buffered sample: clamp to oldest.
         let oldest = self.snapshots.front()?;
         if target_ms <= ts_of(oldest) {
-            return Some(InterpolatedState::from(&oldest.state));
+            return Some(InterpolatedState::from(oldest.for_render().as_ref()));
         }
 
         // Ahead of newest buffered sample: bounded linear velocity dead-reckoning.
@@ -273,7 +529,9 @@ impl RemotePlayer {
                 } else {
                     ((target_ms - a_ts) as f32 / span as f32).clamp(0.0, 1.0)
                 };
-                return Some(interpolate(&a.state, &b.state, alpha));
+                let mut pose = interpolate(&a.for_render(), &b.for_render(), alpha);
+                self.cap_at_stop(i, &mut pose);
+                return Some(pose);
             }
         }
 
@@ -282,6 +540,14 @@ impl RemotePlayer {
 }
 
 fn interpolate(a: &PlayerState, b: &PlayerState, t: f32) -> InterpolatedState {
+    // Entering, switching and leaving a seat change the frame of reference.
+    // Never combine tomorrow's seat with a point halfway through the door.
+    if a.veh_net_id != b.veh_net_id
+        || a.seat_idx != b.seat_idx
+        || (a.flags ^ b.flags) & player_flags::IN_VEHICLE != 0
+    {
+        return InterpolatedState::from(if t < 1.0 { a } else { b });
+    }
     let dx = b.pos[0] - a.pos[0];
     let dy = b.pos[1] - a.pos[1];
     let dz = b.pos[2] - a.pos[2];
@@ -338,6 +604,11 @@ fn extrapolate(s: &PlayerState, snap_ms: u64, target_ms: u64) -> InterpolatedSta
                 s.veh_pos[2] + s.vel[2] * dt,
             ];
         }
+    }
+    // The engine also consumes velocity to drive animation and physics.
+    // A held pose must not continue running away between script ticks.
+    if dt_ms == MAX_EXTRAPOLATION_MS {
+        out.vel = [0.0; 3];
     }
     out
 }

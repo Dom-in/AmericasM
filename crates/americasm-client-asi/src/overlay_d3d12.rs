@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_hook::{EntryDetour, HookRegs};
 use americasm_nui::{
-    FallbackRenderMode, NotificationSeverity, ProtonFallbackBridge, detect_host_runtime_env,
+    FallbackRenderMode, ProtonFallbackBridge, detect_host_runtime_env,
 };
 
 use crate::discovery::{ResolvedWorld3dSync, is_readable_range};
@@ -368,6 +368,38 @@ struct SharedOverlayState {
     proton_bridge: ProtonFallbackBridge,
 }
 
+// Producers never wait for the renderer. Only the consumer locks both
+// mutexes, always taking the overlay first. Keep the same bounds as the HUD.
+struct PendingMessages {
+    chat: std::collections::VecDeque<String>,
+    toasts: std::collections::VecDeque<String>,
+}
+
+static PENDING_MESSAGES: Mutex<PendingMessages> = Mutex::new(PendingMessages {
+    chat: std::collections::VecDeque::new(),
+    toasts: std::collections::VecDeque::new(),
+});
+
+fn pending_messages() -> std::sync::MutexGuard<'static, PendingMessages> {
+    PENDING_MESSAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl SharedOverlayState {
+    fn drain_messages(&mut self) {
+        let mut pending = pending_messages();
+        // Both platforms already draw these in the native HUD. Feeding them
+        // into the Proton command list too would render another copy.
+        for line in pending.chat.drain(..) {
+            self.ui.push_chat_line(line);
+        }
+        for text in pending.toasts.drain(..) {
+            self.ui.push_toast(text);
+        }
+    }
+}
+
 static OVERLAY_STATE: OnceLock<Mutex<SharedOverlayState>> = OnceLock::new();
 
 fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
@@ -398,23 +430,29 @@ fn now_unix_ms() -> u64 {
 /// render automatically through the native DX12 overlay.
 pub fn sync_proton_fallback_webview2(webview2_available: bool) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
-        let host_env = detect_host_runtime_env();
-        let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
-        if st.proton_bridge.mode() != desired {
-            st.proton_bridge = ProtonFallbackBridge::new(host_env, webview2_available);
-            if st.proton_bridge.is_proton_dx12_fallback() {
-                st.proton_bridge.set_banner(
-                    "proton_mode",
-                    "Proton Native DX12 NUI Fallback",
-                    "WebView2 absent — rendering NUI overlays via DX12",
-                    0x2F80_EDFF,
-                );
-            }
-            crate::diag_log::log(
-                "nui_proton_fallback",
-                &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+        update_webview_mode(&mut st.proton_bridge, webview2_available);
+    }
+}
+
+fn update_webview_mode(bridge: &mut ProtonFallbackBridge, webview2_available: bool) {
+    // The host is fixed at overlay creation. Re-probing ntdll here would
+    // enter the Windows loader on the script thread with the overlay locked.
+    let host_env = bridge.host_env();
+    let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
+    if bridge.mode() != desired {
+        *bridge = ProtonFallbackBridge::new(host_env, webview2_available);
+        if bridge.is_proton_dx12_fallback() {
+            bridge.set_banner(
+                "proton_mode",
+                "Proton Native DX12 NUI Fallback",
+                "WebView2 absent — rendering NUI overlays via DX12",
+                0x2F80_EDFF,
             );
         }
+        crate::diag_log::log(
+            "nui_proton_fallback",
+            &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+        );
     }
 }
 
@@ -432,6 +470,7 @@ pub fn proton_fallback_mode() -> FallbackRenderMode {
 /// is active.
 pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.drain_messages();
         if st.proton_bridge.is_proton_dx12_fallback()
             && snapshot.proton_fallback_commands.is_empty()
         {
@@ -446,6 +485,7 @@ pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
 /// (used by Quick-Play Hub / `AMERICASM_SERVER` auto-connect and programmatic connects).
 pub fn notify_begin_loading(endpoint: &str, server_name: &str) {
     if let Ok(mut st) = overlay_state_lock().lock() {
+        st.drain_messages();
         st.ui.begin_loading(endpoint, server_name);
         sync_overlay_ui_flags(&st.ui);
     }
@@ -503,6 +543,7 @@ pub fn notify_entered_world() {
 pub fn notify_disconnected(reason: Option<String>) {
     crate::process_audio::set_muted(true);
     if let Ok(mut st) = overlay_state_lock().lock() {
+        st.drain_messages();
         st.ui.return_to_browser(reason);
         sync_overlay_ui_flags(&st.ui);
     }
@@ -512,6 +553,7 @@ pub fn notify_disconnected(reason: Option<String>) {
 pub fn notify_unexpected_disconnect(endpoint: String, server_name: String, reason: String) {
     crate::process_audio::set_muted(true);
     if let Ok(mut st) = overlay_state_lock().lock() {
+        st.drain_messages();
         st.ui.show_disconnect_card(endpoint, server_name, reason);
         sync_overlay_ui_flags(&st.ui);
     }
@@ -533,15 +575,12 @@ pub fn push_console_log(line: String) {
 
 /// Appends a chat line received from the server into the standalone overlay chat box.
 pub fn push_incoming_chat(line: String) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
-        if st.proton_bridge.is_proton_dx12_fallback() {
-            let (sender, msg) = line
-                .split_once(':')
-                .map_or(("Server", line.as_str()), |(s, m)| (s.trim(), m.trim()));
-            st.proton_bridge
-                .push_chat(sender, "global", msg, now_unix_ms());
+    if !line.is_empty() {
+        let mut queue = pending_messages();
+        if queue.chat.len() >= crate::overlay_ui::MAX_CHAT_HISTORY {
+            queue.chat.pop_front();
         }
-        st.ui.push_chat_line(line);
+        queue.chat.push_back(line);
     }
 }
 
@@ -594,17 +633,12 @@ pub fn set_creator_character_rules(
 
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
-        if st.proton_bridge.is_proton_dx12_fallback() {
-            st.proton_bridge.push_toast(
-                NotificationSeverity::Info,
-                "Notification",
-                &text,
-                now_unix_ms(),
-                5_000,
-            );
+    if !text.trim().is_empty() {
+        let mut queue = pending_messages();
+        if queue.toasts.len() >= crate::overlay_ui::MAX_TOASTS {
+            queue.toasts.pop_front();
         }
-        st.ui.push_toast(text);
+        queue.toasts.push_back(text);
     }
 }
 
@@ -1346,6 +1380,7 @@ mod d3d12_backend {
                 let Ok(mut st) = overlay_state_lock().try_lock() else {
                     return;
                 };
+                st.drain_messages();
                 st.ui.poll_directory_results();
                 let mut hud = st.hud.clone();
                 hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2683,6 +2718,52 @@ mod nui_emergency_release_tests {
         set_nui_focus_state,
     };
     use crate::overlay_ui::OverlayCommand;
+
+    #[test]
+    fn repeated_frame_updates_keep_the_selected_host_when_webview_changes() {
+        use americasm_nui::{FallbackRenderMode, HostRuntimeEnv, ProtonFallbackBridge};
+        // An environment re-probe here would choose the process hosting
+        // the tests instead of the host selected at overlay initialisation.
+        let other = match super::detect_host_runtime_env() {
+            HostRuntimeEnv::NativeWindows => HostRuntimeEnv::ProtonSteamDeck,
+            _ => HostRuntimeEnv::NativeWindows,
+        };
+        let mut bridge = ProtonFallbackBridge::new(other, false);
+        super::update_webview_mode(&mut bridge, true);
+        assert_eq!(bridge.mode(), FallbackRenderMode::WebView2DirectComposition);
+        assert_eq!(bridge.host_env(), other);
+        super::update_webview_mode(&mut bridge, false);
+        assert_eq!(bridge.host_env(), other);
+        assert_eq!(
+            bridge.mode(),
+            americasm_nui::select_fallback_render_mode(other, false)
+        );
+    }
+
+    #[test]
+    fn chat_and_toast_survive_a_busy_present_thread_once() {
+        let held = overlay_state_lock().lock().expect("overlay lock");
+        super::push_incoming_chat("test chat during rasterization".into());
+        super::push_toast("test toast during rasterization".into());
+        drop(held);
+        for _ in 0..2 {
+            super::update_hud_snapshot(Default::default());
+        }
+        let mut st = overlay_state_lock().lock().expect("overlay lock");
+        let before = (st.ui.chat_history.len(), st.ui.toasts.len());
+        st.ui
+            .chat_history
+            .retain(|line| line != "test chat during rasterization");
+        st.ui
+            .toasts
+            .retain(|(line, _)| line != "test toast during rasterization");
+        let delivered = (
+            before.0 - st.ui.chat_history.len(),
+            before.1 - st.ui.toasts.len(),
+        );
+        drop(st);
+        assert_eq!(delivered, (1, 1));
+    }
 
     #[test]
     fn nui_05_shift_esc_survives_overlay_lock_contention() {

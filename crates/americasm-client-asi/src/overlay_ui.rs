@@ -91,12 +91,15 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
+mod chat;
+
 /// Maximum characters stored in Chat input.
 pub const MAX_CHAT_INPUT_LEN: usize = 180;
 /// Maximum characters stored in F8 console command input.
 pub const MAX_CONSOLE_INPUT_LEN: usize = 200;
 /// Maximum chat lines kept in the in-world HUD scrollback.
-const MAX_CHAT_HISTORY: usize = 12;
+pub(crate) const MAX_CHAT_HISTORY: usize = 12;
+pub(crate) const MAX_TOASTS: usize = 5;
 /// Maximum log lines retained in the F8 drop-down console.
 const MAX_CONSOLE_LOGS: usize = 256;
 /// Maximum command history entries retained in the F8 drop-down console.
@@ -1758,11 +1761,7 @@ impl OverlayCanvas {
         let phys_clip_right = self
             .to_phys(x.saturating_add(max_w))
             .min(self.phys_width as i32);
-        let phys_px = if (self.dpi_scale - 1.0).abs() < 0.001 {
-            px_size
-        } else {
-            ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
-        };
+        let phys_px = self.physical_font_size(px_size);
         let mut cache = glyph_cache_for_run();
         let mut cx = phys_x;
         for ch in text.chars() {
@@ -1775,6 +1774,14 @@ impl OverlayCanvas {
                 self.blit_glyph_alpha(cx, phys_y, avail_w, &glyph, color);
             }
             cx = cx.saturating_add(glyph.advance.max(1));
+        }
+    }
+
+    fn physical_font_size(&self, px_size: u16) -> u16 {
+        if (self.dpi_scale - 1.0).abs() < 0.001 {
+            px_size
+        } else {
+            ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
         }
     }
 
@@ -1902,6 +1909,7 @@ pub struct StandaloneOverlayUi {
     pub chat_input: String,
     pub chat_select_all: bool,
     pub chat_history: Vec<String>,
+    chat_layout: chat::ChatLayout,
     pub console_open: bool,
     pub console_input: String,
     pub console_select_all: bool,
@@ -1994,6 +2002,7 @@ impl StandaloneOverlayUi {
             chat_input: String::new(),
             chat_select_all: false,
             chat_history: Vec::new(),
+            chat_layout: chat::ChatLayout::default(),
             console_open: false,
             console_input: String::new(),
             console_select_all: false,
@@ -2148,7 +2157,7 @@ impl StandaloneOverlayUi {
         if text.trim().is_empty() {
             return;
         }
-        if self.toasts.len() >= 5 {
+        if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
         self.toasts.push((text, Instant::now()));
@@ -2598,6 +2607,10 @@ impl StandaloneOverlayUi {
     /// and the chat, scoreboard and Creator panels.
     pub fn clear_session_panels(&mut self) {
         self.chat_history.clear();
+        self.chat_layout = chat::ChatLayout::default();
+        self.chat_select_all = false;
+        self.toasts.clear();
+        self.help_text = None;
         self.chat_input.clear();
         self.chat_open = false;
         self.scoreboard_open = false;
@@ -2613,6 +2626,7 @@ impl StandaloneOverlayUi {
             self.chat_history.remove(0);
         }
         self.chat_history.push(text);
+        self.chat_layout.invalidate();
     }
 
     pub fn visible_servers(&self) -> Vec<ServerListing> {
@@ -2830,9 +2844,7 @@ impl StandaloneOverlayUi {
     pub fn show_disconnect_card(&mut self, endpoint: String, server_name: String, reason: String) {
         self.screen = OverlayScreen::StartupBrowser;
         self.loading_started_at = None;
-        self.chat_open = false;
-        self.scoreboard_open = false;
-        self.creator_open = false;
+        self.clear_session_panels();
         self.status_banner = Some(reason.clone());
         let ep = if endpoint.trim().is_empty() {
             self.loading_endpoint.clone()
@@ -2865,6 +2877,15 @@ impl StandaloneOverlayUi {
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
     pub fn on_mouse_wheel(&mut self, delta: i32) {
+        if self.screen == OverlayScreen::InWorld && self.chat_open && !self.console_open {
+            let scroll = &mut self.chat_layout.scroll;
+            if delta > 0 {
+                *scroll = scroll.saturating_add(2);
+            } else if delta < 0 {
+                *scroll = scroll.saturating_sub(2);
+            }
+            return;
+        }
         if !self.console_open
             && self.screen == OverlayScreen::InWorld
             && self.creator_open
@@ -3676,13 +3697,7 @@ impl StandaloneOverlayUi {
                 self.creator_name.push(ch);
             }
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
-            if self.chat_select_all {
-                self.chat_input.clear();
-                self.chat_select_all = false;
-            }
-            if self.chat_input.len() < MAX_CHAT_INPUT_LEN {
-                self.chat_input.push(ch);
-            }
+            self.append_chat_text(std::iter::once(ch));
         }
     }
 
@@ -3750,16 +3765,7 @@ impl StandaloneOverlayUi {
                 self.creator_name.push(ch);
             }
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
-            if self.chat_select_all {
-                self.chat_input.clear();
-                self.chat_select_all = false;
-            }
-            for ch in sanitized.chars() {
-                if self.chat_input.len() >= MAX_CHAT_INPUT_LEN {
-                    break;
-                }
-                self.chat_input.push(ch);
-            }
+            self.append_chat_text(sanitized.chars());
         }
     }
 
@@ -3852,6 +3858,7 @@ impl StandaloneOverlayUi {
             let msg = self.chat_input.trim().to_owned();
             self.chat_input.clear();
             self.chat_open = false;
+            self.chat_layout.scroll = 0;
             self.chat_select_all = false;
             if !msg.is_empty() {
                 return Some(OverlayCommand::SendChat(msg));
@@ -3874,6 +3881,7 @@ impl StandaloneOverlayUi {
             }
             OverlayScreen::InWorld if self.chat_open => {
                 self.chat_open = false;
+                self.chat_layout.scroll = 0;
                 self.chat_input.clear();
                 self.chat_select_all = false;
                 None
@@ -4108,10 +4116,8 @@ impl StandaloneOverlayUi {
                     h.str(&self.chat_input);
                     h.bool(self.chat_select_all);
                 }
-                h.usize(self.chat_history.len());
-                if let Some(last) = self.chat_history.last() {
-                    h.str(last);
-                }
+                h.u64(self.chat_layout.revision);
+                h.usize(self.chat_layout.scroll);
                 h.bool(self.creator_open);
                 if self.creator_open {
                     h.str(&self.creator_name);
@@ -5858,7 +5864,7 @@ impl StandaloneOverlayUi {
                 )),
                 (secs >= 12).then(|| {
                     (
-                        "The first join to a server can take up to a minute here.".to_owned(),
+                        "The first start can take a few minutes while graphics load.".to_owned(),
                         COL_TEXT_MUTED,
                     )
                 }),
@@ -6559,45 +6565,12 @@ impl StandaloneOverlayUi {
 
         // 3. Top-Left Chat (`T`) history + input box. The history waits while the pause menu is
         //    open (it covers the menu's title); an open chat box still shows.
-        if (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open {
-            let cx = 20;
-            let cy = 20;
-            let cw = 440;
-            let lines_h = (self.chat_history.len().min(6) as i32) * 20;
-            let ch = lines_h + if self.chat_open { 44 } else { 14 };
-            canvas.fill_rect(cx, cy, cw, ch, COL_BG_SURFACE);
-            canvas.stroke_rect(cx, cy, cw, ch, 1, COL_BORDER);
-            let start = self.chat_history.len().saturating_sub(6);
-            for (i, line) in self.chat_history[start..].iter().enumerate() {
-                canvas.draw_text_clipped(
-                    cx + 10,
-                    cy + 6 + (i as i32) * 20,
-                    cw - 20,
-                    line,
-                    OverlayFont::SegoeUi,
-                    15,
-                    400,
-                    COL_TEXT_PRIMARY,
-                );
-            }
-            if self.chat_open {
-                let iy = cy + lines_h + 8;
-                canvas.fill_rect(cx + 8, iy, cw - 16, 28, COL_BG_ROW_ALT);
-                canvas.stroke_rect(cx + 8, iy, cw - 16, 28, 1, COL_ACCENT_BLUE);
-                let prompt = format!("> {}_", self.chat_input);
-                let (_, pth) = OverlayCanvas::measure_text(&prompt, OverlayFont::SegoeUi, 15, 400);
-                canvas.draw_text_clipped(
-                    cx + 14,
-                    iy + (28 - pth) / 2,
-                    cw - 28,
-                    &prompt,
-                    OverlayFont::SegoeUi,
-                    15,
-                    400,
-                    COL_TEXT_PRIMARY,
-                );
-            }
-        }
+        let help_bottom = self.render_help(canvas);
+        let chat_bottom = if (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open {
+            self.render_chat(canvas, if w < 1400 { help_bottom } else { 20 })
+        } else {
+            0
+        };
 
         // 4. Center Scoreboard (`Z` held).
         if self.scoreboard_open {
@@ -6652,52 +6625,7 @@ impl StandaloneOverlayUi {
         }
         // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
         let now = Instant::now();
-        self.toasts
-            .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
-        let shown = if paused { 0 } else { 4 };
-        for (idx, (msg, _)) in self.toasts.iter().rev().take(shown).enumerate() {
-            let tw = 420;
-            let th = 30;
-            let tx = 20;
-            let ty = h - 88 - (idx as i32) * (th + 6);
-            canvas.fill_rect(tx, ty, tw, th, COL_BG_SURFACE);
-            canvas.fill_rect(tx, ty, 3, th, COL_ACCENT_BLUE);
-            canvas.stroke_rect(tx, ty, tw, th, 1, COL_BORDER);
-            canvas.draw_text_clipped(
-                tx + 12,
-                ty + 7,
-                tw - 20,
-                msg,
-                OverlayFont::SegoeUi,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-        }
-
-        // 6. Client Lua Help Prompt (`ShowHelpText`) top-center.
-        if let Some((ref help, created)) = self.help_text {
-            if now.saturating_duration_since(created) < HELP_TEXT_LIFETIME {
-                let hw = 460;
-                let hh = 32;
-                let hx = (w - hw) / 2;
-                let hy = 20;
-                canvas.fill_rect(hx, hy, hw, hh, COL_BG_SURFACE);
-                canvas.stroke_rect(hx, hy, hw, hh, 1, COL_ACCENT_BLUE);
-                canvas.draw_text_clipped(
-                    hx + 14,
-                    hy + 8,
-                    hw - 28,
-                    help,
-                    OverlayFont::SegoeUi,
-                    14,
-                    600,
-                    COL_TEXT_PRIMARY,
-                );
-            } else {
-                self.help_text = None;
-            }
-        }
+        self.render_toasts(canvas, paused, chat_bottom);
 
         // 6b. Flat Industrial combat hitmarker flash (`180 ms`, crisp 2px crosshair ticks).
         if let Some((lethal, created)) = self.hitmarker {
@@ -9371,6 +9299,9 @@ pub fn parse_gadget_arg(arg: &str) -> Option<u32> {
         name => americasm_proto::game_weapons::handheld_item_named(name),
     }
 }
+
+#[cfg(test)]
+mod chat_render_tests;
 
 #[cfg(test)]
 mod gadget_command_tests {

@@ -111,6 +111,20 @@ impl RemoteSpeakerDecoder {
             last_radio_freq: 0,
         }
     }
+
+    fn retain_route(&mut self, radio: bool) -> bool {
+        self.jitter.retain_route(radio);
+        if let Some(first) = self.jitter.peek_front() {
+            if (self.last_radio_freq != 0) != radio {
+                self.last_codec_id = first.codec_id;
+                self.last_range = first.range;
+                self.last_radio_freq = first.radio_freq;
+            }
+            return true;
+        }
+        // An uninterrupted proximity stream may be between packets on retune.
+        !radio && self.last_radio_freq == 0
+    }
 }
 
 /// End-to-end live voice engine: WASAPI capture/playback + 48 kHz Opus (FEC/PLC) + 3D spatial mix.
@@ -215,6 +229,19 @@ impl LiveAudioEngine {
     }
 
     pub fn set_radio_freq(&mut self, radio_freq: u32) {
+        if self.radio_freq == radio_freq {
+            return;
+        }
+        // Every queued radio frame belongs to the previous tuning. Drop
+        // those frames now, even if the listener retunes back before playout.
+        self.speakers.retain(|&pid, st| {
+            let keep = st.retain_route(false);
+            if !keep {
+                self.spatial_mixer.remove_player(pid);
+            }
+            keep
+        });
+        self.radio_dsp.reset();
         if self.radio_freq == 0 && radio_freq != 0 {
             self.radio_dsp.trigger_squelch_open();
         } else if self.radio_freq != 0 && radio_freq == 0 {
@@ -362,6 +389,10 @@ impl LiveAudioEngine {
                 continue;
             }
             self.rx_frames = self.rx_frames.saturating_add(1);
+            // Late radio frames must never fall through to proximity mixing.
+            if frame.radio_freq != 0 && frame.radio_freq != self.radio_freq {
+                continue;
+            }
             if !self.speakers.contains_key(&frame.speaker_id)
                 && self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
             {
@@ -601,6 +632,23 @@ impl LiveAudioEngine {
         }
     }
 
+    /// Discard audio owned by the departed peer. A world change keeps the same
+    /// identity and can still carry radio, but never the old proximity stream.
+    pub fn remove_speaker(&mut self, player_id: PlayerId, routing_change: bool) {
+        self.spatial_mixer.remove_player(player_id);
+        if routing_change {
+            if let Some(st) = self.speakers.get_mut(&player_id)
+                && st.retain_route(true)
+            {
+                return;
+            }
+        } else {
+            self.muted_speakers.remove(&player_id);
+            self.spatial_mixer.clear_player_override(player_id);
+        }
+        self.speakers.remove(&player_id);
+    }
+
     /// Resets transient speaker buffers and clears rings cleanly on disconnect.
     pub fn reset(&mut self) {
         for &pid in self.speakers.keys() {
@@ -620,6 +668,95 @@ impl LiveAudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_speech(first: u32, radio_freq: u32) -> impl Iterator<Item = VoiceFrame> {
+        (first..first + 3).map(move |seq| VoiceFrame {
+            speaker_id: PlayerId(2),
+            seq,
+            codec_id: CODEC_PCM16,
+            sample_rate: VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        })
+    }
+
+    #[test]
+    fn radio_retune_discards_queued_speech_even_after_tuning_back() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        for channel in [7, 0, 42] {
+            let mut engine = LiveAudioEngine::headless();
+            engine.set_radio_freq(42);
+            engine.ingest_rx_frames(synthetic_speech(1, 42), now);
+            engine.set_radio_freq(7);
+            engine.set_radio_freq(channel);
+            assert!(
+                !engine.step_rx_mix(listener, &HashMap::new(), now),
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn radio_retune_late_radio_is_never_proximity() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let near = HashMap::from([(PlayerId(2), [1., 0., 0.])]);
+        let far = HashMap::from([(PlayerId(2), [1000., 0., 0.])]);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        engine.set_radio_freq(7);
+        engine.ingest_rx_frames(synthetic_speech(1, 42), now);
+        assert!(!engine.step_rx_mix(listener, &near, now));
+        engine.ingest_rx_frames(synthetic_speech(4, 7), now);
+        assert!(engine.step_rx_mix(listener, &far, now));
+        engine.set_radio_freq(7);
+        assert!(engine.step_rx_mix(listener, &far, now));
+    }
+
+    #[test]
+    fn radio_retune_preserves_proximity_from_a_mixed_queue() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        for distance in [1., 1000.] {
+            let positions = HashMap::from([(PlayerId(2), [distance, 0., 0.])]);
+            let mut engine = LiveAudioEngine::headless();
+            engine.set_radio_freq(42);
+            engine.ingest_rx_frames(synthetic_speech(1, 42).chain(synthetic_speech(4, 0)), now);
+            engine.set_radio_freq(7);
+            assert_eq!(
+                engine.step_rx_mix(listener, &positions, now),
+                distance == 1.
+            );
+            assert_eq!(
+                engine.speakers[&PlayerId(2)]
+                    .jitter
+                    .peek_front()
+                    .unwrap()
+                    .seq,
+                5
+            );
+            assert_eq!(engine.status().rx_frames, 6);
+        }
+    }
+
+    #[test]
+    fn peer_departure_preserves_primed_radio_and_received_frame_count() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.; 3], 0.);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(42);
+        let pid = PlayerId(2);
+        engine.ingest_rx_frames(synthetic_speech(1, 42), now);
+        assert!(engine.step_rx_mix(listener, &HashMap::new(), now));
+        engine.remove_speaker(pid, true);
+        assert_eq!(engine.status().rx_frames, 3);
+        assert!(engine.step_rx_mix(listener, &HashMap::new(), now));
+        engine.remove_speaker(pid, false);
+        assert!(!engine.step_rx_mix(listener, &HashMap::new(), now));
+    }
 
     #[test]
     fn speaker_map_bounded_to_max_concurrent_speakers() {

@@ -63,6 +63,15 @@ impl PlayerAccount {
         }
     }
 
+    pub fn is_default(&self) -> bool {
+        self.cash == DEFAULT_STARTING_CASH
+            && self.bank == DEFAULT_STARTING_BANK
+            && self.custom_accounts.is_empty()
+            && self.items.is_empty()
+            && self.weapons.is_empty()
+            && (self.max_weight - DEFAULT_MAX_INVENTORY_WEIGHT).abs() <= f32::EPSILON
+    }
+
     pub fn current_weight(&self) -> f32 {
         self.items
             .values()
@@ -666,6 +675,11 @@ impl EconomyStore {
 
     pub fn get(&self, cta_id: &str) -> Option<&PlayerAccount> {
         self.accounts.get(&normalize_id(cta_id))
+    }
+
+    /// Evicts `cta_id` from the in-memory account map without writing to disk.
+    pub fn remove_in_memory(&mut self, cta_id: &str) -> bool {
+        self.accounts.remove(&normalize_id(cta_id)).is_some()
     }
 
     /// Ensures an account exists for `cta_id` with default starting cash & bank balances.

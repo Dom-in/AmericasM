@@ -74,6 +74,30 @@ impl JitterBuffer {
         }
     }
 
+    /// Keep an uninterrupted stream primed. Mixed queues restart at the
+    /// first remaining frame so we never conceal a gap from the old route.
+    pub(crate) fn retain_route(&mut self, radio: bool) {
+        if self
+            .slots
+            .iter()
+            .chain(&self.restart_cand)
+            .flatten()
+            .all(|f| (f.radio_freq != 0) == radio)
+        {
+            return;
+        }
+        let mut old = std::mem::replace(self, Self::new(self.target_frames));
+        old.slots.rotate_left(old.head);
+        for frame in old
+            .slots
+            .into_iter()
+            .flatten()
+            .filter(|f| (f.radio_freq != 0) == radio)
+        {
+            self.insert_in_window(frame);
+        }
+    }
+
     pub fn buffered_frames(&self) -> usize {
         self.len
     }

@@ -44,6 +44,7 @@ use americasm_proto::{
 };
 // Combat sync: shots relayed to nearby players, clients' own health reports.
 use americasm_proto::WeaponFireEvent;
+use americasm_proto::sync::character_display_name as chat_character_name;
 use americasm_proto::combat_sync::{
     EVENT_REMOTE_SHOT, EVENT_VITALS, REMOTE_SHOT_RELAY_RANGE_M, RemoteShot, Vitals,
 };
@@ -83,9 +84,9 @@ use crate::db::{
 };
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{
-    EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SERVER_PEDS_PER_ZONE,
-    ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed, VEHICLE_FLAG_AMBIENT_PROMOTE,
-    VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
+    EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SEAT_INTERACT_DIST_M,
+    MAX_SERVER_PEDS_PER_ZONE, ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed,
+    VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 use crate::interest::{
     CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
@@ -129,8 +130,54 @@ const STEP_PHASES: [&str; 6] = [
     "heartbeat_telemetry",
 ];
 
+/// Deadline diagnostics only. Snapshot timestamps stay on the supplied step clock.
+#[derive(Default)]
+struct PublicationTiming {
+    misses: u64,
+    non_tick_overruns: u64,
+    last_start_us: u64,
+    last_late_us: u64,
+    last_preparation_us: u64,
+    last_scripts_us: u64,
+    last_receive_us: u64,
+    missed: bool,
+}
+
+impl PublicationTiming {
+    fn observe(
+        &mut self,
+        step_uptime: Duration,
+        step_late: Duration,
+        interval: Duration,
+        preparation: Duration,
+        receive_us: u64,
+        scripts: Duration,
+    ) {
+        // Anchor to the supplied simulation clock. Only the time spent
+        // inside this step comes from the monotonic wall clock.
+        let late = step_late.saturating_add(preparation);
+        self.last_start_us = duration_us(step_uptime.saturating_add(preparation));
+        self.last_late_us = duration_us(late);
+        self.last_preparation_us = duration_us(preparation);
+        self.last_receive_us = receive_us;
+        self.last_scripts_us = duration_us(scripts);
+        self.missed = late > interval / 2;
+        self.misses = self.misses.saturating_add(u64::from(self.missed));
+    }
+
+    fn observe_non_tick(&mut self, remaining: Duration, elapsed: Duration) {
+        if elapsed > remaining {
+            self.non_tick_overruns = self.non_tick_overruns.saturating_add(1);
+        }
+    }
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
 fn take_lap_us(lap: &mut Instant) -> u64 {
-    let us = lap.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let us = duration_us(lap.elapsed());
     *lap = Instant::now();
     us
 }
@@ -898,19 +945,19 @@ impl ServerEconomyBridge {
     }
 
     fn unregister_player(&self, player_id: PlayerId) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .player_to_cta
-            .remove(&player_id);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cta) = st.player_to_cta.remove(&player_id)
+            && !st.player_to_cta.values().any(|active| active == &cta)
+        {
+            st.store.remove_in_memory(&cta);
+        }
     }
 
     fn mirror_account(&self, account: PlayerAccount) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store
-            .upsert_account_in_memory(account);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.player_to_cta.values().any(|active| active == &account.cta_id) {
+            st.store.upsert_account_in_memory(account);
+        }
     }
 
     fn drain_dirty(&self) -> Vec<(PlayerId, PlayerAccount)> {
@@ -1372,8 +1419,8 @@ const JOIN_DRAIN_PER_TICK: usize = 24;
 /// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
 #[derive(Default)]
 struct CompactVehicleBuffers {
-    /// `(net_id_raw, pos, is_dirty, routing_bucket)`
-    meta: Vec<(u32, [f32; 3], bool, u32)>,
+    /// (net_id_raw, pos, delivery, routing_bucket)
+    meta: Vec<(u32, [f32; 3], VehicleDelivery, u32)>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
@@ -1393,7 +1440,7 @@ impl CompactVehicleBuffers {
         self.near_first_spans.clear();
     }
 
-    fn push_vehicle(&mut self, veh: &VehicleState, dirty: bool, routing_bucket: u32) {
+    fn push_vehicle(&mut self, veh: &VehicleState, delivery: VehicleDelivery, routing_bucket: u32) {
         let ns_start = self.near_steady.len() as u32;
         if append_compact_vehicle_state_wire(veh, true, false, &mut self.near_steady).is_err() {
             self.near_steady.truncate(ns_start as usize);
@@ -1419,10 +1466,110 @@ impl CompactVehicleBuffers {
         let nf_end = self.near_first.len() as u32;
 
         self.meta
-            .push((veh.net_id.raw(), veh.pos, dirty, routing_bucket));
+            .push((veh.net_id.raw(), veh.pos, delivery, routing_bucket));
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VehicleDelivery {
+    Changed,
+    Settling { age: u32, occupied_stop: bool },
+    Idle,
+}
+
+impl VehicleDelivery {
+    fn observe(
+        history: &mut HashMap<NetEntityId, LastVehicleBroadcast>,
+        veh: &VehicleState,
+    ) -> Self {
+        use std::collections::hash_map::Entry;
+        match history.entry(veh.net_id) {
+            Entry::Vacant(slot) => {
+                slot.insert(LastVehicleBroadcast::default()).record(veh);
+                Self::Changed
+            }
+            Entry::Occupied(mut slot) => {
+                let last = slot.get_mut();
+                if last.changed(veh) {
+                    // With occupants the car moves the riders too. A late
+                    // stop pulls them all back, including local passengers.
+                    let speed2 = |v: [f32; 3]| v.iter().map(|n| n * n).sum::<f32>();
+                    last.occupied_stop = !veh.seat_occupants.is_empty()
+                        && speed2(veh.vel) < 0.05 * 0.05
+                        && speed2(last.pose.2) >= 0.5 * 0.5;
+                    last.record(veh);
+                    last.next_repeat_age = 1;
+                    Self::Changed
+                } else if last.next_repeat_age > 0 {
+                    // One observation per broadcast tick. Limit the window
+                    // to two periods of the slowest spatial cadence.
+                    let age = last.next_repeat_age;
+                    last.next_repeat_age =
+                        if age + 1 < 2 * crate::interest::InterestTier::Far.tick_divisor() {
+                            age + 1
+                        } else {
+                            0
+                        };
+                    Self::Settling {
+                        age,
+                        occupied_stop: last.occupied_stop,
+                    }
+                } else {
+                    Self::Idle
+                }
+            }
+        }
+    }
+
+    fn due(self, first: bool, tier: crate::interest::InterestTier, phase: u32) -> bool {
+        first
+            || match self {
+                Self::Changed => phase.is_multiple_of(tier.tick_divisor()),
+                // Vehicles have no per-car ACK. A final stop or seat change
+                // could fall between an observer's send slots, or be lost.
+                // Repeat the current state, never a saved packet. Nearby
+                // riders also get the tick between copies on a moving stop.
+                Self::Settling { age, occupied_stop } => {
+                    let divisor = tier.tick_divisor();
+                    phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR)
+                        || if divisor == 1 {
+                            age == 2 || (age == 1 && occupied_stop)
+                        } else {
+                            age < 2 * divisor && phase.is_multiple_of(divisor)
+                        }
+                }
+                Self::Idle => phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR),
+            }
+    }
+}
+
+#[derive(Default)]
+struct LastVehicleBroadcast {
+    next_repeat_age: u32,
+    occupied_stop: bool,
+    controls: (i8, [i16; 3]),
+    pose: ([f32; 3], [f32; 4], [f32; 3], u16),
+    owner: PlayerId,
+    seats: Vec<(i8, PlayerId)>,
+}
+
+impl LastVehicleBroadcast {
+    fn changed(&self, veh: &VehicleState) -> bool {
+        vehicle_state_changed(&self.pose, veh)
+            || self.owner != veh.owner
+            || self.seats != veh.seat_occupants
+            || self.controls != americasm_proto::codec::quantized_vehicle_controls(veh)
+    }
+
+    fn record(&mut self, veh: &VehicleState) {
+        self.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
+        self.controls = americasm_proto::codec::quantized_vehicle_controls(veh);
+        self.owner = veh.owner;
+        // Reuse storage as the car moves with the same passengers.
+        self.seats.clone_from(&veh.seat_occupants);
     }
 }
 
@@ -1515,6 +1662,12 @@ fn player_state_changed(prev: &PlayerState, cur: &PlayerState) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerDeparture {
+    BucketChange,
+    Disconnect,
+}
+
 /// Compact inline bitset for O(1) zero-hash, zero-allocation first-sync tracking
 /// (covers IDs `0..1024` inline in 128 bytes, with small fallback Vec for IDs `>= 1024`).
 #[derive(Default)]
@@ -1590,6 +1743,91 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
     .then_some(owner)
 }
 
+/// Per-recipient priority and record of successful snapshot sends for one peer.
+#[derive(Default)]
+struct PeerDelivery {
+    priority: f32,
+    last_sent: u32,
+    change_tick: u32,
+    confirmed: bool,
+    /// Successful sends of this pose only. Bit n is last_sent minus n ticks.
+    sent_mask: u64,
+}
+
+impl PeerDelivery {
+    fn priority_for_tick(
+        &mut self,
+        first_sync: bool,
+        is_dirty: bool,
+        actor_changed_tick: u32,
+        ack: Option<(u32, u64)>,
+        tier: crate::interest::InterestTier,
+        phase: u32,
+    ) -> Option<f32> {
+        use crate::interest::InterestTier;
+        if first_sync || is_dirty || self.change_tick != actor_changed_tick {
+            self.change_tick = actor_changed_tick;
+            self.confirmed = false;
+            self.sent_mask = 0;
+        }
+        // A 3-tick RTT can never confirm the newest send if we replace the
+        // only outstanding tick every frame. Any delivered copy of this pose
+        // suffices. A lost heartbeat cannot invalidate that confirmation.
+        if !self.confirmed
+            && self.sent_mask != 0
+            && let Some((tick, bits)) = ack
+        {
+            self.confirmed = self.received_copy(tick, bits);
+        }
+        let acked_dirty = self.sent_mask == 0 || (ack.is_some() && !self.confirmed);
+
+        // Deferred peers keep accumulating priority until a datagram is sent.
+        let delta = if first_sync {
+            1000.0
+        } else if acked_dirty {
+            match tier {
+                InterestTier::Near => 12.0,
+                InterestTier::Mid => 5.0,
+                InterestTier::Far => 2.0,
+            }
+        } else {
+            0.5
+        };
+        self.priority = (self.priority + delta).min(10_000.0);
+        let divisor = if acked_dirty {
+            tier.tick_divisor()
+        } else {
+            IDLE_HEARTBEAT_DIVISOR
+        };
+        (first_sync || self.priority >= 10.0 || phase.is_multiple_of(divisor)).then_some(self.priority)
+    }
+
+    fn received_copy(&self, acked: u32, bits: u64) -> bool {
+        if snapshot_received(acked, bits, self.last_sent) {
+            return true;
+        }
+        // Align the receipt window to the send window. A receipt for an
+        // unrelated actor or a deferred packet must not count for this one.
+        let delta = acked.wrapping_sub(self.last_sent) as i32;
+        let receipts = if delta >= 0 {
+            bits.checked_shr(delta as u32)
+        } else {
+            (bits | 1).checked_shl(delta.unsigned_abs())
+        };
+        receipts.is_some_and(|mask| mask & self.sent_mask != 0)
+    }
+
+    fn sent(&mut self, server_tick: u32) {
+        self.priority = 0.0;
+        self.sent_mask = self
+            .sent_mask
+            .checked_shl(server_tick.wrapping_sub(self.last_sent))
+            .unwrap_or(0)
+            | 1;
+        self.last_sent = server_tick;
+    }
+}
+
 /// True when the client's ack state (`acked` tick + 64-bit receipt mask) covers snapshot tick `t`.
 fn snapshot_received(acked: u32, bits: u64, t: u32) -> bool {
     t == acked || (acked.wrapping_sub(t) < 64 && bits & (1u64 << acked.wrapping_sub(t)) != 0)
@@ -1658,6 +1896,42 @@ fn prune_ac_clips(dir: &std::path::Path, max_age: Duration) -> usize {
     kept
 }
 
+/// The game sends the driver immediately after its car. If the car is
+/// removed in between, that one pose must not register the same car again.
+struct AnonymousRegistration {
+    vehicle: NetEntityId,
+    packet_seq: u32,
+    model: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+impl AnonymousRegistration {
+    fn paired_driver(&self, state: &PlayerState, seq: u32, now: Instant) -> bool {
+        seq == self.packet_seq.wrapping_add(1).max(1)
+            && !state.veh_net_id.is_valid()
+            && state.veh_model == self.model
+            && now.saturating_duration_since(self.at) <= VEHICLE_STAMP_PAIR_WINDOW
+            && same_vehicle_frame(state.veh_pos, self.pos)
+    }
+}
+
+struct DriverFrame {
+    vehicle: NetEntityId,
+    /// Unreliable header of the pose used to position a car awaiting its first ID.
+    provisional_seq: Option<u32>,
+    client_ms: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+impl DriverFrame {
+    fn recent(&self, vehicle: NetEntityId, now: Instant) -> bool {
+        self.vehicle == vehicle
+            && now.saturating_duration_since(self.at) <= VEHICLE_STAMP_PAIR_WINDOW
+    }
+}
+
 struct ClientSlot {
     player_id: PlayerId,
     addr: SocketAddr,
@@ -1672,6 +1946,9 @@ struct ClientSlot {
     rtt_ms: u32,
     has_state: bool,
     latest_state: PlayerState,
+    /// Until the first live on-foot report, old UDP frames may still describe
+    /// the body or car at the scene of the death.
+    awaiting_respawn_until: Option<Instant>,
     last_broadcast_state: Option<PlayerState>,
     last_changed_tick: u32,
     acked_snapshot_tick: u32,
@@ -1680,7 +1957,7 @@ struct ClientSlot {
     has_acked_snapshot: bool,
     egress_budget_bytes: f64,
     egress_bytes_sent: u64,
-    peer_priority: HashMap<u32, (f32, u32)>,
+    peer_priority: HashMap<u32, PeerDelivery>,
     nat_rebind_window_start: Instant,
     nat_rebinds_in_window: u32,
     last_nat_rebind: Option<Instant>,
@@ -1689,6 +1966,9 @@ struct ClientSlot {
     last_vehicle_update_at: HashMap<NetEntityId, Instant>,
     /// Last accepted unreliable header seq per vehicle; drops reordered/duplicate states.
     vehicle_rx_seq: HashMap<NetEntityId, u32>,
+    /// Last driver or vehicle packet for a deleted car while its ID was still in flight.
+    retired_registration_seq: Option<u32>,
+    anonymous_registration: Option<AnonymousRegistration>,
     /// Maps this client's own clock (`PlayerState::tick_ms`) onto the server clock so relayed
     /// states can be projected to the relay instant (no send/tick aliasing for observers).
     send_timeline: SenderTimeline,
@@ -1696,8 +1976,8 @@ struct ClientSlot {
     latest_state_client_ms: u64,
     /// Vehicle update still waiting for the `LocalState` of its frame (matched on position).
     pending_vehicle_stamp: Option<(NetEntityId, [f32; 3], Instant)>,
-    /// `(tick_ms, veh_pos, received)` of this client's recent seated `LocalState`s.
-    recent_seated_frames: VecDeque<(u64, [f32; 3], Instant)>,
+    /// Recent driver poses, keyed by the car that actually accepted the driver.
+    recent_seated_frames: VecDeque<DriverFrame>,
     /// Paced post-join reliable messages (overflow peers / state bags / doors) drained smoothly
     /// across ticks so large 64-player servers never overflow `ReplayWindow` (256) on join.
     pending_join_msgs: VecDeque<ReliableMsg>,
@@ -1707,6 +1987,9 @@ struct ClientSlot {
     /// Index into the per-tick vehicle table where the next vehicle pass starts: the first
     /// vehicle the last pass could not afford, so a saturated budget rotates through every car.
     vehicle_cursor: usize,
+    /// Tie-break rotation cursor into the per-tick actor table: updated to the first unsent
+    /// actor after successful sends so equal-priority actors share a saturated budget fairly.
+    actor_cursor: usize,
     routing_bucket: u32,
     rpc_bucket: TokenBucket,
     rpc_in_flight: usize,
@@ -2159,6 +2442,7 @@ pub struct Server {
     tick_deadline_misses: u64,
     /// How late the last broadcast tick fired relative to its deadline.
     tick_last_late_us: u64,
+    publication: PublicationTiming,
     tick_samples_us: [u64; 64],
     tick_sample_idx: usize,
     tick_sample_count: usize,
@@ -2218,7 +2502,7 @@ pub struct Server {
     vehicles: HashMap<NetEntityId, VehicleRecord>,
     owner_vehicle: HashMap<PlayerId, NetEntityId>,
     ephemeral_vehicles: BTreeSet<NetEntityId>,
-    last_broadcast_vehicles: HashMap<NetEntityId, ([f32; 3], [f32; 4], [f32; 3], u16)>,
+    last_broadcast_vehicles: HashMap<NetEntityId, LastVehicleBroadcast>,
     /// `(owner, owner clock ms)` of the latest accepted update per vehicle, for relaying each
     /// vehicle as of the broadcast instant on its driver's own timeline.
     vehicle_relay_stamps: HashMap<NetEntityId, (PlayerId, u64)>,
@@ -2563,7 +2847,7 @@ impl Server {
         };
         let webhook = WebhookDispatcher::new(config.webhook_allowed_hosts.clone());
         let economy_bridge = Arc::new(ServerEconomyBridge::new(
-            economy.accounts().cloned().collect(),
+            Vec::new(),
             db.as_ref().map(ServerDb::handle),
         ));
         let mut resource_mgr =
@@ -2841,6 +3125,7 @@ impl Server {
             tick_ema_us: 0.0,
             tick_deadline_misses: 0,
             tick_last_late_us: 0,
+            publication: PublicationTiming::default(),
             tick_samples_us: [0u64; 64],
             tick_sample_idx: 0,
             tick_sample_count: 0,
@@ -3172,6 +3457,10 @@ impl Server {
     /// visibility deltas between old and new buckets and resetting peer/vehicle first-sync bitsets
     /// so re-entering any bucket immediately delivers full models (0 invisible players & 0 frozen ghosts!).
     pub fn set_player_routing_bucket(&mut self, player_id: PlayerId, bucket: u32) -> bool {
+        self.apply_bucket_moves([RoutingBucketOp::Player(player_id, bucket)])
+    }
+
+    fn move_player_bucket(&mut self, player_id: PlayerId, bucket: u32) -> bool {
         let mut old_bucket = None;
         let mut moved_peer: Option<PeerInfo> = None;
         let mut is_real_client = false;
@@ -3211,9 +3500,8 @@ impl Server {
         let (Some(prev_bucket), Some(peer_info)) = (old_bucket, moved_peer) else {
             return false;
         };
-        let raw_id = u32::from(player_id.raw());
         if prev_bucket != bucket {
-            self.forget_peer(raw_id);
+            self.forget_peer(player_id, PeerDeparture::BucketChange);
             if let Some(client) = self.clients.get_mut(&player_id) {
                 client
                     .pending_join_msgs
@@ -3265,62 +3553,57 @@ impl Server {
 
             // 1. Old-bucket peers despawn the departing player.
             for other_id in old_bucket_clients {
-                if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
-                    c.reliable.queue_reliable(
-                        ReliableMsg::PlayerLeave {
-                            player_id,
-                            reason: "routing_bucket".to_owned(),
-                        },
-                        now,
-                    )
-                }) {
-                    self.send_to_client_id(other_id, &pkt);
-                }
+                let _ = self.queue_client_reliable(
+                    other_id,
+                    ReliableLane::Events,
+                    ReliableMsg::PlayerLeave {
+                        player_id,
+                        reason: "routing_bucket".to_owned(),
+                    },
+                    now,
+                );
             }
             // 2. New-bucket peers spawn the arriving player.
             for other_id in new_bucket_clients {
-                if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
-                    c.reliable.queue_reliable(
-                        ReliableMsg::PlayerJoin {
-                            player: peer_info.clone(),
-                        },
-                        now,
-                    )
-                }) {
-                    self.send_to_client_id(other_id, &pkt);
-                }
+                let _ = self.queue_client_reliable(
+                    other_id,
+                    ReliableLane::Events,
+                    ReliableMsg::PlayerJoin {
+                        player: peer_info.clone(),
+                    },
+                    now,
+                );
             }
-            // 3. Moving real client despawns old-bucket peers and spawns new-bucket peers, and
-            //    sees the new bucket's doors.
+            // 3. Moving real client despawns old-bucket peers and spawns new-bucket peers first,
+            //    then paces the new bucket's door deltas through `pending_join_msgs` coalesced by
+            //    `door_hash` so large instance door tables never overflow `ReliableLane::Events`.
             if is_real_client {
-                for door in self.world_state.door_changes_between(prev_bucket, bucket) {
-                    let _ = self.queue_client_reliable(
+                for old_pid in old_bucket_peer_ids {
+                    if !self.queue_client_reliable(
                         player_id,
                         ReliableLane::Events,
-                        ReliableMsg::DoorState(door),
+                        ReliableMsg::PlayerLeave {
+                            player_id: old_pid,
+                            reason: "routing_bucket".to_owned(),
+                        },
                         now,
-                    );
-                }
-                for old_pid in old_bucket_peer_ids {
-                    if let Some(pkt) = self.clients.get_mut(&player_id).map(|c| {
-                        c.reliable.queue_reliable(
-                            ReliableMsg::PlayerLeave {
-                                player_id: old_pid,
-                                reason: "routing_bucket".to_owned(),
-                            },
-                            now,
-                        )
-                    }) {
-                        self.send_to_client_id(player_id, &pkt);
+                    ) {
+                        break;
                     }
                 }
                 for new_peer in new_bucket_peers {
-                    if let Some(pkt) = self.clients.get_mut(&player_id).map(|c| {
-                        c.reliable
-                            .queue_reliable(ReliableMsg::PlayerJoin { player: new_peer }, now)
-                    }) {
-                        self.send_to_client_id(player_id, &pkt);
+                    if !self.queue_client_reliable(
+                        player_id,
+                        ReliableLane::Events,
+                        ReliableMsg::PlayerJoin { player: new_peer },
+                        now,
+                    ) {
+                        break;
                     }
+                }
+                let door_changes = self.world_state.door_changes_between(prev_bucket, bucket);
+                if let Some(client) = self.clients.get_mut(&player_id) {
+                    enqueue_deferred_doors(&mut client.pending_join_msgs, door_changes);
                 }
             }
         }
@@ -3435,9 +3718,42 @@ impl Server {
 
     /// Moves a networked vehicle entity into routing bucket `bucket`.
     pub fn set_entity_routing_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
-        if !self.entity_authority.set_entity_bucket(net_id, bucket) {
-            return false;
+        self.apply_bucket_moves([RoutingBucketOp::Entity(net_id, bucket)])
+    }
+
+    fn apply_bucket_moves(&mut self, ops: impl IntoIterator<Item = RoutingBucketOp>) -> bool {
+        let ops = ops.into_iter().filter(|op| match op {
+            RoutingBucketOp::Player(pid, _) => {
+                self.clients.contains_key(pid) || self.bots.contains_key(pid)
+            }
+            RoutingBucketOp::Entity(..) => true,
+        });
+        let moves = self.entity_authority.apply_bucket_moves(ops);
+        for (pid, car) in moves.detached {
+            if self.owner_vehicle.get(&pid) == Some(&car) {
+                self.park_owner_vehicle(pid);
+            }
+            if let Some(client) = self.clients.get_mut(&pid) {
+                Self::clear_player_seat(&mut client.latest_state);
+                client.recent_seated_frames.clear();
+                client.pending_vehicle_stamp = None;
+            } else if let Some(bot) = self.bots.get_mut(&pid) {
+                Self::clear_player_seat(&mut bot.latest_state);
+            }
         }
+        // Players now see the final vehicle buckets. Notify old observers
+        // only after the riders have moved, avoiding a spurious removal.
+        let mut handled = !moves.entities.is_empty();
+        for (pid, bucket) in moves.players {
+            handled |= self.move_player_bucket(pid, bucket);
+        }
+        for (id, bucket) in moves.entities {
+            self.announce_entity_bucket(id, bucket);
+        }
+        handled
+    }
+
+    fn announce_entity_bucket(&mut self, net_id: NetEntityId, bucket: u32) {
         let raw_vid = net_id.raw();
         // Observers outside the new bucket that were shown the car are told to drop it now;
         // everyone's seen bit is cleared so the new bucket gets a fresh first sync.
@@ -3452,7 +3768,6 @@ impl Server {
             self.send_scoped_vehicle_removals(&removals, Instant::now());
         }
         tracing::info!(%net_id, bucket, "updated entity routing bucket");
-        true
     }
 
     /// Sends each listed client a `VehicleRemoved` event for its own list of cars (one event per
@@ -4714,6 +5029,8 @@ impl Server {
             .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
             .collect();
         self.resource_mgr.sync_player_healths(healths);
+        self.resource_mgr
+            .sync_spawned_vehicles(&self.entity_authority);
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr
@@ -4752,15 +5069,8 @@ impl Server {
                 self.log_buffer.push("INFO", &format!("lua:{res}"), &msg);
             }
         }
-        for op in flush.routing_bucket_ops {
-            match op {
-                RoutingBucketOp::Player(pid, bucket) => {
-                    let _ = self.set_player_routing_bucket(pid, bucket);
-                }
-                RoutingBucketOp::Entity(nid, bucket) => {
-                    let _ = self.set_entity_routing_bucket(nid, bucket);
-                }
-            }
+        if !flush.routing_bucket_ops.is_empty() {
+            self.apply_bucket_moves(flush.routing_bucket_ops);
         }
         // Bridge snapshots precede queued world edits. Publish them first so
         // inventory mutations read and mirror the latest balances.
@@ -4846,6 +5156,7 @@ impl Server {
                 }
             }
         }
+        self.recover_abandoned_respawns(now);
     }
 
     /// Server-authoritative teleport of a connected player: grants anticheat grace, resets the
@@ -4866,6 +5177,7 @@ impl Server {
             .guard
             .grant_teleport_grace(now + Duration::from_secs(5));
         client.guard.reset_accepted_pos(pos, now);
+        client.awaiting_respawn_until = None;
         client.latest_state.pos = pos;
         client.has_state = true;
         let heading = heading.unwrap_or(client.latest_state.heading);
@@ -4906,16 +5218,32 @@ impl Server {
             return;
         };
         self.persist_character(identity_id.as_str());
+        let mut prev_model = None;
+        let mut bucket = DEFAULT_ROUTING_BUCKET;
         if let Some(client) = self.clients.get_mut(&target_id) {
+            prev_model = Some(client.ped_model);
+            bucket = client.routing_bucket;
             client.ped_model = app.ped_model;
             client.latest_state.ped_model = app.ped_model;
         }
-        let reply_pkt = self.clients.get_mut(&target_id).map(|c| {
-            c.reliable
-                .queue_reliable(ReliableMsg::CharacterResult(res.clone()), now)
-        });
-        if let Some(pkt) = reply_pkt {
-            self.send_to_client_id(target_id, &pkt);
+        let _ = self.queue_client_reliable(
+            target_id,
+            ReliableLane::Events,
+            ReliableMsg::CharacterResult(res.clone()),
+            now,
+        );
+        if let Some(new_model) =
+            prev_model.and_then(|prev| script_appearance_model_change(prev, app.ped_model))
+        {
+            self.broadcast_reliable_in_bucket(
+                bucket,
+                ReliableMsg::SetModel {
+                    player_id: target_id,
+                    ped_model: new_model,
+                },
+                Some(target_id),
+                now,
+            );
         }
         let bag_delta = self.state_bags.apply_authoritative(
             BagTarget::Player(target_id),
@@ -4931,8 +5259,72 @@ impl Server {
         );
     }
 
+    fn on_vehicle_deleted(&mut self, net_id: NetEntityId) {
+        self.vehicles.remove(&net_id);
+        self.owner_vehicle.retain(|_, id| *id != net_id);
+        self.vehicle_relay_stamps.remove(&net_id);
+        self.last_broadcast_vehicles.remove(&net_id);
+        for client in self.clients.values_mut() {
+            if client.latest_state.veh_net_id == net_id {
+                Self::clear_player_seat(&mut client.latest_state);
+            }
+            // The client sends the anonymous vehicle just before its driver
+            // pose. If the pose arrived first, the delayed vehicle must not
+            // create a second car after a script has removed the first one.
+            let provisional = client
+                .recent_seated_frames
+                .iter()
+                .rev()
+                .filter(|f| f.vehicle == net_id)
+                .find_map(|f| f.provisional_seq);
+            for seq in [provisional, client.vehicle_rx_seq.remove(&net_id)]
+                .into_iter()
+                .flatten()
+            {
+                if seq != 0
+                    && client
+                        .retired_registration_seq
+                        .is_none_or(|last| !seq_is_stale(last, seq))
+                {
+                    client.retired_registration_seq = Some(seq);
+                }
+            }
+            client.recent_seated_frames.retain(|f| f.vehicle != net_id);
+            if client
+                .pending_vehicle_stamp
+                .is_some_and(|(id, _, _)| id == net_id)
+            {
+                client.pending_vehicle_stamp = None;
+            }
+            client.last_vehicle_update_at.remove(&net_id);
+        }
+        self.pending_vehicle_removals.push(net_id);
+        if !self.ephemeral_vehicles.remove(&net_id) {
+            self.world_vehicles_dirty = true;
+        }
+        let target = BagTarget::Entity(net_id);
+        for k in [
+            "veh:plate",
+            "veh:color_primary",
+            "veh:color_secondary",
+            "veh:body_hp",
+            "veh:engine_hp",
+            "veh:locked",
+            "veh:owner_identity",
+        ] {
+            if let Some(delta) =
+                self.state_bags
+                    .apply_authoritative_if_changed(target, k, BagValue::Null, true)
+            {
+                self.pending_state_bag_deltas
+                    .insert((delta.target, delta.key.clone()), delta);
+            }
+        }
+    }
+
     fn process_server_world_ops(&mut self, ops: Vec<ServerWorldOp>, now: Instant) {
-        for op in ops {
+        let mut ops = ops.into_iter().peekable();
+        while let Some(op) = ops.next() {
             match op {
                 ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
                     self.apply_script_appearance(target_id, &patch, now);
@@ -4942,7 +5334,27 @@ impl Server {
                     pos,
                     heading,
                 } => {
-                    let _ = self.force_teleport_player(target_id, pos, heading, "script", now);
+                    // The hospital script sets coordinates immediately before reviving.
+                    // A separate ForceTeleport can reach a seated driver a frame earlier
+                    // and move the whole car. Let the on-foot respawn carry the destination.
+                    if matches!(ops.peek(), Some(ServerWorldOp::RevivePlayer {target_id: next, ..}) if *next == target_id)
+                        && self.is_respawning_player(target_id)
+                        && let Some(client) = self.clients.get_mut(&target_id)
+                    {
+                        client.latest_state.pos = pos;
+                        if let Some(heading) = heading {
+                            client.latest_state.heading = heading;
+                        }
+                        client.has_state = true;
+                        self.anticheat_v2.grant_teleport_grace(
+                            target_id,
+                            pos,
+                            now,
+                            RESPAWN_TELEPORT_GRACE,
+                        );
+                    } else {
+                        let _ = self.force_teleport_player(target_id, pos, heading, "script", now);
+                    }
                 }
                 ServerWorldOp::RevivePlayer { target_id, health } => {
                     self.script_revived_in_hook.insert(target_id);
@@ -4958,6 +5370,9 @@ impl Server {
                     else {
                         continue;
                     };
+                    if self.is_respawning_player(target_id) {
+                        self.leave_vehicle_on_respawn(target_id, now);
+                    }
                     let clamped_hp = health.clamp(1.0, 200.0);
                     self.lag_comp.reset_player_health(target_id, clamped_hp);
                     self.anticheat_v2.record_authorized_heal(
@@ -5049,8 +5464,9 @@ impl Server {
                     else {
                         continue;
                     };
-                    if self.economy.grant_weapon(identity_id.as_str(), weapon_hash) {
-                        self.persist_economy(identity_id.as_str());
+                    if !self.set_equipment_grant(identity_id.as_str(), weapon_hash, true) {
+                        tracing::warn!(%target_id, "equipment grant rejected by economy store");
+                        continue;
                     }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) = encode_script_args(&[
@@ -5079,11 +5495,9 @@ impl Server {
                     else {
                         continue;
                     };
-                    if self
-                        .economy
-                        .revoke_weapon(identity_id.as_str(), weapon_hash)
-                    {
-                        self.persist_economy(identity_id.as_str());
+                    if !self.set_equipment_grant(identity_id.as_str(), weapon_hash, false) {
+                        tracing::warn!(%target_id, "equipment removal rejected by economy store");
+                        continue;
                     }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) =
@@ -5103,12 +5517,12 @@ impl Server {
                     }
                 }
                 ServerWorldOp::SpawnServerVehicle {
+                    resource,
                     net_id,
                     model_hash,
                     pos,
                     heading,
                     opts,
-                    ..
                 } => {
                     let flags = if opts.locked {
                         vehicle_flags::LOCKED
@@ -5124,6 +5538,14 @@ impl Server {
                         flags,
                         &mut self.next_vehicle_id,
                     ) {
+                        if actual_id == net_id {
+                            self.resource_mgr.track_spawned_vehicle(
+                                &resource,
+                                actual_id,
+                                pos,
+                                opts.routing_bucket,
+                            );
+                        }
                         let target = BagTarget::Entity(actual_id);
                         let pairs: [(&str, BagValue); 6] = [
                             ("veh:plate", BagValue::Str(opts.plate)),
@@ -5172,33 +5594,8 @@ impl Server {
                     }
                 }
                 ServerWorldOp::DeleteServerVehicle { net_id } => {
-                    let removed = self.entity_authority.delete_vehicle(net_id);
-                    let was_ephemeral = self.ephemeral_vehicles.remove(&net_id);
-                    if removed {
-                        self.pending_vehicle_removals.push(net_id);
-                        let target = BagTarget::Entity(net_id);
-                        for k in [
-                            "veh:plate",
-                            "veh:color_primary",
-                            "veh:color_secondary",
-                            "veh:body_hp",
-                            "veh:engine_hp",
-                            "veh:locked",
-                            "veh:owner_identity",
-                        ] {
-                            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                                target,
-                                k,
-                                BagValue::Null,
-                                true,
-                            ) {
-                                self.pending_state_bag_deltas
-                                    .insert((delta.target, delta.key.clone()), delta);
-                            }
-                        }
-                        if !was_ephemeral {
-                            self.world_vehicles_dirty = true;
-                        }
+                    if self.entity_authority.delete_vehicle(net_id) {
+                        self.on_vehicle_deleted(net_id);
                     }
                 }
                 ServerWorldOp::SetDoorState {
@@ -5206,12 +5603,13 @@ impl Server {
                     locked,
                     open_ratio,
                 } => {
-                    let canonical = self.world_state.set_door(DoorState {
+                    if let Some(canonical) = self.world_state.set_door(DoorState {
                         door_hash,
                         locked,
                         open_ratio,
-                    });
-                    self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
+                    }) {
+                        self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
+                    }
                 }
                 ServerWorldOp::SpawnWorldProp {
                     resource,
@@ -5805,7 +6203,7 @@ impl Server {
         let now = Instant::now();
         for (id, bucket) in &ids {
             self.remove_bot_vehicles(*id);
-            self.forget_peer(u32::from(id.raw()));
+            self.forget_peer(*id, PeerDeparture::Disconnect);
             self.broadcast_reliable_in_bucket(
                 *bucket,
                 ReliableMsg::PlayerLeave {
@@ -5831,7 +6229,7 @@ impl Server {
         if let Some(bot) = self.bots.remove(&id) {
             self.remove_bot_vehicles(id);
             self.lag_comp.remove_player(id);
-            self.forget_peer(u32::from(id.raw()));
+            self.forget_peer(id, PeerDeparture::Disconnect);
             self.broadcast_reliable_in_bucket(
                 bot.routing_bucket,
                 ReliableMsg::PlayerLeave {
@@ -6317,8 +6715,9 @@ impl Server {
                 else {
                     return (format!("No real player with id #{player_id}."), false);
                 };
-                self.economy.grant_weapon(&cta_id, weapon_hash);
-                self.persist_economy(&cta_id);
+                if !self.set_equipment_grant(&cta_id, weapon_hash, true) {
+                    return (format!("Could not save equipment for #{player_id}."), false);
+                }
                 let now = Instant::now();
                 self.sync_player_economy_bag(player_id, &cta_id, now);
                 let pkt = self.clients.get_mut(&player_id).map(|c| {
@@ -6744,7 +7143,7 @@ impl Server {
             ran_tick = true;
             // A broadcast more than half a tick past its deadline is a deadline miss.
             let late = now.saturating_duration_since(self.last_broadcast + self.tick_interval);
-            self.tick_last_late_us = late.as_micros().min(u128::from(u64::MAX)) as u64;
+            self.tick_last_late_us = duration_us(late);
             if late > self.tick_interval / 2 {
                 self.tick_deadline_misses = self.tick_deadline_misses.saturating_add(1);
             }
@@ -6756,9 +7155,17 @@ impl Server {
             self.entity_authority
                 .set_current_tick(u64::from(self.server_tick));
             self.update_bots(now);
-            self.step_world_sync(now);
+            let scripts = self.step_world_sync(now);
             self.drain_pending_join_msgs(now);
             self.flush_pending_state_bags(now);
+            self.publication.observe(
+                now.saturating_duration_since(self.started_at),
+                late,
+                self.tick_interval,
+                step_started.elapsed(),
+                phases[0],
+                scripts,
+            );
             self.broadcast_snapshots_and_vehicles(now);
         }
 
@@ -6898,6 +7305,13 @@ impl Server {
                     .max(self.vehicles.len()),
                 tick = self.server_tick,
                 tick_deadline_misses = self.tick_deadline_misses,
+                publication_misses = self.publication.misses,
+                non_tick_overruns = self.publication.non_tick_overruns,
+                publish_start_us = self.publication.last_start_us,
+                publish_late_us = self.publication.last_late_us,
+                pre_publish_us = self.publication.last_preparation_us,
+                receive_us = self.publication.last_receive_us,
+                script_phase_us = self.publication.last_scripts_us,
                 "server heartbeat"
             );
         }
@@ -6906,16 +7320,21 @@ impl Server {
         // housekeeping, the tick itself, retransmits, HTTP, admin and heartbeat work.
         phases[5] = take_lap_us(&mut lap);
         if ran_tick {
-            let elapsed_us = step_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let elapsed_us = duration_us(step_started.elapsed());
             self.record_tick_sample_us(elapsed_us);
             self.report_slow_tick(now, elapsed_us, &phases);
+        } else {
+            // The final lap already sampled the end of this receive-only step.
+            self.publication.observe_non_tick(
+                self.next_broadcast_at().saturating_duration_since(now),
+                lap.saturating_duration_since(step_started),
+            );
         }
     }
 
-    /// Logs the three slowest step phases when a tick took longer than its interval (at most
-    /// once per `SLOW_TICK_LOG_INTERVAL`).
+    /// Rate-limit reports for long steps and late publication starts together.
     fn report_slow_tick(&mut self, now: Instant, elapsed_us: u64, phases: &[u64; STEP_PHASES.len()]) {
-        if elapsed_us <= self.tick_interval.as_micros() as u64
+        if (!self.publication.missed && elapsed_us <= duration_us(self.tick_interval))
             || self
                 .last_slow_tick_log
                 .is_some_and(|t| now.saturating_duration_since(t) < SLOW_TICK_LOG_INTERVAL)
@@ -6927,7 +7346,13 @@ impl Server {
         tracing::warn!(
             tick = self.server_tick,
             elapsed_us,
-            budget_us = self.tick_interval.as_micros() as u64,
+            budget_us = duration_us(self.tick_interval),
+            step_late_us = self.tick_last_late_us,
+            publish_start_us = self.publication.last_start_us,
+            publish_late_us = self.publication.last_late_us,
+            pre_publish_us = self.publication.last_preparation_us,
+            receive_us = self.publication.last_receive_us,
+            script_phase_us = self.publication.last_scripts_us,
             top = %top,
             "slow server tick"
         );
@@ -7712,6 +8137,7 @@ impl Server {
             }
         }
         self.apply_script_state_bags(flush.dirty_state_bags);
+        self.recover_abandoned_respawns(now);
         for (convar_key, convar_val) in flush.replicated_convars {
             for bag_key in [
                 format!(
@@ -8103,6 +8529,18 @@ impl Server {
         );
 
         let mut extra_msgs: Vec<ReliableMsg> = Vec::with_capacity(overflow_peers.len() + 16);
+        // Sequence unversioned snapshots before a join callback can send a newer
+        // clock or appearance, even when the remaining baseline spans many ticks.
+        extra_msgs.push(ReliableMsg::WorldEnvState(self.world_state.env().clone()));
+        if let Some(app) = &persisted_char {
+            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
+                accepted: true,
+                locked: true,
+                appearance: Some(app.clone()),
+                reason: "loaded persisted character".to_owned(),
+            }));
+        }
+
         for peer in overflow_peers {
             extra_msgs.push(ReliableMsg::PlayerJoin { player: peer });
         }
@@ -8160,18 +8598,8 @@ impl Server {
                 extra_msgs.push(msg);
             }
         }
-        extra_msgs.push(ReliableMsg::WorldEnvState(self.world_state.env().clone()));
         for door in self.world_state.doors_in_bucket(initial_bucket) {
             extra_msgs.push(ReliableMsg::DoorState(door));
-        }
-
-        if let Some(app) = &persisted_char {
-            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
-                accepted: true,
-                locked: true,
-                appearance: Some(app.clone()),
-                reason: "loaded persisted character".to_owned(),
-            }));
         }
 
         // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
@@ -8225,6 +8653,7 @@ impl Server {
                 rtt_ms: 0,
                 has_state: false,
                 latest_state: initial_state,
+                awaiting_respawn_until: None,
                 last_broadcast_state: None,
                 last_changed_tick: self.server_tick.max(1),
                 acked_snapshot_tick: 0,
@@ -8239,6 +8668,8 @@ impl Server {
                 pending_cross_ip_rebind: None,
                 last_vehicle_update_at: HashMap::new(),
                 vehicle_rx_seq: HashMap::new(),
+                retired_registration_seq: None,
+                anonymous_registration: None,
                 send_timeline: SenderTimeline::new(),
                 latest_state_client_ms: 0,
                 pending_vehicle_stamp: None,
@@ -8248,6 +8679,7 @@ impl Server {
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
                 vehicle_cursor: 0,
+                actor_cursor: 0,
                 routing_bucket: initial_bucket,
                 rpc_bucket: TokenBucket::new(
                     MAX_RPC_REQUESTS_PER_SEC,
@@ -8300,17 +8732,15 @@ impl Server {
             self.broadcast_reliable(ReliableMsg::StateBagDelta(bag_delta), None, now);
         }
         let cta_str = identity_id.as_str().to_owned();
-        let created_account = self.economy.get(&cta_str).is_none();
         let acc_snapshot = self.economy.ensure_account(&cta_str).clone();
         self.economy_bridge.register_player(player_id, acc_snapshot);
-        if created_account {
-            self.persist_economy(&cta_str);
-        }
         self.sync_player_economy_bag(player_id, &cta_str, now);
 
         // FiveM-style `playerJoining`: refresh the script snapshot first so GetPlayers,
         // GetPlayerIdentifier and friends already see the new player inside the handlers.
-        self.sync_script_snapshot();
+        if !self.resource_mgr.catalog().running().is_empty() {
+            self.sync_script_snapshot();
+        }
         self.resource_mgr
             .dispatch_player_joining(player_id, &nickname);
         self.flush_script_outputs(now);
@@ -8392,6 +8822,12 @@ impl Server {
             }
 
             match pkt.payload {
+                // A verified terminal notice cannot wait for an earlier lost
+                // event: the sender has already torn down its resend queue.
+                PacketPayload::Reliable(msg @ ReliableMsg::Disconnect { .. }) => {
+                    self.handle_client_reliable(client_id, msg, now);
+                    return;
+                }
                 PacketPayload::Reliable(msg) => {
                     let lane = ReliableLane::from_flag_bits(pkt.header.flags);
                     client
@@ -8403,7 +8839,7 @@ impl Server {
                     !self.scratch_ordered_msgs.is_empty()
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalState(state)) => {
-                    self.handle_local_state(client_id, state, now);
+                    self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked {
@@ -8414,7 +8850,7 @@ impl Server {
                     // A tick the server has not sent yet would pin the baseline in the future
                     // (later real acks are then never newer), so every peer stays "dirty".
                     if !snapshot_ack_plausible(acked_snapshot_tick, self.server_tick) {
-                        self.handle_local_state(client_id, state, now);
+                        self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                         return;
                     }
                     client.has_acked_snapshot = true;
@@ -8424,7 +8860,7 @@ impl Server {
                     } else if acked_snapshot_tick == client.acked_snapshot_tick {
                         client.acked_bits |= ack_bits;
                     }
-                    self.handle_local_state(client_id, state, now);
+                    self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(state)) => {
@@ -8480,19 +8916,45 @@ impl Server {
         }
     }
 
-    fn handle_local_state(&mut self, client_id: PlayerId, mut state: PlayerState, now: Instant) {
+    #[cfg(test)]
+    fn handle_local_state(&mut self, client_id: PlayerId, state: PlayerState, now: Instant) {
+        self.handle_local_state_packet(client_id, state, 0, now);
+    }
+
+    fn handle_local_state_packet(
+        &mut self,
+        client_id: PlayerId,
+        mut state: PlayerState,
+        pkt_seq: u32,
+        now: Instant,
+    ) {
         // Also with the anticheat off: NaN/inf must never reach grids, history or peers.
         if !player_state_finite(&state) {
             return;
         }
         // Reordered/duplicate UDP state must not roll back seat/vehicle/lag-comp.
-        if let Some(c) = self.clients.get(&client_id)
-            && c.has_state
-            && state.seq != 0
-            && c.latest_state.seq != 0
-            && (state.seq.wrapping_sub(c.latest_state.seq) as i32) <= 0
-        {
-            return;
+        if let Some(c) = self.clients.get(&client_id) {
+            if c.has_state
+                && state.seq != 0
+                && c.latest_state.seq != 0
+                && (state.seq.wrapping_sub(c.latest_state.seq) as i32) <= 0
+            {
+                return;
+            }
+            // A packet sent before the client saw the respawn can still have
+            // a newer sequence number. Ignore it before updating seats, both
+            // movement validators or the lag-compensation history. The engine
+            // resolves ground height separately while the new area streams.
+            if c.awaiting_respawn_until.is_some_and(|until| now <= until) {
+                let dx = state.pos[0] - c.latest_state.pos[0];
+                let dy = state.pos[1] - c.latest_state.pos[1];
+                if state.flags & (player_flags::IN_VEHICLE | player_flags::DEAD) != 0
+                    || state.seat_idx >= 0
+                    || dx * dx + dy * dy > crate::anticheat::SNAPBACK_ACCEPT_RADIUS_M.powi(2)
+                {
+                    return;
+                }
+            }
         }
         // A ragdoll or crash can hand the game an absurd velocity for a frame. Velocity only
         // feeds the peers' extrapolation, so cap it rather than refuse the whole state.
@@ -8820,6 +9282,7 @@ impl Server {
         // Authoritative vehicle NetEntityId allocation, exclusive seat locking (bucket + 15 m
         // proximity checked), & driver handoff.
         let seat_check_pos = state.pos;
+        let mut provisional_seq = None;
         if state.seat_idx == 0 && (state.veh_model != 0 || state.veh_net_id.is_valid()) {
             let existing_tracked = state.veh_net_id.is_valid()
                 && (self.entity_authority.vehicle(state.veh_net_id).is_some()
@@ -8866,14 +9329,41 @@ impl Server {
                             %existing_driver,
                             "rejected invalid/cross-bucket/distant/duplicate driver seat claim"
                         );
-                        state.seat_idx = -1;
-                        state.veh_net_id = NetEntityId::NONE;
-                        state.veh_model = 0;
+                        self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
                     }
                 }
+            } else if self.entity_authority.recently_retired(state.veh_net_id)
+                || (!state.veh_net_id.is_valid()
+                    && self
+                        .clients
+                        .get(&client_id)
+                        .and_then(|c| c.anonymous_registration.as_ref())
+                        .is_some_and(|frame| {
+                            frame.paired_driver(&state, pkt_seq, now)
+                                && self.entity_authority.vehicle(frame.vehicle).is_none()
+                                && self.entity_authority.recently_retired(frame.vehicle)
+                        }))
+            {
+                self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
             } else if state.veh_model != 0 {
-                let net_id = self.ensure_owner_vehicle(client_id, state.veh_model);
+                // This packet describes the vehicle centre. The previous packet may
+                // still be a footstep next to the door or an uninitialised spawn.
+                let d2 = (state.pos[0] - state.veh_pos[0]).powi(2)
+                    + (state.pos[1] - state.veh_pos[1]).powi(2)
+                    + (state.pos[2] - state.veh_pos[2]).powi(2);
+                if d2 > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M {
+                    state.veh_pos = state.pos;
+                    state.veh_heading = state.heading;
+                }
+                let net_id = self.ensure_owner_vehicle_at(
+                    client_id,
+                    client_bucket,
+                    state.veh_model,
+                    state.veh_pos,
+                    state.veh_heading,
+                );
                 state.veh_net_id = net_id;
+                provisional_seq = Some(pkt_seq);
                 // Checked: a seat (and with it the vehicle envelope) only for a vehicle the server
                 // tracks, in this bucket, near the player. The legacy fallback id gets no seat.
                 let _ = self.entity_authority.try_reserve_seat_checked(
@@ -8905,50 +9395,10 @@ impl Server {
                     %existing_occupant,
                     "rejected invalid/cross-bucket/distant/duplicate passenger seat claim"
                 );
-                state.seat_idx = -1;
-                state.veh_net_id = NetEntityId::NONE;
-                state.veh_model = 0;
+                self.restore_seat_after_rejection(client_id, client_bucket, &mut state);
             }
         } else if state.seat_idx < 0 || (state.veh_model == 0 && !state.veh_net_id.is_valid()) {
-            let prev_seat_veh =
-                if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
-                    self.entity_authority
-                        .player_seat(client_id)
-                        .map(|(net_id, _)| net_id)
-                } else {
-                    None
-                };
-            if let Some(prev_veh_id) = prev_seat_veh {
-                let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
-                    .clients
-                    .values()
-                    .filter(|c| c.has_state)
-                    .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
-                    .collect();
-                if let Some(transfer) = self.entity_authority.handoff_on_vehicle_exit(
-                    client_id,
-                    prev_veh_id,
-                    &candidates,
-                ) {
-                    self.onesync_epoch_migrations_total =
-                        self.onesync_epoch_migrations_total.saturating_add(1);
-                    let bucket = self.entity_authority.bucket_of(transfer.net_id);
-                    self.broadcast_reliable_in_bucket(
-                        bucket,
-                        ReliableMsg::OwnershipTransfer(OwnershipTransfer {
-                            net_id: transfer.net_id,
-                            old_owner: transfer.old_owner,
-                            new_owner: transfer.new_owner,
-                            reason: transfer.reason,
-                        }),
-                        None,
-                        now,
-                    );
-                }
-            } else {
-                let _ = self.entity_authority.release_player_seat(client_id);
-            }
-            self.park_owner_vehicle(client_id);
+            self.exit_player_vehicle(client_id, now);
             state.veh_net_id = NetEntityId::NONE;
         }
 
@@ -8962,8 +9412,15 @@ impl Server {
             let client_ms = u64::from(state.tick_ms);
             if client_ms != 0 {
                 client.send_timeline.observe(client_ms, server_ms);
-                if state.seat_idx >= 0 || state.veh_net_id.is_valid() {
+                if state.seat_idx == 0
+                    && self.entity_authority.player_seat(client_id) == Some((state.veh_net_id, 0))
+                {
+                    if provisional_seq.is_some() {
+                        // ensure_owner_vehicle_at already moved the car to this frame.
+                        exact_vehicle_stamp = Some((state.veh_net_id, client_ms));
+                    }
                     if let Some((vid, veh_pos, at)) = client.pending_vehicle_stamp
+                        && vid == state.veh_net_id
                         && now.saturating_duration_since(at) <= VEHICLE_STAMP_PAIR_WINDOW
                         && same_vehicle_frame(veh_pos, state.veh_pos)
                     {
@@ -8973,22 +9430,28 @@ impl Server {
                     if client.recent_seated_frames.len() >= VEHICLE_STAMP_RECENT_FRAMES {
                         client.recent_seated_frames.pop_front();
                     }
-                    client
-                        .recent_seated_frames
-                        .push_back((client_ms, state.veh_pos, now));
+                    client.recent_seated_frames.push_back(DriverFrame {
+                        vehicle: state.veh_net_id,
+                        provisional_seq,
+                        client_ms,
+                        pos: state.veh_pos,
+                        at: now,
+                    });
                 } else {
                     client.recent_seated_frames.clear();
+                    client.pending_vehicle_stamp = None;
                 }
             }
             client.latest_state_client_ms = client_ms;
+            client.awaiting_respawn_until = None;
             client.has_state = true;
             client.latest_state = state;
         }
         if let Some((vid, client_ms)) = exact_vehicle_stamp
-            && let Some(stamp) = self.vehicle_relay_stamps.get_mut(&vid)
-            && stamp.0 == client_id
+            && self.entity_authority.owner_of(vid) == Some(client_id)
         {
-            stamp.1 = client_ms;
+            self.vehicle_relay_stamps
+                .insert(vid, (client_id, client_ms));
         }
         let now_ms = self.elapsed_ms_u32(now);
         self.lag_comp.record_sample(client_id, now_ms, pos);
@@ -9016,6 +9479,128 @@ impl Server {
                 !owner.is_empty() && owner.as_str() == c.identity_id.as_str()
             }
             _ => false,
+        }
+    }
+
+    fn exit_player_vehicle(&mut self, client_id: PlayerId, now: Instant) {
+        let prev_seat = self.entity_authority.player_seat(client_id);
+        let prev_seat_veh =
+            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
+                prev_seat.map(|(net_id, _)| net_id)
+            } else {
+                None
+            };
+        if let Some(prev_veh_id) = prev_seat_veh {
+            let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+                .collect();
+            if let Some(transfer) =
+                self.entity_authority
+                    .handoff_on_vehicle_exit(client_id, prev_veh_id, &candidates)
+            {
+                Self::apply_owner_vehicle_handoff(
+                    &mut self.owner_vehicle,
+                    transfer.net_id,
+                    transfer.old_owner,
+                    transfer.new_owner,
+                );
+                self.onesync_epoch_migrations_total =
+                    self.onesync_epoch_migrations_total.saturating_add(1);
+                let bucket = self.entity_authority.bucket_of(transfer.net_id);
+                self.broadcast_reliable_in_bucket(
+                    bucket,
+                    ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                        net_id: transfer.net_id,
+                        old_owner: transfer.old_owner,
+                        new_owner: transfer.new_owner,
+                        reason: transfer.reason,
+                    }),
+                    None,
+                    now,
+                );
+            }
+        } else {
+            let _ = self.entity_authority.release_player_seat(client_id);
+        }
+        if Self::should_park_owner_vehicle(self.owner_vehicle.get(&client_id).copied(), prev_seat) {
+            self.park_owner_vehicle(client_id);
+        }
+    }
+
+    fn should_park_owner_vehicle(
+        owner_veh: Option<NetEntityId>,
+        exited_seat: Option<(NetEntityId, i8)>,
+    ) -> bool {
+        let Some(owned) = owner_veh else {
+            return false;
+        };
+        match exited_seat {
+            Some((exited_vid, _)) => exited_vid == owned,
+            None => true,
+        }
+    }
+
+    fn apply_owner_vehicle_handoff(
+        owner_vehicle: &mut HashMap<PlayerId, NetEntityId>,
+        net_id: NetEntityId,
+        old_owner: PlayerId,
+        new_owner: PlayerId,
+    ) {
+        if owner_vehicle.get(&old_owner) == Some(&net_id) {
+            owner_vehicle.remove(&old_owner);
+        }
+        if new_owner.is_valid() {
+            owner_vehicle.entry(new_owner).or_insert(net_id);
+        }
+    }
+
+    fn clear_player_seat(state: &mut PlayerState) {
+        state.flags &= !player_flags::IN_VEHICLE;
+        state.seat_idx = -1;
+        state.veh_net_id = NetEntityId::NONE;
+        state.veh_model = 0;
+        state.veh_pos = [0.0; 3];
+        state.veh_heading = 0.0;
+    }
+
+    fn leave_vehicle_on_respawn(&mut self, player_id: PlayerId, now: Instant) {
+        self.exit_player_vehicle(player_id, now);
+        if let Some(client) = self.clients.get_mut(&player_id) {
+            Self::clear_player_seat(&mut client.latest_state);
+            client.latest_state.flags &= !player_flags::DEAD;
+            client.awaiting_respawn_until = Some(now + RESPAWN_TELEPORT_GRACE);
+            client.latest_state_client_ms = 0;
+            client.recent_seated_frames.clear();
+            client.pending_vehicle_stamp = None;
+        }
+    }
+
+    // Reserving an occupied seat is atomic: the previous seat, if any, is
+    // still held. Publish that same result to observers instead of unseating
+    // the avatar while the vehicle continues to list it as a passenger.
+    fn restore_seat_after_rejection(
+        &mut self,
+        client_id: PlayerId,
+        bucket: u32,
+        state: &mut PlayerState,
+    ) {
+        let authority = &self.entity_authority;
+        if let Some((id, seat)) = authority.player_seat(client_id)
+            && authority.bucket_of(id) == bucket
+            && let Some(car) = authority.vehicle(id)
+        {
+            state.flags |= player_flags::IN_VEHICLE;
+            state.seat_idx = seat;
+            state.veh_net_id = id;
+            state.veh_model = if seat == 0 { car.model } else { 0 };
+            state.veh_pos = car.pos;
+            state.veh_heading = 2.0 * car.rot_quat[2].atan2(car.rot_quat[3]);
+        } else {
+            self.entity_authority.release_player_seat(client_id);
+            Self::clear_player_seat(state);
         }
     }
 
@@ -9047,6 +9632,45 @@ impl Server {
                 || state.pos[2] > MAX_WORLD_Z)
         {
             return;
+        }
+        // Before the first ID reaches the driver, LocalState and LocalVehicleState
+        // can arrive in either order. Match only a car this sender is driving, then
+        // apply the same sequence, ownership and motion checks as any other update.
+        if !state.net_id.is_valid()
+            && state.flags & VEHICLE_FLAG_AMBIENT_PROMOTE == 0
+            && let Some((id, 0)) = self.entity_authority.player_seat(client_id)
+            && let Some(c) = self.clients.get(&client_id)
+            && self.entity_authority.bucket_of(id) == c.routing_bucket
+            && let Some(car) = self.entity_authority.vehicle(id)
+            && car.model == state.model
+            && car.owner == client_id
+        {
+            // Game clients send the anonymous car before the player pose. If a
+            // subsequent provisional pose has already advanced this same car,
+            // don't rewind it or spawn a second copy, even if a pose was lost.
+            if pkt_seq != 0
+                && let Some(latest) = c.recent_seated_frames.back()
+                && latest.recent(id, now)
+                && let Some(driver_seq) = latest.provisional_seq
+                && driver_seq != 0
+                && seq_is_stale(driver_seq, pkt_seq)
+                && !same_vehicle_frame(latest.pos, state.pos)
+                && americasm_proto::sync::nearest_owned_vehicle(
+                    std::iter::once(car),
+                    client_id,
+                    state.model,
+                    state.pos,
+                ) == Some(id)
+            {
+                return;
+            }
+            if c.recent_seated_frames
+                .iter()
+                .rev()
+                .any(|frame| frame.recent(id, now) && same_vehicle_frame(frame.pos, state.pos))
+            {
+                state.net_id = id;
+            }
         }
         if pkt_seq != 0
             && state.net_id.is_valid()
@@ -9121,6 +9745,20 @@ impl Server {
         let is_new_spawn =
             !state.net_id.is_valid() || self.entity_authority.vehicle(state.net_id).is_none();
         if is_new_spawn {
+            if !state.net_id.is_valid()
+                && pkt_seq != 0
+                && state.flags & VEHICLE_FLAG_AMBIENT_PROMOTE == 0
+                && self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.retired_registration_seq)
+                    .is_some_and(|last| seq_is_stale(last, pkt_seq))
+            {
+                return;
+            }
+            if self.entity_authority.recently_retired(state.net_id) {
+                return;
+            }
             let policy = self.config.rate_limit;
             let action = match self.clients.get_mut(&client_id) {
                 Some(c) => c.guard.allow_event(&policy, now),
@@ -9185,6 +9823,7 @@ impl Server {
             }
             None => return,
         };
+        let update_model = state.model;
         let (update_pos, update_vel) = (state.pos, state.vel);
         // With anticheat off only the seated driver keeps the unchecked fast path. Adopting an
         // existing vehicle (or moving one obtained through a distance-migration claim) always
@@ -9215,29 +9854,43 @@ impl Server {
                 {
                     let authority = &self.entity_authority;
                     if let Some(c) = self.clients.get_mut(&client_id) {
+                        if created && !req_net_id.is_valid() && pkt_seq != 0 {
+                            c.anonymous_registration = Some(AnonymousRegistration {
+                                vehicle: net_id,
+                                packet_seq: pkt_seq,
+                                model: update_model,
+                                pos: update_pos,
+                                at: now,
+                            });
+                        }
                         // Stamp the car with the `tick_ms` of the LocalState from the same frame
                         // (matched on position, whichever datagram came first). Until that
                         // arrives, estimate it from how far the car moved since the driver's
                         // newest LocalState; the arrival time on the driver's clock is the last
                         // resort, as it runs late by this packet's share of the uplink jitter.
-                        let fresh = |at: &Instant| {
-                            now.saturating_duration_since(*at) <= VEHICLE_STAMP_PAIR_WINDOW
-                        };
-                        let exact =
-                            c.recent_seated_frames.iter().rev().find(|(_, pos, at)| {
-                                fresh(at) && same_vehicle_frame(*pos, update_pos)
-                            });
-                        if let Some(&(client_ms, _, _)) = exact {
+                        let exact = c.recent_seated_frames.iter().rev().find(|frame| {
+                            frame.recent(net_id, now) && same_vehicle_frame(frame.pos, update_pos)
+                        });
+                        if let Some(frame) = exact {
                             self.vehicle_relay_stamps
-                                .insert(net_id, (client_id, client_ms.max(1)));
-                            c.pending_vehicle_stamp = None;
+                                .insert(net_id, (client_id, frame.client_ms.max(1)));
+                            if c.pending_vehicle_stamp
+                                .is_some_and(|(id, _, _)| id == net_id)
+                            {
+                                c.pending_vehicle_stamp = None;
+                            }
                         } else {
                             let by_motion = c
                                 .recent_seated_frames
                                 .back()
-                                .filter(|(_, _, at)| fresh(at))
-                                .and_then(|&(client_ms, pos, _)| {
-                                    stamp_from_motion(client_ms, pos, update_pos, update_vel)
+                                .filter(|frame| frame.recent(net_id, now))
+                                .and_then(|frame| {
+                                    stamp_from_motion(
+                                        frame.client_ms,
+                                        frame.pos,
+                                        update_pos,
+                                        update_vel,
+                                    )
                                 });
                             let server_ms =
                                 now.saturating_duration_since(self.started_at).as_millis() as u64;
@@ -9988,7 +10641,7 @@ impl Server {
                     }
                 }
             }
-            ReliableMsg::PlayerDied(mut died) => {
+            ReliableMsg::PlayerDied(died) => {
                 let policy = self.config.rate_limit;
                 let (action, last_self_report, client_bucket) =
                     match self.clients.get_mut(&client_id) {
@@ -10001,6 +10654,11 @@ impl Server {
                     };
                 if action != StrikeAction::Allow {
                     self.apply_client_strike_action(client_id, "death event flood", action);
+                    return;
+                }
+                // A server death can reach the game after it sent its own
+                // report. The active hospital already owns this life.
+                if self.has_pending_respawn(client_id) {
                     return;
                 }
                 let server_confirmed_dead =
@@ -10019,12 +10677,18 @@ impl Server {
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.last_self_death_report = Some(now);
                 }
-                died.player_id = client_id;
-                let death_pos = self
+                let authoritative_pos = self
                     .clients
                     .get(&client_id)
                     .filter(|c| c.has_state)
-                    .map_or(died.pos, |c| c.latest_state.pos);
+                    .map(|c| c.latest_state.pos);
+                let died = sanitize_client_player_died(
+                    died,
+                    client_id,
+                    authoritative_pos,
+                    server_confirmed_dead,
+                );
+                let death_pos = died.pos;
                 self.broadcast_reliable_in_bucket(
                     client_bucket,
                     ReliableMsg::PlayerDied(died),
@@ -10050,7 +10714,16 @@ impl Server {
                     );
                     self.flush_script_outputs(now);
                 }
-                let claimed = self.script_owns_respawn(client_id);
+                let pending_script_respawn = self.has_pending_respawn(client_id);
+                let claimed =
+                    self.script_revived_in_hook.remove(&client_id) || pending_script_respawn;
+                if !server_confirmed_dead && pending_script_respawn {
+                    // Keep `lag_comp.is_dead` aligned with script-owned environmental deaths
+                    // (e.g. `player:downed`) so `is_respawning_player` stays true even if a
+                    // script clears the flag right before `RevivePlayer`, without marking
+                    // unclaimed freeroam self-reports dead (`SEC-02`).
+                    self.lag_comp.set_player_health(client_id, 0.0);
+                }
                 if self.sp_switches.server_controls_respawn && !claimed {
                     self.trigger_server_respawn(client_id, now);
                 } else if server_confirmed_dead
@@ -10947,7 +11620,7 @@ impl Server {
         for i in 0..self.scratch_mirror_ids.len() {
             let bot_id = self.scratch_mirror_ids[i];
             if anchor_driving {
-                let net_id = self.ensure_owner_vehicle(bot_id, anchor_state.veh_model);
+                let net_id = self.ensure_bot_vehicle(bot_id, anchor_state.veh_model);
                 self.scratch_mirror_vehs.push((bot_id, net_id));
             } else if self.owner_vehicle.contains_key(&bot_id) {
                 self.release_owner_vehicle(bot_id);
@@ -10985,7 +11658,7 @@ impl Server {
                 .map(|rec| rec.model)
                 .filter(|&m| m != 0)
                 .unwrap_or(default_drive_model);
-            let net_id = self.ensure_owner_vehicle(bot_id, model);
+            let net_id = self.ensure_bot_vehicle(bot_id, model);
             drive_vehs.push((bot_id, net_id, model));
         }
         // A mirror bot's car copies the anchor car's rotation and velocities.
@@ -11027,7 +11700,7 @@ impl Server {
                     continue;
                 };
                 let car = if sample.state.veh_model != 0 && sample.state.seat_idx >= 0 {
-                    self.ensure_owner_vehicle(bot_id, sample.state.veh_model)
+                    self.ensure_bot_vehicle(bot_id, sample.state.veh_model)
                 } else {
                     if self.owner_vehicle.contains_key(&bot_id) {
                         self.release_owner_vehicle(bot_id);
@@ -11286,18 +11959,23 @@ impl Server {
         }
     }
 
-    fn ensure_owner_vehicle(&mut self, owner: PlayerId, model: u64) -> NetEntityId {
+    fn ensure_bot_vehicle(&mut self, owner: PlayerId, model: u64) -> NetEntityId {
         let (bucket, pos, heading) = self
-            .clients
+            .bots
             .get(&owner)
-            .map(|c| (c.routing_bucket, c.latest_state.pos, c.latest_state.heading))
-            .or_else(|| {
-                self.bots
-                    .get(&owner)
-                    .map(|b| (b.routing_bucket, b.latest_state.pos, b.latest_state.heading))
-            })
+            .map(|b| (b.routing_bucket, b.latest_state.pos, b.latest_state.heading))
             .unwrap_or((DEFAULT_ROUTING_BUCKET, [0.0; 3], 0.0));
+        self.ensure_owner_vehicle_at(owner, bucket, model, pos, heading)
+    }
 
+    fn ensure_owner_vehicle_at(
+        &mut self,
+        owner: PlayerId,
+        bucket: u32,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> NetEntityId {
         // Unify driver `StateSnapshot.veh_net_id` and `VehicleSnapshot.net_id` under `EntityAuthority` (`P0-08`).
         if let Ok(net_id) = self.entity_authority.ensure_driver_vehicle(
             owner,
@@ -11337,14 +12015,79 @@ impl Server {
         net_id
     }
 
+    fn has_pending_respawn(&self, player_id: PlayerId) -> bool {
+        crate::resource_mgr::RESPAWN_FLAGS.iter().any(|key| {
+            matches!(
+                self.state_bags.get(BagTarget::Player(player_id), key),
+                Some(BagValue::Bool(true))
+            )
+        })
+    }
+
+    // Environmental deaths can be owned by the hospital script without
+    // PvP damage. Its previous flags remain visible until world ops finish.
+    fn is_respawning_player(&self, player_id: PlayerId) -> bool {
+        self.lag_comp.is_dead(player_id) || self.has_pending_respawn(player_id)
+    }
+
     fn script_owns_respawn(&mut self, player_id: PlayerId) -> bool {
-        self.script_revived_in_hook.remove(&player_id)
-            || ["player:downed", "death:respawnPending"].iter().any(|key| {
-                matches!(
-                    self.state_bags.get(BagTarget::Player(player_id), key),
-                    Some(BagValue::Bool(true))
-                )
-            })
+        self.script_revived_in_hook.remove(&player_id) || self.has_pending_respawn(player_id)
+    }
+
+    /// The VM that owned a queued timer may have been stopped, reloaded or
+    /// quarantined. Resolve its final writes before deciding who still needs
+    /// the built-in respawn, including earlier patients of the same resource.
+    fn recover_abandoned_respawns(&mut self, now: Instant) {
+        let abandoned = self.resource_mgr.host().drain_abandoned_player_flags();
+        if abandoned.is_empty() {
+            return;
+        }
+        let mut affected = BTreeMap::new();
+        for (pid, key) in abandoned {
+            let target = BagTarget::Player(pid);
+            if !self.clients.contains_key(&pid)
+                || !matches!(self.state_bags.get(target, key), Some(BagValue::Bool(true)))
+            {
+                continue;
+            }
+            *affected.entry(pid).or_insert(false) |= key == "player:downed";
+            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                target,
+                key,
+                BagValue::Bool(false),
+                key == "player:downed",
+            ) && delta.replicated
+            {
+                self.pending_state_bag_deltas
+                    .insert((target, delta.key.clone()), delta);
+            }
+        }
+        for (pid, had_prompt) in affected {
+            if self.has_pending_respawn(pid)
+                || self.script_revived_in_hook.contains(&pid)
+                || !(self.sp_switches.server_controls_respawn || self.lag_comp.is_dead(pid))
+            {
+                continue;
+            }
+            self.trigger_server_respawn(pid, now);
+            // Close a downed prompt after any last messages the VM queued.
+            // No hospital metadata: this is the server's fallback spawn.
+            if had_prompt && let Ok(payload) = encode_script_args(&[]) {
+                self.queue_client_reliable(
+                    pid,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(pid),
+                        name: "cta:death:respawnAt".into(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+            // The death hook may still be on the stack. Its fallback must not run twice.
+            self.script_revived_in_hook.insert(pid);
+        }
     }
 
     fn trigger_server_respawn(&mut self, player_id: PlayerId, now: Instant) {
@@ -11352,6 +12095,20 @@ impl Server {
             return;
         };
         let respawn = self.world_state.build_respawn(player_id, ped_model);
+        self.leave_vehicle_on_respawn(player_id, now);
+        let target = BagTarget::Player(player_id);
+        if matches!(
+            self.state_bags.get(target, "spawn:alive"),
+            Some(BagValue::Bool(false))
+        ) && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+            target,
+            "spawn:alive",
+            BagValue::Bool(true),
+            true,
+        ) {
+            self.pending_state_bag_deltas
+                .insert((target, delta.key.clone()), delta);
+        }
         self.anticheat_v2
             .grant_teleport_grace(player_id, respawn.pos, now, RESPAWN_TELEPORT_GRACE);
         self.lag_comp.reset_player_health(player_id, respawn.health);
@@ -11378,7 +12135,9 @@ impl Server {
         self.broadcast_reliable_in_bucket(bucket, ReliableMsg::ServerRespawn(respawn), None, now);
     }
 
-    fn step_world_sync(&mut self, now: Instant) {
+    /// Returns the wall time for the scheduled script phase, including
+    /// the host snapshot and flushing edits. Receive handlers are timed separately.
+    fn step_world_sync(&mut self, now: Instant) -> Duration {
         let now_ms = self.elapsed_ms_u32(now);
         self.scratch_player_positions.clear();
         for c in self.clients.values() {
@@ -11456,14 +12215,16 @@ impl Server {
             );
         }
 
-        if !self.resource_mgr.catalog().running().is_empty() {
-            self.sync_script_snapshot();
-            let dt_ms = self.tick_interval.as_millis().min(u128::from(u32::MAX)) as u32;
-            if let Err(err) = self.resource_mgr.tick(dt_ms) {
-                tracing::debug!(%err, "Lua resource tick isolated error");
-            }
-            self.flush_script_outputs(now);
+        if self.resource_mgr.catalog().running().is_empty() {
+            return Duration::ZERO;
         }
+        let started = Instant::now();
+        self.sync_script_snapshot();
+        if let Err(err) = self.resource_mgr.tick_fixed(self.config.tick_rate_hz) {
+            tracing::debug!(%err, "Lua resource tick isolated error");
+        }
+        self.flush_script_outputs(now);
+        started.elapsed()
     }
 
     /// Rebuilds the V3 OneSync Infinity 80 m spatial hash grid, computes per-observer
@@ -12077,6 +12838,16 @@ impl Server {
                 let Some(msg) = c.pending_join_msgs.pop_front() else {
                     break;
                 };
+                // Resolve deferred doors against the client's current routing bucket at
+                // delivery time so live/bucket changes win and bucket-exit resets stay intact.
+                let msg = match msg {
+                    ReliableMsg::DoorState(old) => ReliableMsg::DoorState(resolve_deferred_door(
+                        &self.world_state,
+                        c.routing_bucket,
+                        old.door_hash,
+                    )),
+                    msg => msg,
+                };
                 to_send.push((c.player_id, msg));
             }
         }
@@ -12148,15 +12919,8 @@ impl Server {
                     .map(|age| resample_vehicle_state(stored, age));
                 let veh = resampled.as_ref().unwrap_or(stored);
                 let bucket = self.entity_authority.bucket_of(veh.net_id);
-                let dirty = self
-                    .last_broadcast_vehicles
-                    .get(&veh.net_id)
-                    .is_none_or(|prev| vehicle_state_changed(prev, veh));
-                if dirty {
-                    self.last_broadcast_vehicles
-                        .insert(veh.net_id, (veh.pos, veh.rot_quat, veh.vel, veh.flags));
-                }
-                self.compact_vehicles.push_vehicle(veh, dirty, bucket);
+                let delivery = VehicleDelivery::observe(&mut self.last_broadcast_vehicles, veh);
+                self.compact_vehicles.push_vehicle(veh, delivery, bucket);
             }
             if self.last_broadcast_vehicles.len() > self.entity_authority.len() {
                 let auth = &self.entity_authority;
@@ -12536,12 +13300,32 @@ impl Server {
         }
     }
 
-    fn forget_peer(&mut self, raw: u32) {
+    fn prune_deferred_peer(
+        pending: &mut VecDeque<ReliableMsg>,
+        peer: PlayerId,
+        departure: PeerDeparture,
+    ) {
+        // The paced join snapshot can outlive the peer it describes. A bucket
+        // change only hides the avatar: player bags aren't replayed on return.
+        let target = BagTarget::Player(peer);
+        pending.retain_mut(|msg| match msg {
+            ReliableMsg::PlayerJoin { player } => player.player_id != peer,
+            ReliableMsg::StateBagDelta(delta) if departure == PeerDeparture::Disconnect => {
+                delta.target != target
+            }
+            ReliableMsg::StateBagBatch(deltas) if departure == PeerDeparture::Disconnect => {
+                deltas.retain(|delta| delta.target != target);
+                !deltas.is_empty()
+            }
+            _ => true,
+        });
+    }
+
+    fn forget_peer(&mut self, peer: PlayerId, departure: PeerDeparture) {
+        let raw = u32::from(peer.raw());
         for other in self.clients.values_mut() {
             other.seen_peers.remove(raw);
-            other.pending_join_msgs.retain(|msg| {
-                !matches!(msg, ReliableMsg::PlayerJoin { player } if u32::from(player.player_id.raw()) == raw)
-            });
+            Self::prune_deferred_peer(&mut other.pending_join_msgs, peer, departure);
             other.peer_priority.remove(&raw);
         }
     }
@@ -12639,6 +13423,26 @@ impl Server {
         true
     }
 
+    fn retire_player_bags(
+        bags: &mut StateBagStore,
+        pending: &mut BTreeMap<(BagTarget, String), StateBagDelta>,
+        client_id: PlayerId,
+    ) {
+        // PlayerLeave only reaches the same bucket and travels on a different
+        // lane. Send final public deletes behind any in-flight bag updates.
+        let retired = bags.remove_player_with_deltas(client_id);
+        let orphan_client_bags = bags.remove_client_owned_keys(client_id);
+        for delta in retired.into_iter().chain(orphan_client_bags) {
+            pending.insert((delta.target, delta.key.clone()), delta);
+        }
+        pending.retain(|(target, _), delta| {
+            *target != BagTarget::Player(client_id)
+                || (delta.replicated
+                    && matches!(delta.value, BagValue::Null)
+                    && owner_private_bag_owner(delta).is_none())
+        });
+    }
+
     /// Ends a client's session. `client_quit` is set when the client itself said Disconnect.
     fn end_client_session(
         &mut self,
@@ -12657,16 +13461,23 @@ impl Server {
         self.lag_comp.remove_player(client_id);
         self.voice_router.remove_player(client_id);
         self.economy_bridge.unregister_player(client_id);
-        self.state_bags.remove_player(client_id);
-        let orphan_client_bags = self.state_bags.remove_client_owned_keys(client_id);
-        for delta in orphan_client_bags {
-            self.pending_state_bag_deltas
-                .insert((delta.target, delta.key.clone()), delta);
+        if !self
+            .clients
+            .values()
+            .any(|c| c.identity_id == client.identity_id)
+            && self
+                .economy
+                .get(client.identity_id.as_str())
+                .is_some_and(PlayerAccount::is_default)
+        {
+            self.economy.remove_in_memory(client.identity_id.as_str());
         }
-        self.pending_state_bag_deltas
-            .retain(|(target, _), _| *target != BagTarget::Player(client_id));
-        let raw_cid = u32::from(client_id.raw());
-        self.forget_peer(raw_cid);
+        Self::retire_player_bags(
+            &mut self.state_bags,
+            &mut self.pending_state_bag_deltas,
+            client_id,
+        );
+        self.forget_peer(client_id, PeerDeparture::Disconnect);
         let _ = self.spatial_grid.remove_observer(client_id);
         self.anticheat_v2.remove_player(client_id);
         self.anticheat_last_emit.retain(|(p, _), _| *p != client_id);
@@ -12683,11 +13494,13 @@ impl Server {
             .values()
             .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
             .collect();
-        let pruned_orphans = self
+        // The migration below also prunes orphaned peds and props. Only
+        // deleted vehicles belong in the reliable vehicle removal event.
+        for net_id in self
             .entity_authority
-            .prune_orphaned_on_disconnect(client_id);
-        for net_id in pruned_orphans {
-            self.vehicles.remove(&net_id);
+            .prune_orphaned_vehicles_on_disconnect(client_id)
+        {
+            self.on_vehicle_deleted(net_id);
         }
         let ownership_transfers = self
             .entity_authority
@@ -13547,6 +14360,24 @@ impl Server {
         }
     }
 
+    fn set_equipment_grant(&mut self, cta_id: &str, weapon_hash: u32, granted: bool) -> bool {
+        let changed = if granted {
+            self.economy.grant_weapon(cta_id, weapon_hash)
+        } else {
+            self.economy.revoke_weapon(cta_id, weapon_hash)
+        };
+        if changed {
+            self.persist_economy(cta_id);
+            return true;
+        }
+        // The store returns false for both a no-op and a failed save that
+        // rolled back. Only repeat the event if the exact grant already matches.
+        self.economy
+            .get(cta_id)
+            .is_some_and(|account| account.weapons.contains(&weapon_hash))
+            == granted
+    }
+
     fn persist_economy(&self, cta_id: &str) {
         if let Some(acc) = self.economy.get(cta_id) {
             self.economy_bridge.mirror_account(acc.clone());
@@ -13764,8 +14595,9 @@ fn send_compact_snapshots_for_client(
     let id = client.player_id;
     let recipient_raw = u32::from(id.raw());
     let recipient_pos = client.latest_state.pos;
-    let near_sq = crate::interest::NEAR_RADIUS_M * crate::interest::NEAR_RADIUS_M;
-    let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
+    let ack = client
+        .has_acked_snapshot
+        .then_some((client.acked_snapshot_tick, client.acked_bits));
     let recipient_bucket = client.routing_bucket;
 
     candidates.clear();
@@ -13782,54 +14614,14 @@ fn send_compact_snapshots_for_client(
         let dx = recipient_pos[0] - spos[0];
         let dy = recipient_pos[1] - spos[1];
         let dist_sq = dx * dx + dy * dy;
-        let is_near = dist_sq <= near_sq;
-
-        // Acked-baseline dirty check: if this client has NOT yet acknowledged a snapshot tick
-        // covering `actor_changed_tick` (e.g. due to WAN packet loss), keep treating the actor
-        // as dirty even after the actor stops moving!
-        let entry = client.peer_priority.entry(raw_sid).or_insert((0.0, 0));
-        let acked_dirty = first_sync
-            || is_dirty
-            || actor_changed_tick > entry.1
-            || (client.has_acked_snapshot
-                && !(entry.1 >= actor_changed_tick
-                    && snapshot_received(client.acked_snapshot_tick, client.acked_bits, entry.1)));
-
-        // Starvation-proof priority accumulator: deferred peers keep accumulating priority until sent.
-        let delta_prio: f32 = if first_sync {
-            1000.0
-        } else if acked_dirty {
-            if is_near {
-                12.0
-            } else if dist_sq <= mid_sq {
-                5.0
-            } else {
-                2.0
-            }
-        } else {
-            0.5
+        let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
+        let is_near = tier == crate::interest::InterestTier::Near;
+        let entry = client.peer_priority.entry(raw_sid).or_default();
+        let Some(prio) =
+            entry.priority_for_tick(first_sync, is_dirty, actor_changed_tick, ack, tier, phase)
+        else {
+            continue;
         };
-        entry.0 = (entry.0 + delta_prio).min(10_000.0);
-        let prio = entry.0;
-
-        // Rate-cadence filter (bypassed when accumulated priority reaches threshold so deferred
-        // or unacked peers are NEVER starved!).
-        if !first_sync && prio < 10.0 {
-            if !acked_dirty {
-                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
-                    continue;
-                }
-            } else if !is_near {
-                if dist_sq <= mid_sq {
-                    if (phase & 1) != 0 {
-                        continue;
-                    }
-                } else if (phase % 5) != 0 {
-                    continue;
-                }
-            }
-        }
-
         candidates.push((idx, raw_sid, prio, first_sync, is_near));
     }
 
@@ -13837,13 +14629,16 @@ fn send_compact_snapshots_for_client(
         return;
     }
 
-    // Order highest-priority actors first (deterministic tie-break by actor index).
+    // Order highest-priority actors first, rotating equal-priority ties from `actor_cursor`.
     if max_egress_bps > 0 && candidates.len() > 1 {
-        candidates.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor);
     }
 
     let mut count_offset = 0usize;
     let mut pkt_count = 0usize;
+    let mut pkt_start_idx = 0usize;
+    let mut any_sent = false;
+    let mut stopped_at: Option<usize> = None;
     let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
     let mut budget_exhausted = false;
     // Defer `seen_peers` / `peer_priority` commit until the packet passes egress budget & sends (`P0-11`).
@@ -13856,8 +14651,7 @@ fn send_compact_snapshots_for_client(
                 client.seen_peers.insert(raw_sid);
             }
             if let Some(p) = client.peer_priority.get_mut(&raw_sid) {
-                p.0 = 0.0;
-                p.1 = server_tick;
+                p.sent(server_tick);
             }
         }
     };
@@ -13884,6 +14678,7 @@ fn send_compact_snapshots_for_client(
         {
             let wire_cost = tx_buf.len() as f64 + overhead;
             if max_egress_bps > 0 && client.egress_budget_bytes < wire_cost {
+                stopped_at = Some(pkt_start_idx);
                 budget_exhausted = true;
                 break;
             }
@@ -13898,26 +14693,30 @@ fn send_compact_snapshots_for_client(
                 overhead,
             ) {
                 // Not sent: these peers keep their priority and first-sync state.
+                stopped_at = Some(pkt_start_idx);
                 budget_exhausted = true;
                 break;
             }
             commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            any_sent = true;
             pkt_count = 0;
         }
 
         if pkt_count == 0 {
             let min_pkt_cost = (PACKET_HEADER_SIZE + 9 + record.len()) as f64 + overhead;
             if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+                stopped_at = Some(idx);
                 budget_exhausted = true;
                 break;
             }
             let hdr = client.reliable.next_unreliable_header();
             count_offset = begin_compact_state_snapshot(hdr, server_tick, server_time_ms, tx_buf);
+            pkt_start_idx = idx;
         } else if max_egress_bps > 0
             && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
         {
             // Flush what already fits within the client's bandwidth budget, then stop for this tick!
-            if flush_compact_packet(
+            let sent = flush_compact_packet(
                 client,
                 socket,
                 tx_buf,
@@ -13926,9 +14725,12 @@ fn send_compact_snapshots_for_client(
                 count_offset,
                 pkt_count,
                 overhead,
-            ) {
+            );
+            if sent {
                 commit_sent_peers(client, &pkt_peers[..pkt_count]);
+                any_sent = true;
             }
+            stopped_at = Some(if sent { idx } else { pkt_start_idx });
             pkt_count = 0;
             budget_exhausted = true;
             break;
@@ -13954,8 +14756,103 @@ fn send_compact_snapshots_for_client(
             )
         {
             commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            any_sent = true;
+        } else {
+            stopped_at = Some(pkt_start_idx);
         }
     }
+    if any_sent && let Some(cursor) = stopped_at {
+        client.actor_cursor = cursor;
+    }
+}
+
+/// Returns `Some(next_model)` when a script appearance change actually switched `ped_model`.
+fn script_appearance_model_change(prev_model: u64, next_model: u64) -> Option<u64> {
+    (next_model != prev_model).then_some(next_model)
+}
+
+/// Sanitizes a client-reported `PlayerDied` event before bucket broadcast and Lua dispatch:
+/// enforces the sender's `player_id`, substitutes the server's last known position (falling back
+/// to finite client coords or `[0, 0, 0]`), and strips client-supplied `killer_id` / `weapon_hash`
+/// on unconfirmed environmental self-reports.
+fn sanitize_client_player_died(
+    mut died: PlayerDied,
+    client_id: PlayerId,
+    authoritative_pos: Option<[f32; 3]>,
+    server_confirmed_dead: bool,
+) -> PlayerDied {
+    died.player_id = client_id;
+    let fallback_pos = if died.pos.iter().all(|v| v.is_finite()) {
+        died.pos
+    } else {
+        [0.0; 3]
+    };
+    died.pos = authoritative_pos.unwrap_or(fallback_pos);
+    if !server_confirmed_dead {
+        died.killer_id = None;
+        died.weapon_hash = 0;
+    }
+    died
+}
+
+/// Coalesces deferred `DoorState` updates into `pending` by `door_hash` in O(M + K),
+/// preserving all unrelated messages in order and bounding deferred doors to unique hashes.
+fn enqueue_deferred_doors(pending: &mut VecDeque<ReliableMsg>, doors: Vec<DoorState>) {
+    if doors.is_empty() {
+        return;
+    }
+    let mut existing: HashMap<u32, usize> = HashMap::new();
+    for (idx, msg) in pending.iter().enumerate() {
+        if let ReliableMsg::DoorState(d) = msg {
+            existing.insert(d.door_hash, idx);
+        }
+    }
+    for door in doors {
+        if let Some(&idx) = existing.get(&door.door_hash) {
+            pending[idx] = ReliableMsg::DoorState(door);
+        } else {
+            let idx = pending.len();
+            existing.insert(door.door_hash, idx);
+            pending.push_back(ReliableMsg::DoorState(door));
+        }
+    }
+}
+
+/// Resolves a deferred `DoorState` against `bucket` at delivery time, preserving explicit
+/// closed/unlocked resets for doors absent in both `bucket` and the global table.
+fn resolve_deferred_door(
+    world_state: &WorldStateManager,
+    bucket: u32,
+    door_hash: u32,
+) -> DoorState {
+    world_state
+        .door_in_bucket(bucket, door_hash)
+        .cloned()
+        .unwrap_or(DoorState {
+            door_hash,
+            locked: false,
+            open_ratio: 0.0,
+        })
+}
+
+/// Orders actor snapshot candidates by descending accrued priority, breaking ties from
+/// `cursor % actor_count` so equal-priority actors share a saturated egress budget fairly.
+fn sort_snapshot_candidates(
+    candidates: &mut [(usize, u32, f32, bool, bool)],
+    actor_count: usize,
+    cursor: usize,
+) {
+    if candidates.len() <= 1 || actor_count == 0 {
+        return;
+    }
+    let start = cursor % actor_count;
+    candidates.sort_unstable_by(|a, b| {
+        b.2.total_cmp(&a.2).then_with(|| {
+            let ra = (a.0 + actor_count - start) % actor_count;
+            let rb = (b.0 + actor_count - start) % actor_count;
+            ra.cmp(&rb)
+        })
+    });
 }
 
 /// Finishes the open compact snapshot packet in `tx_buf`, encrypts and sends it, and charges its
@@ -14021,9 +14918,6 @@ fn send_compact_vehicles_for_client(
     }
     let recipient_raw = u32::from(client.player_id.raw());
     let recipient_pos = client.latest_state.pos;
-    let near_sq = crate::interest::NEAR_RADIUS_M * crate::interest::NEAR_RADIUS_M;
-    let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
-
     let recipient_bucket = client.routing_bucket;
     let limited = max_egress_bps > 0;
     let actor_reserve = if limited
@@ -14049,7 +14943,7 @@ fn send_compact_vehicles_for_client(
 
     for step in 0..total {
         let idx = (start + step) % total;
-        let (raw_vid, vpos, is_dirty, veh_bucket) = vehicles.meta[idx];
+        let (raw_vid, vpos, delivery, veh_bucket) = vehicles.meta[idx];
         if veh_bucket != recipient_bucket {
             continue;
         }
@@ -14058,22 +14952,10 @@ fn send_compact_vehicles_for_client(
         let dx = recipient_pos[0] - vpos[0];
         let dy = recipient_pos[1] - vpos[1];
         let dist_sq = dx * dx + dy * dy;
-        let is_near = dist_sq <= near_sq;
-
-        if !first_sync {
-            if !is_dirty {
-                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
-                    continue;
-                }
-            } else if !is_near {
-                if dist_sq <= mid_sq {
-                    if (phase & 1) != 0 {
-                        continue;
-                    }
-                } else if (phase % 5) != 0 {
-                    continue;
-                }
-            }
+        let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
+        let is_near = tier == crate::interest::InterestTier::Near;
+        if !delivery.due(first_sync, tier, phase) {
+            continue;
         }
 
         // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5, 15) guarantees recovery
@@ -14456,19 +15338,18 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
     }
 }
 
-
-/// The name chat shows for a player with a character: "First Last", trimmed, or `None` when the
-/// character has no name yet (the profile nickname is used then).
-fn chat_character_name(first: &str, last: &str) -> Option<String> {
-    let name = format!("{} {}", first.trim(), last.trim());
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
-
 #[cfg(test)]
 mod chat_name_tests {
     use super::chat_character_name;
+
+    #[test]
+    fn chat_keeps_the_character_name_on_one_line_like_proximity_chat() {
+        assert_eq!(
+            chat_character_name("Ana\nMaría", "\tDe  León").as_deref(),
+            Some("Ana María De León")
+        );
+        assert_eq!(chat_character_name("\r", "\u{7}"), None);
+    }
 
     #[test]
     fn chat_uses_the_character_name() {
@@ -14517,6 +15398,36 @@ mod tests {
         });
         assert!(server.is_whitelist_only());
         server.shutdown();
+    }
+
+    #[test]
+    fn publication_timing_distinguishes_start_delay_from_work_before_the_snapshot() {
+        let ms = Duration::from_millis;
+        let mut timing = super::PublicationTiming::default();
+        // On-time step, 12 ms receiving and 13 ms running resources.
+        timing.observe(ms(40), ms(0), ms(40), ms(25), 12_000, ms(13));
+        assert_eq!(timing.last_start_us, 65_000);
+        assert_eq!(timing.last_late_us, 25_000);
+        assert_eq!(timing.last_preparation_us, 25_000);
+        assert_eq!(timing.last_receive_us, 12_000);
+        assert_eq!(timing.last_scripts_us, 13_000);
+        assert_eq!(timing.misses, 1);
+        // Same lateness from the caller alone. Count a publication just once.
+        timing.observe(ms(105), ms(25), ms(40), ms(0), 0, ms(0));
+        assert_eq!(timing.last_late_us, 25_000);
+        assert_eq!(timing.misses, 2);
+        // Strict half-interval threshold, even at sub-microsecond precision.
+        for hz in [5, 25, 120] {
+            let period = Duration::from_secs_f64(1.0 / f64::from(hz));
+            timing.observe(ms(0), ms(0), period, period / 2, 0, ms(0));
+            assert!(!timing.missed);
+            timing.observe(ms(0), period / 2, period, Duration::from_nanos(1), 0, ms(0));
+            assert!(timing.missed);
+        }
+        timing.observe_non_tick(ms(1), ms(1));
+        timing.observe_non_tick(ms(1), ms(26));
+        assert_eq!(timing.non_tick_overruns, 1);
+        assert_eq!(timing.misses, 5);
     }
 
     #[test]
@@ -14853,6 +15764,154 @@ mod tests {
     }
 
     #[test]
+    fn deferred_join_other_bucket_observer_retires_a_public_bag_on_its_own_lane() {
+        let gone = PlayerId(42);
+        let target = BagTarget::Player(gone);
+        let mut bags = StateBagStore::new();
+        let mut pending = BTreeMap::new();
+        let public = bags.apply_authoritative(target, "downed", BagValue::Bool(true), true);
+        bags.apply_authoritative(target, "server_only", BagValue::Bool(true), false);
+        bags.apply_authoritative(target, "bank", BagValue::Float(42.), true);
+        bags.apply_authoritative(target, "economy:test", BagValue::Bool(true), true);
+        let other = bags.apply_authoritative(
+            BagTarget::Player(PlayerId(43)),
+            "downed",
+            BagValue::Bool(true),
+            true,
+        );
+        pending.insert((other.target, other.key.clone()), other.clone());
+        let newer = bags.apply_authoritative(target, "downed", BagValue::Bool(false), true);
+        pending.insert((target, newer.key.clone()), newer);
+        Server::retire_player_bags(&mut bags, &mut pending, gone);
+        assert_eq!(bags.len(), 1);
+        assert_eq!(
+            pending.get(&(other.target, other.key.clone())),
+            Some(&other)
+        );
+        // Other buckets receive public player bags but never this PlayerLeave.
+        // On the same bag lane an earlier, delayed positive is received first.
+        let mut observer = StateBagStore::new();
+        assert!(observer.apply_remote(&public));
+        for delta in pending.values() {
+            assert!(observer.apply_remote(delta));
+        }
+        assert_eq!(observer.get(target, "downed"), None);
+        assert!(
+            !observer.apply_remote(&public),
+            "stale update revived the player"
+        );
+        assert_eq!(pending.len(), 2, "private bag names or old writes escaped");
+        let retired = &pending[&(target, public.key.clone())];
+        assert_eq!(retired.value, BagValue::Null);
+        assert!(retired.replicated && retired.revision > public.revision);
+        let fresh = bags.apply_authoritative(target, "downed", BagValue::Bool(false), true);
+        assert!(observer.apply_remote(&fresh));
+        assert_eq!(observer.get(target, "downed"), Some(&fresh.value));
+    }
+
+    #[test]
+    fn deferred_join_preserves_already_pending_public_deletes_on_disconnect() {
+        let id = PlayerId(42);
+        let target = BagTarget::Player(id);
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(target, "hat", BagValue::Bool(true), true);
+        let gone = bags.apply_authoritative(target, "hat", BagValue::Null, true);
+        let private = bags.apply_authoritative(target, "bank", BagValue::Null, true);
+        let mut pending = BTreeMap::from([
+            ((target, gone.key.clone()), gone.clone()),
+            ((target, private.key.clone()), private),
+        ]);
+        Server::retire_player_bags(&mut bags, &mut pending, id);
+        assert_eq!(pending.into_values().collect::<Vec<_>>(), [gone]);
+    }
+
+    #[test]
+    fn deferred_join_disconnect_retires_only_the_departing_players_snapshot() {
+        let gone = PlayerId(42);
+        let other = PlayerId(43);
+        let mut bags = StateBagStore::new();
+        let downed = bags.apply_authoritative(
+            BagTarget::Player(gone),
+            "downed",
+            BagValue::Bool(true),
+            true,
+        );
+        let health =
+            bags.apply_authoritative(BagTarget::Player(gone), "health", BagValue::Float(0.), true);
+        let peer = bags.apply_authoritative(
+            BagTarget::Player(other),
+            "health",
+            BagValue::Float(85.),
+            true,
+        );
+        let global = bags.apply_authoritative(BagTarget::Global, "weather", BagValue::Int(1), true);
+        let outfit =
+            bags.apply_authoritative(BagTarget::Player(gone), "outfit", BagValue::Int(9), true);
+        let remaining =
+            bags.apply_authoritative(BagTarget::Player(other), "outfit", BagValue::Int(11), true);
+        let mut pending = VecDeque::from([
+            ReliableMsg::StateBagDelta(downed),
+            ReliableMsg::StateBagBatch(vec![peer.clone(), health, global.clone()]),
+            ReliableMsg::StateBagBatch(vec![outfit]),
+            ReliableMsg::StateBagDelta(remaining.clone()),
+        ]);
+        bags.remove_player(gone);
+        Server::prune_deferred_peer(&mut pending, gone, PeerDeparture::Disconnect);
+        assert_eq!(
+            pending,
+            VecDeque::from([
+                ReliableMsg::StateBagBatch(vec![peer, global]),
+                ReliableMsg::StateBagDelta(remaining),
+            ])
+        );
+    }
+
+    #[test]
+    fn deferred_join_bucket_change_cancels_only_the_old_join() {
+        let peer = PlayerId(42);
+        let join = |player_id| ReliableMsg::PlayerJoin {
+            player: PeerInfo {
+                player_id,
+                nickname: "peer".into(),
+                ped_model: 1,
+            },
+        };
+        let mut bags = StateBagStore::new();
+        let delta = bags.apply_authoritative(
+            BagTarget::Player(peer),
+            "downed",
+            BagValue::Bool(true),
+            true,
+        );
+        let kept = VecDeque::from([
+            ReliableMsg::StateBagDelta(delta.clone()),
+            join(PlayerId(43)),
+            ReliableMsg::StateBagBatch(vec![delta]),
+        ]);
+        let mut pending = kept.clone();
+        pending.push_front(join(peer));
+        Server::prune_deferred_peer(&mut pending, peer, PeerDeparture::BucketChange);
+        assert_eq!(pending, kept);
+        Server::prune_deferred_peer(&mut pending, peer, PeerDeparture::Disconnect);
+        bags.remove_player(peer);
+        let fresh = bags.apply_authoritative(
+            BagTarget::Player(peer),
+            "downed",
+            BagValue::Bool(false),
+            true,
+        );
+        pending.push_back(ReliableMsg::StateBagDelta(fresh.clone()));
+        // The reused ID's own baseline can precede its join. A bucket move
+        // must not discard that value or revive the previous occupant's data.
+        pending.push_back(join(peer));
+        Server::prune_deferred_peer(&mut pending, peer, PeerDeparture::BucketChange);
+        assert_eq!(
+            pending,
+            VecDeque::from([join(PlayerId(43)), ReliableMsg::StateBagDelta(fresh)])
+        );
+    }
+
+    #[test]
     fn review_departure_cancels_deferred_join() {
         let mut server = review_server();
         let (pid, _client) = review_connect(&mut server);
@@ -14869,7 +15928,7 @@ mod tests {
                     ped_model: 1,
                 },
             });
-        server.forget_peer(u32::from(other.raw()));
+        server.forget_peer(other, PeerDeparture::Disconnect);
         assert!(
             !server
                 .clients
@@ -14881,6 +15940,1634 @@ mod tests {
                     matches!(msg, ReliableMsg::PlayerJoin { player } if player.player_id == other)
                 })
         );
+    }
+
+    #[test]
+    fn pending_respawn_ignores_an_in_flight_death_report() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, _patient) = review_connect(&mut server);
+        let (peer, _observer) = review_connect(&mut server);
+        let now = Instant::now();
+        let report = || {
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1., 0., 30.],
+            })
+        };
+        let queued = |s: &Server| s.clients.get(&peer).unwrap().reliable.in_flight_count();
+        for (key, replicate) in [("player:downed", true), ("death:respawnPending", false)] {
+            server.lag_comp.set_player_health(pid, 0.0);
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    "hospital",
+                    BagTarget::Player(pid),
+                    key,
+                    BagValue::Bool(true),
+                    replicate,
+                )
+                .unwrap();
+            server.flush_script_outputs(now);
+            assert!(server.has_pending_respawn(pid));
+            let before = queued(&server);
+            server.handle_client_reliable(pid, report(), now);
+            assert_eq!(queued(&server), before, "duplicate broadcast for {key}");
+            assert!(
+                server
+                    .clients
+                    .get(&pid)
+                    .unwrap()
+                    .last_self_death_report
+                    .is_none()
+            );
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    "hospital",
+                    BagTarget::Player(pid),
+                    key,
+                    BagValue::Bool(false),
+                    replicate,
+                )
+                .unwrap();
+            server.flush_script_outputs(now);
+        }
+        server.lag_comp.reset_player_health(pid, 100.0);
+        let before = queued(&server);
+        server.handle_client_reliable(pid, report(), now);
+        assert!(queued(&server) > before);
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_self_death_report,
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn abandoned_respawn_timers_recover_once_without_affecting_a_live_owner() {
+        use americasm_proto::WorldSyncEvent;
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (first, mut observer) = review_connect(&mut server);
+        let (second, _second_client) = review_connect(&mut server);
+        let (third, _third_client) = review_connect(&mut server);
+        for id in [first, second, third] {
+            server.lag_comp.set_player_health(id, 0.0);
+        }
+        let now = Instant::now();
+        let hold = |server: &Server, resource: &str, id, key, rep| {
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    resource,
+                    BagTarget::Player(id),
+                    key,
+                    BagValue::Bool(true),
+                    rep,
+                )
+                .unwrap();
+        };
+        hold(&server, "lost", first, "player:downed", true);
+        hold(&server, "healthy", third, "player:downed", true);
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "spawns",
+                BagTarget::Player(first),
+                "spawn:alive",
+                BagValue::Bool(false),
+                true,
+            )
+            .unwrap();
+        server.flush_script_outputs(now);
+        assert!(server.script_owns_respawn(first));
+        server.resource_mgr.host().dispose_resource("lost");
+        hold(&server, "lost", second, "death:respawnPending", false);
+        server.flush_script_outputs(now);
+        // Same post-hook check as both playerDied paths. A second fallback here would send two spawns.
+        if !server.script_owns_respawn(second) {
+            server.trigger_server_respawn(second, now);
+        }
+        server.flush_script_outputs(now);
+        assert!(!server.lag_comp.is_dead(first));
+        assert!(!server.lag_comp.is_dead(second));
+        assert!(server.lag_comp.is_dead(third));
+        assert!(server.script_owns_respawn(third));
+        for (id, key) in [(first, "player:downed"), (second, "death:respawnPending")] {
+            assert_eq!(
+                server.state_bags.get(BagTarget::Player(id), key),
+                Some(&BagValue::Bool(false))
+            );
+        }
+        assert_eq!(
+            server
+                .state_bags
+                .get(BagTarget::Player(first), "spawn:alive"),
+            Some(&BagValue::Bool(true))
+        );
+        assert!(
+            !server
+                .pending_state_bag_deltas
+                .contains_key(&(BagTarget::Player(second), "death:respawnPending".to_owned()))
+        );
+        let mut respawns = Vec::new();
+        for _ in 0..15 {
+            server.step(Instant::now());
+            observer.poll();
+            for ev in observer.drain_world_events() {
+                if let WorldSyncEvent::ServerRespawn(r) = ev {
+                    respawns.push(r.player_id);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        respawns.sort();
+        assert_eq!(respawns, vec![first, second]);
+    }
+
+    #[test]
+    fn abandoned_respawn_timers_close_the_patients_prompt_after_the_last_script_message() {
+        use americasm_proto::ClientEvent;
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, mut patient) = review_connect(&mut server);
+        let (_, mut other) = review_connect(&mut server);
+        server.lag_comp.set_player_health(pid, 0.);
+        let host = server.resource_mgr.host();
+        let medical = "americasm-death-respawn";
+        host.dispose_resource(medical);
+        host.set_state_bag(
+            medical,
+            BagTarget::Player(pid),
+            "player:downed",
+            BagValue::Bool(true),
+            true,
+        )
+        .unwrap();
+        host.trigger_client_event(
+            medical,
+            "cta:death:downed",
+            EventTarget::Player(pid),
+            Vec::new(),
+        )
+        .unwrap();
+        server.flush_script_outputs(Instant::now());
+        let mut seen: [Vec<String>; 2] = Default::default();
+        for _ in 0..15 {
+            server.step(Instant::now());
+            for (i, c) in [&mut patient, &mut other].into_iter().enumerate() {
+                for ev in c.poll().events {
+                    if let ClientEvent::NetEvent {
+                        sender_id, name, ..
+                    } = ev
+                        && sender_id == PlayerId::SERVER
+                        && name.starts_with("cta:death:")
+                    {
+                        seen[i].push(name);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen[0], ["cta:death:downed", "cta:death:respawnAt"]);
+        assert!(seen[1].is_empty());
+    }
+
+    #[test]
+    fn abandoned_respawn_timers_do_not_override_a_replacement_or_disabled_policy() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (id, _client) = review_connect(&mut server);
+        let target = BagTarget::Player(id);
+        server.lag_comp.set_player_health(id, 0.0);
+        let host = server.resource_mgr.host();
+        host.set_state_bag("lost", target, "player:downed", BagValue::Bool(true), true)
+            .unwrap();
+        host.set_state_bag(
+            "healthy",
+            target,
+            "death:respawnPending",
+            BagValue::Bool(true),
+            false,
+        )
+        .unwrap();
+        host.dispose_resource("lost");
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(
+            server.state_bags.get(target, "player:downed"),
+            Some(&BagValue::Bool(false))
+        );
+        assert!(server.lag_comp.is_dead(id));
+        assert!(server.script_owns_respawn(id));
+        server.sp_switches.server_controls_respawn = false;
+        server.lag_comp.set_player_health(id, 51.0);
+        server.resource_mgr.host().dispose_resource("healthy");
+        server.flush_script_outputs(Instant::now());
+        assert!(!server.script_owns_respawn(id));
+        assert_eq!(server.lag_comp.health(id), 51.0);
+    }
+
+    #[test]
+    fn driver_disconnect_releases_the_seat_even_behind_a_lost_event() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (passenger, _passenger) = review_connect(&mut server);
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(passenger, car, 1)
+            .unwrap();
+        let now = Instant::now();
+        // Inject at the post-authentication boundary. Number one was Hello,
+        // two and three are missing, four is the terminal notice.
+        let mut sender = ReliableChannel::new();
+        let mut notice = sender.queue_reliable(
+            ReliableMsg::Disconnect {
+                reason: "bye".into(),
+            },
+            now,
+        );
+        notice.header.seq = 4;
+        server.handle_client_packet(pid, notice, now);
+        assert!(server.clients.contains_key(&passenger));
+        assert!(
+            !server.clients.contains_key(&pid),
+            "a closed sender can never fill the hole"
+        );
+        assert_eq!(server.entity_authority.seat_occupant(car, 0), None);
+        assert_eq!(
+            server.entity_authority.seat_occupant(car, 1),
+            Some(passenger)
+        );
+        server
+            .entity_authority
+            .try_reserve_seat(passenger, car, 0)
+            .unwrap();
+        assert_eq!(
+            server.entity_authority.vehicle(car).unwrap().owner,
+            passenger
+        );
+    }
+
+    #[test]
+    fn driver_disconnect_delivers_the_close_when_the_transport_has_an_outgoing_delay() {
+        let mut server = review_server();
+        let mut client = americasm_proto::ClientTransport::new();
+        client.set_impairment(Some(americasm_proto::NetImpairmentConfig {
+            rtt_ms: 80,
+            ..Default::default()
+        }));
+        client
+            .connect(&server.local_addr().to_string(), "Driver", 1)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.local_player_id().is_none() && Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let pid = client.local_player_id().expect("secure connection");
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        client.disconnect("driver left");
+        assert!(client.local_player_id().is_none());
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while server.clients.contains_key(&pid) && Instant::now() < deadline {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !server.clients.contains_key(&pid),
+            "disconnect was discarded on socket teardown"
+        );
+        assert_eq!(server.entity_authority.player_seat(pid), None);
+    }
+
+    #[test]
+    fn hospital_respawn_sends_one_move_even_if_the_driver_has_a_passenger() {
+        use americasm_proto::WorldSyncEvent;
+        let mut server = review_server();
+        let (pid, mut driver) = review_connect(&mut server);
+        let (other, mut passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        let hospital = [750.0, -690.0, 40.0];
+        let now = Instant::now();
+        server.process_server_world_ops(
+            vec![
+                ServerWorldOp::TeleportPlayer {
+                    target_id: pid,
+                    pos: hospital,
+                    heading: Some(1.75),
+                },
+                ServerWorldOp::RevivePlayer {
+                    target_id: pid,
+                    health: 85.0,
+                },
+            ],
+            now,
+        );
+        let mut moves = Vec::new();
+        for _ in 0..15 {
+            server.step(Instant::now());
+            driver.poll();
+            passenger.poll();
+            for ev in driver.drain_world_events() {
+                if let WorldSyncEvent::ServerRespawn(r) = ev {
+                    moves.push((r.player_id, r.pos, r.heading, r.health));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(moves, vec![(pid, hospital, 1.75, 85.0)]);
+        assert!(
+            driver.drain_force_teleports().is_empty(),
+            "a car teleport must never race the on-foot hospital respawn"
+        );
+        assert!(passenger.drain_force_teleports().is_empty());
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, hospital);
+        assert!(server.entity_authority.player_seat(pid).is_none());
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert_eq!(
+            server.entity_authority.vehicle(car).unwrap().pos,
+            [1., 0., 30.]
+        );
+        server
+            .anticheat_v2
+            .validate_movement(
+                pid,
+                hospital,
+                crate::anticheat::MovementMode::OnFoot,
+                0,
+                false,
+                now + Duration::from_millis(100),
+            )
+            .unwrap();
+    }
+
+    fn seat_downed_driver(server: &mut Server, pid: PlayerId, other: PlayerId) -> NetEntityId {
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(other, car, 1)
+            .unwrap();
+        let c = server.clients.get_mut(&pid).unwrap();
+        c.has_state = true;
+        let state = &mut c.latest_state;
+        state.flags = player_flags::IN_VEHICLE | player_flags::DEAD;
+        state.pos = [1., 0., 30.];
+        state.seat_idx = 0;
+        state.veh_net_id = car;
+        state.veh_model = 0x1234;
+        state.veh_pos = state.pos;
+        state.veh_heading = 0.75;
+        state.vel = [0., 15., 0.];
+        server.lag_comp.set_player_health(pid, 0.);
+        car
+    }
+
+    #[test]
+    fn hospital_respawn_releases_the_old_seat_for_medic_and_core_respawns() {
+        for scripted in [true, false] {
+            let mut server = review_server();
+            server.config.onesync_population_mode = OneSyncPopulationMode::Infinity;
+            let (pid, _client) = review_connect(&mut server);
+            let (other, _passenger) = review_connect(&mut server);
+            let car = seat_downed_driver(&mut server, pid, other);
+            if scripted {
+                server.process_server_world_ops(
+                    vec![ServerWorldOp::RevivePlayer {
+                        target_id: pid,
+                        health: 100.,
+                    }],
+                    Instant::now(),
+                );
+            } else {
+                server.trigger_server_respawn(pid, Instant::now());
+            }
+            let state = &server.clients.get(&pid).unwrap().latest_state;
+            assert_eq!(
+                state.flags & (player_flags::DEAD | player_flags::IN_VEHICLE),
+                0
+            );
+            assert_eq!(state.seat_idx, -1);
+            assert_eq!(state.veh_net_id, NetEntityId::NONE);
+            assert_eq!(state.veh_model, 0);
+            assert_eq!(state.veh_pos, [0.; 3]);
+            assert_eq!(state.veh_heading, 0.);
+            assert_eq!(state.vel, [0.; 3]);
+            assert_eq!(server.entity_authority.player_seat(pid), None);
+            assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+            assert_eq!(server.entity_authority.vehicle(car).unwrap().owner, other);
+            server
+                .entity_authority
+                .try_reserve_seat(other, car, 0)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn hospital_respawn_keeps_an_unrelated_script_teleport() {
+        let mut server = review_server();
+        let (first, mut client) = review_connect(&mut server);
+        let (second, _other) = review_connect(&mut server);
+        let dest = [12., 25., 30.];
+        server.process_server_world_ops(
+            vec![
+                ServerWorldOp::TeleportPlayer {
+                    target_id: first,
+                    pos: dest,
+                    heading: None,
+                },
+                ServerWorldOp::RevivePlayer {
+                    target_id: second,
+                    health: 100.,
+                },
+            ],
+            Instant::now(),
+        );
+        for _ in 0..10 {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let moves = client.drain_force_teleports();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].pos, dest);
+    }
+
+    #[test]
+    fn hospital_respawn_after_a_crash_respects_script_downed_state_before_bag_clear() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let (other, _passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        // An environmental death dispatches playerDied without PvP damage.
+        server.lag_comp.reset_player_health(pid, 100.);
+        let host = server.resource_mgr.host();
+        host.set_state_bag(
+            "ems",
+            BagTarget::Player(pid),
+            "death:respawnPending",
+            BagValue::Bool(true),
+            false,
+        )
+        .unwrap();
+        server.flush_script_outputs(Instant::now());
+        let host = server.resource_mgr.host();
+        host.set_state_bag(
+            "ems",
+            BagTarget::Player(pid),
+            "death:respawnPending",
+            BagValue::Bool(false),
+            false,
+        )
+        .unwrap();
+        host.teleport_player("ems", pid, [140., 410., 30.], None)
+            .unwrap();
+        host.revive_player("ems", pid, 100.).unwrap();
+        server.flush_script_outputs(Instant::now());
+        for _ in 0..10 {
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(client.drain_force_teleports().is_empty());
+        assert_eq!(server.entity_authority.player_seat(pid), None);
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert!(!server.has_pending_respawn(pid));
+    }
+
+    #[test]
+    fn hospital_respawn_does_not_eject_a_healthy_player_on_in_place_heal() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        server.lag_comp.reset_player_health(pid, 65.);
+        server.clients.get_mut(&pid).unwrap().latest_state.flags &= !player_flags::DEAD;
+        server.process_server_world_ops(
+            vec![ServerWorldOp::RevivePlayer {
+                target_id: pid,
+                health: 100.,
+            }],
+            Instant::now(),
+        );
+        assert_eq!(server.entity_authority.player_seat(pid), Some((car, 0)));
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert_eq!(server.lag_comp.health(pid), 100.);
+    }
+
+    #[test]
+    fn in_flight_seat_packet_cannot_reverse_a_hospital_respawn() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _passenger) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        let mut late = server.clients.get(&pid).unwrap().latest_state.clone();
+        late.player_id = pid;
+        late.seq = 61;
+        late.tick_ms = 2100;
+        // Already revived locally once by the base game, still in the car.
+        late.flags = player_flags::IN_VEHICLE;
+        let now = Instant::now();
+        server.trigger_server_respawn(pid, now);
+        let hospital = server.clients.get(&pid).unwrap().latest_state.pos;
+        server.handle_local_state(pid, late, now + Duration::from_millis(75));
+        assert_eq!(
+            server.entity_authority.player_seat(pid),
+            None,
+            "the delayed frame must not re-board the former driver"
+        );
+        assert_eq!(server.entity_authority.player_seat(other), Some((car, 1)));
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, hospital);
+        // The first valid on-foot report after arrival must work immediately.
+        let mut arrived = server.clients.get(&pid).unwrap().latest_state.clone();
+        arrived.seq = 65;
+        arrived.tick_ms = 2230;
+        arrived.pos[1] += 0.8;
+        server.handle_local_state(pid, arrived.clone(), now + Duration::from_millis(175));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.pos,
+            arrived.pos
+        );
+    }
+
+    #[test]
+    fn in_flight_ped_packet_cannot_reverse_a_hospital_respawn() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut previous = PlayerState {
+            player_id: pid,
+            ped_model: 1,
+            pos: [140., 40., 110.],
+            seq: 100,
+            tick_ms: 8400,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        server.handle_local_state(pid, previous.clone(), now);
+        server.lag_comp.set_player_health(pid, 0.);
+        let dest = [410., 790., 70.];
+        server.process_server_world_ops(
+            vec![
+                ServerWorldOp::TeleportPlayer {
+                    target_id: pid,
+                    pos: dest,
+                    heading: None,
+                },
+                ServerWorldOp::RevivePlayer {
+                    target_id: pid,
+                    health: 100.,
+                },
+            ],
+            now + Duration::from_millis(50),
+        );
+        previous.seq += 1;
+        previous.tick_ms += 33;
+        server.handle_local_state(pid, previous.clone(), now + Duration::from_millis(140));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.pos,
+            dest,
+            "lag compensation must not move back to the crash site"
+        );
+        previous.seq += 7;
+        previous.tick_ms += 230;
+        previous.pos = dest;
+        previous.pos[0] += 0.5;
+        server.handle_local_state(pid, previous.clone(), now + Duration::from_millis(290));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.pos,
+            previous.pos
+        );
+    }
+
+    #[test]
+    fn in_flight_filter_releases_on_new_authoritative_moves_and_expires() {
+        for replaced in [true, false] {
+            let mut server = review_server();
+            server.config.enable_anticheat = false;
+            let (pid, _client) = review_connect(&mut server);
+            let now = Instant::now();
+            server.trigger_server_respawn(pid, now);
+            let when = if replaced {
+                assert!(server.force_teleport_player(pid, [190., 40., 110.], None, "script", now));
+                now + Duration::from_millis(50)
+            } else {
+                now + RESPAWN_TELEPORT_GRACE + Duration::from_millis(1)
+            };
+            let state = PlayerState {
+                player_id: pid,
+                ped_model: 1,
+                pos: [190.25, 40., 110.],
+                seq: 101,
+                tick_ms: 8400,
+                ..Default::default()
+            };
+            server.handle_local_state(pid, state.clone(), when);
+            assert_eq!(
+                server.clients.get(&pid).unwrap().latest_state.pos,
+                state.pos
+            );
+        }
+    }
+
+    #[test]
+    fn in_flight_filter_clears_after_the_first_accepted_live_frame_in_place() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _pass) = review_connect(&mut server);
+        let car = seat_downed_driver(&mut server, pid, other);
+        let now = Instant::now();
+        server.process_server_world_ops(
+            vec![ServerWorldOp::RevivePlayer {
+                target_id: pid,
+                health: 100.,
+            }],
+            now,
+        );
+        let mut frame = PlayerState {
+            player_id: pid,
+            seq: 42,
+            tick_ms: 9200,
+            ped_model: 1,
+            flags: player_flags::DEAD,
+            pos: [1., 0., 30.],
+            ..Default::default()
+        };
+        server.handle_local_state(pid, frame.clone(), now + Duration::from_millis(50));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().latest_state.flags & player_flags::DEAD,
+            0
+        );
+        frame.seq += 1;
+        frame.tick_ms += 33;
+        frame.flags = 0;
+        server.handle_local_state(pid, frame.clone(), now + Duration::from_millis(85));
+        frame.seq += 1;
+        frame.tick_ms += 34;
+        frame.flags = player_flags::IN_VEHICLE;
+        frame.veh_net_id = car;
+        frame.veh_model = 0x1234;
+        frame.veh_pos = frame.pos;
+        frame.seat_idx = 0;
+        server.handle_local_state(pid, frame, now + Duration::from_millis(115));
+        assert_eq!(server.entity_authority.player_seat(pid), Some((car, 0)));
+    }
+
+    #[test]
+    fn peer_delivery_keeps_moving_peers_on_their_spatial_cadence() {
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        for tier in [Near, Mid, Far] {
+            let mut peer = super::PeerDelivery::default();
+            let mut sends = 0;
+            for tick in 1..=150u32 {
+                if peer
+                    .priority_for_tick(
+                        false,
+                        true,
+                        tick,
+                        Some((tick.saturating_sub(3), 1)),
+                        tier,
+                        tick,
+                    )
+                    .is_some()
+                {
+                    peer.sent(tick);
+                    sends += 1;
+                }
+            }
+            assert_eq!(sends, 150 / tier.tick_divisor(), "{tier:?}");
+        }
+    }
+
+    #[test]
+    fn peer_delivery_deferral_never_counts_as_a_successful_send() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        for tick in 1..=3 {
+            let priority = peer
+                .priority_for_tick(true, false, 1, Some((tick, 1)), Near, tick)
+                .unwrap();
+            assert_eq!(priority, tick as f32 * 1000.);
+            assert_eq!(peer.last_sent, 0);
+        }
+        peer.sent(3);
+        assert!(
+            peer.priority_for_tick(false, false, 1, Some((3, 1)), Near, 4)
+                .is_none()
+        );
+        assert_eq!(peer.priority, 0.5);
+    }
+
+    #[test]
+    fn peer_delivery_returns_to_idle_after_a_delayed_ack_for_any_copy() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        let mut sent = Vec::new();
+        for tick in 1..=150u32 {
+            // Other nearby actors keep a fresh receipt window available.
+            let ack = Some((tick.saturating_sub(3), u64::MAX));
+            if peer
+                .priority_for_tick(tick == 1, tick == 1, 1, ack, Near, tick)
+                .is_some()
+            {
+                peer.sent(tick);
+                sent.push(tick);
+            }
+        }
+        let expected: Vec<_> = (1..=3).chain((15..=150).step_by(15)).collect();
+        assert_eq!(
+            sent, expected,
+            "a 3-tick RTT must not keep an idle player at full rate"
+        );
+    }
+
+    #[test]
+    fn peer_delivery_accepts_a_retry_bit_only_for_a_sent_copy_of_this_change() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        assert!(
+            peer.priority_for_tick(true, true, 50, None, Near, 1)
+                .is_some()
+        );
+        peer.sent(50);
+        // 51 is deferred and its ACK covers other players only.
+        assert!(
+            peer.priority_for_tick(false, true, 51, Some((50, 1)), Near, 2)
+                .is_some()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((51, 3)), Near, 3)
+                .is_some()
+        );
+        peer.sent(52);
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((51, 3)), Near, 4)
+                .is_some()
+        );
+        peer.sent(53);
+        // Neither the last send nor the original tick made it. Only 52 did.
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((54, 0b101)), Near, 5)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 51, Some((155, 1)), Near, 6)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, true, 156, Some((155, 1)), Near, 7)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn peer_delivery_does_not_unconfirm_a_stop_when_a_heartbeat_is_lost() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        assert!(
+            peer.priority_for_tick(true, true, 10, None, Near, 1)
+                .is_some()
+        );
+        peer.sent(10);
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((10, 1)), Near, 2)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((10, 1)), Near, 15)
+                .is_some()
+        );
+        peer.sent(24);
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((23, 1)), Near, 16)
+                .is_none()
+        );
+        assert!(
+            peer.priority_for_tick(false, false, 10, Some((25, 1)), Near, 17)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn peer_delivery_never_reuses_a_receipt_before_a_tick_wrap_or_change() {
+        use crate::interest::InterestTier::Near;
+        let mut peer = super::PeerDelivery::default();
+        let old = u32::MAX - 1;
+        assert!(
+            peer.priority_for_tick(true, true, old, None, Near, 1)
+                .is_some()
+        );
+        peer.sent(old);
+        assert!(
+            peer.priority_for_tick(false, true, 1, Some((old, 1)), Near, 2)
+                .is_some()
+        );
+        // A dropped send after the wrap cannot be confirmed by an old ACK.
+        assert!(
+            peer.priority_for_tick(false, false, 1, Some((old, 1)), Near, 3)
+                .is_some()
+        );
+        peer.sent(2);
+        peer.sent(3);
+        assert!(
+            peer.priority_for_tick(false, false, 1, Some((2, 1)), Near, 4)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vehicle_delivery_keeps_the_existing_cadence_for_moving_and_parked_cars() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        let mut history = std::collections::HashMap::new();
+        let mut car = americasm_proto::VehicleState::default();
+        for tick in 1..=150u32 {
+            car.pos[0] += 0.5;
+            let delivery = VehicleDelivery::observe(&mut history, &car);
+            for tier in [Near, Mid, Far] {
+                assert!(delivery.due(true, tier, tick));
+                assert_eq!(
+                    delivery.due(false, tier, tick),
+                    tick.is_multiple_of(tier.tick_divisor())
+                );
+            }
+        }
+        let mut parked = std::collections::HashMap::new();
+        VehicleDelivery::observe(&mut parked, &car);
+        for tick in 1..=150u32 {
+            let delivery = VehicleDelivery::observe(&mut parked, &car);
+            for tier in [Near, Mid, Far] {
+                assert!(delivery.due(true, tier, tick));
+                assert_eq!(
+                    delivery.due(false, tier, tick),
+                    tick.is_multiple_of(super::IDLE_HEARTBEAT_DIVISOR)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_delivery_repeats_a_stop_for_each_distance_even_if_the_first_copy_is_lost() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        for tier in [Near, Mid, Far] {
+            for phase in 0..30u32 {
+                let mut history = std::collections::HashMap::new();
+                let mut car = americasm_proto::VehicleState {
+                    vel: [18., 0., 0.],
+                    ..Default::default()
+                };
+                VehicleDelivery::observe(&mut history, &car);
+                car.vel = [0.; 3];
+                let mut sent = Vec::new();
+                for age in 0..45 {
+                    if VehicleDelivery::observe(&mut history, &car).due(false, tier, phase + age) {
+                        sent.push(age);
+                    }
+                }
+                let divisor = tier.tick_divisor();
+                assert!(
+                    sent[0] < divisor,
+                    "skipped the next {tier:?} slot at {phase}: {sent:?}"
+                );
+                assert!(
+                    sent[1] <= (2 * divisor - 1).max(2),
+                    "first packet lost at {phase} in {tier:?}: {sent:?}"
+                );
+                let tail: Vec<_> = (10..45)
+                    .filter(|age| (phase + age).is_multiple_of(super::IDLE_HEARTBEAT_DIVISOR))
+                    .collect();
+                assert_eq!(
+                    sent.iter()
+                        .copied()
+                        .filter(|age| *age >= 10)
+                        .collect::<Vec<_>>(),
+                    tail
+                );
+                assert!(sent.len() <= 5, "excess traffic after a stop: {sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_delivery_repeats_only_the_current_seat_and_control_state() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::Near;
+        let mut history = std::collections::HashMap::new();
+        let mut car = americasm_proto::VehicleState::default();
+        VehicleDelivery::observe(&mut history, &car);
+        car.seat_occupants.push((1, americasm_proto::PlayerId(2)));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 1));
+        car.seat_occupants.clear();
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 2));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 3));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 4));
+        assert!(history[&car.net_id].seats.is_empty());
+        car.steer_angle = 0.4;
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 5));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 6));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 7));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 8));
+    }
+
+    #[test]
+    fn vehicle_delivery_protects_occupied_stops_against_two_consecutive_losses() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::{Far, Mid, Near};
+        for phase in 0..30u32 {
+            let mut car = americasm_proto::VehicleState {
+                vel: [18., 0., 0.],
+                seat_occupants: vec![
+                    (0, americasm_proto::PlayerId(2)),
+                    (1, americasm_proto::PlayerId(3)),
+                ],
+                ..Default::default()
+            };
+            let mut history = std::collections::HashMap::new();
+            VehicleDelivery::observe(&mut history, &car);
+            car.vel = [0.; 3];
+            for age in 0..45 {
+                let delivery = VehicleDelivery::observe(&mut history, &car);
+                let heartbeat = (phase + age).is_multiple_of(super::IDLE_HEARTBEAT_DIVISOR);
+                assert_eq!(
+                    delivery.due(false, Near, phase + age),
+                    age <= 2 || heartbeat,
+                    "phase {phase}, age {age}"
+                );
+                for tier in [Mid, Far] {
+                    let divisor = tier.tick_divisor();
+                    let expected = (age < 2 * divisor && (phase + age).is_multiple_of(divisor))
+                        || (age > 0 && heartbeat);
+                    assert_eq!(delivery.due(false, tier, phase + age), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_delivery_does_not_repeat_a_stationary_riders_controls_at_full_rate() {
+        use super::VehicleDelivery;
+        use crate::interest::InterestTier::Near;
+        let mut car = americasm_proto::VehicleState {
+            seat_occupants: vec![(0, americasm_proto::PlayerId(3))],
+            ..Default::default()
+        };
+        let mut history = std::collections::HashMap::new();
+        VehicleDelivery::observe(&mut history, &car);
+        car.steer_angle = 0.6;
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 1));
+        assert!(!VehicleDelivery::observe(&mut history, &car).due(false, Near, 2));
+        assert!(VehicleDelivery::observe(&mut history, &car).due(false, Near, 3));
+    }
+
+    #[test]
+    fn registration_driver_before_car_has_one_authority() {
+        check_driver_registration(true);
+    }
+
+    #[test]
+    fn registration_car_before_driver_keeps_its_pose() {
+        check_driver_registration(false);
+    }
+
+    fn check_driver_registration(driver_first: bool) {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let on_foot = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            pos: [1., 0., 30.],
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, on_foot, now);
+        let car = VehicleState {
+            owner: pid,
+            model: 0x1234,
+            pos: [2., 0., 30.],
+            vel: [0., 2., 0.],
+            steer_angle: 0.2,
+            ..VehicleState::default()
+        };
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 2,
+            tick_ms: 160,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: [1.6, 0., 30.],
+            veh_pos: car.pos,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        let first = now + Duration::from_millis(60);
+        let second = first + Duration::from_millis(15);
+        if driver_first {
+            server.handle_local_state(pid, driver, first);
+            server.handle_local_vehicle_state(pid, car.clone(), 5, second);
+        } else {
+            server.handle_local_vehicle_state(pid, car.clone(), 5, first);
+            server.handle_local_state(pid, driver, second);
+        }
+        let client = server.clients.get(&pid).unwrap();
+        let id = client.latest_state.veh_net_id;
+        assert!(id.is_valid());
+        assert_eq!(server.entity_authority.player_seat(pid), Some((id, 0)));
+        assert_eq!(server.entity_authority.len(), 1, "one physical car");
+        let stored = server.entity_authority.vehicle(id).unwrap();
+        assert_eq!(
+            stored.pos, car.pos,
+            "use the vehicle centre, not the driver's last footstep"
+        );
+        assert_eq!(stored.vel, car.vel);
+        assert_eq!(stored.steer_angle, car.steer_angle);
+        assert_eq!(server.vehicle_relay_stamps.get(&id), Some(&(pid, 160)));
+        assert_eq!(client.vehicle_rx_seq.get(&id), Some(&5));
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_ignores_a_stale_car_packet_even_before_the_id_returns() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [0.0, 0.0, 30.0];
+        let car = VehicleState {
+            owner: pid,
+            model: 123,
+            pos,
+            steer_angle: 0.15,
+            ..VehicleState::default()
+        };
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos,
+            veh_pos: pos,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, driver, now);
+        let (id, _) = server.entity_authority.player_seat(pid).unwrap();
+        server.handle_local_vehicle_state(
+            pid,
+            VehicleState {
+                net_id: id,
+                ..car.clone()
+            },
+            6,
+            now + Duration::from_millis(5),
+        );
+        server.handle_local_vehicle_state(
+            pid,
+            VehicleState {
+                steer_angle: 0.8,
+                ..car.clone()
+            },
+            5,
+            now + Duration::from_millis(20),
+        );
+        assert_eq!(server.entity_authority.len(), 1);
+        assert_eq!(
+            server.entity_authority.vehicle(id).unwrap().steer_angle,
+            car.steer_angle
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().vehicle_rx_seq[&id], 6);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_missing_car_centre_falls_back_to_current_driver() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [200.0, 150.0, 30.0];
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos,
+            veh_model: 123,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, driver, now);
+        let (id, _) = server.entity_authority.player_seat(pid).unwrap();
+        assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, pos);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_stamps_are_bound_to_the_specific_car() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [0.0, 0.0, 30.0];
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos,
+            veh_pos: pos,
+            veh_model: 123,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(pid, driver.clone(), now);
+        let (first, _) = server.entity_authority.player_seat(pid).unwrap();
+        let other = VehicleState {
+            owner: pid,
+            model: 456,
+            pos,
+            ..VehicleState::default()
+        };
+        server.handle_local_vehicle_state(pid, other, 5, now + Duration::from_millis(45));
+        assert_eq!(server.entity_authority.len(), 2);
+        let pending = server
+            .clients
+            .get(&pid)
+            .unwrap()
+            .pending_vehicle_stamp
+            .expect("second model has no matching driver frame");
+        assert_ne!(pending.0, first);
+        let previously = server.vehicle_relay_stamps[&pending.0];
+        server.handle_local_state(
+            pid,
+            PlayerState {
+                seq: 2,
+                tick_ms: 170,
+                veh_net_id: first,
+                ..driver
+            },
+            now + Duration::from_millis(70),
+        );
+        assert_eq!(server.vehicle_relay_stamps[&pending.0], previously);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_late_initial_packet_does_not_rewind_a_moving_driver() {
+        check_delayed_registration(false);
+    }
+
+    #[test]
+    fn registration_missing_first_driver_frame_does_not_duplicate_a_moving_car() {
+        check_delayed_registration(true);
+    }
+
+    fn check_delayed_registration(lose_first_driver_frame: bool) {
+        use super::{ReliableChannel, UnreliableMsg};
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut channel = ReliableChannel::new();
+        let now = Instant::now();
+        let start = [100.0, 100.0, 30.0];
+        let advanced = [100.0, 100.5, 30.0];
+        let car = VehicleState {
+            owner: pid,
+            model: 456,
+            pos: start,
+            vel: [0., 10., 0.],
+            ..VehicleState::default()
+        };
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: start,
+            veh_pos: start,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        // Same order as the game client. Both player reports precede the
+        // server ID reaching the client. The car packet takes the slow route.
+        let delayed = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car));
+        let current = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: driver.clone(),
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        let later = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: PlayerState {
+                seq: 2,
+                tick_ms: 150,
+                pos: advanced,
+                veh_pos: advanced,
+                ..driver
+            },
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        if !lose_first_driver_frame {
+            server.handle_client_packet(pid, current, now);
+        }
+        server.handle_client_packet(pid, later, now + Duration::from_millis(50));
+        let (id, _) = server.entity_authority.player_seat(pid).unwrap();
+        assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, advanced);
+        server.handle_client_packet(pid, delayed, now + Duration::from_millis(80));
+        assert_eq!(server.entity_authority.len(), 1);
+        assert_eq!(server.entity_authority.vehicle(id).unwrap().pos, advanced);
+        assert_eq!(server.vehicle_relay_stamps.get(&id), Some(&(pid, 150)));
+        server.shutdown();
+    }
+
+    #[test]
+    fn inventory_delivery_follows_the_saved_loadout_after_a_write_failure() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let id = server.clients.get(&pid).unwrap().identity_id.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-loadout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("economy.json");
+        let barrier = dir.join("economy.json.tmp");
+        server.economy = crate::economy::EconomyStore::load(&file).unwrap();
+        assert!(server.economy.grant_weapon(id.as_str(), 11));
+        std::fs::create_dir(&barrier).unwrap();
+        let ops = || {
+            vec![
+                ServerWorldOp::GivePlayerWeapon {
+                    target_id: pid,
+                    weapon_hash: 22,
+                    ammo: 10,
+                },
+                ServerWorldOp::RemovePlayerWeapon {
+                    target_id: pid,
+                    weapon_hash: 11,
+                },
+            ]
+        };
+        let read_events = |client: &mut americasm_proto::ClientTransport, server: &mut Server| {
+            let mut events = Vec::new();
+            for _ in 0..30 {
+                server.step(Instant::now());
+                for event in client.poll().events {
+                    if let ClientEvent::NetEvent { name, .. } = event
+                        && matches!(
+                            name.as_str(),
+                            "admin:giveweapon" | "combat:give_weapon" | "combat:remove_weapon"
+                        )
+                    {
+                        events.push(name);
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            events.sort();
+            events
+        };
+        server.process_server_world_ops(ops(), Instant::now());
+        let (reply, _) = server.execute_command(ServerCommand::GiveWeapon {
+            player_id: pid,
+            weapon_hash: 33,
+        });
+        assert!(server.economy.owns_weapon(id.as_str(), 11));
+        assert!(!server.economy.owns_weapon(id.as_str(), 22));
+        assert!(!server.economy.owns_weapon(id.as_str(), 33));
+        let rejected = read_events(&mut client, &mut server);
+        std::fs::remove_dir(&barrier).unwrap();
+        server.process_server_world_ops(ops(), Instant::now());
+        let delivered = read_events(&mut client, &mut server);
+        let saved = crate::economy::EconomyStore::load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(saved.owns_weapon(id.as_str(), 22));
+        assert!(!saved.owns_weapon(id.as_str(), 11));
+        assert_eq!(delivered, ["combat:give_weapon", "combat:remove_weapon"]);
+        assert!(
+            rejected.is_empty(),
+            "client received rolled-back changes: {rejected:?}"
+        );
+        assert!(!reply.contains("Granted"), "false success: {reply}");
+    }
+
+    #[test]
+    fn deleted_car_on_owner_disconnect_leaves_the_passenger_transport() {
+        let mut server = review_server();
+        let (driver, mut owner) = review_connect(&mut server);
+        let (pid, mut passenger) = review_connect(&mut server);
+        let pos = [1., 0., 30.];
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos,
+                veh_pos: pos,
+                veh_model: 0x1234,
+                ..PlayerState::default()
+            },
+            Instant::now(),
+        );
+        let car = server.clients.get(&driver).unwrap().latest_state.veh_net_id;
+        assert!(server.entity_authority.set_entity_orphan_mode(
+            car,
+            crate::entity_authority::EntityOrphanMode::DeleteOnOwnerDisconnect,
+        ));
+        server.handle_local_state(
+            pid,
+            PlayerState {
+                player_id: pid,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 1,
+                pos,
+                veh_pos: pos,
+                veh_net_id: car,
+                ..PlayerState::default()
+            },
+            Instant::now(),
+        );
+        servernet_pump(&mut server, &mut [&mut owner, &mut passenger]);
+        assert_eq!(server.entity_authority.player_seat(pid), Some((car, 1)));
+        assert!(passenger.vehicles().contains_key(&car));
+        assert_eq!(server.entity_authority.owner_of(car), Some(driver));
+        server.world_vehicles_dirty = false;
+        server.end_client_session(driver, "bye", Instant::now(), true);
+        assert!(server.entity_authority.vehicle(car).is_none());
+        let dirty = server.world_vehicles_dirty;
+        servernet_pump(&mut server, &mut [&mut passenger]);
+        assert!(
+            !passenger.vehicles().contains_key(&car),
+            "passenger retained a deleted car until the stale timeout"
+        );
+        assert!(dirty, "persist the deletion of a non-ephemeral car");
+        assert_eq!(server.clients.get(&pid).unwrap().latest_state.seat_idx, -1);
+        server.shutdown();
+    }
+
+    #[test]
+    fn registration_does_not_replace_a_deleted_car_from_late_driver_or_passenger_reports() {
+        for driver_first in [true, false] {
+            let mut server = review_server();
+            let (pid, _client) = review_connect(&mut server);
+            let car = server
+                .entity_authority
+                .spawn_server_vehicle(
+                    NetEntityId(10),
+                    0x1234,
+                    [1., 0., 30.],
+                    0.,
+                    0,
+                    0,
+                    &mut server.next_vehicle_id,
+                )
+                .unwrap();
+            let now = Instant::now();
+            let passenger = PlayerState {
+                player_id: pid,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 3,
+                pos: [1., 0.4, 30.],
+                veh_pos: [1., 0., 30.],
+                veh_net_id: car,
+                veh_model: 0x1234,
+                ..PlayerState::default()
+            };
+            server.handle_local_state(pid, passenger.clone(), now);
+            assert_eq!(server.entity_authority.player_seat(pid), Some((car, 3)));
+            let stale = server.entity_authority.vehicle(car).unwrap().clone();
+            server.process_server_world_ops(
+                vec![ServerWorldOp::DeleteServerVehicle { net_id: car }],
+                now,
+            );
+            server.flush_vehicle_removals(now);
+            assert!(server.entity_authority.is_empty());
+
+            // Observers must not see a passenger on a missing car even if
+            // the passenger's next pose is delayed or lost.
+            let pose = &server.clients.get(&pid).unwrap().latest_state;
+            assert_eq!(pose.seat_idx, -1);
+            assert_eq!(pose.veh_net_id, NetEntityId::NONE);
+            assert_eq!(pose.flags & player_flags::IN_VEHICLE, 0);
+            assert_eq!(pose.veh_model, 0);
+
+            // The client can read the remaining passenger as the driver for
+            // several frames before processing the server's removal event.
+            for i in 1..=7 {
+                let t = now + Duration::from_millis(33 * i as u64);
+                let mut driver = passenger.clone();
+                driver.seq += i;
+                driver.tick_ms += i * 33;
+                driver.seat_idx = 0;
+                if driver_first {
+                    server.handle_local_state(pid, driver, t);
+                    server.handle_local_vehicle_state(pid, stale.clone(), i + 1, t);
+                } else {
+                    server.handle_local_vehicle_state(pid, stale.clone(), i + 1, t);
+                    server.handle_local_state(pid, driver, t);
+                }
+            }
+            assert_eq!(
+                server.entity_authority.len(),
+                0,
+                "retired id became a new car, driver_first={driver_first}"
+            );
+            assert_eq!(server.entity_authority.player_seat(pid), None);
+            assert!(
+                !server
+                    .clients
+                    .get(&pid)
+                    .unwrap()
+                    .latest_state
+                    .veh_net_id
+                    .is_valid()
+            );
+
+            // A real, new car of the same model at this spot must still register.
+            server.handle_local_vehicle_state(
+                pid,
+                VehicleState {
+                    net_id: NetEntityId::NONE,
+                    ..stale
+                },
+                10,
+                now + Duration::from_millis(300),
+            );
+            assert_eq!(server.entity_authority.len(), 1);
+            assert!(server.entity_authority.vehicle(car).is_none());
+            server.shutdown();
+        }
+    }
+
+    #[test]
+    fn deleted_provisional_vehicle_does_not_return_with_its_delayed_anonymous_packet() {
+        use super::{ReliableChannel, UnreliableMsg};
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut channel = ReliableChannel::new();
+        let now = Instant::now();
+        let car = VehicleState {
+            owner: pid,
+            model: 0x1234,
+            pos: [1., 0., 30.],
+            ..VehicleState::default()
+        };
+        let delayed = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car.clone()));
+        let current = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: PlayerState {
+                player_id: pid,
+                seq: 1,
+                tick_ms: 100,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos: car.pos,
+                veh_pos: car.pos,
+                veh_model: car.model,
+                ..PlayerState::default()
+            },
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        server.handle_client_packet(pid, current, now);
+        let (net_id, _) = server.entity_authority.player_seat(pid).unwrap();
+        server.process_server_world_ops(vec![ServerWorldOp::DeleteServerVehicle { net_id }], now);
+        server.flush_vehicle_removals(now);
+        assert!(server.entity_authority.is_empty());
+        server.handle_client_packet(pid, delayed, now + Duration::from_millis(80));
+        assert!(
+            server.entity_authority.is_empty(),
+            "late anonymous update recreated the deleted car"
+        );
+        let next = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car));
+        server.handle_client_packet(pid, next, now + Duration::from_millis(120));
+        assert_eq!(
+            server.entity_authority.len(),
+            1,
+            "a new registration must still work"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn deleted_anonymous_vehicle_does_not_return_with_its_paired_driver_pose() {
+        use super::{ReliableChannel, UnreliableMsg};
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let mut channel = ReliableChannel::new();
+        let now = Instant::now();
+        let car = VehicleState {
+            owner: pid,
+            model: 0x1234,
+            pos: [1., 0., 30.],
+            ..VehicleState::default()
+        };
+        let first = channel.build_unreliable(UnreliableMsg::LocalVehicleState(car.clone()));
+        let driver = PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 100,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: car.pos,
+            veh_pos: car.pos,
+            veh_model: car.model,
+            ..PlayerState::default()
+        };
+        let paired = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: driver.clone(),
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        server.handle_client_packet(pid, first, now);
+        assert_eq!(server.entity_authority.len(), 1);
+        let net_id = server.entity_authority.vehicles_slice()[0].net_id;
+        server.process_server_world_ops(vec![ServerWorldOp::DeleteServerVehicle { net_id }], now);
+        server.flush_vehicle_removals(now);
+        assert!(server.entity_authority.is_empty());
+        server.handle_client_packet(pid, paired, now + Duration::from_millis(70));
+        assert!(
+            server.entity_authority.is_empty(),
+            "late paired pose created a copy"
+        );
+        let later = channel.build_unreliable(UnreliableMsg::LocalStateAcked {
+            state: PlayerState {
+                seq: 2,
+                tick_ms: 200,
+                ..driver
+            },
+            acked_snapshot_tick: 0,
+            ack_bits: 0,
+        });
+        server.handle_client_packet(pid, later, now + Duration::from_millis(100));
+        assert_eq!(
+            server.entity_authority.len(),
+            1,
+            "a new frame must still be able to register a car"
+        );
+        server.shutdown();
     }
 
     #[test]
@@ -15609,6 +18296,44 @@ mod tests {
     }
 
     #[test]
+    fn stationary_vehicle_control_steering_relays_a_turn_and_recentering() {
+        let mut v = americasm_proto::VehicleState::default();
+        let mut last = super::LastVehicleBroadcast::default();
+        last.record(&v);
+        v.steer_angle = 0.007; // still zero at 1/64 radian precision
+        assert!(!last.changed(&v));
+        v.steer_angle = 0.008;
+        assert!(last.changed(&v));
+        last.record(&v);
+        v.steer_angle = 0.021;
+        assert!(!last.changed(&v));
+        v.steer_angle = 0.;
+        assert!(last.changed(&v));
+        last.record(&v);
+        assert!(!last.changed(&v));
+    }
+
+    #[test]
+    fn stationary_vehicle_control_spin_stop_is_visible_on_every_axis() {
+        for axis in 0..3 {
+            let mut v = americasm_proto::VehicleState::default();
+            let mut last = super::LastVehicleBroadcast::default();
+            v.ang_vel[axis] = -0.5;
+            last.record(&v);
+            v.ang_vel[axis] = 0.;
+            assert!(
+                last.changed(&v),
+                "axis {axis} still dead-reckoning a stopped rotation"
+            );
+            last.record(&v);
+            v.ang_vel[axis] = -0.0019;
+            assert!(!last.changed(&v));
+            v.ang_vel[axis] = -0.002;
+            assert!(last.changed(&v));
+        }
+    }
+
+    #[test]
     fn audit_vehicle_state_changed_throttles_stationary_parked_cars() {
         use super::{IDLE_HEARTBEAT_DIVISOR, VEHICLE_MODEL_REFRESH_DIVISOR, vehicle_state_changed};
         let v = americasm_proto::VehicleState {
@@ -15724,6 +18449,706 @@ mod tests {
     }
 
     #[test]
+    fn servernet_a_stationary_vehicle_relays_seat_changes_before_the_idle_heartbeat() {
+        let (mut server, pid, rx, mut peer) = servernet_capture_client();
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        // Keep every sample strictly between idle heartbeat slots.
+        let now = Instant::now();
+        let mut tick = u32::from(pid.raw()) + car.raw();
+        let mut sent = |server: &mut Server| {
+            tick += 1;
+            server.server_tick = tick;
+            server.broadcast_snapshots_and_vehicles(
+                now + Duration::from_millis(u64::from(tick) * 40),
+            );
+            servernet_drain(&rx, &mut peer).1.contains(&car.raw())
+        };
+        assert!(sent(&mut server), "first sync");
+        assert!(!sent(&mut server), "no traffic while parked");
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 1)
+            .unwrap();
+        assert!(sent(&mut server), "passenger boarded");
+        assert!(!sent(&mut server), "unchanged passenger");
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 0)
+            .unwrap();
+        assert!(sent(&mut server), "passenger became the driver");
+        server.entity_authority.release_player_seat(pid);
+        assert!(sent(&mut server), "driver left");
+        assert!(!sent(&mut server), "empty again");
+        server.shutdown();
+    }
+
+    #[test]
+    fn servernet_observers_receive_stationary_steering_and_repeated_occupied_stops() {
+        let (mut server, pid, rx, mut peer) = servernet_capture_client();
+        let pos = [1., 0., 30.];
+        let car = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                pos,
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(pid, car, 1)
+            .unwrap();
+        let now = Instant::now();
+        let mut tick = u32::from(pid.raw()) + car.raw();
+        let mut deliver = |speed, steer| {
+            tick += 1;
+            server.server_tick = tick;
+            assert!(server.entity_authority.set_server_driven_motion(
+                car,
+                pos,
+                [0., 0., 0., 1.],
+                [speed, 0., 0.],
+                [0.; 3],
+                steer
+            ));
+            server.broadcast_snapshots_and_vehicles(
+                now + Duration::from_millis(u64::from(tick) * 40),
+            );
+            servernet_drain(&rx, &mut peer).1.contains(&car.raw())
+        };
+        assert!(deliver(0., 0.), "initial");
+        assert!(!deliver(0., 0.), "idle");
+        assert!(deliver(0., 0.35), "wheel alone moved");
+        assert!(deliver(18., 0.35), "moving");
+        assert!(deliver(0., 0.35), "stopped");
+        assert!(deliver(0., 0.35), "first recovery copy");
+        assert!(deliver(0., 0.35), "second recovery copy");
+        assert!(!deliver(0., 0.35), "return to parked cadence");
+        server.shutdown();
+    }
+
+    #[test]
+    fn actor_cursor_rotates_fairly_across_divisor_and_sub_half_budgets() {
+        use crate::interest::InterestTier;
+
+        // Zero actor_count must not divide by zero.
+        let mut empty: Vec<(usize, u32, f32, bool, bool)> = vec![(0, 1, 12.0, false, true)];
+        sort_snapshot_candidates(&mut empty, 0, 5);
+        assert_eq!(empty[0].0, 0);
+
+        // First-sync priority (1000.0) always outranks rotated ties.
+        let mut mixed = vec![
+            (2, 102, 12.0, false, true),
+            (3, 103, 12.0, false, true),
+            (0, 100, 1000.0, true, true),
+            (1, 101, 12.0, false, true),
+        ];
+        sort_snapshot_candidates(&mut mixed, 4, 2);
+        let order: Vec<usize> = mixed.iter().map(|c| c.0).collect();
+        assert_eq!(order, vec![0, 2, 3, 1]);
+
+        let simulate = |n: usize, k: usize, ticks: u32| -> (Vec<u32>, usize) {
+            let mut peers: Vec<PeerDelivery> = (0..n).map(|_| PeerDelivery::default()).collect();
+            let mut counts = vec![0u32; n];
+            let mut cursor = 0usize;
+            for tick in 1..=ticks {
+                let mut cands = Vec::with_capacity(n);
+                for (idx, p) in peers.iter_mut().enumerate() {
+                    let prio = p
+                        .priority_for_tick(false, true, tick, None, InterestTier::Near, tick)
+                        .unwrap();
+                    cands.push((idx, idx as u32 + 1, prio, false, true));
+                }
+                sort_snapshot_candidates(&mut cands, n, cursor);
+                let sent_n = k.min(cands.len());
+                for &(idx, _, _, _, _) in &cands[..sent_n] {
+                    peers[idx].sent(tick);
+                    counts[idx] += 1;
+                }
+                if sent_n > 0 && sent_n < cands.len() {
+                    cursor = cands[sent_n].0;
+                }
+            }
+            (counts, cursor)
+        };
+
+        // 63 actors, 48 admitted/tick (dense-driver saturation): every index gets 76-77/100.
+        let (dense, _) = simulate(63, 48, 100);
+        assert!(
+            dense.iter().all(|&c| (76..=77).contains(&c)),
+            "unfair dense counts: min={} max={}",
+            dense.iter().min().unwrap(),
+            dense.iter().max().unwrap()
+        );
+
+        // D | N (64 actors, 48 admitted, D=16): exact 75/100 for every actor.
+        let (divides, _) = simulate(64, 48, 100);
+        assert!(
+            divides.iter().all(|&c| c == 75),
+            "unfair D|N counts: min={} max={}",
+            divides.iter().min().unwrap(),
+            divides.iter().max().unwrap()
+        );
+
+        // K < N/2 (64 actors, 20 admitted): uniform 31-32/100 for every actor.
+        let (sub_half, _) = simulate(64, 20, 100);
+        assert!(
+            sub_half.iter().all(|&c| (31..=32).contains(&c)),
+            "unfair K<N/2 counts: min={} max={}",
+            sub_half.iter().min().unwrap(),
+            sub_half.iter().max().unwrap()
+        );
+
+        // Zero-send tick must leave cursor frozen.
+        let (_, cursor_zero) = simulate(16, 0, 10);
+        assert_eq!(cursor_zero, 0);
+    }
+
+    #[test]
+    fn deferred_doors_coalesce_preserve_unrelated_and_resolve_global_or_reset() {
+        let mut ws = WorldStateManager::new();
+        let global_locked = DoorState {
+            door_hash: 1,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        let bucket_open_1 = DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        let bucket_only_2 = DoorState {
+            door_hash: 2,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        assert_eq!(ws.set_door(global_locked.clone()), Some(global_locked.clone()));
+        assert_eq!(
+            ws.validate_and_set_door(bucket_open_1.clone(), None, true, 7),
+            Ok(Some(bucket_open_1.clone()))
+        );
+        assert_eq!(
+            ws.validate_and_set_door(bucket_only_2.clone(), None, true, 7),
+            Ok(Some(bucket_only_2.clone()))
+        );
+
+        let mut bags = StateBagStore::new();
+        let bag_delta = bags.apply_authoritative(
+            BagTarget::Global,
+            "weather:mode",
+            BagValue::Int(3),
+            true,
+        );
+        let env_msg = ReliableMsg::WorldEnvState(WorldEnvState::default());
+        let bag_msg = ReliableMsg::StateBagDelta(bag_delta.clone());
+        let batch_msg = ReliableMsg::StateBagBatch(vec![bag_delta]);
+
+        let mut pending = VecDeque::from([
+            env_msg.clone(),
+            ReliableMsg::DoorState(DoorState {
+                door_hash: 1,
+                locked: false,
+                open_ratio: 0.25,
+            }),
+            bag_msg.clone(),
+            batch_msg.clone(),
+        ]);
+
+        // Switch 0 -> 7 -> 0 -> 7 -> 0 without draining: unrelated items stay intact,
+        // duplicate door hashes coalesce in-place, and queue length stays bounded.
+        for (from, to) in [(0, 7), (7, 0), (0, 7), (7, 0)] {
+            let changes = ws.door_changes_between(from, to);
+            enqueue_deferred_doors(&mut pending, changes);
+            let door_entries = pending
+                .iter()
+                .filter(|m| matches!(m, ReliableMsg::DoorState(_)))
+                .count();
+            assert_eq!(door_entries, 2);
+        }
+
+        // Unrelated entries preserved in exact relative order.
+        let unrelated: Vec<&ReliableMsg> = pending
+            .iter()
+            .filter(|m| !matches!(m, ReliableMsg::DoorState(_)))
+            .collect();
+        assert_eq!(unrelated, vec![&env_msg, &bag_msg, &batch_msg]);
+
+        // At delivery in bucket 0: door 1 restores its global locked state (not default closed),
+        // while bucket-7-only door 2 resolves to the explicit closed/unlocked default reset.
+        assert_eq!(resolve_deferred_door(&ws, 0, 1), global_locked);
+        assert_eq!(
+            resolve_deferred_door(&ws, 0, 2),
+            DoorState {
+                door_hash: 2,
+                locked: false,
+                open_ratio: 0.0,
+            }
+        );
+        // At delivery in bucket 7: both resolve to bucket 7's open overrides.
+        assert_eq!(resolve_deferred_door(&ws, 7, 1), bucket_open_1);
+        assert_eq!(resolve_deferred_door(&ws, 7, 2), bucket_only_2);
+    }
+
+    #[test]
+    fn script_appearance_model_change_detects_only_real_swaps() {
+        assert_eq!(script_appearance_model_change(0x1111, 0x2222), Some(0x2222));
+        assert_eq!(script_appearance_model_change(0x1111, 0x1111), None);
+    }
+
+    #[test]
+    fn client_player_died_sanitization_strips_spoofed_killer_weapon_and_pos() {
+        let sender = PlayerId(11);
+        let spoofed = PlayerDied {
+            player_id: PlayerId(99),
+            killer_id: Some(PlayerId(22)),
+            weapon_hash: 0xDEAD_BEEF,
+            pos: [9999.0, f32::NAN, -500.0],
+        };
+        let auth_pos = [12.5, -34.0, 66.8];
+        let env = sanitize_client_player_died(spoofed.clone(), sender, Some(auth_pos), false);
+        assert_eq!(env.player_id, sender);
+        assert_eq!(env.killer_id, None);
+        assert_eq!(env.weapon_hash, 0);
+        assert_eq!(env.pos, auth_pos);
+
+        // Without authoritative position, non-finite coordinates clamp to origin.
+        let no_state = sanitize_client_player_died(spoofed.clone(), sender, None, false);
+        assert_eq!(no_state.pos, [0.0; 3]);
+        assert_eq!(no_state.killer_id, None);
+        assert_eq!(no_state.weapon_hash, 0);
+
+        // Finite fallback position is kept when no server state exists yet.
+        let finite = PlayerDied {
+            pos: [1.0, 2.0, 3.0],
+            ..spoofed.clone()
+        };
+        let no_state_finite = sanitize_client_player_died(finite, sender, None, false);
+        assert_eq!(no_state_finite.pos, [1.0, 2.0, 3.0]);
+
+        // Server-confirmed death still enforces sender player_id and authoritative pos.
+        let confirmed = sanitize_client_player_died(spoofed, sender, Some(auth_pos), true);
+        assert_eq!(confirmed.player_id, sender);
+        assert_eq!(confirmed.pos, auth_pos);
+        assert_eq!(confirmed.killer_id, Some(PlayerId(22)));
+        assert_eq!(confirmed.weapon_hash, 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn servernet_script_appearance_broadcasts_set_model_only_in_bucket() {
+        use americasm_proto::{CharacterAppearance, CharacterCreateRequest, ClientEvent};
+        use americasm_scripting::AppearancePatch;
+
+        let mut server = review_server();
+        let (target, mut target_cli) = review_connect(&mut server);
+        let (_same, mut same_cli) = review_connect(&mut server);
+        let (other, mut other_cli) = review_connect(&mut server);
+        assert!(server.set_player_routing_bucket(other, 7));
+        servernet_pump(&mut server, &mut [&mut target_cli, &mut same_cli, &mut other_cli]);
+
+        let identity = server.client_identity(target).unwrap().clone();
+        let saved = server.character_store.create_character(
+            identity.as_str(),
+            &CharacterCreateRequest {
+                appearance: CharacterAppearance {
+                    first_name: "Casey".to_owned(),
+                    last_name: "Lane".to_owned(),
+                    ped_model: 0x1111_2222,
+                    hair_style: 1,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(saved.accepted, "{}", saved.reason);
+        if let Some(c) = server.clients.get_mut(&target) {
+            c.ped_model = 0x1111_2222;
+            c.latest_state.ped_model = 0x1111_2222;
+        }
+
+        // Hair-only patch keeps ped_model unchanged: no SetModel event emitted.
+        server.apply_script_appearance(
+            target,
+            &AppearancePatch {
+                hair_style: Some(4),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        let mut same_models = Vec::new();
+        let mut other_models = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            let _ = target_cli.poll();
+            for ev in same_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    same_models.push((player_id, ped_model));
+                }
+            }
+            for ev in other_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    other_models.push((player_id, ped_model));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(same_models.is_empty(), "unchanged ped_model emitted SetModel");
+        assert!(other_models.is_empty());
+
+        // Model swap emits SetModel immediately to same-bucket peer only.
+        let new_model = 0x3333_4444;
+        server.apply_script_appearance(
+            target,
+            &AppearancePatch {
+                ped_model: Some(new_model),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && same_models.is_empty() {
+            server.step(Instant::now());
+            let _ = target_cli.poll();
+            for ev in same_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    same_models.push((player_id, ped_model));
+                }
+            }
+            for ev in other_cli.poll().events {
+                if let ClientEvent::ModelChanged {
+                    player_id,
+                    ped_model,
+                } = ev
+                {
+                    other_models.push((player_id, ped_model));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(same_models, vec![(target, new_model)]);
+        assert!(
+            other_models.is_empty(),
+            "cross-bucket observer must not receive SetModel"
+        );
+    }
+
+    #[test]
+    fn servernet_self_reported_player_died_sanitizes_and_guards_lag_comp() {
+        use americasm_proto::WorldSyncEvent;
+        use americasm_scripting::ScriptHostApi;
+
+        let mut server = review_server();
+        let (pid, mut victim) = review_connect(&mut server);
+        let (_peer, mut observer) = review_connect(&mut server);
+        let now = Instant::now();
+        let auth_pos = [42.0, -18.0, 67.5];
+        if let Some(c) = server.clients.get_mut(&pid) {
+            c.has_state = true;
+            c.latest_state.pos = auth_pos;
+        }
+        // Unclaimed environmental self-report with spoofed killer/weapon/pos.
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: PlayerId(999),
+                killer_id: Some(PlayerId(2)),
+                weapon_hash: 0xBAD0_C0DE,
+                pos: [9999.0, 9999.0, 9999.0],
+            }),
+            now,
+        );
+        // Must NOT mark unclaimed freeroam self-report dead in lag_comp (blocks SEC-02 bypass).
+        assert!(!server.lag_comp.is_dead(pid));
+        servernet_pump(&mut server, &mut [&mut victim, &mut observer]);
+        let died_events: Vec<PlayerDied> = observer
+            .drain_world_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                WorldSyncEvent::PlayerDied(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(died_events.len(), 1);
+        assert_eq!(died_events[0].player_id, pid);
+        assert_eq!(died_events[0].killer_id, None);
+        assert_eq!(died_events[0].weapon_hash, 0);
+        assert_eq!(died_events[0].pos, auth_pos);
+
+        // A rapid second self-report must still be ignored by the 10 s cooldown.
+        let before = server.clients.get(&pid).unwrap().reliable.in_flight_count();
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: auth_pos,
+            }),
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(
+            server.clients.get(&pid).unwrap().reliable.in_flight_count(),
+            before
+        );
+
+        // When a script sets `player:downed` (pending respawn), clearing the flag before
+        // `RevivePlayer` still keeps `is_respawning_player` true once lag_comp is synced.
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "hospital",
+                BagTarget::Player(pid),
+                "player:downed",
+                BagValue::Bool(true),
+                true,
+            )
+            .unwrap();
+        server.flush_script_outputs(now + Duration::from_secs(12));
+        assert!(server.has_pending_respawn(pid));
+        server.lag_comp.set_player_health(pid, 0.0);
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "hospital",
+                BagTarget::Player(pid),
+                "player:downed",
+                BagValue::Bool(false),
+                true,
+            )
+            .unwrap();
+        server.flush_script_outputs(now + Duration::from_secs(12));
+        assert!(!server.has_pending_respawn(pid));
+        assert!(server.is_respawning_player(pid));
+    }
+
+    #[test]
+    fn servernet_dense_drivers_do_not_halve_a_late_runners_cadence() {
+        // One viewer, 62 turning cars and their drivers, one runner. Keep the
+        // runner's ID fixed and move only its insertion point in the actor table.
+        const CARS: usize = 62;
+        const RUNNER: usize = CARS;
+        const ACTORS: usize = CARS + 1;
+        const WARM: u32 = 50;
+        const SAMPLE: u32 = 100;
+        const HZ: usize = 25;
+
+        #[derive(Default)]
+        struct Track {
+            last: u32,
+            count: u32,
+            interval: u32,
+            age: u32,
+            window: u32,
+            min_hz: u32,
+        }
+        impl Track {
+            fn record(&mut self, tick: u32, seen: bool) {
+                if tick > WARM {
+                    self.window = (self.window << 1 | u32::from(seen)) & ((1 << HZ) - 1);
+                    self.count += u32::from(seen);
+                    if tick >= WARM + HZ as u32 {
+                        let n = self.window.count_ones();
+                        self.min_hz = if tick == WARM + HZ as u32 {
+                            n
+                        } else {
+                            self.min_hz.min(n)
+                        };
+                    }
+                    if seen {
+                        self.interval = self.interval.max(tick - self.last);
+                    }
+                }
+                if seen {
+                    self.last = tick;
+                }
+                if tick > WARM {
+                    self.age = self.age.max(tick - self.last);
+                }
+            }
+        }
+
+        let run = |seated: bool, late: bool| {
+            let (mut server, pid, rx, mut peer) = servernet_capture_client();
+            let cap = crate::config::DEFAULT_MAX_EGRESS_BYTES_PER_SEC;
+            let dt = 1.0 / HZ as f64;
+            let c = server.clients.get_mut(&pid).unwrap();
+            // The capture helper starts at zero. Reproduce the normal join burst.
+            c.egress_budget_bytes = f64::from(cap) * 0.25;
+            let mut actors = CompactActorBuffers::default();
+            let mut vehicles = CompactVehicleBuffers::default();
+            let (mut tx, mut wire, mut candidates, mut sent) =
+                (Vec::new(), Vec::new(), Vec::new(), 0u64);
+            let mut people: [Track; ACTORS] = std::array::from_fn(|_| Track::default());
+            let mut cars: [Track; CARS] = std::array::from_fn(|_| Track::default());
+            let mut unpaired = 0usize;
+            let mut start_bytes = 0;
+            for tick in 1..=WARM + SAMPLE {
+                actors.clear();
+                vehicles.clear();
+                let t = tick as f32 * 0.04;
+                let runner = PlayerState {
+                    player_id: PlayerId(563),
+                    pos: [3.0 * t, -10.0, 30.0],
+                    vel: [3.0, 0.0, 0.0],
+                    flags: player_flags::SPRINTING,
+                    ped_model: 0x705E_61F2,
+                    ..PlayerState::default()
+                };
+                if !late {
+                    actors.push_actor(&runner, true, 0, tick);
+                }
+                let a = 0.2 * t;
+                for i in 0..CARS {
+                    let owner = PlayerId(501 + i as u16);
+                    let net_id = NetEntityId(1 + i as u32);
+                    let pos = [
+                        (i % 8) as f32 * 5.0 + 40.0 * a.sin(),
+                        (i / 8) as f32 * 5.0 + 40.0 * (1.0 - a.cos()),
+                        30.0,
+                    ];
+                    let vel = [8.0 * a.cos(), 8.0 * a.sin(), 0.0];
+                    let veh = VehicleState {
+                        net_id,
+                        owner,
+                        pos,
+                        vel,
+                        model: 0x1234,
+                        rot_quat: [0.0, 0.0, (a * 0.5).sin(), (a * 0.5).cos()],
+                        ang_vel: [0.0, 0.0, 0.2],
+                        steer_angle: 0.1,
+                        seat_occupants: vec![(0, owner)],
+                        ..VehicleState::default()
+                    };
+                    vehicles.push_vehicle(&veh, VehicleDelivery::Changed, 0);
+                    // Synthetic encoding control: keep the exact car stream and
+                    // motion, omit only the seated extension on the actor side.
+                    let mut actor = PlayerState {
+                        player_id: owner,
+                        pos,
+                        vel,
+                        heading: a,
+                        flags: player_flags::SPRINTING,
+                        ped_model: 0x705E_61F2,
+                        ..PlayerState::default()
+                    };
+                    if seated {
+                        actor.flags = player_flags::IN_VEHICLE;
+                        actor.veh_net_id = net_id;
+                        actor.veh_model = veh.model;
+                        actor.veh_heading = a;
+                        actor.veh_pos = pos;
+                        actor.seat_idx = 0;
+                    }
+                    actors.push_actor(&actor, true, 0, tick);
+                }
+                if late {
+                    actors.push_actor(&runner, true, 0, tick);
+                }
+                refill_client_egress_budget(c, cap, dt);
+                send_compact_vehicles_for_client(
+                    c,
+                    &vehicles,
+                    &actors,
+                    tick,
+                    cap,
+                    dt,
+                    &server.socket,
+                    &mut tx,
+                    &mut wire,
+                    &mut sent,
+                );
+                send_compact_snapshots_for_client(
+                    c,
+                    &actors,
+                    tick,
+                    tick * 40,
+                    cap,
+                    &server.socket,
+                    &mut tx,
+                    &mut wire,
+                    &mut candidates,
+                    &mut sent,
+                );
+                let (p, v) = servernet_drain(&rx, &mut peer);
+                if tick == WARM {
+                    start_bytes = c.egress_bytes_sent;
+                }
+                for (i, track) in people.iter_mut().enumerate() {
+                    let seen = p.contains(&(501 + i as u16));
+                    track.record(tick, seen);
+                    if let Some(car) = cars.get_mut(i) {
+                        let received = v.contains(&(1 + i as u32));
+                        car.record(tick, received);
+                        if tick > WARM && seen != received {
+                            unpaired += 1;
+                        }
+                    }
+                }
+            }
+            let bytes = c.egress_bytes_sent - start_bytes;
+            let summary = |tracks: &[Track]| {
+                (
+                    tracks.iter().map(|t| t.count).sum::<u32>(),
+                    tracks.iter().map(|t| t.min_hz).min().unwrap(),
+                    tracks.iter().map(|t| t.interval * 40).max().unwrap(),
+                    tracks.iter().map(|t| t.age * 40).max().unwrap(),
+                )
+            };
+            let a = summary(&people);
+            let v = summary(&cars);
+            let r = summary(&people[RUNNER..]);
+            eprintln!(
+                "seated={seated} late={late} bytes={bytes} unpaired={unpaired} \
+                 (total,min rolling Hz,max interval ms,max stale ms) actors={a:?} cars={v:?} runner={r:?}"
+            );
+            assert!(a.1 > 0 && v.1 > 0, "an entity went silent for a full second");
+            (r.0, a.0)
+        };
+
+        let (control, _) = run(false, true);
+        let (early, early_total) = run(true, false);
+        let (late, total) = run(true, true);
+        assert!(
+            control + 1 >= SAMPLE,
+            "unexpected unseated loss: {control}/{SAMPLE}"
+        );
+        // One update of rounding slack. A smaller Near record should get at
+        // least a fair share of admitted actor updates even at the last index.
+        assert!(
+            (late + 1) * ACTORS as u32 >= total && (early + 1) * ACTORS as u32 >= early_total,
+            "runner got {late}/{SAMPLE} vs mean {total}/{ACTORS}, early={early}, unseated={control}"
+        );
+    }
+
+    #[test]
     fn servernet_saturated_motion_budget_keeps_players_and_every_vehicle_moving() {
         // R10: 240 moving cars and 40 moving players all near one recipient at the default
         // 131,072 B/s cap. Before, cars stored first took the whole budget every tick: players
@@ -15755,7 +19180,7 @@ mod tests {
                     vel: [10.0, 0.0, 0.0],
                     ..VehicleState::default()
                 };
-                vehicles.push_vehicle(&veh, true, 0);
+                vehicles.push_vehicle(&veh, super::VehicleDelivery::Changed, 0);
             }
             for p in 1..=PLAYERS {
                 let st = PlayerState {
@@ -15848,13 +19273,14 @@ mod tests {
                 rot_quat: [0.0, 0.0, 0.0, 1.0],
                 ..VehicleState::default()
             },
-            true,
+            super::VehicleDelivery::Changed,
             0,
         );
         let (mut tx_buf, mut wire, mut cands, mut sent) =
             (Vec::new(), Vec::new(), Vec::new(), 0u64);
         let c = server.clients.get_mut(&pid).unwrap();
         c.addr = "[::1]:9".parse().unwrap();
+        c.actor_cursor = 7;
         refill_client_egress_budget(c, 0, 0.04);
         send_compact_vehicles_for_client(
             c,
@@ -15886,9 +19312,10 @@ mod tests {
         assert!(
             c.peer_priority
                 .get(&600)
-                .is_some_and(|p| p.0 >= 1000.0 && p.1 == 0)
+                .is_some_and(|p| p.priority >= 1000.0 && p.last_sent == 0)
         );
         assert_eq!(c.egress_bytes_sent, 0);
+        assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
     }
 
     #[test]
@@ -16079,6 +19506,291 @@ mod tests {
             // Public player bags still reach everyone, live and on join.
             assert!(other.get_state_bag(target, "job:title").is_some());
         }
+    }
+
+    fn join_tail(server: &Server, pid: PlayerId) -> &VecDeque<ReliableMsg> {
+        &server.clients.get(&pid).unwrap().pending_join_msgs
+    }
+
+    #[test]
+    fn reconnect_join_tail_cannot_restore_an_older_frozen_clock() {
+        let mut server = review_server();
+        for i in 0..256 {
+            server.state_bags.apply_authoritative(
+                BagTarget::Global,
+                format!("join:{i}"),
+                BagValue::Bytes(vec![0; 512]),
+                true,
+            );
+        }
+        let (pid, mut client) = review_connect(&mut server);
+        assert!(!join_tail(&server, pid).is_empty());
+        let current = server.set_world_env(WorldEnvState {
+            hour: 3,
+            minute: 17,
+            freeze_clock: true,
+            ..Default::default()
+        });
+        servernet_pump(&mut server, &mut [&mut client]);
+        assert!(join_tail(&server, pid).is_empty());
+        assert_eq!(client.world_env(), &current);
+    }
+
+    #[test]
+    fn reconnect_join_tail_cannot_restore_an_older_character() {
+        use americasm_proto::{CharacterAppearance, CharacterCreateRequest, WorldSyncEvent};
+        use americasm_scripting::AppearancePatch;
+
+        let mut server = review_server();
+        let (first, mut client) = review_connect(&mut server);
+        let identity = server.client_identity(first).unwrap().clone();
+        let request = CharacterCreateRequest {
+            appearance: CharacterAppearance {
+                first_name: "Alex".to_owned(),
+                last_name: "Rivera".to_owned(),
+                ped_model: 0x1234_5678,
+                hair_style: 1,
+                ..Default::default()
+            },
+        };
+        let saved = server
+            .character_store
+            .create_character(identity.as_str(), &request);
+        assert!(saved.accepted, "{}", saved.reason);
+        client.disconnect("rejoin");
+        servernet_pump(&mut server, &mut []);
+        assert!(server.clients.get(&first).is_none());
+
+        // Keep the join tail open past Welcome and the first drain ticks.
+        for door_hash in 1..=120 {
+            server.world_state.set_door(DoorState {
+                door_hash,
+                locked: true,
+                open_ratio: 0.0,
+            });
+        }
+        client
+            .connect(&server.local_addr().to_string(), "Tester", 1)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.local_player_id().is_none() && Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let pid = client.local_player_id().unwrap();
+        assert_eq!(server.client_identity(pid), Some(&identity));
+        assert!(!join_tail(&server, pid).is_empty());
+        server.apply_script_appearance(
+            pid,
+            &AppearancePatch {
+                hair_style: Some(7),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        servernet_pump(&mut server, &mut [&mut client]);
+
+        assert!(join_tail(&server, pid).is_empty());
+        let expected = &server
+            .character_store
+            .get(identity.as_str())
+            .unwrap()
+            .appearance;
+        assert_eq!(expected.hair_style, 7);
+        assert_eq!(client.character(), Some(expected));
+        let last = client
+            .drain_world_events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                WorldSyncEvent::CharacterResult(result) if result.accepted => result.appearance,
+                _ => None,
+            });
+        assert_eq!(last.as_ref(), Some(expected));
+    }
+
+    #[test]
+    fn reconnect_join_tail_cannot_restore_an_old_instance_door() {
+        let mut server = review_server();
+        let open = |door_hash| DoorState {
+            door_hash,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        let locked = |door_hash| DoorState {
+            door_hash,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        for hash in 1..=144 {
+            server.world_state.set_door(open(hash));
+        }
+        // Door 145 has no destination state and must revert to its default.
+        assert_eq!(
+            server
+                .world_state
+                .validate_and_set_door(open(145), None, true, 0),
+            Ok(Some(open(145)))
+        );
+        assert_eq!(
+            server
+                .world_state
+                .validate_and_set_door(locked(144), None, true, 7),
+            Ok(Some(locked(144)))
+        );
+        let (pid, mut client) = review_connect(&mut server);
+        assert!(
+            join_tail(&server, pid)
+                .iter()
+                .any(|m| matches!(m, ReliableMsg::DoorState(d) if d.door_hash == 145))
+        );
+        assert!(server.set_player_routing_bucket(pid, 7));
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetDoorState {
+                door_hash: 143,
+                locked: true,
+                open_ratio: 0.0,
+            }],
+            Instant::now(),
+        );
+        servernet_pump(&mut server, &mut [&mut client]);
+        assert!(join_tail(&server, pid).is_empty());
+        let seen = |hash| client.doors().get(&hash).cloned();
+        assert_eq!(
+            seen(142),
+            Some(open(142)),
+            "unchanged global still needs its baseline"
+        );
+        assert_eq!(
+            seen(145),
+            Some(DoorState {
+                open_ratio: 0.0,
+                ..open(145)
+            })
+        );
+        assert_eq!(seen(144), Some(locked(144)), "destination override");
+        assert_eq!(seen(143), Some(locked(143)), "newer global script change");
+    }
+
+    #[test]
+    fn servernet_full_global_door_table_never_broadcasts_rejected_script_writes() {
+        let mut server = review_server();
+        let (_, mut client) = review_connect(&mut server);
+        let cap = u32::try_from(server.world_state.door_usage().2).unwrap();
+        for door_hash in 1..=cap {
+            assert!(
+                server
+                    .world_state
+                    .set_door(DoorState {
+                        door_hash,
+                        locked: false,
+                        open_ratio: 1.,
+                    })
+                    .is_some()
+            );
+        }
+        let lock = |door_hash| ServerWorldOp::SetDoorState {
+            door_hash,
+            locked: true,
+            open_ratio: 0.,
+        };
+        server.process_server_world_ops(vec![lock(cap + 1), lock(cap)], Instant::now());
+        servernet_pump(&mut server, &mut [&mut client]);
+        assert!(server.world_state.door(cap).unwrap().locked);
+        assert_eq!(client.doors().get(&cap), server.world_state.door(cap));
+        assert!(server.world_state.door(cap + 1).is_none());
+        assert!(
+            !client.doors().contains_key(&(cap + 1)),
+            "client got an uncommitted global door"
+        );
+    }
+
+    #[test]
+    fn servernet_full_door_switch_keeps_players_and_delivers_latest_instance() {
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let (other, mut observer) = review_connect(&mut server);
+        assert!(server.set_player_routing_bucket(other, 7));
+        servernet_pump(&mut server, &mut [&mut client, &mut observer]);
+        assert!(!client.remote_players().contains_key(&other));
+        let cap = u32::try_from(server.world_state.door_usage().2).unwrap();
+        for door_hash in 1..=cap {
+            let open = DoorState {
+                door_hash,
+                locked: false,
+                open_ratio: 1.,
+            };
+            assert_eq!(
+                server
+                    .world_state
+                    .validate_and_set_door(open.clone(), None, true, 7),
+                Ok(Some(open))
+            );
+        }
+        // A reliable update is already pending when the script switches worlds.
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetDoorState {
+                door_hash: 1,
+                locked: true,
+                open_ratio: 0.,
+            }],
+            Instant::now(),
+        );
+        // Restore the bucket's distinct value for the same global door.
+        let open = DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 1.,
+        };
+        assert_eq!(
+            server
+                .world_state
+                .validate_and_set_door(open.clone(), None, true, 7),
+            Ok(Some(open))
+        );
+        assert!(server.set_player_routing_bucket(pid, 7));
+        let connection = server
+            .clients
+            .get(&pid)
+            .expect("a legal instance move dropped the viewer");
+        assert!(
+            connection.reliable.in_flight_count_lane(ReliableLane::Events) < 128,
+            "the move filled the event lane"
+        );
+        assert!(join_tail(&server, pid).len() <= cap as usize);
+        servernet_pump(&mut server, &mut [&mut client, &mut observer]);
+        assert!(client.remote_players().contains_key(&other));
+        assert!(observer.remote_players().contains_key(&pid));
+        assert!(client.doors().values().any(|d| d.open_ratio == 1.));
+        // Leave and re-enter before the tail drains, then leave for good.
+        for bucket in [0, 7, 0] {
+            assert!(server.set_player_routing_bucket(pid, bucket));
+            assert!(join_tail(&server, pid).len() <= cap as usize);
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            observer.poll();
+            if join_tail(&server, pid).is_empty()
+                && client.doors().len() == cap as usize
+                && client.doors().values().all(|d| d.open_ratio == 0.)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(join_tail(&server, pid).is_empty());
+        assert!(!client.remote_players().contains_key(&other));
+        assert!(!observer.remote_players().contains_key(&pid));
+        assert_eq!(client.doors().len(), cap as usize);
+        assert!(
+            client
+                .doors()
+                .values()
+                .all(|d| d.open_ratio == 0. && d.locked == (d.door_hash == 1))
+        );
     }
 
     #[test]
@@ -16441,6 +20153,79 @@ mod tests {
         assert_eq!(
             client.get_state_bag(BagTarget::Global, ASSET_HTTP_PORT_BAG_KEY),
             Some(&BagValue::Int(0))
+        );
+    }
+
+    #[test]
+    fn exit_vehicle_owner_map_preserves_passengers_own_car_and_tracks_handoff() {
+        let driver = PlayerId(1);
+        let passenger = PlayerId(2);
+        let own_car = NetEntityId(10);
+        let shared_car = NetEntityId(20);
+
+        // Passenger exiting another player's car must not park their own unrelated car.
+        assert!(!Server::should_park_owner_vehicle(
+            Some(own_car),
+            Some((shared_car, 1))
+        ));
+        // Driver exiting their own driven car must park it.
+        assert!(Server::should_park_owner_vehicle(
+            Some(shared_car),
+            Some((shared_car, 0))
+        ));
+        // Legacy on-foot exit without reserved seat still clears stale owner_vehicle.
+        assert!(Server::should_park_owner_vehicle(Some(shared_car), None));
+        assert!(!Server::should_park_owner_vehicle(
+            None,
+            Some((shared_car, 0))
+        ));
+
+        // Handoff removes old driver mapping and assigns new owner without overwriting
+        // an unrelated driven car owned by the new owner.
+        let mut map = HashMap::from([(driver, shared_car), (passenger, own_car)]);
+        Server::apply_owner_vehicle_handoff(&mut map, shared_car, driver, passenger);
+        assert_eq!(map.get(&driver), None);
+        assert_eq!(map.get(&passenger), Some(&own_car));
+
+        let bystander = PlayerId(3);
+        let mut map2 = HashMap::from([(driver, shared_car)]);
+        Server::apply_owner_vehicle_handoff(&mut map2, shared_car, driver, bystander);
+        assert_eq!(map2.get(&driver), None);
+        assert_eq!(map2.get(&bystander), Some(&shared_car));
+    }
+
+    #[test]
+    fn economy_bridge_prunes_offline_accounts_across_1200_unique_cycles() {
+        let bridge = ServerEconomyBridge::new(Vec::new(), None);
+        let mut store = EconomyStore::new();
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:soak-{cycle:04}");
+            let snap = store.ensure_account(&cta).clone();
+            bridge.register_player(pid, snap);
+            bridge.unregister_player(pid);
+            if store.get(&cta).is_some_and(PlayerAccount::is_default) {
+                store.remove_in_memory(&cta);
+            }
+        }
+        // Mutated account must NOT be evicted from EconomyStore, while ServerEconomyBridge
+        // only holds currently connected players.
+        let mutated_cta = "cta:soak-mutated";
+        let _ = store.give_cash(mutated_cta, 250).unwrap();
+        bridge.register_player(PlayerId(1201), store.get(mutated_cta).unwrap().clone());
+        bridge.unregister_player(PlayerId(1201));
+        assert!(!store.get(mutated_cta).unwrap().is_default());
+        bridge.mirror_account(store.get(mutated_cta).unwrap().clone());
+
+        let bridge_remaining = bridge.inner.lock().unwrap().store.len();
+        assert_eq!(
+            bridge_remaining, 0,
+            "ServerEconomyBridge leaked {bridge_remaining} offline accounts across 1,200 unique cycles"
+        );
+        assert_eq!(
+            store.len(),
+            1,
+            "EconomyStore must evict untouched default offline accounts and retain only mutated accounts"
         );
     }
 }

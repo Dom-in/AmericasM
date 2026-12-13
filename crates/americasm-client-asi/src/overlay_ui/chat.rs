@@ -1,0 +1,304 @@
+use super::*;
+use std::ops::Range;
+
+/// The cached ranges refer to the bounded history. A new message or a changed
+/// physical text width invalidates them, moving the camera does not.
+#[derive(Default)]
+pub(super) struct ChatLayout {
+    pub(super) revision: u64,
+    pub(super) scroll: usize,
+    metrics: Option<TextMetrics>,
+    cached_count: usize,
+    pending: usize,
+    rows: Vec<(usize, Range<usize>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextMetrics {
+    width: i32,
+    px: u16,
+    weight: u16,
+}
+
+impl TextMetrics {
+    fn new(canvas: &OverlayCanvas, width: i32, size: u16, weight: u16) -> Self {
+        Self {
+            // Rounding absolute X coordinates can lose one physical pixel.
+            width: (canvas.to_phys(width) - 1).max(1),
+            px: canvas.physical_font_size(size),
+            weight,
+        }
+    }
+
+    fn advances(self) -> impl FnMut(char) -> i32 {
+        let mut cache = glyph_cache_for_run();
+        move |ch| {
+            get_or_rasterize_glyph(
+                cache.as_deref_mut(),
+                OverlayFont::SegoeUi,
+                self.px,
+                self.weight,
+                ch,
+            )
+            .advance
+            .max(1)
+        }
+    }
+
+    fn rows(self, text: &str, mut emit: impl FnMut(Range<usize>)) {
+        let mut advance = self.advances();
+        let mut start = 0;
+        while start < text.len() {
+            let mut width = 0;
+            let mut word_break = None;
+            let mut end = text.len();
+            for (offset, ch) in text[start..].char_indices() {
+                let at = start + offset;
+                if ch == '\n' {
+                    end = at + 1;
+                    break;
+                }
+                width += advance(ch);
+                if width > self.width && offset != 0 {
+                    end = word_break.unwrap_or(at);
+                    break;
+                }
+                if ch.is_whitespace() {
+                    word_break = Some(at + ch.len_utf8());
+                }
+            }
+            if !text[start..end].trim_end().is_empty() {
+                emit(start..end);
+            }
+            start = end;
+        }
+    }
+
+    fn prompt(self, input: &str) -> String {
+        let mut advance = self.advances();
+        let mut space = self.width - advance('>') - advance(' ') - advance('_');
+        let mut start = input.len();
+        for (index, ch) in input.char_indices().rev() {
+            space -= advance(ch);
+            if space < 0 {
+                break;
+            }
+            start = index;
+        }
+        if start > 0 {
+            space -= advance('…');
+            for ch in input[start..].chars() {
+                if space >= 0 {
+                    break;
+                }
+                start += ch.len_utf8();
+                space += advance(ch);
+            }
+            format!("> …{}_", &input[start..])
+        } else {
+            format!("> {input}_")
+        }
+    }
+}
+
+impl StandaloneOverlayUi {
+    pub(super) fn append_chat_text(&mut self, chars: impl Iterator<Item = char>) {
+        if self.chat_select_all {
+            self.chat_input.clear();
+            self.chat_select_all = false;
+        }
+        let remaining = MAX_CHAT_INPUT_LEN.saturating_sub(self.chat_input.chars().count());
+        for ch in chars.take(remaining) {
+            if self.chat_input.len() + ch.len_utf8() > americasm_proto::MAX_STRING_LEN {
+                break;
+            }
+            self.chat_input.push(ch);
+        }
+    }
+
+    pub(super) fn render_chat(&mut self, canvas: &mut OverlayCanvas, y: i32) -> i32 {
+        let width = 440.min(canvas.width as i32 - 40);
+        let room = canvas.height as i32 - y - 64;
+        if width < 50 || room < 44 {
+            return y;
+        }
+        let metrics = TextMetrics::new(canvas, width - 20, 15, 400);
+        let layout = &mut self.chat_layout;
+        if layout.metrics != Some(metrics) || layout.pending > 0 {
+            let first_new = self.chat_history.len().saturating_sub(layout.pending);
+            if layout.metrics != Some(metrics) {
+                layout.metrics = Some(metrics);
+                layout.rows.clear();
+                layout.cached_count = 0;
+            } else {
+                let removed = layout.cached_count.saturating_sub(first_new);
+                layout.cached_count = first_new;
+                layout.rows.retain_mut(|(index, _)| {
+                    if *index < removed {
+                        return false;
+                    }
+                    *index -= removed;
+                    true
+                });
+            }
+            let start = layout.cached_count;
+            for (index, line) in self.chat_history.iter().enumerate().skip(start) {
+                metrics.rows(line, |range| {
+                    layout.rows.push((index, range));
+                    if layout.scroll != 0 && index >= first_new {
+                        layout.scroll = layout.scroll.saturating_add(1);
+                    }
+                });
+            }
+            layout.cached_count = self.chat_history.len();
+            layout.pending = 0;
+        }
+        let extra = if self.chat_open { 44 } else { 14 };
+        // A wide message can hide its own sender even with the history open.
+        // Keep the entire newest line when it fits, without resizing a scrolled view.
+        let room_rows = ((room - extra) / 20).max(0) as usize;
+        let usual = if self.chat_open { 12 } else { 6 };
+        let latest = if layout.scroll == 0 {
+            layout.rows.len()
+                - layout
+                    .rows
+                    .partition_point(|(index, _)| *index + 1 < self.chat_history.len())
+        } else {
+            0
+        };
+        let count = room_rows.min(usual.max(latest));
+        layout.scroll = layout.scroll.min(layout.rows.len().saturating_sub(count));
+        let end = layout.rows.len() - layout.scroll;
+        let visible = &layout.rows[end.saturating_sub(count)..end];
+        let lines_h = visible.len() as i32 * 20;
+        let height = lines_h + extra;
+        canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
+        canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
+        for (row, (index, range)) in visible.iter().enumerate() {
+            let text = self.chat_history[*index][range.clone()].trim_end();
+            canvas.draw_text_clipped(
+                30,
+                y + 6 + row as i32 * 20,
+                width - 20,
+                text,
+                OverlayFont::SegoeUi,
+                15,
+                400,
+                COL_TEXT_PRIMARY,
+            );
+        }
+        if self.chat_open {
+            let iy = y + lines_h + 8;
+            canvas.fill_rect(28, iy, width - 16, 28, COL_BG_ROW_ALT);
+            canvas.stroke_rect(28, iy, width - 16, 28, 1, COL_ACCENT_BLUE);
+            let prompt = TextMetrics::new(canvas, width - 28, 15, 400).prompt(&self.chat_input);
+            canvas.draw_text_clipped(
+                34,
+                iy + 6,
+                width - 28,
+                &prompt,
+                OverlayFont::SegoeUi,
+                15,
+                400,
+                COL_TEXT_PRIMARY,
+            );
+        }
+        y + height
+    }
+
+    pub(super) fn render_help(&mut self, canvas: &mut OverlayCanvas) -> i32 {
+        let Some((text, created)) = &self.help_text else {
+            return 20;
+        };
+        if created.elapsed() >= HELP_TEXT_LIFETIME {
+            self.help_text = None;
+            return 20;
+        }
+        let width = 460.min(canvas.width as i32 - 40);
+        if width < 40 {
+            return 20;
+        }
+        let x = (canvas.width as i32 - width) / 2;
+        let mut rows = Vec::new();
+        TextMetrics::new(canvas, width - 28, 14, 600).rows(text, |range| rows.push(range));
+        let height = 14 + rows.len() as i32 * 18;
+        canvas.fill_rect(x, 20, width, height, COL_BG_SURFACE);
+        canvas.stroke_rect(x, 20, width, height, 1, COL_ACCENT_BLUE);
+        for (i, range) in rows.iter().enumerate() {
+            canvas.draw_text_clipped(
+                x + 14,
+                28 + i as i32 * 18,
+                width - 28,
+                text[range.clone()].trim_end(),
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+        }
+        26 + height
+    }
+
+    pub(super) fn render_toasts(&mut self, canvas: &mut OverlayCanvas, paused: bool, top: i32) {
+        let now = Instant::now();
+        self.toasts
+            .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
+        let width = 420.min(canvas.width as i32 - 40);
+        if paused || self.toasts.is_empty() || width < 40 {
+            return;
+        }
+        let metrics = TextMetrics::new(canvas, width - 24, 14, 600);
+        let mut bottom = canvas.height as i32 - 58;
+        let mut rows = Vec::new();
+        for (text, _) in self.toasts.iter().rev().take(4) {
+            rows.clear();
+            metrics.rows(text, |range| rows.push(range));
+            let height = 12 + rows.len() as i32 * 18;
+            let y = bottom - height;
+            if y < top + 6 {
+                break;
+            }
+            canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
+            canvas.fill_rect(20, y, 3, height, COL_ACCENT_BLUE);
+            canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
+            for (i, range) in rows.iter().enumerate() {
+                canvas.draw_text_clipped(
+                    32,
+                    y + 7 + i as i32 * 18,
+                    width - 24,
+                    text[range.clone()].trim_end(),
+                    OverlayFont::SegoeUi,
+                    14,
+                    600,
+                    COL_TEXT_PRIMARY,
+                );
+            }
+            bottom = y - 6;
+        }
+    }
+}
+
+impl ChatLayout {
+    pub(super) fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = self.pending.saturating_add(1);
+    }
+}
+
+#[test]
+fn wrapped_history_and_prompt_use_one_cache_lock_each() {
+    let metrics = TextMetrics {
+        width: 110,
+        px: 15,
+        weight: 400,
+    };
+    let text = "Långa meddelanden med flera ord måste få plats i spelchatten.";
+    CACHE_LOCKS.set(0);
+    let mut count = 0;
+    metrics.rows(text, |_| count += 1);
+    assert!(count > 1);
+    assert_eq!(CACHE_LOCKS.get(), 1);
+    let prompt = metrics.prompt(text);
+    assert!(prompt.ends_with("._"));
+    assert_eq!(CACHE_LOCKS.get(), 2);
+}

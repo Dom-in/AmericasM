@@ -114,6 +114,7 @@ pub struct InputTracker {
     pub shift_held: bool,
     /// Suppresses the trailing `WM_CHAR('t')` emitted right after pressing `T` to open chat.
     pub skip_next_char: bool,
+    pending_high_surrogate: Option<u16>,
     /// Key whose press closed a text input (Enter sends chat, Escape cancels it). Its release
     /// is swallowed too, or the game sees a lone key-up and opens its map or pause menu.
     pub swallow_keyup_vk: Option<u32>,
@@ -125,6 +126,20 @@ impl InputTracker {
         self.ctrl_held = false;
         self.shift_held = false;
         self.skip_next_char = false;
+        self.pending_high_surrogate = None;
+    }
+
+    // Native WM_CHAR supplies UTF-16 units. The ToUnicode fallback already sends scalars.
+    fn decode_char(&mut self, wparam: usize) -> Option<char> {
+        let high = self.pending_high_surrogate.take();
+        match wparam {
+            0xD800..=0xDBFF => {
+                self.pending_high_surrogate = Some(wparam as u16);
+                None
+            }
+            0xDC00..=0xDFFF => char::decode_utf16([high?, wparam as u16]).next()?.ok(),
+            _ => char::from_u32(u32::try_from(wparam).ok()?),
+        }
     }
 }
 
@@ -263,6 +278,14 @@ where
         }
     };
     let capturing = ui.captures_input();
+    // Never carry half a character across edits, paste, focus loss or reopening chat.
+    if tracker.pending_high_surrogate.is_some()
+        && (!capturing
+            || tracker.ctrl_held
+            || !matches!(msg, WM_CHAR | WM_MOUSEMOVE | WM_INPUT | WM_SETCURSOR))
+    {
+        tracker.pending_high_surrogate = None;
+    }
     let nui_mouse_blocks_game = !capturing && nui.has_focus && nui.has_cursor && !nui.keep_input;
     let nui_key_blocks_game = !capturing && nui.has_focus && !nui.keep_input;
     match msg {
@@ -572,7 +595,7 @@ where
                 };
             }
             if !tracker.ctrl_held
-                && let Some(ch) = char::from_u32(wparam as u32)
+                && let Some(ch) = tracker.decode_char(wparam)
                 && !ch.is_control()
             {
                 ui.on_text_char(ch);
@@ -1507,6 +1530,80 @@ mod qa_fix_tests {
             || None,
         );
         assert_eq!(ui.chat_input, "/");
+    }
+
+    fn chat_after(messages: &[(u32, usize)]) -> StandaloneOverlayUi {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        ui.chat_open = true;
+        let mut tracker = InputTracker::default();
+        for &(msg, param) in messages {
+            process_window_message(&mut ui, &mut tracker, msg, param, 1, Instant::now(), || {
+                Some("paste".to_owned())
+            });
+        }
+        ui
+    }
+
+    #[test]
+    fn chat_sends_utf16_pairs_and_already_decoded_scalars() {
+        let mut ui = chat_after(&[
+            (WM_CHAR, 'Å' as usize),
+            (WM_CHAR, 0xD83D),
+            (WM_INPUT, 0),
+            (WM_CHAR, 0xDE00),
+            (WM_CHAR, '𐐀' as usize),
+            (WM_CHAR, 'B' as usize),
+        ]);
+        assert!(matches!(ui.on_enter(), Some(OverlayCommand::SendChat(s)) if s == "Å😀𐐀B"));
+    }
+
+    #[test]
+    fn chat_never_joins_surrogates_across_edits_or_focus_changes() {
+        let high = (WM_CHAR, 0xD83D);
+        let low = (WM_CHAR, 0xDE00);
+        for (action, expected) in [
+            ((WM_CHAR, 'x' as usize), "x😀"),
+            ((WM_CHAR, '𐐀' as usize), "𐐀😀"),
+            ((WM_CHAR, 13), "😀"),
+            ((WM_KEYDOWN, VK_BACK as usize), "😀"),
+            ((WM_KILLFOCUS, 0), "😀"),
+        ] {
+            let ui = chat_after(&[low, high, action, low, (WM_CHAR, 0xD800), high, low]);
+            assert_eq!(ui.chat_input, expected);
+        }
+        let ui = chat_after(&[
+            high,
+            (WM_KEYDOWN, VK_ESCAPE as usize),
+            (WM_KEYDOWN, VK_T as usize),
+            low,
+            high,
+            (WM_KEYDOWN, VK_CONTROL as usize),
+            (WM_KEYDOWN, VK_V as usize),
+            (WM_KEYUP, VK_CONTROL as usize),
+            low,
+        ]);
+        assert_eq!(ui.chat_input, "paste");
+    }
+
+    #[test]
+    fn chat_accepts_a_surrogate_pair_only_if_all_four_bytes_fit() {
+        for extra in ["", "x"] {
+            let prefix = "Å".repeat(126) + extra;
+            let messages: Vec<_> = format!("{prefix}😀")
+                .encode_utf16()
+                .map(|unit| (WM_CHAR, usize::from(unit)))
+                .collect();
+            let ui = chat_after(&messages);
+            assert_eq!(
+                ui.chat_input,
+                if extra.is_empty() {
+                    prefix + "😀"
+                } else {
+                    prefix
+                }
+            );
+        }
     }
 
     #[test]

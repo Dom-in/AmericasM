@@ -240,15 +240,18 @@ impl WorldStateManager {
     }
 
     /// Sets a door's global state (every routing bucket), clamping `open_ratio` to `0.0..=1.0`.
-    /// Any bucket's own state for this door is replaced.
-    pub fn set_door(&mut self, door: DoorState) -> DoorState {
+    /// Any bucket's own state for this door is replaced. Returns `None` without mutating state
+    /// when the global door table is already at [`MAX_DOORS`] and `door_hash` is not present,
+    /// so callers never broadcast an uncommitted door that future joiners will not see.
+    pub fn set_door(&mut self, door: DoorState) -> Option<DoorState> {
         let door = clamp_door(door);
-        if self.doors.len() < MAX_DOORS || self.doors.contains_key(&door.door_hash) {
-            self.doors.insert(door.door_hash, door.clone());
-            self.bucket_doors
-                .retain(|(_, hash), _| *hash != door.door_hash);
+        if self.doors.len() >= MAX_DOORS && !self.doors.contains_key(&door.door_hash) {
+            return None;
         }
-        door
+        self.doors.insert(door.door_hash, door.clone());
+        self.bucket_doors
+            .retain(|(_, hash), _| *hash != door.door_hash);
+        Some(door)
     }
 
     /// Builds an authoritative [`ServerRespawn`] directive cycling through registered spawn points.
@@ -289,11 +292,13 @@ mod tests {
         assert!(!ws.env().server_controls_population);
         assert_eq!(ws.env().population_density, 1.0);
 
-        let d = ws.set_door(DoorState {
-            door_hash: 0xdead_beef,
-            locked: true,
-            open_ratio: 1.5,
-        });
+        let d = ws
+            .set_door(DoorState {
+                door_hash: 0xdead_beef,
+                locked: true,
+                open_ratio: 1.5,
+            })
+            .unwrap();
         assert_eq!(d.open_ratio, 1.0);
         assert_eq!(ws.door(0xdead_beef), Some(&d));
 
@@ -421,13 +426,54 @@ mod tests {
         assert_eq!(ws.door_changes_between(0, 7), vec![open]);
         assert!(ws.door_changes_between(0, 3).is_empty());
         // A global (script) lock replaces the instance state everywhere.
-        let locked = ws.set_door(DoorState {
-            door_hash: hash,
-            locked: true,
-            open_ratio: 0.0,
-        });
+        let locked = ws
+            .set_door(DoorState {
+                door_hash: hash,
+                locked: true,
+                open_ratio: 0.0,
+            })
+            .unwrap();
         assert_eq!(ws.door_in_bucket(7, hash), Some(&locked));
         assert_eq!(ws.door_in_bucket(0, hash), Some(&locked));
         assert!(ws.door_changes_between(7, 0).is_empty());
+    }
+
+    #[test]
+    fn full_global_door_table_reports_not_stored() {
+        let mut ws = WorldStateManager::new();
+        for h in 0..MAX_DOORS as u32 {
+            let d = DoorState {
+                door_hash: h,
+                locked: false,
+                open_ratio: 1.0,
+            };
+            assert_eq!(ws.set_door(d.clone()), Some(d));
+        }
+        let extra = DoorState {
+            door_hash: MAX_DOORS as u32,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        assert_eq!(ws.set_door(extra), None);
+        assert!(ws.door(MAX_DOORS as u32).is_none());
+
+        // An existing global door can still update and clears any per-bucket override.
+        let bucket_open = DoorState {
+            door_hash: 0,
+            locked: false,
+            open_ratio: 0.5,
+        };
+        assert_eq!(
+            ws.validate_and_set_door(bucket_open.clone(), None, true, 7),
+            Ok(Some(bucket_open))
+        );
+        let updated = DoorState {
+            door_hash: 0,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        assert_eq!(ws.set_door(updated.clone()), Some(updated.clone()));
+        assert_eq!(ws.door_in_bucket(7, 0), Some(&updated));
+        assert_eq!(ws.door_in_bucket(0, 0), Some(&updated));
     }
 }

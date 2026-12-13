@@ -7,6 +7,13 @@
 //! backwards steps, jumps, and how often the buffer ran dry.
 //!
 //! Run: `cargo test -p americasm-server --test netfeel_live -- --ignored --nocapture`
+//!
+//! Optional car replay. Set AM_NETFEEL_RECORD to an empty directory for the run above.
+//! Then set AM_NETFEEL_REPLAY to the same directory and run
+//! cargo test -p americasm-client-asi --lib replay_netfeel_ride -- --ignored --nocapture
+
+#[path = "../../../crates/americasm-proto/tests/support/netfeel_trace.rs"]
+mod netfeel_trace;
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -206,6 +213,18 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
     let mut car_speeds: Vec<f32> = Vec::new();
     let mut loss_samples: Vec<f32> = Vec::new();
     let mut snapbacks = 0u32;
+    // Keep timed work bounded. Serialize only after all samples are in.
+    let trace_root = std::env::var_os("AM_NETFEEL_RECORD").map(std::path::PathBuf::from);
+    let mut capture = trace_root.as_ref().map(|_| {
+        let car = movers.iter().find(|m| m.drives).unwrap();
+        netfeel_trace::Trace {
+            speed: car.speed,
+            radius: car.radius,
+            phase: car.phase,
+            frames: Vec::with_capacity(720),
+            poses: Vec::with_capacity(1440),
+        }
+    });
     let mut observer_seq_sent = start;
     let _ = observer.take_interp_stats();
 
@@ -290,7 +309,9 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
             // Time the frame at the sampling call itself: the server step and polls above take
             // a variable couple of ms in a debug build, which would otherwise read as speed noise.
             let frame_at = Instant::now();
-            let sampled = observer.sample_remote_players();
+            let render = observer.render_server_time_ms();
+            let mut sampled = Vec::with_capacity(observer.remote_players().len());
+            observer.sample_remote_players_at(render, |id, state, _| sampled.push((id, state)));
             let dt = frame_at
                 .saturating_duration_since(last_frame)
                 .as_secs_f32()
@@ -310,6 +331,38 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
                     .entry(id)
                     .or_default()
                     .frame(st.pos, movers[idx].speed, dt, measure);
+            }
+            if let Some(trace) = &mut capture {
+                let mut stamp = None;
+                for (id, latest, earlier) in observer.drain_vehicle_motion() {
+                    if id == car_id {
+                        stamp = Some(latest);
+                        trace.poses.extend(earlier);
+                    }
+                }
+                if let (Some(render_ms), Some(stamp), Some(car)) =
+                    (render, stamp, observer.vehicles().get(&car_id))
+                {
+                    trace
+                        .poses
+                        .push(americasm_proto::client::VehicleMotion::from_state(
+                            stamp, car,
+                        ));
+                    trace.frames.push(netfeel_trace::Frame {
+                        us: u64::try_from(frame_at.duration_since(start).as_micros()).unwrap(),
+                        dt,
+                        measured: measure,
+                        render_ms,
+                        interval_ms: observer.snapshot_interval_ms(),
+                        end: trace.poses.len(),
+                    });
+                } else {
+                    assert!(
+                        !measure && trace.frames.is_empty(),
+                        "{name}: missing car during capture"
+                    );
+                    trace.poses.clear();
+                }
             }
             if car_id != NetEntityId::NONE
                 && let (Some(ms), Some(v)) = (
@@ -332,6 +385,23 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
         thread::sleep(Duration::from_millis(1));
     }
 
+    if let (Some(root), Some(trace)) = (trace_root, capture) {
+        assert_eq!(
+            observer.vehicle_motion_overflows(),
+            0,
+            "{name}: history overflow"
+        );
+        assert_eq!(
+            trace.frames.iter().filter(|f| f.measured).count(),
+            loss_samples.len()
+        );
+        std::fs::create_dir_all(&root).expect("create fresh trace directory");
+        let file = std::fs::File::create_new(root.join(format!("{name}.car")))
+            .expect("use an empty AM_NETFEEL_RECORD directory");
+        trace
+            .write(std::io::BufWriter::new(file))
+            .expect("write observer trace");
+    }
     let stats = observer.take_interp_stats();
     let clock = observer.render_clock();
     let all = |f: &dyn Fn(&Track) -> u32| tracks.values().map(f).sum::<u32>();

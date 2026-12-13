@@ -63,10 +63,9 @@ const LOCO_MAX_LEAD_M: f32 = 12.0;
 /// Residual position error above which an idle ped walks into its exact target position.
 const LOCO_SETTLE_DIST_SQ: f32 = 0.35 * 0.35;
 
-/// While the remote player moves, the avatar is placed exactly on its network position each
-/// frame as long as it is within this distance (or two frames of travel, if more); further away
-/// it is pulled in gradually instead of popping.
-const LOCO_EXACT_FOLLOW_MAX_DRIFT_M: f32 = 0.6;
+/// Maximum extra speed to recover the last metre of a gap. Larger errors
+/// still close faster, so a delayed player does not permanently trail the path.
+const LOCO_NEAR_CATCHUP_MPS: f32 = 3.25;
 
 /// Heading error threshold above which a standing ped triggers native `AchieveHeading`.
 const LOCO_HEADING_TURN_RAD: f32 = 0.22;
@@ -167,6 +166,193 @@ pub enum GaitTier {
     Sprint,
 }
 
+/// A position rendered on the previous script tick. Native walking has already
+/// displaced the engine entity by a noisy fraction of a stride by the next tick.
+#[derive(Clone, Copy, Debug)]
+struct MovingSample {
+    shown: [f32; 2],
+    target: [f32; 2],
+    velocity: [f32; 2],
+    time: Instant,
+    last_confirmed: Instant,
+    steered: Option<f32>,
+}
+
+// A native task may keep steering back to an old goal before each
+// script tick. Continue the rendered turn from our last correction,
+// unless the engine itself has already advanced farther.
+fn steer(last: Option<f32>, measured: f32, desired: f32, dt: f32) -> Option<f32> {
+    let error = angle_delta_rad(desired, measured).abs();
+    let tolerance = if last.is_some() {
+        0.05
+    } else {
+        LOCO_HEADING_TURN_RAD
+    };
+    if !measured.is_finite() || error < tolerance {
+        return None;
+    }
+    let from = last
+        .filter(|yaw| angle_delta_rad(desired, *yaw).abs() < error)
+        .unwrap_or(measured);
+    let next = slerp_heading(from, desired, dt.min(0.05));
+    Some(angle_delta_rad(next, 0.0))
+}
+
+fn stride_limit(speed: f32, dt: f32) -> f32 {
+    0.002 + (speed + 0.4) * dt
+}
+
+impl MovingSample {
+    /// A missing physics read also lowers the interpolated velocities on
+    /// either side of it. Coast briefly along the measured stride only while
+    /// positions independently confirm forward travel at a comparable speed.
+    fn coast(self, target: [f32; 3], vel: [f32; 3], dt: f32, now: Instant) -> Option<[f32; 2]> {
+        let [vx, vy] = self.velocity;
+        let speed = vx.hypot(vy);
+        if now.saturating_duration_since(self.last_confirmed) > Duration::from_millis(120)
+            || vel[0].hypot(vel[1]) >= 0.8 * speed
+            || vel[0] * vx + vel[1] * vy < 0.0
+        {
+            return None;
+        }
+        let dx = target[0] - self.target[0];
+        let dy = target[1] - self.target[1];
+        let distance = dx.hypot(dy);
+        let expected = speed * dt;
+        if distance < 0.005
+            || !(0.45 * expected..=1.6 * expected).contains(&distance)
+            || dx * vx + dy * vy < 0.9 * speed * distance
+        {
+            return None;
+        }
+        Some([speed * dx / distance, speed * dy / distance])
+    }
+
+    /// Velocity can turn before the interpolated position reaches the corner.
+    /// During a direction change (> 60 deg) within one frame `dt`, any target
+    /// lying on the convex segment `[shown + old_vel * dt, shown + vel * dt]`
+    /// is physically reachable without teleporting; guard against blocked
+    /// bodies via `drift_sq <= limit^2`.
+    fn reachable_on_turn(
+        self,
+        target: [f32; 3],
+        [vx, vy]: [f32; 2],
+        speed: f32,
+        drift_sq: f32,
+        dt: f32,
+    ) -> bool {
+        let [old_x, old_y] = self.velocity;
+        let old_speed = old_x.hypot(old_y);
+        let dot = old_x * vx + old_y * vy;
+        let limit = stride_limit(speed.max(old_speed), dt);
+        if dot >= 0.5 * old_speed * speed || drift_sq > limit * limit {
+            return false;
+        }
+        let ax = self.shown[0] + old_x * dt;
+        let ay = self.shown[1] + old_y * dt;
+        let abx = (vx - old_x) * dt;
+        let aby = (vy - old_y) * dt;
+        let ab_sq = abx * abx + aby * aby;
+        let t = if ab_sq > 1e-12 {
+            (((target[0] - ax) * abx + (target[1] - ay) * aby) / ab_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = ax + t * abx;
+        let cy = ay + t * aby;
+        (target[0] - cx).hypot(target[1] - cy) <= 0.002 + 0.4 * dt
+    }
+
+    /// A projected position can be corrected behind the previous step
+    /// before a matching packet has arrived. Cancel just the backwards
+    /// component, only for a short correction while both samples still
+    /// agree on the direction of travel. Keep lateral and turn corrections.
+    fn advance(self, target: [f32; 3], velocity: [f32; 2], dt: f32) -> [f32; 3] {
+        let mut next = Self::follow(self.shown, target, velocity, dt, LOCO_NEAR_CATCHUP_MPS);
+        let [vx, vy] = velocity;
+        let progress = (next[0] - self.shown[0]) * vx + (next[1] - self.shown[1]) * vy;
+        if progress < 0.0 && self.velocity[0] * vx + self.velocity[1] * vy > 0.0 {
+            let dx = target[0] - self.target[0];
+            let dy = target[1] - self.target[1];
+            let horizon = americasm_proto::MAX_RELAY_EXTRAPOLATION_MS as f32 * 0.001;
+            if dx * vx + dy * vy < 0.0
+                && dx.hypot(dy) <= horizon * self.velocity[0].hypot(self.velocity[1])
+            {
+                let back = progress / (vx * vx + vy * vy);
+                next[0] -= vx * back;
+                next[1] -= vy * back;
+            }
+        }
+        next
+    }
+
+    /// Predict one stride, then close only the residual. This preserves a clean
+    /// path without another frame of latency and bounds a late packet's correction
+    /// in metres per second, independent of the receiver's frame rate.
+    fn follow(
+        shown: [f32; 2],
+        target: [f32; 3],
+        velocity: [f32; 2],
+        dt: f32,
+        limit: f32,
+    ) -> [f32; 3] {
+        let px = shown[0] + velocity[0] * dt;
+        let py = shown[1] + velocity[1] * dt;
+        let dx = target[0] - px;
+        let dy = target[1] - py;
+        let error = dx.hypot(dy);
+        if error <= 0.002 + 0.4 * dt {
+            return target;
+        }
+        let catchup = limit * error.clamp(1.0, 3.0);
+        let fraction = (1.0 - (-dt / 0.075).exp()).min(catchup * dt / error);
+        [px + dx * fraction, py + dy * fraction, target[2]]
+    }
+}
+
+/// A cleared move task can keep walking for several frames. Settle only
+/// that last stride and yield if physics holds the body against a surface.
+#[derive(Clone, Copy, Debug)]
+struct BrakingPose {
+    shown: [f32; 2],
+    started: Instant,
+    hold_backstep: bool,
+    correction_mps: f32,
+}
+
+impl BrakingPose {
+    fn new(step: MovingSample, target: [f32; 3], now: Instant) -> Self {
+        let [x, y] = step.shown;
+        let [vx, vy] = step.velocity;
+        Self {
+            shown: step.shown,
+            started: now,
+            hold_backstep: (target[0] - x) * vx + (target[1] - y) * vy < 0.0,
+            correction_mps: LOCO_NEAR_CATCHUP_MPS,
+        }
+    }
+
+    fn settle(mut self, engine: [f32; 3], target: [f32; 3], dt: f32, now: Instant) -> Option<Self> {
+        let age = now.saturating_duration_since(self.started);
+        let engine_step = (engine[0] - self.shown[0]).hypot(engine[1] - self.shown[1]);
+        if age >= Duration::from_secs(1)
+            || engine_step > (0.02 + LOCO_NEAR_CATCHUP_MPS * dt).min(0.18)
+        {
+            return None;
+        }
+        // A projected stride can be one relay horizon ahead of the stop.
+        // Leave the feet planted while a short, contrary correction settles.
+        if !self.hold_backstep
+            || age >= Duration::from_millis(americasm_proto::MAX_RELAY_EXTRAPOLATION_MS)
+        {
+            let [x, y, _] =
+                MovingSample::follow(self.shown, target, [0.; 2], dt, self.correction_mps);
+            self.shown = [x, y];
+        }
+        Some(self)
+    }
+}
+
 /// Per-avatar native locomotion state.
 #[derive(Clone, Debug, Default)]
 pub struct RemotePedLocoState {
@@ -182,6 +368,9 @@ pub struct RemotePedLocoState {
     /// Internal critically-damped spring velocity (`m/s` in XY) for zero-overshoot tracking.
     pub track_vel_xy: [f32; 2],
     pub active_move_task: bool,
+    moving: Option<MovingSample>,
+    idle_turn: Option<(Instant, f32)>,
+    braking: Option<BrakingPose>,
     /// Turn tasks given since the standing ped last faced the right way.
     pub turn_tries: u8,
 }
@@ -201,11 +390,30 @@ impl RemotePedLocoState {
         self.last_heading_task_at = None;
         self.last_gait = GaitTier::Idle;
         self.track_vel_xy = [0.0; 2];
+        self.moving = None;
+        self.idle_turn = None;
+        self.braking = None;
         self.active_move_task = false;
         self.turn_tries = 0;
     }
 
+    /// One authoritative turn step, only for a diverging native task.
+    pub fn heading_step(&self) -> Option<f32> {
+        self.moving
+            .and_then(|sample| sample.steered)
+            .or_else(|| self.idle_turn.map(|(_, heading)| heading))
+    }
+
+    /// Horizontal position while native root motion is winding down.
+    pub fn settling_xy(&self) -> Option<[f32; 2]> {
+        self.braking.map(|pose| pose.shown)
+    }
+
     pub fn rollback_failed_move_task(&mut self) {
+        // The fallback still places the stride but sets the heading directly.
+        if let Some(sample) = &mut self.moving {
+            sample.steered = None;
+        }
         self.active_move_task = false;
         self.last_task_at = None;
         self.last_gait = GaitTier::Idle;
@@ -226,9 +434,11 @@ pub enum LocomotionCommand {
         damped_pos: Option<[f32; 3]>,
         tracking_vel_xy: Option<[f32; 2]>,
     },
-    /// Active moving task transitioned to `Idle` -> clear primary move task cleanly so the ped stops
-    /// immediately instead of overshooting toward the stale lead target.
-    StopAt { heading: f32 },
+    /// Clear the moving task. A grounded stride can also finish at a specific point.
+    StopAt {
+        heading: f32,
+        finish_at: Option<[f32; 3]>,
+    },
     /// Standing still within `0.35 m` with heading delta `>= 0.22 rad` -> `CTaskMoveAchieveHeading`.
     /// `snap`: the turn tasks have not turned the ped; set its heading directly.
     AchieveHeading { heading: f32, snap: bool },
@@ -444,7 +654,7 @@ pub fn plan_remote_ped_locomotion(
     let dz = sanitize_f32(target_pos[2]) - sanitize_f32(engine_pos[2]);
     let horiz_drift_sq = dx * dx + dy * dy;
     let vz = sanitize_f32(vel[2]);
-    let target_hdg = sanitize_f32(target_heading);
+    let target_hdg = angle_delta_rad(target_heading, 0.0);
     let airborne_z_snap = dz.abs() >= LOCO_HARD_SNAP_DIST_M && vz.abs() > 0.5;
 
     if force_snap || horiz_drift_sq > LOCO_HARD_SNAP_DIST_SQ || airborne_z_snap {
@@ -461,37 +671,97 @@ pub fn plan_remote_ped_locomotion(
         };
     }
 
-    let vx = sanitize_f32(vel[0]);
-    let vy = sanitize_f32(vel[1]);
-    let horiz_speed = (vx * vx + vy * vy).sqrt();
-
-    let (damped_pos, tracking_vel_xy, effective_speed) = compute_critically_damped_tracking_vel(
-        engine_pos,
-        target_pos,
-        vel,
-        &mut state.track_vel_xy,
-        dt_s,
-    );
-    // Where the avatar is drawn. The engine moves the ped by its own walk step before our sync
-    // runs (measured in-game: about half the network speed, +-4 cm per frame, whatever velocity
-    // we write), so pulling gradually from there made the drawn step vary by ~19 % per frame at
-    // 3 m/s. While the player moves, draw it exactly on the network path instead; the legs keep
-    // animating from the move task. A standing ped within the settle distance is left where the
-    // engine holds it: pulling it toward a spot the engine will not let it reach (an obstacle,
-    // the stand-still task) only made it twitch every frame.
+    let dt = sanitize_f32(dt_s).clamp(0.004, 0.12);
+    let previous = state.moving.take().filter(|sample| {
+        now.saturating_duration_since(sample.time) <= Duration::from_millis(150)
+    });
+    let mut vel = vel.map(sanitize_f32);
+    let target_pos = target_pos.map(sanitize_f32);
+    let mut last_confirmed = now;
+    if let Some(sample) = previous
+        && let Some(coast) = sample.coast(target_pos, vel, dt, now)
+    {
+        vel[..2].copy_from_slice(&coast);
+        last_confirmed = sample.last_confirmed;
+    }
+    let [vx, vy, _] = vel;
+    let horiz_speed = vx.hypot(vy);
     let moving = horiz_speed >= LOCO_WALK_SPEED_MIN_MPS;
-    let exact_limit = LOCO_EXACT_FOLLOW_MAX_DRIFT_M.max(2.0 * horiz_speed * dt_s.clamp(0.0, 0.12));
-    let damped_pos = if moving && horiz_drift_sq <= exact_limit * exact_limit {
+    // A restart is a normal stride, not a licence to traverse a fixed
+    // distance in one frame. Use the same tolerance as a continuing step.
+    let exact_limit = stride_limit(horiz_speed, dt);
+    // Keep the shortest turn, but do not accumulate full turns in the
+    // native motion packet when a runner circles the observer.
+    let smooth_hdg = angle_delta_rad(slerp_heading(state.smoothed_heading, target_hdg, dt_s), 0.0);
+    let idle_turn = state.idle_turn.take();
+    let braking = state.braking.take();
+    let (damped_pos, tracking_vel_xy, effective_speed) = if moving {
+        // Only use the live engine position to start tracking. Switching back to
+        // it during a correction can keep an avatar behind a runner indefinitely.
+        let shown = match previous {
+            Some(sample)
+                if sample.reachable_on_turn(
+                    target_pos,
+                    [vx, vy],
+                    horiz_speed,
+                    horiz_drift_sq,
+                    dt,
+                ) =>
+            {
+                target_pos
+            }
+            Some(sample) => sample.advance(target_pos, [vx, vy], dt),
+            None if horiz_drift_sq <= exact_limit * exact_limit => target_pos,
+            None => MovingSample::follow(
+                [engine_pos[0], engine_pos[1]],
+                target_pos,
+                [vx, vy],
+                dt,
+                LOCO_NEAR_CATCHUP_MPS,
+            ),
+        };
+        state.moving = Some(MovingSample {
+            shown: [shown[0], shown[1]],
+            target: [target_pos[0], target_pos[1]],
+            velocity: [vx, vy],
+            time: now,
+            last_confirmed,
+            steered: steer(
+                previous.and_then(|step| step.steered),
+                current_heading,
+                smooth_hdg,
+                dt,
+            ),
+        });
         state.track_vel_xy = [vx, vy];
-        Some([
-            sanitize_f32(target_pos[0]),
-            sanitize_f32(target_pos[1]),
-            sanitize_f32(target_pos[2]),
-        ])
-    } else if !moving && horiz_drift_sq < LOCO_SETTLE_DIST_SQ {
-        None
+        (Some(shown), Some([vx, vy]), horiz_speed)
+    } else if horiz_drift_sq < LOCO_SETTLE_DIST_SQ {
+        state.braking = previous
+            .map(|step| BrakingPose::new(step, target_pos, now))
+            .or(braking)
+            // Closing a larger gap to a resting peer uses the spring,
+            // which has no moving sample. Finish that same approach once
+            // inside the idle radius, without pulling a resting body back.
+            .or_else(|| {
+                let [vx, vy] = state.track_vel_xy;
+                (state.active_move_task && dx * vx + dy * vy > 0.0).then_some(BrakingPose {
+                    shown: [engine_pos[0], engine_pos[1]],
+                    started: now,
+                    hold_backstep: false,
+                    correction_mps: 1.0, // finish the approach at walking pace
+                })
+            })
+            .and_then(|pose| pose.settle(engine_pos, target_pos, dt, now));
+        state.track_vel_xy = [0.0; 2];
+        (None, None, horiz_speed)
     } else {
-        damped_pos
+        compute_critically_damped_tracking_vel(
+            engine_pos,
+            target_pos,
+            vel,
+            &mut state.track_vel_xy,
+            dt,
+        )
     };
 
     // Speed the legs should show: the sender's, or faster while catching up a visible drift.
@@ -505,7 +775,6 @@ pub fn plan_remote_ped_locomotion(
     let gait = gait_with_hysteresis(gait_speed, state.last_gait);
     let blend_ratio = move_blend_ratio_in_gait(gait_speed, gait);
 
-    let smooth_hdg = slerp_heading(state.smoothed_heading, target_hdg, dt_s);
     state.smoothed_heading = smooth_hdg;
 
     if gait != GaitTier::Idle {
@@ -552,7 +821,8 @@ pub fn plan_remote_ped_locomotion(
             };
         }
 
-        let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02;
+        let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02
+            || state.heading_step().is_some();
         if update_heading {
             state.last_applied_heading = smooth_hdg;
         }
@@ -574,9 +844,22 @@ pub fn plan_remote_ped_locomotion(
         state.smoothed_heading = target_hdg;
         return LocomotionCommand::StopAt {
             heading: target_hdg,
+            // Clearing the lead can leave native motion advancing well past
+            // the one-second braking window. Finish only a tracked ground
+            // stride. A blocked body or a jump must not start a walk.
+            finish_at: (state.braking.is_some() && vel[2].abs() < 0.5).then_some(target_pos),
         };
     }
 
+    // A native turn can leave a stationary body facing the old goal
+    // through every retry. Advance the visible yaw between tasks too.
+    // Never carry that override across a pause, walk, snap or jump.
+    if vz.abs() < 0.5 {
+        let last = idle_turn
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= Duration::from_millis(150))
+            .map(|(_, yaw)| yaw);
+        state.idle_turn = steer(last, current_heading, target_hdg, dt).map(|yaw| (now, yaw));
+    }
     let hdg_delta = angle_delta_rad(target_hdg, sanitize_f32(current_heading)).abs();
     let hdg_due = state
         .last_heading_task_at
@@ -598,7 +881,8 @@ pub fn plan_remote_ped_locomotion(
         };
     }
 
-    let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02;
+    let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02
+        || state.idle_turn.is_some();
     if update_heading {
         state.last_applied_heading = smooth_hdg;
     }

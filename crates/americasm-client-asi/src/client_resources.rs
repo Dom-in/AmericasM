@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,7 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use americasm_nui::{
-    AssetResolver, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX, VirtualHostMapper,
+    AssetResolver, NuiBackendMode, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX,
+    VirtualHostMapper,
 };
 use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
 use americasm_resources::{
@@ -266,6 +267,7 @@ pub struct ClientScriptFlush {
     pub state_bag_writes: Vec<(BagTarget, String, BagValue, bool)>,
     pub logs: Vec<(String, String)>,
     pub notifications: Vec<String>,
+    pub proximity_chat: Option<String>,
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
     pub nui_callbacks_processed: usize,
@@ -306,8 +308,8 @@ pub struct ClientResourceManager {
     cached_hit_count: usize,
     pending_notifications: Vec<String>,
     pending_help_text: Option<String>,
-    /// A stopped resource took the NUI focus with it: the next flush tells the overlay.
-    nui_focus_released: bool,
+    /// An owner or browser changed outside a script flush. Refresh input routing next time.
+    nui_focus_dirty: bool,
     /// Server events a resource sent from its start handlers, sent with the next flush.
     pending_server_events: Vec<(String, Vec<u8>)>,
     /// Engine-loadable stream files of loaded resources, for [`crate::engine_stream`].
@@ -361,7 +363,7 @@ impl ClientResourceManager {
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
             pending_help_text: None,
-            nui_focus_released: false,
+            nui_focus_dirty: false,
             pending_server_events: Vec::new(),
             pending_stream_plans: Vec::new(),
             failed_resources: BTreeMap::new(),
@@ -627,31 +629,43 @@ impl ClientResourceManager {
         nui_cache_dir: PathBuf,
         asi_dll_dir: Option<PathBuf>,
     ) -> bool {
+        self.attach_nui_profile(parent_hwnd, &nui_cache_dir, asi_dll_dir.as_deref())
+    }
+
+    pub(crate) fn attach_nui_profile(
+        &mut self,
+        parent_hwnd: usize,
+        nui_cache_dir: &Path,
+        asi_dll_dir: Option<&Path>,
+    ) -> bool {
         if parent_hwnd == 0
             || (self.nui_attached_hwnd == parent_hwnd
-                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir.as_path()))
+                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir))
         {
             return self.nui_attached_hwnd != 0;
         }
         let now = Instant::now();
         if let Some((hwnd, dir, retry_at, _)) = &self.nui_attach_retry
             && *hwnd == parent_hwnd
-            && *dir == nui_cache_dir
+            && dir == nui_cache_dir
             && now < *retry_at
         {
             return false;
         }
+        // A retry can make an already requested panel visible. If attachment
+        // fails, release input even when its resource has not sent another update.
+        self.nui_focus_dirty = true;
         if self.nui_attached_hwnd != 0
-            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir.as_path())
+            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir)
         {
             // Another server's profile: close the old browser before opening the new one.
             self.nui.detach_live_webview2();
             self.nui_attached_hwnd = 0;
             self.nui_attached_dir = None;
         }
-        let requested_dir = nui_cache_dir.clone();
+        let requested_dir = nui_cache_dir.to_owned();
         // The WebView2 user-data folder receives a full browser profile: SP-isolation guard it.
-        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(&nui_cache_dir) {
+        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(nui_cache_dir) {
             Ok(p) => p,
             Err(e) => {
                 crate::diag_log::log("nui_attach", &format!("nui-cache path rejected: {e}"));
@@ -669,7 +683,7 @@ impl ClientResourceManager {
         let attached = self.nui.try_attach_live_webview2_with_dir(
             parent_hwnd,
             nui_cache_dir,
-            asi_dll_dir,
+            asi_dll_dir.map(Path::to_owned),
             resolver,
         );
         crate::diag_log::log(
@@ -746,7 +760,7 @@ impl ClientResourceManager {
             guard.remove(name);
         }
         let _ = self.drain_flush();
-        self.nui_focus_released |= focus_released;
+        self.nui_focus_dirty |= focus_released;
     }
 
     /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and
@@ -1150,10 +1164,11 @@ impl ClientResourceManager {
             }
             return self.drain_flush();
         }
-        if self.active_bundles.is_empty() {
+        let proximity = sender_id == PlayerId::SERVER && name == "cta:chat:proximity";
+        if self.active_bundles.is_empty() && !proximity {
             return ClientScriptFlush::default();
         }
-        let args = match decode_script_args(payload) {
+        let mut args = match decode_script_args(payload) {
             Ok(decoded) => decoded,
             Err(_) => {
                 if payload.is_empty() {
@@ -1177,6 +1192,27 @@ impl ClientResourceManager {
             }
             return self.drain_flush();
         }
+        // The server already checked range and formatted the sender. A
+        // notification loses the end at the HUD byte or character limit.
+        let proximity_chat = if proximity
+            && args.len() == 7
+            && let Some(ScriptValue::Str(line)) = args.get(2)
+            && !line.trim().is_empty()
+        {
+            let full = line.clone();
+            // Local-only optional argument. The same Lua bundle must still
+            // show a notification on clients without native proximity chat.
+            args.push(ScriptValue::Bool(true));
+            Some(full)
+        } else {
+            None
+        };
+        if self.active_bundles.is_empty() {
+            return ClientScriptFlush {
+                proximity_chat,
+                ..Default::default()
+            };
+        }
         let _ = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
@@ -1185,7 +1221,9 @@ impl ClientResourceManager {
             },
             &self.host,
         );
-        self.drain_flush()
+        let mut flush = self.drain_flush_except_proximity(proximity_chat.as_deref());
+        flush.proximity_chat = proximity_chat;
+        flush
     }
 
     pub fn dispatch_chat_command(
@@ -1526,6 +1564,13 @@ impl ClientResourceManager {
     }
 
     fn drain_flush(&mut self) -> ClientScriptFlush {
+        self.drain_flush_except_proximity(None)
+    }
+
+    // Older servers still deliver Lua that calls lib.notify for this line.
+    // It emits both a short HUD notice and a local event for the web view.
+    // Filter only that resource's matching outputs during this dispatch.
+    fn drain_flush_except_proximity(&mut self, line: Option<&str>) -> ClientScriptFlush {
         let mut flush = ClientScriptFlush {
             logs: self.host.drain_logs(),
             notifications: std::mem::take(&mut self.pending_notifications),
@@ -1534,6 +1579,12 @@ impl ClientResourceManager {
             ..Default::default()
         };
         for notice in self.host.drain_hud_notices() {
+            if !notice.is_help
+                && notice.resource == "americasm-chat"
+                && line.is_some_and(|text| notice.matches_text(text))
+            {
+                continue;
+            }
             let limit = if notice.is_help {
                 MAX_HELP_TEXT_CHARS
             } else {
@@ -1555,7 +1606,21 @@ impl ClientResourceManager {
                         flush.server_events.push((name, encoded));
                     }
                 }
-                OutboundEvent::Local { name, args, .. } => {
+                OutboundEvent::Local {
+                    resource,
+                    name,
+                    args,
+                } => {
+                    if let Some(line) = line
+                        && resource == "americasm-chat"
+                        && name == "americasm:lib:nui:send"
+                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
+                            args.as_slice()
+                        && action == "notify"
+                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
+                    {
+                        continue;
+                    }
                     let _ = self.runtime.dispatch_event(
                         &ScriptEvent {
                             name,
@@ -1600,7 +1665,7 @@ impl ClientResourceManager {
                 .nui
                 .send_nui_message_to(&msg.resource, &msg.payload_json);
         }
-        let mut focus_changed = std::mem::take(&mut self.nui_focus_released);
+        let mut focus_changed = std::mem::take(&mut self.nui_focus_dirty);
         for upd in self.host.drain_nui_focus_updates() {
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
@@ -1611,7 +1676,12 @@ impl ClientResourceManager {
             focus_changed = true;
         }
         if focus_changed {
-            flush.nui_focus = Some(self.nui.focus());
+            // Preserve the resource's request for a future successful attach.
+            // A headless surface cannot receive keyboard or pointer events.
+            flush.nui_focus = Some(match self.nui.backend_mode() {
+                NuiBackendMode::WebView2DirectComposition => self.nui.focus(),
+                NuiBackendMode::HeadlessFallback => NuiFocusState::default(),
+            });
         }
         flush
     }
@@ -2599,8 +2669,205 @@ mod asset_port_tests {
 }
 
 #[cfg(test)]
+mod proximity_chat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_proximity_handler_keeps_history_without_extra_hud_or_nui_alerts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+        let mut manager = ClientResourceManager::new();
+        manager
+            .load_verified_bundle(
+                ResourceBundle::load_from_dir(&root.join("americasm-lib")).unwrap(),
+            )
+            .unwrap();
+        // Exercise the seven-argument receiver shipped in 1.5.1. Observe the
+        // NUI bridge independently of whether a WebView is attached.
+        let temp = std::env::temp_dir().join(format!(
+            "am_legacy_chat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(
+            temp.join("resource.toml"),
+            r#"
+[resource]
+api_version = 2
+name = "americasm-chat"
+version = "2.0.0"
+dependencies = ["americasm-lib"]
+[imports]
+shared = ["@americasm-lib/init.lua"]
+[scripts]
+client = ["main.lua"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("main.lua"),
+            r#"
+local n = 0
+RegisterNetEvent("cta:chat:proximity", function(sender, kind, text, x, y, z, radius)
+    n = n + 1
+    lib.notify({description=text, type="info"})
+    lib.notify({description="other", type="info"})
+    ShowNotification("history " .. n)
+end)
+AddEventHandler("americasm:lib:nui:send", function(action, data)
+    if action == "notify" then ShowNotification("web " .. data.description) end
+end)
+"#,
+        )
+        .unwrap();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&temp).unwrap())
+            .unwrap();
+        let _ = manager.drain_flush();
+        let mut results = Vec::new();
+        for (i, line) in [
+            "* waves".into(),
+            "* waves".into(),
+            format!("* {} end", "界".repeat(89)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = encode_script_args(&[
+                ScriptValue::Int(7),
+                ScriptValue::Str("me".into()),
+                ScriptValue::Str(line.clone()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ])
+            .unwrap();
+            let out =
+                manager.dispatch_server_net_event(PlayerId::SERVER, "cta:chat:proximity", &payload);
+            assert_eq!(out.proximity_chat, Some(line));
+            results.push((i, out.notifications));
+        }
+        std::fs::remove_dir_all(&temp).unwrap();
+        for (i, notices) in results {
+            assert_eq!(
+                notices,
+                [
+                    "other".to_string(),
+                    format!("history {}", i + 1),
+                    "web other".to_string()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn native_proximity_keeps_the_whole_line_without_a_second_short_toast() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+        let mut manager = ClientResourceManager::new();
+        for name in ["americasm-lib", "americasm-chat"] {
+            manager
+                .load_verified_bundle(ResourceBundle::load_from_dir(&root.join(name)).unwrap())
+                .unwrap();
+        }
+        let _ = manager.drain_flush();
+        let body = format!("{}{}!", "Å".repeat(76), "W".repeat(99));
+        assert_eq!(body.len() + "/me ".len(), americasm_proto::MAX_STRING_LEN);
+        for (kind, line) in [
+            ("me", format!("* Linn Åström {body}")),
+            ("do", format!("** {body} (( Linn Åström ))")),
+        ] {
+            assert!(line.len() > americasm_scripting::MAX_HUD_TEXT_BYTES);
+            let payload = encode_script_args(&[
+                ScriptValue::Int(7),
+                ScriptValue::Str(kind.into()),
+                ScriptValue::Str(line.clone()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ])
+            .unwrap();
+            let event = "cta:chat:proximity";
+            let out = manager.dispatch_server_net_event(PlayerId::SERVER, event, &payload);
+            assert_eq!(
+                out.proximity_chat,
+                Some(line),
+                "toasts={:?}",
+                out.notifications
+            );
+            assert!(out.notifications.is_empty());
+            assert!(
+                manager
+                    .dispatch_server_net_event(PlayerId(7), event, &payload)
+                    .proximity_chat
+                    .is_none()
+            );
+            let mut loading = ClientResourceManager::new();
+            assert_eq!(
+                loading
+                    .dispatch_server_net_event(PlayerId::SERVER, event, &payload)
+                    .proximity_chat,
+                out.proximity_chat
+            );
+        }
+        let payload = encode_script_args(&[ScriptValue::Str("invalid appearance".into())]).unwrap();
+        let warning = manager.dispatch_server_net_event(
+            PlayerId::SERVER,
+            "cta:chat:appearanceRejected",
+            &payload,
+        );
+        assert!(warning.proximity_chat.is_none());
+        assert_eq!(warning.notifications, ["[RP-LOCK] invalid appearance"]);
+        // Old clients invoke this Lua bundle without a native-render flag.
+        // Leave the original alert in place for them.
+        let old = manager.dispatch_local_event(
+            "cta:chat:proximity",
+            vec![
+                ScriptValue::Int(7),
+                ScriptValue::Str("me".into()),
+                ScriptValue::Str("* legacy".into()),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(25.0),
+            ],
+        );
+        assert_eq!(old.notifications, ["* legacy"]);
+    }
+}
+
+#[cfg(test)]
 mod nui_attach_tests {
     use super::*;
+
+    #[test]
+    fn headless_welcome_keeps_the_request_but_never_captures_input() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host
+            .set_nui_focus("americasm-welcome", true, true)
+            .unwrap();
+        let flush = mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), Some("americasm-welcome"));
+        assert!(
+            mgr.nui.focus().has_focus,
+            "a later live attachment needs the pending request"
+        );
+        assert_eq!(
+            flush.nui_focus,
+            Some(NuiFocusState::default()),
+            "an invisible page cannot accept clicks or keys"
+        );
+        assert!(mgr.drain_flush().nui_focus.is_none());
+        mgr.host
+            .set_nui_focus("americasm-welcome", false, false)
+            .unwrap();
+        assert_eq!(mgr.drain_flush().nui_focus, Some(NuiFocusState::default()));
+        assert!(!mgr.nui.focus().has_focus);
+    }
 
     #[test]
     fn a_failed_nui_attach_is_not_reported_as_attached_and_backs_off() {

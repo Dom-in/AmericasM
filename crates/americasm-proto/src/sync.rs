@@ -2,6 +2,32 @@
 
 use crate::types::{NetEntityId, PlayerId};
 
+/// Range for matching a driver to its own car before its first server ID arrives.
+pub const OWN_VEH_BIND_RADIUS_M: f32 = 10.0;
+
+/// Until the first ID arrives, both ends must pick the same physical car.
+/// An older car of the same model can still belong to this driver after parking.
+pub fn nearest_owned_vehicle<'a>(
+    candidates: impl Iterator<Item = &'a VehicleState>,
+    driver: PlayerId,
+    model: u64,
+    pos: [f32; 3],
+) -> Option<NetEntityId> {
+    if !driver.is_valid() || model == 0 {
+        return None;
+    }
+    candidates
+        .filter(|v| v.owner == driver && v.model == model && v.net_id.is_valid())
+        .filter_map(|v| {
+            let d2 = (v.pos[0] - pos[0]).powi(2)
+                + (v.pos[1] - pos[1]).powi(2)
+                + (v.pos[2] - pos[2]).powi(2);
+            (d2 <= OWN_VEH_BIND_RADIUS_M * OWN_VEH_BIND_RADIUS_M).then_some((d2, v.net_id))
+        })
+        .min_by(|(a, id_a), (b, id_b)| a.total_cmp(b).then_with(|| id_a.cmp(id_b)))
+        .map(|(_, id)| id)
+}
+
 /// Maximum seat occupancy entries encoded in a single [`VehicleState`].
 pub const MAX_VEHICLE_SEATS: usize = 16;
 
@@ -237,6 +263,23 @@ pub struct CharacterAppearance {
     /// engine outfit hash it wears under any chosen pieces, 0 = its default outfit. Every client
     /// builds the same look from it. Sent after the older fields, so it is optional.
     pub outfit: u32,
+}
+
+/// Format a character for public chat, including partial names in older saves.
+/// Keep a name on one line even if it originally contained a control character.
+pub fn character_display_name(first: &str, last: &str) -> Option<String> {
+    let mut name = String::new();
+    for field in [first, last] {
+        for word in field.split(|c: char| c.is_whitespace() || c.is_control()) {
+            if !word.is_empty() {
+                if !name.is_empty() {
+                    name.push(' ');
+                }
+                name.push_str(word);
+            }
+        }
+    }
+    (!name.is_empty()).then_some(name)
 }
 
 impl CharacterAppearance {

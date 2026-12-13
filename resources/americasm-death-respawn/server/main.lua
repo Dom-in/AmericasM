@@ -52,7 +52,126 @@ local function hasMedicalPermission(src)
     return false
 end
 
+-- A permission lookup crosses resource VMs and can query persistence on first use.
+-- Share it across simultaneous patients, but never cache a grant across ticks.
+local pendingDistress = {} -- [responderId][patientId] = alert
+local activeDistress = {} -- [responderId][patientId] = true after delivery
+local pendingClears = {} -- [responderId][patientId] = true until sent
+local function trackDistress(responder, pid)
+    local patients = activeDistress[responder] or {}
+    patients[pid] = true
+    activeDistress[responder] = patients
+end
+
+local function cancelDistress(pid)
+    for responder, patients in pairs(activeDistress) do
+        if patients[pid] then
+            patients[pid] = nil
+            if next(patients) == nil then
+                activeDistress[responder] = nil
+            end
+            if responder == pid then
+                TriggerClientEvent("cta:death:clearDistress", pid, pid)
+            else
+                local clears = pendingClears[responder] or {}
+                clears[pid] = true
+                pendingClears[responder] = clears
+            end
+        end
+    end
+    for responder, patients in pairs(pendingDistress) do
+        patients[pid] = nil
+        if next(patients) == nil then
+            pendingDistress[responder] = nil
+        end
+    end
+end
+
+-- Sweep a bounded slice of delivered markers. Save the next pair before removal;
+-- if a revive or drop erased it between ticks, restart from a live key.
+local nextResponder, nextPatient
+local function expireMovedMarkers(currentBucket, budget)
+    local sent = 0
+    for _ = 1, 16 do
+        local patients = activeDistress[nextResponder]
+        if not patients or not patients[nextPatient] then
+            nextResponder, patients = next(activeDistress)
+            if not patients then break end
+            nextPatient = next(patients)
+        end
+        local responder, pid = nextResponder, nextPatient
+        nextPatient = next(patients, pid)
+        if not nextPatient then
+            nextResponder = next(activeDistress, responder)
+            if nextResponder then nextPatient = next(activeDistress[nextResponder]) end
+        end
+
+        local entry = downedPlayers[pid]
+        if entry.distressBucket ~= currentBucket(pid) then
+            entry.distressBucket = nil -- old coordinates stay invalid even after a return
+        end
+        if entry.distressBucket ~= currentBucket(responder) then
+            patients[pid] = nil
+            if next(patients) == nil then activeDistress[responder] = nil end
+            TriggerClientEvent("cta:death:clearDistress", responder, pid)
+            sent = sent + 1
+        end
+        if sent == budget or not nextResponder then break end
+    end
+    return sent
+end
+
+local function dispatchDistress()
+    local checked, processed = 0, 0
+    -- Clear old markers before any new alerts for a reused patient ID on the same ordered lane.
+    for responder, patients in pairs(pendingClears) do
+        for pid in pairs(patients) do
+            if processed == 16 then
+                return
+            end
+            TriggerClientEvent("cta:death:clearDistress", responder, pid)
+            patients[pid] = nil
+            processed = processed + 1
+        end
+        pendingClears[responder] = nil
+    end
+    if processed == 16 or (next(pendingDistress) == nil and next(activeDistress) == nil) then
+        return
+    end
+    -- Read each player from the local routing snapshot at most once this tick.
+    local buckets = {}
+    local function currentBucket(pid)
+        buckets[pid] = buckets[pid] or GetPlayerRoutingBucket(pid)
+        return buckets[pid]
+    end
+    processed = processed + expireMovedMarkers(currentBucket, 16 - processed)
+    for responder, patients in pairs(pendingDistress) do
+        if checked == 8 or processed == 16 then
+            break
+        end
+        checked = checked + 1
+        if hasMedicalPermission(responder) then
+            local bucket = currentBucket(responder)
+            for pid, distress in pairs(patients) do
+                if processed == 16 then
+                    return -- leave the rest queued and recheck this responder next tick
+                end
+                -- Coordinates belong to the original world even if both players moved together.
+                local entry = downedPlayers[pid]
+                if entry and entry.distressBucket == bucket and currentBucket(pid) == bucket then
+                    TriggerClientEvent("cta:death:emsDistress", responder, distress)
+                    trackDistress(responder, pid)
+                end
+                patients[pid] = nil
+                processed = processed + 1
+            end
+        end
+        pendingDistress[responder] = nil
+    end
+end
+
 local function clearDownedState(pid)
+    cancelDistress(pid)
     downedPlayers[pid] = nil
     SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
     SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
@@ -111,6 +230,9 @@ local function markPlayerDowned(playerId, x, y, z)
     if pid == nil then
         return false, "invalid player id"
     end
+    if downedPlayers[pid] then
+        cancelDistress(pid)
+    end
     local hospital = PickNearestHospital(x, y, z)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
         -- Respawn after the game has finished the death (a ped revived mid-fall dies again on
@@ -149,23 +271,16 @@ local function markPlayerDowned(playerId, x, y, z)
             z = z,
             hospitalLabel = hospital.label,
         }
-        local sentToPatient = false
-        if type(GetPlayers) == "function" then
-            local okP, list = pcall(GetPlayers)
-            if okP and type(list) == "table" then
-                for _, rawTarget in ipairs(list) do
-                    local targetPid = parsePlayerId(rawTarget)
-                    if targetPid ~= nil and (targetPid == pid or hasMedicalPermission(targetPid)) then
-                        TriggerClientEvent("cta:death:emsDistress", targetPid, distress)
-                        if targetPid == pid then
-                            sentToPatient = true
-                        end
-                    end
-                end
+        TriggerClientEvent("cta:death:emsDistress", pid, distress)
+        entry.distressBucket = GetPlayerRoutingBucket(pid)
+        trackDistress(pid, pid)
+        for _, rawTarget in ipairs(GetPlayers()) do
+            local target = parsePlayerId(rawTarget)
+            if target and target ~= pid then
+                local patients = pendingDistress[target] or {}
+                patients[pid] = distress
+                pendingDistress[target] = patients
             end
-        end
-        if not sentToPatient then
-            TriggerClientEvent("cta:death:emsDistress", pid, distress)
         end
     end
     TriggerClientEvent(
@@ -179,7 +294,7 @@ local function markPlayerDowned(playerId, x, y, z)
     return true, entry
 end
 
-local function revivePlayer(medicSrc, targetPlayerId)
+local function revivePlayer(medicSrc, targetPlayerId, fromCpr)
     if not hasMedicalPermission(medicSrc) then
         return false, "missing EMS/admin revive permission (medical.revive)"
     end
@@ -190,6 +305,9 @@ local function revivePlayer(medicSrc, targetPlayerId)
     if downedPlayers[targetPid] == nil then
         return false, "target player is not downed"
     end
+    if fromCpr and GetPlayerRoutingBucket(medicSrc) ~= GetPlayerRoutingBucket(targetPid) then
+        return false, "CPR requires the same instance."
+    end
     clearDownedState(targetPid)
     if type(RevivePlayer) == "function" then
         RevivePlayer(targetPid, 100.0)
@@ -198,6 +316,26 @@ local function revivePlayer(medicSrc, targetPlayerId)
     TriggerClientEvent("cta:ui:chatMessage", targetPid, "Medical", "You have been revived by medical personnel.")
     return true, "revived #" .. tostring(targetPid)
 end
+
+local function requestRevive(src, target, fromCpr)
+    local ok, msg = revivePlayer(src, target, fromCpr)
+    local pid = parsePlayerId(src)
+    if pid ~= nil then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", ok and msg or ("[DENIED] " .. tostring(msg)))
+    end
+end
+
+-- CPR completes asynchronously. Use the actual sender and recheck both players' current world.
+RegisterNetEvent("cta:death:requestRevive", function(target)
+    local src = source
+    if math.type(src) ~= "integer" or src < 1 or src > 65535 then
+        return
+    end
+    if math.type(target) ~= "integer" or target < 1 or target > 65535 then
+        return
+    end
+    requestRevive(src, target, true)
+end)
 
 -- EMS/Admin /revive <player_id>
 RegisterCommand("revive", function(src, args)
@@ -209,11 +347,7 @@ RegisterCommand("revive", function(src, args)
         end
         return
     end
-    local ok, msg = revivePlayer(src, target)
-    local pid = parsePlayerId(src)
-    if pid ~= nil then
-        TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", ok and msg or ("[DENIED] " .. tostring(msg)))
-    end
+    requestRevive(src, target)
 end, false)
 
 -- /respawn : respects RP respawn countdown unless freeroam instant-respawn mode is active.
@@ -240,7 +374,8 @@ end)
 
 AddEventHandler("playerDied", function(playerId, a, b, c, d, e)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
-    if pid ~= nil then
+    -- An engine report can arrive after the server death. Keep the first timer and alerts.
+    if pid ~= nil and downedPlayers[pid] == nil then
         -- Support both V2.2 6-arg `(victimId, killerId, weaponHash, x, y, z)` and legacy 4-arg `(playerId, x, y, z)`.
         local x, y, z
         if d ~= nil and e ~= nil then
@@ -254,6 +389,7 @@ end)
 
 OnTick(function(_dtMs)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
+        dispatchDistress()
         return
     end
     local now = os.time()
@@ -266,6 +402,7 @@ OnTick(function(_dtMs)
     for i = 1, #expired do
         respawnPlayerAtHospital(expired[i], true)
     end
+    dispatchDistress()
 end)
 
 -- A restart during the freeroam delay drops its timer: release the server-only claim, or the
@@ -278,11 +415,19 @@ AddEventHandler("onResourceStop", function(resName)
         SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
     end
     downedPlayers = {}
+    pendingDistress = {}
+    activeDistress = {}
+    nextResponder, nextPatient = nil, nil
+    pendingClears = {}
 end)
 
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
+        pendingDistress[pid] = nil
+        activeDistress[pid] = nil
+        pendingClears[pid] = nil
+        cancelDistress(pid)
         downedPlayers[pid] = nil
     end
 end)
@@ -332,6 +477,9 @@ end)
 
 exports("SetRpDownedEnabled", function(enabled)
     DeathRespawnConfig.rpDownedStateEnabled = (enabled == true)
+    if not DeathRespawnConfig.rpDownedStateEnabled then
+        pendingDistress = {}
+    end
     GlobalState.rp_downed_state_enabled = DeathRespawnConfig.rpDownedStateEnabled
     return DeathRespawnConfig.rpDownedStateEnabled
 end)
@@ -342,6 +490,9 @@ end)
 
 exports("SetEnabled", function(enabled)
     DeathRespawnConfig.enabled = (enabled == true)
+    if not DeathRespawnConfig.enabled then
+        pendingDistress = {}
+    end
     GlobalState.death_respawn_addon_enabled = DeathRespawnConfig.enabled
     return DeathRespawnConfig.enabled
 end)

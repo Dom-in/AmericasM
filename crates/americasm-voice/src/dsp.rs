@@ -455,7 +455,12 @@ impl SpatialVoiceMixer {
         self.itd_lines.len().max(self.occlusion_filters.len())
     }
 
-    /// Clears all per-player state for a disconnected speaker.
+    /// Release preferences on a real disconnect, never on idle decoder eviction.
+    pub(crate) fn clear_player_override(&mut self, player_id: PlayerId) {
+        self.overrides.remove(&player_id);
+    }
+
+    /// Release transient spatial processing state.
     pub fn remove_player(&mut self, player_id: PlayerId) {
         self.itd_lines.remove(&player_id);
         self.occlusion_filters.remove(&player_id);

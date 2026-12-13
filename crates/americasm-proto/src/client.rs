@@ -153,6 +153,96 @@ const MAX_RECENTLY_LEFT: usize = 1024;
 /// `(server_tick, server_time_ms)` pairs kept to stamp vehicle snapshots on the server timeline.
 const TICK_TIME_RING: usize = 16;
 
+/// Server tick and its playback time. A player snapshot from the same
+/// broadcast can replace an estimated time after the car arrived.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VehicleStamp {
+    pub tick: u32,
+    pub server_ms: u64,
+}
+
+/// A superseded pose. Never replay a past occupant list or ownership change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleMotion {
+    pub stamp: VehicleStamp,
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub steer_angle: f32,
+}
+
+impl VehicleMotion {
+    pub fn from_state(stamp: VehicleStamp, car: &VehicleState) -> Self {
+        Self {
+            stamp,
+            pos: car.pos,
+            rot_quat: car.rot_quat,
+            vel: car.vel,
+            ang_vel: car.ang_vel,
+            steer_angle: car.steer_angle,
+        }
+    }
+}
+
+const MAX_EARLIER_POSES: usize = TICK_TIME_RING - 1;
+const HISTORY_MS: u64 = 500;
+
+#[derive(Clone, Debug, PartialEq)]
+struct VehicleReceipt {
+    stamp: VehicleStamp,
+    published_ms: Option<u64>,
+    received: Instant,
+    consumed: bool,
+    earlier: Vec<VehicleMotion>,
+}
+
+impl VehicleReceipt {
+    fn new(stamp: VehicleStamp, received: Instant) -> Self {
+        Self {
+            stamp,
+            published_ms: None,
+            received,
+            consumed: false,
+            earlier: Vec::new(),
+        }
+    }
+
+    fn advance(
+        &mut self,
+        prev: &VehicleState,
+        next: &VehicleState,
+        stamp: VehicleStamp,
+        now: Instant,
+    ) -> usize {
+        let mut dropped = 0;
+        if prev.owner != next.owner
+            || prev.model != next.model
+            || now.saturating_duration_since(self.received) > Duration::from_millis(HISTORY_MS)
+        {
+            self.earlier.clear();
+        } else if !self.consumed && self.stamp.tick != stamp.tick {
+            self.earlier
+                .retain(|m| stamp.server_ms.saturating_sub(m.stamp.server_ms) <= HISTORY_MS);
+            if stamp.server_ms.saturating_sub(self.stamp.server_ms) <= HISTORY_MS {
+                if self.earlier.len() == MAX_EARLIER_POSES {
+                    self.earlier.remove(0);
+                    dropped = 1;
+                }
+                self.earlier
+                    .push(VehicleMotion::from_state(self.stamp, prev));
+            }
+        }
+        if self.stamp.tick != stamp.tick {
+            self.published_ms = None;
+        }
+        self.stamp = stamp;
+        self.received = now;
+        self.consumed = false;
+        dropped
+    }
+}
+
 /// Remote-player interpolation counters accumulated by
 /// [`ClientTransport::sample_remote_players`] (read and reset with `take_interp_stats`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -266,6 +356,28 @@ pub enum ClientEvent {
         server_tick: u32,
         count: usize,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerDeparture {
+    RoutingBucket,
+    Disconnected,
+}
+
+impl PeerDeparture {
+    fn allows_voice(self, frame: &VoiceFrame) -> bool {
+        self == Self::RoutingBucket && frame.radio_freq != 0
+    }
+}
+
+/// Life and placement changes on the ordered Events lane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LifeEvent {
+    Teleport(ForceTeleport),
+    Respawn(ServerRespawn),
+    Death(PlayerDied),
+    Damage(DamageAck),
+    ScriptSpawn(Vec<u8>),
 }
 
 /// World-sync, combat, environment, and RP character events drained via
@@ -402,11 +514,18 @@ pub struct ClientTransport {
     handshake: HandshakeState,
     reliable: ReliableChannel,
     remote_players: BTreeMap<PlayerId, RemotePlayer>,
-    recently_left: BTreeMap<PlayerId, u32>,
+    recently_left: BTreeMap<PlayerId, PeerDeparture>,
+    /// Last publication actually seen for a previous visit. Only active
+    /// and recently departed players can retain an entry in this session.
+    retired_pose_ticks: BTreeMap<PlayerId, u32>,
     state_bags: StateBagStore,
+    bag_notifications: bool,
     pending_bag_deltas: Vec<StateBagDelta>,
     vehicles: BTreeMap<NetEntityId, VehicleState>,
-    vehicle_last_seen: BTreeMap<NetEntityId, Instant>,
+    /// Last accepted broadcast tick and local receipt time for each car.
+    /// Vehicles are spread over independent datagrams and update cadences.
+    vehicle_last_seen: BTreeMap<NetEntityId, VehicleReceipt>,
+    vehicle_motion_overflows: u64,
     /// Vehicles the server deleted: server tick of the deletion and when we heard. A reordered
     /// snapshot from before the deletion cannot bring them back while the entry lasts.
     removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
@@ -415,10 +534,14 @@ pub struct ClientTransport {
     character: Option<CharacterAppearance>,
     character_locked: bool,
     pending_world_events: Vec<WorldSyncEvent>,
+    receive_voice: bool,
     pending_voice_frames: Vec<VoiceFrame>,
     authenticated_manifests: BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>,
     manifest_meta: BTreeMap<String, ManifestAssemblyMeta>,
     pending_force_teleports: Vec<ForceTeleport>,
+    // Present only while polling the ordered API. The per-poll receive limit and
+    // reorder window bound this batch. Never evict an earlier revive mid-batch.
+    life_batch: Option<Vec<LifeEvent>>,
 
     started_at: Instant,
     connect_started: Instant,
@@ -437,7 +560,6 @@ pub struct ClientTransport {
     first_unreliable_seq: u32,
     seen_unreliable_seq: u32,
     seen_unreliable_bits: u64,
-    last_rx_vehicle_tick: u32,
     last_rx_unreliable_seq: u32,
     pending_snapshot_tick: Option<u32>,
     pending_snapshot_seen: BTreeSet<PlayerId>,
@@ -452,10 +574,8 @@ pub struct ClientTransport {
     /// packets are read only when the game polls, so each waited up to that long in the socket.
     last_poll_ms: Option<u64>,
     poll_gap_ms: u64,
-    /// Server time (ms) of the newest snapshot each vehicle came from.
-    vehicle_server_ms: BTreeMap<NetEntityId, u64>,
     /// Recent `(server_tick, server_time_ms)` pairs from player snapshots, for stamping vehicles.
-    tick_times: [(u32, u64); TICK_TIME_RING],
+    tick_times: [Option<(u32, u64)>; TICK_TIME_RING],
     tick_times_head: usize,
     interp_stats: InterpStats,
     rtt_ms: u32,
@@ -506,20 +626,25 @@ impl ClientTransport {
             reliable: ReliableChannel::new(),
             remote_players: BTreeMap::new(),
             recently_left: BTreeMap::new(),
+            retired_pose_ticks: BTreeMap::new(),
             state_bags: StateBagStore::new(),
+            bag_notifications: true,
             pending_bag_deltas: Vec::new(),
             vehicles: BTreeMap::new(),
             vehicle_last_seen: BTreeMap::new(),
+            vehicle_motion_overflows: 0,
             removed_vehicles: BTreeMap::new(),
             doors: BTreeMap::new(),
             world_env: WorldEnvState::default(),
             character: None,
             character_locked: false,
             pending_world_events: Vec::new(),
+            receive_voice: true,
             pending_voice_frames: Vec::new(),
             authenticated_manifests: BTreeMap::new(),
             manifest_meta: BTreeMap::new(),
             pending_force_teleports: Vec::new(),
+            life_batch: None,
             started_at: now,
             connect_started: now,
             last_heard: now,
@@ -531,7 +656,6 @@ impl ClientTransport {
             first_unreliable_seq: 0,
             seen_unreliable_seq: 0,
             seen_unreliable_bits: 0,
-            last_rx_vehicle_tick: 0,
             last_rx_unreliable_seq: 0,
             pending_snapshot_tick: None,
             pending_snapshot_seen: BTreeSet::new(),
@@ -543,8 +667,7 @@ impl ClientTransport {
             render_clock: RenderClock::default(),
             last_poll_ms: None,
             poll_gap_ms: 0,
-            vehicle_server_ms: BTreeMap::new(),
-            tick_times: [(0, 0); TICK_TIME_RING],
+            tick_times: [None; TICK_TIME_RING],
             tick_times_head: 0,
             interp_stats: InterpStats::default(),
             rtt_ms: 0,
@@ -800,6 +923,7 @@ impl ClientTransport {
         self.reliable.reset();
         self.remote_players.clear();
         self.recently_left.clear();
+        self.retired_pose_ticks.clear();
         self.state_bags.clear();
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
@@ -814,6 +938,7 @@ impl ClientTransport {
         self.authenticated_manifests.clear();
         self.manifest_meta.clear();
         self.pending_force_teleports.clear();
+        self.life_batch = None;
         self.started_at = now;
         self.connect_started = now;
         self.last_heard = now;
@@ -824,7 +949,6 @@ impl ClientTransport {
         self.first_unreliable_seq = 0;
         self.seen_unreliable_seq = 0;
         self.seen_unreliable_bits = 0;
-        self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
@@ -853,13 +977,26 @@ impl ClientTransport {
     /// Sends a best-effort encrypted `Disconnect` notice and resets the session to `Disconnected`.
     pub fn disconnect(&mut self, reason: impl Into<String>) {
         if self.status != ConnectionStatus::Disconnected && self.is_encrypted() {
-            let pkt = self.reliable.queue_reliable(
-                ReliableMsg::Disconnect {
-                    reason: reason.into(),
-                },
-                Instant::now(),
-            );
-            let _ = self.send_packet(&pkt);
+            let mut reason = reason.into();
+            let mut end = reason.len().min(crate::MAX_STRING_LEN);
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            reason.truncate(end);
+            let now = Instant::now();
+            let pkt = self
+                .reliable
+                .queue_reliable(ReliableMsg::Disconnect { reason }, now);
+            if let Some(ClientSocket::Impaired(socket)) = &mut self.socket {
+                socket.begin_close(now);
+            }
+            // No later poll can retransmit a dropped final notice. As on
+            // server close, repeat one event sequence with fresh encryption.
+            for _ in 0..3 {
+                if let Err(error) = self.send_packet(&pkt) {
+                    tracing::debug!(%error, "could not send disconnect notice");
+                }
+            }
         }
         self.reset_disconnected(None);
     }
@@ -1018,7 +1155,21 @@ impl ClientTransport {
         self.state_bags.get(target, key)
     }
 
-    /// Drains all State Bag deltas applied since the last call.
+    /// Snapshot readers can opt out of the incremental notification queue.
+    pub fn set_bag_notifications(&mut self, enabled: bool) {
+        self.bag_notifications = enabled;
+        if !enabled {
+            self.pending_bag_deltas.clear();
+        }
+    }
+
+    fn receive_bag_delta(&mut self, delta: StateBagDelta) {
+        if self.state_bags.apply_remote(&delta) && self.bag_notifications {
+            push_bounded_vec(&mut self.pending_bag_deltas, delta, MAX_PENDING_BAG_DELTAS);
+        }
+    }
+
+    /// Drains applied state bag deltas. Notifications default to enabled.
     pub fn drain_state_bag_deltas(&mut self) -> Vec<StateBagDelta> {
         std::mem::take(&mut self.pending_bag_deltas)
     }
@@ -1026,6 +1177,15 @@ impl ClientTransport {
     /// Drains all world-sync, combat, environment, and RP character events received since last call.
     pub fn drain_world_events(&mut self) -> Vec<WorldSyncEvent> {
         std::mem::take(&mut self.pending_world_events)
+    }
+
+    /// Stop retaining speech while this listener has voice disabled. Network
+    /// polling continues during silence, including on the background thread.
+    pub fn set_voice_reception(&mut self, enabled: bool) {
+        self.receive_voice = enabled;
+        if !enabled {
+            self.pending_voice_frames.clear();
+        }
     }
 
     /// Drains all encrypted LMP2 positional/radio voice frames received since last call.
@@ -1036,6 +1196,111 @@ impl ClientTransport {
     /// Returns the latest replicated 6-DOF vehicle states keyed by [`NetEntityId`].
     pub fn vehicles(&self) -> &BTreeMap<NetEntityId, VehicleState> {
         &self.vehicles
+    }
+
+    /// Copy the current car poses for the world step. The transport keeps the
+    /// original snapshots for motion history and future packet comparisons.
+    pub fn copy_world_vehicles(&self, out: &mut Vec<(NetEntityId, VehicleState)>) {
+        out.resize_with(self.vehicles.len(), Default::default);
+        for (slot, (&id, car)) in out.iter_mut().zip(&self.vehicles) {
+            // Reuse seat storage across frames, even if a different car now
+            // occupies this position in the sorted list. Replace every field.
+            let (key, view) = slot;
+            *key = id;
+            let mut seats = std::mem::take(&mut view.seat_occupants);
+            seats.clone_from(&car.seat_occupants);
+            *view = VehicleState {
+                seat_occupants: seats,
+                ..*car
+            };
+            if !view.seat_occupants.is_empty() {
+                let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.stamp.tick);
+                // A stale driver would cancel the exit grace and move a parked car
+                // back to an old echo. A new driver cannot make that old pose fresh.
+                view.seat_occupants.retain(|&(seat, pid)| {
+                    self.remote_players.get(&pid).is_none_or(|peer| {
+                        !self.awaiting_returning_pose(pid, peer)
+                            && (!Self::pose_newer_than_car(peer, car_tick)
+                                || peer
+                                    .latest_state()
+                                    .is_none_or(|s| Self::pose_seat(s, id) == Some(seat)))
+                    })
+                });
+            }
+        }
+    }
+
+    fn awaiting_returning_pose(&self, pid: PlayerId, peer: &RemotePlayer) -> bool {
+        peer.last_snapshot_tick.is_none() && self.retired_pose_ticks.contains_key(&pid)
+    }
+
+    fn pose_newer_than_car(peer: &RemotePlayer, car_tick: Option<u32>) -> bool {
+        car_tick.is_none_or(|tick| {
+            peer.last_snapshot_tick
+                .is_some_and(|t| (t.wrapping_sub(tick) as i32) > 0)
+        })
+    }
+
+    fn pose_seat(s: &PlayerState, id: NetEntityId) -> Option<i8> {
+        (s.veh_net_id == id && s.flags & crate::types::player_flags::IN_VEHICLE != 0)
+            .then_some(s.seat_idx)
+    }
+
+    /// Drain the earlier, unseen poses in tick order, alongside the stamp for
+    /// the current state in vehicles(). Consume once per script frame even if
+    /// the model is still loading or the local driver controls the car.
+    pub fn drain_vehicle_motion(
+        &mut self,
+    ) -> impl Iterator<
+        Item = (
+            NetEntityId,
+            VehicleStamp,
+            std::vec::Drain<'_, VehicleMotion>,
+        ),
+    > {
+        self.vehicle_last_seen.iter_mut().map(|(id, receipt)| {
+            receipt.consumed = true;
+            (*id, receipt.stamp, receipt.earlier.drain(..))
+        })
+    }
+
+    /// Earlier poses displaced by the interpolation ring limit this session.
+    pub fn vehicle_motion_overflows(&self) -> u64 {
+        self.vehicle_motion_overflows
+    }
+
+    /// Seats currently held by players other than this client in the given car.
+    pub fn remote_vehicle_seats(&self, id: NetEntityId) -> impl Iterator<Item = i8> + '_ {
+        // The two unreliable streams can arrive in either order. The server's
+        // seat table wins ties. Only a newer pose may replace a rider or show
+        // that they got out. Compare ticks, not the projected render clock.
+        let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.stamp.tick);
+        let newer_pose = move |peer: &RemotePlayer| Self::pose_newer_than_car(peer, car_tick);
+        let seats = self
+            .vehicles
+            .get(&id)
+            .into_iter()
+            .flat_map(|car| &car.seat_occupants)
+            .filter_map(move |&(seat, pid)| {
+                (pid.is_valid()
+                    && Some(pid) != self.local_player_id
+                    && !self
+                        .remote_players
+                        .get(&pid)
+                        .is_some_and(|peer| {
+                            self.awaiting_returning_pose(pid, peer) || newer_pose(peer)
+                        }))
+                .then_some(seat)
+            });
+        let arrivals = self
+            .remote_players
+            .values()
+            .filter(move |peer| Some(peer.player_id) != self.local_player_id && newer_pose(peer))
+            .filter_map(RemotePlayer::latest_state)
+            .filter_map(move |s| Self::pose_seat(s, id));
+        seats
+            .chain(arrivals)
+            .filter(|&seat| (0..crate::sync::MAX_VEHICLE_SEATS as i8).contains(&seat))
     }
 
     /// Returns the latest replicated world door states keyed by door hash.
@@ -1082,11 +1347,14 @@ impl ClientTransport {
         self.send_packet(&pkt)
     }
 
-    /// Samples smoothly interpolated transforms for all remote players at the current instant,
-    /// on the smooth render clock (jitter-sized buffer, never steps backward).
-    pub fn sample_remote_players(&mut self) -> Vec<(PlayerId, InterpolatedState)> {
-        if let Some(render_ms) = self.render_server_time_ms() {
-            let mut out = Vec::with_capacity(self.remote_players.len());
+    /// Samples all buffered players at the same instant as the vehicles in this frame.
+    /// Before the first server timestamp, use the local arrival timeline.
+    pub fn sample_remote_players_at(
+        &mut self,
+        render_ms: Option<u64>,
+        mut visit: impl FnMut(PlayerId, InterpolatedState, &RemotePlayer),
+    ) {
+        if let Some(render_ms) = render_ms {
             for (&id, rp) in &self.remote_players {
                 let Some(st) = rp.sample_at_server_time(render_ms) else {
                     continue;
@@ -1101,15 +1369,25 @@ impl ClientTransport {
                     stats.extrapolated = stats.extrapolated.saturating_add(1);
                     stats.max_extrapolation_ms = stats.max_extrapolation_ms.max(ahead);
                 }
-                out.push((id, st));
+                visit(id, st, rp);
             }
-            return out;
+        } else {
+            let now_ms = self.elapsed_ms_u64(Instant::now());
+            for (&id, rp) in &self.remote_players {
+                if let Some(st) = rp.sample(now_ms) {
+                    visit(id, st, rp);
+                }
+            }
         }
-        let now_ms = self.elapsed_ms_u64(Instant::now());
-        self.remote_players
-            .iter()
-            .filter_map(|(&id, rp)| rp.sample(now_ms).map(|st| (id, st)))
-            .collect()
+    }
+
+    /// Samples smoothly interpolated transforms for all remote players at the current instant,
+    /// on the smooth render clock (jitter-sized buffer, never steps backward).
+    pub fn sample_remote_players(&mut self) -> Vec<(PlayerId, InterpolatedState)> {
+        let render_ms = self.render_server_time_ms();
+        let mut out = Vec::with_capacity(self.remote_players.len());
+        self.sample_remote_players_at(render_ms, |id, st, _| out.push((id, st)));
+        out
     }
 
     /// Builds a compact UI/HUD status snapshot.
@@ -1321,6 +1599,22 @@ impl ClientTransport {
         self.send_packet(&pkt)
     }
 
+    /// As [`Self::poll`], but route this poll's placement, damage, death and
+    /// respawn directives to one ordered batch instead of two separate drains.
+    /// Script notifications still reach [`PollOutput`]. A disconnect cancels the batch.
+    pub fn poll_with_life_events(&mut self) -> (PollOutput, Vec<LifeEvent>) {
+        self.collect_life_events(Self::poll)
+    }
+
+    fn collect_life_events<T>(
+        &mut self,
+        receive: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<LifeEvent>) {
+        self.life_batch = Some(Vec::new());
+        let out = receive(self);
+        (out, self.life_batch.take().unwrap_or_default())
+    }
+
     /// Non-blocking poll: drains UDP socket, advances LMP2 handshake / decrypts AEAD packets,
     /// handles resends/keepalives/timeouts, and returns events plus updated UI summary.
     pub fn poll(&mut self) -> PollOutput {
@@ -1497,14 +1791,15 @@ impl ClientTransport {
         // 7. Evict stale vehicles that have not received a snapshot within TTL.
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
-            let stamps = &mut self.vehicle_server_ms;
             self.vehicles.retain(|net_id, _| {
-                let keep = last_seen.get(net_id).is_some_and(|&ts| {
-                    now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL
+                let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
+                    // The latest-state view must not report a fresh sample just
+                    // because a matching rider arrived on a subsequent poll.
+                    receipt.published_ms.get_or_insert(receipt.stamp.server_ms);
+                    now.saturating_duration_since(receipt.received) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
                     last_seen.remove(net_id);
-                    stamps.remove(net_id);
                 }
                 keep
             });
@@ -1922,7 +2217,7 @@ impl ClientTransport {
                     }
                     let id = state.player_id;
                     // Never resurrect a recently-left or unknown peer from unreliable snapshots.
-                    if self.recently_left.contains_key(&id) {
+                    if self.reject_departed_update(id, server_tick) {
                         continue;
                     }
                     let Some(peer) = self.remote_players.get_mut(&id) else {
@@ -1932,7 +2227,7 @@ impl ClientTransport {
                         self.pending_snapshot_seen.insert(id);
                     }
                     peer.set_snapshot_interval_ms(snapshot_interval);
-                    peer.push_snapshot_with_server_time(state, now_ms, wire_server_ms);
+                    peer.push_snapshot_at_tick(state, now_ms, wire_server_ms, Some(server_tick));
                 }
 
                 // Promote immediately once all currently known remote peers have been covered
@@ -1973,30 +2268,9 @@ impl ClientTransport {
                 if self.status != ConnectionStatus::Connected {
                     return;
                 }
-                if self.last_rx_vehicle_tick != 0
-                    && server_tick != 0
-                    && (server_tick.wrapping_sub(self.last_rx_vehicle_tick) as i32) < 0
-                {
-                    // Reordered packet: drop its stale pose, but keep a model we have not learned yet.
-                    for v in &vehicles {
-                        if v.model != 0
-                            && let Some(known) = self.vehicles.get_mut(&v.net_id)
-                            && known.model == 0
-                        {
-                            known.model = v.model;
-                        }
-                    }
-                    return;
-                }
-                if server_tick != 0
-                    && (self.last_rx_vehicle_tick == 0
-                        || (server_tick.wrapping_sub(self.last_rx_vehicle_tick) as i32) > 0)
-                {
-                    self.last_rx_vehicle_tick = server_tick;
-                }
                 let fallback_ms = self.render_clock.server_now_ms(now_ms).unwrap_or(0);
                 let vehicle_ms = self.server_ms_for_tick(server_tick, fallback_ms);
-                let count = vehicles.len();
+                let mut count = 0;
                 for mut vehicle in vehicles {
                     if !vehicle.net_id.is_valid() {
                         continue;
@@ -2008,6 +2282,22 @@ impl ClientTransport {
                     if deleted {
                         continue;
                     }
+                    // A more recent update for B must not invalidate A's latest
+                    // driver change, even if they share this older datagram.
+                    if self
+                        .vehicle_last_seen
+                        .get(&vehicle.net_id)
+                        .is_some_and(|last| (server_tick.wrapping_sub(last.stamp.tick) as i32) < 0)
+                    {
+                        // Only the first sync and periodic refresh carry the model.
+                        if vehicle.model != 0
+                            && let Some(known) = self.vehicles.get_mut(&vehicle.net_id)
+                            && known.model == 0
+                        {
+                            known.model = vehicle.model;
+                        }
+                        continue;
+                    }
                     let exists = self.vehicles.contains_key(&vehicle.net_id);
                     if !exists && self.vehicles.len() >= MAX_CLIENT_VEHICLES {
                         continue;
@@ -2017,22 +2307,52 @@ impl ClientTransport {
                     {
                         vehicle.model = prev.model;
                     }
-                    self.vehicle_last_seen.insert(vehicle.net_id, now);
-                    let stamp = self.vehicle_server_ms.entry(vehicle.net_id).or_insert(0);
-                    *stamp = (*stamp).max(vehicle_ms);
+                    // Leave and movement travel independently. A later datagram
+                    // can carry a newer pose but still list a departed driver.
+                    if !self.recently_left.is_empty() || !self.retired_pose_ticks.is_empty() {
+                        vehicle
+                            .seat_occupants
+                            .retain(|&(_, pid)| !self.reject_departed_update(pid, server_tick));
+                        if self.reject_departed_update(vehicle.owner, server_tick) {
+                            vehicle.owner = PlayerId::NONE;
+                        }
+                    }
+                    let stamp = VehicleStamp {
+                        tick: server_tick,
+                        server_ms: vehicle_ms,
+                    };
+                    if let (Some(last), Some(prev)) = (
+                        self.vehicle_last_seen.get_mut(&vehicle.net_id),
+                        self.vehicles.get(&vehicle.net_id),
+                    ) {
+                        self.vehicle_motion_overflows +=
+                            last.advance(prev, &vehicle, stamp, now) as u64;
+                    } else {
+                        self.vehicle_last_seen
+                            .insert(vehicle.net_id, VehicleReceipt::new(stamp, now));
+                    }
+                    count += 1;
                     self.vehicles.insert(vehicle.net_id, vehicle);
                 }
-                push_bounded_vec(
-                    &mut self.pending_world_events,
-                    WorldSyncEvent::VehicleSnapshot { server_tick, count },
-                    MAX_PENDING_WORLD_EVENTS,
-                );
+                if count > 0 {
+                    push_bounded_vec(
+                        &mut self.pending_world_events,
+                        WorldSyncEvent::VehicleSnapshot { server_tick, count },
+                        MAX_PENDING_WORLD_EVENTS,
+                    );
+                }
             }
             PacketPayload::Unreliable(UnreliableMsg::VoiceFrame(frame)) => {
-                if self.status != ConnectionStatus::Connected {
+                if !self.receive_voice || self.status != ConnectionStatus::Connected {
                     return;
                 }
-                if Some(frame.speaker_id) != self.local_player_id && frame.speaker_id.is_valid() {
+                if Some(frame.speaker_id) != self.local_player_id
+                    && frame.speaker_id.is_valid()
+                    && self
+                        .recently_left
+                        .get(&frame.speaker_id)
+                        .is_none_or(|left| left.allows_voice(&frame))
+                {
                     push_bounded_vec(
                         &mut self.pending_voice_frames,
                         frame,
@@ -2056,15 +2376,37 @@ impl ClientTransport {
         self.removed_vehicles
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < CLIENT_VEHICLE_STALE_TTL);
         for &id in ids {
-            self.vehicles.remove(&id);
-            self.vehicle_last_seen.remove(&id);
-            self.vehicle_server_ms.remove(&id);
+            if self
+                .removed_vehicles
+                .get(&id)
+                .is_some_and(|&(tick, _)| (server_tick.wrapping_sub(tick) as i32) < 0)
+            {
+                continue;
+            }
+            // A delayed leave from the old routing bucket must not erase a
+            // car already received again in a newer snapshot.
+            if self
+                .vehicle_last_seen
+                .get(&id)
+                .is_none_or(|last| (server_tick.wrapping_sub(last.stamp.tick) as i32) >= 0)
+            {
+                self.vehicles.remove(&id);
+                self.vehicle_last_seen.remove(&id);
+            }
             if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
                 || self.removed_vehicles.contains_key(&id)
             {
                 self.removed_vehicles.insert(id, (server_tick, now));
             }
         }
+    }
+
+    // A caller draining life events first cannot play pre-death emotes
+    // afterwards. Drop only the interrupted actor's earlier queue entries.
+    fn discard_pending_emotes(&mut self, player_id: PlayerId) {
+        self.pending_world_events.retain(
+            |ev| !matches!(ev, WorldSyncEvent::AnimSync(anim) if anim.player_id == player_id),
+        );
     }
 
     fn handle_reliable(
@@ -2088,6 +2430,7 @@ impl ClientTransport {
                 self.last_error = None;
                 self.last_ping_sent = now;
                 self.recently_left.clear();
+                self.retired_pose_ticks.clear();
                 // Tell the server which build this is. Servers that predate the event ignore it.
                 let build = self.reliable.queue_reliable(
                     ReliableMsg::NetEvent {
@@ -2141,12 +2484,28 @@ impl ClientTransport {
                 events.push(ClientEvent::PlayerJoined(player));
             }
             ReliableMsg::PlayerLeave { player_id, reason } => {
-                self.remote_players.remove(&player_id);
+                if let Some(tick) = self
+                    .remote_players
+                    .remove(&player_id)
+                    .and_then(|peer| peer.last_snapshot_tick)
+                {
+                    self.retired_pose_ticks.insert(player_id, tick);
+                }
+                self.pending_snapshot_seen.remove(&player_id);
                 // A routing-bucket hop is not a disconnect: the server never replays player bags
                 // on return, so keep appearance/health/downed instead of wiping them.
-                if reason != "routing_bucket" {
+                let departure = if reason == "routing_bucket" {
+                    PeerDeparture::RoutingBucket
+                } else {
                     self.state_bags.remove_player(player_id);
-                }
+                    self.pending_bag_deltas
+                        .retain(|delta| delta.target != BagTarget::Player(player_id));
+                    PeerDeparture::Disconnected
+                };
+                // A rejoin can arrive before the next game tick drains either queue.
+                self.discard_pending_emotes(player_id);
+                self.pending_voice_frames
+                    .retain(|frame| frame.speaker_id != player_id || departure.allows_voice(frame));
                 for veh in self.vehicles.values_mut() {
                     veh.seat_occupants.retain(|&(_, pid)| pid != player_id);
                     if veh.owner == player_id {
@@ -2154,12 +2513,13 @@ impl ClientTransport {
                     }
                 }
                 if self.recently_left.len() >= MAX_RECENTLY_LEFT
-                    && let Some(&oldest) = self.recently_left.keys().next()
+                    && !self.recently_left.contains_key(&player_id)
+                    && let Some(&evicted) = self.recently_left.keys().next()
                 {
-                    self.recently_left.remove(&oldest);
+                    self.recently_left.remove(&evicted);
+                    self.retired_pose_ticks.remove(&evicted);
                 }
-                self.recently_left
-                    .insert(player_id, self.last_rx_snapshot_tick);
+                self.recently_left.insert(player_id, departure);
                 events.push(ClientEvent::PlayerLeft { player_id, reason });
             }
             ReliableMsg::Disconnect { reason } => {
@@ -2177,9 +2537,13 @@ impl ClientTransport {
                 player_id,
                 ped_model,
             } => {
+                if self.recently_left.contains_key(&player_id) {
+                    return;
+                }
                 if let Some(peer) = self.remote_players.get_mut(&player_id) {
                     peer.ped_model = ped_model;
                 }
+                self.discard_pending_emotes(player_id);
                 events.push(ClientEvent::ModelChanged {
                     player_id,
                     ped_model,
@@ -2210,8 +2574,15 @@ impl ClientTransport {
                 sender_id,
                 name,
                 payload,
-                ..
+                target,
             } => {
+                if sender_id == PlayerId::SERVER
+                    && name == "cta:spawn:ServerRespawn"
+                    && matches!(target, EventTarget::Player(id) if Some(id) == self.local_player_id)
+                    && let Some(batch) = &mut self.life_batch
+                {
+                    batch.push(LifeEvent::ScriptSpawn(payload.clone()));
+                }
                 if name == EVENT_COMPAT_BUILD {
                     // Engine-internal: only the server may describe itself.
                     if sender_id == PlayerId::SERVER {
@@ -2242,23 +2613,16 @@ impl ClientTransport {
                     payload,
                 });
             }
-            ReliableMsg::StateBagDelta(delta) => {
-                if self.state_bags.apply_remote(&delta) {
-                    push_bounded_vec(&mut self.pending_bag_deltas, delta, MAX_PENDING_BAG_DELTAS);
-                }
-            }
+            ReliableMsg::StateBagDelta(delta) => self.receive_bag_delta(delta),
             ReliableMsg::StateBagBatch(deltas) => {
                 for delta in deltas {
-                    if self.state_bags.apply_remote(&delta) {
-                        push_bounded_vec(
-                            &mut self.pending_bag_deltas,
-                            delta,
-                            MAX_PENDING_BAG_DELTAS,
-                        );
-                    }
+                    self.receive_bag_delta(delta);
                 }
             }
             ReliableMsg::OwnershipTransfer(transfer) => {
+                if self.recently_left.contains_key(&transfer.new_owner) {
+                    return;
+                }
                 if let Some(veh) = self.vehicles.get_mut(&transfer.net_id) {
                     veh.owner = transfer.new_owner;
                 }
@@ -2269,6 +2633,10 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::DamageAck(ack) => {
+                if let Some(batch) = &mut self.life_batch {
+                    batch.push(LifeEvent::Damage(ack));
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::DamageAck(ack),
@@ -2276,6 +2644,12 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::PlayerDied(died) => {
+                if let Some(batch) = &mut self.life_batch {
+                    let player = died.player_id;
+                    batch.push(LifeEvent::Death(died));
+                    self.discard_pending_emotes(player);
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::PlayerDied(died),
@@ -2283,6 +2657,12 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::ServerRespawn(respawn) => {
+                if let Some(batch) = &mut self.life_batch {
+                    let player = respawn.player_id;
+                    batch.push(LifeEvent::Respawn(respawn));
+                    self.discard_pending_emotes(player);
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::ServerRespawn(respawn),
@@ -2290,6 +2670,9 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::AnimSync(anim) => {
+                if self.recently_left.contains_key(&anim.player_id) {
+                    return;
+                }
                 push_bounded_vec(
                     &mut self.pending_world_events,
                     WorldSyncEvent::AnimSync(anim),
@@ -2404,9 +2787,12 @@ impl ClientTransport {
                     tp.pos[0], tp.pos[1], tp.pos[2], tp.heading
                 )
                 .into_bytes();
-                push_bounded_vec(&mut self.pending_force_teleports, tp, 64);
-                // Read-only notification event; `pending_force_teleports` is the single
-                // authoritative warp trigger (do NOT emit `"admin:tp"` command event).
+                if let Some(batch) = &mut self.life_batch {
+                    batch.push(LifeEvent::Teleport(tp));
+                } else {
+                    push_bounded_vec(&mut self.pending_force_teleports, tp, 64);
+                }
+                // Read-only notification: never execute this movement a second time.
                 events.push(ClientEvent::NetEvent {
                     sender_id: PlayerId::SERVER,
                     name: "cta:teleported".to_owned(),
@@ -2446,6 +2832,16 @@ impl ClientTransport {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Err(e) => Err(TransportError::Io(e)),
         }
+    }
+
+    /// A later tick for another peer says nothing about this one's next
+    /// visit. An unseen, newer packet cannot be ordered against PlayerLeave.
+    fn reject_departed_update(&self, id: PlayerId, tick: u32) -> bool {
+        self.recently_left.contains_key(&id)
+            || self
+                .retired_pose_ticks
+                .get(&id)
+                .is_some_and(|&last| (tick.wrapping_sub(last) as i32) <= 0)
     }
 
     fn promote_acked_snapshot_tick(&mut self, tick: u32) {
@@ -2501,9 +2897,9 @@ impl ClientTransport {
 
     fn reset_net_timelines(&mut self) {
         self.render_clock.reset();
-        self.vehicle_server_ms.clear();
-        self.tick_times = [(0, 0); TICK_TIME_RING];
+        self.tick_times = [None; TICK_TIME_RING];
         self.tick_times_head = 0;
+        self.vehicle_motion_overflows = 0;
         self.interp_stats = InterpStats::default();
     }
 
@@ -2516,14 +2912,21 @@ impl ClientTransport {
     }
 
     fn record_tick_time(&mut self, tick: u32, server_ms: u64) {
-        if tick == 0 {
+        if self.tick_times.iter().flatten().any(|&(t, _)| t == tick) {
             return;
         }
-        let newest = self.tick_times[(self.tick_times_head + TICK_TIME_RING - 1) % TICK_TIME_RING];
-        if newest.0 == tick {
-            return;
+        // The server normally sends cars first. A late broadcast followed by
+        // a catch-up is not spaced at the nominal tick interval. Repair only
+        // the matching tick, once per broadcast even for chunked snapshots.
+        for receipt in self.vehicle_last_seen.values_mut() {
+            if receipt.stamp.tick == tick {
+                receipt.stamp.server_ms = server_ms;
+            } else if let Some(earlier) = receipt.earlier.iter_mut().find(|m| m.stamp.tick == tick)
+            {
+                earlier.stamp.server_ms = server_ms;
+            }
         }
-        self.tick_times[self.tick_times_head] = (tick, server_ms);
+        self.tick_times[self.tick_times_head] = Some((tick, server_ms));
         self.tick_times_head = (self.tick_times_head + 1) % TICK_TIME_RING;
     }
 
@@ -2532,10 +2935,7 @@ impl ClientTransport {
     fn server_ms_for_tick(&self, tick: u32, fallback_ms: u64) -> u64 {
         let interval = self.snapshot_interval_ms() as i64;
         let mut best: Option<(i64, u64)> = None;
-        for &(t, ms) in &self.tick_times {
-            if t == 0 {
-                continue;
-            }
+        for &(t, ms) in self.tick_times.iter().flatten() {
             let d = tick.wrapping_sub(t) as i32 as i64;
             if d == 0 {
                 return ms;
@@ -2562,9 +2962,13 @@ impl ClientTransport {
         &self.render_clock
     }
 
-    /// Server time (ms) of the snapshot the latest state of vehicle `id` came from.
+    /// Playback time in ms when poll first published this car update.
+    /// Stable for that tick. Interpolators can refine an undisplayed pose
+    /// through [`Self::drain_vehicle_motion`].
     pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
-        self.vehicle_server_ms.get(&id).copied()
+        self.vehicle_last_seen
+            .get(&id)
+            .map(|last| last.published_ms.unwrap_or(last.stamp.server_ms))
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
@@ -2596,6 +3000,7 @@ impl ClientTransport {
         self.reliable.reset();
         self.remote_players.clear();
         self.recently_left.clear();
+        self.retired_pose_ticks.clear();
         self.state_bags.clear();
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
@@ -2610,12 +3015,12 @@ impl ClientTransport {
         self.authenticated_manifests.clear();
         self.manifest_meta.clear();
         self.pending_force_teleports.clear();
+        self.life_batch = None;
         self.last_rx_snapshot_tick = 0;
         self.rx_tick_bits = 0;
         self.first_unreliable_seq = 0;
         self.seen_unreliable_seq = 0;
         self.seen_unreliable_bits = 0;
-        self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
@@ -2790,6 +3195,591 @@ mod tests {
     }
 
     #[test]
+    fn ped_and_vehicle_sampling_share_a_frame_even_when_work_between_them_stalls() {
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let peer = client.remote_players.get_mut(&PlayerId(2)).unwrap();
+        peer.push_snapshot_with_server_time(make_state(2, 1, 0.), 100, 5_000);
+        peer.push_snapshot_with_server_time(make_state(2, 2, 2.), 140, 5_040);
+        // The script chose this frame before performing UI or resource work.
+        // Sampling at the current clock again would give a different position.
+        client.render_clock.observe(0, 5_500);
+        let mut seen = Vec::new();
+        client.sample_remote_players_at(Some(5_020), |id, st, peer| {
+            seen.push((id, st.pos[0], peer.latest_server_time_ms()));
+        });
+        assert_eq!(seen, vec![(PlayerId(2), 1., 5_040)]);
+        assert_eq!(client.take_interp_stats().samples, 1);
+        assert_eq!(client.take_interp_stats().samples, 0);
+    }
+
+    #[test]
+    fn disabled_voice_drops_pending_and_new_audio_without_suppressing_fresh_speech() {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut client = connected_client_with_peers(&[2]);
+        let mut sender = ReliableChannel::new();
+        let mut send = |client: &mut ClientTransport, seq| {
+            let frame = VoiceFrame {
+                speaker_id: PlayerId(2),
+                seq,
+                codec_id: 2,
+                sample_rate: 16_000,
+                channels: 1,
+                range: crate::VoiceRange::Normal,
+                radio_freq: if seq % 2 == 0 { 42 } else { 0 },
+                data: vec![1; 16],
+            };
+            let packet = sender.build_unreliable(UnreliableMsg::VoiceFrame(frame));
+            client.handle_packet(packet, now, u64::from(seq), &mut events);
+        };
+        send(&mut client, 1);
+        assert_eq!(client.pending_voice_frames.len(), 1);
+        client.set_voice_reception(false);
+        assert!(
+            client.pending_voice_frames.is_empty(),
+            "queued before disabling"
+        );
+        for seq in 2..=301 {
+            send(&mut client, seq);
+        }
+        assert!(
+            client.pending_voice_frames.is_empty(),
+            "queued during silence"
+        );
+        client.set_voice_reception(true);
+        assert!(client.drain_voice_frames().is_empty());
+        send(&mut client, 302);
+        client.set_voice_reception(true);
+        send(&mut client, 303);
+        let seqs: Vec<_> = client.drain_voice_frames().iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, [302, 303], "new speech on either route");
+    }
+
+    #[test]
+    fn peer_departure_preserves_only_cross_bucket_radio_and_the_new_occupant() {
+        for reason in ["quit", "routing_bucket"] {
+            let mut client = connected_client_with_peers(&[2, 3]);
+            let now = Instant::now();
+            let mut events = Vec::new();
+            let mut sender = ReliableChannel::new();
+            let mut packet = |id, seq, radio_freq| {
+                sender.build_unreliable(UnreliableMsg::VoiceFrame(VoiceFrame {
+                    speaker_id: PlayerId(id),
+                    seq,
+                    codec_id: 2,
+                    sample_rate: 16_000,
+                    channels: 1,
+                    range: crate::VoiceRange::Normal,
+                    radio_freq,
+                    data: vec![1; 16],
+                }))
+            };
+            client.handle_packet(packet(2, 1, 0), now, 101, &mut events);
+            client.handle_packet(packet(3, 5, 0), now, 102, &mut events);
+            client.handle_packet(packet(2, 2, 42), now, 103, &mut events);
+            client.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: PlayerId(2),
+                    reason: reason.into(),
+                },
+                now,
+                104,
+                &mut events,
+            );
+            client.handle_packet(packet(2, 3, 0), now, 105, &mut events);
+            client.handle_packet(packet(2, 4, 42), now, 106, &mut events);
+            client.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id: PlayerId(2),
+                        nickname: "Back".into(),
+                        ped_model: 0x1234,
+                    },
+                },
+                now,
+                107,
+                &mut events,
+            );
+            client.handle_packet(packet(2, 6, 0), now, 108, &mut events);
+            let accepted: Vec<_> = client.drain_voice_frames().iter().map(|f| f.seq).collect();
+            let expected = if reason == "routing_bucket" {
+                vec![5, 2, 4, 6]
+            } else {
+                vec![5, 6]
+            };
+            assert_eq!(accepted, expected, "{reason}");
+        }
+    }
+
+    #[test]
+    fn life_order_only_post_boundary_emotes_survive_a_split_drain() {
+        let now = Instant::now();
+        let emote = |id, clip_hash| {
+            ReliableMsg::AnimSync(AnimSync {
+                player_id: PlayerId(id),
+                dict_hash: 3,
+                clip_hash,
+                phase: 0.,
+                speed: 1.,
+                flags: 0,
+            })
+        };
+        let died = ReliableMsg::PlayerDied(PlayerDied {
+            player_id: PlayerId(2),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [0.; 3],
+        });
+        let revived = ReliableMsg::ServerRespawn(ServerRespawn {
+            player_id: PlayerId(2),
+            pos: [1., 2., 3.],
+            heading: 0.,
+            ped_model: 9,
+            health: 100.,
+        });
+        for boundary in [
+            vec![died.clone()],
+            vec![revived.clone()],
+            vec![died, revived],
+        ] {
+            let mut client = connected_client_with_peers(&[2, 3]);
+            let (_, life) = client.collect_life_events(|client| {
+                let mut events = Vec::new();
+                client.handle_reliable(emote(2, 10), now, 101, &mut events);
+                client.handle_reliable(emote(3, 11), now, 102, &mut events);
+                for msg in &boundary {
+                    client.handle_reliable(msg.clone(), now, 103, &mut events);
+                }
+                client.handle_reliable(emote(2, 12), now, 104, &mut events);
+            });
+            assert_eq!(life.len(), boundary.len());
+            let clips: Vec<_> = client
+                .drain_world_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                clips,
+                [(PlayerId(3), 11), (PlayerId(2), 12)],
+                "{boundary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn life_order_a_single_world_drain_keeps_original_emote_order() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let emote = AnimSync {
+            player_id: PlayerId(2),
+            dict_hash: 3,
+            clip_hash: 10,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        let died = PlayerDied {
+            player_id: PlayerId(2),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [0.; 3],
+        };
+        client.handle_reliable(ReliableMsg::AnimSync(emote.clone()), now, 101, &mut events);
+        client.handle_reliable(ReliableMsg::PlayerDied(died.clone()), now, 102, &mut events);
+        assert_eq!(
+            client.drain_world_events(),
+            [
+                WorldSyncEvent::AnimSync(emote),
+                WorldSyncEvent::PlayerDied(died)
+            ]
+        );
+    }
+
+    #[test]
+    fn peer_departure_drops_an_emote_queued_before_slot_reuse() {
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let emote = |id, clip_hash| {
+            ReliableMsg::AnimSync(AnimSync {
+                player_id: PlayerId(id),
+                dict_hash: 3,
+                clip_hash,
+                phase: 0.,
+                speed: 1.,
+                flags: 0,
+            })
+        };
+        client.handle_reliable(emote(2, 10), now, 100, &mut events);
+        client.handle_reliable(emote(3, 11), now, 101, &mut events);
+        client.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "routing_bucket".into(),
+            },
+            now,
+            102,
+            &mut events,
+        );
+        client.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Back".into(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+            103,
+            &mut events,
+        );
+        client.handle_reliable(emote(2, 12), now, 104, &mut events);
+        let clips: Vec<_> = client
+            .drain_world_events()
+            .into_iter()
+            .filter_map(|ev| {
+                if let WorldSyncEvent::AnimSync(anim) = ev {
+                    Some(anim.clip_hash)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(clips, [11, 12]);
+    }
+
+    #[test]
+    fn model_change_discards_pre_swap_emotes_and_ignores_departed_peers() {
+        let now = Instant::now();
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let mut events = Vec::new();
+        let emote = |id, clip| {
+            ReliableMsg::AnimSync(AnimSync {
+                player_id: PlayerId(id),
+                dict_hash: 1,
+                clip_hash: clip,
+                phase: 0.,
+                speed: 1.,
+                flags: 0,
+            })
+        };
+        client.handle_reliable(emote(2, 10), now, 100, &mut events);
+        client.handle_reliable(emote(3, 11), now, 101, &mut events);
+        client.handle_reliable(
+            ReliableMsg::SetModel {
+                player_id: PlayerId(2),
+                ped_model: 0x2222,
+            },
+            now,
+            102,
+            &mut events,
+        );
+        client.handle_reliable(emote(2, 12), now, 103, &mut events);
+        let clips: Vec<_> = client
+            .drain_world_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips, [(PlayerId(3), 11), (PlayerId(2), 12)]);
+        assert_eq!(client.remote_player(PlayerId(2)).unwrap().ped_model, 0x2222);
+
+        // Departed peer must ignore late SetModel until rejoin.
+        events.clear();
+        client.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "quit".into(),
+            },
+            now,
+            104,
+            &mut events,
+        );
+        events.clear();
+        client.handle_reliable(
+            ReliableMsg::SetModel {
+                player_id: PlayerId(2),
+                ped_model: 0x3333,
+            },
+            now,
+            105,
+            &mut events,
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, ClientEvent::ModelChanged { player_id, .. } if *player_id == PlayerId(2))),
+            "stale SetModel leaked for departed peer: {events:?}"
+        );
+    }
+
+    #[test]
+    fn departed_peer_anim_sync_is_dropped_until_rejoin() {
+        let now = Instant::now();
+        for reason in ["quit", "routing_bucket"] {
+            let mut client = connected_client_with_peers(&[2, 3]);
+            let mut events = Vec::new();
+            let emote = |id, clip| {
+                ReliableMsg::AnimSync(AnimSync {
+                    player_id: PlayerId(id),
+                    dict_hash: 1,
+                    clip_hash: clip,
+                    phase: 0.,
+                    speed: 1.,
+                    flags: 0,
+                })
+            };
+            client.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: PlayerId(2),
+                    reason: reason.into(),
+                },
+                now,
+                100,
+                &mut events,
+            );
+            client.handle_reliable(emote(2, 20), now, 101, &mut events);
+            client.handle_reliable(emote(3, 21), now, 102, &mut events);
+            let before_rejoin: Vec<_> = client
+                .drain_world_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                before_rejoin,
+                [(PlayerId(3), 21)],
+                "departed peer AnimSync leaked ({reason})"
+            );
+            client.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id: PlayerId(2),
+                        nickname: "Back".into(),
+                        ped_model: 0x1234,
+                    },
+                },
+                now,
+                103,
+                &mut events,
+            );
+            client.handle_reliable(emote(2, 22), now, 104, &mut events);
+            let after_rejoin: Vec<_> = client
+                .drain_world_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    WorldSyncEvent::AnimSync(anim) => Some((anim.player_id, anim.clip_hash)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(after_rejoin, [(PlayerId(2), 22)], "{reason}");
+        }
+    }
+
+    fn compact_peer_pose(id: u16, tick: u32, datagram: u32, x: f32) -> Packet {
+        let header = vehicle_update(datagram, vec![]).header;
+        let mut buf = vec![];
+        let offset = crate::codec::begin_compact_state_snapshot(
+            header,
+            tick,
+            tick.wrapping_mul(40),
+            &mut buf,
+        );
+        crate::codec::append_compact_player_state_wire(&make_state(id, 1, x), true, true, &mut buf)
+            .unwrap();
+        crate::codec::finish_compact_snapshot_packet(&mut buf, offset, 1);
+        crate::codec::decode_packet(&buf).unwrap()
+    }
+
+    #[test]
+    fn compact_pose_order_treats_zero_as_a_publication_tick() {
+        let now = Instant::now();
+        for (latest, stale) in [(0, u32::MAX - 2), (2, 0), (0, 0)] {
+            let mut c = connected_client_with_peers(&[2]);
+            let mut ev = Vec::new();
+            c.handle_packet(compact_peer_pose(2, latest, 4, 90.), now, 100, &mut ev);
+            c.handle_packet(compact_peer_pose(2, stale, 3, 11.), now, 150, &mut ev);
+            let peer = c.remote_player(PlayerId(2)).unwrap();
+            assert_eq!(
+                peer.latest_state().unwrap().pos[0],
+                90.,
+                "latest {latest} stale {stale}"
+            );
+            assert_eq!(peer.snapshot_count(), 1);
+            assert_eq!(peer.last_recv_ms, 100);
+            c.handle_packet(compact_peer_pose(2, latest + 1, 5, 95.), now, 190, &mut ev);
+            assert_eq!(
+                c.remote_player(PlayerId(2))
+                    .unwrap()
+                    .latest_state()
+                    .unwrap()
+                    .pos[0],
+                95.
+            );
+        }
+        let mut c = connected_client_with_peers(&[2]);
+        for (datagram, tick, x) in [(1, u32::MAX, 9.), (2, 0, 10.), (3, 1, 11.)] {
+            c.handle_packet(
+                compact_peer_pose(2, tick, datagram, x),
+                now,
+                u64::from(datagram) * 40,
+                &mut vec![],
+            );
+            assert_eq!(
+                c.remote_player(PlayerId(2))
+                    .unwrap()
+                    .latest_state()
+                    .unwrap()
+                    .pos[0],
+                x
+            );
+        }
+    }
+
+    fn peer_two_returns(c: &mut ClientTransport, reason: &str, now: Instant) {
+        let mut events = Vec::new();
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: reason.into(),
+            },
+            now,
+            130,
+            &mut events,
+        );
+        c.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Back".into(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+            140,
+            &mut events,
+        );
+    }
+
+    #[test]
+    fn returning_peer_rejects_an_old_pose_without_discarding_another_players_tick() {
+        let now = Instant::now();
+        for reason in ["routing_bucket", "quit"] {
+            for (known, stale, fresh) in [
+                (100, 99, 103u32),
+                (100, 100, 103),
+                (0, u32::MAX, 1),
+                (u32::MAX, u32::MAX, 0),
+            ] {
+                let mut c = connected_client_with_peers(&[2, 3]);
+                let mut ev = Vec::new();
+                c.handle_packet(compact_peer_pose(2, known, 2, 12.), now, 100, &mut ev);
+                let newer = fresh.wrapping_add(1);
+                c.handle_packet(compact_peer_pose(3, newer, 5, 23.), now, 110, &mut ev);
+                peer_two_returns(&mut c, reason, now);
+                peer_two_returns(&mut c, reason, now);
+                c.handle_packet(compact_peer_pose(2, stale, 1, 11.), now, 150, &mut ev);
+                let peer = c.remote_player(PlayerId(2)).unwrap();
+                assert!(
+                    peer.latest_state().is_none(),
+                    "{reason}: tick {stale} seeded a new visit after {known}"
+                );
+                c.handle_packet(compact_peer_pose(2, fresh, 4, 90.), now, 160, &mut ev);
+                let peer = c.remote_player(PlayerId(2)).unwrap();
+                assert_eq!(peer.snapshot_count(), 1);
+                assert_eq!(peer.latest_state().unwrap().pos[0], 90.);
+                assert_eq!(
+                    c.remote_player(PlayerId(3))
+                        .unwrap()
+                        .latest_state()
+                        .unwrap()
+                        .pos[0],
+                    23.
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn returning_peer_rejects_old_car_claims_without_dropping_the_other_riders() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let mut ev = Vec::new();
+        let pid = PlayerId(2);
+        let vid = NetEntityId(9);
+        let car = VehicleState {
+            net_id: vid,
+            owner: pid,
+            seat_occupants: vec![(0, pid), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(compact_peer_pose(2, 100, 4, 12.), now, 100, &mut ev);
+        peer_two_returns(&mut c, "routing_bucket", now);
+        c.handle_packet(vehicle_update(100, vec![car.clone()]), now, 150, &mut ev);
+        assert_eq!(c.vehicles()[&vid].owner, PlayerId::NONE);
+        assert_eq!(c.vehicles()[&vid].seat_occupants, [(1, PlayerId(3))]);
+        assert_eq!(other_seats(&c, vid), [1]);
+        c.handle_packet(vehicle_update(102, vec![car.clone()]), now, 160, &mut ev);
+        assert_eq!(c.vehicles()[&vid], car);
+    }
+
+    #[test]
+    fn returning_peer_history_is_bounded_and_stays_with_its_connection() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        let mut events = Vec::new();
+        c.handle_packet(compact_peer_pose(2, 100, 1, 21.), now, 100, &mut events);
+        peer_two_returns(&mut c, "routing_bucket", now);
+        for n in 3..(MAX_RECENTLY_LEFT + 9) {
+            let id = u16::try_from(n).unwrap();
+            let player_id = PlayerId(id);
+            events.clear();
+            c.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id,
+                        nickname: "Temp".into(),
+                        ped_model: 0x1234,
+                    },
+                },
+                now,
+                150,
+                &mut events,
+            );
+            c.handle_packet(
+                compact_peer_pose(id, 120, u32::from(id), 11.),
+                now,
+                160,
+                &mut events,
+            );
+            c.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id,
+                    reason: "quit".into(),
+                },
+                now,
+                170,
+                &mut events,
+            );
+        }
+        assert_eq!(c.recently_left.len(), MAX_RECENTLY_LEFT);
+        assert_eq!(c.retired_pose_ticks.len(), MAX_RECENTLY_LEFT + 1);
+        assert!(c.reject_departed_update(PlayerId(2), 100));
+        assert!(!c.reject_departed_update(PlayerId(2), 101));
+        c.reset_disconnected(None);
+        assert!(!c.reject_departed_update(PlayerId(2), 1));
+        assert!(c.retired_pose_ticks.is_empty());
+    }
+
+    #[test]
     fn p0_10_late_snapshot_after_player_leave_does_not_resurrect_ghost() {
         let mut client = connected_client_with_peers(&[2, 3]);
         let now = Instant::now();
@@ -2954,6 +3944,903 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_order_does_not_drop_a_different_cars_latest_driver_and_seats() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        c.record_tick_time(50, 2000);
+        let mut events = Vec::new();
+        let mut a = VehicleState {
+            net_id: NetEntityId(19),
+            pos: [12., 10., 20.],
+            model: 65,
+            owner: PlayerId(2),
+            seat_occupants: vec![(0, PlayerId(2))],
+            ..VehicleState::default()
+        };
+        let mut b = VehicleState {
+            net_id: NetEntityId(22),
+            pos: [3., 12., 31.],
+            model: 91,
+            ..VehicleState::default()
+        };
+        c.handle_packet(
+            vehicle_update(48, vec![a.clone(), b.clone()]),
+            now,
+            2000,
+            &mut events,
+        );
+        b.pos[1] += 9.;
+        c.handle_packet(vehicle_update(51, vec![b.clone()]), now, 2050, &mut events);
+        a.pos[0] += 0.85;
+        a.model = 0;
+        a.seat_occupants.push((1, PlayerId(3)));
+        // A's only update is bundled with a superseded copy of B.
+        let mut stale = b.clone();
+        stale.pos[1] -= 3.;
+        c.handle_packet(
+            vehicle_update(50, vec![a.clone(), stale]),
+            now,
+            2075,
+            &mut events,
+        );
+        assert_eq!(c.vehicles()[&b.net_id], b);
+        a.model = 65;
+        assert_eq!(c.vehicles()[&a.net_id], a);
+        assert_eq!(c.vehicle_server_time_ms(a.net_id), Some(2000));
+    }
+
+    fn vehicle_update(server_tick: u32, vehicles: Vec<VehicleState>) -> Packet {
+        Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::UNRELIABLE,
+                seq: server_tick,
+                ack: 0,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot {
+                server_tick,
+                vehicles,
+            }),
+        }
+    }
+
+    fn timed_rider(tick: u32, at: u32) -> Packet {
+        let mut pkt = seat_peer_packet(tick, 2, 1, 0);
+        pkt.header.seq = tick.wrapping_mul(2).wrapping_add(1);
+        let PacketPayload::Unreliable(UnreliableMsg::StateSnapshot { server_time_ms, .. }) =
+            &mut pkt.payload
+        else {
+            unreachable!();
+        };
+        *server_time_ms = at;
+        pkt
+    }
+
+    fn timed_car(tick: u32, x: f32) -> Packet {
+        let car = VehicleState {
+            net_id: NetEntityId(19),
+            owner: PlayerId(2),
+            seat_occupants: vec![(0, PlayerId(2))],
+            pos: [x, 0., 0.],
+            model: 42,
+            ..Default::default()
+        };
+        let mut pkt = vehicle_update(tick, vec![car]);
+        pkt.header.seq = tick.wrapping_mul(2);
+        pkt
+    }
+
+    fn collect_motion(c: &mut ClientTransport) -> Vec<(u64, [f32; 3])> {
+        let mut output = Vec::new();
+        let latest = c.vehicles()[&NetEntityId(19)].pos;
+        for (id, stamp, earlier) in c.drain_vehicle_motion() {
+            assert_eq!(id, NetEntityId(19));
+            output.extend(earlier.map(|m| (m.stamp.server_ms, m.pos)));
+            output.push((stamp.server_ms, latest));
+        }
+        output
+    }
+
+    #[test]
+    fn vehicle_motion_keeps_a_turn_and_brake_batched_before_the_script_tick() {
+        let now = Instant::now();
+        let receive = |batched: bool| {
+            let mut c = connected_client_with_peers(&[2]);
+            c.server_info.tick_rate_hz = 25;
+            let mut output = Vec::new();
+            for (tick, ms, x, y) in [
+                (100, 4000, 0., 0.),
+                (101, 4070, 1., 0.),
+                (102, 4080, 1., 0.1),
+                (103, 4120, 1., 0.1),
+            ] {
+                let mut packet = timed_car(tick, x);
+                let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles, .. }) =
+                    &mut packet.payload
+                else {
+                    unreachable!()
+                };
+                vehicles[0].pos[1] = y;
+                c.handle_packet(packet, now, ms, &mut Vec::new());
+                if !batched {
+                    c.handle_packet(timed_rider(tick, ms as u32), now, ms, &mut Vec::new());
+                    output.extend(collect_motion(&mut c));
+                }
+            }
+            if batched {
+                for (tick, ms) in [(100, 4000), (101, 4070), (102, 4080), (103, 4120)] {
+                    c.handle_packet(timed_rider(tick, ms), now, u64::from(ms), &mut Vec::new());
+                }
+                output.extend(collect_motion(&mut c));
+            }
+            assert_eq!(c.vehicles()[&NetEntityId(19)].pos, [1., 0.1, 0.]);
+            output
+        };
+        let single = receive(false);
+        assert_eq!(single.len(), 4);
+        assert_eq!(single[1], (4070, [1., 0., 0.]));
+        assert_eq!(receive(true), single);
+    }
+
+    #[test]
+    fn vehicle_motion_does_not_replay_consumed_duplicates_or_previous_owners() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        c.server_info.tick_rate_hz = 25;
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        for tick in [100, 101, 101, 100, 102] {
+            c.handle_packet(timed_car(tick, tick as f32), now, 4090, &mut Vec::new());
+        }
+        let xs =
+            |list: Vec<(u64, [f32; 3])>| list.into_iter().map(|(_, p)| p[0]).collect::<Vec<_>>();
+        assert_eq!(xs(collect_motion(&mut c)), [100., 101., 102.]);
+        c.handle_packet(timed_car(103, 103.), now, 4130, &mut Vec::new());
+        assert_eq!(xs(collect_motion(&mut c)), [103.]);
+        c.handle_packet(timed_car(104, 104.), now, 4170, &mut Vec::new());
+        let mut next = timed_car(105, 105.);
+        let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles, .. }) =
+            &mut next.payload
+        else {
+            unreachable!()
+        };
+        vehicles[0].owner = PlayerId(3);
+        vehicles[0].seat_occupants = vec![(0, PlayerId(3))];
+        c.handle_packet(next, now, 4210, &mut Vec::new());
+        assert_eq!(xs(collect_motion(&mut c)), [105.]);
+        assert_eq!(
+            c.remote_vehicle_seats(NetEntityId(19)).collect::<Vec<_>>(),
+            [0]
+        );
+    }
+
+    #[test]
+    fn vehicle_motion_bounds_unconsumed_history_by_count_and_time() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 50;
+        let now = Instant::now();
+        for tick in 1..=20 {
+            let at = 4000 + 20 * tick;
+            c.handle_packet(timed_rider(tick, at), now, u64::from(at), &mut Vec::new());
+            c.handle_packet(
+                timed_car(tick, tick as f32),
+                now,
+                u64::from(at),
+                &mut Vec::new(),
+            );
+        }
+        let samples = collect_motion(&mut c);
+        assert_eq!(samples.len(), 16);
+        assert_eq!(samples[0].0, 4100);
+        assert_eq!(samples.last().unwrap().0, 4400);
+        assert_eq!(c.vehicle_motion_overflows(), 4);
+        c.handle_packet(timed_car(21, 21.), now, 4420, &mut Vec::new());
+        c.handle_packet(timed_car(51, 51.), now, 5020, &mut Vec::new());
+        assert_eq!(collect_motion(&mut c), [(5020, [51., 0., 0.])]);
+        c.handle_packet(timed_car(52, 52.), now, 5040, &mut Vec::new());
+        c.handle_packet(
+            timed_car(53, 53.),
+            now + Duration::from_secs(2),
+            7040,
+            &mut Vec::new(),
+        );
+        assert_eq!(collect_motion(&mut c), [(5060, [53., 0., 0.])]);
+    }
+
+    #[test]
+    fn vehicle_time_refinement_does_not_publish_a_second_stopped_car_on_a_later_poll() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        c.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_car(101, 1.), now, 4040, &mut Vec::new());
+        let _ = c.poll();
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        c.handle_packet(timed_rider(101, 4070), now, 4070, &mut Vec::new());
+        let _ = c.poll();
+        // An observer of the published latest state must see no new pose.
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        // Playback can still retime a sample it has not displayed.
+        assert_eq!(collect_motion(&mut c), [(4070, [1., 0., 0.])]);
+        c.handle_packet(timed_car(102, 1.2), now, 4080, &mut Vec::new());
+        c.handle_packet(timed_rider(102, 4080), now, 4080, &mut Vec::new());
+        let _ = c.poll();
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4080));
+    }
+
+    #[test]
+    fn vehicle_time_matches_its_rider_after_a_late_tick_and_catch_up_in_either_order() {
+        let now = Instant::now();
+        let stamps = |car_first: bool| {
+            let mut c = connected_client_with_peers(&[2]);
+            c.server_info.tick_rate_hz = 25;
+            let mut times = Vec::new();
+            for (tick, ms) in [(100, 4000), (101, 4070), (102, 4080)] {
+                let mut packets = [
+                    timed_car(tick, (ms - 4000) as f32 * 0.018),
+                    timed_rider(tick, ms),
+                ];
+                if !car_first {
+                    packets.reverse();
+                }
+                for packet in packets {
+                    c.handle_packet(packet, now, u64::from(ms), &mut Vec::new());
+                }
+                times.push(c.vehicle_server_time_ms(NetEntityId(19)));
+            }
+            times
+        };
+        let actor_first = stamps(false);
+        let car_first = stamps(true);
+        assert_eq!(actor_first, [Some(4000), Some(4070), Some(4080)]);
+        assert_eq!(car_first, actor_first);
+    }
+
+    #[test]
+    fn vehicle_time_does_not_wait_for_a_missing_player_update_or_refresh_a_stale_car() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_car(101, 1.), now, 4040, &mut Vec::new());
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        c.handle_packet(timed_rider(102, 4090), now, 4090, &mut Vec::new());
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4040));
+        c.handle_packet(
+            timed_rider(101, 4060),
+            now + Duration::from_secs(1),
+            5050,
+            &mut Vec::new(),
+        );
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4060));
+        assert_eq!(c.vehicle_last_seen[&id].received, now);
+    }
+
+    #[test]
+    fn vehicle_time_accepts_tick_zero_and_never_uses_an_older_riders_stamp() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut send = |pkt| c.handle_packet(pkt, now, 5000, &mut Vec::new());
+        send(timed_rider(u32::MAX, 4000));
+        send(timed_car(0, 1.));
+        send(timed_rider(0, 4055));
+        send(timed_rider(u32::MAX, 4000));
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4055));
+        for tick in 1..=24 {
+            c.handle_packet(
+                timed_rider(tick, 4055 + tick * 40),
+                now,
+                5200,
+                &mut Vec::new(),
+            );
+        }
+        // The exact stamp must survive eviction from the tick ring.
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4055));
+    }
+
+    #[test]
+    fn vehicle_order_keeps_a_newer_car_during_a_delayed_removal_and_tick_wrap() {
+        let mut c = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let id = NetEntityId(19);
+        let mut v = VehicleState {
+            net_id: id,
+            pos: [6., 7., 8.],
+            model: 2,
+            ..VehicleState::default()
+        };
+        c.handle_packet(
+            vehicle_update(u32::MAX - 2, vec![v.clone()]),
+            now,
+            100,
+            &mut events,
+        );
+        v.pos[0] = 23.;
+        v.model = 4;
+        c.handle_packet(vehicle_update(0, vec![v.clone()]), now, 230, &mut events);
+        c.drop_removed_vehicles(u32::MAX - 1, &[id], now);
+        assert_eq!(
+            c.vehicles().get(&id),
+            Some(&v),
+            "late bucket exit erased the returning car"
+        );
+        let mut stale = v.clone();
+        stale.pos[0] = 0.;
+        c.handle_packet(
+            vehicle_update(u32::MAX, vec![stale.clone()]),
+            now,
+            240,
+            &mut events,
+        );
+        assert_eq!(c.vehicles().get(&id), Some(&v));
+        c.drop_removed_vehicles(3, &[id], now);
+        c.drop_removed_vehicles(1, &[id], now);
+        c.handle_packet(vehicle_update(2, vec![stale]), now, 260, &mut events);
+        assert!(
+            !c.vehicles().contains_key(&id),
+            "a late removal weakened a newer deletion"
+        );
+    }
+
+    #[test]
+    fn vehicle_order_can_recover_a_missing_model_without_rewinding_or_refreshing_the_pose() {
+        let mut c = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut v = VehicleState {
+            net_id: NetEntityId(38),
+            pos: [40., 5., 12.],
+            model: 0,
+            ..VehicleState::default()
+        };
+        c.handle_packet(vehicle_update(52, vec![v.clone()]), now, 100, &mut events);
+        let first_seen = c.vehicle_last_seen.get(&v.net_id).cloned();
+        let mut initial = v.clone();
+        initial.pos[0] = 4.;
+        initial.model = 5;
+        c.handle_packet(
+            vehicle_update(50, vec![initial]),
+            now + Duration::from_secs(2),
+            2100,
+            &mut events,
+        );
+        v.model = 5;
+        assert_eq!(c.vehicles().get(&v.net_id), Some(&v));
+        assert_eq!(first_seen, c.vehicle_last_seen.get(&v.net_id).cloned());
+    }
+
+    #[test]
+    fn vehicle_leave_filters_late_seat_and_owner_updates_until_the_player_returns() {
+        for reason in ["routing_bucket", "quit"] {
+            let mut c = connected_client_with_peers(&[2, 3]);
+            let now = Instant::now();
+            let mut events = Vec::new();
+            let pid = PlayerId(2);
+            let mut v = VehicleState {
+                net_id: NetEntityId(19),
+                pos: [12., 10., 20.],
+                model: 65,
+                owner: pid,
+                seat_occupants: vec![(0, pid), (1, PlayerId(3))],
+                ..VehicleState::default()
+            };
+            c.handle_packet(vehicle_update(40, vec![v.clone()]), now, 2000, &mut events);
+            c.handle_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: pid,
+                    reason: reason.into(),
+                },
+                now,
+                2001,
+                &mut events,
+            );
+            v.pos[0] += 0.5;
+            c.handle_packet(vehicle_update(41, vec![v.clone()]), now, 2050, &mut events);
+            let parked = &c.vehicles()[&v.net_id];
+            assert_eq!(
+                parked.seat_occupants,
+                vec![(1, PlayerId(3))],
+                "old driver returned after {reason}"
+            );
+            assert_eq!(parked.owner, PlayerId::NONE);
+            assert_eq!(parked.pos, v.pos);
+            c.handle_reliable(
+                ReliableMsg::PlayerJoin {
+                    player: PeerInfo {
+                        player_id: pid,
+                        nickname: "Back".into(),
+                        ped_model: 123,
+                    },
+                },
+                now,
+                2090,
+                &mut events,
+            );
+            c.handle_packet(vehicle_update(42, vec![v.clone()]), now, 2120, &mut events);
+            assert_eq!(c.vehicles()[&v.net_id], v);
+        }
+    }
+
+    #[test]
+    fn vehicle_leave_ignores_a_stale_ownership_transfer_to_an_absent_driver() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let v = VehicleState {
+            net_id: NetEntityId(19),
+            pos: [12., 10., 20.],
+            model: 65,
+            owner: PlayerId(3),
+            ..VehicleState::default()
+        };
+        c.handle_packet(vehicle_update(40, vec![v.clone()]), now, 2000, &mut events);
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "quit".into(),
+            },
+            now,
+            2001,
+            &mut events,
+        );
+        c.drain_world_events();
+        c.handle_reliable(
+            ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                net_id: v.net_id,
+                old_owner: PlayerId(3),
+                new_owner: PlayerId(2),
+                reason: "driver_seat_handoff".into(),
+            }),
+            now,
+            2010,
+            &mut events,
+        );
+        assert_eq!(c.vehicles()[&v.net_id].owner, PlayerId(3));
+        assert!(c.drain_world_events().is_empty());
+    }
+
+    fn departure_bag_delta(id: u16, revision: u64) -> StateBagDelta {
+        StateBagDelta {
+            target: BagTarget::Player(PlayerId(id)),
+            key: "world:pop_owner".into(),
+            value: BagValue::Bool(revision > 1),
+            revision,
+            replicated: true,
+        }
+    }
+
+    #[test]
+    fn snapshot_only_consumers_apply_every_bag_without_retaining_a_second_copy() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let mut events = Vec::new();
+        let first = departure_bag_delta(2, 1);
+        c.handle_reliable(
+            ReliableMsg::StateBagDelta(first.clone()),
+            now,
+            0,
+            &mut events,
+        );
+        assert_eq!(c.pending_bag_deltas, [first]);
+        c.set_bag_notifications(false);
+        for i in 1..=512 {
+            let a = departure_bag_delta(2, i * 3);
+            let b = departure_bag_delta(3, i * 3 + 1);
+            let next = departure_bag_delta(2, i * 3 + 2);
+            c.handle_reliable(ReliableMsg::StateBagBatch(vec![a, b]), now, i, &mut events);
+            c.handle_reliable(ReliableMsg::StateBagDelta(next), now, i, &mut events);
+        }
+        let target = BagTarget::Player(PlayerId(2));
+        assert_eq!(
+            c.state_bags().get_with_revision(target, "world:pop_owner"),
+            Some((&BagValue::Bool(true), 1538))
+        );
+        assert_eq!(c.state_bags().len(), 2);
+        assert_eq!(c.drain_state_bag_deltas().len(), 0);
+        c.set_bag_notifications(true);
+        let fresh = departure_bag_delta(2, 1539);
+        c.handle_reliable(
+            ReliableMsg::StateBagDelta(fresh.clone()),
+            now,
+            513,
+            &mut events,
+        );
+        assert_eq!(c.drain_state_bag_deltas(), [fresh]);
+    }
+
+    fn departure_bag_case(batch: bool, late: bool, reason: &str) {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut sender = ReliableChannel::new();
+        let mut events = Vec::new();
+        let old = departure_bag_delta(2, 1);
+        let baseline = sender.queue_reliable(ReliableMsg::StateBagDelta(old.clone()), now);
+        c.handle_packet(baseline, now, 101, &mut events);
+        assert_eq!(c.drain_state_bag_deltas(), vec![old]);
+        let player = departure_bag_delta(2, 2);
+        let other = departure_bag_delta(3, 3);
+        let data = if batch {
+            ReliableMsg::StateBagBatch(vec![player.clone(), other.clone()])
+        } else {
+            ReliableMsg::StateBagDelta(player.clone())
+        };
+        let update = sender.queue_reliable(data, now);
+        let leave = sender.queue_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: reason.into(),
+            },
+            now,
+        );
+        assert_ne!(
+            ReliableLane::from_flag_bits(update.header.flags),
+            ReliableLane::from_flag_bits(leave.header.flags)
+        );
+        let ordered = if late {
+            [leave, update]
+        } else {
+            [update, leave]
+        };
+        for (i, packet) in ordered.into_iter().enumerate() {
+            c.handle_packet(packet, now, 102 + i as u64, &mut events);
+        }
+        assert!(c.remote_player(PlayerId(2)).is_none());
+        let retained = c.get_state_bag(player.target, &player.key).cloned();
+        let pending = c.drain_state_bag_deltas();
+        if batch {
+            assert_eq!(
+                c.get_state_bag(other.target, &other.key),
+                Some(&other.value)
+            );
+            assert!(pending.contains(&other));
+        }
+        let visible = reason == "routing_bucket";
+        assert_eq!(
+            (retained, pending.contains(&player)),
+            (visible.then_some(player.value), visible),
+            "batch={batch} late={late} reason={reason}"
+        );
+    }
+
+    #[test]
+    fn departure_bag_queued_single() {
+        departure_bag_case(false, false, "quit");
+    }
+    #[test]
+    fn departure_bag_queued_batch() {
+        departure_bag_case(true, false, "quit");
+    }
+    #[test]
+    fn departure_bag_bucket_controls() {
+        for batch in [false, true] {
+            for late in [false, true] {
+                departure_bag_case(batch, late, "routing_bucket");
+            }
+        }
+    }
+
+    fn departure_bag_join_case(leave: Option<&str>, early: bool) {
+        let mut c = connected_client_with_peers(if leave.is_some() { &[2] } else { &[] });
+        let mut sender = ReliableChannel::new();
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let player = departure_bag_delta(2, 2);
+        if let Some(reason) = leave {
+            let leave = sender.queue_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: PlayerId(2),
+                    reason: reason.into(),
+                },
+                now,
+            );
+            c.handle_packet(leave, now, 100, &mut events);
+        }
+        let join = sender.queue_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Back".into(),
+                    ped_model: 0x1234,
+                },
+            },
+            now,
+        );
+        let baseline = sender.queue_reliable(ReliableMsg::StateBagDelta(player.clone()), now);
+        let ordered = if early {
+            [baseline, join]
+        } else {
+            [join, baseline]
+        };
+        for (i, packet) in ordered.into_iter().enumerate() {
+            c.handle_packet(packet, now, 101 + i as u64, &mut events);
+        }
+        assert!(c.remote_player(PlayerId(2)).is_some());
+        assert_eq!(
+            c.get_state_bag(player.target, &player.key),
+            Some(&player.value)
+        );
+        assert_eq!(c.drain_state_bag_deltas(), vec![player]);
+    }
+
+    #[test]
+    fn departure_bag_baseline_before_join() {
+        departure_bag_join_case(None, true);
+        departure_bag_join_case(Some("routing_bucket"), true);
+        departure_bag_join_case(Some("quit"), false);
+    }
+
+    // Characterization only. Without a generation, a post-quit baseline racing
+    // ahead of same-ID PlayerJoin has the same prefix as a late prior update.
+    #[test]
+    fn departure_bag_reused_id_early_baseline() {
+        departure_bag_join_case(Some("quit"), true);
+    }
+
+    #[test]
+    fn seat_claim_protects_a_driver_before_their_player_packet_arrives() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let id = NetEntityId(19);
+        let car = VehicleState {
+            net_id: id,
+            seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(1)), (2, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(
+            vehicle_update(50, vec![car]),
+            Instant::now(),
+            400,
+            &mut vec![],
+        );
+        assert_eq!(other_seats(&c, id), [0, 2]);
+        assert!(other_seats(&c, NetEntityId(55)).is_empty());
+    }
+
+    fn other_seats(c: &ClientTransport, id: NetEntityId) -> Vec<i8> {
+        let mut seats: Vec<_> = c.remote_vehicle_seats(id).collect();
+        seats.sort_unstable();
+        seats
+    }
+
+    fn seat_peer_packet(tick: u32, player: u16, seq: u32, seat: i8) -> Packet {
+        let mut st = make_state(player, seq, 1.);
+        if seat >= 0 {
+            st.veh_net_id = NetEntityId(19);
+            st.flags |= crate::types::player_flags::IN_VEHICLE;
+            st.seat_idx = seat;
+        }
+        let mut pkt = vehicle_update(tick, vec![]);
+        pkt.payload = PacketPayload::Unreliable(UnreliableMsg::StateSnapshot {
+            server_tick: tick,
+            server_time_ms: tick.wrapping_mul(40),
+            states: vec![st],
+        });
+        pkt
+    }
+
+    #[test]
+    fn vehicle_world_step_reuses_seat_storage_and_replaces_every_car_field() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        let a = VehicleState {
+            net_id: NetEntityId(19),
+            owner: PlayerId(2),
+            model: 42,
+            flags: 4,
+            seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        let b = VehicleState {
+            net_id: NetEntityId(20),
+            owner: PlayerId(3),
+            model: 77,
+            pos: [1., 2., 3.],
+            vel: [4., 5., 6.],
+            ang_vel: [0., 0., 1.],
+            steer_angle: 0.125,
+            seat_occupants: vec![(0, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(
+            vehicle_update(2, vec![b.clone(), a.clone()]),
+            now,
+            0,
+            &mut ev,
+        );
+        let mut out = Vec::new();
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out, [(a.net_id, a.clone()), (b.net_id, b.clone())]);
+        out[0].1.seat_occupants.reserve(6);
+        let capacity = out[0].1.seat_occupants.capacity();
+        c.drop_removed_vehicles(3, &[a.net_id], now);
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out, [(b.net_id, b.clone())]);
+        assert_eq!(out[0].1.seat_occupants.capacity(), capacity);
+        c.drop_removed_vehicles(4, &[b.net_id], now);
+        c.copy_world_vehicles(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn vehicle_world_step_skips_stale_driver_echo_in_either_arrival_order() {
+        let id = NetEntityId(19);
+        let driver = PlayerId(2);
+        let car = VehicleState {
+            net_id: id,
+            owner: driver,
+            seat_occupants: vec![(0, driver), (1, PlayerId(1)), (2, PlayerId(3))],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        for pose_first in [true, false] {
+            let mut c = connected_client_with_peers(&[2, 3]);
+            let mut ev = Vec::new();
+            if pose_first {
+                c.handle_packet(seat_peer_packet(103, 2, 1, -1), now, 0, &mut ev);
+            }
+            c.handle_packet(vehicle_update(101, vec![car.clone()]), now, 40, &mut ev);
+            if !pose_first {
+                c.handle_packet(seat_peer_packet(103, 2, 1, -1), now, 80, &mut ev);
+            }
+            let mut out = Vec::new();
+            c.copy_world_vehicles(&mut out);
+            let (_, view) = &out[0];
+            assert_eq!(other_seats(&c, id), [2]);
+            assert_eq!(view.seat_occupants, [(1, PlayerId(1)), (2, PlayerId(3))]);
+            // Authority and packet history remain intact. A nearby player may own an empty car.
+            assert_eq!(view.owner, driver);
+            assert_eq!(c.vehicles()[&id].seat_occupants, car.seat_occupants);
+            c.handle_packet(vehicle_update(103, vec![car.clone()]), now, 120, &mut ev);
+            c.copy_world_vehicles(&mut out);
+            assert_eq!(out[0].1.seat_occupants, car.seat_occupants);
+        }
+    }
+
+    #[test]
+    fn vehicle_world_step_does_not_assign_a_new_driver_to_an_old_transform() {
+        let mut c = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        let car = VehicleState {
+            net_id: NetEntityId(19),
+            seat_occupants: vec![(1, PlayerId(2))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(u32::MAX, vec![car]), now, 0, &mut ev);
+        c.handle_packet(seat_peer_packet(0, 2, 1, 1), now, 40, &mut ev);
+        let mut out = Vec::new();
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out[0].1.seat_occupants, [(1, PlayerId(2))]);
+        c.handle_packet(seat_peer_packet(1, 2, 2, 0), now, 80, &mut ev);
+        assert_eq!(other_seats(&c, NetEntityId(19)), [0]);
+        c.copy_world_vehicles(&mut out);
+        assert!(out[0].1.seat_occupants.is_empty());
+    }
+
+    #[test]
+    fn bucket_rejoin_ignores_unseen_pre_leave_car_seat_before_first_new_pose() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        // Peer 2 was seated in car 19 at tick 100 before hopping routing buckets.
+        c.handle_packet(seat_peer_packet(100, 2, 1, 0), now, 0, &mut ev);
+        c.handle_reliable(
+            ReliableMsg::PlayerLeave {
+                player_id: PlayerId(2),
+                reason: "routing_bucket".into(),
+            },
+            now,
+            10,
+            &mut ev,
+        );
+        c.handle_reliable(
+            ReliableMsg::PlayerJoin {
+                player: PeerInfo {
+                    player_id: PlayerId(2),
+                    nickname: "Returning".into(),
+                    ped_model: 123,
+                },
+            },
+            now,
+            20,
+            &mut ev,
+        );
+        // Unseen pre-leave car snapshot at tick 101 arrives after PlayerJoin but before
+        // Peer 2's first fresh pose. Peer 3's seat stays valid, Peer 2 must not claim seat 0.
+        let car = VehicleState {
+            net_id: id,
+            owner: PlayerId(2),
+            seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(101, vec![car.clone()]), now, 40, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        let mut out = Vec::new();
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out[0].1.seat_occupants, [(1, PlayerId(3))]);
+
+        // Once Peer 2's fresh on-foot pose (103) arrives, car 101 stays filtered.
+        c.handle_packet(seat_peer_packet(103, 2, 2, -1), now, 80, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(out[0].1.seat_occupants, [(1, PlayerId(3))]);
+
+        // A genuinely fresh car snapshot at tick 104 confirming Peer 2 in seat 0 is accepted.
+        c.handle_packet(vehicle_update(104, vec![car]), now, 120, &mut ev);
+        assert_eq!(other_seats(&c, id), [0, 1]);
+        c.copy_world_vehicles(&mut out);
+        assert_eq!(
+            out[0].1.seat_occupants,
+            [(0, PlayerId(2)), (1, PlayerId(3))]
+        );
+    }
+
+    #[test]
+    fn seat_claim_tracks_the_latest_authority_per_rider_even_if_one_snapshot_is_lost() {
+        let mut c = connected_client_with_peers(&[2, 3]);
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        c.handle_packet(seat_peer_packet(49, 2, 1, 0), now, 30, &mut ev);
+        assert_eq!(other_seats(&c, id), [0]);
+        // Vehicle update beats the player's exit. We must not eject the new local driver.
+        let car = VehicleState {
+            net_id: id,
+            seat_occupants: vec![(0, PlayerId(1)), (1, PlayerId(3))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(50, vec![car.clone()]), now, 60, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        // A passenger changes seats and the car packet is lost.
+        c.handle_packet(seat_peer_packet(52, 3, 1, 2), now, 150, &mut ev);
+        assert_eq!(other_seats(&c, id), [2]);
+        // An older car reaches us after the move. No duplicate occupancy.
+        c.handle_packet(vehicle_update(51, vec![car]), now, 175, &mut ev);
+        assert_eq!(other_seats(&c, id), [2]);
+        c.handle_packet(seat_peer_packet(53, 3, 2, -1), now, 185, &mut ev);
+        assert!(other_seats(&c, id).is_empty());
+    }
+
+    #[test]
+    fn seat_claim_uses_vehicle_on_ties_and_handles_tick_wrap_without_server_clock_samples() {
+        let mut c = connected_client_with_peers(&[2]);
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        let mut ev = Vec::new();
+        let car = VehicleState {
+            net_id: id,
+            seat_occupants: vec![(1, PlayerId(2))],
+            ..Default::default()
+        };
+        c.handle_packet(vehicle_update(u32::MAX, vec![car]), now, 0, &mut ev);
+        c.handle_packet(seat_peer_packet(u32::MAX, 2, 1, 0), now, 1, &mut ev);
+        assert_eq!(other_seats(&c, id), [1]);
+        c.handle_packet(seat_peer_packet(0, 2, 2, 3), now, 2, &mut ev);
+        assert_eq!(other_seats(&c, id), [3]);
+        c.handle_packet(
+            vehicle_update(
+                1,
+                vec![VehicleState {
+                    net_id: id,
+                    ..Default::default()
+                }],
+            ),
+            now,
+            3,
+            &mut ev,
+        );
+        assert!(other_seats(&c, id).is_empty());
+    }
+
+    #[test]
     fn p0_08_vehicle_snapshot_ordering_cap_and_player_leave_seat_cleanup() {
         let mut client = connected_client_with_peers(&[2]);
         let now = Instant::now();
@@ -3110,6 +4997,95 @@ mod tests {
         );
         assert!(client.vehicles().contains_key(&NetEntityId(10)));
         assert!(!client.vehicles().contains_key(&NetEntityId(11)));
+    }
+
+    fn receive_close(config: Option<NetImpairmentConfig>, reason: &str) -> Vec<(u32, String)> {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.set_nonblocking(true).unwrap();
+        let mut client = connected_client_with_peers(&[]);
+        client.socket = Some(match config {
+            Some(cfg) => ClientSocket::Impaired(Box::new(ImpairedUdpSocket::new(tx, cfg))),
+            None => ClientSocket::Raw(tx),
+        });
+        client.server_addr = Some(rx.local_addr().unwrap());
+        client.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        let mut peer = SessionCipher::from_keys(10, [2; 32], [1; 32]);
+        client.disconnect(reason);
+        assert!(client.socket.is_none());
+        let mut buf = [0; 2048];
+        let mut clear = Vec::new();
+        let mut delivered = Vec::new();
+        loop {
+            let n = match rx.recv_from(&mut buf) {
+                Ok((size, _)) => size,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("failed to read terminal packet: {err}"),
+            };
+            peer.decrypt_into(&buf[..n], &mut clear)
+                .expect("each send uses its own nonce");
+            let pkt = crate::codec::decode_packet(&clear).unwrap();
+            let PacketPayload::Reliable(ReliableMsg::Disconnect { reason }) = pkt.payload else {
+                panic!("wrong final message")
+            };
+            delivered.push((pkt.header.seq, reason));
+        }
+        delivered
+    }
+
+    #[test]
+    fn closing_transport_repeats_one_ordered_notice_without_polling_again() {
+        let reason = "driver quit";
+        let packets = receive_close(None, reason);
+        assert_eq!(packets.len(), 3);
+        assert!(
+            packets
+                .iter()
+                .all(|(seq, text)| *seq == packets[0].0 && text == reason)
+        );
+        let delay = NetImpairmentConfig {
+            rtt_ms: 120,
+            jitter_ms: 25,
+            reorder_pct: 100.,
+            ..Default::default()
+        };
+        assert_eq!(receive_close(Some(delay), reason), packets);
+    }
+
+    #[test]
+    fn closing_transport_respects_simulated_loss_and_mtu_on_its_last_send() {
+        for cfg in [
+            NetImpairmentConfig {
+                loss_pct: 100.,
+                rtt_ms: 100,
+                ..Default::default()
+            },
+            NetImpairmentConfig {
+                mtu_bytes: 10,
+                rtt_ms: 100,
+                ..Default::default()
+            },
+        ] {
+            assert!(receive_close(Some(cfg), "quit").is_empty());
+        }
+    }
+
+    #[test]
+    fn closing_transport_keeps_a_long_reason_encodable() {
+        let prefix = "x".repeat(crate::MAX_STRING_LEN - 1);
+        let packets = receive_close(None, &format!("{prefix}☃"));
+        assert!(!packets.is_empty());
+        assert!(packets.iter().all(|(_, text)| *text == prefix));
     }
 
     #[test]
@@ -3352,6 +5328,167 @@ mod tests {
             format!("127.0.0.1:{DEFAULT_PORT}")
         );
         live.disconnect("test cleanup");
+    }
+
+    #[test]
+    fn life_order_script_spawn_stays_between_moves_and_ignores_peer_payloads() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let spawn = |sender_id| ReliableMsg::NetEvent {
+            sender_id,
+            name: "cta:spawn:ServerRespawn".into(),
+            target: EventTarget::Player(PlayerId(1)),
+            payload: vec![42],
+        };
+        let tp = ForceTeleport {
+            pos: [1., 2., 3.],
+            heading: 1.,
+            reason: "script".into(),
+        };
+        let (_, changes) = client.collect_life_events(|c| {
+            c.handle_reliable(
+                ReliableMsg::ForceTeleport(tp.clone()),
+                now,
+                101,
+                &mut events,
+            );
+            c.handle_reliable(spawn(PlayerId(2)), now, 102, &mut events);
+            c.handle_reliable(spawn(PlayerId::SERVER), now, 103, &mut events);
+            c.handle_reliable(
+                ReliableMsg::ForceTeleport(tp.clone()),
+                now,
+                104,
+                &mut events,
+            );
+        });
+        assert_eq!(events.len(), 4, "keep script notifications");
+        assert_eq!(
+            changes,
+            [
+                LifeEvent::Teleport(tp.clone()),
+                LifeEvent::ScriptSpawn(vec![42]),
+                LifeEvent::Teleport(tp),
+            ]
+        );
+    }
+
+    #[test]
+    fn life_order_disconnect_drops_this_polls_changes_and_preserves_legacy_drains() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let died = PlayerDied {
+            player_id: PlayerId(1),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [1., 2., 3.],
+        };
+        let (_, changes) = client.collect_life_events(|c| {
+            c.handle_reliable(ReliableMsg::PlayerDied(died.clone()), now, 101, &mut events);
+            c.reset_disconnected(None);
+        });
+        assert!(changes.is_empty());
+        client.handle_reliable(ReliableMsg::PlayerDied(died.clone()), now, 102, &mut events);
+        assert_eq!(
+            client.drain_world_events(),
+            [WorldSyncEvent::PlayerDied(died)]
+        );
+    }
+
+    #[test]
+    fn life_order_split_polls_preserve_both_directions_and_local_script_target() {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let died = PlayerDied {
+            player_id: PlayerId(1),
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [1., 2., 3.],
+        };
+        let revive = ServerRespawn {
+            player_id: PlayerId(1),
+            pos: [8., 9., 30.],
+            heading: 1.,
+            health: 85.,
+            ped_model: 0,
+        };
+        let moved = ForceTeleport {
+            pos: [15., 22., 30.],
+            heading: 2.,
+            reason: "correction".into(),
+        };
+        let messages = [
+            ReliableMsg::ForceTeleport(moved.clone()),
+            ReliableMsg::ServerRespawn(revive.clone()),
+            ReliableMsg::PlayerDied(died.clone()),
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                name: "cta:spawn:ServerRespawn".into(),
+                target: EventTarget::Player(PlayerId(2)),
+                payload: vec![42],
+            },
+            ReliableMsg::ServerRespawn(revive.clone()),
+            ReliableMsg::ForceTeleport(moved.clone()),
+        ];
+        let expected = [
+            LifeEvent::Teleport(moved.clone()),
+            LifeEvent::Respawn(revive.clone()),
+            LifeEvent::Death(died),
+            LifeEvent::Respawn(revive),
+            LifeEvent::Teleport(moved),
+        ];
+        for split in 0..=messages.len() {
+            let mut client = connected_client_with_peers(&[2]);
+            let mut sender = ReliableChannel::new();
+            let mut changes = Vec::new();
+            for batch in [&messages[..split], &messages[split..]] {
+                let (_, part) = client.collect_life_events(|c| {
+                    for message in batch {
+                        let packet = sender.queue_reliable(message.clone(), now);
+                        c.handle_packet(packet, now, 101, &mut events);
+                    }
+                });
+                changes.extend(part);
+            }
+            assert_eq!(changes, expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn life_order_gap_recovery_keeps_a_newer_move_after_the_revive() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut sender = ReliableChannel::new();
+        let revive = ServerRespawn {
+            player_id: PlayerId(1),
+            pos: [1., 2., 30.],
+            heading: 1.,
+            health: 85.,
+            ped_model: 0,
+        };
+        let station = ForceTeleport {
+            pos: [8., 9., 31.],
+            heading: 2.,
+            reason: "script".into(),
+        };
+        let first = sender.queue_reliable(ReliableMsg::ServerRespawn(revive.clone()), now);
+        let next = sender.queue_reliable(ReliableMsg::ForceTeleport(station.clone()), now);
+        let mut events = Vec::new();
+        let (_, changes) = client.collect_life_events(|c| {
+            c.handle_packet(next.clone(), now, 101, &mut events);
+            c.handle_packet(first, now, 102, &mut events);
+            c.handle_packet(next, now, 103, &mut events);
+        });
+        assert_eq!(
+            changes,
+            [LifeEvent::Respawn(revive), LifeEvent::Teleport(station)]
+        );
+        assert!(client.drain_force_teleports().is_empty());
+        assert!(client.drain_world_events().is_empty());
+        assert!(
+            matches!(events.as_slice(), [ClientEvent::NetEvent { name, .. }] if name == "cta:teleported")
+        );
     }
 
     fn chat_packet(seq: u32, message: &str) -> Packet {

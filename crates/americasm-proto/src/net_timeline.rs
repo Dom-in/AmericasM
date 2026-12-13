@@ -178,6 +178,11 @@ pub fn resample_player_state(state: &PlayerState, age_ms: u64) -> PlayerState {
             out.veh_pos[i] = finite_or(state.veh_pos[i] + state.vel[i] * dt, state.veh_pos[i]);
         }
     }
+    // Once projection stops, advertising the previous stride lets observers
+    // extrapolate a second time past the last pose and then rubber-band back.
+    if age_ms >= MAX_RELAY_EXTRAPOLATION_MS {
+        out.vel = [0.0; 3];
+    }
     out
 }
 
@@ -195,6 +200,12 @@ pub fn resample_vehicle_state(state: &VehicleState, age_ms: u64) -> VehicleState
     }
     if vel_is_moving_ang(state.ang_vel) {
         out.rot_quat = integrate_angular_velocity(state.rot_quat, state.ang_vel, dt);
+    }
+    // A capped relay pose is a hold for the entire vehicle, including its
+    // seated players. Don't let a second round of prediction keep driving it.
+    if age_ms >= MAX_RELAY_EXTRAPOLATION_MS {
+        out.vel = [0.0; 3];
+        out.ang_vel = [0.0; 3];
     }
     out
 }

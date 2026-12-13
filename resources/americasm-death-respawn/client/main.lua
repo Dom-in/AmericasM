@@ -23,19 +23,20 @@ local function registerHospitalBlips()
 end
 
 RegisterCommand("emsrevive", function(_src, args)
-    local targetId = tonumber(args and args[1])
-    if not targetId or targetId <= 0 then
+    local raw = args and args[1]
+    local targetId = raw and raw:match("^%d+$") and tonumber(raw)
+    if not targetId or targetId < 1 or targetId > 65535 then
         notifyMed("Usage: /emsrevive <player_id>", "warn")
         return
     end
     if type(lib) == "table" and type(lib.progressBar) == "function" then
         lib.progressBar({
             duration = 3500,
-            label = "Administering CPR to #" .. tostring(math.floor(targetId)) .. "...",
+            label = "Administering CPR to #" .. tostring(targetId) .. "...",
             canCancel = true,
             onComplete = function(completed)
                 if completed then
-                    TriggerServerEvent("cta:chat:say", "/revive " .. tostring(math.floor(targetId)))
+                    TriggerServerEvent("cta:death:requestRevive", targetId)
                 end
             end,
         })
@@ -92,6 +93,16 @@ OnTick(function(_dtMs)
     refreshDownedCountdown()
 end)
 
+local function clearDistress(pid)
+    local blip = distressBlips[pid]
+    if blip then
+        blip:remove()
+        distressBlips[pid] = nil
+    end
+end
+
+RegisterNetEvent("cta:death:clearDistress", clearDistress)
+
 RegisterNetEvent("cta:death:emsDistress", function(info)
     if type(info) ~= "table" or not info.patientId then
         return
@@ -101,9 +112,7 @@ RegisterNetEvent("cta:death:emsDistress", function(info)
         return
     end
     if type(lib) == "table" and type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-        if distressBlips[pid] ~= nil then
-            pcall(function() distressBlips[pid]:remove() end)
-        end
+        clearDistress(pid)
         distressBlips[pid] = lib.blips.add({
             x = info.x,
             y = info.y,

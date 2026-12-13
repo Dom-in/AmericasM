@@ -614,6 +614,14 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         other => panic!("unexpected vehicle map: {other:?}"),
     };
 
+    // Mirror the host accepting /veh in this in-memory fixture.
+    rt.track_spawned_vehicle(
+        "americasm-vehicles",
+        americasm_proto::NetEntityId(u32::try_from(net_id).unwrap()),
+        [-5361.0, 3485.8, 67.15],
+        0,
+    );
+
     // Lock vehicle -> non-owner cannot enter seat 1
     assert!(
         rt.dispatch_command(p1, "vlock", &[], "/vlock", &host)
@@ -3191,9 +3199,20 @@ fn dos01_broadcasting_net_events_are_throttled_per_player() {
         "another player keeps its own budget"
     );
 
+    // Vehicle spawns require an in-world owner and notify only players in that world.
+    let players = BTreeMap::from([
+        (PlayerId(1), [-5361.0, 3481.0, 66.8]),
+        (PlayerId(2), [-5363.0, 3481.0, 66.8]),
+    ]);
+    host.set_player_snapshot(players.clone());
+    rt.sync_host_cache(players.into_iter().collect(), std::iter::empty());
     rt.dispatch_command(PlayerId(1), "veh", &["sultan".to_owned()], "/veh sultan", &host)
         .unwrap();
-    let _ = host.drain_outbound_events();
+    assert_eq!(
+        count_client_events(&host.drain_outbound_events(), "cta:vehicles:spawned"),
+        1,
+        "the owner needs a live vehicle before the lock burst"
+    );
     for _ in 0..20 {
         fire(&mut rt, PlayerId(1), "cta:vehicles:toggleLock", vec![]);
     }

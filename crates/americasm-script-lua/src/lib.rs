@@ -284,6 +284,15 @@ pub trait ScreenEffectHost: Send + Sync {
     fn set_death_look_wanted(&self, wanted: bool);
 }
 
+/// A resource may inspect only its own accepted spawns. Motion ownership
+/// can migrate independently and never implies seat occupancy.
+struct ScriptVehicle {
+    resource: Arc<str>,
+    bucket: u32,
+    pos: [f32; 3],
+    seats: Vec<(i8, PlayerId)>,
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -296,6 +305,8 @@ struct BridgeState {
     player_buckets: HashMap<PlayerId, u32>,
     /// Current owner of each server-tracked entity (net ID -> player), for `NetworkGetEntityOwner`.
     entity_owners: HashMap<u32, PlayerId>,
+    spawned_vehicles: HashMap<NetEntityId, ScriptVehicle>,
+    seat_revisions: HashMap<Arc<str>, u64>,
     local_player: Option<LocalPlayerSnapshot>,
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
@@ -364,6 +375,8 @@ impl Default for BridgeState {
             player_in_vehicle: HashSet::new(),
             player_buckets: HashMap::new(),
             entity_owners: HashMap::new(),
+            spawned_vehicles: HashMap::new(),
+            seat_revisions: HashMap::new(),
             local_player: None,
             shop_zones: Arc::from([]),
             shop_zones_version: None,
@@ -1381,6 +1394,71 @@ impl LuaScriptRuntime {
         br.bag_cache.retain(|_, map| !map.is_empty());
     }
 
+    /// Replaces the entire Lua State Bag cache (both replicated and server-private entries) from
+    /// an authoritative full snapshot, pruning deleted keys and departed player targets while
+    /// preserving local-player `__cta_lp_*` global keys.
+    pub fn replace_host_cache_full(
+        &self,
+        players: HashMap<PlayerId, [f32; 3]>,
+        bags: impl IntoIterator<Item = (BagTarget, String, BagValue, bool)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        br.player_count = players.len();
+        br.player_positions = players;
+        let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
+            BTreeMap::new();
+        if let Some(global_map) = br.bag_cache.get(&BagTarget::Global) {
+            for (k, v) in global_map {
+                if k.starts_with("__cta_lp_") {
+                    next_cache
+                        .entry(BagTarget::Global)
+                        .or_default()
+                        .insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut changed_entries = Vec::new();
+        for (t, k, v, rep) in bags {
+            if !matches!(v, BagValue::Null) {
+                let changed = br
+                    .bag_cache
+                    .get(&t)
+                    .and_then(|m| m.get(&k))
+                    .is_none_or(|(old_v, _)| old_v != &v);
+                if changed {
+                    changed_entries.push((t, k.clone(), v.clone(), rep));
+                }
+                next_cache.entry(t).or_default().insert(k, (v, rep));
+            }
+        }
+        let mut removed_entries = Vec::new();
+        for (&target, old_map) in &br.bag_cache {
+            for (old_k, (_, old_rep)) in old_map {
+                if old_k.starts_with("__cta_lp_") {
+                    continue;
+                }
+                if !next_cache
+                    .get(&target)
+                    .is_some_and(|m| m.contains_key(old_k))
+                {
+                    removed_entries.push((target, old_k.clone(), *old_rep));
+                }
+            }
+        }
+        br.bag_cache = next_cache;
+        for (t, k, v, rep) in changed_entries {
+            br.record_bag_change(t, &k, v, rep);
+        }
+        for (t, k, rep) in removed_entries {
+            br.record_bag_change(t, &k, BagValue::Null, rep);
+        }
+    }
+
+    /// Number of distinct [`BagTarget`] entries currently held in `BridgeState::bag_cache`.
+    pub fn bag_cache_target_count(&self) -> usize {
+        self.bridge.lock_recover().bag_cache.len()
+    }
+
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
         self.bridge.lock().expect("bridge lock").player_healths = healths;
@@ -1388,7 +1466,65 @@ impl LuaScriptRuntime {
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
     pub fn sync_routing_buckets(&self, buckets: HashMap<PlayerId, u32>) {
-        self.bridge.lock_recover().player_buckets = buckets;
+        let mut br = self.bridge.lock_recover();
+        // A player can change worlds before the car or its seat list updates.
+        if !br.spawned_vehicles.is_empty() && br.player_buckets != buckets {
+            for revision in br.seat_revisions.values_mut() {
+                *revision = revision.wrapping_add(1);
+            }
+        }
+        br.player_buckets = buckets;
+    }
+
+    /// Register only after the authority accepts a script spawn at its requested ID.
+    pub fn track_spawned_vehicle(
+        &self,
+        resource: &str,
+        id: NetEntityId,
+        pos: [f32; 3],
+        bucket: u32,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        let resource = Arc::<str>::from(resource);
+        let revision = br.seat_revisions.entry(Arc::clone(&resource)).or_default();
+        *revision = revision.wrapping_add(1);
+        br.spawned_vehicles.insert(
+            id,
+            ScriptVehicle {
+                resource,
+                bucket,
+                pos,
+                seats: Vec::new(),
+            },
+        );
+    }
+
+    /// Borrow live cars during snapshot refresh. Unchanged seat lists allocate nothing.
+    pub fn sync_spawned_vehicles<'a>(
+        &self,
+        mut lookup: impl FnMut(NetEntityId) -> Option<(&'a americasm_proto::VehicleState, u32)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        let BridgeState {
+            spawned_vehicles,
+            seat_revisions,
+            ..
+        } = &mut *br;
+        spawned_vehicles.retain(|&id, cached| {
+            let current = lookup(id);
+            if let Some((car, bucket)) = current {
+                cached.pos = car.pos;
+                if cached.bucket == bucket && cached.seats == car.seat_occupants {
+                    return true;
+                }
+                cached.bucket = bucket;
+                cached.seats.clone_from(&car.seat_occupants);
+            }
+            if let Some(revision) = seat_revisions.get_mut(&cached.resource) {
+                *revision = revision.wrapping_add(1);
+            }
+            current.is_some()
+        });
     }
 
     /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
@@ -2492,6 +2628,32 @@ impl LuaScriptRuntime {
                         tbl.set(idx + 1, id.to_string())?;
                     }
                     Ok(tbl)
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerCharacterName",
+                lua.create_function(move |_, raw: u16| {
+                    let appearance = {
+                        let br = bridge.lock_recover();
+                        match br.get_bag(BagTarget::Player(PlayerId(raw)), "character:appearance") {
+                            Some(BagValue::Str(json)) => json.clone(),
+                            _ => return Ok(None),
+                        }
+                    };
+                    let Ok(ScriptValue::Map(fields)) = ScriptValue::from_json(&appearance) else {
+                        return Ok(None);
+                    };
+                    let part = |key: &str| match fields.get(key) {
+                        Some(ScriptValue::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    Ok(americasm_proto::sync::character_display_name(
+                        part("first"),
+                        part("last"),
+                    ))
                 })?,
             )?;
         }
@@ -3840,6 +4002,48 @@ impl LuaScriptRuntime {
                                 .push((Arc::clone(&res), trimmed.to_owned()));
                         }
                         Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetSpawnedVehicleState",
+                    lua.create_function(move |lua, id: u32| {
+                        let br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        let Some(car) = br.spawned_vehicles.get(&NetEntityId(id)) else {
+                            return Ok(None);
+                        };
+                        if car.resource != res {
+                            return Ok(None);
+                        }
+                        let state = lua.create_table_with_capacity(0, 3)?;
+                        let pos = lua.create_table_with_capacity(0, 3)?;
+                        pos.set("x", car.pos[0])?;
+                        pos.set("y", car.pos[1])?;
+                        pos.set("z", car.pos[2])?;
+                        state.set("pos", pos)?;
+                        state.set("bucket", car.bucket)?;
+                        let seats = lua.create_table_with_capacity(0, car.seats.len())?;
+                        for &(seat, pid) in &car.seats {
+                            seats.set(seat, pid.raw())?;
+                        }
+                        state.set("seats", seats)?;
+                        Ok(Some(state))
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetVehicleSeatRevision",
+                    lua.create_function(move |_, ()| {
+                        let br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        Ok(br.seat_revisions.get(&res).copied().unwrap_or_default())
                     })?,
                 )?;
             }
@@ -7486,5 +7690,65 @@ mod watchdog_strike_tests {
         assert!(rt.bridge.is_poisoned());
         rt.set_db_bridge(None);
         rt.set_kvp_bridge(None);
+    }
+
+    #[test]
+    fn replace_host_cache_full_prunes_departed_targets_and_preserves_flags_and_lp() {
+        let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        {
+            let mut br = rt.bridge.lock_recover();
+            br.bag_cache.entry(BagTarget::Global).or_default().insert(
+                "__cta_lp_health".to_owned(),
+                (BagValue::Int(100), false),
+            );
+        }
+        for cycle in 1..=1_200u16 {
+            let pid = PlayerId(cycle);
+            rt.replace_host_cache_full(
+                HashMap::from([(pid, [0.0, 0.0, 30.0])]),
+                vec![
+                    (
+                        BagTarget::Global,
+                        "srv:secret".to_owned(),
+                        BagValue::Str("keep".to_owned()),
+                        false,
+                    ),
+                    (
+                        BagTarget::Player(pid),
+                        "economy:balance".to_owned(),
+                        BagValue::Int(250),
+                        true,
+                    ),
+                    (
+                        BagTarget::Player(pid),
+                        "srv:priv".to_owned(),
+                        BagValue::Bool(true),
+                        false,
+                    ),
+                ],
+            );
+            assert_eq!(rt.bag_cache_target_count(), 2);
+            // Departed player absent from next full snapshot must be completely pruned.
+            rt.replace_host_cache_full(
+                HashMap::new(),
+                vec![(
+                    BagTarget::Global,
+                    "srv:secret".to_owned(),
+                    BagValue::Str("keep".to_owned()),
+                    false,
+                )],
+            );
+            assert_eq!(rt.bag_cache_target_count(), 1);
+        }
+        let br = rt.bridge.lock_recover();
+        let global = br.bag_cache.get(&BagTarget::Global).unwrap();
+        assert_eq!(
+            global.get("__cta_lp_health"),
+            Some(&(BagValue::Int(100), false))
+        );
+        assert_eq!(
+            global.get("srv:secret"),
+            Some(&(BagValue::Str("keep".to_owned()), false))
+        );
     }
 }

@@ -22,7 +22,7 @@ server = [
     { name = "getPlayerVehicle", params = ["playerId: integer"], returns = "table?", description = "Returns the player's currently spawned personal vehicle record." },
     { name = "isVehicleLocked", params = ["netId: integer"], returns = "boolean", description = "Returns true if the specified vehicle is currently locked." },
     { name = "getActiveVehicleCount", params = [], returns = "integer", description = "Returns total active personal vehicles tracked by this resource." },
-    { name = "enterSeat", params = ["playerId: integer", "netId: integer", "seatIdx: integer"], returns = "table", description = "Authoritatively assigns a nearby player into a vehicle seat enforcing lock & capacity." },
+    { name = "enterSeat", params = ["playerId: integer", "netId: integer", "seatIdx: integer"], returns = "table", description = "Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game." },
 ]
 client = [
     { name = "getKnownVehicleCount", params = [], returns = "integer", description = "Returns number of tracked vehicles known to the client." },

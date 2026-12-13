@@ -13,8 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod state_send;
+
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
 use americasm_nui::NuiBackendMode;
+use americasm_proto::client::LifeEvent;
 use americasm_proto::combat_sync::{EVENT_REMOTE_SHOT, EVENT_VITALS, RemoteShot, Vitals};
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
@@ -52,9 +55,8 @@ use crate::stability_hooks::StabilityHooks;
 use crate::story_purge::StoryPurgeHooks;
 use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
-    PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
-    PED_VEHICLE_PTR_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
-    compute_local_player_flags, engine_create_coord_blip, engine_detect_local_vehicle_seat,
+    PED_PHYSICS_VEL_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
+    compute_local_player_flags, detect_seat_with_driver, engine_create_coord_blip,
     engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs,
     engine_read_ped_health, engine_read_ped_weapon_hash, engine_remove_native_blip,
     engine_set_ped_downed, engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash,
@@ -83,25 +85,17 @@ const DOWNED_WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Full health on the server's scale (`lag_comp::DEFAULT_MAX_HEALTH`).
 const SERVER_FULL_HEALTH: f32 = 100.0;
 
-/// The local player sits in a seat another player holds (see
-/// [`crate::world_sync::local_seat_yield_target`]).
-#[derive(Clone, Copy, Debug)]
-struct LocalSeatYield {
-    veh: usize,
-    seat: i8,
-    /// Free seats tried so far.
-    attempt: u8,
-    next_at: Instant,
-    /// No free seat was left and the player was taken out of the car.
-    gave_up: bool,
+#[derive(Debug, PartialEq, Eq)]
+enum LocalVehicleReport {
+    Drive {
+        veh_net_id: NetEntityId,
+        cur_ptr: usize,
+    },
+    Park,
+    Skip,
 }
-/// How long a seat conflict lasts before the local player moves: another player's state can lag
-/// their exit by a packet or two.
-const SEAT_YIELD_AFTER: Duration = Duration::from_millis(300);
-/// Wait between two moves while the engine refuses one.
-const SEAT_YIELD_RETRY: Duration = Duration::from_millis(500);
-/// Free seats tried before the local player is taken out of the car instead.
-const SEAT_YIELD_MAX_ATTEMPTS: u8 = 4;
+
+use crate::world_sync::vehicle_seats::LocalSeatYield;
 
 /// host engine world sector scale (`32.0f` per sector).
 const WORLD_SECTOR_SCALE: f32 = 32.0;
@@ -175,9 +169,6 @@ static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
 const PROTAGONIST_JASON_HASH: u64 = 0xfbf1_dae4_1545_b75d;
 #[allow(dead_code)]
 const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
-const PED_COMP_VEH_ALT_SLOT: usize = 0x46;
-const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
-const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
 
 /// Lock-free counter bumped by the optional AOB-resolved `weapon_fire_event_site` hook.
 static PENDING_LOCAL_SHOTS: AtomicU32 = AtomicU32::new(0);
@@ -1287,13 +1278,15 @@ const ASSET_PORT_BAG_WAIT: Duration = Duration::from_millis(1500);
 /// How often the resource monitor's per-resource metrics are re-collected on the game thread.
 const RESMON_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
-/// How long a connected session waits for the first game script tick before giving up.
-///
-/// On a host without a tick callback (plain larp) the script tick only starts once the title
-/// runs its scripts, after the account picker and the boot screens. An auto-join connects at
-/// attach, so this has to cover a whole cold boot: on an RTX laptop at ~14 fps while loading the
-/// first tick came 105 s after the connect (2026-12-13), so 45 s threw the player out mid-load.
-const NO_GAME_TICK_GIVE_UP: Duration = Duration::from_secs(240);
+/// Cold boots can take over 105 s before the first script tick. Retain the
+/// full startup budget for a registered source while bounding a missing hook.
+fn first_tick_timeout(has_source: bool) -> Duration {
+    if has_source {
+        Duration::from_secs(240)
+    } else {
+        Duration::from_secs(45)
+    }
+}
 
 /// How long the game may go without a script tick before the network poll thread steps in.
 const SCRIPT_TICK_STALL: Duration = Duration::from_millis(80);
@@ -1547,6 +1540,8 @@ pub struct AsiRuntime {
     resources: ClientResourceManager,
     pending_despawn_all: bool,
     pending_respawn: Option<ServerRespawn>,
+    // The respawn still owns placement and seat release even if this life has already ended.
+    downed_after_respawn: bool,
     pending_force_teleport: Option<ForceTeleport>,
     pending_local_health: Option<(f32, bool)>,
     /// Until when a ped from a model swap gets its health back when it reads dead
@@ -1619,8 +1614,8 @@ pub struct AsiRuntime {
     last_seat_log: Option<(usize, i8)>,
     /// The local player sits in a seat another player holds.
     seat_yield: Option<LocalSeatYield>,
-    /// Where the local ped last moved by more than a couple of centimetres, and when.
-    foot_anchor: Option<([f32; 3], Instant)>,
+    /// Recent on-foot motion, discarded when the player or world changes.
+    foot_anchor: Option<crate::world_sync::FootAnchor>,
     /// Whether the current blocked-walk stretch was logged.
     foot_blocked_logged: bool,
     /// The server health last written into the engine and what the engine read back after it.
@@ -1682,7 +1677,7 @@ pub struct AsiRuntime {
     stability_hooks: Option<StabilityHooks>,
     native_invoker: Option<crate::native_invoker::NativeInvoker>,
     boot_machine: Option<SaveFreeBootMachine>,
-    last_state_send: Instant,
+    state_send: state_send::StateSendPacer,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
     last_veh_pop_sync: Instant,
@@ -1694,6 +1689,7 @@ pub struct AsiRuntime {
     last_script_tick: Option<Instant>,
     connected_at: Option<Instant>,
     last_connected_endpoint: String,
+    nui_cache_dir: Option<PathBuf>,
     last_connected_server_name: String,
     entered_world_notified: bool,
     /// When the loading screen may hand over: resources in, world loaded (see `join_gate`).
@@ -1709,7 +1705,7 @@ pub struct AsiRuntime {
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
     scratch_remote_vehs: Vec<(NetEntityId, VehicleState)>,
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
-    active_speakers: HashMap<PlayerId, Instant>,
+    active_speakers: HashMap<PlayerId, SpeakerActivity>,
     script_to_native_blips: HashMap<u32, u32>,
     /// Native blips of an ended session, removed by the next script tick.
     native_blips_to_release: Vec<u32>,
@@ -1745,7 +1741,560 @@ pub struct AsiRuntime {
 unsafe impl Send for AsiRuntime {}
 
 impl AsiRuntime {
+    fn reset_foot_motion(&mut self) {
+        self.foot_anchor = None;
+        self.foot_blocked_logged = false;
+    }
+
+    fn begin_respawn(&mut self, respawn: &ServerRespawn) -> bool {
+        let was_downed = self.local_downed;
+        self.local_downed = std::mem::take(&mut self.downed_after_respawn);
+        if self.local_downed {
+            self.reset_downed_timers();
+            self.engine_death_revives = 0;
+            self.local_health = 0.;
+            self.local_health_server = 0.;
+            self.pending_local_health = Some((0., true));
+            return was_downed;
+        }
+        self.local_health = if respawn.health.is_finite() {
+            respawn.health.clamp(1.0, 200.0)
+        } else {
+            100.0
+        };
+        // A model swap can finish after this tick's health sample and before the next.
+        self.local_health_server = self.local_health.min(SERVER_FULL_HEALTH);
+        was_downed
+    }
+
+    fn queue_respawn(&mut self, respawn: ServerRespawn) {
+        self.pending_respawn = Some(respawn);
+        self.pending_force_teleport = None;
+        self.downed_after_respawn = false;
+        self.pending_local_health = None;
+        self.env_death_at = None;
+        self.death_loop_fix = None;
+        self.last_respawn_exec = None;
+    }
+
+    fn queue_death(&mut self) {
+        self.downed_after_respawn = self.pending_respawn.is_some();
+        self.local_downed = true;
+        self.local_health = 0.;
+        self.pending_local_health = Some((0., true));
+        self.last_respawn_exec = None;
+        self.death_loop_fix = None;
+    }
+
+    fn queue_life_event(&mut self, local_pid: Option<PlayerId>, event: LifeEvent) {
+        match event {
+            LifeEvent::Teleport(tp) => {
+                if is_valid_world_pos(tp.pos) {
+                    crate::diag_log::log(
+                        "force_teleport_queued",
+                        &format!(
+                            "pos=[{:.1},{:.1},{:.1}] reason={}",
+                            tp.pos[0], tp.pos[1], tp.pos[2], tp.reason
+                        ),
+                    );
+                    if let Some(spawn) = &mut self.pending_respawn {
+                        // Keep the revive and on-foot unseat, but place the ped only once.
+                        spawn.pos = tp.pos;
+                        spawn.heading = tp.heading;
+                    } else {
+                        // A later poll can move us while the just-revived body is being
+                        // recreated. Preserve the recovery deadline but never replay the old spot.
+                        for (_, pos, heading) in self
+                            .last_respawn_exec
+                            .iter_mut()
+                            .chain(self.death_loop_fix.iter_mut())
+                        {
+                            *pos = tp.pos;
+                            *heading = tp.heading;
+                        }
+                        self.pending_force_teleport = Some(tp);
+                    }
+                }
+            }
+            LifeEvent::Damage(ack) => {
+                if Some(ack.shooter_id) == local_pid || Some(ack.victim_id) == local_pid {
+                    crate::diag_log::log(
+                        "damage_ack",
+                        &format!(
+                            "role={} seq={} shooter={} victim={} accepted={} damage={:.1} remaining={:.1} lethal={}",
+                            if Some(ack.victim_id) == local_pid {
+                                "victim"
+                            } else {
+                                "shooter"
+                            },
+                            ack.shot_seq,
+                            ack.shooter_id.raw(),
+                            ack.victim_id.raw(),
+                            ack.accepted,
+                            ack.damage,
+                            ack.remaining_health,
+                            ack.lethal
+                        ),
+                    );
+                }
+                if ack.accepted && Some(ack.shooter_id) == local_pid {
+                    crate::overlay_d3d12::notify_hitmarker(ack.lethal);
+                }
+                if ack.accepted && Some(ack.victim_id) == local_pid {
+                    let hp = if ack.remaining_health.is_finite() {
+                        ack.remaining_health.clamp(0.0, 200.0)
+                    } else {
+                        self.local_health
+                    };
+                    if ack.lethal {
+                        self.queue_death();
+                    } else if let Some(spawn) = &mut self.pending_respawn {
+                        if !self.downed_after_respawn && ack.remaining_health.is_finite() {
+                            spawn.health = hp;
+                        }
+                    } else {
+                        self.local_health = hp;
+                        self.pending_local_health = Some((hp, self.local_downed));
+                    }
+                }
+            }
+            LifeEvent::Death(died) => {
+                self.world_sync.interrupt_emote(died.player_id);
+                if Some(died.player_id) == local_pid {
+                    self.queue_death();
+                    crate::diag_log::log(
+                        "local_player_downed",
+                        &format!(
+                            "killer={} weapon=0x{:08x}",
+                            died.killer_id.map_or(0, PlayerId::raw),
+                            died.weapon_hash
+                        ),
+                    );
+                }
+            }
+            LifeEvent::Respawn(respawn) => {
+                self.world_sync.interrupt_emote(respawn.player_id);
+                // The server sends a respawn to everyone in the player's bucket: only ours moves
+                // us. Taking every one teleported all players to the harbor when one respawned.
+                if !server_respawn_is_ours(local_pid, &respawn) {
+                    return;
+                }
+                if is_valid_world_pos(respawn.pos) {
+                    crate::diag_log::log(
+                        "server_respawn_queued",
+                        &format!(
+                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2} hp={:.1}",
+                            respawn.pos[0],
+                            respawn.pos[1],
+                            respawn.pos[2],
+                            respawn.heading,
+                            respawn.health
+                        ),
+                    );
+                    self.queue_respawn(respawn);
+                }
+            }
+            LifeEvent::ScriptSpawn(payload) => {
+                if let Some(respawn) = parse_lua_server_respawn(&payload) {
+                    crate::diag_log::log(
+                        "server_respawn_queued",
+                        &format!(
+                            "source=lua pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
+                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
+                        ),
+                    );
+                    if lua_server_respawn_is_join(&payload) {
+                        self.server_join_spawn = Some((respawn.pos, respawn.heading));
+                    }
+                    self.queue_respawn(respawn);
+                }
+            }
+        }
+    }
+
+    /// Older servers send SetPlayerCoords and RevivePlayer together. The
+    /// respawn must unseat this player before moving them. Executing the
+    /// duplicate script teleport first would also teleport the driver's car.
+    fn prepare_downed_update(&mut self) -> bool {
+        if !self.local_downed {
+            return false;
+        }
+        let Some(spawn) = &self.pending_respawn else {
+            return true;
+        };
+        if self
+            .pending_force_teleport
+            .as_ref()
+            .is_some_and(|tp| tp.reason == "script" && tp.pos == spawn.pos)
+        {
+            self.pending_force_teleport = None;
+        }
+        if matches!(self.pending_local_health, Some((_, true))) {
+            self.pending_local_health = None;
+        }
+        // Keep local_downed set so the respawn path knows to unseat us.
+        false
+    }
+
+    fn should_revive_settled_body(&mut self, now: Instant, dead_now: bool) -> bool {
+        if dead_now && self.engine_alive_since.take().is_some() {
+            // The game briefly brought us back. Wait out this new death too.
+            self.engine_dead_since = Some(now);
+        }
+        dead_now
+            && self.engine_death_revives < ENGINE_DEATH_MAX_REVIVES
+            && self
+                .engine_dead_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= ENGINE_DEATH_SETTLE)
+    }
+
+    fn record_ped_landing(&mut self, pos: [f32; 3], heading: f32, now: Instant) {
+        // The next downed tick must hold the new spot after a successful on-foot move.
+        // Never start a freeze for a body that is still in ragdoll.
+        if self.local_downed && self.downed_anchor.is_some() {
+            self.downed_anchor = Some((pos, heading));
+        }
+        self.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+    }
+
+    fn downed_drift_correction(&self, pos: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let (anchor, heading) = self.downed_anchor?;
+        let dx = pos[0] - anchor[0];
+        let dy = pos[1] - anchor[1];
+        (dx * dx + dy * dy > 0.04).then_some((anchor, heading))
+    }
+
+    fn needs_downed_ragdoll(&self, now: Instant) -> bool {
+        self.downed_anchor.is_none()
+            && self
+                .downed_ragdoll_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_RAGDOLL_RENEW)
+    }
+
+    fn reset_downed_timers(&mut self) {
+        self.local_engine_dead = false;
+        self.engine_dead_since = None;
+        self.engine_alive_since = None;
+        self.downed_walk_since = None;
+        self.downed_watch_at = None;
+    }
+
+    /// The new ped can occupy the same address. No freeze, ragdoll, engine
+    /// death or health reading on the previous body applies to this one.
+    fn on_local_ped_recreated(&mut self) {
+        let local_pid = self.transport.local_player_id();
+        self.on_local_ped_recreated_for(local_pid);
+    }
+
+    fn on_local_ped_recreated_for(&mut self, local_pid: Option<PlayerId>) {
+        self.reset_foot_motion();
+        self.reset_local_seat();
+        self.reset_body_inventory();
+        if let Some(pid) = local_pid {
+            self.world_sync.clear_ped_emotes(pid);
+        }
+        self.band_guard_ped = 0;
+        self.health_max_ped = 0;
+        self.dead_threshold_at = None;
+        self.health_ref = None;
+        self.downed_anchor = None;
+        self.downed_frozen_ped = 0;
+        self.downed_ragdoll_at = None;
+        if self.local_engine_dead {
+            crate::diag_log::log("local_engine_dead", "cleared: ped recreated");
+        }
+        self.reset_downed_timers();
+        // Keep the server's downed spell, including the per-spell revive cap.
+        if self.local_downed && self.pending_respawn.is_none() {
+            self.pending_local_health = Some((0.0, true));
+        }
+    }
+
+    fn model_swap_health(&self) -> f32 {
+        if self.local_downed {
+            0.0
+        } else if self.local_health_server.is_finite() && self.local_health_server >= 1.0 {
+            self.local_health_server.min(SERVER_FULL_HEALTH)
+        } else {
+            SERVER_FULL_HEALTH
+        }
+    }
+
+    fn complete_local_model_swap(&mut self, now: Instant) {
+        self.on_local_ped_recreated();
+        self.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
+        // Keep the player's health even if the new body starts alive and skips
+        // recovery. Only a reading from the new body can anchor future changes.
+        if !self.local_downed {
+            self.health_ref = Some(crate::world_sync::HealthRef::new(
+                self.model_swap_health(),
+                now,
+            ));
+        }
+    }
+
+    fn reset_local_seat(&mut self) {
+        self.local_driven_veh = None;
+        self.local_veh_motion = None;
+        self.last_seat_log = None;
+        self.seat_yield = None;
+    }
+
+    fn yielding_seat(&self, vehicle: Option<usize>, seat: i8) -> bool {
+        self.seat_yield
+            .is_some_and(|y| vehicle == Some(y.veh) && seat == y.seat)
+    }
+
+    fn world_seat(&self, vehicle: Option<usize>, seat: i8) -> crate::world_sync::LocalSeat {
+        if self.yielding_seat(vehicle, seat) {
+            crate::world_sync::LocalSeat::Yielding(seat)
+        } else {
+            crate::world_sync::LocalSeat::Held(seat)
+        }
+    }
+
+    fn correction_vehicle(
+        &self,
+        local_veh_ptr: Option<usize>,
+        state: Option<&PlayerState>,
+        synced_ptr_nid: Option<NetEntityId>,
+    ) -> Option<usize> {
+        // The last drive report may predate a seat change. Corrections run
+        // before the next report can clear the cached car or update its ID.
+        let (model, id, _, driven_ptr) = self.local_driven_veh?;
+        let state = state?;
+        let veh = local_veh_ptr?;
+        (veh != 0
+            && veh == driven_ptr
+            && state.flags & player_flags::IN_VEHICLE != 0
+            && state.seat_idx == 0
+            && state.veh_model == model
+            && (!id.is_valid() || synced_ptr_nid.is_none_or(|current| current == id))
+            && !self.yielding_seat(local_veh_ptr, state.seat_idx))
+        .then_some(veh)
+    }
+
+    // Pressing F can put us in another player's driver seat before the
+    // engine moves us to a free passenger seat. Forget the last drive
+    // report immediately, even if we get out before the next datagram.
+    fn release_driver_if_passenger(
+        &mut self,
+        state: &PlayerState,
+        local_veh_ptr: Option<usize>,
+    ) -> bool {
+        if state.flags & player_flags::IN_VEHICLE != 0
+            && (state.seat_idx > 0 || self.yielding_seat(local_veh_ptr, state.seat_idx))
+        {
+            self.local_driven_veh = None;
+            self.local_veh_motion = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn closest_driven_car(&self, state: &PlayerState, driver: PlayerId) -> Option<NetEntityId> {
+        americasm_proto::sync::nearest_owned_vehicle(
+            self.transport.vehicles().values(),
+            driver,
+            state.veh_model,
+            state.veh_pos,
+        )
+    }
+
+    fn prepare_local_frame(
+        &mut self,
+        state: &mut PlayerState,
+        local_veh_ptr: Option<usize>,
+        synced_ptr_nid: Option<NetEntityId>,
+        now: Instant,
+    ) -> Option<LocalVehicleReport> {
+        // The world step consumes a fresh engine read every frame. Only
+        // transmitting is paced. A passenger must keep their car in scope
+        // between datagrams, including a seat change or a new binding.
+        // Skipping just the vehicle report still sends a LocalState claiming
+        // the other player's seat. Keep the world tick informed while we move over.
+        // A new guard or a put-back invalidates the pose read earlier this tick.
+        // Sending it would let the server anchor its next correction to a point
+        // below the map. Leave the send slot due for the first fresh sample.
+        if self
+            .landing_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.can_report_position(state.pos, now))
+            || !self.state_send.due(now)
+            || (state.flags & player_flags::IN_VEHICLE != 0
+                && self.yielding_seat(local_veh_ptr, state.seat_idx))
+        {
+            self.release_driver_if_passenger(state, local_veh_ptr);
+            state.veh_net_id =
+                if state.flags & player_flags::IN_VEHICLE != 0 && local_veh_ptr.is_some() {
+                    synced_ptr_nid
+                        .or_else(|| {
+                            let me = self.transport.local_player_id()?;
+                            if state.seat_idx == 0 {
+                                self.closest_driven_car(state, me)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(NetEntityId::NONE)
+                } else {
+                    NetEntityId::NONE
+                };
+            return None;
+        }
+        let local_pid = self.transport.local_player_id().unwrap_or(PlayerId::NONE);
+        state.player_id = local_pid;
+        Some(self.prepare_vehicle_send(state, local_veh_ptr, synced_ptr_nid, local_pid, now))
+    }
+
+    fn prepare_vehicle_send(
+        &mut self,
+        state: &mut PlayerState,
+        local_veh_ptr: Option<usize>,
+        synced_ptr_nid: Option<NetEntityId>,
+        local_pid: PlayerId,
+        now: Instant,
+    ) -> LocalVehicleReport {
+        let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
+        if self.release_driver_if_passenger(state, local_veh_ptr) {
+            if let Some(nid) = synced_ptr_nid {
+                state.veh_net_id = nid;
+            }
+            LocalVehicleReport::Skip
+        } else if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
+            let existing_owned =
+                synced_ptr_nid.or_else(|| self.closest_driven_car(state, local_pid));
+            let cur_ptr = local_veh_ptr.unwrap_or(0);
+            let veh_net_id: NetEntityId;
+            let should_send = match &mut self.local_driven_veh {
+                Some((m, nid, last_create, ptr))
+                    if *m == state.veh_model
+                        && *ptr == cur_ptr
+                        && (!nid.is_valid() || synced_ptr_nid.is_none_or(|id| id == *nid)) =>
+                {
+                    if !nid.is_valid()
+                        && let Some(found) = existing_owned
+                    {
+                        *nid = found;
+                    }
+                    veh_net_id = *nid;
+                    if nid.is_valid() {
+                        true
+                    } else if now.saturating_duration_since(*last_create) >= Duration::from_secs(3)
+                    {
+                        *last_create = now;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    self.local_veh_motion = None;
+                    let nid = existing_owned.unwrap_or(NetEntityId::NONE);
+                    veh_net_id = nid;
+                    self.local_driven_veh = Some((state.veh_model, nid, now, cur_ptr));
+                    true
+                }
+            };
+            state.veh_net_id = veh_net_id;
+            if should_send {
+                LocalVehicleReport::Drive {
+                    veh_net_id,
+                    cur_ptr,
+                }
+            } else {
+                LocalVehicleReport::Skip
+            }
+        } else {
+            LocalVehicleReport::Park
+        }
+    }
+
+    /// Only the last pose sampled while driving belongs to this car. Its
+    /// address may already refer to another entity after the exit.
+    fn take_parked_vehicle(&mut self, local_pid: PlayerId) -> Option<VehicleState> {
+        let motion = self.local_veh_motion.take();
+        let (model, net_id, _, ptr) = self.local_driven_veh.take()?;
+        let pose = motion.filter(|m| m.ptr == ptr && ptr != 0 && net_id.is_valid())?;
+        Some(VehicleState {
+            net_id,
+            owner: local_pid,
+            model,
+            pos: pose.pos,
+            rot_quat: pose.rot_quat,
+            vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            steer_angle: 0.0,
+            flags: 0,
+            seat_occupants: Vec::new(),
+        })
+    }
+
+    fn apply_inventory_removal(&mut self, payload: &[u8]) {
+        use americasm_proto::game_weapons::game_item_for;
+        let Ok(args) = decode_script_args(payload) else {
+            return;
+        };
+        let Some(ScriptValue::Int(raw)) = args.first() else {
+            return;
+        };
+        let Ok(hash) = u32::try_from(*raw) else {
+            return;
+        };
+        if hash == 0 || !self.granted_weapons.remove(&hash) {
+            return;
+        }
+
+        // Two script IDs can name the same engine item. Keep the selection
+        // while another grant still covers it, including a queued draw.
+        let item = game_item_for(hash);
+        if crate::world_sync::weapon_allowed(item, &self.granted_weapons) {
+            return;
+        }
+        let removed = |id| game_item_for(id) == item;
+        self.owned_weapons.retain(|entry| !removed(entry.hash));
+        self.owned_weapons_read_at = None;
+        if self
+            .local_weapon_check
+            .is_some_and(|(id, _, _)| removed(id))
+        {
+            self.local_weapon_check = None;
+        }
+        if self.pending_local_weapon.is_some_and(removed) {
+            self.pending_local_weapon = None;
+        }
+        if removed(self.held_weapon) {
+            self.held_weapon = 0;
+            self.pending_local_weapon.get_or_insert(0);
+        }
+    }
+
+    // Inventory reads and delayed equip retries refer to one engine body.
+    // The server's grants and event sequence live for the whole connection.
+    fn reset_body_inventory(&mut self) {
+        self.local_weapon_check = None;
+        self.local_item_try = None;
+        self.owned_weapons.clear();
+        self.held_weapon = 0;
+        self.unowned_holstered = 0;
+        self.owned_weapons_read_at = None;
+        crate::world_sync::set_local_gadget(0);
+    }
+
     fn clear_session_intents(&mut self) {
+        self.local_health_server = SERVER_FULL_HEALTH;
+        self.downed_after_respawn = false;
+        self.reset_local_seat();
+        self.reset_body_inventory();
+        self.pending_local_weapon = None;
+        self.local_weapon_ammo = LOCAL_WEAPON_DEFAULT_AMMO;
+        self.granted_weapons.clear();
+        self.hook_fired_weapons.clear();
+        self.local_shot_seq = 0;
+        self.last_local_shot_at = None;
+        self.prev_fire_key_down = false;
+        PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         self.pending_console_commands.clear();
         self.server_join_spawn = None;
         self.last_respawn_exec = None;
@@ -1758,11 +2307,13 @@ impl AsiRuntime {
     /// teardown itself (remote avatars, cars, blips, environment) runs on the next in-play
     /// script tick through `pending_despawn_all`. Callable from any thread: no engine calls.
     fn end_session_state(&mut self) {
+        self.reset_foot_motion();
         self.voice = None;
         // The next server sets its own channel; never carry a radio channel across sessions.
         self.voice_range = VoiceRange::Normal;
         self.voice_radio_freq = 0;
         self.resources.unload_all();
+        self.nui_cache_dir = None;
         release_native_blips_on_game_thread(self);
         self.active_speakers.clear();
         self.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
@@ -1777,14 +2328,14 @@ impl AsiRuntime {
         self.pending_force_teleport = None;
         self.pending_local_health = None;
         self.health_ref = None;
-        self.pending_local_weapon = None;
         self.pending_open_creator = false;
         self.creator_auto_swapped = false;
-        self.local_driven_veh = None;
         self.local_health = 100.0;
         self.local_downed = false;
-        self.prev_fire_key_down = false;
-        PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
+        self.env_death_at = None;
+        // The script tick still needs the old freeze marker to release a live ped.
+        self.reset_downed_timers();
+        self.engine_death_revives = 0;
         self.world_sync.queue_env_release();
         crate::world_sync::set_block_ambient_vehicles(false);
     }
@@ -1800,7 +2351,19 @@ impl AsiRuntime {
         } else {
             self.clear_session_intents();
         }
+        // Auto-connect and manual switches must select the same isolated
+        // profile. Resolving the host data directory probes the filesystem:
+        // do it once here, never on a movement tick.
+        self.last_connected_endpoint = normalize_server_endpoint(&self.config.server);
+        self.last_connected_server_name.clear();
+        self.nui_cache_dir = (std::env::var("AMERICASM_NUI").as_deref() != Ok("0")).then(|| {
+            let root = crate::isolation::resolve_data_dir(self.dll_dir.as_deref()).join("nui-cache");
+            americasm_nui::nui_profile_dir_for_server(&root, &self.last_connected_endpoint)
+        });
         self.transport = connected;
+        // The ASI reads the current store directly, including on reconnect.
+        self.transport.set_bag_notifications(false);
+        self.transport.set_voice_reception(self.enable_voice);
     }
 
     fn new() -> Self {
@@ -1809,6 +2372,9 @@ impl AsiRuntime {
             .ok()
             .or_else(|| std::env::var("CTA_MP_VOICE").ok());
         let enable_voice = voice_enabled_from_env(voice_env.as_deref());
+        let mut transport = ClientTransport::new();
+        transport.set_bag_notifications(false);
+        transport.set_voice_reception(enable_voice);
         Self {
             dll_dir: None,
             host_abi: None,
@@ -1824,11 +2390,12 @@ impl AsiRuntime {
             voice_range: VoiceRange::Normal,
             voice_radio_freq: 0,
             voice_open_mic: false,
-            transport: ClientTransport::new(),
+            transport,
             world_sync: StandaloneWorldSync::new(),
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
             pending_respawn: None,
+            downed_after_respawn: false,
             pending_force_teleport: None,
             pending_local_health: None,
             local_swap_health_until: None,
@@ -1909,7 +2476,7 @@ impl AsiRuntime {
             stability_hooks: None,
             native_invoker: None,
             boot_machine: None,
-            last_state_send: now,
+            state_send: state_send::StateSendPacer::new(now),
             last_voice_mix: now,
             last_blip_sweep: now,
             last_veh_pop_sync: now,
@@ -1919,6 +2486,7 @@ impl AsiRuntime {
             last_script_tick: None,
             connected_at: None,
             last_connected_endpoint: String::new(),
+            nui_cache_dir: None,
             last_connected_server_name: String::new(),
             entered_world_notified: false,
             join: crate::join_gate::JoinTracker::default(),
@@ -2787,8 +3355,6 @@ fn finish_connect(
             rt.config.server = normalized.clone();
             rt.config.nickname = nickname.to_owned();
             rt.config.ped_model = ped_model;
-            rt.last_connected_endpoint = normalized.clone();
-            rt.last_connected_server_name.clear();
             rt.character_locked = false;
             rt.install_transport(connected, "switching server");
             rt.last_error = None;
@@ -2812,13 +3378,19 @@ pub fn set_voice_enabled(enabled: bool) -> bool {
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
+    apply_voice_enabled(&mut rt, enabled);
+    true
+}
+
+fn apply_voice_enabled(rt: &mut AsiRuntime, enabled: bool) {
     rt.enable_voice = enabled;
+    rt.transport.set_voice_reception(enabled);
     if !enabled {
+        rt.active_speakers.clear();
         rt.voice = None;
     } else if rt.enabled && rt.voice_ptt && rt.transport.status() == ConnectionStatus::Connected {
         rt.ensure_voice_initialized();
     }
-    true
 }
 
 /// Sets Push-to-Talk state for 48 kHz Opus proximity/radio voice transmission.
@@ -2867,6 +3439,69 @@ fn voice_channel_from_bags(
     (range, freq)
 }
 
+fn rider_tag_position(
+    riders: &HashMap<PlayerId, [f32; 3]>,
+    pid: PlayerId,
+    fallback: [f32; 3],
+) -> [f32; 3] {
+    let pos = riders.get(&pid).copied().unwrap_or(fallback);
+    [pos[0], pos[1], pos[2] + 1.15]
+}
+
+fn fill_speaker_positions(
+    positions: &mut HashMap<PlayerId, [f32; 3]>,
+    players: &[(PlayerId, PlayerState)],
+    riders: &HashMap<PlayerId, [f32; 3]>,
+) {
+    positions.clear();
+    for &(pid, ref st) in players {
+        positions.insert(pid, riders.get(&pid).copied().unwrap_or(st.pos));
+    }
+}
+
+/// A radio frame can arrive while a nearby voice is still visible. On a
+/// retune, only that earlier proximity timestamp may survive.
+#[derive(Clone, Copy, Debug)]
+struct SpeakerActivity {
+    last: Instant,
+    proximity: Option<Instant>,
+}
+
+impl SpeakerActivity {
+    fn nearby(now: Instant) -> Self {
+        Self {
+            last: now,
+            proximity: Some(now),
+        }
+    }
+}
+
+fn note_speaker_activity(
+    active: &mut HashMap<PlayerId, SpeakerActivity>,
+    incoming: &[americasm_proto::VoiceFrame],
+    listener_radio: u32,
+    now: Instant,
+) {
+    for frame in incoming {
+        // Match audio admission. A packet from a previous channel can arrive after
+        // a retune or cross a routing bucket after the speaking face was cleared.
+        if !frame.speaker_id.is_valid() {
+            continue;
+        }
+        if frame.radio_freq == 0 {
+            active.insert(frame.speaker_id, SpeakerActivity::nearby(now));
+        } else if frame.radio_freq == listener_radio {
+            active
+                .entry(frame.speaker_id)
+                .or_insert(SpeakerActivity {
+                    last: now,
+                    proximity: None,
+                })
+                .last = now;
+        }
+    }
+}
+
 /// Follows the server-authorized voice range and radio channel (set by the voice resource on
 /// this player's bag) with the active voice encoder. Before this the HUD showed the new range or
 /// radio channel while the audio stayed on normal proximity.
@@ -2887,16 +3522,29 @@ fn sync_voice_channel_from_bags(rt: &mut AsiRuntime) {
     if range == rt.voice_range && freq == rt.voice_radio_freq {
         return;
     }
-    rt.voice_range = range;
-    rt.voice_radio_freq = freq;
-    if let Some(ref mut voice) = rt.voice {
-        voice.set_range(range);
-        voice.set_radio_freq(freq);
-    }
+    apply_voice_channel(rt, range, freq);
     crate::diag_log::log(
         "voice_channel",
         &format!("range={range:?} radio_freq={freq} (from server bags)"),
     );
+}
+
+fn apply_voice_channel(rt: &mut AsiRuntime, range: VoiceRange, radio_freq: u32) {
+    if rt.voice_radio_freq != radio_freq {
+        rt.active_speakers.retain(|_, activity| {
+            let Some(nearby) = activity.proximity else {
+                return false;
+            };
+            activity.last = nearby;
+            true
+        });
+    }
+    rt.voice_range = range;
+    rt.voice_radio_freq = radio_freq;
+    if let Some(ref mut voice) = rt.voice {
+        voice.set_range(range);
+        voice.set_radio_freq(radio_freq);
+    }
 }
 
 /// Sets proximity voice range (`Whisper` / `Normal` / `Shout`) and optional radio frequency.
@@ -2904,12 +3552,7 @@ pub fn set_voice_channel(range: VoiceRange, radio_freq: u32) -> bool {
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
-    rt.voice_range = range;
-    rt.voice_radio_freq = radio_freq;
-    if let Some(ref mut voice) = rt.voice {
-        voice.set_range(range);
-        voice.set_radio_freq(radio_freq);
-    }
+    apply_voice_channel(&mut rt, range, radio_freq);
     true
 }
 
@@ -3136,7 +3779,6 @@ pub fn detach() {
         rt.pending_force_teleport = None;
         rt.pending_local_health = None;
         rt.health_ref = None;
-        rt.pending_local_weapon = None;
         rt.pending_open_creator = false;
         rt.creator_auto_swapped = false;
         rt.creator_anchor = None;
@@ -3145,7 +3787,6 @@ pub fn detach() {
         rt.creator_frozen_ped = 0;
         rt.creator_preview_appearance = None;
         rt.creator_preview_dirty = false;
-        rt.local_driven_veh = None;
         rt.local_health = 100.0;
         rt.local_downed = false;
         rt.prev_fire_key_down = false;
@@ -3733,6 +4374,9 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     for (target, key, value, replicated) in flush.state_bag_writes {
         let _ = rt.transport.set_state_bag(target, key, value, replicated);
     }
+    if let Some(line) = flush.proximity_chat {
+        crate::overlay_d3d12::push_incoming_chat(line);
+    }
     for toast in flush.notifications {
         crate::overlay_d3d12::push_toast(toast);
     }
@@ -3894,13 +4538,8 @@ fn flush_pending_console_commands(rt: &mut AsiRuntime) {
     }
 }
 
-/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
-/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
-/// entity mutations occur here).
-pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
-    crate::boot_guard::apply_deferred_marks();
-    let poll_out = rt.transport.poll();
-    for ev in poll_out.events {
+fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
+    for ev in events {
         match ev {
             ClientEvent::Connected {
                 local_player_id,
@@ -3964,6 +4603,16 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     rt.world_sync.queue_env_state(env);
                 }
             }
+            ClientEvent::PlayerLeft { player_id, reason } => {
+                rt.world_sync.peer_left(player_id);
+                rt.active_speakers.remove(&player_id);
+                if let Some(voice) = &mut rt.voice {
+                    voice.remove_speaker(player_id, reason == "routing_bucket");
+                }
+            }
+            ClientEvent::ModelChanged { player_id, .. } => {
+                rt.world_sync.interrupt_emote(player_id);
+            }
             ClientEvent::Chat {
                 sender_name,
                 message,
@@ -4008,22 +4657,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         &payload,
                     );
                 }
-                if sender_id == PlayerId::SERVER
-                    && name == "cta:spawn:ServerRespawn"
-                    && let Some(respawn) = parse_lua_server_respawn(&payload)
-                {
-                    crate::diag_log::log(
-                        "server_respawn_queued",
-                        &format!(
-                            "source=lua pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
-                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
-                        ),
-                    );
-                    if lua_server_respawn_is_join(&payload) {
-                        rt.server_join_spawn = Some((respawn.pos, respawn.heading));
-                    }
-                    rt.pending_respawn = Some(respawn);
-                } else if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
+                if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
                     if let Ok(args) = decode_script_args(&payload)
                         && let Some(ScriptValue::Int(hash)) = args.first()
                     {
@@ -4056,7 +4690,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     }
                     continue;
                 } else if sender_id == PlayerId::SERVER && name == "combat:remove_weapon" {
-                    rt.pending_local_weapon = Some(0);
+                    rt.apply_inventory_removal(&payload);
                 } else if sender_id == PlayerId::SERVER
                     && name == "cta:vehicles:spawned"
                     && let Ok(args) = decode_script_args(&payload)
@@ -4112,6 +4746,15 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             _ => {}
         }
     }
+}
+
+/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
+/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
+/// entity mutations occur here).
+pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
+    crate::boot_guard::apply_deferred_marks();
+    let (poll_out, life_events) = rt.transport.poll_with_life_events();
+    handle_client_events(rt, poll_out.events);
     // Reflect live handshake Authenticating & Syncing Resources (X/Y) progress on loading screen.
     if rt.transport.status() == ConnectionStatus::Connecting && rt.transport.is_authenticating() {
         crate::overlay_d3d12::notify_loading_stage(LoadingStage::Authenticating);
@@ -4153,17 +4796,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         rt.last_loading_theme = None;
         crate::overlay_d3d12::notify_loading_theme(None);
     }
-    for tp in rt.transport.drain_force_teleports() {
-        if is_valid_world_pos(tp.pos) {
-            crate::diag_log::log(
-                "force_teleport_queued",
-                &format!(
-                    "pos=[{:.1},{:.1},{:.1}] reason={}",
-                    tp.pos[0], tp.pos[1], tp.pos[2], tp.reason
-                ),
-            );
-            rt.pending_force_teleport = Some(tp);
-        }
+    for event in life_events {
+        rt.queue_life_event(rt.transport.local_player_id(), event);
     }
     for ev in rt.transport.drain_world_events() {
         match ev {
@@ -4190,85 +4824,11 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     crate::overlay_d3d12::notify_character_error(res.reason);
                 }
             }
-            WorldSyncEvent::DamageAck(ack) => {
-                let local_pid = rt.transport.local_player_id();
-                if Some(ack.shooter_id) == local_pid || Some(ack.victim_id) == local_pid {
-                    crate::diag_log::log(
-                        "damage_ack",
-                        &format!(
-                            "role={} seq={} shooter={} victim={} accepted={} damage={:.1} remaining={:.1} lethal={}",
-                            if Some(ack.victim_id) == local_pid {
-                                "victim"
-                            } else {
-                                "shooter"
-                            },
-                            ack.shot_seq,
-                            ack.shooter_id.raw(),
-                            ack.victim_id.raw(),
-                            ack.accepted,
-                            ack.damage,
-                            ack.remaining_health,
-                            ack.lethal
-                        ),
-                    );
-                }
-                if ack.accepted && Some(ack.shooter_id) == local_pid {
-                    crate::overlay_d3d12::notify_hitmarker(ack.lethal);
-                }
-                if ack.accepted && Some(ack.victim_id) == local_pid {
-                    let hp = if ack.remaining_health.is_finite() {
-                        ack.remaining_health.clamp(0.0, 200.0)
-                    } else {
-                        rt.local_health
-                    };
-                    rt.local_health = hp;
-                    if ack.lethal {
-                        rt.local_downed = true;
-                    }
-                    rt.pending_local_health = Some((hp, ack.lethal || rt.local_downed));
-                }
-            }
-            WorldSyncEvent::PlayerDied(died) => {
-                if Some(died.player_id) == rt.transport.local_player_id() {
-                    rt.local_downed = true;
-                    rt.local_health = 0.0;
-                    rt.pending_local_health = Some((0.0, true));
-                    crate::diag_log::log(
-                        "local_player_downed",
-                        &format!(
-                            "killer={} weapon=0x{:08x}",
-                            died.killer_id.map_or(0, PlayerId::raw),
-                            died.weapon_hash
-                        ),
-                    );
-                }
-            }
             WorldSyncEvent::DoorState(door) => {
                 rt.world_sync.queue_door_state(door);
             }
             WorldSyncEvent::AnimSync(anim) => {
                 rt.world_sync.queue_anim_sync(anim);
-            }
-            WorldSyncEvent::ServerRespawn(respawn) => {
-                // The server sends a respawn to everyone in the player's bucket: only ours moves
-                // us. Taking every one teleported all players to the harbor when one respawned.
-                if !server_respawn_is_ours(rt.transport.local_player_id(), &respawn) {
-                    continue;
-                }
-                if is_valid_world_pos(respawn.pos) {
-                    crate::diag_log::log(
-                        "server_respawn_queued",
-                        &format!(
-                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2} hp={:.1}",
-                            respawn.pos[0],
-                            respawn.pos[1],
-                            respawn.pos[2],
-                            respawn.heading,
-                            respawn.health
-                        ),
-                    );
-                    rt.pending_respawn = Some(respawn);
-                }
             }
             WorldSyncEvent::WorldEnvState(env) => {
                 if rt.config.switches.server_controls_time_weather {
@@ -4303,21 +4863,23 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     // all driven from the script tick. If the build gave us no tick at all (no call-site hook and
     // no host callback), the network poll thread alone would report a playable session that
     // never syncs. Hold the loading screen and give up with a clear reason instead.
+    let has_tick_source = rt.tick_hook.is_some() || rt.host_tick_registered;
     if rt.transport.status() == ConnectionStatus::Connected
         && !rt.entered_world_notified
         && rt.last_script_tick.is_none()
         && rt
             .connected_at
-            .is_some_and(|t| t.elapsed() >= NO_GAME_TICK_GIVE_UP)
+            .is_some_and(|t| t.elapsed() >= first_tick_timeout(has_tick_source))
     {
-        let reason = "AmericasM could not hook this game build's script tick, so the world \
-                      cannot sync. Update AmericasM or the game."
-            .to_owned();
-        crate::diag_log::log("no_game_tick", "giving up on the join");
+        let reason = if has_tick_source {
+            "The game did not finish starting in four minutes. Let it finish loading, then reconnect."
+        } else {
+            "AmericasM could not hook this game build's script tick, so the world cannot sync. Update AmericasM or the game."
+        }
+        .to_owned();
+        crate::diag_log::log("no_game_tick", &reason);
         rt.transport.disconnect("client has no game tick");
-        rt.connected_at = None;
-        rt.join_ready = false;
-        rt.clear_session_intents();
+        rt.end_session_state();
         rt.last_error = Some(reason.clone());
         let ep = rt.last_connected_endpoint.clone();
         crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
@@ -4746,13 +5308,7 @@ fn run_script_tick_inner(paused: bool) {
         } else if in_play
             && unsafe { engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped) }
         {
-            let server_hp = if rt.local_downed {
-                0.0
-            } else if rt.local_health_server.is_finite() && rt.local_health_server >= 1.0 {
-                rt.local_health_server.min(SERVER_FULL_HEALTH)
-            } else {
-                SERVER_FULL_HEALTH
-            };
+            let server_hp = rt.model_swap_health();
             let written = unsafe {
                 engine_set_ped_health(
                     title.base,
@@ -4785,6 +5341,7 @@ fn run_script_tick_inner(paused: bool) {
             &title.combat_veh_sync,
             local_ped,
             rt.local_downed,
+            &rt.world_sync,
         )
     } else {
         (None, None)
@@ -5008,35 +5565,18 @@ fn run_script_tick_inner(paused: bool) {
     // Another player holds the seat the game just put us in: pressing F at a car someone drives
     // makes the game pull their character out on this screen, while the server keeps them in
     // the seat and rejects ours. Move over to a free seat (or out) so both screens agree.
+    let mut synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
     let held_seat = local_veh_ptr
         .zip(local_state.as_ref().map(|s| s.seat_idx))
         .filter(|&(_, seat)| in_play && rt.world_ready && seat >= 0)
         .and_then(|(veh, seat)| {
-            let nid = rt.world_sync.net_id_for_veh_ptr(veh)?;
-            let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
-            let held: Vec<i8> = rt
-                .transport
-                .remote_players()
-                .iter()
-                .filter(|&(&pid, _)| pid != local_pid)
-                .filter_map(|(_, rp)| rp.latest_state())
-                .filter(|s| s.veh_net_id == nid && s.seat_idx >= 0)
-                .map(|s| s.seat_idx)
-                .collect();
+            let nid = synced_ptr_nid?;
+            let held: Vec<_> = rt.transport.remote_vehicle_seats(nid).collect();
             held.contains(&seat).then_some((veh, seat, held))
         });
     if let Some((veh, seat, held)) = held_seat {
-        let mut y = match rt.seat_yield {
-            Some(y) if y.veh == veh && y.seat == seat => y,
-            _ => LocalSeatYield {
-                veh,
-                seat,
-                attempt: 0,
-                next_at: now + SEAT_YIELD_AFTER,
-                gave_up: false,
-            },
-        };
-        if !y.gave_up && now >= y.next_at {
+        let mut y = LocalSeatYield::for_conflict(rt.seat_yield, veh, seat, now);
+        if y.is_due(now) {
             let entries = unsafe {
                 crate::world_sync::debug_vehicle_seat_entries(
                     title.base,
@@ -5044,15 +5584,20 @@ fn run_script_tick_inner(paused: bool) {
                     veh,
                 )
             };
-            let occupied: Vec<bool> = entries.map_or_else(Vec::new, |e| {
-                e.iter().map(|&v| v & 0x1_FFFF != 0x1_FFFF).collect()
+            let occupied = crate::world_sync::confirmed_yield_occupancy(
+                entries.as_ref(),
+                read_u32_safe(local_ped + crate::world_sync::ENTITY_HANDLE_OFF),
+                seat,
+                rt.world_sync.observed_driver_entry(veh),
+            );
+            let target = occupied.as_ref().and_then(|seats| {
+                crate::world_sync::local_seat_yield_target(&held, seats, y.attempt)
             });
-            let target = if y.attempt < SEAT_YIELD_MAX_ATTEMPTS {
-                crate::world_sync::local_seat_yield_target(&held, &occupied, y.attempt)
-            } else {
-                None
-            };
-            if let Some(to) = target {
+            if occupied.is_none() {
+                // A missing actor or table is not evidence that the car is full.
+                // Keep yielding control while the engine finishes the transition.
+                y.schedule_retry(now);
+            } else if let Some(to) = target.filter(|_| y.can_try_more()) {
                 let ok = unsafe {
                     crate::world_sync::engine_warp_ped_into_vehicle_seat(
                         title.base,
@@ -5072,8 +5617,7 @@ fn run_script_tick_inner(paused: bool) {
                         y.attempt
                     ),
                 );
-                y.attempt += 1;
-                y.next_at = now + SEAT_YIELD_RETRY;
+                y.record_attempt(now);
             } else {
                 let outcome = unsafe {
                     rt.world_sync.unseat_local_ped(
@@ -5093,7 +5637,7 @@ fn run_script_tick_inner(paused: bool) {
                         outcome.as_str()
                     ),
                 );
-                y.gave_up = true;
+                y.mark_gave_up();
             }
         }
         rt.seat_yield = Some(y);
@@ -5160,6 +5704,7 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready
         && !in_creator
         && !rt.local_downed
+        && rt.pending_respawn.is_none()
         && rt.death_loop_fix.is_none()
         && rt.local_swap_health_until.is_none_or(|until| now >= until)
         && rt.transport.status() == ConnectionStatus::Connected
@@ -5236,7 +5781,7 @@ fn run_script_tick_inner(paused: bool) {
                 Some(BagValue::Bool(true))
             )
         });
-        if !rt.local_downed || server_downed {
+        if !rt.local_downed || server_downed || rt.pending_respawn.is_some() {
             // A server respawn/revive cleared it, or the death-respawn resource owns it now.
             rt.env_death_at = None;
         } else if now.saturating_duration_since(died_at) >= Duration::from_secs(8) {
@@ -5259,12 +5804,10 @@ fn run_script_tick_inner(paused: bool) {
         // the engine's death ran crashed the game twice (03:35Z, 11:48Z: the ped's physics list
         // was reset while a worker purged it).
         if !rt.local_downed {
-            rt.local_engine_dead = false;
-            rt.engine_dead_since = None;
+            rt.reset_downed_timers();
             rt.engine_death_revives = 0;
-            rt.engine_alive_since = None;
-            rt.downed_walk_since = None;
         }
+        let hold_downed = rt.prepare_downed_update();
         if let Some((_, true)) = rt.pending_local_health
             && (rt.local_engine_dead
                 || unsafe {
@@ -5310,6 +5853,11 @@ fn run_script_tick_inner(paused: bool) {
                     downed,
                 );
             }
+            rt.local_health_server = if downed {
+                0.0
+            } else {
+                hp.min(SERVER_FULL_HEALTH)
+            };
             rt.health_ref = Some(crate::world_sync::HealthRef::new(hp, now));
             // The write can create the health component, which moves the threshold and the
             // full health: read both again before the write settles.
@@ -5320,7 +5868,7 @@ fn run_script_tick_inner(paused: bool) {
         // stays at threshold + epsilon), so the ped stays alive and is held down by a ragdoll
         // that is renewed before it can settle and get up. Without the ragdoll signature it
         // falls back to freezing the ped where it went down.
-        if rt.local_downed
+        if hold_downed
             && !rt.local_engine_dead
             && unsafe { engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped) }
         {
@@ -5351,13 +5899,12 @@ fn run_script_tick_inner(paused: bool) {
         // player stays on the floor until the respawn (12:49Z: straight to the hospital with no
         // death to see). Not sooner: touching the body while the engine's death ran crashed the
         // game twice (03:35Z, 11:48Z).
-        if rt.local_downed
+        let still_dead = hold_downed
             && rt.local_engine_dead
-            && rt.engine_death_revives < ENGINE_DEATH_MAX_REVIVES
-            && rt
-                .engine_dead_since
-                .is_some_and(|t| now.saturating_duration_since(t) >= ENGINE_DEATH_SETTLE)
-        {
+            && unsafe {
+                engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
+            };
+        if hold_downed && rt.local_engine_dead && rt.should_revive_settled_body(now, still_dead) {
             rt.engine_death_revives += 1;
             rt.engine_dead_since = None;
             let revived = unsafe {
@@ -5412,46 +5959,35 @@ fn run_script_tick_inner(paused: bool) {
         // The game brought the engine-dead downed body back by itself: in 1.2.0 the player then
         // walked and shot while the server still had them downed (13:38:37Z, after the third
         // revive). Once it has stayed alive for a moment, hold it down again like a server kill.
-        if rt.local_downed && rt.local_engine_dead {
-            let dead_now = unsafe {
-                engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
-            };
-            if dead_now {
+        if hold_downed && rt.local_engine_dead && !still_dead {
+            let since = *rt.engine_alive_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ENGINE_SELF_REVIVE_CONFIRM {
                 rt.engine_alive_since = None;
-            } else {
-                let since = *rt.engine_alive_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= ENGINE_SELF_REVIVE_CONFIRM {
-                    rt.engine_alive_since = None;
-                    unsafe {
-                        let _ = engine_set_ped_downed(
-                            title.base,
-                            &title.combat_veh_sync,
-                            local_ped,
-                            true,
-                        );
-                        let _ = engine_set_ped_health(
-                            title.base,
-                            &title.combat_veh_sync,
-                            local_ped,
-                            0.0,
-                            true,
-                        );
-                    }
-                    rt.band_guard_ped = 0;
-                    rt.local_engine_dead = false;
-                    rt.engine_dead_since = None;
-                    rt.downed_ragdoll_at = None;
-                    rt.downed_walk_since = None;
-                    rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
-                    rt.dead_threshold_at = None;
-                    crate::diag_log::log(
-                        "engine_self_revive_downed",
-                        &format!("held down again revives={}", rt.engine_death_revives),
+                unsafe {
+                    let _ =
+                        engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, true);
+                    let _ = engine_set_ped_health(
+                        title.base,
+                        &title.combat_veh_sync,
+                        local_ped,
+                        0.0,
+                        true,
                     );
                 }
+                rt.band_guard_ped = 0;
+                rt.local_engine_dead = false;
+                rt.engine_dead_since = None;
+                rt.downed_ragdoll_at = None;
+                rt.downed_walk_since = None;
+                rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
+                rt.dead_threshold_at = None;
+                crate::diag_log::log(
+                    "engine_self_revive_downed",
+                    &format!("held down again revives={}", rt.engine_death_revives),
+                );
             }
         }
-        if rt.local_downed
+        if hold_downed
             && rt
                 .downed_watch_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_WATCH_EVERY)
@@ -5486,7 +6022,7 @@ fn run_script_tick_inner(paused: bool) {
         }
         // Up and walking while held down: the ragdoll did not take on this body. Freeze it where
         // it is instead, so a downed player can never play on.
-        if rt.local_downed
+        if hold_downed
             && !rt.local_engine_dead
             && rt.downed_anchor.is_none()
             && let Some(ref lp) = local_state
@@ -5509,13 +6045,11 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
         }
-        if rt.local_downed
+        if hold_downed
             && !rt.local_engine_dead
             && let Some(ref lp) = local_state
         {
-            let renew = rt
-                .downed_ragdoll_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_RAGDOLL_RENEW);
+            let renew = rt.needs_downed_ragdoll(now);
             let ragdolled = renew
                 && read_u32_safe(local_ped + ENTITY_HANDLE_OFF).is_some_and(|h| unsafe {
                     crate::world_sync::engine_request_ped_ragdoll(
@@ -5539,16 +6073,10 @@ fn run_script_tick_inner(paused: bool) {
                     rt.downed_anchor = Some((lp.pos, lp.heading));
                 }
                 StandaloneWorldSync::zero_local_ped_velocity(title, local_ped);
-                if let Some((anchor, heading)) = rt.downed_anchor {
-                    let dx = lp.pos[0] - anchor[0];
-                    let dy = lp.pos[1] - anchor[1];
-                    if dx * dx + dy * dy > 0.04 {
-                        let _ = unsafe {
-                            StandaloneWorldSync::teleport_local_ped(
-                                title, local_ped, anchor, heading,
-                            )
-                        };
-                    }
+                if let Some((anchor, heading)) = rt.downed_drift_correction(lp.pos) {
+                    let _ = unsafe {
+                        StandaloneWorldSync::teleport_local_ped(title, local_ped, anchor, heading)
+                    };
                 }
             }
         } else if !rt.local_downed && rt.downed_frozen_ped != 0 {
@@ -5783,12 +6311,10 @@ fn run_script_tick_inner(paused: bool) {
             }
         }
         if let Some(tp) = rt.pending_force_teleport.take() {
+            rt.reset_foot_motion();
             // A driver is corrected by moving the car: teleporting only the ped leaves the
             // car, and the driver in it, where it was, so the client could never comply.
-            let driven = local_veh_ptr.filter(|&veh| {
-                rt.local_driven_veh
-                    .is_some_and(|(_, _, _, driven_ptr)| driven_ptr == veh)
-            });
+            let driven = rt.correction_vehicle(local_veh_ptr, local_state.as_ref(), synced_ptr_nid);
             let ok = match driven {
                 // SAFETY: script tick thread; `veh` is the live car the local player drives.
                 Some(veh) => unsafe {
@@ -5817,45 +6343,50 @@ fn run_script_tick_inner(paused: bool) {
                 &title.combat_veh_sync,
                 local_ped,
                 rt.local_downed,
+                &rt.world_sync,
             );
+            synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         } else if let Some(respawn) = rt.pending_respawn.take() {
             // Clear downed/ragdoll state and restore authoritative health on respawn or in-place medic revive.
             // A downed ped's ragdoll pulls an earlier teleport back to where it fell, so a respawn
             // out of the downed state always places the ped again once it is up.
-            let was_downed = rt.local_downed;
-            rt.local_downed = false;
-            rt.local_health = if respawn.health.is_finite() {
-                respawn.health.clamp(1.0, 200.0)
-            } else {
-                100.0
-            };
-            unsafe {
-                let _ = engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, false);
-                // A downed ped is held in a ragdoll (or is engine-dead): end that and get it up
-                // the engine's way, as a plain health write leaves it lying on the floor.
-                if rt.downed_frozen_ped != 0
-                    || engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
-                {
-                    let revived = crate::world_sync::engine_revive_ped(
+            let was_downed = rt.begin_respawn(&respawn);
+            // A newer death keeps its hold. Never revive that body while the engine is
+            // processing death. The regular downed path applies its health on the next tick.
+            if !rt.local_downed {
+                unsafe {
+                    let _ =
+                        engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, false);
+                    // A downed ped is held in a ragdoll (or is engine-dead): end that and get it up
+                    // the engine's way, as a plain health write leaves it lying on the floor.
+                    if rt.downed_frozen_ped != 0
+                        || engine_is_ped_dead_or_fatal(
+                            title.base,
+                            &title.combat_veh_sync,
+                            local_ped,
+                        )
+                    {
+                        let revived = crate::world_sync::engine_revive_ped(
+                            title.base,
+                            &title.extended_sync,
+                            &title.combat_veh_sync,
+                            local_ped,
+                        );
+                        crate::diag_log::log("local_engine_revive", &format!("ok={revived}"));
+                    }
+                    let _ = engine_set_ped_health(
                         title.base,
-                        &title.extended_sync,
                         &title.combat_veh_sync,
                         local_ped,
+                        rt.local_health,
+                        false,
                     );
-                    crate::diag_log::log("local_engine_revive", &format!("ok={revived}"));
                 }
-                let _ = engine_set_ped_health(
-                    title.base,
-                    &title.combat_veh_sync,
-                    local_ped,
-                    rt.local_health,
-                    false,
-                );
+                rt.health_ref = Some(crate::world_sync::HealthRef::new(
+                    rt.local_health_server,
+                    now,
+                ));
             }
-            rt.health_ref = Some(crate::world_sync::HealthRef::new(
-                rt.local_health.min(SERVER_FULL_HEALTH),
-                now,
-            ));
             // Skip teleport when already within 0.5 m (in-place medic `RevivePlayer`).
             let need_tp = was_downed
                 || local_state.as_ref().is_none_or(|lp| {
@@ -5893,9 +6424,17 @@ fn run_script_tick_inner(paused: bool) {
             };
             if need_tp && ok {
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
+            } else {
+                crate::local_action::settle(now);
             }
-            rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
-            crate::local_action::settle(now);
+            rt.reset_foot_motion();
+            if rt.local_downed {
+                if !need_tp && rt.downed_anchor.is_some() {
+                    rt.downed_anchor = Some((respawn.pos, respawn.heading));
+                }
+            } else {
+                rt.last_respawn_exec = Some((now, respawn.pos, respawn.heading));
+            }
             crate::diag_log::log(
                 "server_respawn_exec",
                 &format!(
@@ -5909,17 +6448,20 @@ fn run_script_tick_inner(paused: bool) {
                 &title.combat_veh_sync,
                 local_ped,
                 rt.local_downed,
+                &rt.world_sync,
             );
+            synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         }
 
-        if let Some(mut guard) = rt.landing_guard.take()
-            && let Some(ref lp) = local_state
+        if let Some(ref lp) = local_state
+            && let Some(mut guard) = rt.landing_guard.take()
         {
             let ground = unsafe {
                 StandaloneWorldSync::engine_ground_z(title, guard.target[0], guard.target[1])
             };
             match guard.step_at(lp.pos, ground, now) {
                 crate::world_sync::LandingAction::PutBack => {
+                    rt.reset_foot_motion();
                     if lp.pos[2] > guard.target[2] + crate::world_sync::LANDING_RISE_M {
                         crate::diag_log::log(
                             "landing_fallback",
@@ -6015,22 +6557,9 @@ fn run_script_tick_inner(paused: bool) {
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
+                rt.complete_local_model_swap(now);
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
-                rt.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
-                // The new ped can sit at the old one's address: set its damage guard again.
-                rt.band_guard_ped = 0;
-                // The engine's death went with the old body: the new ped never ran it, and the
-                // engine's revive on such a ped crashed the game (write at +0x18). A downed
-                // player is held down on the new ped the usual way instead.
-                if rt.local_engine_dead {
-                    rt.local_engine_dead = false;
-                    rt.engine_dead_since = None;
-                    if rt.local_downed {
-                        rt.pending_local_health = Some((0.0, true));
-                    }
-                    crate::diag_log::log("local_engine_dead", "cleared: ped recreated");
-                }
                 if creator_open {
                     // The Creator keeps the outfit the new ped wears (a game character's look).
                     let (model, outfit) = rt.world_sync.local_outfit();
@@ -6483,18 +7012,15 @@ fn run_script_tick_inner(paused: bool) {
     if let Some(ref mut state) = local_state
         && rt.world_ready
         && rt.transport.status() == ConnectionStatus::Connected
-        && now.saturating_duration_since(rt.last_state_send) >= Duration::from_millis(33)
+        && let Some(report) = rt.prepare_local_frame(state, local_veh_ptr, synced_ptr_nid, now)
     {
-        rt.last_state_send = now;
-        let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
-        state.player_id = local_pid;
+        let local_pid = state.player_id;
 
-        // Resolve canonical `veh_net_id` for ANY seated player (driver OR passenger).
         let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
         // A ped pushing into a wall or a door keeps its walk velocity while it stands still;
         // the other players' copy then ran off to find a way round. Send what it really does.
         if in_veh {
-            rt.foot_anchor = None;
+            rt.reset_foot_motion();
         } else {
             let (vel, anchor) =
                 crate::world_sync::blocked_foot_velocity(state.pos, state.vel, rt.foot_anchor, now);
@@ -6513,60 +7039,11 @@ fn run_script_tick_inner(paused: bool) {
             rt.foot_anchor = Some(anchor);
             state.vel = vel;
         }
-        let synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
-        if in_veh && state.seat_idx > 0 {
-            if let Some(nid) = synced_ptr_nid {
-                state.veh_net_id = nid;
-            }
-            // Passenger (`seat_idx > 0`) MUST NOT transmit driver vehicle transform overrides.
-            rt.local_driven_veh = None;
-        } else if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
-            // Check if player just entered an already-synced server parked vehicle first!
-            let existing_owned = synced_ptr_nid.or_else(|| {
-                // Only one right here: an owned car of this model left elsewhere is another car.
-                let r2 = crate::world_sync::OWN_VEH_BIND_RADIUS_M.powi(2);
-                rt.transport
-                    .vehicles()
-                    .values()
-                    .find(|v| {
-                        v.owner == local_pid
-                            && v.model == state.veh_model
-                            && (0..3)
-                                .map(|i| (v.pos[i] - state.veh_pos[i]).powi(2))
-                                .sum::<f32>()
-                                <= r2
-                    })
-                    .map(|v| v.net_id)
-            });
-            let cur_ptr = local_veh_ptr.unwrap_or(0);
-            let veh_net_id: NetEntityId;
-            let should_send = match &mut rt.local_driven_veh {
-                Some((m, nid, last_create, ptr)) if *m == state.veh_model && *ptr == cur_ptr => {
-                    if !nid.is_valid()
-                        && let Some(found) = existing_owned
-                    {
-                        *nid = found;
-                    }
-                    veh_net_id = *nid;
-                    if nid.is_valid() {
-                        true
-                    } else if now.saturating_duration_since(*last_create) >= Duration::from_secs(3)
-                    {
-                        *last_create = now;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => {
-                    let nid = existing_owned.unwrap_or(NetEntityId::NONE);
-                    veh_net_id = nid;
-                    rt.local_driven_veh = Some((state.veh_model, nid, now, cur_ptr));
-                    true
-                }
-            };
-            state.veh_net_id = veh_net_id;
-            if should_send {
+        match report {
+            LocalVehicleReport::Drive {
+                veh_net_id,
+                cur_ptr,
+            } => {
                 let half = state.veh_heading * 0.5;
                 let remote_snap: Vec<(PlayerId, PlayerState)> = rt
                     .transport
@@ -6627,35 +7104,13 @@ fn run_script_tick_inner(paused: bool) {
                 };
                 let _ = rt.transport.send_vehicle_state(&veh_state);
             }
-        } else {
-            // Player just exited a synced vehicle: publish one final stationary parked snapshot
-            // so the server persists its exact resting coordinates in SQLite.
-            rt.local_veh_motion = None;
-            if let Some((model, nid, _, prev_ptr)) = rt.local_driven_veh.take()
-                && nid.is_valid()
-                && prev_ptr != 0
-                && let Some(vst) = read_local_player_state(prev_ptr)
-            {
-                let half = vst.heading * 0.5;
-                let parked = VehicleState {
-                    net_id: nid,
-                    owner: local_pid,
-                    model,
-                    pos: vst.pos,
-                    rot_quat: read_entity_rotation_quat(prev_ptr).unwrap_or([
-                        0.0,
-                        0.0,
-                        half.sin(),
-                        half.cos(),
-                    ]),
-                    vel: [0.0; 3],
-                    ang_vel: [0.0; 3],
-                    steer_angle: 0.0,
-                    flags: 0,
-                    seat_occupants: Vec::new(),
-                };
-                let _ = rt.transport.send_vehicle_state(&parked);
+            LocalVehicleReport::Park => {
+                // Let the server persist the last driven pose as a stationary car.
+                if let Some(parked) = rt.take_parked_vehicle(local_pid) {
+                    let _ = rt.transport.send_vehicle_state(&parked);
+                }
             }
+            LocalVehicleReport::Skip => {}
         }
         let _ = rt.transport.send_local_state(state);
     }
@@ -6684,7 +7139,7 @@ fn run_script_tick_inner(paused: bool) {
                 None
             };
             let (avatars, vehicles) = rt.world_sync.tracked_counts();
-            let finished = unsafe { rt.world_sync.despawn_all(title) };
+            let finished = unsafe { rt.world_sync.despawn_all(title, local_ped, local_veh_ptr) };
             if !finished {
                 rt.pending_despawn_all = true;
             }
@@ -6703,37 +7158,44 @@ fn run_script_tick_inner(paused: bool) {
             && let Some(ref lp) = local_state
         {
             let rt_ref = &mut *rt;
-            rt_ref.scratch_remote_peds.clear();
+            // Capture the clock once: UI and script work may stall before
+            // the vehicle pass. Both passengers and cars need the same frame.
+            let render_ms = rt_ref.transport.render_server_time_ms();
+            let remote_peds = &mut rt_ref.scratch_remote_peds;
+            remote_peds.clear();
             if !crate::overlay_d3d12::is_creator_open() {
-                for (pid, ist) in rt_ref.transport.sample_remote_players() {
-                    // Someone making their character stays private, frozen on the Creator stage.
-                    if americasm_proto::on_creator_stage(ist.pos) {
-                        continue;
-                    }
-                    rt_ref.scratch_remote_peds.push((
-                        pid,
-                        PlayerState {
-                            player_id: ist.player_id,
-                            pos: ist.pos,
-                            heading: ist.heading,
-                            vel: ist.vel,
-                            ped_model: ist.ped_model,
-                            weapon_hash: ist.weapon_hash,
-                            flags: ist.flags,
-                            veh_net_id: ist.veh_net_id,
-                            veh_model: ist.veh_model,
-                            veh_pos: ist.veh_pos,
-                            veh_heading: ist.veh_heading,
-                            seat_idx: ist.seat_idx,
-                            ..PlayerState::default()
-                        },
-                    ));
-                }
+                rt_ref
+                    .transport
+                    .sample_remote_players_at(render_ms, |pid, ist, peer| {
+                        // Someone making their character stays private, frozen on the Creator stage.
+                        if americasm_proto::on_creator_stage(ist.pos) {
+                            return;
+                        }
+                        remote_peds.push((
+                            pid,
+                            PlayerState {
+                                player_id: ist.player_id,
+                                // The compact packet carries the low 32 bits of server time.
+                                tick_ms: peer.latest_server_time_ms() as u32,
+                                pos: ist.pos,
+                                heading: ist.heading,
+                                vel: ist.vel,
+                                ped_model: ist.ped_model,
+                                weapon_hash: ist.weapon_hash,
+                                flags: ist.flags,
+                                veh_net_id: ist.veh_net_id,
+                                veh_model: ist.veh_model,
+                                veh_pos: ist.veh_pos,
+                                veh_heading: ist.veh_heading,
+                                seat_idx: ist.seat_idx,
+                                ..PlayerState::default()
+                            },
+                        ));
+                    });
             }
-            rt_ref.scratch_remote_vehs.clear();
-            for (&vid, vst) in rt_ref.transport.vehicles() {
-                rt_ref.scratch_remote_vehs.push((vid, vst.clone()));
-            }
+            rt_ref
+                .transport
+                .copy_world_vehicles(&mut rt_ref.scratch_remote_vehs);
             let control_env = rt_ref.config.switches.server_controls_time_weather;
 
             // Reconcile client Lua script blips with real native minimap/pause map blips
@@ -6785,9 +7247,9 @@ fn run_script_tick_inner(paused: bool) {
             }
 
             // Expire inactive remote voice speakers (> 450 ms since last voice frame).
-            rt_ref
-                .active_speakers
-                .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_millis(450));
+            rt_ref.active_speakers.retain(|_, activity| {
+                now.saturating_duration_since(activity.last) <= Duration::from_millis(450)
+            });
             // Talking mouths: the engine's talking face on everyone heard in voice chat, and on
             // our own ped while push-to-talk sends.
             let local_talking = rt_ref.voice_ptt
@@ -6809,6 +7271,7 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
 
+            let mut pending_hud = None;
             if crate::overlay_d3d12::is_overlay_active() {
                 if !rt_ref.entered_world_notified && rt_ref.join_ready {
                     rt_ref.entered_world_notified = true;
@@ -6998,7 +7461,8 @@ fn run_script_tick_inner(paused: bool) {
                     nametags.push(NametagRender {
                         player_id: pid.raw(),
                         name,
-                        world_pos: [st.pos[0], st.pos[1], st.pos[2] + 1.15],
+                        // Leave the raw network root here until the car and rider have moved.
+                        world_pos: st.pos,
                         downed,
                         speaking,
                     });
@@ -7042,7 +7506,7 @@ fn run_script_tick_inner(paused: bool) {
                     &rt_ref.scratch_remote_peds,
                     &rt_ref.scratch_remote_vehs,
                 );
-                crate::overlay_d3d12::update_hud_snapshot(InWorldHudSnapshot {
+                pending_hud = Some(InWorldHudSnapshot {
                     connection_status: sum.status.as_str().to_owned(),
                     server_name: sum.server_name,
                     local_player_id: sum.local_player_id.map_or(0, |p| p.raw()),
@@ -7125,17 +7589,13 @@ fn run_script_tick_inner(paused: bool) {
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
             // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
             let captured_hwnd = crate::overlay_d3d12::captured_game_hwnd();
-            // A/B switch for input tests: `AMERICASM_NUI=0` leaves the WebView2 child window out.
-            if captured_hwnd != 0 && std::env::var("AMERICASM_NUI").as_deref() != Ok("0") {
-                let nui_cache_dir = americasm_nui::nui_profile_dir_for_server(
-                    &crate::isolation::resolve_data_dir(rt_ref.dll_dir.as_deref())
-                        .join("nui-cache"),
-                    &rt_ref.last_connected_endpoint,
-                );
-                let _ = rt_ref.resources.attach_nui_hwnd_with_dir(
+            if captured_hwnd != 0
+                && let Some(nui_cache_dir) = rt_ref.nui_cache_dir.as_deref()
+            {
+                let _ = rt_ref.resources.attach_nui_profile(
                     captured_hwnd,
                     nui_cache_dir,
-                    rt_ref.dll_dir.clone(),
+                    rt_ref.dll_dir.as_deref(),
                 );
                 let webview2_ok = matches!(
                     rt_ref.resources.nui().backend_mode(),
@@ -7200,16 +7660,11 @@ fn run_script_tick_inner(paused: bool) {
             apply_client_script_flush(rt_ref, tabs_flush);
             crate::perf_stats::record_lua(lua_started.elapsed());
             let local_pid = rt_ref.transport.local_player_id();
-            let render_ms = rt_ref.transport.render_server_time_ms();
             let interval_ms = rt_ref.transport.snapshot_interval_ms();
-            let transport = &rt_ref.transport;
             rt_ref.world_sync.set_vehicle_timeline(
                 render_ms,
                 interval_ms,
-                rt_ref
-                    .scratch_remote_vehs
-                    .iter()
-                    .filter_map(|(vid, _)| Some((*vid, transport.vehicle_server_time_ms(*vid)?))),
+                rt_ref.transport.drain_vehicle_motion(),
             );
             let wsync_started = Instant::now();
             // SAFETY: running on main script tick thread with valid `title`.
@@ -7220,9 +7675,10 @@ fn run_script_tick_inner(paused: bool) {
                     local_ped,
                     lp.pos,
                     local_veh_ptr,
-                    lp.seat_idx,
+                    rt_ref.world_seat(local_veh_ptr, lp.seat_idx),
                     lp.veh_net_id,
                     &rt_ref.scratch_remote_peds,
+                    rt_ref.transport.remote_players(),
                     &rt_ref.scratch_remote_vehs,
                     rt_ref.transport.state_bags(),
                     control_env,
@@ -7230,6 +7686,16 @@ fn run_script_tick_inner(paused: bool) {
                 );
             }
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
+            if let Some(mut hud) = pending_hud {
+                for tag in &mut hud.nametags {
+                    tag.world_pos = rider_tag_position(
+                        rt_ref.world_sync.rider_positions(),
+                        PlayerId(tag.player_id),
+                        tag.world_pos,
+                    );
+                }
+                crate::overlay_d3d12::update_hud_snapshot(hud);
+            }
 
             // OneSync ambient vehicle sync (1 Hz):
             // - Only block/sweep local ambient traffic when the server explicitly sets
@@ -7279,11 +7745,12 @@ fn run_script_tick_inner(paused: bool) {
                 if rt_ref.voice_ptt || rt_ref.voice_open_mic || !incoming_voice.is_empty() {
                     rt_ref.ensure_voice_initialized();
                 }
-                for vf in &incoming_voice {
-                    if vf.speaker_id.is_valid() {
-                        rt_ref.active_speakers.insert(vf.speaker_id, now);
-                    }
-                }
+                note_speaker_activity(
+                    &mut rt_ref.active_speakers,
+                    &incoming_voice,
+                    rt_ref.voice_radio_freq,
+                    now,
+                );
                 if let Some(ref mut voice) = rt_ref.voice {
                     if let Some(lid) = local_id {
                         for _ in 0..4 {
@@ -7312,9 +7779,13 @@ fn run_script_tick_inner(paused: bool) {
                     {
                         rt_ref.last_voice_mix += VOICE_MIX_STEP;
                         mix_steps += 1;
-                        rt_ref.scratch_speaker_positions.clear();
-                        for &(pid, ref st) in &rt_ref.scratch_remote_peds {
-                            rt_ref.scratch_speaker_positions.insert(pid, st.pos);
+                        if mix_steps == 1 {
+                            // A catch-up mix can consume several audio frames but only one world step.
+                            fill_speaker_positions(
+                                &mut rt_ref.scratch_speaker_positions,
+                                &rt_ref.scratch_remote_peds,
+                                rt_ref.world_sync.rider_positions(),
+                            );
                         }
                         let live_cam = crate::overlay_d3d12::read_live_camera_snapshot(
                             title.base,
@@ -7870,7 +8341,20 @@ impl LocalVehicleMotion {
                 [0.0; 3]
             }
         };
-        (blend(self.vel, raw_vel), blend(self.ang_vel, raw_ang))
+        // The relay projects these values forward. Once two poses agree,
+        // carrying 40% of the old speed sends a stopped car past the curb.
+        // Keep filtering a repeated read if physics still reports motion.
+        let vel = if dist_sq == 0.0 && fallback_vel.iter().all(|v| v.abs() < 0.05) {
+            [0.0; 3]
+        } else {
+            blend(self.vel, raw_vel)
+        };
+        let angular = if raw_ang == [0.0; 3] {
+            [0.0; 3]
+        } else {
+            blend(self.ang_vel, raw_ang)
+        };
+        (vel, angular)
     }
 }
 
@@ -7964,8 +8448,7 @@ fn start_landing_guard(
 ) {
     // SAFETY: main script tick thread with a valid `title`.
     let _ = unsafe { StandaloneWorldSync::engine_request_collision_at(title, pos) };
-    rt.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
-    // The drop onto the ground after it is no jump or fall.
+    rt.record_ped_landing(pos, heading, now);
     crate::local_action::settle(now);
 }
 
@@ -7975,6 +8458,7 @@ fn read_local_player_state_with_vehicle(
     cv: &ResolvedCombatVehicleSync,
     ped: usize,
     local_downed: bool,
+    world: &StandaloneWorldSync,
 ) -> (Option<PlayerState>, Option<usize>) {
     let Some(mut state) = read_local_player_state(ped) else {
         return (None, None);
@@ -8011,38 +8495,14 @@ fn read_local_player_state_with_vehicle(
             state.weapon_hash = gadget;
         }
 
-        // 3. Multi-seat vehicle occupancy (`PED_IN_VEHICLE_BIT = 0x20` at `[comp47 + 0x10]`, `veh_ptr` at `+0x898`)
-        //    with fallback to `PED_COMP_VEH_ALT_SLOT = 0x46` (`+0xdb2` flag, `+0xda0` ptr).
-        let mut seated_veh: Option<usize> = None;
-        if let Some(comp47) = read_ped_component_ptr(
-            base,
-            ext,
-            handle,
-            PED_COMP_VEHICLE_SLOT,
-            PED_VEHICLE_PTR_OFF + 8,
-        ) && read_u8_safe(comp47 + PED_VEHICLE_FLAGS_OFF)
-            .is_some_and(|flags| (flags & PED_IN_VEHICLE_BIT) != 0)
-            && let Some(veh_ptr) = read_u64_safe(comp47 + PED_VEHICLE_PTR_OFF).map(untag_ptr)
-            && veh_ptr != 0
-            && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
-        {
-            seated_veh = Some(veh_ptr);
-        }
-        if seated_veh.is_none()
-            && let Some(comp46) = read_ped_component_ptr(
-                base,
-                ext,
-                handle,
-                PED_COMP_VEH_ALT_SLOT,
-                PED_VEH_ALT_FLAG_OFF + 1,
-            )
-            && read_u8_safe(comp46 + PED_VEH_ALT_FLAG_OFF).is_some_and(|flag| (flag & 1) != 0)
-            && let Some(veh_ptr) = read_u64_safe(comp46 + PED_VEH_ALT_PTR_OFF).map(untag_ptr)
-            && veh_ptr != 0
-            && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
-        {
-            seated_veh = Some(veh_ptr);
-        }
+        // 3. Multi-seat vehicle occupancy via typed `LocalVehicleSnapshot`: prefers authoritative
+        //    `comp47` (`PED_COMP_VEHICLE = 0x47`, verified `ENTITY_TYPE_VEHICLE`), with explicit
+        //    telemetry-only fallback to `comp46` (`PED_COMP_VEH_ALT = 0x46`) when targeting a vehicle.
+        let local_snap =
+            crate::world_sync::read_local_vehicle_snapshot(base, ext, ped, handle);
+        let seated_veh = local_snap.telemetry_vehicle_ptr_checked(|veh_ptr| {
+            read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
+        });
         if let Some(veh_ptr) = seated_veh
             && let Some(veh_st) = read_local_player_state(veh_ptr)
             && veh_st.ped_model != 0
@@ -8050,7 +8510,15 @@ fn read_local_player_state_with_vehicle(
             state.veh_model = veh_st.ped_model;
             state.veh_pos = veh_st.pos;
             state.veh_heading = veh_st.heading;
-            state.seat_idx = unsafe { engine_detect_local_vehicle_seat(base, cv, veh_ptr, ped) };
+            state.seat_idx = unsafe {
+                detect_seat_with_driver(
+                    base,
+                    cv,
+                    veh_ptr,
+                    ped,
+                    world.observed_driver_entry(veh_ptr),
+                )
+            };
             veh_ptr_out = Some(veh_ptr);
         }
     }
@@ -8437,6 +8905,157 @@ mod tests {
     use std::net::UdpSocket;
 
     #[test]
+    fn rider_label_and_voice_follow_the_body_in_the_displayed_car() {
+        let rider = PlayerId(2);
+        let walker = PlayerId(3);
+        // A rider's packet can be older than the car, even while the engine
+        // has already carried the rider through the current frame's turn.
+        let network = [8., 0., 1.2];
+        let body = [7.9936, 0.32, 1.2];
+        let other = [-1., 5., 0.];
+        let mut riders = HashMap::from([(rider, body)]);
+        let mut speakers = HashMap::from([(PlayerId(7), other)]);
+        let players = [
+            (
+                walker,
+                PlayerState {
+                    pos: other,
+                    ..Default::default()
+                },
+            ),
+            (
+                rider,
+                PlayerState {
+                    pos: network,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for expected in [body, network] {
+            fill_speaker_positions(&mut speakers, &players, &riders);
+            let tag = rider_tag_position(&riders, rider, network);
+            assert_eq!(tag, [expected[0], expected[1], expected[2] + 1.15]);
+            assert_eq!(speakers[&rider], expected);
+            assert_eq!(speakers[&walker], other);
+            assert_eq!(speakers.len(), 2);
+            assert_eq!(
+                players[1].1.pos, network,
+                "do not mutate simulation or script input"
+            );
+            // Exit, unreadable seat, model change or new life next frame.
+            riders.clear();
+        }
+    }
+
+    #[test]
+    fn disabling_voice_retires_both_speaking_routes_before_reenable() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        apply_voice_enabled(&mut rt, true);
+        rt.voice = Some(LiveAudioEngine::headless());
+        apply_voice_channel(&mut rt, VoiceRange::Normal, 42);
+        let incoming = [0, 42].map(|radio_freq| americasm_proto::VoiceFrame {
+            speaker_id: PlayerId(if radio_freq == 0 { 2 } else { 3 }),
+            seq: 1,
+            codec_id: americasm_voice::CODEC_PCM16,
+            sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        });
+        note_speaker_activity(&mut rt.active_speakers, &incoming, 42, now);
+        rt.voice.as_mut().unwrap().ingest_rx_frames(incoming, now);
+        apply_voice_enabled(&mut rt, true);
+        assert!(rt.voice.is_some());
+        assert_eq!(rt.active_speakers.len(), 2);
+        apply_voice_enabled(&mut rt, false);
+        assert!(rt.voice.is_none());
+        assert!(rt.active_speakers.is_empty());
+        apply_voice_enabled(&mut rt, true);
+        assert!(rt.active_speakers.is_empty());
+        assert_eq!(rt.voice_radio_freq, 42);
+    }
+
+    #[test]
+    fn radio_retune_discards_the_old_speaking_face_without_reviving_stale_proximity() {
+        let start = Instant::now();
+        let radio_at = start + Duration::from_millis(440);
+        let frame = |id, radio_freq, seq| americasm_proto::VoiceFrame {
+            speaker_id: PlayerId(id),
+            seq,
+            codec_id: americasm_voice::CODEC_PCM16,
+            sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        };
+        for channel in [0, 7] {
+            let mut rt = AsiRuntime::new();
+            rt.voice = Some(LiveAudioEngine::headless());
+            apply_voice_channel(&mut rt, VoiceRange::Normal, 42);
+            note_speaker_activity(&mut rt.active_speakers, &[frame(3, 0, 1)], 42, start);
+            let frames = [frame(2, 42, 1), frame(3, 42, 2), frame(4, 0, 1)];
+            note_speaker_activity(&mut rt.active_speakers, &frames, 42, radio_at);
+            // Retune while the first radio packet is still buffered.
+            rt.voice
+                .as_mut()
+                .unwrap()
+                .ingest_rx_frames([frames[0].clone()], radio_at);
+            apply_voice_channel(&mut rt, VoiceRange::Shout, 42);
+            assert_eq!(rt.active_speakers.len(), 3, "range-only changes keep radio");
+            apply_voice_channel(&mut rt, VoiceRange::Shout, channel);
+            assert_eq!(rt.voice.as_ref().unwrap().status().active_speakers, 0);
+            assert!(
+                !rt.active_speakers.contains_key(&PlayerId(2)),
+                "stale radio"
+            );
+            assert_eq!(
+                rt.active_speakers[&PlayerId(3)].last,
+                start,
+                "older proximity"
+            );
+            assert_eq!(
+                rt.active_speakers[&PlayerId(4)].last,
+                radio_at,
+                "fresh proximity"
+            );
+            apply_voice_channel(&mut rt, VoiceRange::Normal, 42);
+            assert!(
+                !rt.active_speakers.contains_key(&PlayerId(2)),
+                "retuned back"
+            );
+        }
+    }
+
+    #[test]
+    fn late_radio_does_not_reactivate_a_speaking_face_or_extend_proximity_activity() {
+        let previous = Instant::now();
+        let now = previous + Duration::from_millis(440);
+        let frame = |id, radio_freq| americasm_proto::VoiceFrame {
+            speaker_id: PlayerId(id),
+            seq: 1,
+            codec_id: americasm_voice::CODEC_PCM16,
+            sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq,
+            data: vec![1; 640],
+        };
+        for listener in [0, 7] {
+            let mut active = HashMap::from([(PlayerId(2), SpeakerActivity::nearby(previous))]);
+            // A departed peer has already been removed. Radio traffic can cross worlds.
+            let frames = [frame(2, 42), frame(3, 42), frame(4, 0), frame(5, 7)];
+            note_speaker_activity(&mut active, &frames, listener, now);
+            assert!(!active.contains_key(&PlayerId(3)));
+            assert_eq!(active[&PlayerId(2)].last, previous);
+            assert_eq!(active[&PlayerId(4)].last, now);
+            assert_eq!(active.contains_key(&PlayerId(5)), listener == 7);
+        }
+    }
+
+    #[test]
     fn the_voice_route_follows_the_server_bags() {
         let s = |v: &str| BagValue::Str(v.to_owned());
         assert_eq!(
@@ -8463,6 +9082,20 @@ mod tests {
     }
 
     #[test]
+    fn registered_tick_allows_the_full_cold_boot_window() {
+        assert!(first_tick_timeout(true) >= Duration::from_secs(240));
+    }
+
+    #[test]
+    fn first_tick_timeout_allows_cold_start_but_bounds_a_broken_hook() {
+        // The world-loading budget alone is 60 s *after* downloads finish.
+        // Loading the graphics pipelines delayed the first tick past 45 s.
+        assert!(first_tick_timeout(true) > Duration::from_secs(65));
+        assert!(first_tick_timeout(true) <= Duration::from_secs(300));
+        assert_eq!(first_tick_timeout(false), Duration::from_secs(45));
+    }
+
+    #[test]
     fn a_healthy_host_tick_keeps_the_network_thread_quiet() {
         let now = Instant::now();
         let fresh = Some(now);
@@ -8474,6 +9107,1643 @@ mod tests {
         assert!(script_tick_stalled(true, None, now));
         // No tick source at all: always poll.
         assert!(script_tick_stalled(false, fresh, now));
+    }
+
+    #[test]
+    fn local_seat_cannot_follow_a_player_into_a_new_session() {
+        let mut rt = runtime_with_a_driver();
+        rt.end_session_state();
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.seat_yield.is_none());
+        assert!(rt.last_seat_log.is_none());
+    }
+
+    #[test]
+    fn local_seat_cannot_follow_a_recreated_ped_at_the_same_address() {
+        let mut rt = runtime_with_a_driver();
+        rt.on_local_ped_recreated();
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.seat_yield.is_none());
+        assert!(rt.last_seat_log.is_none());
+    }
+
+    fn runtime_with_a_driver() -> AsiRuntime {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        let ptr = 0x5080;
+        rt.local_driven_veh = Some((0x2134, NetEntityId(19), now, ptr));
+        rt.local_veh_motion = Some(LocalVehicleMotion {
+            ptr,
+            at: now,
+            pos: [3., 25., 81.],
+            rot_quat: [0., 0., 0.6, 0.8],
+            vel: [0., 11., 0.],
+            ang_vel: [0., 0., 0.3],
+        });
+        rt.seat_yield = Some(LocalSeatYield {
+            veh: ptr,
+            seat: 0,
+            attempt: 2,
+            next_at: now,
+            gave_up: true,
+        });
+        rt.last_seat_log = Some((ptr, 0));
+        rt
+    }
+
+    #[test]
+    fn parking_without_a_network_id_forgets_the_old_motion_without_creating_a_car() {
+        let mut rt = runtime_with_a_driver();
+        rt.local_driven_veh.as_mut().unwrap().1 = NetEntityId::NONE;
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+    }
+
+    #[test]
+    fn parking_uses_the_last_driven_pose_when_the_game_has_reused_the_slot() {
+        let mut rt = runtime_with_a_driver();
+        // Another entity now occupies the retired slot. Readable memory is
+        // not evidence that it is the car we just left.
+        let mut other = [0_u8; 0xa0];
+        other[0x70..0x74].copy_from_slice(&513.0_f32.to_le_bytes());
+        other[0x74..0x78].copy_from_slice(&90.0_f32.to_le_bytes());
+        other[0x78..0x7c].copy_from_slice(&12.0_f32.to_le_bytes());
+        let addr = other.as_ptr() as usize;
+        rt.local_driven_veh.as_mut().unwrap().3 = addr;
+        rt.local_veh_motion.as_mut().unwrap().ptr = addr;
+        let parked = rt
+            .take_parked_vehicle(PlayerId(7))
+            .expect("final parked pose");
+        assert_eq!(parked.pos, [3., 25., 81.]);
+        assert_eq!(parked.rot_quat, [0., 0., 0.6, 0.8]);
+        assert_eq!(parked.model, 0x2134);
+        assert_eq!(parked.owner, PlayerId(7));
+        assert_eq!(parked.net_id, NetEntityId(19));
+        assert_eq!(parked.vel, [0.; 3]);
+        assert_eq!(parked.ang_vel, [0.; 3]);
+        assert!(parked.seat_occupants.is_empty());
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+        assert!(rt.local_veh_motion.is_none());
+    }
+
+    #[test]
+    fn parking_requires_a_pose_sample_from_the_same_car() {
+        let mut rt = runtime_with_a_driver();
+        let other = [0_u8; 0xa0];
+        rt.local_driven_veh.as_mut().unwrap().3 = other.as_ptr() as usize;
+        assert!(rt.take_parked_vehicle(PlayerId(7)).is_none());
+        assert!(rt.local_veh_motion.is_none());
+        assert!(rt.local_driven_veh.is_none());
+    }
+
+    #[test]
+    fn vehicle_report_waits_for_a_car_id_and_never_sends_driver_poses_as_a_passenger() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        let ptr = 0x5080;
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let mut report = |s: &mut PlayerState, found: Option<NetEntityId>, ms| {
+            rt.prepare_vehicle_send(
+                s,
+                Some(ptr),
+                found,
+                PlayerId(2),
+                now + Duration::from_millis(ms),
+            )
+        };
+        let drive = |veh_net_id| LocalVehicleReport::Drive {
+            veh_net_id,
+            cur_ptr: ptr,
+        };
+        assert_eq!(report(&mut state, None, 0), drive(NetEntityId::NONE));
+        assert_eq!(report(&mut state, None, 40), LocalVehicleReport::Skip);
+        assert_eq!(report(&mut state, None, 3001), drive(NetEntityId::NONE));
+        let id = NetEntityId(19);
+        assert_eq!(report(&mut state, Some(id), 3035), drive(id));
+        assert_eq!(state.veh_net_id, id);
+        state.seat_idx = 1;
+        assert_eq!(report(&mut state, Some(id), 3080), LocalVehicleReport::Skip);
+        assert_eq!(state.veh_net_id, id);
+        state.flags = 0;
+        assert_eq!(report(&mut state, None, 3120), LocalVehicleReport::Park);
+    }
+
+    #[test]
+    fn vehicle_report_does_not_drive_or_park_through_another_players_seat() {
+        let now = Instant::now();
+        for gave_up in [false, true] {
+            let mut rt = runtime_with_a_driver();
+            rt.seat_yield.as_mut().unwrap().gave_up = gave_up;
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                veh_model: 0x2134,
+                seat_idx: 0,
+                ..PlayerState::default()
+            };
+            let car = NetEntityId(19);
+            let report =
+                rt.prepare_vehicle_send(&mut state, Some(0x5080), Some(car), PlayerId(2), now);
+            assert_eq!(report, LocalVehicleReport::Skip);
+            assert!(rt.local_driven_veh.is_none());
+            assert!(rt.local_veh_motion.is_none());
+            assert!(rt.take_parked_vehicle(PlayerId(2)).is_none());
+            // The other driver actually left while we waited. The next frame is valid.
+            rt.seat_yield = None;
+            assert_eq!(
+                rt.prepare_vehicle_send(
+                    &mut state,
+                    Some(0x5080),
+                    Some(car),
+                    PlayerId(2),
+                    now + Duration::from_millis(40)
+                ),
+                LocalVehicleReport::Drive {
+                    veh_net_id: car,
+                    cur_ptr: 0x5080
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_report_clears_the_driver_sample_when_moving_to_a_passenger_seat() {
+        let mut rt = runtime_with_a_driver();
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 1,
+            ..PlayerState::default()
+        };
+        let car = NetEntityId(19);
+        let report = rt.prepare_vehicle_send(
+            &mut state,
+            Some(0x5080),
+            Some(car),
+            PlayerId(2),
+            Instant::now(),
+        );
+        assert_eq!(report, LocalVehicleReport::Skip);
+        assert!(rt.local_veh_motion.is_none());
+        assert_eq!(state.veh_net_id, car);
+    }
+
+    #[test]
+    fn vehicle_report_changes_ids_and_resets_velocity_when_a_vehicle_slot_is_rebound() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let replacement = NetEntityId(35);
+        assert_eq!(
+            rt.prepare_vehicle_send(
+                &mut state,
+                Some(0x5080),
+                Some(replacement),
+                PlayerId(2),
+                Instant::now()
+            ),
+            LocalVehicleReport::Drive {
+                veh_net_id: replacement,
+                cur_ptr: 0x5080
+            }
+        );
+        assert_eq!(state.veh_net_id, replacement);
+        assert!(rt.local_veh_motion.is_none());
+    }
+
+    #[test]
+    fn vehicle_frame_keeps_passenger_binding_between_actual_datagrams() {
+        let start = Instant::now();
+        for fps in [30, 60, 120] {
+            let mut rt = AsiRuntime::new();
+            rt.state_send = state_send::StateSendPacer::new(start);
+            let mut sends = 0;
+            let mut missing = 0;
+            for k in 1..=fps {
+                // A fresh local read every frame, as on the game thread.
+                let mut local = PlayerState {
+                    flags: player_flags::IN_VEHICLE,
+                    seat_idx: 1,
+                    veh_model: 0x2134,
+                    ..PlayerState::default()
+                };
+                let now = start + Duration::from_secs_f64(f64::from(k) / f64::from(fps));
+                let id = NetEntityId(if k <= fps / 2 { 19 } else { 35 });
+                let send = rt.prepare_local_frame(&mut local, Some(0x5080), Some(id), now);
+                if let Some(report) = send {
+                    assert_eq!(report, LocalVehicleReport::Skip);
+                    sends += 1;
+                }
+                missing += i32::from(local.veh_net_id != id);
+            }
+            assert_eq!(sends, 30, "{fps} FPS");
+            assert_eq!(missing, 0, "{fps} FPS");
+        }
+    }
+
+    #[test]
+    fn vehicle_frame_supplies_a_bound_driver_id_before_the_next_send_but_never_on_foot() {
+        let start = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            veh_model: 0x2134,
+            ..PlayerState::default()
+        };
+        let id = NetEntityId(19);
+        assert!(
+            rt.prepare_local_frame(&mut state, Some(0x5080), Some(id), start)
+                .is_none()
+        );
+        assert_eq!(state.veh_net_id, id);
+        state.flags = 0;
+        state.seat_idx = -1;
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, start + Duration::from_millis(8))
+                .is_none()
+        );
+        assert_eq!(state.veh_net_id, NetEntityId::NONE);
+    }
+
+    #[test]
+    fn vehicle_correction_only_uses_the_cached_driver_car_at_its_current_address() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let id = Some(NetEntityId(19));
+        assert_eq!(
+            rt.correction_vehicle(Some(0x5080), Some(&driver), id),
+            Some(0x5080)
+        );
+        assert_eq!(rt.correction_vehicle(Some(0x5088), Some(&driver), id), None);
+        assert_eq!(rt.correction_vehicle(None, Some(&driver), id), None);
+        rt.reset_local_seat();
+        assert_eq!(rt.correction_vehicle(Some(0x5080), Some(&driver), id), None);
+    }
+
+    #[test]
+    fn vehicle_correction_cannot_move_a_car_after_a_seat_change_before_the_next_send() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 1,
+            ..PlayerState::default()
+        };
+        let id = Some(NetEntityId(19));
+        let ptr = Some(0x5080);
+        assert_eq!(rt.correction_vehicle(ptr, Some(&state), id), None);
+        state.seat_idx = -1;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&state), id), None);
+        state.seat_idx = 0;
+        state.flags = 0;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&state), id), None);
+        assert_eq!(rt.correction_vehicle(ptr, None, id), None);
+    }
+
+    #[test]
+    fn vehicle_correction_cannot_move_a_contested_car_while_yielding_the_wheel() {
+        let mut rt = runtime_with_a_driver();
+        let driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let id = Some(NetEntityId(19));
+        for gave_up in [false, true] {
+            rt.seat_yield.as_mut().unwrap().gave_up = gave_up;
+            assert_eq!(rt.correction_vehicle(Some(0x5080), Some(&driver), id), None);
+        }
+        rt.seat_yield.as_mut().unwrap().veh = 0x5088;
+        assert_eq!(
+            rt.correction_vehicle(Some(0x5080), Some(&driver), id),
+            Some(0x5080)
+        );
+    }
+
+    #[test]
+    fn vehicle_correction_rejects_a_rebound_slot_but_accepts_a_new_network_binding() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let mut driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let ptr = Some(0x5080);
+        let id = Some(NetEntityId(20));
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), id), None);
+        rt.local_driven_veh.as_mut().unwrap().1 = NetEntityId::NONE;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), id), ptr);
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), None), ptr);
+        driver.veh_model = 0x2155;
+        assert_eq!(rt.correction_vehicle(ptr, Some(&driver), None), None);
+    }
+
+    #[test]
+    fn vehicle_frame_must_not_park_a_car_after_losing_the_wheel_between_sends() {
+        let start = Instant::now();
+        for seat in [0, 1] {
+            let mut rt = runtime_with_a_driver();
+            rt.state_send = state_send::StateSendPacer::new(start);
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                veh_model: 0x2134,
+                seat_idx: seat,
+                ..PlayerState::default()
+            };
+            // The engine reports a passenger seat or a contested driver
+            // seat on a frame between datagrams, then we step out.
+            assert!(
+                rt.prepare_local_frame(
+                    &mut state,
+                    Some(0x5080),
+                    Some(NetEntityId(19)),
+                    start + Duration::from_millis(16)
+                )
+                .is_none()
+            );
+            assert_eq!(state.veh_net_id, NetEntityId(19));
+            state.seat_idx = -1;
+            state.flags = 0;
+            assert_eq!(
+                rt.prepare_local_frame(&mut state, None, None, start + Duration::from_millis(34)),
+                Some(LocalVehicleReport::Park)
+            );
+            assert!(
+                rt.take_parked_vehicle(PlayerId(7)).is_none(),
+                "emitted a stale parking pose after seat {seat}"
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_frame_still_parks_an_uncontested_driver_car_after_a_direct_exit() {
+        let start = Instant::now();
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut state = PlayerState {
+            seat_idx: -1,
+            ..PlayerState::default()
+        };
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, start + Duration::from_millis(16))
+                .is_none()
+        );
+        assert_eq!(
+            rt.prepare_local_frame(&mut state, None, None, start + Duration::from_millis(34)),
+            Some(LocalVehicleReport::Park)
+        );
+        assert_eq!(
+            rt.take_parked_vehicle(PlayerId(7)).unwrap().net_id,
+            NetEntityId(19)
+        );
+    }
+
+    #[test]
+    fn vehicle_frame_never_claims_another_players_seat_while_moving_over() {
+        let start = Instant::now();
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield.as_mut().unwrap().gave_up = false;
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let id = NetEntityId(19);
+        let report = rt.prepare_local_frame(
+            &mut state,
+            Some(0x5080),
+            Some(id),
+            start + Duration::from_millis(34),
+        );
+        assert_eq!(
+            report, None,
+            "a LocalState would still claim the contested driver seat"
+        );
+        assert_eq!(
+            state.veh_net_id, id,
+            "retain the current vehicle for the local world tick"
+        );
+        assert!(rt.local_driven_veh.is_none());
+        assert!(rt.local_veh_motion.is_none());
+        rt.seat_yield = None;
+        state.seat_idx = 1;
+        assert_eq!(
+            rt.prepare_local_frame(
+                &mut state,
+                Some(0x5080),
+                Some(id),
+                start + Duration::from_millis(68)
+            ),
+            Some(LocalVehicleReport::Skip)
+        );
+        assert_eq!((state.veh_net_id, state.seat_idx), (id, 1));
+    }
+
+    #[test]
+    fn landing_frame_does_not_send_a_position_that_the_guard_just_rejected() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let start = Instant::now();
+        for (height, ground, fallback) in [
+            (62.59, Some(68.87841), None),
+            (59.4, Some(68.88943), None),
+            (55.6, None, None),
+            (70.8, Some(70.4), Some(([-5349.0, 3500.0, 65.7], 0.0))),
+        ] {
+            let mut rt = AsiRuntime::new();
+            rt.state_send = state_send::StateSendPacer::new(start);
+            let mut guard = LandingGuard::new([-5350.9, 3501.2, 65.7], 0.0, start);
+            guard.fallback = fallback;
+            let now = start + Duration::from_millis(34);
+            let mut state = PlayerState {
+                pos: [-5350.9, 3501.2, height],
+                ..PlayerState::default()
+            };
+            assert_eq!(
+                guard.step(state.pos[2], ground, now),
+                LandingAction::PutBack
+            );
+            rt.landing_guard = Some(guard);
+            assert_eq!(
+                rt.prepare_local_frame(&mut state, None, None, now),
+                None,
+                "the server would anchor the next correction to z={height}"
+            );
+            // The very next valid engine frame must reach the server.
+            state.pos = guard.target;
+            let landed = now + Duration::from_millis(34);
+            assert_eq!(
+                guard.step(state.pos[2], ground, landed),
+                LandingAction::Wait
+            );
+            rt.landing_guard = Some(guard);
+            assert!(
+                rt.prepare_local_frame(&mut state, None, None, landed)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn landing_frame_keeps_sending_a_real_descent_to_lower_ground() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let mut rt = AsiRuntime::new();
+        let start = Instant::now();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut guard = LandingGuard::new([10., 14., 1000.], 0.0, start);
+        for (i, z) in [405.0, 402.5, 400.0].into_iter().enumerate() {
+            let now = start + Duration::from_millis(35 * (i as u64 + 1));
+            let mut state = PlayerState {
+                pos: [10., 14., z],
+                ..PlayerState::default()
+            };
+            assert_eq!(guard.step(z, Some(65.), now), LandingAction::Wait);
+            rt.landing_guard = Some(guard);
+            assert!(
+                rt.prepare_local_frame(&mut state, None, None, now)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn landing_frame_waits_for_a_fresh_read_after_leaving_the_creator() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let start = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut guard = LandingGuard::new([-5350.9, 3501.2, 65.7], 0.0, start);
+        rt.landing_guard = Some(guard);
+        let mut state = PlayerState {
+            pos: [-200.0, 12.0, 405.0],
+            ..PlayerState::default()
+        };
+        let moved = start + Duration::from_millis(34);
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, moved)
+                .is_none()
+        );
+        let next = moved + Duration::from_millis(9);
+        state.pos = guard.target;
+        assert_eq!(
+            guard.step(state.pos[2], Some(65.), next),
+            LandingAction::Wait
+        );
+        rt.landing_guard = Some(guard);
+        assert!(
+            rt.prepare_local_frame(&mut state, None, None, next)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn landing_frame_keeps_an_unloaded_floor_from_becoming_a_lower_correction_target() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let start = Instant::now();
+        for ground in [Some(68.87841), None] {
+            let mut rt = AsiRuntime::new();
+            rt.state_send = state_send::StateSendPacer::new(start);
+            let mut guard = LandingGuard::new([-5350.9, 3501.2, 65.7], 0.0, start);
+            // The put-back itself only fires on the last read. Publishing any of
+            // the preceding underground samples anchors the server below us.
+            for (ms, z) in [
+                (34, 65.52),
+                (68, 65.18),
+                (102, 64.56),
+                (136, 63.9),
+                (170, 63.10),
+                (204, 62.59),
+            ] {
+                let now = start + Duration::from_millis(ms);
+                let mut state = PlayerState {
+                    pos: [-5350.95, 3501.24, z],
+                    ..PlayerState::default()
+                };
+                let action = guard.step(z, ground, now);
+                assert_eq!(
+                    action,
+                    if ms == 204 {
+                        LandingAction::PutBack
+                    } else {
+                        LandingAction::Wait
+                    }
+                );
+                rt.landing_guard = Some(guard);
+                assert!(
+                    rt.prepare_local_frame(&mut state, None, None, now)
+                        .is_none(),
+                    "sent z={z}"
+                );
+            }
+            let now = start + Duration::from_millis(220);
+            let mut state = PlayerState {
+                pos: guard.target,
+                ..PlayerState::default()
+            };
+            assert_eq!(guard.step(state.pos[2], ground, now), LandingAction::Wait);
+            rt.landing_guard = Some(guard);
+            assert!(
+                rt.prepare_local_frame(&mut state, None, None, now)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn landing_frame_resumes_on_a_low_step_and_does_not_hide_walking_downhill() {
+        use crate::world_sync::{LandingAction, LandingGuard};
+        let start = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut guard = LandingGuard::new([2., 3., 100.], 0.0, start);
+        for (ms, pos, should_send) in [
+            (34, [2., 3., 99.97], true),
+            (68, [2., 3., 99.65], false),
+            (102, [2., 3., 99.64], false),
+            (160, [2., 3., 99.65], true),
+            (800, [3.2, 3., 99.38], true),
+            (834, [3.3, 3., 99.31], true),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            let mut state = PlayerState {
+                pos,
+                ..PlayerState::default()
+            };
+            assert_eq!(guard.step(pos[2], Some(101.), now), LandingAction::Wait);
+            rt.landing_guard = Some(guard);
+            assert_eq!(
+                rt.prepare_local_frame(&mut state, None, None, now)
+                    .is_some(),
+                should_send,
+                "at {ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_session_forgets_grants_and_retries_before_a_reconnect() {
+        for end in [true, false] {
+            let mut rt = runtime_with_cached_inventory();
+            if end {
+                rt.end_session_state();
+            } else {
+                rt.clear_session_intents();
+            }
+            assert!(!crate::world_sync::weapon_allowed(
+                0x01234567,
+                &rt.granted_weapons
+            ));
+            assert!(rt.granted_weapons.is_empty());
+            assert!(rt.pending_local_weapon.is_none());
+            assert_eq!(rt.local_weapon_ammo, LOCAL_WEAPON_DEFAULT_AMMO);
+            assert!(rt.hook_fired_weapons.is_empty());
+            assert_eq!(rt.local_shot_seq, 0);
+            assert!(rt.last_local_shot_at.is_none());
+            assert!(!rt.prev_fire_key_down);
+            assert_no_inventory_from_old_body(&rt);
+        }
+    }
+
+    #[test]
+    fn inventory_session_refreshes_the_wheel_on_a_new_body_but_keeps_current_grants() {
+        let mut rt = runtime_with_cached_inventory();
+        rt.on_local_ped_recreated();
+        assert_no_inventory_from_old_body(&rt);
+        assert!(rt.granted_weapons.contains(&0x01234567));
+        assert_eq!(rt.pending_local_weapon, Some(0x01234567));
+        assert_eq!(
+            rt.local_shot_seq, 87,
+            "model swaps do not restart a connection"
+        );
+    }
+
+    fn assert_no_inventory_from_old_body(rt: &AsiRuntime) {
+        assert!(rt.local_item_try.is_none());
+        assert!(rt.local_weapon_check.is_none());
+        assert!(rt.owned_weapons.is_empty());
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.unowned_holstered, 0);
+        assert!(rt.owned_weapons_read_at.is_none());
+    }
+
+    fn runtime_with_cached_inventory() -> AsiRuntime {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        let item = 0x01234567;
+        rt.granted_weapons.insert(item);
+        rt.pending_local_weapon = Some(item);
+        rt.local_weapon_ammo = 7;
+        rt.local_weapon_check = Some((item, now, false));
+        rt.local_item_try = Some(crate::world_sync::ItemHoldTry::new(0xABC123, now));
+        rt.owned_weapons.push(americasm_scripting::OwnedWeapon {
+            hash: item,
+            group: "test".into(),
+            label: "QA".into(),
+        });
+        rt.owned_weapons_read_at = Some(now);
+        rt.held_weapon = item;
+        rt.unowned_holstered = item;
+        rt.hook_fired_weapons.insert(item);
+        rt.last_local_shot_at = Some(now);
+        rt.local_shot_seq = 87;
+        rt.prev_fire_key_down = true;
+        rt
+    }
+
+    #[test]
+    fn inventory_removal_stops_a_delayed_equip_and_removes_only_the_named_item() {
+        let mut rt = runtime_with_cached_inventory();
+        let other = 0x9abc_def0;
+        rt.granted_weapons.insert(other);
+        rt.owned_weapons.push(americasm_scripting::OwnedWeapon {
+            hash: other,
+            group: "test".into(),
+            label: "new".into(),
+        });
+        let payload =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(rt.held_weapon))])
+                .unwrap();
+        rt.apply_inventory_removal(&payload);
+        assert!(rt.local_weapon_check.is_none());
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.pending_local_weapon, Some(0));
+        assert_eq!(rt.granted_weapons, std::collections::HashSet::from([other]));
+        assert_eq!(rt.owned_weapons.len(), 1);
+        assert_eq!(rt.owned_weapons[0].hash, other);
+    }
+
+    #[test]
+    fn inventory_removal_does_not_cancel_an_unrelated_item_or_its_new_selection() {
+        let mut rt = runtime_with_cached_inventory();
+        let other = 0x9abc_def0;
+        rt.granted_weapons.insert(other);
+        let payload =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(other))]).unwrap();
+        rt.apply_inventory_removal(&payload);
+        assert_eq!(rt.pending_local_weapon, Some(0x01234567));
+        assert!(rt.local_weapon_check.is_some());
+        assert_eq!(rt.held_weapon, 0x01234567);
+        assert!(!rt.granted_weapons.contains(&other));
+
+        rt.granted_weapons.insert(other);
+        rt.pending_local_weapon = Some(other);
+        let old =
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(rt.held_weapon))])
+                .unwrap();
+        rt.apply_inventory_removal(&old);
+        assert_eq!(rt.pending_local_weapon, Some(other));
+        assert!(rt.local_weapon_check.is_none());
+        assert!(rt.granted_weapons.contains(&other));
+    }
+
+    #[test]
+    fn inventory_removal_ignores_invalid_item_ids() {
+        let mut rt = runtime_with_cached_inventory();
+        for payload in [
+            vec![0xff],
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(0)]).unwrap(),
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(-1)]).unwrap(),
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(0x101234567)]).unwrap(),
+        ] {
+            rt.apply_inventory_removal(&payload);
+            assert_eq!(rt.pending_local_weapon, Some(0x01234567));
+            assert!(rt.granted_weapons.contains(&0x01234567));
+        }
+    }
+
+    #[test]
+    fn inventory_removal_preserves_an_item_until_its_last_grant_is_gone() {
+        let mut rt = AsiRuntime::new();
+        let alias = 0x1B06_D571;
+        let item = americasm_proto::game_weapons::game_item_for(alias);
+        assert_ne!(item, alias);
+        rt.granted_weapons.extend([item, alias]);
+        rt.held_weapon = item;
+        let payload = |hash: u32| {
+            americasm_scripting::encode_script_args(&[ScriptValue::Int(i64::from(hash))]).unwrap()
+        };
+        rt.apply_inventory_removal(&payload(item));
+        assert_eq!(rt.held_weapon, item);
+        assert!(rt.pending_local_weapon.is_none());
+        assert!(!rt.granted_weapons.contains(&item));
+        assert!(crate::world_sync::weapon_allowed(item, &rt.granted_weapons));
+        rt.apply_inventory_removal(&payload(alias));
+        assert_eq!(rt.held_weapon, 0);
+        assert_eq!(rt.pending_local_weapon, Some(0));
+        assert!(!crate::world_sync::weapon_allowed(
+            item,
+            &rt.granted_weapons
+        ));
+    }
+
+    #[test]
+    fn vehicle_report_and_world_pose_agree_during_a_contested_driver_seat() {
+        let mut rt = runtime_with_a_driver();
+        for gave_up in [false, true] {
+            rt.seat_yield.as_mut().unwrap().gave_up = gave_up;
+            let car = Some(0x5080);
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                veh_model: 0x2134,
+                seat_idx: 0,
+                ..PlayerState::default()
+            };
+            assert!(
+                rt.prepare_local_frame(&mut state, car, Some(NetEntityId(19)), Instant::now())
+                    .is_none()
+            );
+            assert_eq!(state.veh_net_id, NetEntityId(19));
+            let seat = rt.world_seat(car, state.seat_idx);
+            assert_eq!(
+                seat.index(),
+                0,
+                "the engine seat must still block a remote warp"
+            );
+            assert!(
+                !seat.drives(),
+                "a contested seat must not take over the car pose"
+            );
+            assert!(rt.world_seat(Some(0x7020), 0).drives());
+            assert!(!rt.world_seat(car, 1).drives());
+        }
+        rt.seat_yield = None;
+        assert!(rt.world_seat(Some(0x5080), 0).drives());
+    }
+
+    #[test]
+    fn leaving_a_server_forgets_blocked_and_sliding_steps() {
+        let mut rt = AsiRuntime::new();
+        let (_, anchor) = crate::world_sync::blocked_foot_velocity(
+            [0.; 3], [0., 1.2, 0.], None, Instant::now(),
+        );
+        rt.foot_anchor = Some(anchor);
+        rt.foot_blocked_logged = true;
+        rt.end_session_state();
+        assert!(rt.foot_anchor.is_none());
+        assert!(!rt.foot_blocked_logged);
+    }
+
+    #[test]
+    fn downed_hold_never_revives_a_body_that_is_already_back_up() {
+        let start = Instant::now();
+        let now = start + ENGINE_DEATH_SETTLE;
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.engine_dead_since = Some(start);
+        assert!(rt.should_revive_settled_body(now, true));
+        assert!(!rt.should_revive_settled_body(now, false));
+        assert!(!rt.should_revive_settled_body(now - Duration::from_millis(1), true));
+        rt.engine_death_revives = ENGINE_DEATH_MAX_REVIVES;
+        assert!(!rt.should_revive_settled_body(now, true));
+    }
+
+    #[test]
+    fn downed_hold_requires_a_full_settle_interval_after_a_second_death() {
+        let start = Instant::now();
+        let now = start + ENGINE_DEATH_SETTLE;
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.engine_dead_since = Some(start);
+        rt.engine_alive_since = Some(now - Duration::from_millis(50));
+        assert!(!rt.should_revive_settled_body(now, true));
+        assert!(rt.engine_alive_since.is_none());
+        assert_eq!(rt.engine_dead_since, Some(now));
+        assert!(rt.should_revive_settled_body(now + ENGINE_DEATH_SETTLE, true));
+    }
+
+    #[test]
+    fn downed_hold_does_not_stack_a_ragdoll_on_a_frozen_body() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        assert!(rt.needs_downed_ragdoll(now));
+        rt.downed_ragdoll_at = Some(now);
+        assert!(!rt.needs_downed_ragdoll(now));
+        assert!(rt.needs_downed_ragdoll(now + DOWNED_RAGDOLL_RENEW));
+        rt.downed_ragdoll_at = None;
+        rt.downed_anchor = Some(([1., 2., 3.], 0.));
+        assert!(!rt.needs_downed_ragdoll(now));
+    }
+
+    #[test]
+    fn downed_hold_only_corrects_horizontal_drift_from_an_existing_anchor() {
+        let mut rt = AsiRuntime::new();
+        let pos = [10., 2., 3.];
+        rt.local_downed = true;
+        rt.record_ped_landing(pos, 1., Instant::now());
+        assert_eq!(rt.landing_guard.as_ref().unwrap().target, pos);
+        assert!(rt.downed_anchor.is_none());
+        assert_eq!(rt.downed_drift_correction([30., 2., 3.]), None);
+        rt.downed_anchor = Some((pos, 1.));
+        assert_eq!(rt.downed_drift_correction([10.1, 2., 7.]), None);
+        assert_eq!(rt.downed_drift_correction([30., 2., 3.]), Some((pos, 1.)));
+    }
+
+    #[test]
+    fn downed_hold_follows_a_successful_bring_instead_of_undoing_it_next_tick() {
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.downed_anchor = Some(([10., 2., 3.], 0.));
+        let pos = [30., 2., 3.];
+        rt.queue_life_event(
+            Some(PlayerId(7)),
+            LifeEvent::Teleport(ForceTeleport {
+                pos,
+                heading: 1.5,
+                reason: "script".into(),
+            }),
+        );
+        let tp = rt.pending_force_teleport.take().unwrap();
+        // Queueing alone must leave a failed move or a driver correction untouched.
+        assert_eq!(rt.downed_drift_correction(pos), Some(([10., 2., 3.], 0.)));
+        rt.record_ped_landing(tp.pos, tp.heading, Instant::now());
+        assert_eq!(rt.downed_drift_correction(pos), None);
+        assert_eq!(rt.downed_drift_correction([31., 2., 3.]), Some((pos, 1.5)));
+        assert!(rt.local_downed);
+        assert_eq!(rt.landing_guard.as_ref().unwrap().target, pos);
+    }
+
+    fn pending_hospital_arrival() -> AsiRuntime {
+        let mut rt = AsiRuntime::new();
+        let pos = [-5351., 3492.5, 67.];
+        rt.local_downed = true;
+        rt.pending_local_health = Some((0., true));
+        rt.pending_force_teleport = Some(ForceTeleport {
+            pos,
+            heading: 1.0,
+            reason: "script".into(),
+        });
+        rt.pending_respawn = Some(ServerRespawn {
+            player_id: PlayerId(3),
+            pos,
+            heading: 1.,
+            health: 100.,
+            ped_model: 3,
+        });
+        rt
+    }
+
+    #[test]
+    fn life_order_stops_only_interrupted_actors_across_a_stalled_script_tick() {
+        let local = PlayerId(1);
+        let other = PlayerId(3);
+        let emote = |player_id, clip_hash| AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        for actor in [local, PlayerId(2)] {
+            let died = LifeEvent::Death(PlayerDied {
+                player_id: actor,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1., 1., 10.],
+            });
+            let revived = LifeEvent::Respawn(ServerRespawn {
+                player_id: actor,
+                pos: [3., 4., 30.],
+                heading: 1.,
+                health: 100.,
+                ped_model: 9,
+            });
+            for events in [
+                vec![died.clone()],
+                vec![revived.clone()],
+                vec![died, revived],
+            ] {
+                let mut rt = AsiRuntime::new();
+                let (_, active) = rt.world_sync.emote_state_for_test();
+                active.insert(actor, emote(actor, 7));
+                active.insert(other, emote(other, 8));
+                rt.world_sync.queue_anim_sync(emote(actor, 9));
+                rt.world_sync.queue_anim_sync(emote(other, 10));
+                for event in events {
+                    rt.queue_life_event(Some(local), event);
+                }
+                rt.world_sync.queue_anim_sync(emote(actor, 11));
+                let (pending, active) = rt.world_sync.emote_state_for_test();
+                let clips: Vec<_> = pending.iter().map(|a| a.clip_hash).collect();
+                assert_eq!(clips, [10, 11], "old play survived for {actor:?}");
+                assert!(!active.contains_key(&actor));
+                assert_eq!(active[&other].clip_hash, 8);
+                if actor != local {
+                    assert!(rt.pending_respawn.is_none());
+                    assert!(!rt.local_downed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peer_departure_retires_emotes_drained_during_a_script_stall() {
+        let pid = PlayerId(2);
+        let other = PlayerId(3);
+        let emote = |player_id, clip_hash| AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        for reason in ["routing_bucket", "quit"] {
+            let mut rt = AsiRuntime::new();
+            let (_, active) = rt.world_sync.emote_state_for_test();
+            active.insert(pid, emote(pid, 8));
+            active.insert(other, emote(other, 9));
+            // An earlier background poll already drained these from the transport.
+            rt.world_sync.queue_anim_sync(emote(pid, 10));
+            rt.world_sync.queue_anim_sync(emote(other, 11));
+            handle_client_events(
+                &mut rt,
+                vec![
+                    ClientEvent::PlayerLeft {
+                        player_id: pid,
+                        reason: reason.into(),
+                    },
+                    ClientEvent::PlayerJoined(americasm_proto::PeerInfo {
+                        player_id: pid,
+                        nickname: "Back".into(),
+                        ped_model: 0x1234,
+                    }),
+                ],
+            );
+            // World events for this poll follow its lifecycle events.
+            rt.world_sync.queue_anim_sync(emote(pid, 12));
+            let (pending, active) = rt.world_sync.emote_state_for_test();
+            let clips: Vec<_> = pending.iter().map(|a| a.clip_hash).collect();
+            assert_eq!(clips, [11, 12], "{reason}");
+            assert!(!active.contains_key(&pid), "{reason}");
+            assert_eq!(active[&other].clip_hash, 9);
+        }
+    }
+
+    #[test]
+    fn model_changed_event_interrupts_only_that_actors_emotes() {
+        let mut rt = AsiRuntime::new();
+        let pid = PlayerId(2);
+        let other = PlayerId(3);
+        let emote = |player_id, clip_hash| americasm_proto::AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        rt.world_sync.queue_anim_sync(emote(pid, 10));
+        rt.world_sync.queue_anim_sync(emote(other, 11));
+        {
+            let (_, active) = rt.world_sync.emote_state_for_test();
+            active.insert(pid, emote(pid, 8));
+            active.insert(other, emote(other, 9));
+        }
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::ModelChanged {
+                player_id: pid,
+                ped_model: 0x5678,
+            }],
+        );
+        let (pending, active) = rt.world_sync.emote_state_for_test();
+        let clips: Vec<_> = pending.iter().map(|a| (a.player_id, a.clip_hash)).collect();
+        assert_eq!(clips, [(other, 11)]);
+        assert!(!active.contains_key(&pid));
+        assert_eq!(active[&other].clip_hash, 9);
+    }
+
+    #[test]
+    fn local_ped_recreation_clears_local_emotes_without_touching_peers() {
+        let mut rt = AsiRuntime::new();
+        let local = PlayerId(1);
+        let peer = PlayerId(2);
+        let emote = |player_id, clip_hash| americasm_proto::AnimSync {
+            player_id,
+            dict_hash: 1,
+            clip_hash,
+            phase: 0.,
+            speed: 1.,
+            flags: 0,
+        };
+        rt.world_sync.queue_anim_sync(emote(local, 10));
+        rt.world_sync.queue_anim_sync(emote(peer, 11));
+        {
+            let (_, active) = rt.world_sync.emote_state_for_test();
+            active.insert(local, emote(local, 8));
+            active.insert(peer, emote(peer, 9));
+        }
+        rt.world_sync.interrupt_emote(local);
+        rt.world_sync.queue_anim_sync(emote(local, 12));
+        rt.on_local_ped_recreated_for(Some(local));
+        let (pending, active) = rt.world_sync.emote_state_for_test();
+        let clips: Vec<_> = pending.iter().map(|a| (a.player_id, a.clip_hash)).collect();
+        assert_eq!(clips, [(peer, 11)]);
+        assert!(!active.contains_key(&local));
+        assert_eq!(active[&peer].clip_hash, 9);
+    }
+
+    #[test]
+    fn peer_departure_releases_volume_and_mute_only_on_real_disconnect() {
+        let mut rt = AsiRuntime::new();
+        let pid = PlayerId(2);
+        let other = PlayerId(3);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_player_volume(pid, 0.3);
+        engine.set_player_muted(pid, true);
+        engine.set_player_volume(other, 0.5);
+        rt.voice = Some(engine);
+        let leave = |reason: &str| ClientEvent::PlayerLeft {
+            player_id: pid,
+            reason: reason.into(),
+        };
+        handle_client_events(&mut rt, vec![leave("routing_bucket")]);
+        assert_eq!(rt.voice.as_ref().unwrap().player_effective_gain(pid), 0.);
+        handle_client_events(&mut rt, vec![leave("quit")]);
+        let voice = rt.voice.as_mut().unwrap();
+        assert_eq!(voice.player_effective_gain(other), 0.5);
+        assert_eq!(voice.player_effective_gain(pid), 1.);
+        assert!(voice.toggle_player_mute(pid));
+    }
+
+    #[test]
+    fn peer_departure_preserves_authorized_radio_without_playing_queued_proximity() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        let pid = PlayerId(2);
+        let mut voice = LiveAudioEngine::headless();
+        voice.set_radio_freq(42);
+        voice.ingest_rx_frames(
+            (1..=4).map(|seq| americasm_proto::VoiceFrame {
+                speaker_id: pid,
+                seq,
+                codec_id: americasm_voice::CODEC_PCM16,
+                sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: if seq == 1 { 0 } else { 42 },
+                data: vec![1; 640],
+            }),
+            now,
+        );
+        rt.voice = Some(voice);
+        handle_client_events(
+            &mut rt,
+            vec![ClientEvent::PlayerLeft {
+                player_id: pid,
+                reason: "routing_bucket".into(),
+            }],
+        );
+        let voice = rt.voice.as_mut().unwrap();
+        let listener = americasm_voice::ListenerPose::from_pos_heading([0.; 3], 0.);
+        let distant = [(pid, [1000.; 3])].into();
+        assert!(
+            voice.step_rx_mix(listener, &distant, now),
+            "first playout must be radio"
+        );
+    }
+
+    #[test]
+    fn peer_departure_clears_the_speaking_face_and_proximity_audio_before_rejoin() {
+        let now = Instant::now();
+        for reason in ["quit", "routing_bucket"] {
+            let mut rt = AsiRuntime::new();
+            let pid = PlayerId(2);
+            let other = PlayerId(3);
+            rt.active_speakers.insert(pid, SpeakerActivity::nearby(now));
+            rt.active_speakers
+                .insert(other, SpeakerActivity::nearby(now));
+            let mut engine = LiveAudioEngine::headless();
+            engine.ingest_rx_frames(
+                (1..=3).map(|seq| americasm_proto::VoiceFrame {
+                    speaker_id: pid,
+                    seq,
+                    codec_id: americasm_voice::CODEC_PCM16,
+                    sample_rate: americasm_voice::VOICE_SAMPLE_RATE_HZ,
+                    channels: 1,
+                    range: VoiceRange::Normal,
+                    radio_freq: 0,
+                    data: vec![1; 640],
+                }),
+                now,
+            );
+            rt.voice = Some(engine);
+            handle_client_events(
+                &mut rt,
+                vec![ClientEvent::PlayerLeft {
+                    player_id: pid,
+                    reason: reason.into(),
+                }],
+            );
+            let voice = rt.voice.as_mut().unwrap();
+            let listener = americasm_voice::ListenerPose::from_pos_heading([0.; 3], 0.);
+            assert!(
+                !voice.step_rx_mix(listener, &HashMap::new(), now),
+                "{reason}"
+            );
+            assert_eq!(voice.status().active_speakers, 0);
+            assert!(!rt.active_speakers.contains_key(&pid));
+            assert!(rt.active_speakers.contains_key(&other));
+        }
+    }
+
+    #[test]
+    fn life_order_script_and_native_spawns_follow_delivery_order() {
+        let join = americasm_scripting::encode_script_args(&[ScriptValue::Map(
+            [
+                ("x".into(), ScriptValue::Float(5.)),
+                ("y".into(), ScriptValue::Float(7.)),
+                ("z".into(), ScriptValue::Float(30.)),
+                ("heading".into(), ScriptValue::Float(1.)),
+                ("reason".into(), ScriptValue::Str("join".into())),
+            ]
+            .into(),
+        )])
+        .unwrap();
+        let mut rt = pending_hospital_arrival();
+        let hospital = rt.pending_respawn.take().unwrap();
+        let me = Some(hospital.player_id);
+        rt.pending_force_teleport = None;
+        rt.queue_life_event(me, LifeEvent::Respawn(hospital.clone()));
+        rt.queue_life_event(me, LifeEvent::ScriptSpawn(join));
+        assert_eq!(rt.server_join_spawn, Some(([5., 7., 30.], 1.)));
+        assert_eq!(rt.pending_respawn.as_ref().unwrap().pos, [5., 7., 30.]);
+        rt.queue_life_event(me, LifeEvent::Respawn(hospital.clone()));
+        rt.queue_life_event(me, LifeEvent::ScriptSpawn(Vec::new()));
+        assert_eq!(rt.pending_respawn, Some(hospital));
+        assert_eq!(rt.server_join_spawn, Some(([5., 7., 30.], 1.)));
+    }
+
+    #[test]
+    fn life_order_new_body_and_disconnect_do_not_inherit_the_wrong_life() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        let me = Some(revive.player_id);
+        let died = LifeEvent::Death(PlayerDied {
+            player_id: revive.player_id,
+            killer_id: None,
+            weapon_hash: 0,
+            pos: revive.pos,
+        });
+        rt.queue_life_event(me, died.clone());
+        rt.on_local_ped_recreated();
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        assert!(!rt.prepare_downed_update());
+        assert!(rt.pending_force_teleport.is_none());
+        let spawn = rt.pending_respawn.take().unwrap();
+        assert!(rt.begin_respawn(&spawn));
+        assert!(!rt.local_downed);
+        assert!(rt.pending_local_health.is_none());
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        rt.queue_life_event(me, died);
+        rt.on_local_ped_recreated();
+        assert!(rt.downed_after_respawn);
+        rt.end_session_state();
+        assert!(!rt.local_downed && !rt.downed_after_respawn);
+        assert!(rt.pending_respawn.is_none() && rt.pending_local_health.is_none());
+        rt.queue_life_event(me, LifeEvent::Respawn(revive));
+        let next = rt.pending_respawn.take().unwrap();
+        assert!(!rt.begin_respawn(&next));
+        assert!(!rt.local_downed);
+    }
+
+    #[test]
+    fn life_order_peer_events_leave_the_drivers_correction_alone() {
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield = None;
+        let me = Some(PlayerId(1));
+        let driver = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let correction = ForceTeleport {
+            pos: [1., 2., 30.],
+            heading: 1.,
+            reason: "correction".into(),
+        };
+        rt.queue_life_event(me, LifeEvent::Teleport(correction.clone()));
+        for peer in [PlayerId(2), PlayerId(3)] {
+            rt.queue_life_event(
+                me,
+                LifeEvent::Death(PlayerDied {
+                    player_id: peer,
+                    killer_id: None,
+                    weapon_hash: 0,
+                    pos: [3., 4., 30.],
+                }),
+            );
+            rt.queue_life_event(
+                me,
+                LifeEvent::Respawn(ServerRespawn {
+                    player_id: peer,
+                    pos: [8., 9., 30.],
+                    heading: 2.,
+                    health: 50.,
+                    ped_model: 0,
+                }),
+            );
+        }
+        assert_eq!(rt.local_health, 100.);
+        assert!(!rt.local_downed);
+        assert!(rt.pending_respawn.is_none() && rt.pending_local_health.is_none());
+        assert_eq!(rt.pending_force_teleport.as_ref(), Some(&correction));
+        assert_eq!(
+            rt.correction_vehicle(Some(0x5080), Some(&driver), Some(NetEntityId(19))),
+            Some(0x5080)
+        );
+    }
+
+    #[test]
+    fn life_order_later_move_updates_both_stages_of_body_recovery() {
+        let at = Instant::now();
+        let mut rt = AsiRuntime::new();
+        let move_to = ForceTeleport {
+            pos: [2., 9., 33.],
+            heading: 2.,
+            reason: "script".into(),
+        };
+        for recreating in [false, true] {
+            let prior = Some((at, [1., 2., 30.], 0.));
+            if recreating {
+                rt.death_loop_fix = prior;
+            } else {
+                rt.last_respawn_exec = prior;
+            }
+            rt.queue_life_event(Some(PlayerId(3)), LifeEvent::Teleport(move_to.clone()));
+            let target = if recreating {
+                rt.death_loop_fix.take()
+            } else {
+                rt.last_respawn_exec.take()
+            };
+            assert_eq!(target, Some((at, move_to.pos, move_to.heading)));
+        }
+    }
+
+    #[test]
+    fn life_order_damage_after_revive_replaces_only_the_health() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        let me = Some(revive.player_id);
+        let hit = americasm_proto::DamageAck {
+            shot_seq: 5,
+            shooter_id: PlayerId(4),
+            victim_id: revive.player_id,
+            weapon_hash: 0,
+            accepted: true,
+            damage: 25.,
+            remaining_health: 75.,
+            lethal: false,
+            hit_pos: revive.pos,
+        };
+        rt.queue_life_event(me, LifeEvent::Respawn(revive.clone()));
+        rt.queue_life_event(me, LifeEvent::Damage(hit));
+        rt.prepare_downed_update();
+        let spawn = rt.pending_respawn.take().unwrap();
+        assert_eq!(spawn.pos, revive.pos);
+        rt.begin_respawn(&spawn);
+        assert!(!rt.local_downed);
+        assert_eq!(rt.local_health, 75.);
+    }
+
+    #[test]
+    fn life_order_revive_then_move_uses_only_the_new_destination() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        let mut station = rt.pending_force_teleport.take().unwrap();
+        station.pos[1] += 50.;
+        station.heading = 2.;
+        let me = Some(revive.player_id);
+        rt.queue_life_event(me, LifeEvent::Respawn(revive));
+        rt.queue_life_event(me, LifeEvent::Teleport(station.clone()));
+        assert!(!rt.prepare_downed_update());
+        let spawn = rt.pending_respawn.take().unwrap();
+        assert_eq!((spawn.pos, spawn.heading), (station.pos, station.heading));
+        assert!(rt.pending_force_teleport.is_none(), "must not move the car");
+        assert!(rt.begin_respawn(&spawn));
+        assert!(!rt.local_downed);
+        assert_eq!(rt.local_health, 100.);
+    }
+
+    #[test]
+    fn life_order_revive_then_death_keeps_the_new_downed_state() {
+        let mut rt = pending_hospital_arrival();
+        let revive = rt.pending_respawn.take().unwrap();
+        rt.pending_force_teleport = None;
+        let me = Some(revive.player_id);
+        let died = PlayerDied {
+            player_id: revive.player_id,
+            killer_id: None,
+            weapon_hash: 0,
+            pos: revive.pos,
+        };
+        rt.queue_life_event(me, LifeEvent::Respawn(revive));
+        rt.queue_life_event(me, LifeEvent::Death(died));
+        rt.prepare_downed_update();
+        let spawn = rt.pending_respawn.take().unwrap();
+        rt.begin_respawn(&spawn);
+        assert!(rt.local_downed);
+        assert_eq!(rt.local_health, 0.);
+        assert_eq!(rt.pending_local_health, Some((0., true)));
+    }
+
+    #[test]
+    fn life_order_respawn_supersedes_any_earlier_teleport_or_correction() {
+        let me = PlayerId(1);
+        for (reason, local_downed, same_pos) in [
+            ("correction", false, false),
+            ("script", false, false),
+            ("script", false, true),
+            ("death loop fix", true, false),
+        ] {
+            let mut rt = AsiRuntime::new();
+            rt.local_downed = local_downed;
+            let tp_a = americasm_proto::ForceTeleport {
+                pos: [10.0, 20.0, 30.0],
+                heading: 0.5,
+                reason: reason.into(),
+            };
+            let respawn_b = ServerRespawn {
+                player_id: me,
+                pos: if same_pos {
+                    tp_a.pos
+                } else {
+                    [100.0, 200.0, 30.0]
+                },
+                heading: 1.0,
+                health: 200.0,
+                ped_model: 0,
+            };
+            rt.queue_life_event(Some(me), LifeEvent::Teleport(tp_a));
+            rt.queue_life_event(Some(me), LifeEvent::Respawn(respawn_b.clone()));
+            assert!(
+                rt.pending_force_teleport.is_none(),
+                "stale Teleport(A) survived Respawn(B) for reason={reason} downed={local_downed} same_pos={same_pos}"
+            );
+            assert_eq!(
+                rt.pending_respawn.as_ref().map(|r| r.pos),
+                Some(respawn_b.pos)
+            );
+            // A later Teleport(C) arriving AFTER Respawn(B) folds into the pending respawn
+            // destination so the revived ped is placed once at C without an extra teleport.
+            let tp_c = americasm_proto::ForceTeleport {
+                pos: [300.0, 400.0, 30.0],
+                heading: 2.0,
+                reason: "script".into(),
+            };
+            rt.queue_life_event(Some(me), LifeEvent::Teleport(tp_c.clone()));
+            assert!(rt.pending_force_teleport.is_none());
+            assert_eq!(
+                rt.pending_respawn.as_ref().map(|r| (r.pos, r.heading)),
+                Some((tp_c.pos, tp_c.heading))
+            );
+        }
+    }
+
+    #[test]
+    fn hospital_arrival_consumes_only_the_duplicate_vehicle_move() {
+        let mut rt = pending_hospital_arrival();
+        let hold = rt.prepare_downed_update();
+        assert!(
+            rt.pending_force_teleport.is_none(),
+            "must not take the driver's car with them"
+        );
+        assert!(
+            rt.pending_respawn.is_some() && rt.local_downed,
+            "respawn still has to unseat the player"
+        );
+        assert!(!hold);
+        assert!(rt.pending_local_health.is_none());
+    }
+
+    #[test]
+    fn hospital_arrival_never_consumes_an_unrelated_teleport_or_hold() {
+        let mut rt = pending_hospital_arrival();
+        rt.pending_force_teleport.as_mut().unwrap().pos[1] += 5.;
+        rt.prepare_downed_update();
+        assert!(rt.pending_force_teleport.is_some());
+        let mut rt = pending_hospital_arrival();
+        rt.pending_force_teleport.as_mut().unwrap().reason = "correction".into();
+        rt.prepare_downed_update();
+        assert!(rt.pending_force_teleport.is_some());
+        let mut rt = pending_hospital_arrival();
+        rt.pending_respawn = None;
+        assert!(rt.prepare_downed_update());
+        assert!(rt.pending_force_teleport.is_some() && rt.pending_local_health.is_some());
+    }
+
+    #[test]
+    fn hospital_arrival_cancels_a_mid_frame_downed_hold_even_without_a_teleport() {
+        let mut rt = pending_hospital_arrival();
+        rt.pending_force_teleport = None;
+        assert!(!rt.prepare_downed_update());
+        assert!(rt.pending_local_health.is_none());
+    }
+
+    #[test]
+    fn downed_ped_session_cancels_the_old_death_and_revive_clock() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.env_death_at = Some(now);
+        rt.engine_dead_since = Some(now);
+        rt.engine_death_revives = ENGINE_DEATH_MAX_REVIVES;
+        rt.engine_alive_since = Some(now);
+        rt.downed_walk_since = Some(now);
+        rt.downed_watch_at = Some(now);
+        rt.end_session_state();
+        assert!(rt.engine_alive_since.is_none());
+        assert!(rt.downed_walk_since.is_none());
+        assert!(rt.downed_watch_at.is_none());
+        assert!(!rt.local_downed);
+        assert!(rt.env_death_at.is_none());
+        assert!(!rt.local_engine_dead);
+        assert!(rt.engine_dead_since.is_none());
+        assert_eq!(rt.engine_death_revives, 0);
+    }
+
+    #[test]
+    fn downed_ped_recreated_cannot_reuse_the_old_body_hold_even_at_the_same_address() {
+        let mut rt = AsiRuntime::new();
+        rt.downed_frozen_ped = 0x30000;
+        rt.downed_anchor = Some(([25., 35., 54.], 0.));
+        rt.downed_ragdoll_at = Some(Instant::now());
+        rt.local_downed = true;
+        rt.engine_alive_since = Some(Instant::now());
+        rt.downed_walk_since = Some(Instant::now());
+        rt.on_local_ped_recreated();
+        assert!(rt.engine_alive_since.is_none());
+        assert!(rt.downed_walk_since.is_none());
+        assert!(rt.local_downed);
+        assert_eq!(rt.downed_frozen_ped, 0);
+        assert!(rt.downed_anchor.is_none());
+        assert!(rt.downed_ragdoll_at.is_none());
+        assert_eq!(rt.pending_local_health, Some((0.0, true)));
+    }
+
+    #[test]
+    fn downed_ped_recreated_during_respawn_must_not_hold_the_new_body() {
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        rt.local_engine_dead = true;
+        rt.pending_respawn = Some(ServerRespawn {
+            player_id: PlayerId(2),
+            pos: [1., 2., 3.],
+            heading: 0.,
+            health: 100.,
+            ped_model: 1,
+        });
+        rt.on_local_ped_recreated();
+        assert_eq!(rt.pending_local_health, None);
+        assert!(rt.pending_respawn.is_some());
+        assert!(!rt.local_engine_dead);
+    }
+
+    #[test]
+    fn model_swap_health_rebases_the_new_body_without_reusing_an_engine_reading() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.local_health_server = 37.;
+        let mut old = crate::world_sync::HealthRef::new(67., now);
+        old.capture(80., now + crate::world_sync::HealthRef::SETTLE);
+        rt.health_ref = Some(old);
+        rt.complete_local_model_swap(now + Duration::from_secs(1));
+        let fresh = rt
+            .health_ref
+            .as_ref()
+            .expect("replacement starts at the player's HP");
+        assert!(!fresh.captured());
+        assert_eq!(fresh.server_health(100., SERVER_FULL_HEALTH), 37.);
+    }
+
+    #[test]
+    fn model_swap_health_uses_the_revive_applied_after_this_ticks_health_sample() {
+        for (previous, revived, expected) in [(0., 37., 37.), (12., 81., 81.), (13., 150., 100.)] {
+            let mut rt = pending_hospital_arrival();
+            rt.local_health_server = previous;
+            let mut spawn = rt.pending_respawn.take().unwrap();
+            spawn.health = revived;
+            rt.begin_respawn(&spawn);
+            rt.complete_local_model_swap(Instant::now());
+            assert_eq!(rt.local_health_server, expected);
+            assert_eq!(rt.model_swap_health(), expected);
+        }
+    }
+
+    #[test]
+    fn model_swap_health_keeps_a_newer_death_downed() {
+        let mut rt = pending_hospital_arrival();
+        rt.queue_death();
+        let spawn = rt.pending_respawn.take().unwrap();
+        rt.begin_respawn(&spawn);
+        rt.complete_local_model_swap(Instant::now());
+        assert_eq!(rt.model_swap_health(), 0.);
+        assert_eq!(rt.pending_local_health, Some((0., true)));
+        assert!(rt.health_ref.is_none());
+    }
+
+    #[test]
+    fn model_swap_health_does_not_restore_the_previous_servers_value() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        rt.local_swap_health_until = Some(now + LOCAL_SWAP_HEALTH_WINDOW);
+        rt.local_health_server = 19.;
+        rt.end_session_state();
+        // Keep protecting the just-created ped, but the old session no longer owns its HP.
+        assert_eq!(
+            rt.local_swap_health_until,
+            Some(now + LOCAL_SWAP_HEALTH_WINDOW)
+        );
+        assert_eq!(rt.local_health_server, SERVER_FULL_HEALTH);
+    }
+
+    #[test]
+    fn downed_ped_replacement_rechecks_the_health_component_at_a_reused_address() {
+        let mut rt = AsiRuntime::new();
+        let now = Instant::now();
+        rt.health_max_ped = 0x30000;
+        rt.health_max_tries = 0;
+        rt.dead_threshold_at = Some(now);
+        rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
+        rt.on_local_ped_recreated();
+        assert_ne!(rt.health_max_ped, 0x30000);
+        assert!(rt.dead_threshold_at.is_none());
+        assert!(rt.health_ref.is_none());
+        assert_eq!(rt.pending_local_health, None);
     }
 
     #[test]
@@ -8497,6 +10767,34 @@ mod tests {
         let mut fresh = AsiRuntime::new();
         fresh.install_transport(ClientTransport::new(), "connect");
         assert!(!fresh.pending_despawn_all);
+    }
+
+    #[test]
+    fn auto_connect_selects_a_distinct_nui_profile_for_each_server() {
+        let mut rt = AsiRuntime::new();
+        let mut previous = None;
+        for server in ["first.example:30120", "second.example:30120"] {
+            rt.config.server = server.to_owned();
+            rt.install_transport(ClientTransport::new(), "reconnecting");
+            let root = Path::new("mp").join("nui-cache");
+            let profile =
+                americasm_nui::nui_profile_dir_for_server(&root, &rt.last_connected_endpoint);
+            let expected = americasm_nui::nui_profile_dir_for_server(&root, server);
+            assert_eq!(
+                profile, expected,
+                "wrong server profile on automatic connection"
+            );
+            if std::env::var("AMERICASM_NUI").as_deref() == Ok("0") {
+                assert!(rt.nui_cache_dir.is_none());
+            } else {
+                assert_eq!(
+                    rt.nui_cache_dir.as_deref().and_then(Path::file_name),
+                    expected.file_name()
+                );
+            }
+            assert_ne!(previous.as_ref(), Some(&profile));
+            previous = Some(profile);
+        }
     }
 
     #[test]

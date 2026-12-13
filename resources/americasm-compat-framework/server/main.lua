@@ -16,8 +16,68 @@ local MAX_AMOUNT = 1000000000
 local MAX_ITEM_COUNT = 1000000
 local DEFAULT_JOB = { name = "unemployed", label = "Unemployed", grade = 0, grade_name = "unemployed", grade_label = "Unemployed", onduty = false, salary = 0 }
 
+local MAX_OFFLINE_RECORDS = 512
+
 local players = {}   -- [src] = record
-local byIdentifier = {} -- identifier -> record (kept across reconnects for this server session)
+local byIdentifier = {} -- identifier -> record (bounded offline cache for reconnects)
+local offlineOrder = {} -- FIFO queue of { id = identifier, seq = seq }
+local offlineHead = 1
+local offlineTail = 0
+local offlineCount = 0
+local nextOfflineSeq = 0
+
+local function isDefaultRecord(rec)
+    if rec == nil then
+        return true
+    end
+    if rec.money == nil
+        or rec.money.cash ~= START_CASH
+        or rec.money.bank ~= START_BANK
+        or (rec.money.black_money or 0) ~= 0
+    then
+        return false
+    end
+    local job = rec.job
+    if job == nil
+        or job.name ~= DEFAULT_JOB.name
+        or job.label ~= DEFAULT_JOB.label
+        or job.grade ~= DEFAULT_JOB.grade
+        or job.grade_name ~= DEFAULT_JOB.grade_name
+        or job.grade_label ~= DEFAULT_JOB.grade_label
+        or job.onduty ~= DEFAULT_JOB.onduty
+        or job.salary ~= DEFAULT_JOB.salary
+    then
+        return false
+    end
+    if next(rec.items) ~= nil or next(rec.metadata) ~= nil then
+        return false
+    end
+    return true
+end
+
+local function enqueueOfflineRecord(rec)
+    nextOfflineSeq = nextOfflineSeq + 1
+    rec._offlineSeq = nextOfflineSeq
+    offlineTail = offlineTail + 1
+    offlineOrder[offlineTail] = { id = rec.identifier, seq = nextOfflineSeq }
+    offlineCount = offlineCount + 1
+    while offlineCount > MAX_OFFLINE_RECORDS and offlineHead <= offlineTail do
+        local entry = offlineOrder[offlineHead]
+        offlineOrder[offlineHead] = nil
+        offlineHead = offlineHead + 1
+        local candidate = entry and byIdentifier[entry.id]
+        if candidate ~= nil and candidate.source == nil and candidate._offlineSeq == entry.seq then
+            byIdentifier[entry.id] = nil
+            offlineCount = offlineCount - 1
+        end
+    end
+    if offlineHead > offlineTail then
+        offlineOrder = {}
+        offlineHead = 1
+        offlineTail = 0
+        offlineCount = 0
+    end
+end
 
 local function started(name)
     return type(GetResourceState) == "function" and GetResourceState(name) == "started"
@@ -97,6 +157,11 @@ local function ensureRecord(src, name)
             metadata = {},
         }
         byIdentifier[identifier] = rec
+    elseif rec._offlineSeq ~= nil then
+        rec._offlineSeq = nil
+        if offlineCount > 0 then
+            offlineCount = offlineCount - 1
+        end
     end
     rec.source = src
     rec.name = name or rec.name or ("Player " .. src)
@@ -256,6 +321,11 @@ AddEventHandler("playerDropped", function(src, reason)
         TriggerEvent("QBCore:Server:OnPlayerUnload", id)
         rec.source = nil
         players[id] = nil
+        if isDefaultRecord(rec) then
+            byIdentifier[rec.identifier] = nil
+        else
+            enqueueOfflineRecord(rec)
+        end
     end
 end)
 
