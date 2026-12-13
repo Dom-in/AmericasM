@@ -1698,8 +1698,10 @@ fn finish_committed(entries: &[JournalEntry]) {
 /// files could not be put back: the journal and every backup stay for the next attempt.
 pub fn recover_interrupted_update(target_dir: &Path) -> Result<UpdateRecovery, InstallerError> {
     let journal = target_dir.join(UPDATE_JOURNAL_FILENAME);
-    if !journal.exists() && fs::symlink_metadata(&journal).is_err() {
-        return Ok(UpdateRecovery::Nothing);
+    match fs::symlink_metadata(&journal) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(UpdateRecovery::Nothing),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
     }
     let _lock = acquire_update_lock(target_dir)?;
     match fs::symlink_metadata(&journal) {
@@ -2700,6 +2702,27 @@ mod tests {
                 ]
             }}"#
         )
+    }
+
+    #[test]
+    fn journal_metadata_errors_are_not_a_clean_recovery() {
+        let invalid = Path::new("unreadable\0target");
+        assert!(recover_interrupted_update(invalid).is_err());
+    }
+
+    #[test]
+    fn release_line_distinguishes_the_two_v2_tags() {
+        let tag = "v2.0.0";
+        let stale = complete_release_json(tag, "2026-12-09T12:00:00Z");
+        let current = complete_release_json(tag, "2026-12-13T12:00:00Z");
+        assert!(resolve_github_release_check("1.5.2", &stale, || Ok(format!("[{stale}]"))).is_err());
+        let next = resolve_github_release_check("1.5.2", &current, || panic!("unexpected fallback"))
+            .expect("full assets from the current release line");
+        assert_eq!(next.tag_name, tag);
+        assert!(next.update_available);
+        let same = resolve_github_release_check("2.0.0", &current, || panic!("unexpected fallback"))
+            .unwrap();
+        assert!(!same.update_available);
     }
 
     #[test]
