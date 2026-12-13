@@ -179,6 +179,8 @@ pub struct NuiManager {
     mounted_frames: BTreeMap<String, MountedNuiFrame>,
     /// Mounted resource frames hidden under active F07 Streamer Privacy Mode.
     hidden_frames: BTreeSet<String>,
+    /// Page sound muted (`set_audio_muted`), sent again to a newly attached backend.
+    audio_muted: bool,
     /// Keyed by (owning resource or `None` for host, callback name).
     callbacks: HashMap<(Option<String>, String), NuiCallbackFn>,
     outbound_messages: VecDeque<String>,
@@ -257,6 +259,7 @@ impl NuiManager {
             active_url: None,
             mounted_frames: BTreeMap::new(),
             hidden_frames: BTreeSet::new(),
+            audio_muted: false,
             callbacks: HashMap::new(),
             outbound_messages: VecDeque::with_capacity(64),
             outbound_resource_messages: VecDeque::with_capacity(64),
@@ -328,6 +331,9 @@ impl NuiManager {
                         width: self.surface.width,
                         height: self.surface.height,
                     });
+                }
+                if self.audio_muted {
+                    bridge.send(NuiHostCmd::SetAudioMuted { muted: true });
                 }
                 self.bridge = Some(bridge);
                 true
@@ -433,6 +439,25 @@ impl NuiManager {
             }
         }
         Ok(frame)
+    }
+
+    /// Mutes or unmutes the sound of every NUI page and DUI (streamer mode: music in a page can
+    /// be copyrighted). The game's own sound and voice chat keep playing. Returns `true` if the
+    /// state changed.
+    pub fn set_audio_muted(&mut self, muted: bool) -> bool {
+        if self.audio_muted == muted {
+            return false;
+        }
+        self.audio_muted = muted;
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::SetAudioMuted { muted });
+        }
+        true
+    }
+
+    /// Whether NUI page sound is muted (`set_audio_muted`).
+    pub const fn is_audio_muted(&self) -> bool {
+        self.audio_muted
     }
 
     /// Hides or restores a resource's NUI frame (F07 Streamer Privacy Mode).

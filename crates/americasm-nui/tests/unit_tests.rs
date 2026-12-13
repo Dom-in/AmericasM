@@ -1440,3 +1440,28 @@ fn f07_set_frame_hidden_encodes_coalesces_releases_focus_and_blocks_hidden_focus
     assert!(nui.focus().has_focus);
     assert_eq!(nui.focus_owner(), Some("bank-ui"));
 }
+
+#[test]
+fn audio_mute_is_native_only_coalesces_and_is_idempotent() {
+    use americasm_nui::webview2::{BoundedNuiCommandQueue, encode_host_cmd_json};
+    use americasm_nui::NuiHostCmd;
+
+    // Applied by the native webview (`put_IsMuted`), never sent to the page as JSON.
+    assert_eq!(encode_host_cmd_json(&NuiHostCmd::SetAudioMuted { muted: true }), None);
+
+    // Only the last of several queued mute changes is kept.
+    let mut q = BoundedNuiCommandQueue::new();
+    q.push(NuiHostCmd::SetAudioMuted { muted: true });
+    q.push(NuiHostCmd::SetAudioMuted { muted: false });
+    q.push(NuiHostCmd::SetAudioMuted { muted: true });
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.coalesced_count(), 2);
+
+    let mut nui = NuiManager::new_headless();
+    assert!(!nui.is_audio_muted());
+    assert!(nui.set_audio_muted(true));
+    assert!(!nui.set_audio_muted(true), "idempotent mute");
+    assert!(nui.is_audio_muted());
+    assert!(nui.set_audio_muted(false));
+    assert!(!nui.is_audio_muted());
+}
