@@ -13168,6 +13168,41 @@ mod f06_production_wiring_tests {
             None
         );
 
+        // Security regression (#259): untrusted third-party NUI resource MUST NOT invoke `blocks:*`
+        // callbacks to silently unblock or mutate the player's local F06 block list.
+        handle_player_block_console_command(&mut rt, "block", "2 both");
+        assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(
+            rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
+        rt.resources
+            .nui_mut()
+            .enqueue_inbound_callback(americasm_nui::NuiCallbackRequest {
+                resource: "evil-third-party-nui".to_owned(),
+                callback: "blocks:unblock".to_owned(),
+                req_id: 99,
+                payload_json: r#"{"playerId":2}"#.to_owned(),
+            })
+            .expect("enqueue untrusted callback");
+        let untrusted_flush = rt.resources.poll_and_tick(
+            Instant::now(),
+            std::collections::BTreeMap::new(),
+            rt.transport.state_bags(),
+            &[],
+            None,
+        );
+        assert!(
+            untrusted_flush.player_block_nui_callbacks.is_empty(),
+            "third-party NUI resource MUST be rejected from invoking F06 blocks:* callbacks"
+        );
+        apply_client_script_flush(&mut rt, untrusted_flush);
+        assert!(rt.player_blocks.should_block_voice(PlayerId(2)));
+        assert!(
+            rt.player_blocks
+                .should_block_text(americasm_proto::MessageOrigin::Player(PlayerId(2)))
+        );
+
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

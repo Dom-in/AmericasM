@@ -15,6 +15,8 @@
     orbitDragging: false,
     orbitLastX: 0,
     lastScoreboard: null,
+    hasBlockState: false,
+    blockStateByPid: new Map(),
   };
 
   function postNui(callbackName, payload) {
@@ -264,17 +266,24 @@
       const actionTd = document.createElement("td");
       actionTd.className = "row-actions";
       if (p.canBlock) {
+        const cached = state.blockStateByPid.get(Number(p.id));
+        const voiceBlocked = state.hasBlockState
+          ? Boolean(cached && cached.voice)
+          : Boolean(p.voiceBlocked);
+        const textBlocked = state.hasBlockState
+          ? Boolean(cached && cached.text)
+          : Boolean(p.textBlocked);
         const voiceBtn = document.createElement("button");
         voiceBtn.type = "button";
-        voiceBtn.className = p.voiceBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
-        voiceBtn.textContent = p.voiceBlocked ? "Unblock Voice" : "Block Voice";
+        voiceBtn.className = voiceBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
+        voiceBtn.textContent = voiceBlocked ? "Unblock Voice" : "Block Voice";
         voiceBtn.addEventListener("click", function () {
           postNui("blocks:toggleVoice", { playerId: p.id });
         });
         const textBtn = document.createElement("button");
         textBtn.type = "button";
-        textBtn.className = p.textBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
-        textBtn.textContent = p.textBlocked ? "Unblock Text" : "Block Text";
+        textBtn.className = textBlocked ? "btn btn-danger-flat" : "btn btn-ghost";
+        textBtn.textContent = textBlocked ? "Unblock Text" : "Block Text";
         textBtn.addEventListener("click", function () {
           postNui("blocks:toggleText", { playerId: p.id });
         });
@@ -533,20 +542,19 @@
         renderScoreboard(msg);
         break;
       case "blocks:state":
-        if (state.activeView === "view-scoreboard" && state.lastScoreboard && Array.isArray(state.lastScoreboard.players)) {
-          const byPid = new Map();
-          if (Array.isArray(msg.entries)) {
-            for (const entry of msg.entries) {
-              if (entry && entry.onlinePlayerId != null) {
-                byPid.set(Number(entry.onlinePlayerId), entry);
-              }
+        state.hasBlockState = true;
+        state.blockStateByPid = new Map();
+        if (Array.isArray(msg.entries)) {
+          for (const entry of msg.entries) {
+            if (entry && entry.onlinePlayerId != null) {
+              state.blockStateByPid.set(Number(entry.onlinePlayerId), {
+                voice: Boolean(entry.voice),
+                text: Boolean(entry.text),
+              });
             }
           }
-          for (const p of state.lastScoreboard.players) {
-            const entry = byPid.get(Number(p.id));
-            p.voiceBlocked = Boolean(entry && entry.voice);
-            p.textBlocked = Boolean(entry && entry.text);
-          }
+        }
+        if (state.activeView === "view-scoreboard" && state.lastScoreboard) {
           renderScoreboard(state.lastScoreboard);
         }
         break;

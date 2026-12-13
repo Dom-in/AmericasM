@@ -1123,15 +1123,22 @@ impl ClientResourceManager {
         let mut player_block_nui_callbacks = Vec::new();
         for req in inbound_nui {
             if is_player_block_nui_callback(&req.callback) {
-                let (ok, reply_json) = match parse_nui_player_id(&req.payload_json) {
-                    Some(pid) => {
-                        player_block_nui_callbacks.push((req.callback.clone(), pid));
-                        (true, r#"{"ok":true}"#.to_owned())
-                    }
-                    None => (
+                let (ok, reply_json) = if req.resource != "americasm-core-ui" {
+                    (
                         false,
-                        r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
-                    ),
+                        r#"{"ok":false,"error":"forbidden_resource"}"#.to_owned(),
+                    )
+                } else {
+                    match parse_nui_player_id(&req.payload_json) {
+                        Some(pid) => {
+                            player_block_nui_callbacks.push((req.callback.clone(), pid));
+                            (true, r#"{"ok":true}"#.to_owned())
+                        }
+                        None => (
+                            false,
+                            r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
+                        ),
+                    }
                 };
                 let _ = self
                     .nui
@@ -1169,15 +1176,22 @@ impl ClientResourceManager {
         let mut block_cbs = Vec::new();
         for req in inbound_nui {
             let (ok, reply_json) = if is_player_block_nui_callback(&req.callback) {
-                match parse_nui_player_id(&req.payload_json) {
-                    Some(pid) => {
-                        block_cbs.push((req.callback.clone(), pid));
-                        (true, r#"{"ok":true}"#.to_owned())
-                    }
-                    None => (
+                if req.resource != "americasm-core-ui" {
+                    (
                         false,
-                        r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
-                    ),
+                        r#"{"ok":false,"error":"forbidden_resource"}"#.to_owned(),
+                    )
+                } else {
+                    match parse_nui_player_id(&req.payload_json) {
+                        Some(pid) => {
+                            block_cbs.push((req.callback.clone(), pid));
+                            (true, r#"{"ok":true}"#.to_owned())
+                        }
+                        None => (
+                            false,
+                            r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
+                        ),
+                    }
                 }
             } else {
                 (

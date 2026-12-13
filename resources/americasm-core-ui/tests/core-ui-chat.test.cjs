@@ -93,6 +93,7 @@ function bootCoreUi() {
     "browser-search", "browser-profile-filter", "browser-refresh-btn",
     "browser-close-btn", "direct-connect-btn", "direct-connect-input",
     "browser-server-list", "chat-form", "chat-input", "chat-messages",
+    "scoreboard-title", "scoreboard-count", "scoreboard-body",
     "cc-open-confirm-btn", "cc-confirm-cancel", "cc-confirm-lock",
     "shop-close-btn", "shop-save-btn", "cc-orbit-viewport", "shop-orbit-viewport",
   ];
@@ -204,4 +205,39 @@ test("U03: nui chat owner submits normalized text once, closes view, and restore
   const msgs = byIdMap.get("chat-messages");
   assert.equal(msgs.children.length, 1);
   assert.equal(msgs.children[0].className, "chat-line");
+});
+
+test("F06: blocks:state caches blocked peers before scoreboard opens and refreshes live", () => {
+  const { byIdMap, sendHost } = bootCoreUi();
+
+  // 1. blocks:state arrives BEFORE view-scoreboard is open (connect/roster/F8/Settings).
+  sendHost({
+    type: "blocks:state",
+    entries: [
+      { opaqueId: "blk:01", displayName: "Bob", channels: "voice", voice: true, text: false, onlinePlayerId: 2 },
+    ],
+  });
+
+  // 2. Opening scoreboard later immediately reflects cached blocked state ("Unblock Voice", "Block Text").
+  sendHost({
+    type: "scoreboard:open",
+    serverName: "Test",
+    maxPlayers: 64,
+    players: [
+      { id: 1, name: "Alice", model: "mp_m", rttMs: 12, canBlock: false },
+      { id: 2, name: "Bob", model: "mp_m", rttMs: 24, canBlock: true, voiceBlocked: false, textBlocked: false },
+    ],
+  });
+
+  const tbody = byIdMap.get("scoreboard-body");
+  assert.equal(tbody.children.length, 2);
+  const bobActions = tbody.children[1].children[4];
+  assert.equal(bobActions.children[0].textContent, "Unblock Voice");
+  assert.equal(bobActions.children[1].textContent, "Block Text");
+
+  // 3. Updated blocks:state while scoreboard is open flips buttons live (unblocked -> "Block Voice").
+  sendHost({ type: "blocks:state", entries: [] });
+  const updatedActions = tbody.children[1].children[4];
+  assert.equal(updatedActions.children[0].textContent, "Block Voice");
+  assert.equal(updatedActions.children[1].textContent, "Block Text");
 });
