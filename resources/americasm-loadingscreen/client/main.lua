@@ -150,5 +150,10 @@ AddEventHandler("onResourceStart", function(resName)
         -- Client resources start only once the player is in the world (the native overlay draws
         -- the connect/loading screen itself), so release the full-screen frame right away.
         shutdownLoadingScreen()
+        -- Pull any pending F08 rules prompt now that our client script & NUI listeners are active
+        -- so prompts emitted during Welcome before resource download are never lost.
+        if type(TriggerServerEvent) == "function" then
+            TriggerServerEvent("americasm:rules:fetch")
+        end
     end
 end)

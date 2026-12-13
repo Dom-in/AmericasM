@@ -187,7 +187,11 @@ pub struct ResourceConfigStore {
 
 impl ResourceConfigStore {
     /// Opens or creates a persistent SQLite config store at `db_path` (WAL mode).
+    /// Passing `Path::new(":memory:")` safely opens an isolated in-memory store without touching disk.
     pub fn open(db_path: &Path) -> Result<Self, ConfigStoreError> {
+        if crate::webhook_queue::is_in_memory_sqlite_path(db_path) {
+            return Self::open_in_memory();
+        }
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {

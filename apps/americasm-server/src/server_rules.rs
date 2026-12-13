@@ -36,6 +36,10 @@ pub const EVENT_RULES_DECLINE: &str = "americasm:rules:decline";
 /// Server -> Client reliable NetEvent carrying acceptance confirmation or stale-version refresh.
 pub const EVENT_RULES_STATE: &str = "americasm:rules:state";
 
+/// Client -> Server reliable NetEvent sent by `americasm-loadingscreen` on startup to pull any
+/// pending rules prompt (prevents prompt loss when `Welcome` arrived before client resources loaded).
+pub const EVENT_RULES_FETCH: &str = "americasm:rules:fetch";
+
 /// Default clean disconnect reason when a player declines server rules.
 pub const RULES_DISCONNECT_REASON_DECLINED: &str = "You declined the server rules.";
 
@@ -699,6 +703,8 @@ pub enum GameplayAction {
     WeaponFire,
     ChatMessage,
     VehicleAction,
+    VoiceFrame,
+    RpcCall,
     ScriptNetEvent,
     StateBagWrite,
 }
@@ -1435,6 +1441,35 @@ impl ServerRulesManager {
             },
         );
         JoinGateOutcome::RequireAcceptance(Box::new(prompt))
+    }
+
+    /// Handles [`EVENT_RULES_FETCH`] sent by `americasm-loadingscreen` once client resources have
+    /// loaded, returning a fresh [`RulesPromptPayload`] if `player_id` is still awaiting acceptance
+    /// (ensuring prompts emitted during `Welcome` are never lost during resource download).
+    pub fn on_rules_fetch(&mut self, player_id: PlayerId, now_unix: u64) -> Option<RulesPromptPayload> {
+        if !self.config.is_gate_enforced() {
+            return None;
+        }
+        let current = self.current_version()?.clone();
+        let prev_ver = match self.sessions.get(&player_id)?.status {
+            SessionGateStatus::PendingAcceptance {
+                previously_accepted_version,
+                ..
+            } => previously_accepted_version,
+            SessionGateStatus::Accepted { .. }
+            | SessionGateStatus::Declined { .. }
+            | SessionGateStatus::Exempt => return None,
+        };
+        let prompt = self.build_prompt_payload(&current, prev_ver, prev_ver, None);
+        if let Some(session) = self.sessions.get_mut(&player_id) {
+            session.status = SessionGateStatus::PendingAcceptance {
+                prompt_version: current.version,
+                prompt_hash: current.content_hash.clone(),
+                previously_accepted_version: prev_ver,
+                prompted_at_unix: now_unix,
+            };
+        }
+        Some(prompt)
     }
 
     /// Removes session gate tracking when a client disconnects.

@@ -1505,3 +1505,256 @@ fn f18_and_f20_admin_http_server_enforces_dual_approval_and_temp_shift_window() 
     let (st, resp) = send(&mut http, "/v1/kick", shift_hdrs, kick_body, &ban_executions);
     assert_eq!(st, 403, "expired shift must fail immediately: {resp}");
 }
+
+#[test]
+fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use americasm_server::{AdminApiRequest, AdminHttpServer};
+
+    let mut http = AdminHttpServer::bind("127.0.0.1:0", "authz-srv-token").unwrap();
+    http.set_clock_override(Some(1_700_000_000));
+    let host = http.local_addr().to_string();
+    let ban_count = Arc::new(AtomicUsize::new(0));
+
+    let call = |http: &mut AdminHttpServer,
+                method: &str,
+                path: &str,
+                extra_hdrs: &str,
+                body: &str,
+                bans: &Arc<AtomicUsize>|
+     -> (u16, String) {
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer authz-srv-token\r\n{extra_hdrs}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http.dispatch_in_process(
+            raw.as_bytes(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Instant::now(),
+            &mut |req| {
+                if matches!(req, AdminApiRequest::Ban { .. }) {
+                    bans.fetch_add(1, Ordering::SeqCst);
+                }
+                (200, r#"{"ok":true}"#.to_owned())
+            },
+        );
+        let text = String::from_utf8(resp).unwrap();
+        let (head, b) = text.split_once("\r\n\r\n").unwrap();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, b.to_owned())
+    };
+
+    let owner_hdrs = "X-AmericasM-Actor: owner\r\nX-AmericasM-Permanent-Role: superadmin\r\nX-AmericasM-Actor-Role: superadmin\r\nX-AmericasM-Interface: webpanel\r\n";
+    let alice_s1 = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-a1\r\n";
+    let alice_s2 = "X-AmericasM-Actor: alice\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-a2\r\n";
+    let bob_hdrs = "X-AmericasM-Actor: bob\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Session: sess-b1\r\n";
+
+    // 1. Enable F18 via authoritative POST /v1/approvals/policy.
+    let (st, body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/policy",
+        owner_hdrs,
+        r#"{"enabled":true,"reason":"dual control active"}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 200, "enable policy failed: {body}");
+
+    // 2. Mutating feature routes MUST be blocked with 409 Conflict (no bypass of approval gate!).
+    let (st, r_err) = call(
+        &mut http,
+        "POST",
+        "/v1/rules/publish",
+        alice_s1,
+        r#"{"title":"Rules","summary":"bypass","rules":[{"id":"r1","title":"T","body":"B","category":"general","required":true}]}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 409, "/v1/rules/publish must be gated: {r_err}");
+
+    let (st, w_err) = call(
+        &mut http,
+        "POST",
+        "/v1/whitelist/applications/config",
+        alice_s1,
+        r#"{"actor":"alice","actor_role":"admin","enabled":true}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 409, "/v1/whitelist/applications/config must be gated: {w_err}");
+
+    let (st, c_err) = call(
+        &mut http,
+        "POST",
+        "/v1/ops/resource-config/apply",
+        alice_s1,
+        r#"{"resource":"americasm-economy","actor":"alice","actor_role":"admin","values":{"starting_cash":500}}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 409, "/v1/ops/resource-config/apply must be gated: {c_err}");
+
+    // 3. Full authoritative F18 lifecycle via /v1/approvals/{propose,approve,amend,execute}.
+    let (st, prop_body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/propose",
+        alice_s1,
+        r#"{"action":"ban_permanent","target":"player:7","reason":"cheat","params":{"player_id":"7","reason":"cheat"}}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 202, "propose failed: {prop_body}");
+    let extract = |json: &str, key: &str| -> String {
+        let pat = format!(r#""{key}":"#);
+        let idx = json.find(&pat).unwrap() + pat.len();
+        let rest = &json[idx..];
+        let rest = rest.strip_prefix('"').unwrap();
+        let end = rest.find('"').unwrap();
+        rest[..end].to_owned()
+    };
+    let prop_id = extract(&prop_body, "proposal_id");
+    let hash_v1 = extract(&prop_body, "proposal_hash");
+
+    // Same operator second session rejected (403).
+    let (st, _) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/approve",
+        alice_s2,
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{hash_v1}"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 403);
+
+    // Bob approves v1 -> Alice amends -> clears Bob's approval!
+    let (st, _) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/approve",
+        bob_hdrs,
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{hash_v1}","note":"ok"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 200);
+
+    let (st, amend_body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/amend",
+        alice_s1,
+        &format!(
+            r#"{{"proposal_id":"{prop_id}","target":"player:9","reason":"updated","params":{{"player_id":"9","reason":"updated"}}}}"#
+        ),
+        &ban_count,
+    );
+    assert_eq!(st, 200, "amend failed: {amend_body}");
+    assert!(amend_body.contains(r#""cleared_approvals":1"#));
+    let hash_v2 = extract(&amend_body, "proposal_hash");
+    assert_ne!(hash_v1, hash_v2);
+
+    // Execute before re-approval -> 409!
+    let (st, _) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/execute",
+        alice_s1,
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{hash_v2}"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 409);
+    assert_eq!(ban_count.load(Ordering::SeqCst), 0);
+
+    // Bob re-approves v2 -> execute runs real AdminApiRequest::Ban ONCE; replay returns 409!
+    let (st, _) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/approve",
+        bob_hdrs,
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{hash_v2}","note":"re-ok"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 200);
+
+    let (st, exec_body) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/execute",
+        alice_s1,
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{hash_v2}"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 200, "execute failed: {exec_body}");
+    assert_eq!(ban_count.load(Ordering::SeqCst), 1);
+
+    let (st, _) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/execute",
+        alice_s1,
+        &format!(r#"{{"proposal_id":"{prop_id}","proposal_hash":"{hash_v2}"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 409);
+    assert_eq!(ban_count.load(Ordering::SeqCst), 1);
+
+    // 4. Authoritative F20 /v1/temp-permissions/{grant,check,revoke} reflected immediately in server store!
+    let (st, grant_body) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/grant",
+        owner_hdrs,
+        r#"{"grantee":"dana","kind":"role","value":"moderator","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"night shift"}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 200, "temp grant failed: {grant_body}");
+    let grant_id = extract(&grant_body, "grant_id");
+
+    http.set_clock_override(Some(1_700_000_200));
+    let (st, chk_body) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/check",
+        owner_hdrs,
+        r#"{"subject":"dana","permanent_role":"viewer","required_role":"moderator"}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 200);
+    assert!(chk_body.contains(r#""effective_role_name":"moderator""#), "{chk_body}");
+    assert!(chk_body.contains(r#""allowed":true"#), "{chk_body}");
+
+    // Revoke -> immediate denial on next check & inside shared TempPermissionManager!
+    let (st, _) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/revoke",
+        owner_hdrs,
+        &format!(r#"{{"grant_id":"{grant_id}","reason":"ended"}}"#),
+        &ban_count,
+    );
+    assert_eq!(st, 200);
+
+    let (st, chk_after) = call(
+        &mut http,
+        "POST",
+        "/v1/temp-permissions/check",
+        owner_hdrs,
+        r#"{"subject":"dana","permanent_role":"viewer","required_role":"moderator"}"#,
+        &ban_count,
+    );
+    assert_eq!(st, 200);
+    assert!(chk_after.contains(r#""allowed":false"#), "{chk_after}");
+    assert!(!http
+        .temp_permissions()
+        .lock()
+        .unwrap()
+        .check_role_at("dana", 1, 2, 1_700_000_200));
+}

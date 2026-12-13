@@ -1335,3 +1335,29 @@ fn f16_and_f19_admin_http_end_to_end_resource_config_and_durable_webhook_dispatc
     drop(dispatcher);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn f16_and_f19_in_memory_sqlite_path_guard_never_creates_literal_memory_files() {
+    use std::path::Path;
+
+    use americasm_server::webhook::WebhookDispatcher;
+    use americasm_server::{derive_sibling_sqlite_path, is_in_memory_sqlite_path};
+
+    assert!(is_in_memory_sqlite_path(Path::new(":memory:")));
+    assert!(is_in_memory_sqlite_path(Path::new("file::memory:?cache=shared")));
+    assert!(is_in_memory_sqlite_path(Path::new("")));
+    assert!(!is_in_memory_sqlite_path(Path::new("server.db")));
+    assert!(derive_sibling_sqlite_path(Path::new(":memory:"), "webhooks.sqlite").is_none());
+    assert_eq!(
+        derive_sibling_sqlite_path(Path::new("data/server.db"), "webhooks.sqlite"),
+        Some(PathBuf::from("data/server.webhooks.sqlite"))
+    );
+
+    let cfg = ResourceConfigStore::open(Path::new(":memory:")).unwrap();
+    assert!(cfg.registered_resources().is_empty());
+    let wh = WebhookDispatcher::with_sqlite(Path::new(":memory:"), WebhookQueuePolicy::default())
+        .unwrap();
+    assert_eq!(wh.handle().enqueued_count(), 0);
+    assert!(!Path::new(":memory:").exists());
+    assert!(!Path::new(":memory:.webhooks.sqlite").exists());
+}

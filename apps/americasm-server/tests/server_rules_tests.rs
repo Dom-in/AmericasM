@@ -653,6 +653,14 @@ fn rules_gate_nui_assets_enforce_strict_csp_and_flat_industrial_design() {
     assert!(loading_html.contains(r#"id="rg-root""#));
     assert!(css.contains("background-color: transparent"));
     assert!(css.contains("position: fixed"));
+
+    // M2-F08-02: client/main.lua MUST pull any pending rules prompt on onResourceStart.
+    let client_lua = std::fs::read_to_string(
+        root.join("resources/americasm-loadingscreen/client/main.lua"),
+    )
+    .expect("read client/main.lua");
+    assert!(client_lua.contains(americasm_server::server_rules::EVENT_RULES_FETCH));
+    assert!(client_lua.contains(r#"TriggerServerEvent("americasm:rules:fetch")"#));
 }
 
 #[test]
@@ -733,6 +741,23 @@ fn f08_admin_http_end_to_end_revision_invalidation_and_spawn_gate() {
         .unwrap()
         .assert_gameplay_allowed(p1, GameplayAction::MovementUpdate)
         .is_err());
+    assert!(rules
+        .lock()
+        .unwrap()
+        .assert_gameplay_allowed(p1, GameplayAction::VoiceFrame)
+        .is_err());
+    assert!(rules
+        .lock()
+        .unwrap()
+        .assert_gameplay_allowed(p1, GameplayAction::RpcCall)
+        .is_err());
+    // M2-F08-02: Startup EVENT_RULES_FETCH pulls fresh pending prompt if Welcome arrived pre-load.
+    let fetched = rules
+        .lock()
+        .unwrap()
+        .on_rules_fetch(p1, 1_700_000_012)
+        .expect("pending player must receive rules prompt on EVENT_RULES_FETCH");
+    assert_eq!(fetched.version, 1);
 
     // 3. Mid-read revision bump via real HTTP POST /v1/rules/publish (v2) invalidates stale v1!
     let v2_body = r#"{"title":"Metro RP Rules","summary":"Added combat rule","rules":[{"id":"respect","title":"Be respectful","body":"No harassment.","category":"general","required":true},{"id":"rdm","title":"No RDM","body":"No random killing.","category":"combat","required":true}]}"#;

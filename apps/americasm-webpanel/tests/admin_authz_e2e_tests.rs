@@ -56,6 +56,10 @@ impl MiniUpstream {
                         });
                         let (status, resp_body) = if !auth_ok {
                             (401, r#"{"error":"unauthorized"}"#.to_owned())
+                        } else if path.starts_with("/v1/approvals")
+                            || path.starts_with("/v1/temp-permissions")
+                        {
+                            (404, r#"{"error":"not found"}"#.to_owned())
                         } else {
                             recorded_bg.lock().unwrap().push(RecordedUpstream {
                                 method: method.clone(),
@@ -533,4 +537,131 @@ fn webpanel_serves_all_feature_scripts_with_strict_csp_and_flat_design_complianc
             );
         }
     }
+}
+
+#[test]
+fn webpanel_proxies_f18_and_f20_to_authoritative_upstream_with_actor_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind authoritative upstream mock");
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_headers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_headers);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let (hdrs, _body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                    let mut first = hdrs.lines().next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("").to_owned();
+                    let path = first.next().unwrap_or("").to_owned();
+                    seen_bg
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), hdrs.to_owned()));
+
+                    let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                        ("POST", "/v1/temp-permissions/check") => (
+                            200,
+                            r#"{"subject":"dana","permanent_role":1,"effective_role":2,"effective_role_name":"moderator","role_allowed":true,"permission_allowed":false,"allowed":true,"temporary_elevated":true}"#
+                                .to_owned(),
+                        ),
+                        ("GET", "/v1/approvals/policy") => (
+                            200,
+                            r#"{"enabled":true,"required_actions":["ban_permanent"],"enforced_interfaces":["webpanel"]}"#
+                                .to_owned(),
+                        ),
+                        ("POST", "/v1/approvals/propose") => (
+                            202,
+                            r#"{"ok":true,"status":"pending_approval","proposal_id":"apr_srv_001","proposal_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+                                .to_owned(),
+                        ),
+                        ("POST", "/v1/kick") => (200, r#"{"ok":true,"kicked":true}"#.to_owned()),
+                        _ => (404, r#"{"error":"not found"}"#.to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut panel = make_panel(&format!("http://{addr}"));
+    // Viewer "dana" logs in and hits POST /api/kick: authoritative server /v1/temp-permissions/check
+    // elevates dana to moderator (WITHOUT any grant stored locally in WebPanel!).
+    let (st, hdr_d, _) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/login",
+        None,
+        r#"{"username":"dana","token":"dana-secret-token-123456"}"#,
+    );
+    assert_eq!(st, 200);
+    let dana_cookie = format!("Cookie: {}", extract_set_cookie_session(&hdr_d));
+
+    let (st, _, kick_body) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/kick",
+        Some(&dana_cookie),
+        r#"{"player_id":12,"reason":"shift test","proposal_id":"apr_srv_001"}"#,
+    );
+    assert_eq!(st, 200, "authoritative upstream shift elevation failed: {kick_body}");
+
+    // Forged proposal_id on direct POST /api/ban MUST STILL return 409 when upstream policy requires ban_permanent!
+    let (st, _, ban_body) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/ban",
+        Some(&dana_cookie),
+        r#"{"player_id":12,"reason":"forged bypass","proposal_id":"forged-id"}"#,
+    );
+    assert_eq!(
+        st, 409,
+        "forged proposal_id must not bypass WebPanel dual-approval gate: {ban_body}"
+    );
+
+    // Propose via WebPanel proxies straight to authoritative server /v1/approvals/propose!
+    let (st, _, prop_body) = req_panel(
+        &mut panel,
+        "POST",
+        "/api/approvals/propose",
+        Some(&dana_cookie),
+        r#"{"action":"ban_permanent","target":"player:7","reason":"test"}"#,
+    );
+    assert_eq!(st, 202, "authoritative propose proxy failed: {prop_body}");
+    assert!(prop_body.contains("apr_srv_001"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = bg.join();
+
+    let calls = seen_headers.lock().unwrap();
+    let kick_call = calls
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/v1/kick")
+        .expect("expected POST /v1/kick upstream call");
+    assert!(kick_call.2.contains("X-AmericasM-Actor: dana"));
+    assert!(kick_call.2.contains("X-AmericasM-Permanent-Role: viewer"));
+    assert!(kick_call.2.contains("X-AmericasM-Actor-Role: moderator"));
+    assert!(kick_call.2.contains("X-AmericasM-Required-Role: moderator"));
+    assert!(kick_call.2.contains("X-AmericasM-Interface: webpanel"));
+    assert!(kick_call.2.contains("X-AmericasM-Session: "));
+    assert!(kick_call.2.contains("X-AmericasM-Proposal-Id: apr_srv_001"));
+    // Raw cookie token must NEVER be leaked in X-AmericasM-Session!
+    assert!(!kick_call.2.contains("cta_session="));
 }

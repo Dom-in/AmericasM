@@ -13,7 +13,7 @@
 //!   ([`MAX_UPLOAD_BYTES`]) and longer deadline are granted only after the Bearer token, Host
 //!   and Origin were verified from the headers, and only one upload may be in flight at a time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -29,16 +29,19 @@ use americasm_resources::{ConfigAdminRole, ConfigValue};
 
 use crate::admin_approval::{
     ActorContext, AdminInterface, ApprovalError, ApprovalManager, ApprovalPolicyConfig,
-    ApprovalProposalSpec, SensitiveAction, SharedApprovalManager,
+    ApprovalProposalSpec, GateOutcome, SensitiveAction, SharedApprovalManager,
 };
 use crate::resource_config_store::{
     ConfigActor, ConfigStoreError, ResourceConfigStore, parse_config_patch_json,
 };
 use crate::security::TokenBucket;
 use crate::server_rules::{RulesPromptPayload, ServerRulesConfig, ServerRulesManager};
-use crate::temp_permissions::TempPermissionManager;
+use crate::temp_permissions::{
+    GranterAuthority, RecurringShiftUtc, TempGrantKind, TempGrantRequest, TempPermError,
+    TempPermissionManager, TempStaffRole,
+};
 use crate::webhook::{WebhookDispatcher, WebhookHandle};
-use crate::webhook_queue::{DeliveryStatus, WebhookQueueError};
+use crate::webhook_queue::{DeliveryStatus, WebhookQueueError, is_in_memory_sqlite_path};
 use crate::whitelist_apps::{
     DeleteWhitelistAppTarget, ReviewerContext, ReviewerRole, WhitelistAppError, WhitelistAppStore,
     dispatch_discord_webhook, encode_config_json_redacted, encode_error_json,
@@ -426,6 +429,7 @@ struct AdminFeatureHost {
     _default_webhook: Option<WebhookDispatcher>,
     webhook_handle: WebhookHandle,
     approvals: Arc<SharedApprovalManager>,
+    pending_policy_updates: HashMap<String, ApprovalPolicyConfig>,
     temp_permissions: Arc<Mutex<TempPermissionManager>>,
     clock_override: Option<u64>,
 }
@@ -457,6 +461,7 @@ impl AdminFeatureHost {
             approvals: Arc::new(SharedApprovalManager::new(ApprovalManager::new(
                 ApprovalPolicyConfig::default(),
             ))),
+            pending_policy_updates: HashMap::new(),
             temp_permissions: Arc::new(Mutex::new(TempPermissionManager::new())),
             clock_override: None,
         }
@@ -474,6 +479,9 @@ impl AdminFeatureHost {
         let Some(path) = self.whitelist_sqlite_path.as_deref() else {
             return Ok(());
         };
+        if is_in_memory_sqlite_path(path) {
+            return Ok(());
+        }
         let mut conn = rusqlite::Connection::open(path)
             .map_err(|e| format!("open whitelist sqlite failed: {e}"))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -1152,10 +1160,11 @@ impl AdminHttpServer {
             return err_resp;
         }
 
-        // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks).
-        if let Some((status, resp_body)) =
-            self.try_handle_feature_admin_route(method, path, query, body_str, header_str)
-        {
+        // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks,
+        // and authoritative F18 approvals / F20 temp-permissions).
+        if let Some((status, resp_body)) = self.try_handle_feature_admin_route(
+            method, path, query, body_str, header_str, handler,
+        ) {
             return build_json_response(status, &resp_body);
         }
 
@@ -1599,7 +1608,91 @@ impl AdminHttpServer {
         }
     }
 
-    fn try_handle_feature_admin_route(
+    fn try_handle_feature_admin_route<F>(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        body_str: &str,
+        header_str: &str,
+        handler: &mut F,
+    ) -> Option<(u16, String)>
+    where
+        F: FnMut(AdminApiRequest) -> (u16, String),
+    {
+        // Authoritative F18 approvals & F20 temporary permissions endpoints (single source of truth).
+        if let Some(res) =
+            self.try_handle_authz_route(method, path, body_str, header_str, handler)
+        {
+            return Some(res);
+        }
+
+        // Enforce F18 dual-control gate on ALL mutating feature POST routes before executing!
+        if let Some(gated_action) = feature_route_sensitive_action(method, path) {
+            let iface = parse_admin_interface(header_str);
+            let requires = self
+                .features
+                .approvals
+                .lock()
+                .policy()
+                .requires_approval(&gated_action, iface);
+            if requires {
+                let proposal_id = extract_header(header_str, "x-americasm-proposal-id")
+                    .map(str::to_owned)
+                    .or_else(|| parse_json_str(body_str, "proposal_id"));
+                let Some(proposal_id) = proposal_id.filter(|s| !s.trim().is_empty()) else {
+                    return Some((
+                        409,
+                        format!(
+                            r#"{{"error":"dual approval required","requires_approval":true,"action":"{}"}}"#,
+                            json_escape_min(gated_action.as_str())
+                        ),
+                    ));
+                };
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let mut params = BTreeMap::new();
+                params.insert("route".to_owned(), path.to_owned());
+                let target = parse_json_str(body_str, "resource")
+                    .unwrap_or_else(|| path.to_owned());
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| format!("Admin HTTP {}", gated_action.as_str()));
+                let spec = match ApprovalProposalSpec::new(gated_action, target, params, reason) {
+                    Ok(s) => s,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let now_unix = self.features.now_unix();
+                let approvals = Arc::clone(&self.features.approvals);
+                let mut resp_slot: Option<(u16, String)> = None;
+                let exec_res = approvals.execute_approved(&proposal_id, &actor, &spec, now_unix, || {
+                    let Some((st, resp)) = self.execute_feature_admin_route_inner(
+                        method, path, query, body_str, header_str,
+                    ) else {
+                        return Err("feature route not found".to_owned());
+                    };
+                    let ok = (200..300).contains(&st);
+                    resp_slot = Some((st, resp.clone()));
+                    if ok {
+                        Ok(format!("HTTP {st}"))
+                    } else {
+                        Err(format!("HTTP {st}: {resp}"))
+                    }
+                });
+                return Some(match exec_res {
+                    Ok(_) => resp_slot.unwrap_or((200, r#"{"ok":true}"#.to_owned())),
+                    Err(ApprovalError::ExecutionFailed(_)) => resp_slot
+                        .unwrap_or((500, r#"{"error":"approved feature mutation failed"}"#.to_owned())),
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                });
+            }
+        }
+
+        self.execute_feature_admin_route_inner(method, path, query, body_str, header_str)
+    }
+
+    fn execute_feature_admin_route_inner(
         &mut self,
         method: &str,
         path: &str,
@@ -1989,12 +2082,13 @@ impl AdminHttpServer {
         let Some((action, target, params)) = sensitive_action_for_request(&req) else {
             return handler(req);
         };
+        let iface = parse_admin_interface(header_str);
         let requires = self
             .features
             .approvals
             .lock()
             .policy()
-            .requires_approval(&action, AdminInterface::AdminHttp);
+            .requires_approval(&action, iface);
         if !requires {
             return handler(req);
         }
@@ -2011,27 +2105,13 @@ impl AdminHttpServer {
                 ),
             );
         };
-        let actor_name = extract_header(header_str, "x-americasm-actor")
-            .map(str::to_owned)
-            .or_else(|| parse_json_str(body_str, "actor"))
-            .unwrap_or_else(|| "admin_http".to_owned());
-        let actor_role = extract_header(header_str, "x-americasm-actor-role")
-            .and_then(parse_role_level)
-            .unwrap_or(4);
         let reason = parse_json_str(body_str, "reason")
             .unwrap_or_else(|| format!("Admin HTTP {}", action.as_str()));
         let spec = match ApprovalProposalSpec::new(action, target, params, reason) {
             Ok(s) => s,
             Err(e) => return (400, encode_error_json(&e.to_string())),
         };
-        let sess = extract_header(header_str, "x-americasm-session").map(str::to_owned);
-        let actor = match ActorContext::new(
-            &actor_name,
-            actor_role,
-            AdminInterface::AdminHttp,
-            sess,
-            None,
-        ) {
+        let actor = match extract_actor_context(header_str, body_str) {
             Ok(a) => a,
             Err(e) => return (400, encode_error_json(&e.to_string())),
         };
@@ -2058,6 +2138,1003 @@ impl AdminHttpServer {
             Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
         }
     }
+
+    fn try_handle_authz_route<F>(
+        &mut self,
+        method: &str,
+        path: &str,
+        body_str: &str,
+        header_str: &str,
+        handler: &mut F,
+    ) -> Option<(u16, String)>
+    where
+        F: FnMut(AdminApiRequest) -> (u16, String),
+    {
+        let now_unix = self.features.now_unix();
+        match (method, path) {
+            // ---- F18 Authoritative Approval Endpoints ----
+            ("GET", "/v1/approvals/policy") => {
+                let json = self.features.approvals.lock().policy().to_json();
+                Some((200, json))
+            }
+            ("POST", "/v1/approvals/policy") => {
+                let perm_role = parse_permanent_role_level(header_str, body_str);
+                if perm_role < 4 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent superadmin role required to modify approval policy",
+                        ),
+                    ));
+                }
+                let actor = match extract_actor_context_with_role(header_str, body_str, perm_role) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let mut next = self.features.approvals.lock().policy().clone();
+                if let Some(enabled) = parse_json_bool(body_str, "enabled") {
+                    next.enabled = enabled;
+                }
+                if let Some(ttl) = parse_json_u64(body_str, "default_ttl_secs") {
+                    next.default_ttl_secs = ttl;
+                }
+                if let Some(raw_actions) = parse_json_str(body_str, "required_actions") {
+                    let mut set = BTreeSet::new();
+                    for item in raw_actions.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        match SensitiveAction::parse(item) {
+                            Ok(a) => {
+                                set.insert(a);
+                            }
+                            Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                        }
+                    }
+                    next.required_actions = set;
+                }
+                if let Some(raw_ifaces) = parse_json_str(body_str, "enforced_interfaces") {
+                    let mut set = BTreeSet::new();
+                    for item in raw_ifaces.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        match AdminInterface::parse(item) {
+                            Ok(i) => {
+                                set.insert(i);
+                            }
+                            Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                        }
+                    }
+                    next.enforced_interfaces = set;
+                }
+                let next_norm = next.normalized();
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Approval policy update".to_owned());
+                let outcome = self.features.approvals.lock().request_policy_update(
+                    &actor,
+                    next_norm.clone(),
+                    &reason,
+                    now_unix,
+                );
+                Some(match outcome {
+                    Ok(GateOutcome::ExecuteDirectly) => {
+                        let pol_json = self.features.approvals.lock().policy().to_json();
+                        (200, format!(r#"{{"ok":true,"policy":{pol_json}}}"#))
+                    }
+                    Ok(GateOutcome::ApprovalRequired(prop)) => {
+                        self.features
+                            .pending_policy_updates
+                            .insert(prop.id.clone(), next_norm);
+                        (
+                            202,
+                            format!(
+                                r#"{{"ok":true,"status":"pending_approval","proposal_id":"{}","proposal_hash":"{}","message":"Weakening an active dual-control policy requires approval from a second distinct admin.","proposal":{}}}"#,
+                                json_escape_min(&prop.id),
+                                prop.proposal_hash_hex,
+                                prop.to_json()
+                            ),
+                        )
+                    }
+                    Ok(GateOutcome::ExecuteApproved(_)) => {
+                        let pol_json = self.features.approvals.lock().policy().to_json();
+                        (200, format!(r#"{{"ok":true,"policy":{pol_json}}}"#))
+                    }
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("GET", "/v1/approvals") => {
+                let role = parse_effective_role_level(header_str, body_str);
+                if role < 2 {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: moderator role or higher required"),
+                    ));
+                }
+                let mut mgr = self.features.approvals.lock();
+                mgr.sweep_expired(now_unix);
+                let items: Vec<String> = mgr
+                    .list_proposals(now_unix)
+                    .into_iter()
+                    .map(|p| p.to_json())
+                    .collect();
+                Some((200, format!("[{}]", items.join(","))))
+            }
+            ("POST", "/v1/approvals/propose") => {
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(raw_action) = parse_json_str(body_str, "action") else {
+                    return Some((400, encode_error_json("missing action")));
+                };
+                let action = match SensitiveAction::parse(&raw_action) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(target) = parse_json_str(body_str, "target").filter(|t| !t.trim().is_empty())
+                else {
+                    return Some((400, encode_error_json("missing valid target")));
+                };
+                let reason = parse_json_str(body_str, "reason").unwrap_or_default();
+                let params = parse_flat_json_params(body_str);
+                let spec = match ApprovalProposalSpec::new(action.clone(), target.clone(), params, reason)
+                {
+                    Ok(s) => s,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let mut mgr = self.features.approvals.lock();
+                if actor.role_level < action.min_actor_role() {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: insufficient role to propose this action"),
+                    ));
+                }
+                if !mgr.policy().requires_approval(&action, actor.interface) {
+                    return Some((
+                        200,
+                        format!(
+                            r#"{{"ok":true,"status":"execute_directly","action":"{}","target":"{}","proposal_hash":"{}"}}"#,
+                            json_escape_min(action.as_str()),
+                            json_escape_min(&target),
+                            spec.proposal_hash_hex()
+                        ),
+                    ));
+                }
+                Some(match mgr.create_proposal(&actor, spec, now_unix) {
+                    Ok(prop) => (
+                        202,
+                        format!(
+                            r#"{{"ok":true,"status":"pending_approval","proposal_id":"{}","proposal_hash":"{}","proposal":{}}}"#,
+                            json_escape_min(&prop.id),
+                            prop.proposal_hash_hex,
+                            prop.to_json()
+                        ),
+                    ),
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/approvals/approve") => {
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
+                    return Some((400, encode_error_json("missing proposal_id")));
+                };
+                let expected_hash = parse_json_str(body_str, "proposal_hash");
+                let note = parse_json_str(body_str, "note").unwrap_or_default();
+                let res = self.features.approvals.lock().approve_proposal(
+                    &proposal_id,
+                    &actor,
+                    expected_hash.as_deref(),
+                    &note,
+                    now_unix,
+                );
+                Some(match res {
+                    Ok(prop) => (200, format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json())),
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/approvals/deny") => {
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
+                    return Some((400, encode_error_json("missing proposal_id")));
+                };
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Denied by reviewer".to_owned());
+                let res = self.features.approvals.lock().deny_proposal(
+                    &proposal_id,
+                    &actor,
+                    &reason,
+                    now_unix,
+                );
+                Some(match res {
+                    Ok(prop) => (200, format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json())),
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/approvals/cancel") => {
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
+                    return Some((400, encode_error_json("missing proposal_id")));
+                };
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Cancelled".to_owned());
+                let res = self.features.approvals.lock().cancel_proposal(
+                    &proposal_id,
+                    &actor,
+                    &reason,
+                    now_unix,
+                );
+                Some(match res {
+                    Ok(prop) => (200, format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json())),
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/approvals/amend") => {
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
+                    return Some((400, encode_error_json("missing proposal_id")));
+                };
+                let (existing, prev_approvals) = {
+                    let mgr = self.features.approvals.lock();
+                    match mgr.get_proposal(&proposal_id, now_unix) {
+                        Some(p) => {
+                            let n = p.approvals.len();
+                            (p, n)
+                        }
+                        None => return Some((404, encode_error_json("approval proposal not found"))),
+                    }
+                };
+                let next_target = parse_json_str(body_str, "target")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| existing.spec.target.clone());
+                let next_reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| existing.spec.reason.clone());
+                let next_params = if extract_top_level_json_object(body_str, "params").is_some() {
+                    parse_flat_json_params(body_str)
+                } else {
+                    existing.spec.params.clone()
+                };
+                let new_spec = match ApprovalProposalSpec::new(
+                    existing.spec.action.clone(),
+                    next_target,
+                    next_params,
+                    next_reason,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let res = self
+                    .features
+                    .approvals
+                    .lock()
+                    .amend_proposal(&proposal_id, &actor, new_spec, now_unix);
+                Some(match res {
+                    Ok(prop) => (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"cleared_approvals":{prev_approvals},"proposal_hash":"{}","proposal":{}}}"#,
+                            prop.proposal_hash_hex,
+                            prop.to_json()
+                        ),
+                    ),
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/approvals/execute") => {
+                let actor = match extract_actor_context(header_str, body_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                };
+                let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
+                    return Some((400, encode_error_json("missing proposal_id")));
+                };
+                let Some(expected_hash_hex) = parse_json_str(body_str, "proposal_hash") else {
+                    return Some((
+                        400,
+                        encode_error_json("proposal_hash is required to execute an approved proposal"),
+                    ));
+                };
+                let existing = {
+                    let mgr = self.features.approvals.lock();
+                    match mgr.get_proposal(&proposal_id, now_unix) {
+                        Some(p) => p,
+                        None => return Some((404, encode_error_json("approval proposal not found"))),
+                    }
+                };
+                if !existing
+                    .proposal_hash_hex
+                    .eq_ignore_ascii_case(expected_hash_hex.trim())
+                {
+                    return Some((
+                        409,
+                        encode_error_json("proposal hash mismatch: execution rejected"),
+                    ));
+                }
+                // Policy weakening execution: apply atomically on ApprovalManager.
+                if existing.spec.action == SensitiveAction::ModifyApprovalPolicy
+                    && let Some(next_pol) = self.features.pending_policy_updates.get(&proposal_id).cloned()
+                {
+                    let res = self.features.approvals.lock().apply_approved_policy_update(
+                        &proposal_id,
+                        &actor,
+                        next_pol,
+                        &existing.spec.reason,
+                        now_unix,
+                    );
+                    return Some(match res {
+                        Ok(receipt) => {
+                            self.features.pending_policy_updates.remove(&proposal_id);
+                            let prop = self
+                                .features
+                                .approvals
+                                .lock()
+                                .get_proposal(&proposal_id, now_unix)
+                                .map(|p| p.to_json())
+                                .unwrap_or_else(|| "{}".to_owned());
+                            (
+                                200,
+                                format!(
+                                    r#"{{"ok":true,"status":"executed","summary":"{}","proposal":{prop}}}"#,
+                                    json_escape_min(&receipt.execution_output)
+                                ),
+                            )
+                        }
+                        Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                    });
+                }
+
+                let approvals = Arc::clone(&self.features.approvals);
+                let spec = existing.spec.clone();
+                let exec_res = approvals.execute_approved(
+                    &proposal_id,
+                    &actor,
+                    &spec,
+                    now_unix,
+                    || execute_server_approved_spec(&actor, &spec, self, header_str, handler),
+                );
+                Some(match exec_res {
+                    Ok(receipt) => {
+                        let prop = self
+                            .features
+                            .approvals
+                            .lock()
+                            .get_proposal(&proposal_id, now_unix)
+                            .map(|p| p.to_json())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        let delegate_field = if spec.action == SensitiveAction::ModifyAdminAccount {
+                            r#","delegate":"webpanel_auth""#
+                        } else {
+                            ""
+                        };
+                        (
+                            200,
+                            format!(
+                                r#"{{"ok":true,"status":"executed","summary":"{}"{delegate_field},"proposal":{prop}}}"#,
+                                json_escape_min(&receipt.execution_output)
+                            ),
+                        )
+                    }
+                    Err(ApprovalError::ExecutionFailed(err)) => {
+                        let prop = self
+                            .features
+                            .approvals
+                            .lock()
+                            .get_proposal(&proposal_id, now_unix)
+                            .map(|p| p.to_json())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        (
+                            502,
+                            format!(
+                                r#"{{"ok":false,"status":"execution_failed","error":"{}","proposal":{prop}}}"#,
+                                json_escape_min(&err)
+                            ),
+                        )
+                    }
+                    Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("GET", "/v1/approvals/audit") => {
+                let role = parse_effective_role_level(header_str, body_str);
+                if role < 3 {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: admin role or higher required"),
+                    ));
+                }
+                let mgr = self.features.approvals.lock();
+                let items: Vec<String> = mgr.audit_history().iter().rev().map(|e| e.to_json()).collect();
+                Some((200, format!("[{}]", items.join(","))))
+            }
+
+            // ---- F20 Authoritative Temporary Staff Permissions Endpoints ----
+            ("GET", "/v1/temp-permissions") => {
+                let mut mgr = self
+                    .features
+                    .temp_permissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                mgr.sweep_expired(now_unix);
+                let items: Vec<String> = mgr
+                    .list_grants()
+                    .into_iter()
+                    .map(|g| g.to_json(now_unix))
+                    .collect();
+                Some((200, format!("[{}]", items.join(","))))
+            }
+            ("POST", "/v1/temp-permissions/grant") => {
+                let perm_role = parse_permanent_role_level(header_str, body_str);
+                let eff_role = parse_effective_role_level(header_str, body_str);
+                let actor_name = extract_header(header_str, "x-americasm-actor")
+                    .map(str::to_owned)
+                    .or_else(|| parse_json_str(body_str, "actor"))
+                    .unwrap_or_else(|| "owner".to_owned());
+                let granter = if perm_role < 3 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent admin or superadmin role required to grant temporary permissions",
+                        ),
+                    ));
+                } else if eff_role > perm_role {
+                    GranterAuthority::from_temporary_session(&actor_name, perm_role, eff_role)
+                } else {
+                    match GranterAuthority::permanent(&actor_name, perm_role, std::collections::BTreeSet::new()) {
+                        Ok(g) => g,
+                        Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                    }
+                };
+                let Some(grantee) = parse_json_str(body_str, "grantee").filter(|s| !s.trim().is_empty())
+                else {
+                    return Some((400, encode_error_json("missing grantee")));
+                };
+                let kind_raw = parse_json_str(body_str, "kind").unwrap_or_else(|| "role".to_owned());
+                let Some(val_raw) = parse_json_str(body_str, "value").filter(|s| !s.trim().is_empty())
+                else {
+                    return Some((400, encode_error_json("missing grant value")));
+                };
+                let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
+                    "role" => match TempStaffRole::parse(&val_raw) {
+                        Ok(r) => TempGrantKind::Role(r),
+                        Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                    },
+                    "permission" | "perm" => TempGrantKind::Permission(val_raw),
+                    _ => return Some((400, encode_error_json("kind must be 'role' or 'permission'"))),
+                };
+                let Some(starts_at) = parse_json_u64(body_str, "starts_at_unix_secs") else {
+                    return Some((400, encode_error_json("missing starts_at_unix_secs")));
+                };
+                let Some(ends_at) = parse_json_u64(body_str, "ends_at_unix_secs") else {
+                    return Some((400, encode_error_json("missing ends_at_unix_secs")));
+                };
+                let recurring_shift = match parse_json_str(body_str, "recurring_shift")
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(spec) => match RecurringShiftUtc::parse_spec(&spec) {
+                        Ok(s) => Some(s),
+                        Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    },
+                    None => None,
+                };
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Temporary shift grant".to_owned());
+                let req = TempGrantRequest {
+                    grantee,
+                    kind,
+                    starts_at_unix_secs: starts_at,
+                    ends_at_unix_secs: ends_at,
+                    recurring_shift,
+                    reason,
+                };
+                let mut mgr = self
+                    .features
+                    .temp_permissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Some(match mgr.grant(&granter, req, now_unix) {
+                    Ok(rec) => (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"grant_id":"{}","grant":{}}}"#,
+                            json_escape_min(&rec.id),
+                            rec.to_json(now_unix)
+                        ),
+                    ),
+                    Err(e) => (temp_perm_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/temp-permissions/revoke") => {
+                let perm_role = parse_permanent_role_level(header_str, body_str);
+                if perm_role < 3 {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "forbidden: permanent admin or superadmin role required to revoke temporary permissions",
+                        ),
+                    ));
+                }
+                let actor_name = extract_header(header_str, "x-americasm-actor")
+                    .map(str::to_owned)
+                    .or_else(|| parse_json_str(body_str, "actor"))
+                    .unwrap_or_else(|| "owner".to_owned());
+                let revoker = match GranterAuthority::permanent(
+                    &actor_name,
+                    perm_role,
+                    std::collections::BTreeSet::new(),
+                ) {
+                    Ok(g) => g,
+                    Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                };
+                let Some(grant_id) = parse_json_str(body_str, "grant_id") else {
+                    return Some((400, encode_error_json("missing grant_id")));
+                };
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Revoked".to_owned());
+                let mut mgr = self
+                    .features
+                    .temp_permissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Some(match mgr.revoke(&revoker, &grant_id, &reason, now_unix) {
+                    Ok(rec) => (
+                        200,
+                        format!(r#"{{"ok":true,"grant":{}}}"#, rec.to_json(now_unix)),
+                    ),
+                    Err(e) => (temp_perm_err_status(&e), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/temp-permissions/check") => {
+                let subject = parse_json_str(body_str, "subject")
+                    .or_else(|| parse_json_str(body_str, "grantee"))
+                    .or_else(|| extract_header(header_str, "x-americasm-actor").map(str::to_owned))
+                    .unwrap_or_default();
+                if subject.trim().is_empty() {
+                    return Some((400, encode_error_json("missing subject")));
+                }
+                let perm_role = parse_json_str(body_str, "permanent_role")
+                    .and_then(|s| parse_role_level(&s))
+                    .or_else(|| parse_json_u64(body_str, "permanent_role").map(|n| n.min(4) as u8))
+                    .unwrap_or(1);
+                let req_role = parse_json_str(body_str, "required_role")
+                    .and_then(|s| parse_role_level(&s))
+                    .or_else(|| parse_json_u64(body_str, "required_role").map(|n| n.min(4) as u8))
+                    .unwrap_or(1);
+                let perm_name = parse_json_str(body_str, "permission").filter(|s| !s.trim().is_empty());
+                let mgr = self
+                    .features
+                    .temp_permissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let eff_role = mgr.effective_role_at(&subject, perm_role, now_unix);
+                let role_allowed = mgr.check_role_at(&subject, perm_role, req_role, now_unix);
+                let perm_allowed = perm_name
+                    .as_deref()
+                    .is_some_and(|p| mgr.check_permission_at(&subject, perm_role, None, p, now_unix));
+                let allowed = role_allowed || perm_allowed;
+                Some((
+                    200,
+                    format!(
+                        r#"{{"subject":"{}","permanent_role":{},"effective_role":{},"effective_role_name":"{}","role_allowed":{},"permission_allowed":{},"allowed":{},"temporary_elevated":{}}}"#,
+                        json_escape_min(&subject),
+                        perm_role,
+                        eff_role,
+                        role_level_name(eff_role),
+                        role_allowed,
+                        perm_allowed,
+                        allowed,
+                        eff_role > perm_role
+                    ),
+                ))
+            }
+            ("GET", "/v1/temp-permissions/audit") => {
+                let perm_role = parse_permanent_role_level(header_str, body_str);
+                if perm_role < 3 {
+                    return Some((
+                        403,
+                        encode_error_json("forbidden: permanent admin role required"),
+                    ));
+                }
+                let mgr = self
+                    .features
+                    .temp_permissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let items: Vec<String> = mgr.audit_history().iter().rev().map(|e| e.to_json()).collect();
+                Some((200, format!("[{}]", items.join(","))))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn execute_server_approved_spec<F>(
+    actor: &ActorContext,
+    spec: &ApprovalProposalSpec,
+    server: &mut AdminHttpServer,
+    header_str: &str,
+    handler: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(AdminApiRequest) -> (u16, String),
+{
+    let parse_pid = || -> Result<PlayerId, String> {
+        let raw = spec
+            .params
+            .get("player_id")
+            .map(String::as_str)
+            .unwrap_or_else(|| {
+                spec.target
+                    .strip_prefix("player:")
+                    .unwrap_or(&spec.target)
+                    .trim_start_matches('#')
+            });
+        raw.trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&id| id > 0)
+            .map(PlayerId)
+            .ok_or_else(|| format!("missing valid numeric player_id for target '{}'", spec.target))
+    };
+
+    let run_req = |req: AdminApiRequest, label: &str, h: &mut F| -> Result<String, String> {
+        let (st, resp) = h(req);
+        if (200..300).contains(&st) {
+            Ok(format!("server {label} HTTP {st}"))
+        } else {
+            Err(format!("server {label} returned HTTP {st}: {resp}"))
+        }
+    };
+
+    match &spec.action {
+        SensitiveAction::PermanentBan => {
+            let player_id = parse_pid()?;
+            let reason = spec
+                .params
+                .get("reason")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| spec.reason.clone());
+            run_req(
+                AdminApiRequest::Ban {
+                    actor: actor.canonical_id.clone(),
+                    player_id,
+                    reason,
+                    minutes: None,
+                },
+                "/v1/ban",
+                handler,
+            )
+        }
+        SensitiveAction::Unban => {
+            let target = spec
+                .params
+                .get("target")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| spec.target.clone());
+            run_req(
+                AdminApiRequest::Unban {
+                    actor: actor.canonical_id.clone(),
+                    target,
+                },
+                "/v1/unban",
+                handler,
+            )
+        }
+        SensitiveAction::MassKick => {
+            let player_id = parse_pid()?;
+            let reason = spec
+                .params
+                .get("reason")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| spec.reason.clone());
+            run_req(
+                AdminApiRequest::Kick {
+                    actor: actor.canonical_id.clone(),
+                    player_id,
+                    reason,
+                },
+                "/v1/kick",
+                handler,
+            )
+        }
+        SensitiveAction::StopResource => {
+            let resource = spec
+                .params
+                .get("resource")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| spec.target.clone());
+            run_req(
+                AdminApiRequest::StopResource { resource },
+                "/v1/resource/stop",
+                handler,
+            )
+        }
+        SensitiveAction::ConsoleCommand => {
+            let command = spec
+                .params
+                .get("command")
+                .or_else(|| spec.params.get("cmd"))
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| spec.target.clone());
+            run_req(
+                AdminApiRequest::Console { command },
+                "/v1/console",
+                handler,
+            )
+        }
+        SensitiveAction::ModifyWhitelist => {
+            if let Some(route) = spec.params.get("route")
+                && route.starts_with("/v1/whitelist/applications/")
+            {
+                let payload = spec.params.get("payload").map(String::as_str).unwrap_or("{}");
+                let (st, resp) = server
+                    .execute_feature_admin_route_inner("POST", route, None, payload, header_str)
+                    .ok_or_else(|| format!("unknown whitelist route '{route}'"))?;
+                return if (200..300).contains(&st) {
+                    Ok(format!("server {route} HTTP {st}"))
+                } else {
+                    Err(format!("server {route} returned HTTP {st}: {resp}"))
+                };
+            }
+            let patch = WhitelistPatch {
+                whitelist_only: spec
+                    .params
+                    .get("whitelist_only")
+                    .and_then(|v| v.parse::<bool>().ok()),
+                add: spec.params.get("add").cloned().filter(|s| !s.trim().is_empty()),
+                remove: spec
+                    .params
+                    .get("remove")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty()),
+            };
+            if patch.is_empty() {
+                return Err("modify_whitelist proposal requires whitelist_only, add, or remove".to_owned());
+            }
+            run_req(AdminApiRequest::SetWhitelist { patch }, "/v1/whitelist", handler)
+        }
+        SensitiveAction::ModifyServerPolicy => {
+            if let Some(weather) = spec.params.get("weather") {
+                let patch = WorldPolicyPatch {
+                    weather: Some(weather.trim().to_ascii_uppercase()),
+                    ..WorldPolicyPatch::default()
+                };
+                return run_req(
+                    AdminApiRequest::SetWorldPolicy { patch },
+                    "/v1/world-policy",
+                    handler,
+                );
+            }
+            if let Some(route) = spec.params.get("route") {
+                let payload = spec.params.get("payload").map(String::as_str).unwrap_or("{}");
+                if route.starts_with("/v1/rules/") || route.starts_with("/v1/ops/resource-config/") {
+                    let (st, resp) = server
+                        .execute_feature_admin_route_inner("POST", route, None, payload, header_str)
+                        .ok_or_else(|| format!("unknown policy route '{route}'"))?;
+                    return if (200..300).contains(&st) {
+                        Ok(format!("server {route} HTTP {st}"))
+                    } else {
+                        Err(format!("server {route} returned HTTP {st}: {resp}"))
+                    };
+                }
+            }
+            Err("modify_server_policy proposal requires weather or supported route+payload".to_owned())
+        }
+        SensitiveAction::TriggerBackup => run_req(AdminApiRequest::Backup, "/v1/backup", handler),
+        SensitiveAction::ScheduleRestart => {
+            let payload = spec
+                .params
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| "{}".to_owned());
+            run_req(
+                AdminApiRequest::Maintenance {
+                    supervisor: false,
+                    body: Some(payload),
+                },
+                "/v1/schedule",
+                handler,
+            )
+        }
+        // WebPanel-owned account management is authorized atomically here so replay is impossible;
+        // WebPanel performs the local AuthManager mutation upon receiving `delegate: "webpanel_auth"`.
+        SensitiveAction::ModifyAdminAccount => Ok(format!(
+            "authorized single-use webpanel_auth mutation for {}",
+            spec.target
+        )),
+        other => Err(format!(
+            "unsupported approved action '{}' on server executor",
+            other.as_str()
+        )),
+    }
+}
+
+fn feature_route_sensitive_action(method: &str, path: &str) -> Option<SensitiveAction> {
+    if method != "POST" {
+        return None;
+    }
+    match path {
+        "/v1/whitelist/applications/config"
+        | "/v1/whitelist/applications/delete"
+        | "/v1/whitelist/applications/purge" => Some(SensitiveAction::ModifyWhitelist),
+        "/v1/rules/config"
+        | "/v1/rules/publish"
+        | "/v1/ops/resource-config/apply"
+        | "/v1/ops/resource-config/reset"
+        | "/v1/ops/resource-config/rollback" => Some(SensitiveAction::ModifyServerPolicy),
+        _ => None,
+    }
+}
+
+fn parse_admin_interface(header_str: &str) -> AdminInterface {
+    extract_header(header_str, "x-americasm-interface")
+        .and_then(|s| AdminInterface::parse(s).ok())
+        .unwrap_or(AdminInterface::AdminHttp)
+}
+
+fn parse_effective_role_level(header_str: &str, body_str: &str) -> u8 {
+    extract_header(header_str, "x-americasm-actor-role")
+        .and_then(parse_role_level)
+        .or_else(|| parse_json_str(body_str, "actor_role").and_then(|s| parse_role_level(&s)))
+        .unwrap_or(4)
+}
+
+fn parse_permanent_role_level(header_str: &str, body_str: &str) -> u8 {
+    extract_header(header_str, "x-americasm-permanent-role")
+        .and_then(parse_role_level)
+        .or_else(|| parse_json_str(body_str, "permanent_role").and_then(|s| parse_role_level(&s)))
+        .unwrap_or_else(|| parse_effective_role_level(header_str, body_str))
+}
+
+fn parse_cred_fp_header(header_str: &str) -> Option<[u8; 32]> {
+    let hex = extract_header(header_str, "x-americasm-cred-fp")?.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn extract_actor_context(header_str: &str, body_str: &str) -> Result<ActorContext, ApprovalError> {
+    let role = parse_effective_role_level(header_str, body_str);
+    extract_actor_context_with_role(header_str, body_str, role)
+}
+
+fn extract_actor_context_with_role(
+    header_str: &str,
+    body_str: &str,
+    role: u8,
+) -> Result<ActorContext, ApprovalError> {
+    let actor_name = extract_header(header_str, "x-americasm-actor")
+        .map(str::to_owned)
+        .or_else(|| parse_json_str(body_str, "actor"))
+        .unwrap_or_else(|| "admin_http".to_owned());
+    let iface = parse_admin_interface(header_str);
+    let sess = extract_header(header_str, "x-americasm-session")
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let cred_fp = parse_cred_fp_header(header_str);
+    ActorContext::new(&actor_name, role, iface, sess, cred_fp)
+}
+
+fn role_level_name(level: u8) -> &'static str {
+    match level {
+        1 => "viewer",
+        2 => "moderator",
+        3 => "admin",
+        4 => "superadmin",
+        _ => "viewer",
+    }
+}
+
+fn temp_perm_err_status(err: &TempPermError) -> u16 {
+    match err {
+        TempPermError::NotFound => 404,
+        TempPermError::TemporaryGranterForbidden
+        | TempPermError::SelfGrantForbidden
+        | TempPermError::OwnerElevationForbidden
+        | TempPermError::PermanentGrantForbidden
+        | TempPermError::PrivilegeEscalationForbidden => 403,
+        TempPermError::AlreadyRevoked
+        | TempPermError::AlreadyExpired
+        | TempPermError::CapacityExceeded => 409,
+        _ => 400,
+    }
+}
+
+fn parse_flat_json_params(body_str: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = extract_top_level_json_object(body_str, "params") else {
+        return out;
+    };
+    let inner = &obj[1..obj.len().saturating_sub(1)];
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < 32 {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        let Some((key, next_i)) = decode_json_string_at(inner, i) else {
+            break;
+        };
+        i = next_i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i).copied() != Some(b':') {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let Some((val, after)) = decode_json_string_at(inner, i) else {
+                break;
+            };
+            i = after;
+            if !key.is_empty() && key.len() <= 64 {
+                out.insert(key, val);
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            let val = inner[start..i].trim().to_owned();
+            if !key.is_empty() && key.len() <= 64 && !val.is_empty() {
+                out.insert(key, val);
+            }
+        }
+    }
+    out
+}
+
+fn decode_json_string_at(s: &str, start: usize) -> Option<(String, usize)> {
+    let mut chars = s[start..].char_indices();
+    let (_, '"') = chars.next()? else {
+        return None;
+    };
+    let mut out = String::new();
+    let mut esc = false;
+    for (rel, ch) in chars {
+        if esc {
+            match ch {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some((out, start + rel + 1));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 fn is_player_signed_whitelist_route(method: &str, path: &str) -> bool {

@@ -504,11 +504,17 @@ pub struct PersistentWebhookQueue {
 impl PersistentWebhookQueue {
     /// Opens or creates a persistent SQLite webhook queue at `db_path`, automatically recovering
     /// any `in_flight` deliveries left behind by a previous crash or restart.
+    ///
+    /// Guards against `":memory:"` / empty paths (opens isolated in-memory SQLite instead of
+    /// creating a literal file on disk).
     pub fn open(
         db_path: &Path,
         policy: WebhookQueuePolicy,
         now_unix: u64,
     ) -> Result<Self, WebhookQueueError> {
+        if is_in_memory_sqlite_path(db_path) {
+            return Self::open_in_memory(policy, now_unix);
+        }
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1665,6 +1671,26 @@ fn handle_worker_cmd(queue: &mut PersistentWebhookQueue, cmd: WorkerCmd) -> bool
 }
 
 // ---- Redaction & Security Helpers ----
+
+/// Returns `true` when `path` represents SQLite's special in-memory specifier (`":memory:"`,
+/// `"file::memory:..."`, or empty) and must NEVER be transformed into a sibling disk filename.
+pub fn is_in_memory_sqlite_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(":memory:")
+        || trimmed.to_ascii_lowercase().starts_with("file::memory:")
+}
+
+/// Derives a sibling SQLite path (e.g. `server.db` + `"webhooks.sqlite"` -> `server.webhooks.sqlite`)
+/// for real filesystem paths while returning `None` for `:memory:` / empty paths so tests never
+/// leave literal `:memory:.webhooks.sqlite` files in the working directory.
+pub fn derive_sibling_sqlite_path(db_path: &Path, extension: &str) -> Option<std::path::PathBuf> {
+    if is_in_memory_sqlite_path(db_path) {
+        return None;
+    }
+    Some(db_path.with_extension(extension))
+}
 
 /// Redacts sensitive webhook tokens from URLs (Discord `/api/webhooks/<id>/<token>`,
 /// Slack `/services/...`, sensitive query parameters, and any URL userinfo).

@@ -1312,3 +1312,130 @@ fn f02_admin_http_end_to_end_persistent_review_withdrawal_and_admission_hook() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn f02_public_asset_http_server_drives_live_whitelist_browser_client_off_tick() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use americasm_browser::whitelist_client::WhitelistBrowserClient;
+    use americasm_resources::ResourceCatalog;
+    use americasm_server::{AssetHttpServer, PublicWhitelistBackend};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "americasm_f02_asset_http_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("public_wl.sqlite");
+
+    let mut store = WhitelistAppStore::new(TEST_SERVER_ID, "Public Asset RP");
+    let owner = ReviewerContext::new("owner", ReviewerRole::Superadmin);
+    let mut cfg = store.config().clone();
+    cfg.enabled = true;
+    store.update_config(&owner, cfg).unwrap();
+    let shared_store = Arc::new(Mutex::new(store));
+
+    let mut asset_http = AssetHttpServer::bind("127.0.0.1:0").expect("bind public AssetHttpServer");
+    let mut backend = PublicWhitelistBackend::new(Arc::clone(&shared_store));
+    backend.sqlite_path = Some(db_path.clone());
+    backend.clock_override = Some(1_700_000_000);
+    asset_http.configure_public_whitelist(backend);
+    let addr = asset_http.local_addr();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let catalog_dir = tmp_dir.clone();
+    let poll_thread = thread::spawn(move || {
+        let catalog = ResourceCatalog::new(catalog_dir);
+        while !stop_bg.load(Ordering::Relaxed) {
+            asset_http.poll(&catalog, Instant::now());
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let client =
+        WhitelistBrowserClient::new(format!("http://{addr}"), Duration::from_secs(3)).unwrap();
+    let form = client.fetch_form().expect("GET /v1/whitelist/form via AssetHttpServer");
+    assert!(form.enabled);
+    assert_eq!(form.server_id, TEST_SERVER_ID);
+
+    let player = PlayerIdentity::generate().unwrap();
+    let submit = SignedApplicationSubmit::sign(
+        &player,
+        TEST_SERVER_ID,
+        "PublicApplicant",
+        default_valid_answers(),
+        1_700_000_000,
+        make_nonce(41),
+    );
+    let rec = client
+        .submit_application(&submit)
+        .expect("POST /v1/whitelist/apply via AssetHttpServer");
+    assert_eq!(rec.status, ApplicationStatus::Pending);
+    assert_eq!(rec.application_id, "wapp-000001");
+
+    let status_q =
+        SignedApplicationStatusQuery::sign(&player, TEST_SERVER_ID, 1_700_000_000, make_nonce(42));
+    let status = client
+        .fetch_status(&status_q)
+        .expect("POST /v1/whitelist/status via AssetHttpServer");
+    assert!(!status.whitelisted);
+    assert_eq!(
+        status.active_application.as_ref().map(|a| a.application_id.as_str()),
+        Some("wapp-000001")
+    );
+
+    let withdraw = SignedApplicationWithdraw::sign(
+        &player,
+        TEST_SERVER_ID,
+        "wapp-000001",
+        1_700_000_000,
+        make_nonce(43),
+    );
+    let wd_rec = client
+        .withdraw_application(&withdraw)
+        .expect("POST /v1/whitelist/withdraw via AssetHttpServer");
+    assert_eq!(wd_rec.status, ApplicationStatus::Withdrawn);
+
+    // Oversized > 32 KiB POST body MUST be rejected with 413 Payload Too Large!
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let big_body = "x".repeat(33 * 1024);
+        let raw = format!(
+            "POST /v1/whitelist/apply HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(raw.as_bytes());
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 413"),
+            "oversized public whitelist POST must return 413, got: {}",
+            resp.lines().next().unwrap_or("")
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = poll_thread.join();
+
+    // Verify off-tick SQLite persistence survived cleanly.
+    let conn = Connection::open(&db_path).unwrap();
+    let reloaded =
+        WhitelistAppStore::load_from_sqlite(&conn, TEST_SERVER_ID, "Public Asset RP").unwrap();
+    assert_eq!(
+        reloaded.get("wapp-000001").map(|r| r.status),
+        Some(ApplicationStatus::Withdrawn)
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

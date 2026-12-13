@@ -499,11 +499,17 @@ impl WebhookDispatcher {
     }
 
     /// Starts the durable webhook worker persisted to a SQLite WAL database at `db_path`.
+    /// Passing `Path::new(":memory:")` safely opens an isolated in-memory queue without touching disk.
     pub fn with_sqlite(
         db_path: &Path,
         policy: WebhookQueuePolicy,
     ) -> Result<Self, WebhookQueueError> {
-        let service = ReliableWebhookService::start(Some(db_path), policy)?;
+        let target = if crate::webhook_queue::is_in_memory_sqlite_path(db_path) {
+            None
+        } else {
+            Some(db_path)
+        };
+        let service = ReliableWebhookService::start(target, policy)?;
         let handle = WebhookHandle {
             reliable: service.handle(),
         };
