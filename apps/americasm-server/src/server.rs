@@ -1481,9 +1481,18 @@ enum VehicleDelivery {
 }
 
 impl VehicleDelivery {
+    #[cfg(test)]
     fn observe(
         history: &mut HashMap<NetEntityId, LastVehicleBroadcast>,
         veh: &VehicleState,
+    ) -> Self {
+        Self::observe_with_relay_cap(history, veh, false)
+    }
+
+    fn observe_with_relay_cap(
+        history: &mut HashMap<NetEntityId, LastVehicleBroadcast>,
+        veh: &VehicleState,
+        synthetic_relay_stop: bool,
     ) -> Self {
         use std::collections::hash_map::Entry;
         match history.entry(veh.net_id) {
@@ -1496,12 +1505,23 @@ impl VehicleDelivery {
                 if last.changed(veh) {
                     // With occupants the car moves the riders too. A late
                     // stop pulls them all back, including local passengers.
+                    // Never treat a synthetic relay-horizon velocity zeroing as
+                    // a physical occupied stop or arm Settling repeats for it.
                     let speed2 = |v: [f32; 3]| v.iter().map(|n| n * n).sum::<f32>();
-                    last.occupied_stop = !veh.seat_occupants.is_empty()
+                    let non_pose_changed = last.owner != veh.owner
+                        || last.seats != veh.seat_occupants
+                        || last.controls
+                            != americasm_proto::codec::quantized_vehicle_controls(veh);
+                    last.occupied_stop = !synthetic_relay_stop
+                        && !veh.seat_occupants.is_empty()
                         && speed2(veh.vel) < 0.05 * 0.05
                         && speed2(last.pose.2) >= 0.5 * 0.5;
                     last.record(veh);
-                    last.next_repeat_age = 1;
+                    last.next_repeat_age = if synthetic_relay_stop && !non_pose_changed {
+                        0
+                    } else {
+                        1
+                    };
                     Self::Changed
                 } else if last.next_repeat_age > 0 {
                     // One observation per broadcast tick. Limit the window
@@ -1941,6 +1961,7 @@ struct DriverFrame {
     provisional_seq: Option<u32>,
     client_ms: u64,
     pos: [f32; 3],
+    vel: [f32; 3],
     at: Instant,
 }
 
@@ -9480,6 +9501,7 @@ impl Server {
                         provisional_seq,
                         client_ms,
                         pos: state.veh_pos,
+                        vel: state.vel,
                         at: now,
                     });
                 } else {
@@ -9930,11 +9952,24 @@ impl Server {
                                 .back()
                                 .filter(|frame| frame.recent(net_id, now))
                                 .and_then(|frame| {
+                                    let prev_speed_sq = frame.vel[0] * frame.vel[0]
+                                        + frame.vel[1] * frame.vel[1]
+                                        + frame.vel[2] * frame.vel[2];
+                                    let motion_vel =
+                                        if prev_speed_sq.is_finite() && prev_speed_sq >= 0.25 {
+                                            [
+                                                0.5 * (frame.vel[0] + update_vel[0]),
+                                                0.5 * (frame.vel[1] + update_vel[1]),
+                                                0.5 * (frame.vel[2] + update_vel[2]),
+                                            ]
+                                        } else {
+                                            update_vel
+                                        };
                                     stamp_from_motion(
                                         frame.client_ms,
                                         frame.pos,
                                         update_pos,
-                                        update_vel,
+                                        motion_vel,
                                     )
                                 });
                             let server_ms =
@@ -12962,19 +12997,29 @@ impl Server {
         if !self.entity_authority.is_empty() {
             for stored in self.entity_authority.vehicles_slice() {
                 // Relay as of this instant on the driver's own clock (see `net_timeline`).
-                let resampled = self
+                let relay_age = self
                     .vehicle_relay_stamps
                     .get(&stored.net_id)
                     .filter(|(owner, _)| *owner == stored.owner)
                     .and_then(|&(owner, client_ms)| {
                         let timeline = &self.clients.get(&owner)?.send_timeline;
                         relay_age_ms(timeline, client_ms, relay_ms)
-                    })
+                    });
+                let speed2 = |v: [f32; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                let synthetic_relay_stop = relay_age.is_some_and(|age| {
+                    age >= americasm_proto::net_timeline::MAX_RELAY_EXTRAPOLATION_MS
+                }) && (speed2(stored.vel) >= 0.05 * 0.05
+                    || speed2(stored.ang_vel) >= 0.05 * 0.05);
+                let resampled = relay_age
                     .filter(|&age| age > 0)
                     .map(|age| resample_vehicle_state(stored, age));
                 let veh = resampled.as_ref().unwrap_or(stored);
                 let bucket = self.entity_authority.bucket_of(veh.net_id);
-                let delivery = VehicleDelivery::observe(&mut self.last_broadcast_vehicles, veh);
+                let delivery = VehicleDelivery::observe_with_relay_cap(
+                    &mut self.last_broadcast_vehicles,
+                    veh,
+                    synthetic_relay_stop,
+                );
                 self.compact_vehicles.push_vehicle(veh, delivery, bucket);
             }
             if self.last_broadcast_vehicles.len() > self.entity_authority.len() {
@@ -17430,6 +17475,109 @@ mod tests {
             now + Duration::from_millis(70),
         );
         assert_eq!(server.vehicle_relay_stamps[&pending.0], previously);
+        server.shutdown();
+    }
+
+    #[test]
+    fn relay_horizon_cap_does_not_emit_false_occupied_stop_settling_packets() {
+        use americasm_proto::net_timeline::{MAX_RELAY_EXTRAPOLATION_MS, resample_vehicle_state};
+        let mut server = review_server();
+        let (driver, _c1) = review_connect(&mut server);
+        let (_observer, _c2) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        let driver_state = PlayerState {
+            player_id: driver,
+            seq: 1,
+            tick_ms: 1_000,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: [0.0, 0.0, 10.0],
+            vel: [20.0, 0.0, 0.0],
+            veh_pos: [0.0, 0.0, 10.0],
+            veh_model: 0x56c8_a501,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(driver, driver_state, now);
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        let car = VehicleState {
+            net_id: car_id,
+            owner: driver,
+            model: 0x56c8_a501,
+            pos: [0.0, 0.0, 10.0],
+            vel: [20.0, 0.0, 0.0],
+            ..VehicleState::default()
+        };
+        server.handle_local_vehicle_state(driver, car, 1, now);
+
+        // Step 6 ticks (0, 40, 80, 120, 160, 200 ms) while driver hitches.
+        let mut due_ticks = Vec::new();
+        for tick in 0..6u32 {
+            let t = now + Duration::from_millis(u64::from(tick) * 40);
+            server.server_tick = tick + 1;
+            server.broadcast_snapshots_and_vehicles(t);
+            let delivery = server
+                .compact_vehicles
+                .meta
+                .iter()
+                .find(|m| m.0 == car_id.0)
+                .map(|m| m.2)
+                .expect("car present in compact_vehicles");
+            if delivery.due(false, crate::interest::InterestTier::Near, tick + 1) {
+                due_ticks.push(tick * 40);
+            }
+        }
+        // Ticks 0, 40, 80, 120 ms advance to the relay horizon; 160 ms and 200 ms must NOT emit
+        // duplicate Settling packets (neither occupied_stop at age=1 nor age=2).
+        assert_eq!(
+            due_ticks,
+            vec![0, 40, 80, 120],
+            "relay-cap hitch emitted false Settling packets: {due_ticks:?}"
+        );
+        // Verify resample_vehicle_state did cap at 120 ms while stored car is still moving.
+        let stored = server.entity_authority.vehicle(car_id).unwrap();
+        assert_eq!(
+            resample_vehicle_state(stored, MAX_RELAY_EXTRAPOLATION_MS).vel,
+            [0.0; 3]
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn stamp_from_motion_uses_trapezoidal_velocity_under_acceleration_and_turn() {
+        let mut server = review_server();
+        let (driver, _c1) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        // Frame 1 at client_ms=1000: moving at 10 m/s along +X.
+        let s1 = PlayerState {
+            player_id: driver,
+            seq: 1,
+            tick_ms: 1_000,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: [0.0, 0.0, 10.0],
+            vel: [10.0, 0.0, 0.0],
+            veh_pos: [0.0, 0.0, 10.0],
+            veh_model: 0x56c8_a501,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(driver, s1, now);
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        // Frame 2 vehicle packet arrives BEFORE its LocalState (reordered):
+        // Over 40 ms accelerating linearly from 10 m/s to 20 m/s, displacement = 15 * 0.04 = 0.60 m.
+        let v2 = VehicleState {
+            net_id: car_id,
+            owner: driver,
+            model: 0x56c8_a501,
+            pos: [0.60, 0.0, 10.0],
+            vel: [20.0, 0.0, 0.0],
+            ..VehicleState::default()
+        };
+        server.handle_local_vehicle_state(driver, v2, 2, now + Duration::from_millis(55));
+        let (_, inferred_ms) = server.vehicle_relay_stamps[&car_id];
+        assert!(
+            inferred_ms.abs_diff(1_040) <= 2,
+            "expected trapezoidal stamp ~1040 ms, got {inferred_ms} ms"
+        );
         server.shutdown();
     }
 

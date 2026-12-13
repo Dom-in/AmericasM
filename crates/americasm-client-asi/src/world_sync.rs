@@ -2044,6 +2044,8 @@ pub struct VehicleInterpSample {
 pub struct VehicleSampledPose {
     pub pos: [f32; 3],
     pub rot_quat: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
     pub steer_angle: f32,
     pub dead_reckoned: bool,
 }
@@ -2356,23 +2358,46 @@ impl VehicleInterpBuffer {
             return false;
         }
         let dt = duration.as_secs_f32();
-        // Both tangents must point along the chord and cover its length.
-        // Comparing speed separately allows for the curvature of a bend.
+        // Turn- and accel-aware consistency check: allow realistic cornering (up to 60 deg over
+        // the <= 0.5 s gap) and realistic vehicle accel/decel (<= 25 m/s^2), while still rejecting
+        // real stops, reversals, 90 deg jumps, and lateral excursions.
         let chord: [f32; 3] = std::array::from_fn(|i| next.pos[i] - prev.pos[i]);
         let length = d2.sqrt();
-        let dot = |v: [f32; 3]| chord[0] * v[0] + chord[1] * v[1] + chord[2] * v[2];
-        for vel in [prev.vel, next.vel] {
-            let speed = dist_sq_3d(vel, [0.; 3]).sqrt();
-            if (speed * dt - length).abs() > 0.08 * length + 0.02
-                || dot(vel) < 0.98 * length * speed
-            {
-                return false;
-            }
+        let prev_speed = dist_sq_3d(prev.vel, [0.; 3]).sqrt();
+        let next_speed = dist_sq_3d(next.vel, [0.; 3]).sqrt();
+        if prev_speed < 0.5 || next_speed < 0.5 {
+            return false;
         }
-        // Never cut across a lateral move or an excursion past the endpoint.
-        let u = dot(std::array::from_fn(|i| held.pos[i] - prev.pos[i])) / d2;
+        let dot_v = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cos_turn = (dot_v(prev.vel, next.vel) / (prev_speed * next_speed)).clamp(-1.0, 1.0);
+        if cos_turn < 0.5 {
+            return false;
+        }
+        if dot_v(chord, prev.vel) < 0.70 * length * prev_speed
+            || dot_v(chord, next.vel) < 0.70 * length * next_speed
+        {
+            return false;
+        }
+        if (next_speed - prev_speed).abs() > 25.0 * dt + 0.5 {
+            return false;
+        }
+        let theta = cos_turn.acos();
+        let half_theta = theta * 0.5;
+        let sinc_half = if half_theta > 1e-3 {
+            half_theta.sin() / half_theta
+        } else {
+            1.0
+        };
+        let expected_chord = 0.5 * (prev_speed + next_speed) * dt * sinc_half;
+        if (expected_chord - length).abs() > 0.12 * length + 0.05 {
+            return false;
+        }
+        // Never cut across a lateral move or an excursion past the endpoint; permit arc sagitta
+        // proportional to the turn angle.
+        let u = dot_v(chord, std::array::from_fn(|i| held.pos[i] - prev.pos[i])) / d2;
         let closest = std::array::from_fn(|i| prev.pos[i] + u * chord[i]);
-        if !(-0.02..=1.02).contains(&u) || dist_sq_3d(held.pos, closest) > 0.01 * d2 + 0.0004 {
+        let max_lat = 0.10 * length + 0.02 + 0.5 * length * half_theta.sin();
+        if !(-0.02..=1.02).contains(&u) || dist_sq_3d(held.pos, closest) > max_lat * max_lat {
             return false;
         }
 
@@ -2383,17 +2408,19 @@ impl VehicleInterpBuffer {
             && at < next.recv_at
             && self.dr_basis.is_none_or(|s| s.recv_at >= start.recv_at)
         {
-            let (old_pos, old_rot, _) = vehicle_pose_between(prev, start, at);
-            let (pos, rot, _) = vehicle_pose_between(prev, next, at);
+            let (old_pos, old_rot, _, _, _) = vehicle_pose_between(prev, start, at);
+            let (pos, rot, _, _) = vehicle_hermite_between(prev, next, at);
             self.absorb_correction(old_pos, old_rot, pos, rot);
             self.was_dead_reckoning = false;
             self.dr_basis = None;
         }
         for i in first..self.len {
             if let Some(s) = &mut self.ring[(self.head + i) % VEH_INTERP_RING_CAP] {
-                let (pos, rot, _) = vehicle_pose_between(prev, next, s.recv_at);
+                let (pos, rot, vel, ang_vel) = vehicle_hermite_between(prev, next, s.recv_at);
                 s.pos = pos;
                 s.rot_quat = rot;
+                s.vel = vel;
+                s.ang_vel = ang_vel;
             }
         }
         true
@@ -2484,9 +2511,13 @@ impl VehicleInterpBuffer {
             // prediction was visible, not the intermediate packet in the ring.
             if let Some(basis) = self.dr_basis {
                 let (pos, rot_quat) = dead_reckon_vehicle(&basis, at);
+                let active = at.saturating_duration_since(basis.recv_at)
+                    < Duration::from_millis(VEH_DEAD_RECKON_MAX_MS);
                 Some(VehicleSampledPose {
                     pos,
                     rot_quat,
+                    vel: if active { basis.vel } else { [0.0; 3] },
+                    ang_vel: if active { basis.ang_vel } else { [0.0; 3] },
                     steer_angle: basis.steer_angle,
                     dead_reckoned: true,
                 })
@@ -2527,7 +2558,8 @@ impl VehicleInterpBuffer {
                 let crossing = prev.recv_at + span.mul_f64(f64::from(distance / path2));
                 if crossing > prev.recv_at {
                     s.recv_at = crossing;
-                    (_, s.rot_quat, s.steer_angle) = vehicle_pose_between(prev, beyond, crossing);
+                    (_, s.rot_quat, s.steer_angle, _, _) =
+                        vehicle_pose_between(prev, beyond, crossing);
                 }
             }
         }
@@ -2559,13 +2591,32 @@ impl VehicleInterpBuffer {
         let oldest = get(0)?;
         let latest = get(self.len - 1)?;
 
-        let (pos, rot_quat, steer_angle, dead_reckoned) =
+        let (pos, rot_quat, vel, ang_vel, steer_angle, dead_reckoned) =
             if self.len == 1 || render_at >= latest.recv_at {
                 let (pos, rot) = dead_reckon_vehicle(&latest, render_at);
+                let elapsed = render_at.saturating_duration_since(latest.recv_at);
                 let moved = render_at > latest.recv_at;
-                (pos, rot, latest.steer_angle, moved)
+                let active_dr = elapsed < Duration::from_millis(VEH_DEAD_RECKON_MAX_MS);
+                let (vel, ang_vel) = if active_dr {
+                    (latest.vel, latest.ang_vel)
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+                (pos, rot, vel, ang_vel, latest.steer_angle, moved)
             } else if render_at <= oldest.recv_at {
-                (oldest.pos, oldest.rot_quat, oldest.steer_angle, false)
+                let (vel, ang_vel) = if render_at == oldest.recv_at {
+                    (oldest.vel, oldest.ang_vel)
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+                (
+                    oldest.pos,
+                    oldest.rot_quat,
+                    vel,
+                    ang_vel,
+                    oldest.steer_angle,
+                    false,
+                )
             } else {
                 // Find bracketing pair `(a, b)` where `a.recv_at <= render_at <= b.recv_at`.
                 let mut pair = (oldest, latest);
@@ -2579,13 +2630,15 @@ impl VehicleInterpBuffer {
                     }
                 }
                 let (a, b) = pair;
-                let (pos, rot, steer) = vehicle_pose_between(a, b, render_at);
-                (pos, rot, steer, false)
+                let (pos, rot, steer, vel, ang_vel) = vehicle_pose_between(a, b, render_at);
+                (pos, rot, vel, ang_vel, steer, false)
             };
 
         Some(VehicleSampledPose {
             pos,
             rot_quat,
+            vel,
+            ang_vel,
             steer_angle,
             dead_reckoned,
         })
@@ -2606,6 +2659,8 @@ impl VehicleInterpBuffer {
         let VehicleSampledPose {
             pos: raw_pos,
             rot_quat: raw_quat,
+            vel,
+            ang_vel,
             steer_angle,
             dead_reckoned,
         } = self.raw_at(render_at)?;
@@ -2658,6 +2713,8 @@ impl VehicleInterpBuffer {
         Some(VehicleSampledPose {
             pos,
             rot_quat: filtered_quat,
+            vel,
+            ang_vel,
             steer_angle,
             dead_reckoned,
         })
@@ -2696,7 +2753,7 @@ fn vehicle_pose_between(
     a: VehicleInterpSample,
     b: VehicleInterpSample,
     render_at: Instant,
-) -> ([f32; 3], [f32; 4], f32) {
+) -> ([f32; 3], [f32; 4], f32, [f32; 3], [f32; 3]) {
     let span_s = b.recv_at.saturating_duration_since(a.recv_at).as_secs_f32();
     let t = if span_s > 1e-6 {
         (render_at.saturating_duration_since(a.recv_at).as_secs_f32() / span_s).clamp(0.0, 1.0)
@@ -2710,7 +2767,45 @@ fn vehicle_pose_between(
     ];
     let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
     let steer = a.steer_angle + (b.steer_angle - a.steer_angle) * t;
-    (pos, rot, steer)
+    let vel = [
+        a.vel[0] + (b.vel[0] - a.vel[0]) * t,
+        a.vel[1] + (b.vel[1] - a.vel[1]) * t,
+        a.vel[2] + (b.vel[2] - a.vel[2]) * t,
+    ];
+    let ang_vel = [
+        a.ang_vel[0] + (b.ang_vel[0] - a.ang_vel[0]) * t,
+        a.ang_vel[1] + (b.ang_vel[1] - a.ang_vel[1]) * t,
+        a.ang_vel[2] + (b.ang_vel[2] - a.ang_vel[2]) * t,
+    ];
+    (pos, rot, steer, vel, ang_vel)
+}
+
+/// Cubic Hermite arc interpolation used by `bridge_relay_hold` to repair relay-capped poses
+/// across turns and accelerations without cutting corners or zeroing interpolated velocity.
+fn vehicle_hermite_between(
+    a: VehicleInterpSample,
+    b: VehicleInterpSample,
+    render_at: Instant,
+) -> ([f32; 3], [f32; 4], [f32; 3], [f32; 3]) {
+    let dt = b.recv_at.saturating_duration_since(a.recv_at).as_secs_f32();
+    let t = if dt > 1e-6 {
+        (render_at.saturating_duration_since(a.recv_at).as_secs_f32() / dt).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    let pos = std::array::from_fn(|i| {
+        h00 * a.pos[i] + h10 * (a.vel[i] * dt) + h01 * b.pos[i] + h11 * (b.vel[i] * dt)
+    });
+    let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
+    let vel = std::array::from_fn(|i| a.vel[i] + (b.vel[i] - a.vel[i]) * t);
+    let ang_vel = std::array::from_fn(|i| a.ang_vel[i] + (b.ang_vel[i] - a.ang_vel[i]) * t);
+    (pos, rot, vel, ang_vel)
 }
 
 fn clean_vehicle_sample(
@@ -6770,10 +6865,18 @@ impl StandaloneWorldSync {
                     rv.interp.sample(now)
                 }
             };
-            let moving = st.vel.iter().map(|v| v * v).sum::<f32>() > 0.5 * 0.5;
+            let sampled = sampled.unwrap_or(VehicleSampledPose {
+                pos: st.pos,
+                rot_quat: quat_normalize(st.rot_quat),
+                vel: st.vel,
+                ang_vel: st.ang_vel,
+                steer_angle: st.steer_angle,
+                dead_reckoned: false,
+            });
+            let moving = sampled.vel.iter().map(|v| v * v).sum::<f32>() > 0.5 * 0.5;
             if moving {
                 self.feel.veh_frames = self.feel.veh_frames.saturating_add(1);
-                if sampled.is_some_and(|p| p.dead_reckoned) {
+                if sampled.dead_reckoned {
                     self.feel.veh_dead_reckoned = self.feel.veh_dead_reckoned.saturating_add(1);
                 }
             }
@@ -6781,12 +6884,6 @@ impl StandaloneWorldSync {
                 .feel
                 .veh_max_correction_m
                 .max(rv.interp.take_max_correction());
-            let sampled = sampled.unwrap_or(VehicleSampledPose {
-                pos: st.pos,
-                rot_quat: quat_normalize(st.rot_quat),
-                steer_angle: st.steer_angle,
-                dead_reckoned: false,
-            });
             let visuals = vehicle_visuals_at(st, sampled.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
 
@@ -6846,7 +6943,9 @@ impl StandaloneWorldSync {
                 .min(u128::from(u64::MAX)) as u64;
             if car_physics == CarPhysicsMode::Wake && moving {
                 // SAFETY: live remote car on the script thread; verified RVAs.
-                match unsafe { drive_car_physics(base, cv, vid, rv, st.vel, st.ang_vel, now) } {
+                match unsafe {
+                    drive_car_physics(base, cv, vid, rv, sampled.vel, sampled.ang_vel, now)
+                } {
                     CarFeed::Fed => {
                         self.feel.veh_body_fed = self.feel.veh_body_fed.saturating_add(1);
                     }
@@ -13561,6 +13660,135 @@ mod layout_tests {
             send_gap_sample(&mut buf, at(ms), end, vel);
             assert!(dist_sq_3d(buf.sample_at(at(40), 0.).unwrap().pos, held) < 1e-6);
         }
+    }
+
+    #[test]
+    fn bridge_relay_hold_repairs_cornering_and_accelerating_vehicle() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        // R = 12 m circular intersection turn accelerating from 15 m/s to 19 m/s over 240 ms.
+        let r = 12.0_f32;
+        let pose_at = |t_s: f32| {
+            let v0 = 15.0_f32;
+            let a = (19.0 - 15.0) / 0.24;
+            let s = v0 * t_s + 0.5 * a * t_s * t_s;
+            let speed = v0 + a * t_s;
+            let theta = s / r;
+            let pos = [r * theta.sin(), r * (1.0 - theta.cos()), 0.0];
+            let vel = [speed * theta.cos(), speed * theta.sin(), 0.0];
+            let quat = [0.0, 0.0, (theta * 0.5).sin(), (theta * 0.5).cos()];
+            let ang_vel = [0.0, 0.0, speed / r];
+            (pos, vel, quat, ang_vel)
+        };
+        let (p0, v0, q0, w0) = pose_at(0.0);
+        let (ph, _, qh, _) = pose_at(0.08);
+        let (p1, v1, q1, w1) = pose_at(0.24);
+        buf.push_server_sample(at(0), p0, q0, v0, w0, 0.25, Duration::from_millis(40));
+        // Two relay-capped hold ticks with zero velocity.
+        buf.push_server_sample(at(80), ph, qh, [0.0; 3], [0.0; 3], 0.25, Duration::from_millis(40));
+        buf.push_server_sample(at(120), ph, qh, [0.0; 3], [0.0; 3], 0.25, Duration::from_millis(40));
+        // Motion resumes mid-turn at 19 m/s.
+        buf.push_server_sample(at(240), p1, q1, v1, w1, 0.25, Duration::from_millis(40));
+
+        let mut prev_pos = buf.sample_at(at(0), 0.0).unwrap().pos;
+        let mut min_speed = f32::INFINITY;
+        let mut back_steps = 0u32;
+        for ms in (16..=240).step_by(16) {
+            let pos = buf.sample_at(at(ms), 0.0).unwrap().pos;
+            let d = [pos[0] - prev_pos[0], pos[1] - prev_pos[1], 0.0];
+            let step = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let speed = step / 0.016;
+            min_speed = min_speed.min(speed);
+            let (_, true_vel, _, _) = pose_at(ms as f32 / 1000.0);
+            if d[0] * true_vel[0] + d[1] * true_vel[1] < -0.01 {
+                back_steps += 1;
+            }
+            prev_pos = pos;
+        }
+        assert_eq!(back_steps, 0, "car stepped backward mid-turn");
+        assert!(
+            min_speed >= 14.0,
+            "bridge_relay_hold failed on cornering/accelerating car: min_speed={min_speed:.2} m/s"
+        );
+    }
+
+    #[test]
+    fn drive_car_physics_uses_render_time_sampled_velocity() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut buf = VehicleInterpBuffer::default();
+        buf.push_server_sample(
+            at(0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            0.0,
+            Duration::from_millis(40),
+        );
+        buf.push_server_sample(
+            at(40),
+            [0.6, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            0.0,
+            Duration::from_millis(40),
+        );
+        buf.push_server_sample(
+            at(80),
+            [1.2, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            0.0,
+            Duration::from_millis(40),
+        );
+        // A future braking/zero-velocity packet arrives 120 ms ahead of render_ms = 40 ms.
+        buf.push_server_sample(
+            at(160),
+            [1.8, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            0.0,
+            Duration::from_millis(40),
+        );
+        let sampled_mid = buf.sample_at(at(40), 0.0).unwrap();
+        let speed_mid = dist_sq_3d(sampled_mid.vel, [0.0; 3]).sqrt();
+        assert!(
+            speed_mid > 10.0,
+            "future braking packet zeroed render-time sampled velocity: {sampled_mid:?}"
+        );
+        assert!(
+            (sampled_mid.ang_vel[2] - 0.2).abs() < 1e-4,
+            "expected render-time angular velocity 0.2, got {:?}",
+            sampled_mid.ang_vel
+        );
+        // Once render time reaches the stop (and past dead-reckon cap), velocity is zero.
+        let sampled_stop = buf.sample_at(at(160), 0.0).unwrap();
+        assert_eq!(sampled_stop.vel, [0.0; 3]);
+        assert_eq!(sampled_stop.ang_vel, [0.0; 3]);
+        // Past dead-reckon limit on a moving tail must also zero velocity.
+        let mut dr_buf = VehicleInterpBuffer::default();
+        dr_buf.push_server_sample(
+            at(0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [12.0, 0.0, 0.0],
+            [0.0, 0.0, 0.3],
+            0.0,
+            Duration::from_millis(40),
+        );
+        assert_eq!(dr_buf.sample_at(at(100), 0.0).unwrap().vel, [12.0, 0.0, 0.0]);
+        assert_eq!(
+            dr_buf
+                .sample_at(at(VEH_DEAD_RECKON_MAX_MS + 10), 0.0)
+                .unwrap()
+                .vel,
+            [0.0; 3]
+        );
     }
 
     #[test]

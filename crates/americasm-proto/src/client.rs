@@ -191,7 +191,8 @@ const HISTORY_MS: u64 = 500;
 #[derive(Clone, Debug, PartialEq)]
 struct VehicleReceipt {
     stamp: VehicleStamp,
-    published_ms: Option<u64>,
+    published_ms: std::cell::Cell<Option<u64>>,
+    polled: bool,
     received: Instant,
     consumed: bool,
     earlier: Vec<VehicleMotion>,
@@ -201,7 +202,8 @@ impl VehicleReceipt {
     fn new(stamp: VehicleStamp, received: Instant) -> Self {
         Self {
             stamp,
-            published_ms: None,
+            published_ms: std::cell::Cell::new(None),
+            polled: false,
             received,
             consumed: false,
             earlier: Vec::new(),
@@ -234,7 +236,8 @@ impl VehicleReceipt {
             }
         }
         if self.stamp.tick != stamp.tick {
-            self.published_ms = None;
+            self.published_ms.set(None);
+            self.polled = false;
         }
         self.stamp = stamp;
         self.received = now;
@@ -1799,9 +1802,9 @@ impl ClientTransport {
             let last_seen = &mut self.vehicle_last_seen;
             self.vehicles.retain(|net_id, _| {
                 let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
-                    // The latest-state view must not report a fresh sample just
-                    // because a matching rider arrived on a subsequent poll.
-                    receipt.published_ms.get_or_insert(receipt.stamp.server_ms);
+                    // Mark polled so the first caller reading `vehicle_server_time_ms` freezes the
+                    // published stamp for this tick, without freezing before unread polls refine it.
+                    receipt.polled = true;
                     now.saturating_duration_since(receipt.received) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
@@ -2960,6 +2963,14 @@ impl ClientTransport {
         }
         match best {
             Some((d, ms)) if d.abs() <= 250 => (ms as i64 + d * interval).max(0) as u64,
+            Some((d, ms)) if d.abs() <= 10_000 && fallback_ms > 0 => {
+                let projected = (ms as i64 + d * interval).max(0) as u64;
+                if projected.abs_diff(fallback_ms) <= 500 {
+                    projected
+                } else {
+                    fallback_ms
+                }
+            }
             _ => fallback_ms,
         }
     }
@@ -2980,9 +2991,17 @@ impl ClientTransport {
     /// Stable for that tick. Interpolators can refine an undisplayed pose
     /// through [`Self::drain_vehicle_motion`].
     pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
-        self.vehicle_last_seen
-            .get(&id)
-            .map(|last| last.published_ms.unwrap_or(last.stamp.server_ms))
+        self.vehicle_last_seen.get(&id).map(|last| {
+            if let Some(ms) = last.published_ms.get() {
+                ms
+            } else {
+                let ms = last.stamp.server_ms;
+                if last.polled {
+                    last.published_ms.set(Some(ms));
+                }
+                ms
+            }
+        })
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
@@ -4258,6 +4277,55 @@ mod tests {
         c.handle_packet(timed_rider(102, 4080), now, 4080, &mut Vec::new());
         let _ = c.poll();
         assert_eq!(c.vehicle_server_time_ms(id), Some(4080));
+    }
+
+    #[test]
+    fn vehicle_time_refinement_before_read_updates_published_timestamp() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        c.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_car(101, 1.), now, 4040, &mut Vec::new());
+        // Poll runs before the 60 Hz frame consumes vehicle_server_time_ms.
+        let _ = c.poll();
+        // Matching StateSnapshot arrives on a later poll before the frame reads the timestamp.
+        c.handle_packet(timed_rider(101, 4070), now, 4070, &mut Vec::new());
+        let _ = c.poll();
+        assert_eq!(
+            c.vehicle_server_time_ms(id),
+            Some(4070),
+            "unread poll prematurely froze nominal vehicle timestamp"
+        );
+    }
+
+    #[test]
+    fn vehicle_time_stays_continuous_past_250_ticks_without_actor_snapshots() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        // Anchor tick 100 at 4000 ms.
+        c.handle_packet(timed_rider(100, 4000), now, 4020, &mut Vec::new());
+        // Advance >250 ticks with KeepaliveAcks keeping render_clock alive and jittery arrival.
+        let ack = c.reliable.build_unreliable(UnreliableMsg::KeepaliveAck {
+            nonce: 1,
+            client_time_ms: 0,
+            server_time_ms: 14_000,
+        });
+        c.handle_packet(ack, now, 14_020, &mut Vec::new());
+        c.handle_packet(timed_car(350, 10.0), now, 14_020, &mut Vec::new());
+        let t_250 = c.vehicle_server_time_ms(id).unwrap();
+        // Tick 351 arrives 30 ms late due to jitter.
+        c.handle_packet(timed_car(351, 10.8), now, 14_090, &mut Vec::new());
+        let t_251 = c.vehicle_server_time_ms(id).unwrap();
+        assert_eq!(
+            t_251.saturating_sub(t_250),
+            40,
+            "tick 351 jumped from {t_250} to {t_251} past 250-tick window"
+        );
     }
 
     #[test]

@@ -2121,9 +2121,9 @@ impl AsiRuntime {
             .landing_guard
             .as_ref()
             .is_some_and(|guard| !guard.can_report_position(state.pos, now))
-            || !self.state_send.due(now)
             || (state.flags & player_flags::IN_VEHICLE != 0
                 && self.yielding_seat(local_veh_ptr, state.seat_idx))
+            || !self.state_send.due(now)
         {
             self.release_driver_if_passenger(state, local_veh_ptr);
             state.veh_net_id =
@@ -9601,6 +9601,44 @@ mod tests {
             Some(LocalVehicleReport::Skip)
         );
         assert_eq!((state.veh_net_id, state.seat_idx), (id, 1));
+    }
+
+    #[test]
+    fn yielding_seat_does_not_consume_state_send_pacer_deadline() {
+        let start = Instant::now();
+        let mut rt = runtime_with_a_driver();
+        rt.seat_yield.as_mut().unwrap().gave_up = false;
+        rt.state_send = state_send::StateSendPacer::new(start);
+        let mut state = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_model: 0x2134,
+            seat_idx: 0,
+            ..PlayerState::default()
+        };
+        let id = NetEntityId(19);
+        // Exactly at the due deadline, yielding_seat suppresses transmission.
+        assert_eq!(
+            rt.prepare_local_frame(
+                &mut state,
+                Some(0x5080),
+                Some(id),
+                start + Duration::from_millis(34),
+            ),
+            None
+        );
+        // 5 ms later, yield clears: pacer slot must STILL be due immediately!
+        rt.seat_yield = None;
+        state.seat_idx = 1;
+        assert_eq!(
+            rt.prepare_local_frame(
+                &mut state,
+                Some(0x5080),
+                Some(id),
+                start + Duration::from_millis(39),
+            ),
+            Some(LocalVehicleReport::Skip),
+            "yielding_seat consumed StateSendPacer::due slot"
+        );
     }
 
     #[test]
