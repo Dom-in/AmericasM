@@ -33,9 +33,11 @@ jobs:
       - name: Clippy (full workspace)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test (full workspace)
+        # One test at a time: client/server tests run real sockets and per-tick Lua budgets
+        # that shared 2-vCPU CI runners miss when tests compete for the CPU.
         env:
           AMERICASM_CS_TESTS: "1"
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace -- --test-threads=1
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
         run: |
           cargo run --locked -p americasm-cli -- validate resources
