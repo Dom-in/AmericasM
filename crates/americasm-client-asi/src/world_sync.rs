@@ -6808,6 +6808,7 @@ pub struct PedHeightFollow {
     jump: Option<RemoteJump>,
     last_height: Option<(f32, Instant)>,
     rise_origin: Option<PedRise>,
+    early_ascent: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -6884,6 +6885,7 @@ impl PedHeightFollow {
         // Some physics reads do not report the upward velocity. Require a
         // sustained rise over multiple samples, never a single step up a curb.
         let previous = self.last_height.replace((net_z, now));
+        let early = self.early_ascent.take();
         let rising = previous.and_then(|(z, time)| {
             let dt = now.saturating_duration_since(time).as_secs_f32();
             if !(0.004..=0.15).contains(&dt) {
@@ -6893,7 +6895,16 @@ impl PedHeightFollow {
             // A missing takeoff packet can compress two ticks of ascent into
             // one. Keep that steep segment as evidence, never as a launch.
             let min = if self.rise_origin.is_some() { 1.7 } else { 3.0 };
-            (min..=10.0).contains(&speed).then_some((z, time, speed))
+            // The first interpolated segment can be shallower than
+            // takeoff. Remember its time only across a continuous rise.
+            if self.rise_origin.is_none() && (PED_JUMP_UP_SPEED_MPS..min).contains(&speed) {
+                self.early_ascent = early.or(Some(now));
+            }
+            if !(min..=10.0).contains(&speed) {
+                return None;
+            }
+            self.early_ascent = early;
+            Some((z, time, speed))
         });
         let inferred = match rising {
             Some((z, time, speed)) => {
@@ -6913,17 +6924,24 @@ impl PedHeightFollow {
                     interval_ms.max(americasm_proto::DEFAULT_SNAPSHOT_INTERVAL_MS),
                 );
                 let height = net_z - rise.origin_z;
-                // Near the apex the current segment can be slower than
-                // takeoff. Require deceleration after the compressed segment
-                // has passed, so a constant uphill pace cannot confirm it.
-                let slowing = now.saturating_duration_since(rise.first_rise) >= tick * 2
+                // Count the lead-in only once clear of local ground.
+                // The steep segment and its 22 cm gain stay mandatory.
+                let first = early
+                    .filter(|&t| {
+                        net_z - engine_z > PED_HEIGHT_OFF_M
+                            && rise.first_rise.saturating_duration_since(t) <= tick * 2
+                    })
+                    .unwrap_or(rise.first_rise);
+                // Near the apex, require deceleration to distinguish a
+                // slowing jump from a steady uphill pace.
+                let slowing = now.saturating_duration_since(first) >= tick * 2
                     && rise.last_speed - speed > 0.1
                     // A late first read omits the fastest part of takeoff.
                     // An avatar already clear of local ground can still qualify.
                     && (net_z - engine_z > PED_HEIGHT_OFF_M
                         || height >= 3.0 * now.saturating_duration_since(rise.started).as_secs_f32());
                 rise.last_speed = speed;
-                let sustained = time.saturating_duration_since(rise.first_rise) >= tick
+                let sustained = time.saturating_duration_since(first) >= tick
                     && (speed > PED_JUMP_UP_SPEED_MPS || slowing);
                 // A long first frame can already cover the entire takeoff. The
                 // next rise must carry the ped beyond the ground tolerance.
@@ -14953,6 +14971,82 @@ mod layout_tests {
     #[test]
     fn level_step_at_configured_snapshot_rates() {
         replay_height_cadences(HeightRoute::Step);
+    }
+
+    #[test]
+    fn missing_vertical_speed_after_a_shallow_takeoff_still_lifts_the_avatar() {
+        // Four 30 FPS launches. Time in microseconds, network and local
+        // height in metres relative to the sender's resting position.
+        let traces = [
+            [
+                (0, 0.00208, -0.01799),
+                (37604, 0.09251, -0.01799),
+                (67601, 0.17556, -0.01799),
+                (104307, 0.30967, -0.01799),
+                (134403, 0.42637, -0.01799),
+                (167062, 0.48926, -0.01799),
+            ],
+            [
+                (0, 0.00539, -0.03428),
+                (32667, 0.08611, -0.03496),
+                (66574, 0.17860, -0.03566),
+                (99701, 0.26326, -0.03639),
+                (138908, 0.38100, -0.03713),
+                (165987, 0.48779, -0.03788),
+            ],
+            [
+                (0, 0.00659, -0.01115),
+                (32847, 0.08970, -0.01115),
+                (65349, 0.18166, -0.01115),
+                (99644, 0.29919, -0.01115),
+                (131073, 0.42308, -0.01115),
+                (165721, 0.48794, -0.01115),
+            ],
+            [
+                (0, 0.00571, -0.01838),
+                (32480, 0.08736, -0.01838),
+                (66218, 0.18330, -0.01838),
+                (100033, 0.30547, -0.01838),
+                (134826, 0.43398, -0.01838),
+                (166737, 0.49097, -0.01838),
+            ],
+        ];
+        let start = Instant::now();
+        let mut missed = Vec::new();
+        for (index, trace) in traces.iter().enumerate() {
+            for same_surface in [false, true] {
+                let mut h = PedHeightFollow::default();
+                for &(micros, net, ground) in trace {
+                    let when = start + Duration::from_micros(micros);
+                    let local = if same_surface { net - 0.03 } else { ground };
+                    assert_eq!(
+                        h.step_at_interval(local, net, 0., when, 40).1,
+                        PedHeightAction::Ground
+                    );
+                }
+                if same_surface {
+                    assert!(!h.is_jumping(), "grounded ascent {index}");
+                } else if !h.is_jumping() {
+                    missed.push(index);
+                }
+            }
+        }
+        assert!(missed.is_empty(), "missed recorded launches {missed:?}");
+    }
+
+    #[test]
+    fn a_moderate_ascent_cannot_launch_a_jump_on_its_own() {
+        let start = Instant::now();
+        for end_speed in [1.8, 2.7] {
+            let mut height = PedHeightFollow::default();
+            let mut z = 0.;
+            for frame in 0..=7 {
+                let now = start + Duration::from_millis(frame * 40);
+                height.step(0., z, 0., now);
+                assert!(!height.is_jumping());
+                z += 0.04 * if frame < 5 { 2.7 } else { end_speed };
+            }
+        }
     }
 
     #[test]
