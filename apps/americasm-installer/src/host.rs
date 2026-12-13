@@ -706,8 +706,15 @@ fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Whether a program is AmericasM's own (`AmericasM.exe`, the setup program): it names the
+/// `LARP_*` variables it sets for the host, so their scheme alone would make it look like a
+/// host. No host program holds AmericasM's own data variable.
+fn is_americasm_program(bytes: &[u8]) -> bool {
+    find(bytes, b"AMERICASM_DATA_DIR").is_some()
+}
+
 /// Scans the programs of `bin\` and of the folder itself and takes the one with the most host
-/// variables.
+/// variables. AmericasM's own programs are left out.
 fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
     let mut best: Option<(ProgramTraits, PathBuf)> = None;
     for dir in [target_dir.join("bin"), target_dir.to_path_buf()] {
@@ -725,8 +732,9 @@ fn detect_by_content(target_dir: &Path) -> Option<HostProfile> {
             if !is_exe {
                 continue;
             }
-            let Some(traits) =
-                read_capped(&path, MAX_SCAN_BYTES).and_then(|bytes| scan_host_program(&bytes))
+            let Some(traits) = read_capped(&path, MAX_SCAN_BYTES)
+                .filter(|bytes| !is_americasm_program(bytes))
+                .and_then(|bytes| scan_host_program(&bytes))
             else {
                 continue;
             };
@@ -1157,6 +1165,23 @@ mod tests {
         }
         text.push_str("PIPELINE_CACHE_DIRSOME_DATA_DIR");
         text.into_bytes()
+    }
+
+    #[test]
+    fn americasms_own_program_is_never_taken_for_a_host() {
+        let root = std::env::temp_dir().join(format!("americasm_own_exe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // AmericasM.exe names the `LARP_*` variables it sets for the host.
+        let mut own = program("LARP", 40, true);
+        own.extend_from_slice(b"AMERICASM_DATA_DIR");
+        std::fs::write(root.join("AmericasM.exe"), &own).unwrap();
+        assert!(detect_by_content(&root).is_none());
+        // A real host beside it is still found.
+        std::fs::write(root.join("host.exe"), program("LARP", 40, true)).unwrap();
+        let found = detect_by_content(&root).unwrap();
+        assert_eq!(found.exe.file_name().unwrap(), "host.exe");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
