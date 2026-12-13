@@ -501,6 +501,12 @@ unsafe fn on_panel(part: usize) {
         return;
     };
     note_focus();
+    if let Some(screen) = unsafe { native::screen() } {
+        // SAFETY: a part of the screen the game is calling, on its UI thread.
+        unsafe {
+            crate::settings_mouse::capture(part, screen, a.row_part_vt, a.counter_part_vt);
+        }
+    }
     // The binds rows show only their keys, where the counters were.
     // SAFETY: a part of the screen the game is calling, on its UI thread.
     unsafe {
