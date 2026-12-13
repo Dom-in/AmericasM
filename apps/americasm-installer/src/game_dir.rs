@@ -81,7 +81,7 @@ pub fn is_game_dir(dir: &Path) -> bool {
 }
 
 /// Reads a small regular file as UTF-8 (`None` when missing, too large or not text).
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -112,13 +112,18 @@ pub fn inspect_game_dir_file(install_dir: &Path) -> GameDirFile {
 }
 
 /// Reads `paths.gameDir` from the text of VODKA's `launcher-config.json`.
-///
-/// Walks the text once down to the `gameDir` key of the top-level `paths` object. Strings are
-/// stepped over without decoding (an escape this code does not know, in a value it does not
-/// need, must not stop the walk); only the `gameDir` value is decoded, including Unicode
-/// escapes. Anything that is not that shape, or nests deeper than
-/// [`MAX_JSON_DEPTH`], gives `None`.
 pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
+    parse_vodka_path(json, "gameDir")
+}
+
+/// Reads the folder `paths.<wanted>` (`gameDir`, `dataDir`, ...) from the text of VODKA's
+/// `launcher-config.json`.
+///
+/// Walks the text once down to `wanted` in the top-level `paths` object. Strings are stepped over
+/// without decoding (an escape this code does not know, in a value it does not need, must not
+/// stop the walk); only that value is decoded, including Unicode escapes. Anything that is not
+/// that shape, an empty value, or nesting deeper than [`MAX_JSON_DEPTH`] gives `None`.
+pub fn parse_vodka_path(json: &str, wanted: &str) -> Option<PathBuf> {
     let b = json.as_bytes();
     let (mut i, mut depth, mut paths_depth, mut after_paths_key) = (0, 0usize, None, false);
     while i < b.len() {
@@ -138,7 +143,7 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
                 if b.get(k) == Some(&b':') {
                     if depth == 1 && key == "paths" {
                         after_paths_key = true;
-                    } else if paths_depth == Some(depth) && key == "gameDir" {
+                    } else if paths_depth == Some(depth) && key == wanted {
                         let value = decode_json_string(json[k + 1..].trim_start())?;
                         return (!value.is_empty()).then(|| PathBuf::from(value));
                     }

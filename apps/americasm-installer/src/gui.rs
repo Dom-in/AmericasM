@@ -573,7 +573,7 @@ pub fn spawn_game_silent_with_appdata(
     // folder, or ask for it once. A file that exists is never rewritten.
     americasm_installer::game_dir::heal_game_dir_file(target_dir, || ask_for_game_folder(owner))
         .context("record the game folder")?;
-    let spec = build_game_launch_spec_with_appdata(
+    let mut spec = build_game_launch_spec_with_appdata(
         target_dir,
         connect_target,
         series_s_mode,
@@ -587,13 +587,36 @@ pub fn spawn_game_silent_with_appdata(
     }
     prepare_isolated_launch_dirs_with_appdata(target_dir, appdata_layout)
         .context("prepare isolated data-mp directories")?;
+    // The host reads its own settings (upscaler, frame generation, frame-rate cap) when it
+    // starts, before the mod loads: bring singleplayer's into the multiplayer folder now.
+    let host_settings_note = {
+        let host = americasm_installer::host::detect_host(target_dir);
+        let game_dir = match americasm_installer::game_dir::inspect_game_dir_file(target_dir) {
+            americasm_installer::game_dir::GameDirFile::Valid(dir) => Some(dir),
+            _ => None,
+        };
+        let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+        let sources = americasm_installer::host_settings::SpDataSources {
+            install_dir: target_dir,
+            host_dir: host.as_ref().and_then(|h| h.exe.parent()),
+            host_name: host.as_ref().map_or("", |h| h.name.as_str()),
+            game_dir: game_dir.as_deref(),
+            app_data: app_data.as_deref(),
+            env: &|name| std::env::var_os(name),
+        };
+        americasm_installer::host_settings::prepare_launch(target_dir, &sources, &mut spec.env)
+    };
 
-    let log_out = OpenOptions::new()
+    let mut log_out = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&spec.log_file)
         .with_context(|| format!("open launch log '{}'", spec.log_file.display()))?;
+    {
+        use std::io::Write as _;
+        let _ = writeln!(log_out, "[americasm] {host_settings_note}");
+    }
     let log_err = log_out.try_clone().context("clone launch log handle")?;
 
     let mut cmd = Command::new(&spec.larp_exe);
