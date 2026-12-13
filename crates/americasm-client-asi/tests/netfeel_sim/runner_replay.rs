@@ -21,6 +21,8 @@ mod horizon;
 mod planner;
 #[path = "runner_replay/sampling.rs"]
 mod sampling;
+#[path = "runner_replay/turn.rs"]
+mod turn;
 
 const CLEAN: Link = Link {
     name: "clean",
@@ -130,6 +132,18 @@ fn publish_with(
     seed: u64,
     phase: u64,
     relay: fn(&PlayerState, u64) -> PlayerState,
+) -> Tape {
+    publish_route(up, down, pause, seed, phase, relay, route)
+}
+
+fn publish_route(
+    up: Link,
+    down: Link,
+    pause: Pause,
+    seed: u64,
+    phase: u64,
+    relay: fn(&PlayerState, u64) -> PlayerState,
+    route: fn(u64) -> PlayerState,
 ) -> Tape {
     let mut uplink = Pipe::new();
     let mut downlink = Pipe::new();
@@ -283,6 +297,7 @@ struct Frame {
     source: u64,
     x: f32,
     vx: f32,
+    heading: f32,
     z: f32,
 }
 
@@ -330,6 +345,7 @@ fn view(tape: &Tape, fps: u64, poll_hz: u64, pause: bool) -> Vec<Frame> {
                 source: render.saturating_sub(tape.uplink_floor),
                 x: pose.pos[0],
                 vx: pose.vel[0],
+                heading: pose.heading,
                 z: pose.pos[2],
             });
         }
