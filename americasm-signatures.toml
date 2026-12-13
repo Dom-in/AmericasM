@@ -2900,3 +2900,13 @@ name = "pad_get_gamepad_state_site"
 pattern = "4C 89 E1 48 8D 54 24 30 49 8B 04 24 FF 90 B0 00 00 00 84 C0 74"
 resolve = "direct"
 offset = 8
+
+# Trimmed pause menu (pause_trim.rs; it also uses vtable_ui_panel and vtable_ui_holder_part).
+# 0x61bea00 (ref at 0x19e5eeb): the input prompt class's vtable (28 slots), stored by its
+# constructor right after the 0xA8-byte allocation.
+[[signatures]]
+name = "vtable_ui_input_prompt"
+pattern = "B9 A8 00 00 00 BA 08 00 00 00 E8 ?? ?? ?? ?? 48 89 C6 48 85 C0 74 ?? 48 89 F1 E8 ?? ?? ?? ?? 83 A6 A0 00 00 00 00 48 8D 05 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 41
+instr_end_offset = 45

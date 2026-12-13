@@ -1557,6 +1557,36 @@ impl ResolvedSettingsTabs {
     ];
 }
 
+/// The pause menu's entries and input prompts, for the trimmed menu ([`crate::pause_trim`]).
+/// All or nothing: the trim stays off when any pattern is missing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedPauseTrim {
+    /// The two UI panel classes' vtables (shared with [`ResolvedSettingsTabs`]).
+    pub vtable_panel: usize,
+    pub vtable_holder_part: usize,
+    /// The input prompt class's vtable (the menu's button prompts).
+    pub vtable_input_prompt: usize,
+}
+
+impl ResolvedPauseTrim {
+    /// The pause menu's addresses, or `None` when any pattern is missing.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |name: &str| map.get(name).copied();
+        Some(Self {
+            vtable_panel: get("vtable_ui_panel")?,
+            vtable_holder_part: get("vtable_ui_holder_part")?,
+            vtable_input_prompt: get("vtable_ui_input_prompt")?,
+        })
+    }
+
+    /// The pattern names, for a log line naming what is missing.
+    pub const NAMES: [&'static str; 3] = [
+        "vtable_ui_panel",
+        "vtable_ui_holder_part",
+        "vtable_ui_input_prompt",
+    ];
+}
+
 /// Custom content entry points: the `fiDevice` mount layer and the loose-file streaming
 /// registrar (resource `stream/` folders). All optional; the feature stays off when any is missing.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1630,6 +1660,7 @@ pub struct DiscoveredTitle {
     pub stability_hooks: ResolvedStabilityHooks,
     pub stream_content: ResolvedStreamContent,
     pub settings_tabs: Option<ResolvedSettingsTabs>,
+    pub pause_trim: Option<ResolvedPauseTrim>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2066,6 +2097,15 @@ pub unsafe fn validate_mapped_candidate(
             .collect();
         crate::diag_log::log("settings_tabs_unresolved", &missing.join(","));
     }
+    let pause_trim = ResolvedPauseTrim::from_symbol_map(&toml_map);
+    if pause_trim.is_none() {
+        let missing: Vec<&str> = ResolvedPauseTrim::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !toml_map.contains_key(*n))
+            .collect();
+        crate::diag_log::log("pause_trim_unresolved", &missing.join(","));
+    }
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -2080,6 +2120,7 @@ pub unsafe fn validate_mapped_candidate(
         stability_hooks,
         stream_content,
         settings_tabs,
+        pause_trim,
     })
 }
 

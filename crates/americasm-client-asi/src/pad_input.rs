@@ -19,7 +19,8 @@
 //!
 //! `AMERICASM_MAP_MOUSE=0` turns the map part off, `AMERICASM_PAUSE_MOUSE=0` the menu part,
 //! `AMERICASM_PAD_HOOK=0` the whole hook. `AMERICASM_PAUSE_MOUSE_ROWS` sets how many entries the
-//! pause menu shows (default [`crate::pause_mouse::DEFAULT_ROWS`]). `AMERICASM_MAP_MOUSE_TEST`
+//! pause menu shows (default 2 while [`crate::pause_trim`] trims it, else
+//! [`crate::pause_mouse::DEFAULT_ROWS`]). `AMERICASM_MAP_MOUSE_TEST`
 //! names a file of scripted mouse steps for the map (see [`crate::map_mouse::Script`]), and
 //! `AMERICASM_PAD_TRACE=1` logs the hook's readings every two seconds.
 
@@ -164,7 +165,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_ENABLED: AtomicBool = AtomicBool::new(true);
 static PAUSE_ENABLED: AtomicBool = AtomicBool::new(true);
 static TRACE: AtomicBool = AtomicBool::new(false);
-static ROWS: AtomicUsize = AtomicUsize::new(crate::pause_mouse::DEFAULT_ROWS);
+/// The entry count `AMERICASM_PAUSE_MOUSE_ROWS` sets, 0 when unset (see [`rows`]).
+static ROWS_SET: AtomicUsize = AtomicUsize::new(0);
 /// Set by the runtime tick from the game's UI apps.
 static MAP_OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSE_UP: AtomicBool = AtomicBool::new(false);
@@ -242,6 +244,14 @@ fn env_off(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("0")
 }
 
+/// The entries the pause menu shows now (2 while it is trimmed, unless set).
+fn rows() -> usize {
+    crate::pause_mouse::menu_rows(
+        ROWS_SET.load(Ordering::Relaxed),
+        crate::pause_trim::active(),
+    )
+}
+
 /// Whether the pad hook is in.
 pub fn installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
@@ -282,7 +292,7 @@ pub fn install(base: usize, site_rva: usize) -> Result<(), String> {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| (1..=16).contains(n))
     {
-        ROWS.store(n, Ordering::Relaxed);
+        ROWS_SET.store(n, Ordering::Relaxed);
     }
     let code = build_thunk(
         pad_get_state as PadGetStateFn as usize,
@@ -363,7 +373,7 @@ fn on_reading(state: &mut PadState) {
     map_step(m, state, map_open, mouse, dt, wall);
 
     let pointer = mouse.map(|s| s.pointer);
-    let rows = ROWS.load(Ordering::Relaxed);
+    let rows = rows();
     if let Some(act) = m.pause.step(
         pause_up,
         first,
@@ -603,7 +613,7 @@ pub fn sync_from_tick(base: usize, blip_pool_global: usize) {
         note(format!(
             "pause menu {} (rows {})",
             if first { "open" } else { "left" },
-            ROWS.load(Ordering::Relaxed)
+            rows()
         ));
     }
     let notes = NOTES
