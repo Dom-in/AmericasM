@@ -27,24 +27,27 @@ use americasm_installer::hub::{
         availability_alerts_path_for_target, load_alert_config, save_alert_config,
     },
     catalog::confirms_selection,
+    news::{self, NewsFeed, NewsSource, ReaderLineKind},
+    preflight::{self, PreflightCheck, PreflightReport, PreflightTone},
     refresh::{self, Update},
+    theme::{self, LayoutRect},
 };
 use americasm_installer::{
-    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry,
-    HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
-    SignedInstallState, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
-    auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
-    build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
-    export_redacted_crash_bundle, filter_hub_servers, friendly_error,
-    guard_installer_mp_write_path, inspect_install, inspect_signed_install_state,
-    is_portable_mode_enabled, known_servers_path_for_target, launch_watch, load_hub_servers,
-    load_saved_install_path, perform_signed_github_update_with_progress, player_id_key_path,
+    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry, HubTab,
+    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, SignedInstallState,
+    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, auto_detect_install_dirs,
+    backup_player_id, build_game_launch_spec_with_appdata, build_shortcut_specs,
+    cleanup_stale_old_files, default_saved_path_file, export_redacted_crash_bundle,
+    filter_hub_servers, friendly_error, guard_installer_mp_write_path, inspect_install,
+    inspect_signed_install_state, is_portable_mode_enabled, known_servers_path_for_target,
+    launch_watch, load_hub_servers, load_saved_install_path, most_recent_hub_server,
+    perform_signed_github_update_with_progress, player_id_key_path,
     prepare_isolated_launch_dirs_with_appdata, program, read_appdata_launcher_config,
     read_launcher_config, read_player_id, refresh_keeps_shortcut,
     resolve_active_appdata_for_target, resolve_effective_launch_settings,
     resolve_effective_launch_settings_with, resolve_release_pubkey, restore_player_id,
     sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite, shortcut_belongs_to,
-    uninstall, write_appdata_launcher_config, write_launcher_config,
+    summarize_hub_live, uninstall, write_appdata_launcher_config, write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -65,9 +68,9 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWin
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetTextExtentPoint32W, HBRUSH, HFONT, InvalidateRect, PAINTSTRUCT, PS_SOLID, Polygon,
-    Rectangle, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    GetTextExtentPoint32W, HBRUSH, HFONT, IntersectClipRect, InvalidateRect, PAINTSTRUCT, PS_SOLID,
+    Polygon, Rectangle, RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows_sys::Win32::System::Console::{
@@ -96,35 +99,42 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_SYSMENU, WS_TABSTOP,
 };
 
 // -----------------------------------------------------------------------------
-// Color tokens (flat fills only: no gradients, no glow)
+// Color tokens (sourced from hub::theme — modern dark charcoal-slate + cyan/amber accents)
 // -----------------------------------------------------------------------------
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    theme::rgb(r, g, b)
 }
 
-const COL_BG_TOPBAR: COLORREF = rgb(16, 24, 33);
-const COL_BG_CANVAS: COLORREF = rgb(22, 34, 48);
-const COL_BG_SURFACE: COLORREF = rgb(32, 48, 66);
-const COL_BG_SURFACE_HOVER: COLORREF = rgb(43, 64, 85);
-const COL_BG_INSET: COLORREF = rgb(13, 22, 32);
-const COL_BORDER: COLORREF = rgb(59, 80, 100);
-const COL_BORDER_SUBTLE: COLORREF = rgb(38, 57, 76);
-const COL_TEXT_PRIMARY: COLORREF = rgb(244, 247, 251);
-const COL_TEXT_SECONDARY: COLORREF = rgb(196, 210, 223);
-const COL_TEXT_MUTED: COLORREF = rgb(165, 185, 203);
-const COL_ACCENT_PLAY: COLORREF = rgb(173, 226, 100);
-const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(193, 238, 133);
-const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(154, 207, 83);
-const COL_ACCENT_BLUE: COLORREF = rgb(149, 198, 240);
-const COL_STATUS_OK: COLORREF = rgb(138, 220, 171);
-const COL_STATUS_WARN: COLORREF = rgb(255, 202, 114);
-const COL_STATUS_DANGER: COLORREF = rgb(255, 149, 135);
-const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
+const COL_BG_SIDEBAR: COLORREF = theme::COL_BG_SIDEBAR;
+const COL_BG_TOPBAR: COLORREF = theme::COL_BG_TOPBAR;
+const COL_BG_CANVAS: COLORREF = theme::COL_BG_CANVAS;
+const COL_BG_SURFACE: COLORREF = theme::COL_BG_SURFACE;
+const COL_BG_SURFACE_HOVER: COLORREF = theme::COL_BG_SURFACE_HOVER;
+const COL_BG_INSET: COLORREF = theme::COL_BG_INSET;
+const COL_BG_PILL_ACCENT: COLORREF = theme::COL_BG_PILL_ACCENT;
+const COL_BG_PILL_OK: COLORREF = theme::COL_BG_PILL_OK;
+const COL_BG_PILL_WARN: COLORREF = theme::COL_BG_PILL_WARN;
+const COL_BORDER: COLORREF = theme::COL_BORDER;
+const COL_BORDER_SUBTLE: COLORREF = theme::COL_BORDER_SUBTLE;
+const COL_BORDER_ACTIVE: COLORREF = theme::COL_BORDER_ACTIVE;
+const COL_TEXT_PRIMARY: COLORREF = theme::COL_TEXT_PRIMARY;
+const COL_TEXT_SECONDARY: COLORREF = theme::COL_TEXT_SECONDARY;
+const COL_TEXT_MUTED: COLORREF = theme::COL_TEXT_MUTED;
+const COL_TEXT_ON_ACCENT: COLORREF = theme::COL_TEXT_ON_ACCENT;
+const COL_ACCENT_PLAY: COLORREF = theme::COL_ACCENT_CYAN;
+const COL_ACCENT_PLAY_HOVER: COLORREF = theme::COL_ACCENT_CYAN_HOVER;
+const COL_ACCENT_PLAY_PRESS: COLORREF = theme::COL_ACCENT_CYAN_PRESS;
+const COL_ACCENT_BLUE: COLORREF = theme::COL_ACCENT_CYAN;
+const COL_ACCENT_AMBER: COLORREF = theme::COL_ACCENT_AMBER;
+const COL_STATUS_OK: COLORREF = theme::COL_STATUS_OK;
+const COL_STATUS_WARN: COLORREF = theme::COL_STATUS_WARN;
+const COL_STATUS_DANGER: COLORREF = theme::COL_STATUS_DANGER;
+const COL_STATUS_DANGER_HOVER: COLORREF = theme::COL_STATUS_DANGER_HOVER;
 
 #[path = "cover.rs"]
 mod cover;
@@ -138,6 +148,7 @@ const DT_RIGHT: u32 = 0x0000_0002;
 const DT_VCENTER: u32 = 0x0000_0004;
 const DT_WORDBREAK: u32 = 0x0000_0010;
 const DT_SINGLELINE: u32 = 0x0000_0020;
+const DT_CALCRECT: u32 = 0x0000_0400;
 const DT_NOPREFIX: u32 = 0x0000_0800;
 const DT_EDITCONTROL: u32 = 0x0000_2000;
 const DT_PATH_ELLIPSIS: u32 = 0x0000_4000;
@@ -154,6 +165,10 @@ const ICON_STAR_FILL: &str = "\u{E735}";
 const ICON_COMPLETED: &str = "\u{E930}";
 const ICON_ERROR: &str = "\u{E783}";
 const ICON_SEARCH: &str = "\u{E721}";
+const ICON_HOME: &str = "\u{E80F}";
+const ICON_SERVERS: &str = "\u{E774}";
+const ICON_DIRECT: &str = "\u{E71B}";
+const ICON_SETTINGS: &str = "\u{E713}";
 
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const TIMER_SMOOTH_PROGRESS: usize = 1;
@@ -902,7 +917,17 @@ fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
     }
 }
 
+fn to_rect(r: LayoutRect) -> RECT {
+    RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
 struct FontSet {
+    hero: HFONT,
     title: HFONT,
     section: HFONT,
     body: HFONT,
@@ -939,7 +964,8 @@ impl FontSet {
             }
         };
         Self {
-            title: make("Segoe UI", 21, 600),
+            hero: make("Segoe UI", 24, 700),
+            title: make("Segoe UI", 20, 600),
             section: make("Segoe UI", 15, 600),
             body: make("Segoe UI", 13, 400),
             body_bold: make("Segoe UI", 13, 600),
@@ -956,6 +982,7 @@ impl FontSet {
 impl Drop for FontSet {
     fn drop(&mut self) {
         for f in [
+            self.hero,
             self.title,
             self.section,
             self.body,
@@ -1047,6 +1074,66 @@ unsafe fn measure_text(hdc: *mut core::ffi::c_void, font: HFONT, text: &str) -> 
         SelectObject(hdc, old_font);
         size.cx
     }
+}
+
+unsafe fn measure_wrapped_height(
+    hdc: *mut core::ffi::c_void,
+    font: HFONT,
+    text: &str,
+    max_width: i32,
+) -> i32 {
+    if max_width <= 4 || text.is_empty() {
+        return 0;
+    }
+    unsafe {
+        let old_font = SelectObject(hdc, font);
+        let w = to_wide(text);
+        let mut rc = mk_rect(0, 0, max_width, 0);
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len() - 1) as i32,
+            &raw mut rc,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+        );
+        SelectObject(hdc, old_font);
+        (rc.bottom - rc.top).max(1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PillStyle {
+    fill: COLORREF,
+    border: COLORREF,
+    text: COLORREF,
+}
+
+/// Paints a compact status/version pill badge and returns its total width.
+unsafe fn paint_pill(
+    hdc: *mut core::ffi::c_void,
+    font: HFONT,
+    dpi: u32,
+    origin: (i32, i32, i32),
+    label: &str,
+    style: PillStyle,
+) -> i32 {
+    let (x, y, h) = origin;
+    let tw = unsafe { measure_text(hdc, font, label) };
+    let pad_x = scale(8, dpi);
+    let w = tw + pad_x * 2;
+    let r = mk_rect(x, y, w, h);
+    unsafe {
+        draw_flat_box(hdc, &r, style.fill, style.border);
+        draw_text(
+            hdc,
+            font,
+            style.text,
+            label,
+            r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+    w
 }
 
 /// Draws the app icon, or a flat "A" emblem when no icon resource is available.
@@ -1152,7 +1239,7 @@ unsafe fn paint_button(
                 } else {
                     COL_ACCENT_PLAY
                 };
-                (Some(f), f, COL_BG_INSET)
+                (Some(f), f, COL_TEXT_ON_ACCENT)
             }
             BtnKind::Danger => {
                 let f = if st.hovered || st.pressed {
@@ -1160,7 +1247,7 @@ unsafe fn paint_button(
                 } else {
                     COL_STATUS_DANGER
                 };
-                (Some(f), f, COL_BG_INSET)
+                (Some(f), f, COL_TEXT_ON_ACCENT)
             }
             BtnKind::Secondary => {
                 let f = if st.pressed {
@@ -4484,25 +4571,44 @@ unsafe extern "system" fn splash_wndproc(
 }
 
 // -----------------------------------------------------------------------------
-// Quick Play: Internet, LAN, favorites, recent servers and direct connect
+// AmericasM 2.0 Launcher Hub: Sidebar Nav, Home (Hero + Preflight + Patch Notes),
+// Servers Browser, Direct Connect, and Settings & Repair
 // -----------------------------------------------------------------------------
 
 const WM_APP_HUB_PING: u32 = WM_APP + 2;
 const HUB_ALERT_POLL_TIMER_ID: usize = 2010;
+const WM_APP_HUB_NEWS: u32 = WM_APP + 3;
+const WM_APP_HUB_PREFLIGHT: u32 = WM_APP + 4;
 const EDIT_HUB_SEARCH_ID: i32 = 2001;
 const EDIT_HUB_DIRECT_ID: i32 = 2002;
-const HUB_CLIENT_W: i32 = 720;
-const HUB_CLIENT_H: i32 = 548;
-const HUB_HEADER_H: i32 = 64;
-const HUB_FOOTER_H: i32 = 68;
-const HUB_PAD: i32 = 24;
+const HUB_CLIENT_W: i32 = theme::LAUNCHER_CLIENT_W;
+const HUB_CLIENT_H: i32 = theme::LAUNCHER_CLIENT_H;
 const HUB_ROW_H: i32 = 44;
 const HUB_VISIBLE_ROWS: usize = 5;
+const HUB_DIRECT_VISIBLE_RECENTS: usize = 5;
 const HUB_CHECKING_STATUS: &str = "Checking servers...";
 const HUB_NO_INSTALL_STATUS: &str = "AmericasM isn't installed yet. Run AmericasM Setup first.";
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum HubNav {
+    #[default]
+    Home,
+    Servers,
+    DirectConnect,
+    Settings,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HubControlId {
+    NavHome,
+    NavServers,
+    NavDirectConnect,
+    NavSettings,
+    BtnHomePlay,
+    BtnHomeResume,
+    BtnRefreshNews,
+    NewsCard(usize),
+    PreflightPill(usize),
     TabAll,
     TabInternet,
     TabLan,
@@ -4511,12 +4617,18 @@ enum HubControlId {
     BtnRefreshPing,
     RowSelect(usize),
     RowFavToggle(usize),
+    RecentRowSelect(usize),
+    RecentRowFav(usize),
     CheckSeriesS,
     BtnConnectNow,
     BtnLaunchBrowser,
     BtnExportCrash,
     BtnBackupId,
     BtnRestoreId,
+    BtnSettingsPickFolder,
+    BtnSettingsRepair,
+    BtnSettingsRecheck,
+    BtnSettingsOpenLogs,
     EditSearch,
     EditDirect,
     BtnAlertJoin(u64),
@@ -4535,7 +4647,13 @@ impl HubControlId {
     }
 
     fn in_tab_order(self) -> bool {
-        !matches!(self, Self::RowSelect(_) | Self::RowFavToggle(_))
+        !matches!(
+            self,
+            Self::RowSelect(_)
+                | Self::RowFavToggle(_)
+                | Self::RecentRowSelect(_)
+                | Self::RecentRowFav(_)
+        )
     }
 }
 
@@ -4595,6 +4713,26 @@ struct HubWindowState {
     alerts_config_path: Option<PathBuf>,
     alert_tracker: AvailabilityAlertTracker,
     pending_alert_join: Option<PendingJoinConfirmation>,
+    /// Active left-sidebar navigation destination.
+    nav: HubNav,
+    /// Optional path to `%LOCALAPPDATA%\AmericasM\news-cache.json`.
+    news_cache_path: Option<PathBuf>,
+    /// Current Patch Notes & News feed (cached/offline immediately, updated live off-thread).
+    news_feed: NewsFeed,
+    /// Index of the active patch note shown in the Home reader pane.
+    selected_news: usize,
+    /// Pixel vertical scroll offset inside the Home Patch Notes reader pane.
+    news_scroll_px: i32,
+    /// Computed maximum scroll offset from the last Home paint.
+    news_max_scroll_px: i32,
+    /// Background live news fetch receiver.
+    news_updates: Option<std::sync::mpsc::Receiver<Result<NewsFeed, String>>>,
+    /// Latest non-blocking preflight readiness snapshot.
+    preflight: PreflightReport,
+    /// Background preflight evaluation receiver.
+    preflight_updates: Option<std::sync::mpsc::Receiver<PreflightReport>>,
+    /// Scroll offset for the Recent Servers list in Direct Connect.
+    direct_recents_scroll: usize,
 }
 
 impl HubWindowState {
@@ -4610,24 +4748,29 @@ impl HubWindowState {
         (rc.right - rc.left, rc.bottom - rc.top)
     }
 
+    fn shell_layout(&self, w: i32, h: i32) -> theme::LauncherShellLayout {
+        theme::compute_shell_layout(w, h, self.dpi)
+    }
+
     fn layout(&self, w: i32, h: i32) -> HubLayout {
-        let pad = self.s(HUB_PAD);
-        let tabs_y = self.s(HUB_HEADER_H) + self.s(16);
-        let search_w = self.s(188);
-        let search = mk_rect(w - pad - search_w, tabs_y, search_w, self.s(34));
-        let list_top = tabs_y + self.s(34) + self.s(28);
+        let shell = self.shell_layout(w, h);
+        let body = shell.content_body;
+        let tabs_y = body.top;
+        let search_w = self.s(196);
+        let search = mk_rect(body.right - search_w, tabs_y, search_w, self.s(34));
+        let list_top = tabs_y + self.s(34) + self.s(26);
         let list = mk_rect(
-            pad,
+            body.left,
             list_top,
-            w - pad * 2,
+            body.width(),
             self.s(HUB_ROW_H) * HUB_VISIBLE_ROWS as i32 + 2,
         );
         let addr_label_y = list.bottom + self.s(12);
         let series_w = self.s(170);
         let addr = mk_rect(
-            pad,
+            body.left,
             addr_label_y + self.s(20),
-            w - pad * 2 - series_w - self.s(12),
+            (body.width() - series_w - self.s(12)).max(self.s(140)),
             self.s(36),
         );
         let series = mk_rect(
@@ -4636,7 +4779,7 @@ impl HubWindowState {
             series_w,
             addr.bottom - addr.top,
         );
-        let status = mk_rect(pad, addr.bottom + self.s(10), w - pad * 2, self.s(34));
+        let status = to_rect(shell.status_slot);
         HubLayout {
             tabs_y,
             search,
@@ -4645,7 +4788,7 @@ impl HubWindowState {
             addr,
             series,
             status,
-            footer_top: h - self.s(HUB_FOOTER_H),
+            footer_top: shell.content_footer.top,
         }
     }
 
@@ -4654,30 +4797,53 @@ impl HubWindowState {
             return;
         }
         let (w, h) = self.client_size();
+        let shell = self.shell_layout(w, h);
         let l = self.layout(w, h);
+        let dc = theme::compute_direct_connect_layout(shell.content_body, self.dpi);
         let eh = self.s(20);
         unsafe {
             if !self.search_edit.is_null() {
-                let x = l.search.left + self.s(34);
-                MoveWindow(
-                    self.search_edit,
-                    x,
-                    l.search.top + (l.search.bottom - l.search.top - eh) / 2,
-                    l.search.right - self.s(10) - x,
-                    eh,
-                    1,
-                );
+                if self.nav == HubNav::Servers {
+                    let x = l.search.left + self.s(34);
+                    MoveWindow(
+                        self.search_edit,
+                        x,
+                        l.search.top + (l.search.bottom - l.search.top - eh) / 2,
+                        (l.search.right - self.s(10) - x).max(20),
+                        eh,
+                        1,
+                    );
+                    ShowWindow(self.search_edit, SW_SHOW);
+                } else {
+                    if GetFocus() == self.search_edit {
+                        SetFocus(self.hwnd);
+                    }
+                    ShowWindow(self.search_edit, SW_HIDE);
+                }
             }
             if !self.direct_edit.is_null() {
-                let x = l.addr.left + self.s(12);
-                MoveWindow(
-                    self.direct_edit,
-                    x,
-                    l.addr.top + (l.addr.bottom - l.addr.top - eh) / 2,
-                    l.addr.right - self.s(10) - x,
-                    eh,
-                    1,
-                );
+                let target_box = match self.nav {
+                    HubNav::Servers => Some(l.addr),
+                    HubNav::DirectConnect => Some(to_rect(dc.address_box)),
+                    HubNav::Home | HubNav::Settings => None,
+                };
+                if let Some(box_r) = target_box {
+                    let x = box_r.left + self.s(12);
+                    MoveWindow(
+                        self.direct_edit,
+                        x,
+                        box_r.top + (box_r.bottom - box_r.top - eh) / 2,
+                        (box_r.right - self.s(10) - x).max(20),
+                        eh,
+                        1,
+                    );
+                    ShowWindow(self.direct_edit, SW_SHOW);
+                } else {
+                    if GetFocus() == self.direct_edit {
+                        SetFocus(self.hwnd);
+                    }
+                    ShowWindow(self.direct_edit, SW_HIDE);
+                }
             }
         }
     }
@@ -4697,6 +4863,22 @@ impl HubWindowState {
             }
         }
         drop(old);
+    }
+
+    fn set_nav(&mut self, next: HubNav) {
+        if self.nav == next {
+            return;
+        }
+        self.nav = next;
+        self.hovered = None;
+        self.pressed = None;
+        self.focus = None;
+        self.layout_edits();
+        self.invalidate();
+    }
+
+    fn recent_servers(&self) -> Vec<HubServerEntry> {
+        filter_hub_servers(&self.all_entries, "", HubTab::Recents)
     }
 
     fn refresh_filtered(&mut self) {
@@ -4729,6 +4911,10 @@ impl HubWindowState {
         }
         let max_scroll = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS);
         self.scroll = self.scroll.min(max_scroll);
+        let max_recents = self
+            .tab_counts[4]
+            .saturating_sub(HUB_DIRECT_VISIBLE_RECENTS);
+        self.direct_recents_scroll = self.direct_recents_scroll.min(max_recents);
     }
 
     fn invalidate(&self) {
@@ -4810,6 +4996,76 @@ impl HubWindowState {
         }
     }
 
+    fn refresh_news(&mut self) {
+        if self.news_updates.is_some() || self.hwnd.is_null() {
+            return;
+        }
+        let window = self.hwnd as usize;
+        if let Ok(rx) = news::start_news_refresh(self.news_cache_path.clone(), move || unsafe {
+            PostMessageW(window as HWND, WM_APP_HUB_NEWS, 0, 0);
+        }) {
+            self.news_updates = Some(rx);
+            self.invalidate();
+        }
+    }
+
+    fn refresh_preflight(&mut self) {
+        if self.hwnd.is_null() {
+            let appdata = self
+                .target_dir
+                .as_deref()
+                .and_then(|d| resolve_active_appdata_for_target(d, false));
+            self.preflight =
+                preflight::evaluate_preflight(self.target_dir.as_deref(), appdata.as_ref());
+            return;
+        }
+        self.preflight = PreflightReport::checking();
+        let window = self.hwnd as usize;
+        if let Ok(rx) = preflight::start_preflight_check(self.target_dir.clone(), move || unsafe {
+            PostMessageW(window as HWND, WM_APP_HUB_PREFLIGHT, 0, 0);
+        }) {
+            self.preflight_updates = Some(rx);
+            self.invalidate();
+        }
+    }
+
+    fn apply_news_updates(&mut self) {
+        let Some(rx) = self.news_updates.take() else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            if let Ok(feed) = result
+                && !feed.items.is_empty()
+            {
+                let selected_id = self
+                    .news_feed
+                    .items
+                    .get(self.selected_news)
+                    .map(|item| item.id.clone());
+                self.news_feed = feed;
+                self.selected_news = selected_id
+                    .and_then(|id| self.news_feed.items.iter().position(|item| item.id == id))
+                    .unwrap_or(0);
+                self.news_scroll_px = 0;
+            }
+            self.invalidate();
+        } else {
+            self.news_updates = Some(rx);
+        }
+    }
+
+    fn apply_preflight_updates(&mut self) {
+        let Some(rx) = self.preflight_updates.take() else {
+            return;
+        };
+        if let Ok(report) = rx.try_recv() {
+            self.preflight = report;
+            self.invalidate();
+        } else {
+            self.preflight_updates = Some(rx);
+        }
+    }
+
     fn apply_updates(&mut self) {
         self.apply_updates_at(Self::now_unix_secs());
     }
@@ -4876,10 +5132,7 @@ impl HubWindowState {
         self.invalidate();
     }
 
-    fn toggle_favorite(&mut self, idx: usize) {
-        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
-            return;
-        };
+    fn toggle_favorite_entry(&mut self, entry: &HubServerEntry) {
         let new_fav = !entry.favorite;
         let Some(ks_path) = &self.known_servers_path else {
             self.set_status(
@@ -4889,7 +5142,7 @@ impl HubWindowState {
             return;
         };
         if let Err(err) =
-                set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
+            set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
         {
             self.set_status(format!("Couldn't save your favorite: {err}"), true);
             return;
@@ -4914,6 +5167,21 @@ impl HubWindowState {
             format!("Removed {} from favorites.", entry.display_name())
         };
         self.set_status(text, false);
+    }
+
+    fn toggle_favorite(&mut self, idx: usize) {
+        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
+            return;
+        };
+        self.toggle_favorite_entry(&entry);
+    }
+
+    fn toggle_recent_favorite(&mut self, idx: usize) {
+        let recents = self.recent_servers();
+        let Some(entry) = recents.get(idx).cloned() else {
+            return;
+        };
+        self.toggle_favorite_entry(&entry);
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -4944,7 +5212,32 @@ impl HubWindowState {
         );
     }
 
+    fn select_recent_row(&mut self, idx: usize) {
+        let recents = self.recent_servers();
+        let Some(entry) = recents.get(idx).cloned() else {
+            return;
+        };
+        self.selected_endpoint = Some(entry.endpoint.clone());
+        self.set_direct_text(&entry.endpoint);
+        self.set_status(
+            format!("Press Connect to join {}.", entry.display_name()),
+            false,
+        );
+    }
+
     fn move_selection(&mut self, delta: i32) {
+        if self.nav == HubNav::Home {
+            if !self.news_feed.items.is_empty() {
+                let last = self.news_feed.items.len() as i32 - 1;
+                let next = (self.selected_news as i32 + delta).clamp(0, last) as usize;
+                if next != self.selected_news {
+                    self.selected_news = next;
+                    self.news_scroll_px = 0;
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         if self.filtered_entries.is_empty() {
             return;
         }
@@ -4957,20 +5250,43 @@ impl HubWindowState {
     }
 
     fn scroll_by(&mut self, rows: i32) {
-        let max = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS) as i32;
-        let next = (self.scroll as i32 + rows).clamp(0, max) as usize;
-        if next != self.scroll {
-            self.scroll = next;
-            self.invalidate();
+        match self.nav {
+            HubNav::Home => {
+                let step = self.s(36);
+                let next = (self.news_scroll_px + rows * step).clamp(0, self.news_max_scroll_px);
+                if next != self.news_scroll_px {
+                    self.news_scroll_px = next;
+                    self.invalidate();
+                }
+            }
+            HubNav::Servers => {
+                let max = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS) as i32;
+                let next = (self.scroll as i32 + rows).clamp(0, max) as usize;
+                if next != self.scroll {
+                    self.scroll = next;
+                    self.invalidate();
+                }
+            }
+            HubNav::DirectConnect => {
+                let max = self
+                    .tab_counts[4]
+                    .saturating_sub(HUB_DIRECT_VISIBLE_RECENTS) as i32;
+                let next = (self.direct_recents_scroll as i32 + rows).clamp(0, max) as usize;
+                if next != self.direct_recents_scroll {
+                    self.direct_recents_scroll = next;
+                    self.invalidate();
+                }
+            }
+            HubNav::Settings => {}
         }
     }
 
-    fn handle_connect_now(&mut self) {
+    fn handle_connect_endpoint(&mut self, raw: &str) {
         let Some(target_dir) = self.target_dir.clone() else {
             self.set_status(HUB_NO_INSTALL_STATUS, true);
             return;
         };
-        let raw = self.direct_addr.trim().to_owned();
+        let raw = raw.trim().to_owned();
         if raw.is_empty() {
             self.set_status(
                 "Enter a server address first, or pick a server from the list.",
@@ -4982,7 +5298,7 @@ impl HubWindowState {
             Ok(t) => t,
             Err(_) => {
                 self.set_status(
-                    "That address doesn't look right. Use host:port, for example play.example.com:30120.",
+                    "That address doesn't look right. Use host:port or americasm://join/host:port.",
                     true,
                 );
                 return;
@@ -5029,6 +5345,19 @@ impl HubWindowState {
         }
     }
 
+    fn handle_connect_now(&mut self) {
+        let addr = self.direct_addr.clone();
+        self.handle_connect_endpoint(&addr);
+    }
+
+    fn handle_resume_last_server(&mut self) {
+        if let Some(last) = most_recent_hub_server(&self.all_entries).cloned() {
+            self.handle_connect_endpoint(&last.endpoint);
+        } else {
+            self.handle_launch_browser();
+        }
+    }
+
     fn handle_launch_browser(&mut self) {
         let Some(target_dir) = self.target_dir.clone() else {
             self.set_status(HUB_NO_INSTALL_STATUS, true);
@@ -5056,6 +5385,70 @@ impl HubWindowState {
                 pending_recent: None,
             });
             DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn handle_pick_target_folder(&mut self) {
+        let init = self.target_dir.as_deref().filter(|p| p.is_dir());
+        let Some(chosen) = pick_folder_modern(self.hwnd, init) else {
+            return;
+        };
+        if let Some(sf) = default_saved_path_file() {
+            let _ = save_install_path(&sf, &chosen);
+        }
+        if let Some(layout) = resolve_active_appdata_for_target(&chosen, true) {
+            let mut cfg = read_appdata_launcher_config(&layout).unwrap_or_default();
+            cfg.target_runtime_dir = Some(chosen.clone());
+            let _ = write_appdata_launcher_config(&layout, &cfg);
+        }
+        self.target_dir = Some(chosen.clone());
+        let active_appdata = resolve_active_appdata_for_target(&chosen, true);
+        self.known_servers_path = if let Some(ref layout) = active_appdata {
+            let p = layout.known_servers_path();
+            guard_installer_mp_write_path(&p).ok().map(|()| p)
+        } else {
+            known_servers_path_for_target(&chosen).ok()
+        };
+        self.all_entries = self
+            .known_servers_path
+            .as_deref()
+            .and_then(|p| load_hub_servers(p).ok())
+            .unwrap_or_default();
+        self.refresh_filtered();
+        self.refresh_preflight();
+        self.set_status(
+            format!("Game folder updated to {}.", chosen.display()),
+            false,
+        );
+    }
+
+    fn handle_open_logs_folder(&mut self) {
+        let logs_dir = self
+            .target_dir
+            .as_deref()
+            .and_then(|d| resolve_active_appdata_for_target(d, true))
+            .map(|l| l.logs_dir)
+            .or_else(|| AppDataLayout::resolve().map(|l| l.logs_dir))
+            .or_else(|| self.target_dir.as_ref().map(|d| d.join("logs")));
+
+        let Some(dir) = logs_dir else {
+            self.set_status("No logs folder found yet. Launch the game once first.", true);
+            return;
+        };
+        let target = if dir.is_dir() {
+            dir
+        } else if let Some(parent) = dir.parent().filter(|p| p.is_dir()) {
+            parent.to_path_buf()
+        } else {
+            self.set_status(
+                format!("Logs folder does not exist yet: {}", dir.display()),
+                true,
+            );
+            return;
+        };
+        match Command::new("explorer.exe").arg(&target).spawn() {
+            Ok(_) => self.set_status(format!("Opened logs folder: {}", target.display()), false),
+            Err(err) => self.set_status(format!("Couldn't open logs folder: {err}"), true),
         }
     }
 
@@ -5140,6 +5533,41 @@ impl HubWindowState {
 
     fn handle_click(&mut self, id: HubControlId) {
         match id {
+            HubControlId::NavHome => self.set_nav(HubNav::Home),
+            HubControlId::NavServers => self.set_nav(HubNav::Servers),
+            HubControlId::NavDirectConnect => self.set_nav(HubNav::DirectConnect),
+            HubControlId::NavSettings => self.set_nav(HubNav::Settings),
+            HubControlId::BtnHomePlay => self.handle_launch_browser(),
+            HubControlId::BtnHomeResume => self.handle_resume_last_server(),
+            HubControlId::BtnRefreshNews => {
+                self.refresh_news();
+                self.set_status("Refreshing patch notes and news...", false);
+            }
+            HubControlId::NewsCard(idx) => {
+                if idx < self.news_feed.items.len() {
+                    self.selected_news = idx;
+                    self.news_scroll_px = 0;
+                    self.invalidate();
+                }
+            }
+            HubControlId::PreflightPill(idx) => {
+                let detail = self
+                    .preflight
+                    .checks
+                    .get(idx)
+                    .map(|c| format!("{}: {}", c.label, c.detail));
+                let is_warn = self
+                    .preflight
+                    .checks
+                    .get(idx)
+                    .is_some_and(|c| c.tone == PreflightTone::Warn);
+                if is_warn {
+                    self.set_nav(HubNav::Settings);
+                }
+                if let Some(msg) = detail {
+                    self.set_status(msg, is_warn);
+                }
+            }
             HubControlId::TabAll
             | HubControlId::TabInternet
             | HubControlId::TabLan
@@ -5156,9 +5584,17 @@ impl HubWindowState {
                 self.refresh_filtered();
                 self.invalidate();
             }
-            HubControlId::BtnRefreshPing => self.refresh_servers(),
+            HubControlId::BtnRefreshPing => {
+                self.refresh_servers();
+                if self.nav == HubNav::Home {
+                    self.refresh_news();
+                    self.refresh_preflight();
+                }
+            }
             HubControlId::RowSelect(idx) => self.select_row(idx),
             HubControlId::RowFavToggle(idx) => self.toggle_favorite(idx),
+            HubControlId::RecentRowSelect(idx) => self.select_recent_row(idx),
+            HubControlId::RecentRowFav(idx) => self.toggle_recent_favorite(idx),
             HubControlId::CheckSeriesS => {
                 self.series_s_mode = !self.series_s_mode;
                 if let Some(ref target_dir) = self.target_dir {
@@ -5182,6 +5618,19 @@ impl HubWindowState {
             HubControlId::BtnExportCrash => self.handle_export_crash_bundle(),
             HubControlId::BtnBackupId => self.handle_backup_player_id(),
             HubControlId::BtnRestoreId => self.handle_restore_player_id(),
+            HubControlId::BtnSettingsPickFolder => self.handle_pick_target_folder(),
+            HubControlId::BtnSettingsRepair => {
+                if open_setup_window() {
+                    self.set_status("Opened AmericasM Setup for install, repair, or verify.", false);
+                } else {
+                    self.set_status("Couldn't open AmericasM Setup.", true);
+                }
+            }
+            HubControlId::BtnSettingsRecheck => {
+                self.refresh_preflight();
+                self.set_status("Re-checking host runtime and install readiness...", false);
+            }
+            HubControlId::BtnSettingsOpenLogs => self.handle_open_logs_folder(),
             HubControlId::EditSearch => unsafe {
                 SetFocus(self.search_edit);
             },
@@ -5338,7 +5787,7 @@ impl HubWindowState {
     ) {
         let focused = !edit.is_null() && unsafe { GetFocus() } == edit;
         let border = if focused {
-            COL_ACCENT_BLUE
+            COL_BORDER_ACTIVE
         } else if self.hovered == Some(id) {
             COL_TEXT_MUTED
         } else {
@@ -5347,73 +5796,1013 @@ impl HubWindowState {
         unsafe { draw_flat_box(hdc, r, COL_BG_INSET, border) };
     }
 
-    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
-        self.hits.clear();
-        let l = self.layout(w, h);
-        let pad = self.s(HUB_PAD);
-        let header_h = self.s(HUB_HEADER_H);
+    unsafe fn paint_sidebar(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        shell: &theme::LauncherShellLayout,
+    ) {
+        let sb = to_rect(shell.sidebar);
         let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
-
         unsafe {
-            fill_solid(hdc, &mk_rect(0, 0, w, h), COL_BG_CANVAS);
-
-            // Header
-            fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
-            draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
-            let refresh_label = if self.updates.is_some() {
-                "Refreshing..."
-            } else {
-                "Refresh"
-            };
-            let rbw = button_width(
+            fill_solid(hdc, &sb, COL_BG_SIDEBAR);
+            // Crisp 1px vertical divider between sidebar and canvas.
+            fill_solid(
                 hdc,
-                &self.fonts,
-                refresh_label,
-                BtnKind::Secondary,
-                self.dpi,
+                &mk_rect(sb.right - 1, sb.top, 1, sb.bottom - sb.top),
+                COL_BORDER,
             );
-            let refresh_r = mk_rect(w - pad - rbw, (header_h - self.s(34)) / 2, rbw, self.s(34));
-            let text_x = pad + self.s(40);
-            let text_w = refresh_r.left - text_x - self.s(12);
+
+            // Top Brand Lockup
+            let brand = to_rect(shell.sidebar_brand);
+            let icon_sz = self.s(28);
+            draw_brand_mark(
+                hdc,
+                self.icon_small,
+                brand.left,
+                brand.top + (brand.bottom - brand.top - icon_sz) / 2,
+                icon_sz,
+            );
+            let tx = brand.left + icon_sz + self.s(10);
             draw_text(
                 hdc,
-                self.fonts.title,
+                self.fonts.section,
                 COL_TEXT_PRIMARY,
-                "Quick Play",
-                mk_rect(text_x, self.s(6), text_w, self.s(28)),
+                "AmericasM",
+                mk_rect(tx, brand.top + self.s(2), brand.right - tx, self.s(22)),
                 single,
             );
-            let sub = match &self.target_dir {
-                Some(p) => format!("Game folder: {}", p.display()),
-                None => HUB_NO_INSTALL_STATUS.to_owned(),
+            paint_pill(
+                hdc,
+                self.fonts.micro,
+                self.dpi,
+                (tx, brand.top + self.s(25), self.s(18)),
+                "2.0",
+                PillStyle {
+                    fill: COL_BG_PILL_ACCENT,
+                    border: COL_ACCENT_BLUE,
+                    text: COL_ACCENT_BLUE,
+                },
+            );
+
+            // Nav Items
+            let live_summary = summarize_hub_live(&self.all_entries);
+            let nav_specs = [
+                (HubControlId::NavHome, HubNav::Home, ICON_HOME, "Home", None),
+                (
+                    HubControlId::NavServers,
+                    HubNav::Servers,
+                    ICON_SERVERS,
+                    "Servers",
+                    (live_summary.online_servers > 0)
+                        .then(|| live_summary.online_servers.to_string()),
+                ),
+                (
+                    HubControlId::NavDirectConnect,
+                    HubNav::DirectConnect,
+                    ICON_DIRECT,
+                    "Direct Connect",
+                    None,
+                ),
+                (
+                    HubControlId::NavSettings,
+                    HubNav::Settings,
+                    ICON_SETTINGS,
+                    "Settings",
+                    (self.preflight.warning_count() > 0)
+                        .then(|| self.preflight.warning_count().to_string()),
+                ),
+            ];
+            for (i, (id, nav, glyph, label, badge)) in nav_specs.iter().enumerate() {
+                let r = to_rect(shell.nav_items[i]);
+                let active = self.nav == *nav;
+                let hovered = self.hovered == Some(*id);
+                if active {
+                    draw_flat_box(hdc, &r, COL_BG_SURFACE, COL_BORDER);
+                    fill_solid(
+                        hdc,
+                        &mk_rect(r.left, r.top + self.s(6), self.s(3), r.bottom - r.top - self.s(12)),
+                        COL_ACCENT_PLAY,
+                    );
+                } else if hovered {
+                    draw_flat_box(hdc, &r, COL_BG_SURFACE_HOVER, COL_BORDER_SUBTLE);
+                }
+                let icon_col = if active {
+                    COL_ACCENT_PLAY
+                } else if hovered {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_MUTED
+                };
+                let text_col = if active || hovered {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                };
+                draw_text(
+                    hdc,
+                    self.fonts.icon,
+                    icon_col,
+                    glyph,
+                    mk_rect(r.left + self.s(12), r.top, self.s(20), r.bottom - r.top),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                let mut text_right = r.right - self.s(10);
+                if let Some(count) = badge {
+                    let pill_col = if *nav == HubNav::Settings {
+                        (COL_BG_PILL_WARN, COL_ACCENT_AMBER, COL_STATUS_WARN)
+                    } else {
+                        (COL_BG_PILL_ACCENT, COL_BORDER, COL_ACCENT_BLUE)
+                    };
+                    let bw = measure_text(hdc, self.fonts.micro, count) + self.s(14);
+                    let ph = self.s(18);
+                    let px = r.right - self.s(8) - bw;
+                    let py = r.top + (r.bottom - r.top - ph) / 2;
+                    let pr = mk_rect(px, py, bw, ph);
+                    draw_flat_box(hdc, &pr, pill_col.0, pill_col.1);
+                    draw_text(
+                        hdc,
+                        self.fonts.micro,
+                        pill_col.2,
+                        count,
+                        pr,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    text_right = px - self.s(6);
+                }
+                draw_text(
+                    hdc,
+                    if active {
+                        self.fonts.body_bold
+                    } else {
+                        self.fonts.body
+                    },
+                    text_col,
+                    label,
+                    mk_rect(
+                        r.left + self.s(38),
+                        r.top,
+                        (text_right - (r.left + self.s(38))).max(0),
+                        r.bottom - r.top,
+                    ),
+                    single | DT_END_ELLIPSIS,
+                );
+                if self.is_focused(*id) {
+                    draw_frame(hdc, &r, COL_ACCENT_BLUE, 1);
+                }
+                self.hits.push(HubHitRegion { id: *id, rect: r });
+            }
+
+            // Bottom Sidebar Host / Status Card
+            let foot = to_rect(shell.sidebar_footer);
+            draw_flat_box(hdc, &foot, COL_BG_SURFACE, COL_BORDER);
+            let dot_sz = self.s(8);
+            let dot_col = if self.preflight.is_checking {
+                COL_ACCENT_BLUE
+            } else if self.preflight.all_ready() {
+                COL_STATUS_OK
+            } else {
+                COL_STATUS_WARN
+            };
+            fill_solid(
+                hdc,
+                &mk_rect(foot.left + self.s(12), foot.top + self.s(15), dot_sz, dot_sz),
+                dot_col,
+            );
+            let host_label = match &self.preflight.host_name {
+                Some(name) => format!("Host: {name}"),
+                None if self.target_dir.is_some() => "Host: Ready".to_owned(),
+                None => "Setup needed".to_owned(),
+            };
+            draw_text(
+                hdc,
+                self.fonts.body_bold,
+                COL_TEXT_PRIMARY,
+                &host_label,
+                mk_rect(
+                    foot.left + self.s(26),
+                    foot.top + self.s(9),
+                    foot.right - foot.left - self.s(36),
+                    self.s(20),
+                ),
+                single | DT_END_ELLIPSIS,
+            );
+            let ver_text = match &self.preflight.installed_version {
+                Some(v) => format!("v{v} · Isolated MP"),
+                None => format!("v{} · Isolated MP", env!("CARGO_PKG_VERSION")),
             };
             draw_text(
                 hdc,
                 self.fonts.small,
                 COL_TEXT_MUTED,
+                &ver_text,
+                mk_rect(
+                    foot.left + self.s(12),
+                    foot.top + self.s(34),
+                    foot.right - foot.left - self.s(24),
+                    self.s(18),
+                ),
+                single | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    unsafe fn paint_content_header(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        shell: &theme::LauncherShellLayout,
+    ) {
+        let hdr = to_rect(shell.content_header);
+        let pad = self.s(theme::CONTENT_PAD);
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+        unsafe {
+            fill_solid(hdc, &hdr, COL_BG_TOPBAR);
+            draw_hline(hdc, hdr.left, hdr.right, hdr.bottom - 1, COL_BORDER);
+
+            let (title, sub, action_id, action_label) = match self.nav {
+                HubNav::Home => (
+                    "Home",
+                    "AmericasM 2.0 · Multiplayer Launcher".to_owned(),
+                    HubControlId::BtnRefreshPing,
+                    if self.updates.is_some() {
+                        "Refreshing..."
+                    } else {
+                        "Refresh"
+                    },
+                ),
+                HubNav::Servers => (
+                    "Servers",
+                    match &self.target_dir {
+                        Some(p) => format!("Game folder: {}", p.display()),
+                        None => HUB_NO_INSTALL_STATUS.to_owned(),
+                    },
+                    HubControlId::BtnRefreshPing,
+                    if self.updates.is_some() {
+                        "Refreshing..."
+                    } else {
+                        "Refresh"
+                    },
+                ),
+                HubNav::DirectConnect => (
+                    "Direct Connect",
+                    "Join by host:port or paste an americasm://join/ invite link".to_owned(),
+                    HubControlId::BtnRefreshPing,
+                    if self.updates.is_some() {
+                        "Refreshing..."
+                    } else {
+                        "Refresh"
+                    },
+                ),
+                HubNav::Settings => (
+                    "Settings & Repair",
+                    "Host runtime, verified installation, launch options, and logs".to_owned(),
+                    HubControlId::BtnSettingsRecheck,
+                    "Re-check",
+                ),
+            };
+
+            let rbw = button_width(hdc, &self.fonts, action_label, BtnKind::Secondary, self.dpi);
+            let btn_h = self.s(32);
+            let btn_r = mk_rect(
+                hdr.right - pad - rbw,
+                hdr.top + (hdr.bottom - hdr.top - btn_h) / 2,
+                rbw,
+                btn_h,
+            );
+            let text_x = hdr.left + pad;
+            let text_w = (btn_r.left - text_x - self.s(12)).max(1);
+            draw_text(
+                hdc,
+                self.fonts.title,
+                COL_TEXT_PRIMARY,
+                title,
+                mk_rect(text_x, hdr.top + self.s(6), text_w, self.s(26)),
+                single,
+            );
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_MUTED,
                 &sub,
-                mk_rect(text_x, self.s(34), text_w, self.s(18)),
+                mk_rect(text_x, hdr.top + self.s(32), text_w, self.s(18)),
                 single | DT_PATH_ELLIPSIS,
             );
-            self.button(
+            self.button(hdc, action_id, btn_r, action_label, BtnKind::Secondary);
+        }
+    }
+
+    /// Clean, modular status / alert banner slot right above the footer (`l.status`).
+    /// Preserves the exact `layout.status` seam for F05 availability alert banners & F02 actions.
+    unsafe fn paint_status_slot(&mut self, hdc: *mut core::ffi::c_void, status_rect: RECT) {
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+        unsafe {
+            if let Some(pending) = self.pending_alert_join.clone() {
+                let vm = JoinConfirmationViewModel::from_pending(&pending);
+                draw_flat_box(hdc, &status_rect, COL_BG_SURFACE, COL_ACCENT_BLUE);
+                let btn_h = self.s(26);
+                let btn_y = status_rect.top + (status_rect.bottom - status_rect.top - btn_h) / 2;
+                let gap = self.s(6);
+                let cancel_w =
+                    button_width(hdc, &self.fonts, vm.cancel_label, BtnKind::Secondary, self.dpi);
+                let confirm_w =
+                    button_width(hdc, &self.fonts, vm.confirm_label, BtnKind::Primary, self.dpi);
+                let cancel_r = mk_rect(
+                    status_rect.right - self.s(6) - cancel_w,
+                    btn_y,
+                    cancel_w,
+                    btn_h,
+                );
+                let confirm_r = mk_rect(cancel_r.left - gap - confirm_w, btn_y, confirm_w, btn_h);
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertConfirmJoin(pending.alert_id),
+                    confirm_r,
+                    vm.confirm_label,
+                    BtnKind::Primary,
+                );
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertCancelJoin(pending.alert_id),
+                    cancel_r,
+                    vm.cancel_label,
+                    BtnKind::Secondary,
+                );
+                let msg_text = format!("{}: {}", vm.heading, vm.prompt);
+                let msg_r = mk_rect(
+                    status_rect.left + self.s(10),
+                    status_rect.top,
+                    (confirm_r.left - status_rect.left - self.s(18)).max(0),
+                    status_rect.bottom - status_rect.top,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_PRIMARY,
+                    &msg_text,
+                    msg_r,
+                    single | DT_END_ELLIPSIS,
+                );
+            } else if let Some(alert) = self.alert_tracker.active_alerts().into_iter().next() {
+                let vm = AlertBannerViewModel::from_alert(&alert);
+                let border = match alert.kind {
+                    AvailabilityAlertKind::ServerCameOnline => COL_STATUS_OK,
+                    AvailabilityAlertKind::SlotAvailable { .. } => COL_ACCENT_BLUE,
+                };
+                draw_flat_box(hdc, &status_rect, COL_BG_SURFACE, border);
+                let btn_h = self.s(26);
+                let btn_y = status_rect.top + (status_rect.bottom - status_rect.top - btn_h) / 2;
+                let gap = self.s(6);
+                let dismiss_w = button_width(
+                    hdc,
+                    &self.fonts,
+                    vm.secondary_action_label,
+                    BtnKind::Secondary,
+                    self.dpi,
+                );
+                let join_w = button_width(
+                    hdc,
+                    &self.fonts,
+                    vm.primary_action_label,
+                    BtnKind::Primary,
+                    self.dpi,
+                );
+                let dismiss_r = mk_rect(
+                    status_rect.right - self.s(6) - dismiss_w,
+                    btn_y,
+                    dismiss_w,
+                    btn_h,
+                );
+                let join_r = mk_rect(dismiss_r.left - gap - join_w, btn_y, join_w, btn_h);
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertJoin(alert.alert_id),
+                    join_r,
+                    vm.primary_action_label,
+                    BtnKind::Primary,
+                );
+                self.button(
+                    hdc,
+                    HubControlId::BtnAlertDismiss(alert.alert_id),
+                    dismiss_r,
+                    vm.secondary_action_label,
+                    BtnKind::Secondary,
+                );
+                let banner_text = format!("[{}] {}", vm.badge_label, vm.title);
+                let text_r = mk_rect(
+                    status_rect.left + self.s(10),
+                    status_rect.top,
+                    (join_r.left - status_rect.left - self.s(18)).max(0),
+                    status_rect.bottom - status_rect.top,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_PRIMARY,
+                    &banner_text,
+                    text_r,
+                    single | DT_END_ELLIPSIS,
+                );
+            } else if !self.status_line.is_empty() {
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    if self.status_is_error {
+                        COL_STATUS_DANGER
+                    } else {
+                        COL_TEXT_SECONDARY
+                    },
+                    &self.status_line,
+                    status_rect,
+                    single | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+
+    unsafe fn paint_home(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        shell: &theme::LauncherShellLayout,
+    ) {
+        let home = theme::compute_home_layout(shell.content_body, self.dpi);
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+
+        unsafe {
+            // 1. Hero Launch Card
+            let hero = to_rect(home.hero_card);
+            draw_flat_box(hdc, &hero, COL_BG_SURFACE, COL_BORDER);
+            fill_solid(
                 hdc,
-                HubControlId::BtnRefreshPing,
-                refresh_r,
-                refresh_label,
-                BtnKind::Secondary,
+                &mk_rect(hero.left + 1, hero.top + 1, hero.right - hero.left - 2, self.s(3)),
+                COL_ACCENT_PLAY,
             );
 
-            // Tabs
+            // Optional crisp right-hand artwork panel
+            let mut content_right = hero.right - self.s(18);
+            let art_w = self.s(210);
+            if hero.right - hero.left >= self.s(540) {
+                let art_r = mk_rect(
+                    hero.right - art_w - 1,
+                    hero.top + self.s(4),
+                    art_w,
+                    hero.bottom - hero.top - self.s(5),
+                );
+                if cover::draw(hdc, art_r) {
+                    fill_solid(
+                        hdc,
+                        &mk_rect(art_r.left - 1, art_r.top, 1, art_r.bottom - art_r.top),
+                        COL_BORDER,
+                    );
+                    content_right = art_r.left - self.s(16);
+                }
+            }
+
+            let hx = hero.left + self.s(18);
+            let pill_h = self.s(20);
+            let pill_y = hero.top + self.s(14);
+            let w1 = paint_pill(
+                hdc,
+                self.fonts.micro,
+                self.dpi,
+                (hx, pill_y, pill_h),
+                "AMERICASM 2.0",
+                PillStyle {
+                    fill: COL_BG_PILL_ACCENT,
+                    border: COL_ACCENT_BLUE,
+                    text: COL_ACCENT_BLUE,
+                },
+            );
+            let ready_badge = self.preflight.summary_badge();
+            let (rb_fill, rb_border, rb_col) = if self.preflight.is_checking {
+                (COL_BG_INSET, COL_BORDER, COL_TEXT_MUTED)
+            } else if self.preflight.all_ready() {
+                (COL_BG_PILL_OK, COL_STATUS_OK, COL_STATUS_OK)
+            } else {
+                (COL_BG_PILL_WARN, COL_ACCENT_AMBER, COL_STATUS_WARN)
+            };
+            paint_pill(
+                hdc,
+                self.fonts.micro,
+                self.dpi,
+                (hx + w1 + self.s(8), pill_y, pill_h),
+                &ready_badge,
+                PillStyle {
+                    fill: rb_fill,
+                    border: rb_border,
+                    text: rb_col,
+                },
+            );
+
+            let live = summarize_hub_live(&self.all_entries);
+            let summary_line = if live.online_servers > 0 {
+                let s_word = if live.online_servers == 1 {
+                    "server"
+                } else {
+                    "servers"
+                };
+                let p_word = if live.total_players == 1 {
+                    "player"
+                } else {
+                    "players"
+                };
+                format!(
+                    "{} {s_word} online · {} {p_word} active right now",
+                    live.online_servers, live.total_players
+                )
+            } else if self.updates.is_some() {
+                "Scanning Internet and LAN servers in the background...".to_owned()
+            } else {
+                "Isolated multiplayer ready · Singleplayer saves stay untouched".to_owned()
+            };
+
+            draw_text(
+                hdc,
+                self.fonts.hero,
+                COL_TEXT_PRIMARY,
+                "Play AmericasM",
+                mk_rect(hx, hero.top + self.s(39), (content_right - hx).max(1), self.s(30)),
+                single | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_SECONDARY,
+                &summary_line,
+                mk_rect(hx, hero.top + self.s(69), (content_right - hx).max(1), self.s(18)),
+                single | DT_END_ELLIPSIS,
+            );
+
+            // Hero CTAs: never blocked by preflight or news fetch!
+            let btn_h = self.s(34);
+            let btn_y = hero.bottom - self.s(12) - btn_h;
+            let play_label = "Play Now";
+            let play_w = button_width(hdc, &self.fonts, play_label, BtnKind::Primary, self.dpi)
+                .max(self.s(118));
+            let play_r = mk_rect(hx, btn_y, play_w, btn_h);
+            self.button(hdc, HubControlId::BtnHomePlay, play_r, play_label, BtnKind::Primary);
+
+            let recent = most_recent_hub_server(&self.all_entries).cloned();
+            let (sec_id, sec_label) = match recent {
+                Some(ref r) => {
+                    let short: String = r.display_name().chars().take(20).collect();
+                    (HubControlId::BtnHomeResume, format!("Resume: {short}"))
+                }
+                None => (HubControlId::NavServers, "Browse Servers".to_owned()),
+            };
+            let avail_sec_w = (content_right - (play_r.right + self.s(10))).max(0);
+            let sec_w = button_width(hdc, &self.fonts, &sec_label, BtnKind::Secondary, self.dpi)
+                .min(avail_sec_w);
+            if sec_w >= self.s(84) {
+                let sec_r = mk_rect(play_r.right + self.s(10), btn_y, sec_w, btn_h);
+                self.button(hdc, sec_id, sec_r, &sec_label, BtnKind::Secondary);
+            }
+
+            // 2. Preflight Readiness Strip (4 pills)
+            let checks: Vec<PreflightCheck> = self.preflight.checks.clone();
+            for (i, pill_layout) in home.preflight_pills.iter().enumerate() {
+                let Some(check) = checks.get(i) else {
+                    break;
+                };
+                let r = to_rect(*pill_layout);
+                let id = HubControlId::PreflightPill(i);
+                let hovered = self.hovered == Some(id);
+                let (top_col, dot_col, val_col, border_col) = match check.tone {
+                    PreflightTone::Ready => (
+                        COL_STATUS_OK,
+                        COL_STATUS_OK,
+                        COL_TEXT_PRIMARY,
+                        if hovered { COL_STATUS_OK } else { COL_BORDER },
+                    ),
+                    PreflightTone::Info => (
+                        COL_ACCENT_BLUE,
+                        COL_ACCENT_BLUE,
+                        COL_TEXT_PRIMARY,
+                        if hovered { COL_ACCENT_BLUE } else { COL_BORDER },
+                    ),
+                    PreflightTone::Warn => (
+                        COL_ACCENT_AMBER,
+                        COL_STATUS_WARN,
+                        COL_STATUS_WARN,
+                        if hovered { COL_STATUS_WARN } else { COL_ACCENT_AMBER },
+                    ),
+                };
+                draw_flat_box(
+                    hdc,
+                    &r,
+                    if hovered {
+                        COL_BG_SURFACE_HOVER
+                    } else {
+                        COL_BG_SURFACE
+                    },
+                    border_col,
+                );
+                fill_solid(
+                    hdc,
+                    &mk_rect(r.left + 1, r.top + 1, r.right - r.left - 2, self.s(2)),
+                    top_col,
+                );
+                let dot = self.s(7);
+                fill_solid(
+                    hdc,
+                    &mk_rect(r.left + self.s(10), r.top + self.s(13), dot, dot),
+                    dot_col,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.micro,
+                    COL_TEXT_MUTED,
+                    &check.label,
+                    mk_rect(
+                        r.left + self.s(22),
+                        r.top + self.s(9),
+                        (r.right - r.left - self.s(30)).max(1),
+                        self.s(15),
+                    ),
+                    single | DT_END_ELLIPSIS,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.body_bold,
+                    val_col,
+                    &check.value,
+                    mk_rect(
+                        r.left + self.s(10),
+                        r.top + self.s(27),
+                        (r.right - r.left - self.s(20)).max(1),
+                        self.s(20),
+                    ),
+                    single | DT_END_ELLIPSIS,
+                );
+                if self.is_focused(id) {
+                    draw_frame(hdc, &r, COL_ACCENT_BLUE, 1);
+                }
+                self.hits.push(HubHitRegion { id, rect: r });
+            }
+
+            // 3. Patch Notes & News Section Header
+            let nh = to_rect(home.news_header);
+            draw_text(
+                hdc,
+                self.fonts.micro,
+                COL_TEXT_MUTED,
+                "PATCH NOTES & NEWS",
+                mk_rect(nh.left, nh.top, self.s(160), nh.bottom - nh.top),
+                single,
+            );
+            let src = self.news_feed.source;
+            let (sf, sb, st) = match src {
+                NewsSource::Live => (COL_BG_PILL_OK, COL_STATUS_OK, COL_STATUS_OK),
+                NewsSource::Cached => (COL_BG_PILL_ACCENT, COL_ACCENT_BLUE, COL_ACCENT_BLUE),
+                NewsSource::BuiltIn => (COL_BG_SURFACE, COL_BORDER, COL_TEXT_MUTED),
+            };
+            let title_w = measure_text(hdc, self.fonts.micro, "PATCH NOTES & NEWS");
+            paint_pill(
+                hdc,
+                self.fonts.micro,
+                self.dpi,
+                (nh.left + title_w + self.s(10), nh.top + self.s(2), self.s(18)),
+                src.badge_label(),
+                PillStyle {
+                    fill: sf,
+                    border: sb,
+                    text: st,
+                },
+            );
+            let news_btn_label = if self.news_updates.is_some() {
+                "Checking news..."
+            } else {
+                "Refresh news"
+            };
+            let nbw = button_width(hdc, &self.fonts, news_btn_label, BtnKind::Ghost, self.dpi);
+            self.button(
+                hdc,
+                HubControlId::BtnRefreshNews,
+                mk_rect(nh.right - nbw + self.s(10), nh.top - self.s(2), nbw, self.s(24)),
+                news_btn_label,
+                BtnKind::Ghost,
+            );
+
+            // 4. Patch Notes Master List (Left)
+            let list_r = to_rect(home.news_list);
+            let items = self.news_feed.items.clone();
+            let card_gap = self.s(8);
+            let visible_cards = items.len().clamp(1, 3);
+            let card_h = ((list_r.bottom - list_r.top - card_gap * (visible_cards as i32 - 1))
+                / visible_cards as i32)
+                .clamp(self.s(56), self.s(92));
+            let mut cy = list_r.top;
+            for (idx, item) in items.iter().take(visible_cards).enumerate() {
+                if cy + self.s(44) > list_r.bottom {
+                    break;
+                }
+                let ch = card_h.min(list_r.bottom - cy);
+                let cr = mk_rect(list_r.left, cy, list_r.right - list_r.left, ch);
+                let id = HubControlId::NewsCard(idx);
+                let selected = idx == self.selected_news;
+                let hovered = self.hovered == Some(id);
+                let fill = if selected {
+                    COL_BG_SURFACE_HOVER
+                } else if hovered {
+                    COL_BG_SURFACE
+                } else {
+                    COL_BG_INSET
+                };
+                let border = if selected {
+                    COL_BORDER_ACTIVE
+                } else if hovered {
+                    COL_TEXT_MUTED
+                } else {
+                    COL_BORDER
+                };
+                draw_flat_box(hdc, &cr, fill, border);
+                if selected {
+                    fill_solid(
+                        hdc,
+                        &mk_rect(cr.left + 1, cr.top + 1, self.s(3), ch - 2),
+                        COL_ACCENT_PLAY,
+                    );
+                }
+                let inner_x = cr.left + self.s(12);
+                let inner_w = (cr.right - inner_x - self.s(10)).max(1);
+                let ver_text = if item.version.is_empty() {
+                    item.tag.as_str()
+                } else {
+                    item.version.as_str()
+                };
+                let badge_w = if !ver_text.is_empty() {
+                    paint_pill(
+                        hdc,
+                        self.fonts.micro,
+                        self.dpi,
+                        (inner_x, cr.top + self.s(8), self.s(16)),
+                        ver_text,
+                        PillStyle {
+                            fill: if selected {
+                                COL_BG_PILL_ACCENT
+                            } else {
+                                COL_BG_SURFACE
+                            },
+                            border: if selected { COL_ACCENT_BLUE } else { COL_BORDER },
+                            text: if selected {
+                                COL_ACCENT_BLUE
+                            } else {
+                                COL_TEXT_SECONDARY
+                            },
+                        },
+                    )
+                } else {
+                    0
+                };
+                if !item.date.is_empty() {
+                    draw_text(
+                        hdc,
+                        self.fonts.micro,
+                        COL_TEXT_MUTED,
+                        &item.date,
+                        mk_rect(
+                            inner_x + badge_w + self.s(6),
+                            cr.top + self.s(8),
+                            (inner_w - badge_w - self.s(6)).max(1),
+                            self.s(16),
+                        ),
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+                draw_text(
+                    hdc,
+                    self.fonts.body_bold,
+                    COL_TEXT_PRIMARY,
+                    &item.title,
+                    mk_rect(inner_x, cr.top + self.s(28), inner_w, self.s(19)),
+                    single | DT_END_ELLIPSIS,
+                );
+                if ch >= self.s(66) {
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_MUTED,
+                        &item.summary,
+                        mk_rect(
+                            inner_x,
+                            cr.top + self.s(47),
+                            inner_w,
+                            (cr.bottom - (cr.top + self.s(47)) - self.s(6)).max(0),
+                        ),
+                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                    );
+                }
+                if self.is_focused(id) {
+                    draw_frame(hdc, &cr, COL_ACCENT_BLUE, 1);
+                }
+                self.hits.push(HubHitRegion { id, rect: cr });
+                cy += ch + card_gap;
+            }
+
+            // 5. Scrollable Patch Notes Reader Pane (Right)
+            let reader = to_rect(home.news_reader);
+            draw_flat_box(hdc, &reader, COL_BG_SURFACE, COL_BORDER);
+            if let Some(active) = items.get(self.selected_news).or_else(|| items.first()) {
+                let rx = reader.left + self.s(16);
+                let rw = (reader.right - reader.left - self.s(38)).max(1);
+                let mut pill_x = rx;
+                if !active.version.is_empty() {
+                    let w_ver = paint_pill(
+                        hdc,
+                        self.fonts.micro,
+                        self.dpi,
+                        (pill_x, reader.top + self.s(12), self.s(18)),
+                        &active.version,
+                        PillStyle {
+                            fill: COL_BG_PILL_ACCENT,
+                            border: COL_ACCENT_BLUE,
+                            text: COL_ACCENT_BLUE,
+                        },
+                    );
+                    pill_x += w_ver + self.s(6);
+                }
+                if !active.tag.is_empty() {
+                    let w_tag = paint_pill(
+                        hdc,
+                        self.fonts.micro,
+                        self.dpi,
+                        (pill_x, reader.top + self.s(12), self.s(18)),
+                        &active.tag,
+                        PillStyle {
+                            fill: COL_BG_PILL_WARN,
+                            border: COL_ACCENT_AMBER,
+                            text: COL_STATUS_WARN,
+                        },
+                    );
+                    pill_x += w_tag + self.s(6);
+                }
+                if !active.date.is_empty() {
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_MUTED,
+                        &active.date,
+                        mk_rect(
+                            pill_x,
+                            reader.top + self.s(12),
+                            (reader.right - self.s(16) - pill_x).max(1),
+                            self.s(18),
+                        ),
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                draw_text(
+                    hdc,
+                    self.fonts.section,
+                    COL_TEXT_PRIMARY,
+                    &active.title,
+                    mk_rect(rx, reader.top + self.s(36), rw, self.s(22)),
+                    single | DT_END_ELLIPSIS,
+                );
+                let body_top = reader.top + self.s(64);
+                draw_hline(hdc, reader.left + 1, reader.right - 1, body_top - 1, COL_BORDER_SUBTLE);
+
+                let viewport = mk_rect(
+                    reader.left + 1,
+                    body_top,
+                    (reader.right - reader.left - 2).max(1),
+                    (reader.bottom - body_top - 1).max(1),
+                );
+                let view_h = (viewport.bottom - viewport.top).max(1);
+                let lines = news::build_reader_lines(active);
+
+                // Measure total content height for accurate scrolling and scrollbar thumb.
+                let mut total_h = self.s(10);
+                let bullet_indent = self.s(14);
+                let mut heights = Vec::with_capacity(lines.len());
+                for line in &lines {
+                    let h = match line.kind {
+                        ReaderLineKind::Summary => {
+                            measure_wrapped_height(hdc, self.fonts.body, &line.text, rw) + self.s(4)
+                        }
+                        ReaderLineKind::SectionHeading => self.s(20),
+                        ReaderLineKind::Bullet => {
+                            measure_wrapped_height(
+                                hdc,
+                                self.fonts.small,
+                                &line.text,
+                                (rw - bullet_indent).max(1),
+                            ) + self.s(5)
+                        }
+                        ReaderLineKind::Spacer => self.s(8),
+                    };
+                    heights.push(h);
+                    total_h += h;
+                }
+                total_h += self.s(10);
+                self.news_max_scroll_px = (total_h - view_h).max(0);
+                self.news_scroll_px = self.news_scroll_px.clamp(0, self.news_max_scroll_px);
+
+                let saved = SaveDC(hdc);
+                IntersectClipRect(
+                    hdc,
+                    viewport.left,
+                    viewport.top,
+                    viewport.right,
+                    viewport.bottom,
+                );
+                let mut y = viewport.top + self.s(10) - self.news_scroll_px;
+                for (line, line_h) in lines.iter().zip(&heights) {
+                    let row_bottom = y + *line_h;
+                    if row_bottom >= viewport.top && y <= viewport.bottom {
+                        match line.kind {
+                            ReaderLineKind::Summary => {
+                                draw_text(
+                                    hdc,
+                                    self.fonts.body,
+                                    COL_TEXT_SECONDARY,
+                                    &line.text,
+                                    mk_rect(rx, y, rw, *line_h),
+                                    DT_LEFT | DT_WORDBREAK,
+                                );
+                            }
+                            ReaderLineKind::SectionHeading => {
+                                draw_text(
+                                    hdc,
+                                    self.fonts.body_bold,
+                                    COL_ACCENT_BLUE,
+                                    &line.text,
+                                    mk_rect(rx, y, rw, *line_h),
+                                    single | DT_END_ELLIPSIS,
+                                );
+                            }
+                            ReaderLineKind::Bullet => {
+                                let dot = self.s(5);
+                                fill_solid(
+                                    hdc,
+                                    &mk_rect(rx + self.s(2), y + self.s(6), dot, dot),
+                                    COL_ACCENT_PLAY,
+                                );
+                                draw_text(
+                                    hdc,
+                                    self.fonts.small,
+                                    COL_TEXT_PRIMARY,
+                                    &line.text,
+                                    mk_rect(
+                                        rx + bullet_indent,
+                                        y,
+                                        (rw - bullet_indent).max(1),
+                                        *line_h,
+                                    ),
+                                    DT_LEFT | DT_WORDBREAK,
+                                );
+                            }
+                            ReaderLineKind::Spacer => {}
+                        }
+                    }
+                    y = row_bottom;
+                }
+                RestoreDC(hdc, saved);
+
+                if self.news_max_scroll_px > 0 {
+                    let track = mk_rect(
+                        reader.right - self.s(10),
+                        viewport.top + self.s(6),
+                        self.s(4),
+                        (view_h - self.s(12)).max(1),
+                    );
+                    fill_solid(hdc, &track, COL_BORDER_SUBTLE);
+                    let track_h = (track.bottom - track.top).max(1);
+                    let thumb_h = ((track_h * view_h) / total_h.max(1))
+                        .clamp(self.s(22).min(track_h), track_h);
+                    let thumb_y = track.top
+                        + ((track_h - thumb_h) * self.news_scroll_px)
+                            / self.news_max_scroll_px.max(1);
+                    fill_solid(
+                        hdc,
+                        &mk_rect(track.left, thumb_y, self.s(4), thumb_h),
+                        COL_TEXT_MUTED,
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn paint_servers(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        w: i32,
+        h: i32,
+        shell: &theme::LauncherShellLayout,
+    ) {
+        let l = self.layout(w, h);
+        let pad_left = shell.content_body.left;
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+
+        unsafe {
+            // Filter Tabs
             let tab_h = self.s(34);
             draw_hline(
                 hdc,
-                pad,
-                l.search.left - self.s(16),
+                pad_left,
+                l.search.left - self.s(14),
                 l.tabs_y + tab_h - 1,
                 COL_BORDER_SUBTLE,
             );
-            let mut x = pad - self.s(7);
+            let mut x = pad_left - self.s(7);
             for (id, label, tab, ci) in [
                 (HubControlId::TabAll, "All", HubTab::All, 0usize),
                 (HubControlId::TabInternet, "Internet", HubTab::Internet, 1),
@@ -5495,7 +6884,7 @@ impl HubWindowState {
                 rect: l.search,
             });
 
-            // Server list
+            // Server table
             draw_flat_box(hdc, &l.list, COL_BG_INSET, COL_BORDER);
             let row_h = self.s(HUB_ROW_H);
             let total = self.filtered_entries.len();
@@ -5532,10 +6921,10 @@ impl HubWindowState {
             } else {
                 let scrollable = total > HUB_VISIBLE_ROWS;
                 let sb_w = if scrollable { self.s(12) } else { 0 };
-                let stat_w = self.s(84);
+                let stat_w = self.s(82);
                 let ping_x = l.list.right - 1 - sb_w - self.s(14) - stat_w;
                 let players_x = ping_x - self.s(8) - stat_w;
-                let mode_x = players_x - self.s(134);
+                let mode_x = players_x - self.s(132);
                 let server_x = l.list.left + 1 + self.s(8) + self.s(30) + self.s(8);
                 let name_w = mode_x - server_x - self.s(12);
                 let numeric = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
@@ -5550,7 +6939,7 @@ impl HubWindowState {
                         self.fonts.small,
                         COL_TEXT_MUTED,
                         title,
-                        mk_rect(left, l.list.top - self.s(25), width, self.s(22)),
+                        mk_rect(left, l.list.top - self.s(24), width, self.s(20)),
                         flags,
                     );
                 }
@@ -5597,7 +6986,7 @@ impl HubWindowState {
                         hdc,
                         self.fonts.icon,
                         if e.favorite {
-                            COL_STATUS_WARN
+                            COL_ACCENT_AMBER
                         } else if star_hovered {
                             COL_TEXT_SECONDARY
                         } else {
@@ -5628,7 +7017,6 @@ impl HubWindowState {
                         single | DT_END_ELLIPSIS,
                     );
                     if e.name.trim().is_empty() {
-                        // No name saved yet: the address alone, on one line.
                         draw_text(
                             hdc,
                             self.fonts.mono,
@@ -5716,13 +7104,13 @@ impl HubWindowState {
                 }
             }
 
-            // Direct connect
+            // Quick Direct Connect strip below table
             draw_text(
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "Direct connect",
-                mk_rect(pad, l.addr_label_y, self.s(300), self.s(14)),
+                "DIRECT CONNECT",
+                mk_rect(pad_left, l.addr_label_y, self.s(260), self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
             self.edit_frame(hdc, &l.addr, HubControlId::EditDirect, self.direct_edit);
@@ -5762,148 +7150,548 @@ impl HubWindowState {
                 id: HubControlId::CheckSeriesS,
                 rect: l.series,
             });
+        }
+    }
 
-            if let Some(pending) = self.pending_alert_join.clone() {
-                let vm = JoinConfirmationViewModel::from_pending(&pending);
-                draw_flat_box(hdc, &l.status, COL_BG_SURFACE, COL_ACCENT_BLUE);
-                let btn_h = self.s(26);
-                let btn_y = l.status.top + (l.status.bottom - l.status.top - btn_h) / 2;
-                let gap = self.s(6);
-                let cancel_w =
-                    button_width(hdc, &self.fonts, vm.cancel_label, BtnKind::Secondary, self.dpi);
-                let confirm_w =
-                    button_width(hdc, &self.fonts, vm.confirm_label, BtnKind::Primary, self.dpi);
-                let cancel_r = mk_rect(
-                    l.status.right - self.s(6) - cancel_w,
-                    btn_y,
-                    cancel_w,
-                    btn_h,
-                );
-                let confirm_r = mk_rect(cancel_r.left - gap - confirm_w, btn_y, confirm_w, btn_h);
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertConfirmJoin(pending.alert_id),
-                    confirm_r,
-                    vm.confirm_label,
-                    BtnKind::Primary,
-                );
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertCancelJoin(pending.alert_id),
-                    cancel_r,
-                    vm.cancel_label,
-                    BtnKind::Secondary,
-                );
-                let msg_text = format!("{}: {}", vm.heading, vm.prompt);
-                let msg_r = mk_rect(
-                    l.status.left + self.s(10),
-                    l.status.top,
-                    (confirm_r.left - l.status.left - self.s(18)).max(0),
-                    l.status.bottom - l.status.top,
-                );
+    unsafe fn paint_direct_connect(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        shell: &theme::LauncherShellLayout,
+    ) {
+        let dc = theme::compute_direct_connect_layout(shell.content_body, self.dpi);
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+
+        unsafe {
+            // Connect Card
+            let card = to_rect(dc.connect_card);
+            draw_flat_box(hdc, &card, COL_BG_SURFACE, COL_BORDER);
+            fill_solid(
+                hdc,
+                &mk_rect(card.left + 1, card.top + 1, card.right - card.left - 2, self.s(2)),
+                COL_ACCENT_PLAY,
+            );
+            let inner_x = card.left + self.s(18);
+            let inner_w = card.right - card.left - self.s(36);
+            draw_text(
+                hdc,
+                self.fonts.section,
+                COL_TEXT_PRIMARY,
+                "Server Address or Invite Link",
+                mk_rect(inner_x, card.top + self.s(14), inner_w, self.s(20)),
+                single,
+            );
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_MUTED,
+                "Supports host:port, IPv4/IPv6, americasm://join/..., and automatic double-paste cleanup.",
+                mk_rect(inner_x, card.top + self.s(34), inner_w, self.s(16)),
+                single | DT_END_ELLIPSIS,
+            );
+
+            let addr_r = to_rect(dc.address_box);
+            self.edit_frame(hdc, &addr_r, HubControlId::EditDirect, self.direct_edit);
+            self.hits.push(HubHitRegion {
+                id: HubControlId::EditDirect,
+                rect: addr_r,
+            });
+            self.button(
+                hdc,
+                HubControlId::BtnConnectNow,
+                to_rect(dc.connect_cta),
+                "Connect",
+                BtnKind::Primary,
+            );
+
+            // Live sanitized preview pill
+            let hint_r = to_rect(dc.validation_hint);
+            let trimmed = self.direct_addr.trim();
+            if trimmed.is_empty() {
                 draw_text(
                     hdc,
                     self.fonts.small,
-                    COL_TEXT_PRIMARY,
-                    &msg_text,
-                    msg_r,
+                    COL_TEXT_MUTED,
+                    "Example: play.americasm.tech:30120 or americasm://join/127.0.0.1:30120",
+                    hint_r,
                     single | DT_END_ELLIPSIS,
                 );
-            } else if let Some(alert) = self.alert_tracker.active_alerts().into_iter().next() {
-                let vm = AlertBannerViewModel::from_alert(&alert);
-                let border = match alert.kind {
-                    AvailabilityAlertKind::ServerCameOnline => COL_STATUS_OK,
-                    AvailabilityAlertKind::SlotAvailable { .. } => COL_ACCENT_BLUE,
-                };
-                draw_flat_box(hdc, &l.status, COL_BG_SURFACE, border);
-                let btn_h = self.s(26);
-                let btn_y = l.status.top + (l.status.bottom - l.status.top - btn_h) / 2;
-                let gap = self.s(6);
-                let dismiss_w = button_width(
-                    hdc,
-                    &self.fonts,
-                    vm.secondary_action_label,
-                    BtnKind::Secondary,
-                    self.dpi,
-                );
-                let join_w = button_width(
-                    hdc,
-                    &self.fonts,
-                    vm.primary_action_label,
-                    BtnKind::Primary,
-                    self.dpi,
-                );
-                let dismiss_r = mk_rect(
-                    l.status.right - self.s(6) - dismiss_w,
-                    btn_y,
-                    dismiss_w,
-                    btn_h,
-                );
-                let join_r = mk_rect(dismiss_r.left - gap - join_w, btn_y, join_w, btn_h);
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertJoin(alert.alert_id),
-                    join_r,
-                    vm.primary_action_label,
-                    BtnKind::Primary,
-                );
-                self.button(
-                    hdc,
-                    HubControlId::BtnAlertDismiss(alert.alert_id),
-                    dismiss_r,
-                    vm.secondary_action_label,
-                    BtnKind::Secondary,
-                );
-                let banner_text = format!("[{}] {}", vm.badge_label, vm.title);
-                let text_r = mk_rect(
-                    l.status.left + self.s(10),
-                    l.status.top,
-                    (join_r.left - l.status.left - self.s(18)).max(0),
-                    l.status.bottom - l.status.top,
-                );
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    COL_TEXT_PRIMARY,
-                    &banner_text,
-                    text_r,
-                    single | DT_END_ELLIPSIS,
-                );
-            } else if !self.status_line.is_empty() {
-                draw_text(
-                    hdc,
-                    self.fonts.small,
-                    if self.status_is_error {
-                        COL_STATUS_DANGER
-                    } else {
-                        COL_TEXT_SECONDARY
-                    },
-                    &self.status_line,
-                    l.status,
-                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
-                );
+            } else {
+                match sanitize_direct_connect_addr(trimmed) {
+                    Ok(target) => {
+                        let msg = format!("Ready to join {}", target.to_server_addr());
+                        draw_text(
+                            hdc,
+                            self.fonts.small,
+                            COL_STATUS_OK,
+                            &msg,
+                            hint_r,
+                            single | DT_END_ELLIPSIS,
+                        );
+                    }
+                    Err(_) => {
+                        draw_text(
+                            hdc,
+                            self.fonts.small,
+                            COL_STATUS_WARN,
+                            "Enter a valid host:port or americasm://join/ link.",
+                            hint_r,
+                            single | DT_END_ELLIPSIS,
+                        );
+                    }
+                }
             }
 
-            // Footer
-            let foot_h = self.s(HUB_FOOTER_H);
-            fill_solid(hdc, &mk_rect(0, l.footer_top, w, foot_h), COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, l.footer_top, COL_BORDER);
-            let btn_h = self.s(36);
-            let by = l.footer_top + (foot_h - btn_h) / 2;
-            let mut right = w - pad;
+            // Series S toggle
+            let series_r = to_rect(dc.series_s_toggle);
+            let series_hovered = self.hovered == Some(HubControlId::CheckSeriesS);
+            let cy = series_r.top + (series_r.bottom - series_r.top) / 2;
+            paint_checkbox(
+                hdc,
+                &self.fonts,
+                self.dpi,
+                series_r.left + self.s(6),
+                cy,
+                self.series_s_mode,
+                series_hovered,
+            );
+            draw_text(
+                hdc,
+                self.fonts.body,
+                COL_TEXT_PRIMARY,
+                "Series S mode",
+                mk_rect(
+                    series_r.left + self.s(34),
+                    series_r.top,
+                    series_r.right - series_r.left - self.s(34),
+                    series_r.bottom - series_r.top,
+                ),
+                single,
+            );
+            if self.is_focused(HubControlId::CheckSeriesS) {
+                draw_frame(hdc, &series_r, COL_ACCENT_BLUE, 1);
+            }
+            self.hits.push(HubHitRegion {
+                id: HubControlId::CheckSeriesS,
+                rect: series_r,
+            });
+
+            // Recent Servers History
+            let rh = to_rect(dc.recents_header);
+            draw_text(
+                hdc,
+                self.fonts.micro,
+                COL_TEXT_MUTED,
+                "RECENT SERVERS",
+                rh,
+                single,
+            );
+            let list_r = to_rect(dc.recents_list);
+            draw_flat_box(hdc, &list_r, COL_BG_INSET, COL_BORDER);
+
+            let recents = self.recent_servers();
+            if recents.is_empty() {
+                draw_text(
+                    hdc,
+                    self.fonts.body,
+                    COL_TEXT_MUTED,
+                    "No recent servers yet. Servers you connect to will appear here for one-click rejoin.",
+                    inflate(&list_r, -self.s(16)),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            } else {
+                let row_h = self.s(42);
+                let visible = ((list_r.bottom - list_r.top - 2) / row_h).max(1) as usize;
+                let max_scroll = recents.len().saturating_sub(visible);
+                let scroll = self.direct_recents_scroll.min(max_scroll);
+                let end = (scroll + visible).min(recents.len());
+                for (vis, idx) in (scroll..end).enumerate() {
+                    let e = &recents[idx];
+                    let row = mk_rect(
+                        list_r.left + 1,
+                        list_r.top + 1 + (vis as i32) * row_h,
+                        (list_r.right - list_r.left) - 2,
+                        row_h,
+                    );
+                    let selected = self
+                        .selected_endpoint
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&e.endpoint));
+                    let hovered = matches!(
+                        self.hovered,
+                        Some(HubControlId::RecentRowSelect(i) | HubControlId::RecentRowFav(i)) if i == idx
+                    );
+                    let bg = if selected {
+                        COL_BG_SURFACE_HOVER
+                    } else if hovered {
+                        COL_BG_SURFACE
+                    } else {
+                        COL_BG_INSET
+                    };
+                    fill_solid(hdc, &row, bg);
+                    if vis > 0 {
+                        draw_hline(hdc, row.left, row.right, row.top, COL_BORDER_SUBTLE);
+                    }
+                    if selected {
+                        fill_solid(
+                            hdc,
+                            &mk_rect(row.left, row.top, self.s(3), row_h),
+                            COL_ACCENT_PLAY,
+                        );
+                    }
+                    let star = mk_rect(row.left + self.s(8), row.top, self.s(30), row_h);
+                    draw_text(
+                        hdc,
+                        self.fonts.icon,
+                        if e.favorite {
+                            COL_ACCENT_AMBER
+                        } else {
+                            COL_TEXT_MUTED
+                        },
+                        if e.favorite {
+                            ICON_STAR_FILL
+                        } else {
+                            ICON_STAR
+                        },
+                        star,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let name_x = row.left + self.s(44);
+                    let right_stat_w = self.s(120);
+                    let name_w = (row.right - right_stat_w - name_x - self.s(12)).max(1);
+                    draw_text(
+                        hdc,
+                        self.fonts.body_bold,
+                        COL_TEXT_PRIMARY,
+                        e.display_name(),
+                        mk_rect(name_x, row.top + self.s(4), name_w, self.s(18)),
+                        single | DT_END_ELLIPSIS,
+                    );
+                    draw_text(
+                        hdc,
+                        self.fonts.mono,
+                        COL_TEXT_MUTED,
+                        &e.endpoint,
+                        mk_rect(name_x, row.top + self.s(22), name_w, self.s(16)),
+                        single | DT_END_ELLIPSIS,
+                    );
+                    let stat = match (e.players, e.ping_ms) {
+                        (Some((c, m)), Some(ms)) => format!("{c}/{m} · {ms} ms"),
+                        (Some((c, m)), None) => format!("{c}/{m} players"),
+                        (None, Some(ms)) => format!("{ms} ms"),
+                        (None, None) => "Saved".to_owned(),
+                    };
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_SECONDARY,
+                        &stat,
+                        mk_rect(row.right - right_stat_w - self.s(12), row.top, right_stat_w, row_h),
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    self.hits.push(HubHitRegion {
+                        id: HubControlId::RecentRowSelect(idx),
+                        rect: row,
+                    });
+                    self.hits.push(HubHitRegion {
+                        id: HubControlId::RecentRowFav(idx),
+                        rect: star,
+                    });
+                }
+            }
+        }
+    }
+
+    unsafe fn paint_settings(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        shell: &theme::LauncherShellLayout,
+    ) {
+        let cfg = theme::compute_settings_layout(shell.content_body, self.dpi);
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+
+        unsafe {
+            // 1. Host Runtime & Installation Card
+            let ic = to_rect(cfg.install_card);
+            draw_flat_box(hdc, &ic, COL_BG_SURFACE, COL_BORDER);
+            let ix = ic.left + self.s(16);
+            let iw = ic.right - ic.left - self.s(32);
+            draw_text(
+                hdc,
+                self.fonts.micro,
+                COL_TEXT_MUTED,
+                "HOST RUNTIME & INSTALLATION",
+                mk_rect(ix, ic.top + self.s(12), iw, self.s(14)),
+                single,
+            );
+            let host_str = self
+                .preflight
+                .host_name
+                .as_deref()
+                .unwrap_or("No host detected");
+            let pill_w = paint_pill(
+                hdc,
+                self.fonts.micro,
+                self.dpi,
+                (ix, ic.top + self.s(32), self.s(20)),
+                host_str,
+                PillStyle {
+                    fill: if self.preflight.host_name.is_some() {
+                        COL_BG_PILL_OK
+                    } else {
+                        COL_BG_PILL_WARN
+                    },
+                    border: if self.preflight.host_name.is_some() {
+                        COL_STATUS_OK
+                    } else {
+                        COL_ACCENT_AMBER
+                    },
+                    text: if self.preflight.host_name.is_some() {
+                        COL_STATUS_OK
+                    } else {
+                        COL_STATUS_WARN
+                    },
+                },
+            );
+            let folder_display = self
+                .target_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "No game folder selected yet".to_owned());
+            draw_text(
+                hdc,
+                self.fonts.mono,
+                COL_TEXT_PRIMARY,
+                &folder_display,
+                mk_rect(
+                    ix + pill_w + self.s(10),
+                    ic.top + self.s(31),
+                    (iw - pill_w - self.s(10)).max(1),
+                    self.s(22),
+                ),
+                single | DT_PATH_ELLIPSIS,
+            );
+            let summary_line = self
+                .preflight
+                .checks
+                .iter()
+                .find(|c| c.tone == PreflightTone::Warn)
+                .map(|c| format!("{}: {}", c.label, c.detail))
+                .unwrap_or_else(|| {
+                    "Signed multiplayer files verified · Singleplayer data stays isolated."
+                        .to_owned()
+                });
+            draw_text(
+                hdc,
+                self.fonts.small,
+                if self.preflight.warning_count() > 0 {
+                    COL_STATUS_WARN
+                } else {
+                    COL_TEXT_SECONDARY
+                },
+                &summary_line,
+                mk_rect(ix, ic.top + self.s(60), iw, self.s(18)),
+                single | DT_END_ELLIPSIS,
+            );
+            let btn_y = ic.bottom - self.s(14) - self.s(34);
+            let mut bx = ix;
             for (id, label, kind) in [
-                (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
                 (
-                    HubControlId::BtnLaunchBrowser,
-                    "Open in-game browser",
+                    HubControlId::BtnSettingsPickFolder,
+                    "Change Folder...",
+                    BtnKind::Secondary,
+                ),
+                (
+                    HubControlId::BtnSettingsRepair,
+                    "Install / Repair / Verify",
+                    BtnKind::Primary,
+                ),
+                (
+                    HubControlId::BtnSettingsRecheck,
+                    "Re-run Checks",
                     BtnKind::Secondary,
                 ),
             ] {
                 let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
+                if bx + bw <= ic.right - self.s(12) {
+                    self.button(hdc, id, mk_rect(bx, btn_y, bw, self.s(34)), label, kind);
+                    bx += bw + self.s(10);
+                }
+            }
+
+            // 2. Launch Options Card
+            let oc = to_rect(cfg.options_card);
+            draw_flat_box(hdc, &oc, COL_BG_SURFACE, COL_BORDER);
+            let ox = oc.left + self.s(16);
+            let ow = oc.right - oc.left - self.s(32);
+            draw_text(
+                hdc,
+                self.fonts.micro,
+                COL_TEXT_MUTED,
+                "LAUNCH OPTIONS",
+                mk_rect(ox, oc.top + self.s(12), ow, self.s(14)),
+                single,
+            );
+            let series_row = mk_rect(ox, oc.top + self.s(32), ow, self.s(28));
+            paint_checkbox(
+                hdc,
+                &self.fonts,
+                self.dpi,
+                series_row.left,
+                series_row.top + self.s(14),
+                self.series_s_mode,
+                self.hovered == Some(HubControlId::CheckSeriesS),
+            );
+            draw_text(
+                hdc,
+                self.fonts.body_bold,
+                COL_TEXT_PRIMARY,
+                "Series S Performance Mode",
+                mk_rect(series_row.left + self.s(28), series_row.top, self.s(220), self.s(28)),
+                single,
+            );
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_MUTED,
+                "Lower-memory preset for smoother framerates on modest GPUs",
+                mk_rect(
+                    series_row.left + self.s(236),
+                    series_row.top,
+                    (ow - self.s(236)).max(1),
+                    self.s(28),
+                ),
+                single | DT_END_ELLIPSIS,
+            );
+            if self.is_focused(HubControlId::CheckSeriesS) {
+                draw_frame(hdc, &series_row, COL_ACCENT_BLUE, 1);
+            }
+            self.hits.push(HubHitRegion {
+                id: HubControlId::CheckSeriesS,
+                rect: series_row,
+            });
+
+            draw_hline(
+                hdc,
+                ox,
+                oc.right - self.s(16),
+                oc.top + self.s(68),
+                COL_BORDER_SUBTLE,
+            );
+            let upd_summary = if self.preflight.auto_update_enabled {
+                "Auto-updates: On (checked safely before launch)   ·   Singleplayer saves: Protected"
+            } else {
+                "Auto-updates: Manual (update via Setup)   ·   Singleplayer saves: Protected"
+            };
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_SECONDARY,
+                upd_summary,
+                mk_rect(ox, oc.top + self.s(76), ow, self.s(20)),
+                single | DT_END_ELLIPSIS,
+            );
+
+            // 3. Diagnostics & Player Identity Card
+            let dc = to_rect(cfg.diagnostics_card);
+            draw_flat_box(hdc, &dc, COL_BG_SURFACE, COL_BORDER);
+            let dx = dc.left + self.s(16);
+            let dw = dc.right - dc.left - self.s(32);
+            draw_text(
+                hdc,
+                self.fonts.micro,
+                COL_TEXT_MUTED,
+                "DIAGNOSTICS & PLAYER IDENTITY",
+                mk_rect(dx, dc.top + self.s(12), dw, self.s(14)),
+                single,
+            );
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_SECONDARY,
+                "Open logs for troubleshooting, export a redacted crash bundle, or back up your persistent Player ID.",
+                mk_rect(dx, dc.top + self.s(30), dw, self.s(18)),
+                single | DT_END_ELLIPSIS,
+            );
+            let dbtn_y = (dc.top + self.s(54)).min(dc.bottom - self.s(10) - self.s(32));
+            let mut dbx = dx;
+            for (id, label) in [
+                (HubControlId::BtnSettingsOpenLogs, "Open Logs Folder"),
+                (HubControlId::BtnExportCrash, "Export Crash Report"),
+                (HubControlId::BtnBackupId, "Back up Player ID"),
+                (HubControlId::BtnRestoreId, "Restore Player ID"),
+            ] {
+                let bw = button_width(hdc, &self.fonts, label, BtnKind::Secondary, self.dpi);
+                if dbx + bw <= dc.right - self.s(12) {
+                    self.button(
+                        hdc,
+                        id,
+                        mk_rect(dbx, dbtn_y, bw, self.s(32)),
+                        label,
+                        BtnKind::Secondary,
+                    );
+                    dbx += bw + self.s(8);
+                }
+            }
+        }
+    }
+
+    unsafe fn paint_footer(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        shell: &theme::LauncherShellLayout,
+        footer_top: i32,
+    ) {
+        let foot = mk_rect(
+            shell.content_footer.left,
+            footer_top,
+            shell.content_footer.width(),
+            (shell.content_footer.bottom - footer_top).max(1),
+        );
+        let pad = self.s(theme::CONTENT_PAD);
+        let foot_h = foot.bottom - foot.top;
+        let btn_h = self.s(36);
+        let by = foot.top + (foot_h - btn_h) / 2;
+        unsafe {
+            fill_solid(hdc, &foot, COL_BG_TOPBAR);
+            draw_hline(hdc, foot.left, foot.right, foot.top, COL_BORDER);
+
+            let mut right = foot.right - pad;
+            let primary_buttons: Vec<(HubControlId, &str, BtnKind)> = match self.nav {
+                HubNav::Home => vec![
+                    (HubControlId::BtnHomePlay, "Play", BtnKind::Primary),
+                    (HubControlId::NavServers, "Servers", BtnKind::Secondary),
+                ],
+                HubNav::Servers => vec![
+                    (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
+                    (
+                        HubControlId::BtnLaunchBrowser,
+                        "Open in-game browser",
+                        BtnKind::Secondary,
+                    ),
+                ],
+                HubNav::DirectConnect => vec![
+                    (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
+                    (
+                        HubControlId::BtnLaunchBrowser,
+                        "Open in-game browser",
+                        BtnKind::Secondary,
+                    ),
+                ],
+                HubNav::Settings => vec![
+                    (HubControlId::BtnHomePlay, "Play", BtnKind::Primary),
+                    (
+                        HubControlId::BtnSettingsRepair,
+                        "Open Setup",
+                        BtnKind::Secondary,
+                    ),
+                ],
+            };
+            for (id, label, kind) in primary_buttons {
+                let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
                 self.button(hdc, id, mk_rect(right - bw, by, bw, btn_h), label, kind);
                 right -= bw + self.s(10);
             }
-            let mut left = pad - self.s(12);
+            let mut left = foot.left + pad - self.s(12);
             for (id, label) in [
                 (HubControlId::BtnExportCrash, "Crash report"),
                 (HubControlId::BtnBackupId, "Back up player ID"),
@@ -5918,9 +7706,31 @@ impl HubWindowState {
             }
         }
     }
+
+    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
+        self.hits.clear();
+        let shell = self.shell_layout(w, h);
+        let l = self.layout(w, h);
+        unsafe {
+            fill_solid(hdc, &mk_rect(0, 0, w, h), COL_BG_CANVAS);
+            self.paint_sidebar(hdc, &shell);
+            self.paint_content_header(hdc, &shell);
+
+            match self.nav {
+                HubNav::Home => self.paint_home(hdc, &shell),
+                HubNav::Servers => self.paint_servers(hdc, w, h, &shell),
+                HubNav::DirectConnect => self.paint_direct_connect(hdc, &shell),
+                HubNav::Settings => self.paint_settings(hdc, &shell),
+            }
+
+            self.paint_status_slot(hdc, l.status);
+            self.paint_footer(hdc, &shell, l.footer_top);
+        }
+    }
 }
 
-/// Opens Quick Play: Internet and LAN servers with live ping, favorites, recent servers and direct connect.
+/// Opens the AmericasM 2.0 Native Launcher: Home (Hero Play, Preflight readiness, Patch Notes),
+/// Servers browser, Direct Connect, and Settings & Repair.
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
     let appdata_from_env = AppDataLayout::resolve();
     let target_dir = target_override
@@ -5982,6 +7792,9 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
                 .unwrap_or(false)
         });
 
+    let news_cache_path = news::default_news_cache_path();
+    let initial_news = news::load_initial_news(news_cache_path.as_deref());
+
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide("AmericasMQuickPlayHubWnd");
@@ -6018,10 +7831,8 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         let initial_sel = all_entries.first().map(|e| e.endpoint.clone());
         let initial_status = if target_dir.is_none() {
             HUB_NO_INSTALL_STATUS
-        } else if all_entries.is_empty() {
-            "Enter a server address to connect, or open the in-game server browser."
         } else {
-            "Pick a server and press Connect, or double-click it."
+            "Welcome to AmericasM 2.0. Click Play or explore Servers."
         };
         let status_is_error = target_dir.is_none();
 
@@ -6062,11 +7873,21 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             alerts_config_path,
             alert_tracker,
             pending_alert_join: None,
+            nav: HubNav::Home,
+            news_cache_path,
+            news_feed: initial_news,
+            selected_news: 0,
+            news_scroll_px: 0,
+            news_max_scroll_px: 0,
+            news_updates: None,
+            preflight: PreflightReport::checking(),
+            preflight_updates: None,
+            direct_recents_scroll: 0,
         });
         state.refresh_filtered();
         let state_ptr = Box::into_raw(state);
 
-        let title = to_wide("AmericasM Quick Play");
+        let title = to_wide("AmericasM 2.0");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -6084,7 +7905,7 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         if hwnd.is_null() {
             let final_state = Box::from_raw(state_ptr);
             DeleteObject(final_state.edit_bg_brush);
-            anyhow::bail!("failed to create the AmericasM Quick Play window");
+            anyhow::bail!("failed to create the AmericasM launcher window");
         }
 
         apply_dark_titlebar(hwnd);
@@ -6159,7 +7980,7 @@ unsafe extern "system" fn hub_wndproc(
                     0,
                     edit_cls.as_ptr(),
                     to_wide("").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                    WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
                     0,
                     0,
                     100,
@@ -6173,7 +7994,7 @@ unsafe extern "system" fn hub_wndproc(
                     0,
                     edit_cls.as_ptr(),
                     to_wide(&st.direct_addr).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                    WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
                     0,
                     0,
                     100,
@@ -6191,7 +8012,7 @@ unsafe extern "system" fn hub_wndproc(
                 }
                 if !st.direct_edit.is_null() {
                     SendMessageW(st.direct_edit, WM_SETFONT, st.fonts.mono as WPARAM, 1);
-                    let cue = to_wide("host:port, for example play.example.com:30120");
+                    let cue = to_wide("host:port or americasm://join/host:port");
                     SendMessageW(st.direct_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
                 st.layout_edits();
@@ -6204,6 +8025,8 @@ unsafe extern "system" fn hub_wndproc(
                     .saturating_mul(1000)
                     .min(u64::from(u32::MAX)) as u32;
                 SetTimer(hwnd, HUB_ALERT_POLL_TIMER_ID, poll_ms, None);
+                st.refresh_news();
+                st.refresh_preflight();
                 0
             }
             WM_DPICHANGED => {
@@ -6248,17 +8071,15 @@ unsafe extern "system" fn hub_wndproc(
                                 st.refresh_filtered();
                                 st.invalidate();
                             } else {
-                                // Typing another address deselects the list row it no longer
-                                // matches.
                                 if st
                                     .selected_endpoint
                                     .as_deref()
                                     .is_some_and(|s| !s.eq_ignore_ascii_case(text.trim()))
                                 {
                                     st.selected_endpoint = None;
-                                    st.invalidate();
                                 }
                                 st.direct_addr = text;
+                                st.invalidate();
                             }
                         }
                         EN_SETFOCUS => {
@@ -6342,8 +8163,16 @@ unsafe extern "system" fn hub_wndproc(
                             st.select_row(idx);
                         }
                     }
+                    Some(HubControlId::RecentRowSelect(idx)) => {
+                        let recents = st.recent_servers();
+                        if confirms_selection(&recents, idx, st.selected_endpoint.as_deref()) {
+                            st.select_recent_row(idx);
+                            st.handle_connect_now();
+                        } else {
+                            st.select_recent_row(idx);
+                        }
+                    }
                     Some(id) => {
-                        // Any other control: a fast second click counts as a normal click.
                         st.pressed = Some(id);
                         SetCapture(hwnd);
                         st.invalidate();
@@ -6373,7 +8202,11 @@ unsafe extern "system" fn hub_wndproc(
                     }
                     VK_RETURN => match st.focus {
                         Some(id) if st.focus_visible && !id.is_edit() => st.handle_click(id),
-                        _ => st.handle_connect_now(),
+                        _ => match st.nav {
+                            HubNav::Home => st.handle_launch_browser(),
+                            HubNav::Servers | HubNav::DirectConnect => st.handle_connect_now(),
+                            HubNav::Settings => {}
+                        },
                     },
                     VK_SPACE => {
                         if let Some(id) = st.focus
@@ -6401,13 +8234,25 @@ unsafe extern "system" fn hub_wndproc(
                 }
                 0
             }
+            WM_APP_HUB_NEWS => {
+                st.apply_news_updates();
+                0
+            }
+            WM_APP_HUB_PREFLIGHT => {
+                st.apply_preflight_updates();
+                0
+            }
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &raw mut ps);
                 let mut rc = mk_rect(0, 0, 0, 0);
                 GetClientRect(hwnd, &raw mut rc);
-                let cw = (rc.right - rc.left).max(1);
-                let ch = (rc.bottom - rc.top).max(1);
+                if rc.right <= rc.left || rc.bottom <= rc.top {
+                    EndPaint(hwnd, &raw const ps);
+                    return 0;
+                }
+                let cw = rc.right - rc.left;
+                let ch = rc.bottom - rc.top;
                 let mem_dc = CreateCompatibleDC(hdc);
                 let bmp = CreateCompatibleBitmap(hdc, cw, ch);
                 let old_bmp = SelectObject(mem_dc, bmp);

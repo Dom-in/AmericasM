@@ -9,6 +9,9 @@
 pub mod alerts;
 pub mod catalog;
 pub mod refresh;
+pub mod news;
+pub mod preflight;
+pub mod theme;
 
 use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
@@ -337,11 +340,20 @@ pub fn sanitize_direct_connect_addr(raw: &str) -> Result<ConnectTarget, String> 
 
     let deduped = deduplicate_double_paste(trimmed);
 
-    // Strip optional `americasm://connect/` prefix (case-insensitive) if user pasted a full URI.
+    // Strip optional `americasm://connect/` or `americasm://join/` prefix (case-insensitive)
+    // if the user pasted a full URI.
     let authority = if deduped
         .get(.."americasm://".len())
         .is_some_and(|p| p.eq_ignore_ascii_case("americasm://"))
     {
+        let rest = &deduped["americasm://".len()..];
+        if rest
+            .get(..5)
+            .is_some_and(|action| action.eq_ignore_ascii_case("join/"))
+        {
+            let normalized = format!("americasm://connect/{}", &rest[5..]);
+            return parse_americasm_deep_link(&normalized);
+        }
         return parse_americasm_deep_link(&deduped);
     } else {
         deduped
@@ -570,6 +582,40 @@ pub fn make_known_server_meta(
         last_connected_unix,
         profile: String::new(),
     }
+}
+
+/// Summary statistics shown in the launcher Home Hero card and Servers sidebar badge.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HubLiveSummary {
+    pub online_servers: usize,
+    pub total_players: u32,
+}
+
+/// Computes live online server and player totals from the current hub server list.
+pub fn summarize_hub_live(entries: &[HubServerEntry]) -> HubLiveSummary {
+    let mut online_servers = 0usize;
+    let mut total_players = 0u32;
+    for entry in entries {
+        let is_live = entry.online == Some(true) || (entry.listed && entry.online != Some(false));
+        if is_live {
+            online_servers += 1;
+            if let Some((cur, _)) = entry.players {
+                total_players = total_players.saturating_add(u32::from(cur));
+            }
+        }
+    }
+    HubLiveSummary {
+        online_servers,
+        total_players,
+    }
+}
+
+/// Returns the most recently connected server entry, if the player has joined any server before.
+pub fn most_recent_hub_server(entries: &[HubServerEntry]) -> Option<&HubServerEntry> {
+    entries
+        .iter()
+        .filter(|e| e.last_connected_unix > 0)
+        .max_by_key(|e| e.last_connected_unix)
 }
 
 #[cfg(test)]

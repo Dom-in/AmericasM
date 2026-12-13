@@ -34,6 +34,16 @@ fn state(dpi: u32) -> HubWindowState {
         alerts_config_path: None,
         alert_tracker: AvailabilityAlertTracker::default(),
         pending_alert_join: None,
+        nav: HubNav::Servers,
+        news_cache_path: None,
+        news_feed: NewsFeed::builtin_fallback(),
+        selected_news: 0,
+        news_scroll_px: 0,
+        news_max_scroll_px: 0,
+        news_updates: None,
+        preflight: preflight::evaluate_preflight(None, None),
+        preflight_updates: None,
+        direct_recents_scroll: 0,
     };
     for (name, mode, n, ping) in [
         ("Harbor City", "Roleplay", 27, 38),
@@ -676,4 +686,67 @@ fn f05_refresh_processing_renders_visible_alert_and_dismiss_disarms_watch() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launcher_destinations_paint_cleanly_without_overflow_across_dpis() {
+    for dpi in [96, 120, 144, 192] {
+        let mut st = state(dpi);
+        let (w, h) = (st.s(HUB_CLIENT_W), st.s(HUB_CLIENT_H));
+        for nav in [
+            HubNav::Home,
+            HubNav::Servers,
+            HubNav::DirectConnect,
+            HubNav::Settings,
+        ] {
+            st.nav = nav;
+            offscreen(&format!("launcher-{nav:?}-{dpi}"), w, h, |dc| unsafe {
+                st.paint(dc, w, h);
+            });
+            for hit in &st.hits {
+                let r = hit.rect;
+                assert!(
+                    r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h,
+                    "control {:?} escaped client rect at {dpi} DPI on {nav:?}: {:?}",
+                    hit.id,
+                    (r.left, r.top, r.right, r.bottom, w, h)
+                );
+            }
+        }
+        // Verify sidebar nav clicks switch views cleanly and news cards select into reader pane.
+        st.handle_click(HubControlId::NavHome);
+        assert_eq!(st.nav, HubNav::Home);
+        st.handle_click(HubControlId::NewsCard(1));
+        assert_eq!(st.selected_news, 1);
+        assert_eq!(st.news_scroll_px, 0);
+        st.handle_click(HubControlId::NavDirectConnect);
+        assert_eq!(st.nav, HubNav::DirectConnect);
+        st.handle_click(HubControlId::NavSettings);
+        assert_eq!(st.nav, HubNav::Settings);
+        st.handle_click(HubControlId::NavServers);
+        assert_eq!(st.nav, HubNav::Servers);
+    }
+}
+
+#[test]
+fn tiny_client_rect_paints_without_panic_across_all_views() {
+    for dpi in [96, 192] {
+        let mut st = state(dpi);
+        for (w, h) in [(1, 1), (16, 16), (64, 48)] {
+            for nav in [
+                HubNav::Home,
+                HubNav::Servers,
+                HubNav::DirectConnect,
+                HubNav::Settings,
+            ] {
+                st.nav = nav;
+                unsafe {
+                    let dc = CreateCompatibleDC(null_mut());
+                    assert!(!dc.is_null());
+                    st.paint(dc, w, h);
+                    DeleteDC(dc);
+                }
+            }
+        }
+    }
 }
