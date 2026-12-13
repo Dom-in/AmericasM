@@ -16,6 +16,7 @@ pub mod host;
 pub mod kvp;
 pub mod mysql_compat;
 pub mod ownership;
+pub mod settings_tabs;
 pub mod value;
 
 use std::sync::{Arc, Mutex};
@@ -427,6 +428,16 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Queues a bounded client HUD help prompt (`<= MAX_HUD_TEXT_BYTES`).
     fn show_help_text(&self, _resource: &str, _text: &str) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Queues a client resource's change of its settings tabs (`AddSettingsTab`,
+    /// `RemoveSettingsTab`, `SetSettingsValue`) for the client to show.
+    fn settings_tab_op(
+        &self,
+        _resource: &str,
+        _op: settings_tabs::TabOp,
+    ) -> Result<(), ScriptError> {
         Ok(())
     }
 
