@@ -43,7 +43,7 @@ const MIN_USER_ADDR: usize = 0x1_0000;
 const MAX_USER_ADDR: usize = 0x0000_7fff_ffff_ffff;
 
 /// Default Leonida freeroam spawn coordinates (open sunlit Starlet Motel parking lot center).
-pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = [-5351.0, 3492.5, 66.8];
+pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = americasm_proto::BOOT_SPAWN_POS;
 
 /// Maximum bounded time spent waiting for world collision streaming before proceeding.
 pub const STREAM_WORLD_TIMEOUT: Duration = Duration::from_secs(5);
