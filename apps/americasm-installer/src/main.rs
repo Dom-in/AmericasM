@@ -5,6 +5,7 @@
 //! - Compiled with `#![cfg_attr(windows, windows_subsystem = "windows")]`.
 //! - Double-clicking `AmericasM-Setup.exe` (zero args) opens the native Win32 Flat Industrial
 //!   5-page Setup Wizard with ZERO console window.
+//! - Double-clicking an installed `AmericasM.exe` opens the Quick Play server browser.
 //! - Running `AmericasM-Setup.exe --launch [--target <dir>]` opens the sleek `420x180` silent
 //!   launcher splash, checks signed updates, and launches `larp.exe` with `LARP_MP=0`,
 //!   `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — ZERO console window.
@@ -46,7 +47,7 @@ struct Cli {
     launch: bool,
 
     /// Open Setup (install, update, repair or uninstall). `AmericasM-Setup.exe` does this without
-    /// arguments; `AmericasM.exe` without arguments plays.
+    /// arguments. The installed `AmericasM.exe` opens Quick Play by default.
     #[arg(long, default_value_t = false)]
     setup: bool,
 
@@ -242,6 +243,56 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
             || a.starts_with("--backup-player-id=")
             || a.starts_with("--restore-player-id=")
     })
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Eq, PartialEq)]
+enum DefaultWindow {
+    Setup,
+    Hub(Option<PathBuf>),
+}
+
+#[cfg(any(windows, test))]
+fn normalized_exe_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    trimmed.replace('/', "\\").to_ascii_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn is_appdata_launcher_exe(exe: &Path, layout: &AppDataLayout) -> bool {
+    let app_exe = layout.app_exe_path();
+    if normalized_exe_path(exe) == normalized_exe_path(&app_exe) {
+        return true;
+    }
+    match (std::fs::canonicalize(exe), std::fs::canonicalize(&app_exe)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn default_window(
+    setup: bool,
+    exe: Option<&Path>,
+    appdata: Option<&AppDataLayout>,
+    install_folder: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> DefaultWindow {
+    let Some(exe) = exe.filter(|p| !setup && program::is_program_exe_name(p)) else {
+        return DefaultWindow::Setup;
+    };
+    // AppData's version file can make the launcher directory look like a game.
+    // Let Quick Play resolve its saved target before considering any game folder.
+    if appdata.is_some_and(|layout| is_appdata_launcher_exe(exe, layout)) {
+        return DefaultWindow::Hub(None);
+    }
+    match install_folder(exe) {
+        Some(folder) => DefaultWindow::Hub(Some(folder)),
+        None => DefaultWindow::Setup,
+    }
 }
 
 fn main() -> Result<()> {
@@ -450,17 +501,17 @@ fn main() -> Result<()> {
         None => {
             #[cfg(windows)]
             {
-                // The program in the game folder plays when started without arguments (a
-                // double-click on AmericasM.exe). Setup opens with `--setup`, under any other name
-                // (the downloaded AmericasM-Setup.exe) and outside a game folder.
-                let exe = std::env::current_exe().ok();
-                if !cli.setup
-                    && exe.as_deref().is_some_and(program::is_program_exe_name)
-                    && let Some(own_folder) = exe.as_deref().and_then(program::own_install_folder)
-                {
-                    return gui::run_silent_launcher_splash(Some(own_folder), cli.pubkey);
+                match default_window(
+                    cli.setup,
+                    std::env::current_exe().ok().as_deref(),
+                    AppDataLayout::resolve().as_ref(),
+                    program::own_install_folder,
+                ) {
+                    DefaultWindow::Hub(target) => gui::run_quick_play_hub(target),
+                    DefaultWindow::Setup => {
+                        gui::run_setup_wizard(cli.target, cli.pubkey, cli.force)
+                    }
                 }
-                gui::run_setup_wizard(cli.target, cli.pubkey, cli.force)
             }
             #[cfg(not(windows))]
             {
@@ -905,8 +956,62 @@ fn prompt_required<R: BufRead, W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, is_explicit_cli_invocation};
+    use super::{
+        AppDataLayout, Cli, DefaultWindow, Path, PathBuf, default_window,
+        is_explicit_cli_invocation,
+    };
     use clap::Parser;
+
+    #[test]
+    fn default_window_reopens_hub_for_the_installed_game() {
+        let game = Path::new(r"C:\Game Folder");
+        for path in ["AmericasM.exe", "bin/AMERICASM.EXE"] {
+            let exe = game.join(path);
+            assert_eq!(
+                default_window(false, Some(&exe), None, |_| Some(game.to_owned())),
+                DefaultWindow::Hub(Some(game.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn default_window_uses_saved_hub_target_for_appdata() {
+        let layout = AppDataLayout::from_root(r"C:\Local\AmericasM");
+        for exe in [
+            layout.app_dir.join("americasm.exe"),
+            PathBuf::from(r"\\?\C:\Local\AmericasM\AmericasM.app\AmericasM.exe"),
+            PathBuf::from("C:/local/americasm/AmericasM.app/AMERICASM.EXE"),
+        ] {
+            for detected in [None, Some(layout.app_dir.clone())] {
+                assert_eq!(
+                    default_window(false, Some(&exe), Some(&layout), |_| detected),
+                    DefaultWindow::Hub(None),
+                    "exe={}",
+                    exe.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_window_keeps_setup_available() {
+        let game = Path::new(r"C:\Game Folder");
+        let exe = game.join("AmericasM.exe");
+        let setup = game.join("AmericasM-Setup.exe");
+        let installed = |_: &Path| Some(game.to_owned());
+        assert_eq!(
+            default_window(true, Some(&exe), None, installed),
+            DefaultWindow::Setup
+        );
+        assert_eq!(
+            default_window(false, Some(&setup), None, installed),
+            DefaultWindow::Setup
+        );
+        assert_eq!(
+            default_window(false, Some(&exe), None, |_| None),
+            DefaultWindow::Setup
+        );
+    }
 
     #[test]
     fn cli_console_attachment_classification() {
