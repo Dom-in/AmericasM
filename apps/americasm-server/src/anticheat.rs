@@ -218,9 +218,12 @@ pub const AIRBORNE_SINK_MPS: f32 = 8.0;
 /// Maximum sustained upward climb speed (m/s) for an on-foot player before fly/noclip is flagged.
 pub const MAX_ON_FOOT_CLIMB_SPEED_MPS: f32 = 8.0;
 
-/// Maximum sustained upward climb speed (m/s) for an untracked ambient passenger (allows steep
-/// mountain roads at ~40 m/s while blocking spoofed vertical flyhacks).
-pub const MAX_UNTRACKED_PASSENGER_CLIMB_MPS: f32 = 14.0;
+/// Horizontal-slope-bound climb limits for [`MovementMode::UntrackedPassenger`]: wheeled ambient
+/// taxis/buses cannot ascend vertically while stationary (`dx = dy = 0`), while steep mountain
+/// roads at normal speed stay below `horiz_mps * 0.45` clamped to `[2.5, 10.0]` m/s (`SEC-CRIT-02`).
+pub const UNTRACKED_PASSENGER_SLOPE_RATIO: f32 = 0.45;
+pub const MIN_UNTRACKED_PASSENGER_CLIMB_MPS: f32 = 2.5;
+pub const MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS: f32 = 10.0;
 
 /// Minimum continuous downward duration (s) and vertical drop (m) before an on-foot player is
 /// promoted to [`MovementMode::Parachute`] (blocks single-tick saw-tooth Z-oscillation bypasses).
@@ -651,7 +654,11 @@ impl AntiCheatEngine {
             MovementMode::OnFoot | MovementMode::Parachute | MovementMode::UntrackedPassenger
         ) {
             let max_climb_mps = if mode == MovementMode::UntrackedPassenger {
-                MAX_UNTRACKED_PASSENGER_CLIMB_MPS
+                let horiz_mps = ((dx * dx + dy * dy).sqrt() as f32) / dt_s;
+                (horiz_mps * UNTRACKED_PASSENGER_SLOPE_RATIO).clamp(
+                    MIN_UNTRACKED_PASSENGER_CLIMB_MPS,
+                    MAX_UNTRACKED_PASSENGER_CLIMB_CAP_MPS,
+                )
             } else {
                 MAX_ON_FOOT_CLIMB_SPEED_MPS
             };

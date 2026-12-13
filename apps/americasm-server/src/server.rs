@@ -12064,6 +12064,13 @@ impl Server {
                     self.apply_client_strike_action(client_id, "shop appearance flood", action);
                     return;
                 }
+                // Flush any pending Lua economy updates before judging/debiting styling funds so
+                // mid-tick cash transfers are reflected atomically (`SEC-HIGH-02`).
+                for (dirty_pid, acc) in self.economy_bridge.drain_dirty() {
+                    let cta = acc.cta_id.clone();
+                    self.economy.upsert_account_in_memory(acc);
+                    self.sync_player_economy_bag(dirty_pid, &cta, now);
+                }
                 let shops_enabled = self
                     .state_bags
                     .get(BagTarget::Global, "shops_enabled")
@@ -12090,41 +12097,7 @@ impl Server {
                         _ => None,
                     }
                 };
-                // Also re-verify live funds against authoritative economy if a positive price was
-                // recorded on the order so transferring cash away mid-window cannot obtain free
-                // styling (`SEC-HIGH-02`).
-                let can_cover_styling = authorized_price.is_some_and(|price| {
-                    if !shops_enabled || price <= 0 {
-                        return true;
-                    }
-                    let cash = self
-                        .economy
-                        .get_money(identity_id.as_str(), "cash")
-                        .unwrap_or(0);
-                    let bank = self
-                        .economy
-                        .get_money(identity_id.as_str(), "bank")
-                        .unwrap_or(0);
-                    if cash >= price || bank >= price {
-                        return true;
-                    }
-                    let bag_cash = match self
-                        .state_bags
-                        .get(BagTarget::Player(client_id), "economy:cash")
-                    {
-                        Some(BagValue::Int(v)) => *v,
-                        _ => 0,
-                    };
-                    let bag_bank = match self
-                        .state_bags
-                        .get(BagTarget::Player(client_id), "economy:bank")
-                    {
-                        Some(BagValue::Int(v)) => *v,
-                        _ => 0,
-                    };
-                    bag_cash >= price || bag_bank >= price
-                });
-                let has_paid_styling = authorized_price.is_some() && can_cover_styling;
+                let mut settled_payment: Option<(&'static str, i64, i64)> = None;
                 let res = if !has_state {
                     let existing = self.character_store.get(identity_id.as_str());
                     CharacterResult {
@@ -12133,7 +12106,48 @@ impl Server {
                         appearance: existing.map(|r| r.appearance.clone()),
                         reason: "player position not yet synchronized".to_owned(),
                     }
-                } else if !has_paid_styling {
+                } else if let Some(price) = authorized_price {
+                    // Atomically debit authoritative funds BEFORE persisting styling to
+                    // `character_store` / SQLite so disconnecting, skipping Lua confirmation, or
+                    // transferring cash away can NEVER yield free permanent styling (`SEC-HIGH-02`).
+                    let debit_res = if shops_enabled && price > 0 {
+                        match self.economy.remove_money(identity_id.as_str(), "cash", price) {
+                            Ok(rem) => Ok(Some(("cash", rem, price))),
+                            Err(_) => self
+                                .economy
+                                .remove_money(identity_id.as_str(), "bank", price)
+                                .map(|rem| Some(("bank", rem, price)))
+                                .map_err(|_| "insufficient funds for styling purchase"),
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                    match debit_res {
+                        Err(reason) => {
+                            let existing = self.character_store.get(identity_id.as_str());
+                            CharacterResult {
+                                accepted: false,
+                                locked: existing.is_some_and(|r| r.locked),
+                                appearance: existing.map(|r| r.appearance.clone()),
+                                reason: reason.to_owned(),
+                            }
+                        }
+                        Ok(debited) => {
+                            let apply_res = self.character_store.apply_shop_appearance(
+                                identity_id.as_str(),
+                                player_pos,
+                                &req,
+                            );
+                            if apply_res.accepted {
+                                settled_payment = debited;
+                            } else if let Some((acct, _, amt)) = debited {
+                                // Roll back the debit if appearance validation/zone check failed.
+                                let _ = self.economy.add_money(identity_id.as_str(), acct, amt);
+                            }
+                            apply_res
+                        }
+                    }
+                } else {
                     let existing = self.character_store.get(identity_id.as_str());
                     CharacterResult {
                         accepted: false,
@@ -12141,21 +12155,28 @@ impl Server {
                         appearance: existing.map(|r| r.appearance.clone()),
                         reason: "styling purchase not paid or authorized".to_owned(),
                     }
-                } else {
-                    self.character_store.apply_shop_appearance(
-                        identity_id.as_str(),
-                        player_pos,
-                        &req,
-                    )
                 };
                 if res.accepted && shops_enabled {
-                    // Single-use token: consume immediately so one purchase cannot be replayed.
-                    let _ = self.state_bags.apply_authoritative(
-                        BagTarget::Player(client_id),
-                        "shop:styling_paid",
-                        BagValue::Null,
-                        false,
-                    );
+                    if let Some((acct, rem, price)) = settled_payment {
+                        self.persist_economy(identity_id.as_str());
+                        self.sync_player_economy_bag(client_id, identity_id.as_str(), now);
+                        // Replace the single-use authorization token with a settled marker so:
+                        // (1) replaying ShopAppearance is rejected (does not match `<shop>:<kind>:`),
+                        // (2) americasm-shops::finishStylingOrder records receipt without double-debiting.
+                        let _ = self.state_bags.apply_authoritative(
+                            BagTarget::Player(client_id),
+                            "shop:styling_paid",
+                            BagValue::Str(format!("settled:{acct}:{rem}:{price}")),
+                            false,
+                        );
+                    } else {
+                        let _ = self.state_bags.apply_authoritative(
+                            BagTarget::Player(client_id),
+                            "shop:styling_paid",
+                            BagValue::Null,
+                            false,
+                        );
+                    }
                 }
                 let reply_pkt = self.clients.get_mut(&client_id).map(|c| {
                     c.reliable

@@ -327,14 +327,26 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
     end
     order.committed = true
     pendingStyling[pid] = nil
-    -- Always revoke the single-use server-only styling authorization token when the order ends.
-    SetStateBag("player:" .. tostring(pid), "shop:styling_paid", nil, false)
+    local bagKey = "player:" .. tostring(pid)
+    local paidToken = GetStateBag(bagKey, "shop:styling_paid")
+    -- Always revoke the single-use server-only styling authorization/settlement token.
+    SetStateBag(bagKey, "shop:styling_paid", nil, false)
     local failure = reason
     if applied then
         if resolvePlayerCta(pid) ~= order.ownerCtaId then
             return false
         end
-        local debited, remainingOrErr, paidFrom = debitAuthoritativeCash(pid, order.price)
+        local debited, remainingOrErr, paidFrom
+        -- If Rust `ShopAppearance` already debited funds atomically when persisting the new look,
+        -- record the receipt without double-charging (`SEC-HIGH-02`).
+        if type(paidToken) == "string" and string.sub(paidToken, 1, 8) == "settled:" then
+            local sAcct, sRem = string.match(paidToken, "^settled:([^:]+):([^:]+):")
+            debited = true
+            paidFrom = sAcct or "cash"
+            remainingOrErr = tonumber(sRem) or 0
+        else
+            debited, remainingOrErr, paidFrom = debitAuthoritativeCash(pid, order.price)
+        end
         if debited then
             recordPurchase({
                 playerId = pid,

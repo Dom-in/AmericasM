@@ -574,9 +574,13 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
         liveChecked = true
         liveState = GetSpawnedVehicleState(netId)
         if liveState ~= nil then
-            if liveState.routing_bucket ~= nil and type(GetPlayerRoutingBucket) == "function" then
+            local liveBucket = liveState.bucket
+            if liveBucket == nil then
+                liveBucket = liveState.routing_bucket
+            end
+            if liveBucket ~= nil and type(GetPlayerRoutingBucket) == "function" then
                 local okB, pBucket = pcall(GetPlayerRoutingBucket, pid)
-                if okB and isFiniteNumber(pBucket) and math.floor(pBucket) ~= math.floor(tonumber(liveState.routing_bucket) or 0) then
+                if okB and isFiniteNumber(pBucket) and math.floor(pBucket) ~= math.floor(tonumber(liveBucket) or 0) then
                     return false, "vehicle is in a different routing bucket"
                 end
             end

@@ -1170,6 +1170,38 @@ fn sec_crit_02_untracked_vehicle_claim_cannot_bypass_on_foot_speed_or_fly() {
         ft_passenger_fly > 0,
         "SEC-CRIT-02: untracked passenger climbing +30 m/s with spoofed vel[2]=0 must be caught (got 0)"
     );
+
+    // (c) Pure-vertical +12 m/s flyhack (dx=0, dy=0) spoofing seat_idx=2, veh_model!=0,
+    //     veh_net_id=NONE, veh_pos=pos MUST be caught by horizontal-slope-bound climb limit!
+    let vfly = sim.join("PureVerticalPassengerFly");
+    let vfly_pid = sim.id(vfly);
+    let mut vpos = [240.0f32, 340.0, 25.0];
+    for _ in 0..10 {
+        sim.send_pos(vfly, vpos);
+        sim.pump(Duration::from_millis(50));
+    }
+    for _ in 0..35 {
+        vpos[2] += 12.0 * 0.05; // +0.6 m per 50 ms = +12 m/s pure vertical (dx=dy=0)
+        sim.seq[vfly] = sim.seq[vfly].wrapping_add(1);
+        let st = PlayerState {
+            player_id: vfly_pid,
+            seq: sim.seq[vfly],
+            pos: vpos,
+            vel: [0.0, 0.0, 0.0],
+            seat_idx: 2,
+            veh_model: 0xC703_DB5F,
+            veh_net_id: NetEntityId::NONE,
+            veh_pos: vpos,
+            ..PlayerState::default()
+        };
+        let _ = sim.clients[vfly].send_local_state(&st);
+        sim.pump(Duration::from_millis(50));
+    }
+    let ft_pure_vertical = sim.force_teleports[vfly].len();
+    assert!(
+        ft_pure_vertical > 0,
+        "SEC-CRIT-02: pure-vertical +12 m/s UntrackedPassenger flyhack (dx=dy=0) must be caught (got 0)"
+    );
 }
 
 #[test]
@@ -1354,6 +1386,110 @@ fn sec_high_02_raw_shop_appearance_without_paid_order_is_rejected_when_shops_act
         !ack.accepted && ack.reason.contains("not paid"),
         "SEC-HIGH-02: raw ShopAppearance without paid order must be rejected as unpaid when americasm-shops is active, got {ack:?}"
     );
+
+    // Part 2: Funded player places a real styling order (`cta:shops:buy`), sends ShopAppearance,
+    // and IMMEDIATELY disconnects without Lua confirmation -> cash MUST be debited atomically
+    // when ShopAppearance persists (zero free styling via disconnect/skip-confirm)!
+    let paid_buyer = sim.join("DisconnectFreeStylingAttempt");
+    let paid_pid = sim.id(paid_buyer);
+    let paid_cta = sim.clients[paid_buyer]
+        .identity_id()
+        .expect("identity")
+        .as_str()
+        .to_owned();
+    let _ = sim.clients[paid_buyer].send_character_create(&americasm_proto::CharacterCreateRequest {
+        appearance: americasm_proto::CharacterAppearance {
+            first_name: "Paid".to_owned(),
+            last_name: "Styler".to_owned(),
+            ped_model: 0x682F_7549_0EDA_43FB,
+            ..americasm_proto::CharacterAppearance::default()
+        },
+    });
+    // Place player inside default `americasm-shops` clothing zone (`clothing_downtown` at
+    // `-5099.4, 3538.4, 72.1`) AND add matching server shop zone so both Lua & Rust accept.
+    sim.send_pos(paid_buyer, [75.5, -1392.9, 29.4]);
+    sim.pump(Duration::from_millis(120));
+    // Give player $500 cash via console `/givecash` and place authorized styling token via
+    // server-side authoritative bag (matching what `americasm-shops` writes on `cta:shops:buy`).
+    let give_cmd = americasm_server::ServerCommand::parse(&format!("givecash {} 500", paid_pid.raw()))
+        .unwrap()
+        .unwrap();
+    let _ = sim.server.execute_command(give_cmd);
+    sim.pump(Duration::from_millis(150));
+    let parse_cash_bag = |server: &Server, pid: PlayerId| -> i64 {
+        let Some(BagValue::Str(json)) = server
+            .state_bags()
+            .get(BagTarget::Player(pid), americasm_server::ECONOMY_BAG_KEY)
+        else {
+            panic!("expected economy:balance state bag");
+        };
+        let rest = json
+            .split("\"cash\":")
+            .nth(1)
+            .expect("cash field in economy:balance JSON");
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse::<i64>().expect("parse cash int")
+    };
+    let before_cash = parse_cash_bag(&sim.server, paid_pid);
+    assert!(before_cash >= 500, "expected >= 500 cash, got {before_cash}");
+
+    // Authorize a $150 styling order via the REAL Lua `cta:shops:buy` NetEvent (`outfit_street`),
+    // then send ShopAppearance and skip Lua confirmation / disconnect immediately!
+    let buy_payload = encode_script_args(&[
+        ScriptValue::Str("outfit_street".to_owned()),
+        ScriptValue::Int(1),
+    ])
+    .unwrap();
+    let _ = sim.clients[paid_buyer].send_net_event("cta:shops:buy", &buy_payload);
+    sim.pump(Duration::from_millis(200));
+    sim.world_events[paid_buyer].clear();
+    let mut paid_cloth = ShopAppearanceRequest::clothing("midtown_clothing_1");
+    paid_cloth.top_drawable = Some(42);
+    let _ = sim.clients[paid_buyer].send_shop_appearance(&paid_cloth);
+    sim.pump(Duration::from_millis(150));
+
+    let paid_ack = sim.world_events[paid_buyer]
+        .iter()
+        .find_map(|e| match e {
+            WorldSyncEvent::CharacterResult(a) => Some(a.clone()),
+            _ => None,
+        })
+        .expect("server must respond to authorized ShopAppearance");
+    assert!(
+        paid_ack.accepted,
+        "funded authorized ShopAppearance must succeed, got {paid_ack:?}"
+    );
+    // Cash MUST ALREADY be debited by $150 BEFORE any Lua confirmation or disconnect!
+    let after_cash = parse_cash_bag(&sim.server, paid_pid);
+    assert_eq!(
+        after_cash,
+        before_cash - 150,
+        "SEC-HIGH-02: ShopAppearance MUST debit $150 atomically on persist (no free styling on disconnect)"
+    );
+    // Replaying a 2nd ShopAppearance without a fresh order MUST be rejected!
+    sim.world_events[paid_buyer].clear();
+    let mut replay_cloth = ShopAppearanceRequest::clothing("midtown_clothing_1");
+    replay_cloth.top_drawable = Some(88);
+    let _ = sim.clients[paid_buyer].send_shop_appearance(&replay_cloth);
+    sim.pump(Duration::from_millis(150));
+    let replay_ack = sim.world_events[paid_buyer]
+        .iter()
+        .find_map(|e| match e {
+            WorldSyncEvent::CharacterResult(a) => Some(a.clone()),
+            _ => None,
+        })
+        .expect("server must respond to replayed ShopAppearance");
+    assert!(
+        !replay_ack.accepted,
+        "SEC-HIGH-02: replayed ShopAppearance after settled token must be rejected, got {replay_ack:?}"
+    );
+    // Disconnect immediately without sending Lua confirmation -> no refund, debit persisted!
+    sim.clients[paid_buyer].disconnect("quit");
+    sim.pump(Duration::from_millis(150));
+    let _ = paid_cta;
 }
 
 #[test]
