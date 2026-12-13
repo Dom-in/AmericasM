@@ -558,8 +558,14 @@ impl ServerDbHandle {
         resource: &str,
         steps: Vec<LuaTxStep>,
     ) -> Result<Vec<(u64, i64)>, String> {
+        const MAX_LUA_TX_STEPS: usize = 64;
         if steps.is_empty() {
             return Ok(Vec::new());
+        }
+        if steps.len() > MAX_LUA_TX_STEPS {
+            return Err(format!(
+                "transaction exceeds maximum statement limit ({MAX_LUA_TX_STEPS})"
+            ));
         }
         for (idx, step) in steps.iter().enumerate() {
             validate_resource_sql(resource, &step.sql, step.params.len(), step.query)

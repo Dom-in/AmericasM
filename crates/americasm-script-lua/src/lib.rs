@@ -3732,6 +3732,66 @@ impl LuaScriptRuntime {
                 )?;
             }
             {
+                // Atomic multi-statement SQLite transaction confined to this resource's own
+                // `res_<sanitized>__*` namespace: either every statement commits or none does.
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "DbTransaction",
+                    lua.create_function(move |lua, list: Table| {
+                        const MAX_TRANSACTION_STATEMENTS: usize = 64;
+                        wd.check_budget()?;
+                        {
+                            let br = bridge.lock_recover();
+                            br.check_capability(&res, ResourceCapability::Db)?;
+                        }
+                        {
+                            let mut r = regs.lock_recover();
+                            if r.db_calls_remaining == 0 {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
+                                )));
+                            }
+                            r.db_calls_remaining -= 1;
+                        }
+                        let mut steps = Vec::new();
+                        for entry in list.sequence_values::<Table>() {
+                            let entry = entry?;
+                            if steps.len() >= MAX_TRANSACTION_STATEMENTS {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "DbTransaction holds at most {MAX_TRANSACTION_STATEMENTS} statements"
+                                )));
+                            }
+                            let sql: String = entry.raw_get(1)?;
+                            let bound = lua_table_to_db_params(entry.raw_get::<Option<Table>>(2)?)?;
+                            validate_resource_sql(&res, &sql, bound.len(), false)
+                                .map_err(mlua::Error::RuntimeError)?;
+                            steps.push((sql, bound, false));
+                        }
+                        if steps.is_empty() {
+                            return lua.create_table();
+                        }
+                        let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "database bridge is not available on this server".to_owned(),
+                            )
+                        })?;
+                        let io_started = std::time::Instant::now();
+                        let outcome = db.execute_transaction(&res, steps);
+                        crate::sandbox::credit_native_io(io_started);
+                        let results = outcome.map_err(mlua::Error::RuntimeError)?;
+                        wd.check_budget()?;
+                        let out = lua.create_table()?;
+                        for (idx, (affected, _rowid)) in results.into_iter().enumerate() {
+                            out.raw_set(idx + 1, i64::try_from(affected).unwrap_or(i64::MAX))?;
+                        }
+                        Ok(out)
+                    })?,
+                )?;
+            }
+            {
                 // FiveM-style MySQL calls (oxmysql / mysql-async / ghmattimysql shapes, used by
                 // `@americasm-mysql/lib/MySQL.lua`): MySQL dialect in, shared `res_mysql__*`
                 // tables, the same validation, budget and capability as DbQuery / DbExecute.

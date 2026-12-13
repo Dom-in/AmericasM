@@ -25,7 +25,7 @@ use crate::opus::{
 };
 use crate::ring::SpscPcmRing;
 use crate::spatial::ListenerPose;
-use crate::wasapi::{AudioBackendMode, WasapiBackend, resample_mono_i16};
+use crate::wasapi::{AudioBackendMode, AudioStreamState, WasapiBackend, resample_mono_i16};
 
 /// Default capture ring buffer size (`8192` mono samples ~ 170 ms at 48 kHz).
 pub const DEFAULT_CAPTURE_RING_SAMPLES: usize = 8192;
@@ -88,7 +88,9 @@ impl Default for LiveAudioConfig {
 pub struct LiveAudioStatus {
     pub capture_live: bool,
     pub capture_requested: bool,
+    pub capture_state: AudioStreamState,
     pub playback_live: bool,
+    pub playback_state: AudioStreamState,
     pub headless: bool,
     pub tx_mode: VoiceTxMode,
     pub ptt_active: bool,
@@ -452,6 +454,8 @@ impl LiveAudioEngine {
                         .iter()
                         .map(|&s| f32::from(s) * (1.0 / 32768.0)),
                 );
+                self.energy_vad
+                    .set_energy_threshold(crate::tuning::open_mic_level());
                 let should_tx =
                     self.ptt_active || self.energy_vad.is_voice_active(&self.tx_f32_scratch);
                 if !should_tx {
@@ -724,7 +728,9 @@ impl LiveAudioEngine {
         LiveAudioStatus {
             capture_live: self.backend.is_capture_live(),
             capture_requested: self.backend.is_capture_desired(),
+            capture_state: self.backend.capture_state(),
             playback_live: self.backend.is_playback_live(),
+            playback_state: self.backend.playback_state(),
             headless: self.backend.is_headless(),
             tx_mode: self.tx_mode,
             ptt_active: self.ptt_active,
