@@ -359,15 +359,21 @@ pub const VEH_INTERP_RING_CAP: usize = 16;
 
 /// Explicit neutral relationship group assigned on remote ped spawn (`REL_NO_RELATIONSHIP`).
 const REL_GROUP_NO_RELATIONSHIP_HASH: u32 = 0x252f_f97d;
+/// Base offset of the `CPedConfigFlags` bitfield inside `comp40` (`ped_comp_config_flags`).
+const PED_CONFIG_FLAGS_BASE_OFF: usize = 0x10;
+/// Upper bound on `CPedConfigFlags` bit indices touched through `set_ped_config_flag_bit`.
+const PED_CONFIG_FLAGS_MAX_INDEX: u16 = 512;
 /// `CPedConfigFlags` flag 121 (`CanAttackFriendly`: `byte [comp40 + 0x1f] |= 0x02`).
-const PED_CONFIG_FLAGS_CAN_ATTACK_FRIENDLY_OFF: usize = 0x1f;
-const PED_CONFIG_FLAGS_CAN_ATTACK_FRIENDLY_BIT: u8 = 0x02;
+const PED_CONFIG_FLAG_CAN_ATTACK_FRIENDLY: u16 = 121;
 /// `CPedEventGroup` combat/damage reaction exempt bit (`[comp1a + 0xd60] |= 0x02`).
 const EVENT_GROUP_COMBAT_REACTION_EXEMPT_OFF: usize = 0xd60;
 const EVENT_GROUP_COMBAT_REACTION_EXEMPT_BIT: u8 = 0x02;
 /// `CPedIntelligence::m_TaskTreePed` offset (`[intel + 0x650]`) & `m_Tasks[6]` (`[tree + 0x20]`).
 const INTEL_TASK_TREE_PED_OFF: usize = 0x650;
 const TASK_TREE_TASKS_ARRAY_OFF: usize = 0x20;
+const TASK_TREE_SLOT_COUNT: usize = 6;
+/// Upper bound on deferring remote-driver recovery while a verified local entry transition runs.
+pub const CONTENDED_ENTRY_DEFER_MAX: Duration = Duration::from_millis(1500);
 const PED_HANDLE_TYPE_MASK: u32 = 0x003e_0000;
 const PED_HANDLE_TYPE_PED: u32 = 0x0006_0000;
 
@@ -8915,17 +8921,50 @@ fn is_plausible_user_ptr(addr: usize) -> bool {
     (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&addr)
 }
 
-/// Enables `CPedConfigFlags` flag 121 (`CanAttackFriendly`: `byte [comp40 + 0x1f] |= 0x02`)
-/// using the AOB-resolved `ped_comp_config_flags` getter so melee lock-on works on remote peds.
-unsafe fn enable_ped_can_attack_friendly(
+/// Bounded, non-proximity deferral state for remote-driver recovery while the local ped
+/// executes a verified engine vehicle-entry transition. Bare distance alone must never
+/// activate this guard; once `CONTENDED_ENTRY_DEFER_MAX` elapses, recovery resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContendedSeatDeferral {
+    started_at: Option<Instant>,
+}
+
+impl ContendedSeatDeferral {
+    /// Returns `true` only while `local_entry_active` is verified by engine state (never
+    /// bare proximity) and the deferral has stayed within [`CONTENDED_ENTRY_DEFER_MAX`].
+    pub fn should_defer(&mut self, local_entry_active: bool, now: Instant) -> bool {
+        if !local_entry_active {
+            self.started_at = None;
+            return false;
+        }
+        let started = *self.started_at.get_or_insert(now);
+        now.saturating_duration_since(started) < CONTENDED_ENTRY_DEFER_MAX
+    }
+
+    pub fn reset(&mut self) {
+        self.started_at = None;
+    }
+}
+
+/// Sets or clears a verified `CPedConfigFlags` bit in `comp40` (`[comp40 + 0x10 + idx/8]`)
+/// via the AOB-resolved `ped_comp_config_flags` getter.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `ped_handle` and verified `flag_index`.
+pub unsafe fn set_ped_config_flag_bit(
     base: usize,
     ext: &ResolvedExtendedSync,
     ped_handle: u32,
+    flag_index: u16,
+    enable: bool,
 ) -> bool {
     let Some(getter_rva) = ext.ped_comp_config_flags else {
         return false;
     };
-    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+    if flag_index >= PED_CONFIG_FLAGS_MAX_INDEX
+        || !is_plausible_user_ptr(base)
+        || !is_valid_ped_handle(ped_handle)
+    {
         return false;
     }
     type GetFlagsFn = unsafe extern "C" fn(u32) -> *mut u8;
@@ -8934,11 +8973,37 @@ unsafe fn enable_ped_can_attack_friendly(
     if !is_plausible_user_ptr(comp40) {
         return false;
     }
-    let addr = comp40 + PED_CONFIG_FLAGS_CAN_ATTACK_FRIENDLY_OFF;
+    let byte_off = PED_CONFIG_FLAGS_BASE_OFF + usize::from(flag_index / 8);
+    let bit_mask = 1u8 << (flag_index % 8);
+    let addr = comp40 + byte_off;
     let Some(cur) = read_u8_safe(addr) else {
         return false;
     };
-    write_u8_safe(addr, cur | PED_CONFIG_FLAGS_CAN_ATTACK_FRIENDLY_BIT)
+    let next = if enable {
+        cur | bit_mask
+    } else {
+        cur & !bit_mask
+    };
+    write_u8_safe(addr, next)
+}
+
+/// Enables `CPedConfigFlags` flag 121 (`CanAttackFriendly`: `byte [comp40 + 0x1f] |= 0x02`)
+/// using the AOB-resolved `ped_comp_config_flags` getter so melee lock-on works on remote peds.
+unsafe fn enable_ped_can_attack_friendly(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> bool {
+    // SAFETY: caller upholds main-thread and live-handle invariants for verified flag 121.
+    unsafe {
+        set_ped_config_flag_bit(
+            base,
+            ext,
+            ped_handle,
+            PED_CONFIG_FLAG_CAN_ATTACK_FRIENDLY,
+            true,
+        )
+    }
 }
 
 /// Suppresses ambient AI wandering/fleeing on a remote ped while exempting melee/damage hit
@@ -8998,6 +9063,50 @@ unsafe fn configure_remote_ped_combat_ai(
         }
     }
     true
+}
+
+/// Reads the vtable RVAs (relative to `base`) of all 6 `CTaskTreePed::m_Tasks[0..6]` priority
+/// slots for `ped_handle`. Returns `None` if `ped_comp_intelligence` / `vtable_task_tree_ped`
+/// are unresolved or the task tree fails vtable verification.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `ped_handle`.
+pub unsafe fn read_ped_task_tree_vtables(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<[Option<usize>; TASK_TREE_SLOT_COUNT]> {
+    let (Some(intel_rva), Some(tree_vt_rva)) =
+        (ext.ped_comp_intelligence, ext.vtable_task_tree_ped)
+    else {
+        return None;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return None;
+    }
+    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+    let get_intel: GetCompFn = unsafe { std::mem::transmute(base + intel_rva) };
+    let intel = unsafe { get_intel(ped_handle) } as usize;
+    if !is_plausible_user_ptr(intel) {
+        return None;
+    }
+    let tree = read_usize_safe(intel + INTEL_TASK_TREE_PED_OFF)?;
+    if !is_plausible_user_ptr(tree)
+        || !read_usize_safe(tree).is_some_and(|vt| vt.wrapping_sub(base) == tree_vt_rva)
+    {
+        return None;
+    }
+    let mut out = [None; TASK_TREE_SLOT_COUNT];
+    for (slot, dest) in out.iter_mut().enumerate() {
+        let task = read_usize_safe(tree + TASK_TREE_TASKS_ARRAY_OFF + slot * 8).unwrap_or(0);
+        if is_plausible_user_ptr(task)
+            && let Some(vt) = read_usize_safe(task)
+            && is_plausible_user_ptr(vt)
+        {
+            *dest = Some(vt.wrapping_sub(base));
+        }
+    }
+    Some(out)
 }
 
 /// Returns `true` when `ped_handle` has an active Priority 0 (`PhysicalResponse` / ragdoll) or
@@ -15542,6 +15651,94 @@ mod layout_tests {
         }
         SEATS.store(std::ptr::null_mut(), Ordering::Relaxed);
         assert!(unsafe { read_vehicle_seat_occupants(base, &cv, veh) }.is_none());
+    }
+
+    #[test]
+    fn ped_config_flag_bit_sets_and_clears_verified_flag_121_and_rejects_invalid_inputs() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        static COMP40: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        unsafe extern "C" fn get_flags(_: u32) -> *mut u8 {
+            COMP40.load(Ordering::Relaxed)
+        }
+        let base = get_flags as *const () as usize;
+        let ext = ResolvedExtendedSync {
+            ped_comp_config_flags: Some(0),
+            ..Default::default()
+        };
+        let mut buf = [0u8; 0x80];
+        COMP40.store(buf.as_mut_ptr(), Ordering::Relaxed);
+        let valid_ped = PED_HANDLE_TYPE_PED | 0x42;
+        let veh_handle = 0x0044_0012;
+
+        // Flag 121 must map to exact byte 0x1f bit 0x02 (matching historical constant).
+        assert!(unsafe { enable_ped_can_attack_friendly(base, &ext, valid_ped) });
+        assert_eq!(buf[0x1f], 0x02);
+        // Clearing flag 121 leaves adjacent bits untouched.
+        buf[0x1f] |= 0x05;
+        assert!(unsafe { set_ped_config_flag_bit(base, &ext, valid_ped, 121, false) });
+        assert_eq!(buf[0x1f], 0x05);
+        // Reject non-ped handles, out-of-range indices, and null component pointers.
+        assert!(!unsafe { set_ped_config_flag_bit(base, &ext, veh_handle, 121, true) });
+        assert!(!unsafe {
+            set_ped_config_flag_bit(base, &ext, valid_ped, PED_CONFIG_FLAGS_MAX_INDEX, true)
+        });
+        COMP40.store(std::ptr::null_mut(), Ordering::Relaxed);
+        assert!(!unsafe { set_ped_config_flag_bit(base, &ext, valid_ped, 121, true) });
+    }
+
+    #[test]
+    fn ped_task_tree_vtables_reads_all_six_priority_slots_and_rejects_bad_vtable() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        static INTEL: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        unsafe extern "C" fn get_intel(_: u32) -> *mut u8 {
+            INTEL.load(Ordering::Relaxed)
+        }
+        let base = get_intel as *const () as usize;
+        let fake_tree_vt: usize = base.wrapping_add(0x1234);
+        let fake_task1_vt: usize = base.wrapping_add(0x5500);
+        let fake_task3_vt: usize = base.wrapping_add(0x7700);
+        let mut task1 = [0usize; 2];
+        task1[0] = fake_task1_vt;
+        let mut task3 = [0usize; 2];
+        task3[0] = fake_task3_vt;
+        let mut tree = [0usize; 16];
+        tree[0] = fake_tree_vt;
+        tree[TASK_TREE_TASKS_ARRAY_OFF / 8 + 1] = task1.as_ptr() as usize;
+        tree[TASK_TREE_TASKS_ARRAY_OFF / 8 + 3] = task3.as_ptr() as usize;
+        let mut intel = vec![0u8; INTEL_TASK_TREE_PED_OFF + 8];
+        intel[INTEL_TASK_TREE_PED_OFF..INTEL_TASK_TREE_PED_OFF + 8]
+            .copy_from_slice(&(tree.as_ptr() as usize).to_ne_bytes());
+        INTEL.store(intel.as_mut_ptr(), Ordering::Relaxed);
+        let ext = ResolvedExtendedSync {
+            ped_comp_intelligence: Some(0),
+            vtable_task_tree_ped: Some(0x1234),
+            ..Default::default()
+        };
+        let valid_ped = PED_HANDLE_TYPE_PED | 0x07;
+        let slots = unsafe { read_ped_task_tree_vtables(base, &ext, valid_ped) }.unwrap();
+        assert_eq!(slots, [None, Some(0x5500), None, Some(0x7700), None, None]);
+
+        // Corrupted task-tree vtable must fail closed.
+        unsafe { std::ptr::write_volatile(&mut tree[0], base.wrapping_add(0x9999)) };
+        assert!(unsafe { read_ped_task_tree_vtables(base, &ext, valid_ped) }.is_none());
+        INTEL.store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn contended_seat_deferral_requires_verified_local_entry_and_caps_duration() {
+        let t0 = Instant::now();
+        let mut guard = ContendedSeatDeferral::default();
+        // Bare proximity without verified engine entry state must never defer.
+        assert!(!guard.should_defer(false, t0));
+        // Verified engine entry defers only up to CONTENDED_ENTRY_DEFER_MAX.
+        assert!(guard.should_defer(true, t0));
+        assert!(guard.should_defer(true, t0 + Duration::from_millis(1499)));
+        assert!(!guard.should_defer(true, t0 + CONTENDED_ENTRY_DEFER_MAX));
+        // Clearing entry state resets the window cleanly for a later entry.
+        assert!(!guard.should_defer(false, t0 + Duration::from_secs(2)));
+        assert!(guard.should_defer(true, t0 + Duration::from_secs(3)));
+        guard.reset();
+        assert!(guard.should_defer(true, t0 + Duration::from_secs(10)));
     }
 
     #[test]
