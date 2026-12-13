@@ -11,6 +11,24 @@
   ];
   let tipIndex = 0;
   let closed = false;
+  let elapsedTimer = null;
+  const MAX_ELAPSED_SECS = 300;
+
+  function stopElapsedTimer() {
+    if (elapsedTimer !== null) {
+      window.clearInterval(elapsedTimer);
+      elapsedTimer = null;
+    }
+  }
+
+  function shutdownScreen() {
+    closed = true;
+    stopElapsedTimer();
+    const root = byId("ls-root");
+    if (root) {
+      root.classList.add("hidden");
+    }
+  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -27,7 +45,7 @@
     }
     const root = byId("ls-root");
     if (cfg.enabled === false) {
-      root.classList.add("hidden");
+      shutdownScreen();
       return;
     }
     root.classList.remove("hidden");
@@ -138,22 +156,39 @@
     } else if (data.type === "loading:progress") {
       applyProgress(data);
     } else if (data.type === "loading:shutdown") {
-      closed = true;
-      byId("ls-root").classList.add("hidden");
-      window.clearInterval(elapsedTimer);
+      shutdownScreen();
     }
   });
 
-  const elapsedTimer = window.setInterval(function () {
+  window.addEventListener("pagehide", stopElapsedTimer);
+  window.addEventListener("beforeunload", stopElapsedTimer);
+  window.addEventListener("unload", stopElapsedTimer);
+
+  elapsedTimer = window.setInterval(function () {
+    const root = byId("ls-root");
+    if (closed || !root || root.classList.contains("hidden")) {
+      stopElapsedTimer();
+      return;
+    }
     const secs = Math.floor((Date.now() - startedAt) / 1000);
+    if (secs >= MAX_ELAPSED_SECS) {
+      stopElapsedTimer();
+      return;
+    }
     const mm = String(Math.floor(secs / 60)).padStart(2, "0");
     const ss = String(secs % 60).padStart(2, "0");
-    byId("ls-elapsed").textContent = "Elapsed " + mm + ":" + ss;
+    const elapsedEl = byId("ls-elapsed");
+    if (elapsedEl) {
+      elapsedEl.textContent = "Elapsed " + mm + ":" + ss;
+    }
     if (tips.length > 0) {
       const nextIdx = Math.floor(secs / 4) % tips.length;
       if (nextIdx !== tipIndex) {
         tipIndex = nextIdx;
-        byId("ls-tip-text").textContent = tips[tipIndex];
+        const tipEl = byId("ls-tip-text");
+        if (tipEl) {
+          tipEl.textContent = tips[tipIndex];
+        }
       }
     }
   }, 1000);

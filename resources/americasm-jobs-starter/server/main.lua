@@ -502,7 +502,7 @@ end)
 RegisterNetEvent("cta:jobs:requestVehicle", function()
     local pid = parsePlayerId(source)
     if pid ~= nil then
-        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("jobs:veh", pid, 3, 0.5) then
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("jobs:vehicle", pid, 3, 0.5) then
             return
         end
         requestJobVehicle(pid)

@@ -1050,14 +1050,27 @@ local function attachZoneMethods(zone)
     end
 end
 
+local ZONE_IDLE_POLL_MS = 50
+local zonePollAccumMs = ZONE_IDLE_POLL_MS
+
 local function ensureZoneTick()
     if zoneTickInstalled or type(OnTick) ~= "function" or type(TriggerServerCallback) ~= "function" then
         return
     end
     zoneTickInstalled = true
-    OnTick(function()
+    OnTick(function(dtMs)
         if activeZoneCount == 0 or type(GetPlayerCoords) ~= "function" then
             return
+        end
+        if next(insideZones) == nil then
+            local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or ZONE_IDLE_POLL_MS
+            zonePollAccumMs = zonePollAccumMs + stepMs
+            if zonePollAccumMs < ZONE_IDLE_POLL_MS then
+                return
+            end
+            zonePollAccumMs = 0
+        else
+            zonePollAccumMs = ZONE_IDLE_POLL_MS
         end
         local px, py, pz = GetPlayerCoords()
         if px == nil then
@@ -1447,19 +1460,56 @@ function lib.target.step(px, py, pz)
     return zone, dist, opts
 end
 
+local TARGET_IDLE_POLL_MS = 50
+local TARGET_ACTIVE_MARGIN = 4.0
+local targetPollAccumMs = TARGET_IDLE_POLL_MS
+local targetNearAny = false
+
+local function hasNearbyTarget(px, py, pz)
+    for _, zone in pairs(targetZones) do
+        local dist = lib.math.dist3d(px, py, pz, zone.x, zone.y, zone.z)
+        if dist <= (zone.distance + TARGET_ACTIVE_MARGIN) then
+            return true
+        end
+    end
+    return false
+end
+
 local function ensureTargetTick()
     if targetTickInstalled or not isClientSide or type(OnTick) ~= "function" then
         return
     end
     targetTickInstalled = true
-    OnTick(function()
+    OnTick(function(dtMs)
         if next(targetZones) == nil then
+            targetNearAny = false
             if targetEyeOpen then
                 closeTargetUi()
             end
             return
         end
-        lib.target.step()
+        local keyPressed = type(IsControlJustPressed) == "function"
+            and (IsControlJustPressed("E") or IsControlJustPressed("Alt"))
+        if not targetEyeOpen and not targetNearAny and not keyPressed then
+            local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or TARGET_IDLE_POLL_MS
+            targetPollAccumMs = targetPollAccumMs + stepMs
+            if targetPollAccumMs < TARGET_IDLE_POLL_MS then
+                return
+            end
+            targetPollAccumMs = 0
+        else
+            targetPollAccumMs = TARGET_IDLE_POLL_MS
+        end
+        if type(GetPlayerCoords) ~= "function" then
+            return
+        end
+        local px, py, pz = GetPlayerCoords()
+        if type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
+            targetNearAny = false
+            return
+        end
+        local zone = lib.target.step(px, py, pz)
+        targetNearAny = (zone ~= nil) or hasNearbyTarget(px, py, pz)
     end)
 end
 

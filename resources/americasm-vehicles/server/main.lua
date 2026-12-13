@@ -177,9 +177,37 @@ local function pruneRemovedVehicles()
     end
 end
 
+local PRUNE_FALLBACK_MS = 1000
+local pruneAccumMs = 0
+local lastPruneRevision
+
 OnTick(function(dt)
-    pruneRemovedVehicles()
-    publishSeats()
+    local hasVehicles = next(vehiclesById) ~= nil
+    local hasCommitted = next(committed) ~= nil
+    if hasVehicles or hasCommitted then
+        local revision = GetVehicleSeatRevision()
+        local revChanged = (revision ~= lastPruneRevision)
+        if hasVehicles then
+            if revChanged or next(requests) ~= nil then
+                pruneAccumMs = 0
+                lastPruneRevision = revision
+                pruneRemovedVehicles()
+            else
+                local stepMs = (type(dt) == "number" and dt == dt and dt > 0) and dt or 0
+                pruneAccumMs = pruneAccumMs + stepMs
+                if pruneAccumMs >= PRUNE_FALLBACK_MS then
+                    pruneAccumMs = 0
+                    pruneRemovedVehicles()
+                end
+            end
+        else
+            pruneAccumMs = 0
+            lastPruneRevision = revision
+        end
+        publishSeats()
+    else
+        pruneAccumMs = 0
+    end
     for pid, pending in pairs(requests) do
         local veh = vehiclesById[pending.netId]
         local reason, seats = canRequest(pid, veh)

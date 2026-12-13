@@ -3,18 +3,26 @@
 GlobalState.gamemode = FreeroamConfig.mode
 GlobalState.motd = FreeroamConfig.welcomeMessage
 
-RegisterNetEvent("freeroam:requestWelcome", function(playerName)
-    local pid = tonumber(source)
-    if type(pid) ~= "number" or pid ~= pid or math.floor(pid) ~= pid or pid < 1 or pid > 65535 then
+RegisterNetEvent("freeroam:requestWelcome", function(_playerName)
+    local src = tonumber(source)
+    if type(src) ~= "number" or src ~= src or math.floor(src) ~= src or src < 1 or src > 65535 then
         return
     end
-    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("freeroam:welcome", pid, 3, 0.5) then
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("freeroam:welcome", src, 2, 0.2) then
         return
     end
-    local safeName = string.gsub(tostring(playerName or "Player"), "[%c]", " ")
-    safeName = string.sub(safeName, 1, 64)
-    local msg = FreeroamConfig.welcomeMessage .. " (" .. safeName .. ")"
-    TriggerClientEvent("freeroam:welcome", pid, msg)
+    local resolvedName = nil
+    if type(GetPlayerName) == "function" then
+        local ok, name = pcall(GetPlayerName, src)
+        if ok and type(name) == "string" and name ~= "" then
+            resolvedName = string.sub(string.gsub(name, "[%c]", " "), 1, 48)
+        end
+    end
+    if resolvedName == nil then
+        resolvedName = "Player #" .. tostring(src)
+    end
+    local msg = FreeroamConfig.welcomeMessage .. " (" .. resolvedName .. ")"
+    TriggerClientEvent("freeroam:welcome", src, msg)
 end)
 
 exports("getWelcomeMessage", function()

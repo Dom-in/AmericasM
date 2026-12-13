@@ -426,20 +426,27 @@ AddEventHandler("playerDied", function(playerId, a, b, c, d, e)
     end
 end)
 
+local lastBleedoutCheckUnix = 0
+
 OnTick(function(_dtMs)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
         dispatchDistress()
         return
     end
-    local now = os.time()
-    local expired = {}
-    for pid, entry in pairs(downedPlayers) do
-        if entry.bleedoutAt and now >= entry.bleedoutAt then
-            expired[#expired + 1] = pid
+    if next(downedPlayers) ~= nil then
+        local now = os.time()
+        if now ~= lastBleedoutCheckUnix then
+            lastBleedoutCheckUnix = now
+            local expired = {}
+            for pid, entry in pairs(downedPlayers) do
+                if entry.bleedoutAt and now >= entry.bleedoutAt then
+                    expired[#expired + 1] = pid
+                end
+            end
+            for i = 1, #expired do
+                respawnPlayerAtHospital(expired[i], true)
+            end
         end
-    end
-    for i = 1, #expired do
-        respawnPlayerAtHospital(expired[i], true)
     end
     dispatchDistress()
 end)

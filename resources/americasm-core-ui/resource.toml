@@ -16,6 +16,7 @@ client = ["client/nui_bridge.lua", "client/palette.lua", "client/notifications.l
 page = "ui/index.html"
 layer = "modal"
 cursor_allowed = true
+privacy = "sensitive"
 files = [
     "ui/index.html",
     "ui/style.css",

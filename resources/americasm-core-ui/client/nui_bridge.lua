@@ -79,9 +79,7 @@ if type(RegisterCommand) == "function" then
     end, false)
 end
 
-if type(RegisterKeyMapping) == "function" then
-    RegisterKeyMapping("+cta_chat", "Open Multiplayer Chat", "keyboard", "T")
-end
+-- Core `keybinds.rs` owns the default "T" chat keybind; avoid a dead duplicate `+cta_chat` registration.
 
 if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("ui:close", function(_data, cb)
