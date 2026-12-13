@@ -16,6 +16,7 @@ mod blip_lua;
 pub mod controls;
 mod controls_lua;
 pub mod convert;
+mod draw_lua;
 pub mod sandbox;
 mod settings_tab_lua;
 mod world_env_lua;
@@ -1248,6 +1249,8 @@ pub struct LuaScriptRuntime {
     typed_events: TypedEventRegistry,
     /// FiveM-style control state behind client `IsControlPressed` and friends.
     controls: controls_lua::SharedControls,
+    /// Client scripts' per-frame drawing (`DrawText`, `DrawRect`, ...), see [`draw_lua`].
+    draw: Arc<Mutex<draw_lua::DrawShared>>,
 }
 
 impl LuaScriptRuntime {
@@ -1264,6 +1267,7 @@ impl LuaScriptRuntime {
             event_target: None,
             typed_events: TypedEventRegistry::new(),
             controls: Default::default(),
+            draw: Arc::default(),
         }
     }
 
@@ -4107,6 +4111,11 @@ impl LuaScriptRuntime {
         }
         // Map blips: `AddBlipForCoord`, `RemoveBlip` and the FiveM blip setters (`blip_lua`).
         blip_lua::install(lua, &globals, &res_arc, &self.bridge)?;
+        // Per-frame drawing natives (client only, see `draw_lua`). After the blips: its text
+        // components also feed a blip name command that is open.
+        if self.side == ScriptSide::Client {
+            draw_lua::install(&globals, lua, &res_arc, &self.draw)?;
+        }
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();

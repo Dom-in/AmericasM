@@ -58,6 +58,7 @@ pub mod runtime;
 pub mod screen_effects;
 pub mod script_blips;
 pub mod script_controls;
+pub mod script_draw;
 pub mod script_keybinds;
 pub mod settings_mirror;
 pub mod settings_mouse;

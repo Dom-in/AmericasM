@@ -114,6 +114,30 @@ fn valid_coords(pos: [f32; 3]) -> bool {
         .all(|v| v.is_finite() && v.abs() <= MAX_ACTION_COORD_ABS)
 }
 
+/// Adds a text component to the open blip name command (`BeginTextCommandSetBlipName`).
+/// `false` when no blip name command is open, so the component belongs to another command.
+pub(crate) fn push_name_part(lua: &Lua, text: &Value) -> mlua::Result<bool> {
+    let Ok(Value::Table(cmd)) = lua.named_registry_value::<Value>(TEXT_COMMAND_KEY) else {
+        return Ok(false);
+    };
+    let text = match text {
+        Value::String(s) => cap_text_piece(&s.to_string_lossy()),
+        Value::Integer(i) => i.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return Ok(true),
+    };
+    let parts: Table = cmd.get("parts")?;
+    if parts.raw_len() < MAX_TEXT_PARTS {
+        parts.raw_push(text)?;
+    }
+    Ok(true)
+}
+
+/// Closes an open blip name command without naming a blip: another text command began.
+pub(crate) fn close_name_command(lua: &Lua) -> mlua::Result<()> {
+    lua.set_named_registry_value(TEXT_COMMAND_KEY, Value::Nil)
+}
+
 /// Caps one text-command piece so a script cannot park unbounded strings in the Lua registry.
 fn cap_text_piece(s: &str) -> String {
     let limit = BLIP_NAME_MAX_BYTES * 2;
@@ -517,20 +541,7 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         globals.set(
             name,
             lua.create_function(|lua, text: Value| {
-                let text = match text {
-                    Value::String(s) => cap_text_piece(&s.to_string_lossy()),
-                    Value::Integer(i) => i.to_string(),
-                    Value::Number(n) => n.to_string(),
-                    _ => return Ok(()),
-                };
-                let Ok(Value::Table(cmd)) = lua.named_registry_value::<Value>(TEXT_COMMAND_KEY)
-                else {
-                    return Ok(());
-                };
-                let parts: Table = cmd.get("parts")?;
-                if parts.raw_len() < MAX_TEXT_PARTS {
-                    parts.raw_push(text)?;
-                }
+                push_name_part(lua, &text)?;
                 Ok(())
             })?,
         )?;

@@ -720,6 +720,279 @@ Runs one MySQL-dialect statement (as FiveM resources write them) on the server d
 local rows, columns = MySqlExecute('SELECT money FROM users WHERE identifier = @id', { ['@id'] = id })
 ```
 
+## Drawing
+
+### `SetTextFont(font: integer) -> nil` (`client`)
+
+Font of the next drawn text. Font ids map to the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script -> Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit extra bold, others -> Segoe UI. Text state applies to the next `EndTextCommandDisplayText` and then goes back to the defaults (font 0, scale 0.35, white, left, no outline or shadow).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `font` | `integer` | Font id. |
+
+```lua
+SetTextFont(4)
+```
+
+### `SetTextScale(scale: number, size: number) -> nil` (`client`)
+
+Size of the next drawn text. `size` is used (as in GTA); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `scale` | `number` | Used only when `size` is 0. |
+| `size` | `number` | Text scale. |
+
+```lua
+SetTextScale(0.0, 0.35)
+```
+
+### `SetTextColour(r: integer, g: integer, b: integer, a: integer) -> nil` (`client`)
+
+Colour of the next drawn text (also `SetTextColor`). `~s~` in the text goes back to this colour.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `r` | `integer` | Red 0-255. |
+| `g` | `integer` | Green 0-255. |
+| `b` | `integer` | Blue 0-255. |
+| `a` | `integer` | Alpha 0-255. |
+
+```lua
+SetTextColour(255, 255, 255, 215)
+```
+
+### `SetTextCentre(centre: boolean) -> nil` (`client`)
+
+Centres the next drawn text on its `x`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `centre` | `boolean` | `true` (or 1) to centre. |
+
+```lua
+SetTextCentre(true)
+```
+
+### `SetTextRightJustify(right: boolean) -> nil` (`client`)
+
+Ends the next drawn text at the wrap end (`SetTextWrap`, default the screen's right edge) instead of starting it at `x`. `SetTextJustification(0 centre | 1 left | 2 right)` sets the same.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `right` | `boolean` | `true` (or 1) to right-justify. |
+
+```lua
+SetTextRightJustify(true)
+SetTextWrap(0.0, 0.95)
+```
+
+### `SetTextWrap(startX: number, endX: number) -> nil` (`client`)
+
+Horizontal room of the next drawn text (normalized): longer lines break between words; right-justified text ends at `endX`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `startX` | `number` | Left edge, 0..1. |
+| `endX` | `number` | Right edge, 0..1. |
+
+```lua
+SetTextWrap(0.0, 0.5)
+```
+
+### `SetTextOutline() -> nil` (`client`)
+
+Draws the next text with a 1 px black outline. `SetTextEdge(p0, r, g, b, a)` does the same (its colour is not used).
+
+```lua
+SetTextOutline()
+```
+
+### `SetTextDropShadow() -> nil` (`client`)
+
+Draws the next text with a black drop shadow. `SetTextDropshadow(distance, r, g, b, a)` does the same (distance 0 turns it off; colour not used). `SetTextProportional` and `SetTextLeading` are accepted and do nothing.
+
+```lua
+SetTextDropShadow()
+```
+
+### `BeginTextCommandDisplayText(entry: string) -> nil` (`client`)
+
+Starts a text command (legacy `SetTextEntry`). `STRING` and `CELL_EMAIL_BCON` show their components one after another; a name registered with `AddTextEntry` uses that text, with each `~a~` / `~1~` / `~f~` taking the next component.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `entry` | `string` | Text entry name, usually `"STRING"`. |
+
+```lua
+BeginTextCommandDisplayText('STRING')
+```
+
+### `AddTextComponentString(text: string) -> nil` (`client`)
+
+Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text; may hold colour codes. |
+
+```lua
+AddTextComponentString('~g~$~s~' .. cash)
+```
+
+### `AddTextComponentInteger(value: integer) -> nil` (`client`)
+
+Adds a whole number to the current text command.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `value` | `integer` | The number. |
+
+```lua
+AddTextComponentInteger(GetPlayerServerId(PlayerId()))
+```
+
+### `AddTextComponentFloat(value: number, decimals: integer) -> nil` (`client`)
+
+Adds a number with `decimals` decimal places (0-9) to the current text command.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `value` | `number` | The number. |
+| `decimals` | `integer` | Decimal places. |
+
+```lua
+AddTextComponentFloat(speed, 1)
+```
+
+### `EndTextCommandDisplayText(x: number, y: number) -> nil` (`client`)
+
+Draws the text command's text for this frame (legacy `DrawText(x, y)`), top edge at `y`, with the current text state, then resets the text state. Call it every frame (every tick of a `Wait(0)` loop) while it should show; a frame keeps showing until the next script tick replaces it. Colour codes `~r~ ~g~ ~b~ ~y~ ~p~ ~o~ ~c~ ~m~ ~u~ ~w~ ~s~` and `~n~` (new line) work; other `~codes~` are left out. At most 2000 drawn items per resource per frame.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | 0..1 from the left edge. |
+| `y` | `number` | 0..1 from the top edge. |
+
+```lua
+SetTextFont(4)
+SetTextScale(0.0, 0.4)
+SetTextOutline()
+BeginTextCommandDisplayText('STRING')
+AddTextComponentString('~y~Hello~s~ world')
+EndTextCommandDisplayText(0.02, 0.02)
+```
+
+### `BeginTextCommandGetWidth(entry: string) -> nil` (`client`)
+
+Starts a text command to measure (legacy `SetTextEntryForWidth`); add components, then `EndTextCommandGetWidth`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `entry` | `string` | Text entry name, usually `"STRING"`. |
+
+```lua
+BeginTextCommandGetWidth('STRING')
+```
+
+### `EndTextCommandGetWidth(font: boolean) -> number` (`client`)
+
+Approximate width of the text command's text in screen widths, for the current font scale (an average character width; the overlay's fonts are not the game's, so leave some margin). `GetTextScaleHeight(size, font)` gives the approximate line height in screen heights.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `font` | `boolean` | Ignored. |
+
+```lua
+local w = EndTextCommandGetWidth(true)
+```
+
+### `DrawRect(x: number, y: number, width: number, height: number, r: integer, g: integer, b: integer, a: integer) -> nil` (`client`)
+
+Draws a filled box for this frame, centred on `(x, y)` (normalized), blended over what is below it. Call it every frame while it should show.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | Centre, 0..1 from the left. |
+| `y` | `number` | Centre, 0..1 from the top. |
+| `width` | `number` | Width in screen widths. |
+| `height` | `number` | Height in screen heights. |
+| `r` | `integer` | Red 0-255. |
+| `g` | `integer` | Green 0-255. |
+| `b` | `integer` | Blue 0-255. |
+| `a` | `integer` | Alpha 0-255. |
+
+```lua
+DrawRect(0.5, 0.95, 0.3, 0.04, 0, 0, 0, 150)
+```
+
+### `World3dToScreen2d(x: number, y: number, z: number) -> boolean, number, number` (`client`)
+
+Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | World X (or a vector3). |
+| `y` | `number` | World Y. |
+| `z` | `number` | World Z. |
+
+```lua
+local on, sx, sy = World3dToScreen2d(c.x, c.y, c.z + 1.0)
+if on then
+  SetTextCentre(true)
+  BeginTextCommandDisplayText('STRING')
+  AddTextComponentString('[E] Open')
+  EndTextCommandDisplayText(sx, sy)
+end
+```
+
+### `SetDrawOrigin(x: number, y: number, z: number) -> nil` (`client`)
+
+Makes this frame's later text and boxes offsets from a world point (drawn where the point is on screen, not drawn when it is behind the camera) until `ClearDrawOrigin()`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | World X (or a vector3). |
+| `y` | `number` | World Y. |
+| `z` | `number` | World Z. |
+
+```lua
+SetDrawOrigin(c.x, c.y, c.z + 1.0, 0)
+SetTextCentre(true)
+BeginTextCommandDisplayText('STRING')
+AddTextComponentString('Hello')
+EndTextCommandDisplayText(0.0, 0.0)
+ClearDrawOrigin()
+```
+
+### `ClearDrawOrigin() -> nil` (`client`)
+
+Ends `SetDrawOrigin`: later items use screen coordinates again.
+
+```lua
+ClearDrawOrigin()
+```
+
+### `GetActiveScreenResolution() -> integer, integer` (`client`)
+
+The game's screen size in pixels (1920 x 1080 until the overlay has drawn a frame). `GetScreenResolution` returns the same.
+
+```lua
+local w, h = GetActiveScreenResolution()
+```
+
+### `GetAspectRatio(physical: boolean) -> number` (`client`)
+
+The screen's width divided by its height.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `physical` | `boolean` | Ignored. |
+
+```lua
+local aspect = GetAspectRatio(false)
+```
+
 ## Economy
 
 ### `GetPlayerMoney(src: integer, account: string) -> integer | nil, string?` (`server`)

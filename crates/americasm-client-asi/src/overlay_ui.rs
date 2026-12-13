@@ -1103,6 +1103,8 @@ pub struct InWorldHudSnapshot {
     pub camera: Option<CameraProjectionSnapshot>,
     pub world_markers: Vec<WorldMarkerRender>,
     pub world_texts: Vec<WorldTextRender>,
+    /// What client scripts drew this frame (`DrawText`, `DrawRect`), see [`crate::script_draw`].
+    pub script_draws: std::sync::Arc<americasm_scripting::draw::DrawFrame>,
     pub nametags: Vec<NametagRender>,
     pub radar_blips: Vec<RadarBlipRender>,
     pub resmon_entries: Vec<ResmonEntryRender>,
@@ -1524,6 +1526,32 @@ impl OverlayCanvas {
             let row_start = row as usize * stride;
             for px in self.pixels[row_start + c0..row_start + c1].chunks_exact_mut(4) {
                 px.copy_from_slice(&color);
+            }
+        }
+    }
+
+    /// Like [`Self::fill_rect`] in physical pixels `[x0, x1) x [y0, y1)`, but blends a
+    /// see-through `color` over what is already there (script `DrawRect`).
+    pub fn blend_rect_phys(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+        let x0 = x0.clamp(0, self.phys_width as i32) as u32;
+        let y0 = y0.clamp(0, self.phys_height as i32) as u32;
+        let x1 = x1.clamp(0, self.phys_width as i32) as u32;
+        let y1 = y1.clamp(0, self.phys_height as i32) as u32;
+        if x0 >= x1 || y0 >= y1 || color[3] == 0 {
+            return;
+        }
+        self.mark_drawn(x0, y0, x1, y1);
+        let stride = self.phys_width as usize * 4;
+        let (c0, c1) = (x0 as usize * 4, x1 as usize * 4);
+        let rgb = [color[0], color[1], color[2]];
+        for row in y0..y1 {
+            let row_start = row as usize * stride;
+            for px in self.pixels[row_start + c0..row_start + c1].chunks_exact_mut(4) {
+                if color[3] == 255 {
+                    px.copy_from_slice(&color);
+                } else {
+                    blend_over(px, rgb, u32::from(color[3]));
+                }
             }
         }
     }
@@ -4894,6 +4922,7 @@ impl StandaloneOverlayUi {
                         height as f32,
                         self.last_marker_camera.as_ref(),
                     );
+                    h.u64(crate::script_draw::fingerprint(hud));
                 }
                 h.usize(hud.radar_blips.len());
                 if !hud.radar_blips.is_empty() {
@@ -7072,6 +7101,8 @@ impl StandaloneOverlayUi {
         // goes for the game's pause menu, which covers the world they belong to.
         if !self.creator_open && !crate::overlay_d3d12::is_game_paused() {
             render_world_3d_overlay_with_privacy(canvas, hud, Some(&self.streamer_mode));
+            // Client scripts' per-frame `DrawText` / `DrawRect`, over the world overlays.
+            crate::script_draw::render_script_draws(canvas, hud);
         }
 
         // 0a. The pause map's cursor rests on the player's own arrow: show their name beside it,
@@ -9328,9 +9359,11 @@ pub fn world_3d_overlay_in_range(hud: &InWorldHudSnapshot) -> bool {
     let Some(cam) = hud.camera else {
         return false;
     };
-    hud.nametags
-        .iter()
-        .any(|t| nametag_is_visible_in_range(t, &cam))
+    hud.script_draws.anchored
+        || hud
+            .nametags
+            .iter()
+            .any(|t| nametag_is_visible_in_range(t, &cam))
         || hud
             .world_markers
             .iter()
