@@ -28,7 +28,7 @@ end
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
-    if not isFiniteNumber(n) then
+    if not isFiniteNumber(n) or math.floor(n) ~= n then
         return nil
     end
     local pid = math.floor(n)
@@ -36,6 +36,23 @@ local function parsePlayerId(raw)
         return nil
     end
     return pid
+end
+
+local CPR_MAX_DISTANCE = 8.0
+
+local function isNearForCpr(medicPid, targetPid)
+    if type(GetPlayerCoords) ~= "function" then
+        return false
+    end
+    local mx, my, mz = GetPlayerCoords(medicPid)
+    local tx, ty, tz = GetPlayerCoords(targetPid)
+    if not (isFiniteNumber(mx) and isFiniteNumber(my) and isFiniteNumber(mz)
+        and isFiniteNumber(tx) and isFiniteNumber(ty) and isFiniteNumber(tz)) then
+        return false
+    end
+    local dx, dy, dz = mx - tx, my - ty, mz - tz
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    return isFiniteNumber(dist) and dist <= CPR_MAX_DISTANCE
 end
 
 local function hasMedicalPermission(src)
@@ -305,8 +322,23 @@ local function revivePlayer(medicSrc, targetPlayerId, fromCpr)
     if downedPlayers[targetPid] == nil then
         return false, "target player is not downed"
     end
-    if fromCpr and GetPlayerRoutingBucket(medicSrc) ~= GetPlayerRoutingBucket(targetPid) then
-        return false, "CPR requires the same instance."
+    if fromCpr then
+        local medicPid = parsePlayerId(medicSrc)
+        if medicPid == nil then
+            return false, "invalid medic id"
+        end
+        if medicPid == targetPid then
+            return false, "cannot perform CPR on yourself"
+        end
+        if downedPlayers[medicPid] ~= nil then
+            return false, "cannot perform CPR while incapacitated"
+        end
+        if GetPlayerRoutingBucket(medicPid) ~= GetPlayerRoutingBucket(targetPid) then
+            return false, "CPR requires the same instance."
+        end
+        if not isNearForCpr(medicPid, targetPid) then
+            return false, "too far from patient for CPR (must be within 8m)"
+        end
     end
     clearDownedState(targetPid)
     if type(RevivePlayer) == "function" then
@@ -327,14 +359,18 @@ end
 
 -- CPR completes asynchronously. Use the actual sender and recheck both players' current world.
 RegisterNetEvent("cta:death:requestRevive", function(target)
-    local src = source
-    if math.type(src) ~= "integer" or src < 1 or src > 65535 then
+    local src = parsePlayerId(source)
+    if src == nil then
         return
     end
-    if math.type(target) ~= "integer" or target < 1 or target > 65535 then
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("death:revive", src, 3, 0.5) then
         return
     end
-    requestRevive(src, target, true)
+    local targetPid = parsePlayerId(target)
+    if targetPid == nil then
+        return
+    end
+    requestRevive(src, targetPid, true)
 end)
 
 -- EMS/Admin /revive <player_id>
@@ -365,6 +401,9 @@ end, false)
 RegisterNetEvent("cta:death:requestRespawn", function()
     local pid = parsePlayerId(source)
     if pid ~= nil then
+        if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("death:respawn", pid, 3, 0.5) then
+            return
+        end
         local ok, res = respawnPlayerAtHospital(pid, false)
         if not ok then
             TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", "[WAIT] " .. tostring(res))

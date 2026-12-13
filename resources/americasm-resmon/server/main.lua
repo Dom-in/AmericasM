@@ -208,6 +208,10 @@ AddEventHandler("onResourceStart", function(resName)
                 if not hasResmonPermission(src) then
                     return { ok = false, error = "missing permission: admin.resmon" }
                 end
+                local pid = parsePlayerId(src)
+                if pid ~= nil and not allowSnapshotRequest(pid) then
+                    return { ok = false, error = "telemetry rate limit active (max 1 per 2s)" }
+                end
                 return { ok = true, snapshot = publishTelemetry() }
             end)
         end

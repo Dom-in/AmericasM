@@ -45,7 +45,9 @@ end
 -- Join spawn ---------------------------------------------------------------------------
 
 local KVP_DEFAULT_SPAWN = "default_spawn"
-local MAX_SPAWN_COORD = 50000.0
+local MAX_SPAWN_XY = 16000.0
+local MIN_SPAWN_Z = -500.0
+local MAX_SPAWN_Z = 5000.0
 
 -- Parses "x, y, z[, headingDegrees]" into a spawn point (heading converted to radians).
 local function parseSpawnSpec(raw)
@@ -60,7 +62,7 @@ local function parseSpawnSpec(raw)
     if not (isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z) and isFiniteNumber(hdg)) then
         return nil
     end
-    if math.abs(x) > MAX_SPAWN_COORD or math.abs(y) > MAX_SPAWN_COORD or math.abs(z) > MAX_SPAWN_COORD then
+    if math.abs(x) > MAX_SPAWN_XY or math.abs(y) > MAX_SPAWN_XY or z < MIN_SPAWN_Z or z > MAX_SPAWN_Z then
         return nil
     end
     return {
@@ -123,6 +125,9 @@ end
 RegisterNetEvent("cta:spawn:requestRespawn", function(requestedSpawnId)
     local pid = parsePlayerId(source)
     if pid == nil then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("spawn:respawn", pid, 3, 0.5) then
         return
     end
     -- Refuse client-triggered respawns while managed by americasm-death-respawn death timer.
@@ -242,7 +247,7 @@ RegisterCommand("setdefaultspawn", function(src, args)
     GlobalState.default_spawn_id = sp.id
     replySpawn(caller, "Default spawn set to " .. formatSpawnSpec(sp.x, sp.y, sp.z, math.deg(sp.heading)) .. ". New joins spawn here.")
     print("[spawnmanager] default spawn -> " .. formatSpawnSpec(sp.x, sp.y, sp.z, math.deg(sp.heading)))
-end, false)
+end, true)
 
 AddEventHandler("ServerRespawn", function(playerId, requestedSpawnId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)

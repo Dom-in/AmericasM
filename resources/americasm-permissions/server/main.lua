@@ -172,8 +172,8 @@ local function collectAllPrincipals(pid)
 end
 
 local function isAllowed(playerId, permission)
-    local pid = math.floor(tonumber(playerId) or 0)
-    if pid <= 0 or type(permission) ~= "string" or permission == "" then
+    local pid = parsePlayerId(playerId)
+    if pid == nil or type(permission) ~= "string" or permission == "" then
         return false
     end
     local principals = collectAllPrincipals(pid)
@@ -220,9 +220,9 @@ local function isAllowed(playerId, permission)
 end
 
 local function setGroup(playerId, groupName)
-    local pid = math.floor(tonumber(playerId) or 0)
+    local pid = parsePlayerId(playerId)
     local grp = NormalizeGroupName(groupName)
-    if pid <= 0 or grp == nil then
+    if pid == nil or grp == nil then
         return false
     end
     local prevGrp = playerGroups[pid]
@@ -236,8 +236,8 @@ local function setGroup(playerId, groupName)
 end
 
 local function addPrincipal(playerId, principal)
-    local pid = math.floor(tonumber(playerId) or 0)
-    if pid <= 0 or type(principal) ~= "string" or principal == "" then
+    local pid = parsePlayerId(playerId)
+    if pid == nil or type(principal) ~= "string" or principal == "" then
         return false
     end
     local clean = string.lower(string.gsub(principal, "%s+", ""))
@@ -252,8 +252,8 @@ local function addPrincipal(playerId, principal)
 end
 
 local function removePrincipal(playerId, principal)
-    local pid = math.floor(tonumber(playerId) or 0)
-    if pid <= 0 or type(principal) ~= "string" or not playerPrincipals[pid] then
+    local pid = parsePlayerId(playerId)
+    if pid == nil or type(principal) ~= "string" or not playerPrincipals[pid] then
         return false
     end
     local clean = string.lower(string.gsub(principal, "%s+", ""))
@@ -331,8 +331,8 @@ RegisterCommand("setgroup", function(src, args)
 end, true)
 
 RegisterCommand("mygroup", function(src, _args)
-    local pid = math.floor(tonumber(src) or 0)
-    if pid > 0 then
+    local pid = parsePlayerId(src)
+    if pid ~= nil then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Permissions", "Your active group is: " .. getPrimaryGroup(pid))
     end
 end, false)
@@ -399,7 +399,11 @@ exports("SetGroup", function(src, groupName)
 end)
 
 exports("GetGroup", function(src)
-    return getPrimaryGroup(math.floor(tonumber(src) or 0))
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return PermissionsConfig.defaultGroup
+    end
+    return getPrimaryGroup(pid)
 end)
 
 exports("AddPrincipal", function(src, principal)
