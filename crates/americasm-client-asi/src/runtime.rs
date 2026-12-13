@@ -7272,14 +7272,10 @@ fn run_script_tick_inner(paused: bool) {
             crate::perf_stats::record_lua(lua_started.elapsed());
             let local_pid = rt_ref.transport.local_player_id();
             let interval_ms = rt_ref.transport.snapshot_interval_ms();
-            let transport = &rt_ref.transport;
             rt_ref.world_sync.set_vehicle_timeline(
                 render_ms,
                 interval_ms,
-                rt_ref
-                    .scratch_remote_vehs
-                    .iter()
-                    .filter_map(|(vid, _)| Some((*vid, transport.vehicle_server_time_ms(*vid)?))),
+                rt_ref.transport.drain_vehicle_motion(),
             );
             let wsync_started = Instant::now();
             // SAFETY: running on main script tick thread with valid `title`.

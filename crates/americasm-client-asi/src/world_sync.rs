@@ -155,6 +155,7 @@ pub extern "C" fn on_create_player_sync_req_before(
     });
 }
 
+use americasm_proto::client::{VehicleMotion, VehicleStamp};
 use americasm_proto::{
     ActionSyncError, AnimSync, BagTarget, BagValue, DoorState, EntityAttachmentEdge, NetEntityId,
     PlayerId, PlayerState, StateBagStore, VehiclePhysicsStateV2, VehicleState, WorldEnvState,
@@ -1974,6 +1975,7 @@ pub const VEH_ERROR_DECAY_SECS: f32 = 0.15;
 ///   `now - 100 ms` with the `0.08 rad` deadzone.
 #[derive(Clone, Debug)]
 pub struct VehicleInterpBuffer {
+    source_tick: Option<u32>,
     ring: [Option<VehicleInterpSample>; VEH_INTERP_RING_CAP],
     head: usize,
     len: usize,
@@ -2005,6 +2007,7 @@ impl VehicleInterpBuffer {
     pub fn new(initial_quat: [f32; 4]) -> Self {
         let q = quat_normalize(initial_quat);
         Self {
+            source_tick: None,
             ring: [None; VEH_INTERP_RING_CAP],
             head: 0,
             len: 0,
@@ -2035,6 +2038,7 @@ impl VehicleInterpBuffer {
         steer_angle: f32,
     ) {
         let sample = clean_vehicle_sample(now, pos, rot_quat, vel, ang_vel, steer_angle);
+        self.source_tick = None;
         self.ring = [None; VEH_INTERP_RING_CAP];
         self.ring[0] = Some(sample);
         self.head = 0;
@@ -2111,6 +2115,65 @@ impl VehicleInterpBuffer {
             }
         }
         self.push_raw(sample);
+    }
+
+    // The same server tick can first arrive with a projected time. A
+    // matching player update may refine it, never create a second pose.
+    fn push_motion(&mut self, epoch: Instant, point: VehicleMotion, interval: Duration) {
+        let at = epoch + Duration::from_millis(point.stamp.server_ms);
+        let tick = point.stamp.tick;
+        if let Some(previous) = self.source_tick {
+            if tick == previous {
+                let latest = (self.head + self.len - 1) % VEH_INTERP_RING_CAP;
+                if let Some(last) = self.ring[latest]
+                    && at != last.recv_at
+                    && self
+                        .last_sample_at
+                        .is_none_or(|shown| shown < at.min(last.recv_at))
+                    && (self.len == 1
+                        || self.ring[(self.head + self.len - 2) % VEH_INTERP_RING_CAP]
+                            .is_some_and(|prior| prior.recv_at < at))
+                {
+                    self.ring[latest] = Some(VehicleInterpSample {
+                        recv_at: at,
+                        ..last
+                    });
+                }
+                return;
+            }
+            if (tick.wrapping_sub(previous) as i32) < 0 {
+                return;
+            }
+        }
+        if self.newest_sample().is_some_and(|last| at <= last.recv_at) {
+            return;
+        }
+        self.push_server_sample(
+            at,
+            point.pos,
+            point.rot_quat,
+            point.vel,
+            point.ang_vel,
+            point.steer_angle,
+            interval,
+        );
+        self.source_tick = Some(tick);
+    }
+
+    fn sample_motion(
+        &mut self,
+        epoch: Instant,
+        earlier: &[VehicleMotion],
+        last: VehicleMotion,
+        render_ms: u64,
+        interval_ms: u64,
+    ) -> Option<VehicleSampledPose> {
+        let interval = Duration::from_millis(interval_ms);
+        for &point in earlier {
+            self.push_motion(epoch, point, interval);
+        }
+        self.push_motion(epoch, last, interval);
+        self.sample_at(epoch + Duration::from_millis(render_ms), 0.)
     }
 
     /// Pushes a snapshot stamped with the server time of the snapshot it came from. A stamp that
@@ -2775,13 +2838,21 @@ pub struct StandaloneWorldSync {
     feel: WorldSyncFeelStats,
 }
 
+#[derive(Clone, Copy)]
+struct VehicleFrame {
+    stamp: VehicleStamp,
+    start: usize,
+    end: usize,
+}
+
 /// Server-timeline inputs for remote vehicle interpolation (one frame).
 #[derive(Default)]
 struct VehicleTimeline {
     epoch: Option<Instant>,
     render_ms: Option<u64>,
     interval_ms: u64,
-    stamps: HashMap<NetEntityId, u64>,
+    stamps: HashMap<NetEntityId, VehicleFrame>,
+    earlier: Vec<VehicleMotion>,
 }
 
 impl VehicleTimeline {
@@ -2873,19 +2944,37 @@ impl StandaloneWorldSync {
         Self::default()
     }
 
-    /// Hands this frame's server-timeline data for remote vehicles: the transport's render time
-    /// (`None` before the first stamped snapshot), the snapshot interval and the server time of
-    /// each vehicle's latest state.
-    pub fn set_vehicle_timeline(
+    /// Drain all cars once, even when culled or locally driven. A newly
+    /// bound body starts at the current pose and skips this frame's backlog.
+    pub(crate) fn set_vehicle_timeline<'a>(
         &mut self,
         render_server_ms: Option<u64>,
         interval_ms: u64,
-        stamps: impl IntoIterator<Item = (NetEntityId, u64)>,
+        cars: impl Iterator<
+            Item = (
+                NetEntityId,
+                VehicleStamp,
+                std::vec::Drain<'a, VehicleMotion>,
+            ),
+        >,
     ) {
-        self.veh_timeline.render_ms = render_server_ms;
-        self.veh_timeline.interval_ms = interval_ms.clamp(5, 200);
-        self.veh_timeline.stamps.clear();
-        self.veh_timeline.stamps.extend(stamps);
+        let timeline = &mut self.veh_timeline;
+        timeline.render_ms = render_server_ms;
+        timeline.interval_ms = interval_ms.clamp(5, 200);
+        timeline.stamps.clear();
+        timeline.earlier.clear();
+        for (id, stamp, earlier) in cars {
+            let start = timeline.earlier.len();
+            timeline.earlier.extend(earlier);
+            timeline.stamps.insert(
+                id,
+                VehicleFrame {
+                    stamp,
+                    start,
+                    end: timeline.earlier.len(),
+                },
+            );
+        }
     }
 
     /// Smoothness / cost counters since the last call.
@@ -5679,19 +5768,13 @@ impl StandaloneWorldSync {
                     );
                     self.veh_spawn_cooldown.remove(&vid);
                     let mut interp = VehicleInterpBuffer::new(st.rot_quat);
-                    let stamp = self.veh_timeline.stamps.get(&vid).copied();
-                    let interval = Duration::from_millis(self.veh_timeline.interval_ms);
-                    match stamp {
-                        Some(ms) if self.veh_timeline.render_ms.is_some() => {
-                            let at = self.veh_timeline.at(ms);
-                            interp.push_server_sample(
-                                at,
-                                st.pos,
-                                st.rot_quat,
-                                st.vel,
-                                st.ang_vel,
-                                st.steer_angle,
-                                interval,
+                    match self.veh_timeline.stamps.get(&vid).copied() {
+                        Some(frame) if self.veh_timeline.render_ms.is_some() => {
+                            let epoch = self.veh_timeline.at(0);
+                            interp.push_motion(
+                                epoch,
+                                VehicleMotion::from_state(frame.stamp, st),
+                                Duration::from_millis(self.veh_timeline.interval_ms),
                             );
                         }
                         _ => interp.push(
@@ -5824,19 +5907,15 @@ impl StandaloneWorldSync {
             // deadzone steps). Falls back to the local timeline before the first stamp.
             let stamp = self.veh_timeline.stamps.get(&vid).copied();
             let sampled = match (stamp, self.veh_timeline.render_ms) {
-                (Some(ms), Some(render_ms)) => {
-                    let at = self.veh_timeline.at(ms);
-                    let render_at = self.veh_timeline.at(render_ms);
-                    rv.interp.push_server_sample(
-                        at,
-                        st.pos,
-                        st.rot_quat,
-                        st.vel,
-                        st.ang_vel,
-                        st.steer_angle,
-                        Duration::from_millis(self.veh_timeline.interval_ms),
-                    );
-                    rv.interp.sample_at(render_at, 0.0)
+                (Some(frame), Some(render_ms)) => {
+                    let epoch = self.veh_timeline.at(0);
+                    rv.interp.sample_motion(
+                        epoch,
+                        &self.veh_timeline.earlier[frame.start..frame.end],
+                        VehicleMotion::from_state(frame.stamp, st),
+                        render_ms,
+                        self.veh_timeline.interval_ms,
+                    )
                 }
                 _ => {
                     rv.interp
@@ -5947,19 +6026,13 @@ impl StandaloneWorldSync {
         now: Instant,
     ) -> (Option<u32>, Option<u32>) {
         let mut interp = VehicleInterpBuffer::new(st.rot_quat);
-        let stamp = self.veh_timeline.stamps.get(&vid).copied();
-        let interval = Duration::from_millis(self.veh_timeline.interval_ms);
-        match stamp {
-            Some(ms) if self.veh_timeline.render_ms.is_some() => {
-                let at = self.veh_timeline.at(ms);
-                interp.push_server_sample(
-                    at,
-                    st.pos,
-                    st.rot_quat,
-                    st.vel,
-                    st.ang_vel,
-                    st.steer_angle,
-                    interval,
+        match self.veh_timeline.stamps.get(&vid).copied() {
+            Some(frame) if self.veh_timeline.render_ms.is_some() => {
+                let epoch = self.veh_timeline.at(0);
+                interp.push_motion(
+                    epoch,
+                    VehicleMotion::from_state(frame.stamp, st),
+                    Duration::from_millis(self.veh_timeline.interval_ms),
                 );
             }
             _ => interp.push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle),
@@ -12848,6 +12921,66 @@ mod layout_tests {
             })
             .count();
         assert_eq!(held, 0);
+    }
+
+    fn road_sample(tick: u32, server_ms: u64, x: f32, y: f32) -> VehicleMotion {
+        VehicleMotion {
+            stamp: VehicleStamp { tick, server_ms },
+            pos: [x, y, 0.],
+            rot_quat: [0., 0., 0., 1.],
+            vel: [0.; 3],
+            ang_vel: [0.; 3],
+            steer_angle: 0.,
+        }
+    }
+
+    fn observe_road(
+        buf: &mut VehicleInterpBuffer,
+        epoch: Instant,
+        earlier: &[VehicleMotion],
+        last: VehicleMotion,
+        display: u64,
+    ) -> [f32; 3] {
+        buf.sample_motion(epoch, earlier, last, display, 40)
+            .unwrap()
+            .pos
+    }
+
+    #[test]
+    fn vehicle_motion_crosses_the_corner_even_if_three_poses_arrive_together() {
+        let mut buf = VehicleInterpBuffer::default();
+        let epoch = Instant::now();
+        let origin = road_sample(10, 4000, 0., 0.);
+        observe_road(&mut buf, epoch, &[], origin, 3990);
+        let turn = road_sample(11, 4040, 1., 0.);
+        let mid = road_sample(12, 4080, 1., 1.);
+        let stop = road_sample(13, 4120, 1., 2.);
+        let shown = observe_road(&mut buf, epoch, &[turn, mid], stop, 4040);
+        assert_eq!(shown, turn.pos);
+        assert_eq!(observe_road(&mut buf, epoch, &[], stop, 4080), mid.pos);
+        assert_eq!(buf.len, 4);
+    }
+
+    #[test]
+    fn vehicle_motion_retimes_an_undisplayed_estimate_without_pushing_another_pose() {
+        let mut buf = VehicleInterpBuffer::default();
+        let epoch = Instant::now();
+        let origin = road_sample(10, 4000, 0., 0.);
+        observe_road(&mut buf, epoch, &[], origin, 3920);
+        observe_road(&mut buf, epoch, &[], road_sample(11, 4040, 1., 0.), 3950);
+        observe_road(&mut buf, epoch, &[], road_sample(11, 4070, 1., 0.), 3990);
+        assert_eq!(buf.len, 2);
+        assert_eq!(
+            buf.newest_sample().unwrap().recv_at,
+            epoch + Duration::from_millis(4070)
+        );
+        observe_road(&mut buf, epoch, &[], road_sample(12, 4110, 2., 0.), 4110);
+        observe_road(&mut buf, epoch, &[], road_sample(12, 4140, 2., 0.), 4120);
+        assert_eq!(buf.len, 3);
+        assert_eq!(
+            buf.newest_sample().unwrap().recv_at,
+            epoch + Duration::from_millis(4110)
+        );
     }
 
     #[test]

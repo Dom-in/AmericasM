@@ -153,13 +153,89 @@ const MAX_RECENTLY_LEFT: usize = 1024;
 /// `(server_tick, server_time_ms)` pairs kept to stamp vehicle snapshots on the server timeline.
 const TICK_TIME_RING: usize = 16;
 
-/// Timing belongs to one accepted vehicle update. A rider packet for that
-/// same tick can replace the provisional time without refreshing the TTL.
+/// Server tick and its playback time. A player snapshot from the same
+/// broadcast can replace an estimated time after the car arrived.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VehicleStamp {
+    pub tick: u32,
+    pub server_ms: u64,
+}
+
+/// A superseded pose. Never replay a past occupant list or ownership change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleMotion {
+    pub stamp: VehicleStamp,
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub steer_angle: f32,
+}
+
+impl VehicleMotion {
+    pub fn from_state(stamp: VehicleStamp, car: &VehicleState) -> Self {
+        Self {
+            stamp,
+            pos: car.pos,
+            rot_quat: car.rot_quat,
+            vel: car.vel,
+            ang_vel: car.ang_vel,
+            steer_angle: car.steer_angle,
+        }
+    }
+}
+
+const MAX_EARLIER_POSES: usize = TICK_TIME_RING - 1;
+const HISTORY_MS: u64 = 500;
+
+#[derive(Clone, Debug, PartialEq)]
 struct VehicleReceipt {
-    tick: u32,
+    stamp: VehicleStamp,
     received: Instant,
-    server_ms: u64,
+    consumed: bool,
+    earlier: Vec<VehicleMotion>,
+}
+
+impl VehicleReceipt {
+    fn new(stamp: VehicleStamp, received: Instant) -> Self {
+        Self {
+            stamp,
+            received,
+            consumed: false,
+            earlier: Vec::new(),
+        }
+    }
+
+    fn advance(
+        &mut self,
+        prev: &VehicleState,
+        next: &VehicleState,
+        stamp: VehicleStamp,
+        now: Instant,
+    ) -> usize {
+        let mut dropped = 0;
+        if prev.owner != next.owner
+            || prev.model != next.model
+            || now.saturating_duration_since(self.received) > Duration::from_millis(HISTORY_MS)
+        {
+            self.earlier.clear();
+        } else if !self.consumed && self.stamp.tick != stamp.tick {
+            self.earlier
+                .retain(|m| stamp.server_ms.saturating_sub(m.stamp.server_ms) <= HISTORY_MS);
+            if stamp.server_ms.saturating_sub(self.stamp.server_ms) <= HISTORY_MS {
+                if self.earlier.len() == MAX_EARLIER_POSES {
+                    self.earlier.remove(0);
+                    dropped = 1;
+                }
+                self.earlier
+                    .push(VehicleMotion::from_state(self.stamp, prev));
+            }
+        }
+        self.stamp = stamp;
+        self.received = now;
+        self.consumed = false;
+        dropped
+    }
 }
 
 /// Remote-player interpolation counters accumulated by
@@ -418,6 +494,7 @@ pub struct ClientTransport {
     /// Last accepted broadcast tick and local receipt time for each car.
     /// Vehicles are spread over independent datagrams and update cadences.
     vehicle_last_seen: BTreeMap<NetEntityId, VehicleReceipt>,
+    vehicle_motion_overflows: u64,
     /// Vehicles the server deleted: server tick of the deletion and when we heard. A reordered
     /// snapshot from before the deletion cannot bring them back while the entry lasts.
     removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
@@ -518,6 +595,7 @@ impl ClientTransport {
             pending_bag_deltas: Vec::new(),
             vehicles: BTreeMap::new(),
             vehicle_last_seen: BTreeMap::new(),
+            vehicle_motion_overflows: 0,
             removed_vehicles: BTreeMap::new(),
             doors: BTreeMap::new(),
             world_env: WorldEnvState::default(),
@@ -1056,12 +1134,35 @@ impl ClientTransport {
         &self.vehicles
     }
 
+    /// Drain the earlier, unseen poses in tick order, alongside the stamp for
+    /// the current state in vehicles(). Consume once per script frame even if
+    /// the model is still loading or the local driver controls the car.
+    pub fn drain_vehicle_motion(
+        &mut self,
+    ) -> impl Iterator<
+        Item = (
+            NetEntityId,
+            VehicleStamp,
+            std::vec::Drain<'_, VehicleMotion>,
+        ),
+    > {
+        self.vehicle_last_seen.iter_mut().map(|(id, receipt)| {
+            receipt.consumed = true;
+            (*id, receipt.stamp, receipt.earlier.drain(..))
+        })
+    }
+
+    /// Earlier poses displaced by the interpolation ring limit this session.
+    pub fn vehicle_motion_overflows(&self) -> u64 {
+        self.vehicle_motion_overflows
+    }
+
     /// Seats currently held by players other than this client in the given car.
     pub fn remote_vehicle_seats(&self, id: NetEntityId) -> impl Iterator<Item = i8> + '_ {
         // The two unreliable streams can arrive in either order. The server's
         // seat table wins ties. Only a newer pose may replace a rider or show
         // that they got out. Compare ticks, not the projected render clock.
-        let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.tick);
+        let car_tick = self.vehicle_last_seen.get(&id).map(|p| p.stamp.tick);
         let newer_pose = move |peer: &RemotePlayer| {
             car_tick.is_none_or(|tick| {
                 peer.last_snapshot_tick
@@ -2058,7 +2159,7 @@ impl ClientTransport {
                     if self
                         .vehicle_last_seen
                         .get(&vehicle.net_id)
-                        .is_some_and(|last| (server_tick.wrapping_sub(last.tick) as i32) < 0)
+                        .is_some_and(|last| (server_tick.wrapping_sub(last.stamp.tick) as i32) < 0)
                     {
                         // Only the first sync and periodic refresh carry the model.
                         if vehicle.model != 0
@@ -2088,14 +2189,20 @@ impl ClientTransport {
                             vehicle.owner = PlayerId::NONE;
                         }
                     }
-                    self.vehicle_last_seen.insert(
-                        vehicle.net_id,
-                        VehicleReceipt {
-                            tick: server_tick,
-                            received: now,
-                            server_ms: vehicle_ms,
-                        },
-                    );
+                    let stamp = VehicleStamp {
+                        tick: server_tick,
+                        server_ms: vehicle_ms,
+                    };
+                    if let (Some(last), Some(prev)) = (
+                        self.vehicle_last_seen.get_mut(&vehicle.net_id),
+                        self.vehicles.get(&vehicle.net_id),
+                    ) {
+                        self.vehicle_motion_overflows +=
+                            last.advance(prev, &vehicle, stamp, now) as u64;
+                    } else {
+                        self.vehicle_last_seen
+                            .insert(vehicle.net_id, VehicleReceipt::new(stamp, now));
+                    }
                     count += 1;
                     self.vehicles.insert(vehicle.net_id, vehicle);
                 }
@@ -2147,7 +2254,7 @@ impl ClientTransport {
             if self
                 .vehicle_last_seen
                 .get(&id)
-                .is_none_or(|last| (server_tick.wrapping_sub(last.tick) as i32) >= 0)
+                .is_none_or(|last| (server_tick.wrapping_sub(last.stamp.tick) as i32) >= 0)
             {
                 self.vehicles.remove(&id);
                 self.vehicle_last_seen.remove(&id);
@@ -2599,6 +2706,7 @@ impl ClientTransport {
         self.render_clock.reset();
         self.tick_times = [None; TICK_TIME_RING];
         self.tick_times_head = 0;
+        self.vehicle_motion_overflows = 0;
         self.interp_stats = InterpStats::default();
     }
 
@@ -2618,8 +2726,11 @@ impl ClientTransport {
         // a catch-up is not spaced at the nominal tick interval. Repair only
         // the matching tick, once per broadcast even for chunked snapshots.
         for receipt in self.vehicle_last_seen.values_mut() {
-            if receipt.tick == tick {
-                receipt.server_ms = server_ms;
+            if receipt.stamp.tick == tick {
+                receipt.stamp.server_ms = server_ms;
+            } else if let Some(earlier) = receipt.earlier.iter_mut().find(|m| m.stamp.tick == tick)
+            {
+                earlier.stamp.server_ms = server_ms;
             }
         }
         self.tick_times[self.tick_times_head] = Some((tick, server_ms));
@@ -2660,7 +2771,9 @@ impl ClientTransport {
 
     /// Server time (ms) of the snapshot the latest state of vehicle `id` came from.
     pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
-        self.vehicle_last_seen.get(&id).map(|last| last.server_ms)
+        self.vehicle_last_seen
+            .get(&id)
+            .map(|last| last.stamp.server_ms)
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
@@ -3154,6 +3267,122 @@ mod tests {
         pkt
     }
 
+    fn collect_motion(c: &mut ClientTransport) -> Vec<(u64, [f32; 3])> {
+        let mut output = Vec::new();
+        let latest = c.vehicles()[&NetEntityId(19)].pos;
+        for (id, stamp, earlier) in c.drain_vehicle_motion() {
+            assert_eq!(id, NetEntityId(19));
+            output.extend(earlier.map(|m| (m.stamp.server_ms, m.pos)));
+            output.push((stamp.server_ms, latest));
+        }
+        output
+    }
+
+    #[test]
+    fn vehicle_motion_keeps_a_turn_and_brake_batched_before_the_script_tick() {
+        let now = Instant::now();
+        let receive = |batched: bool| {
+            let mut c = connected_client_with_peers(&[2]);
+            c.server_info.tick_rate_hz = 25;
+            let mut output = Vec::new();
+            for (tick, ms, x, y) in [
+                (100, 4000, 0., 0.),
+                (101, 4070, 1., 0.),
+                (102, 4080, 1., 0.1),
+                (103, 4120, 1., 0.1),
+            ] {
+                let mut packet = timed_car(tick, x);
+                let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles, .. }) =
+                    &mut packet.payload
+                else {
+                    unreachable!()
+                };
+                vehicles[0].pos[1] = y;
+                c.handle_packet(packet, now, ms, &mut Vec::new());
+                if !batched {
+                    c.handle_packet(timed_rider(tick, ms as u32), now, ms, &mut Vec::new());
+                    output.extend(collect_motion(&mut c));
+                }
+            }
+            if batched {
+                for (tick, ms) in [(100, 4000), (101, 4070), (102, 4080), (103, 4120)] {
+                    c.handle_packet(timed_rider(tick, ms), now, u64::from(ms), &mut Vec::new());
+                }
+                output.extend(collect_motion(&mut c));
+            }
+            assert_eq!(c.vehicles()[&NetEntityId(19)].pos, [1., 0.1, 0.]);
+            output
+        };
+        let single = receive(false);
+        assert_eq!(single.len(), 4);
+        assert_eq!(single[1], (4070, [1., 0., 0.]));
+        assert_eq!(receive(true), single);
+    }
+
+    #[test]
+    fn vehicle_motion_does_not_replay_consumed_duplicates_or_previous_owners() {
+        let now = Instant::now();
+        let mut c = connected_client_with_peers(&[2, 3]);
+        c.server_info.tick_rate_hz = 25;
+        c.handle_packet(timed_rider(100, 4000), now, 4000, &mut Vec::new());
+        for tick in [100, 101, 101, 100, 102] {
+            c.handle_packet(timed_car(tick, tick as f32), now, 4090, &mut Vec::new());
+        }
+        let xs =
+            |list: Vec<(u64, [f32; 3])>| list.into_iter().map(|(_, p)| p[0]).collect::<Vec<_>>();
+        assert_eq!(xs(collect_motion(&mut c)), [100., 101., 102.]);
+        c.handle_packet(timed_car(103, 103.), now, 4130, &mut Vec::new());
+        assert_eq!(xs(collect_motion(&mut c)), [103.]);
+        c.handle_packet(timed_car(104, 104.), now, 4170, &mut Vec::new());
+        let mut next = timed_car(105, 105.);
+        let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles, .. }) =
+            &mut next.payload
+        else {
+            unreachable!()
+        };
+        vehicles[0].owner = PlayerId(3);
+        vehicles[0].seat_occupants = vec![(0, PlayerId(3))];
+        c.handle_packet(next, now, 4210, &mut Vec::new());
+        assert_eq!(xs(collect_motion(&mut c)), [105.]);
+        assert_eq!(
+            c.remote_vehicle_seats(NetEntityId(19)).collect::<Vec<_>>(),
+            [0]
+        );
+    }
+
+    #[test]
+    fn vehicle_motion_bounds_unconsumed_history_by_count_and_time() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 50;
+        let now = Instant::now();
+        for tick in 1..=20 {
+            let at = 4000 + 20 * tick;
+            c.handle_packet(timed_rider(tick, at), now, u64::from(at), &mut Vec::new());
+            c.handle_packet(
+                timed_car(tick, tick as f32),
+                now,
+                u64::from(at),
+                &mut Vec::new(),
+            );
+        }
+        let samples = collect_motion(&mut c);
+        assert_eq!(samples.len(), 16);
+        assert_eq!(samples[0].0, 4100);
+        assert_eq!(samples.last().unwrap().0, 4400);
+        assert_eq!(c.vehicle_motion_overflows(), 4);
+        c.handle_packet(timed_car(21, 21.), now, 4420, &mut Vec::new());
+        c.handle_packet(timed_car(51, 51.), now, 5020, &mut Vec::new());
+        assert_eq!(collect_motion(&mut c), [(5020, [51., 0., 0.])]);
+        c.handle_packet(timed_car(52, 52.), now, 5040, &mut Vec::new());
+        c.handle_packet(
+            timed_car(53, 53.),
+            now + Duration::from_secs(2),
+            7040,
+            &mut Vec::new(),
+        );
+        assert_eq!(collect_motion(&mut c), [(5060, [53., 0., 0.])]);
+    }
+
     #[test]
     fn vehicle_time_matches_its_rider_after_a_late_tick_and_catch_up_in_either_order() {
         let now = Instant::now();
@@ -3284,7 +3513,7 @@ mod tests {
             ..VehicleState::default()
         };
         c.handle_packet(vehicle_update(52, vec![v.clone()]), now, 100, &mut events);
-        let first_seen = c.vehicle_last_seen.get(&v.net_id).copied();
+        let first_seen = c.vehicle_last_seen.get(&v.net_id).cloned();
         let mut initial = v.clone();
         initial.pos[0] = 4.;
         initial.model = 5;
@@ -3296,7 +3525,7 @@ mod tests {
         );
         v.model = 5;
         assert_eq!(c.vehicles().get(&v.net_id), Some(&v));
-        assert_eq!(first_seen, c.vehicle_last_seen.get(&v.net_id).copied());
+        assert_eq!(first_seen, c.vehicle_last_seen.get(&v.net_id).cloned());
     }
 
     #[test]
