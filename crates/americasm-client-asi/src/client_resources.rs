@@ -273,6 +273,9 @@ pub struct ClientScriptFlush {
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
     pub nui_callbacks_processed: usize,
+    /// Core F06 scoreboard NUI callbacks (`blocks:toggleVoice`, `blocks:toggleText`, etc.)
+    /// intercepted from WebView2 for direct runtime dispatch (`ClientBlockManager`).
+    pub player_block_nui_callbacks: Vec<(String, PlayerId)>,
     pub client_world_ops: Vec<ClientWorldOp>,
 }
 
@@ -1083,10 +1086,17 @@ impl ClientResourceManager {
         }
 
         if self.active_bundles.is_empty() {
-            if self.pending_notifications.is_empty() && self.pending_help_text.is_none() {
+            let (block_cbs, processed) = self.drain_standalone_block_nui_callbacks();
+            if self.pending_notifications.is_empty()
+                && self.pending_help_text.is_none()
+                && block_cbs.is_empty()
+            {
                 return ClientScriptFlush::default();
             }
-            return self.drain_flush();
+            let mut flush = self.drain_flush();
+            flush.nui_callbacks_processed = processed;
+            flush.player_block_nui_callbacks = block_cbs;
+            return flush;
         }
 
         let should_tick = self
@@ -1110,7 +1120,31 @@ impl ClientResourceManager {
         // each executed inside the 480 us client Lua watchdog budget so excess traffic backpressures cleanly.
         let inbound_nui = self.nui.drain_inbound_callbacks(MAX_NUI_CALLBACKS_PER_TICK);
         let nui_callbacks_processed = inbound_nui.len();
+        let mut player_block_nui_callbacks = Vec::new();
         for req in inbound_nui {
+            if is_player_block_nui_callback(&req.callback) {
+                let (ok, reply_json) = if req.resource != "americasm-core-ui" {
+                    (
+                        false,
+                        r#"{"ok":false,"error":"forbidden_resource"}"#.to_owned(),
+                    )
+                } else {
+                    match parse_nui_player_id(&req.payload_json) {
+                        Some(pid) => {
+                            player_block_nui_callbacks.push((req.callback.clone(), pid));
+                            (true, r#"{"ok":true}"#.to_owned())
+                        }
+                        None => (
+                            false,
+                            r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
+                        ),
+                    }
+                };
+                let _ = self
+                    .nui
+                    .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
+                continue;
+            }
             let res_filter = (!req.resource.is_empty()).then_some(req.resource.as_str());
             let (ok, reply_json) = match self.runtime.dispatch_nui_callback(
                 res_filter,
@@ -1132,7 +1166,44 @@ impl ClientResourceManager {
         let _ = self.runtime.tick(dt_ms, &self.host);
         let mut flush = self.drain_flush();
         flush.nui_callbacks_processed = nui_callbacks_processed;
+        flush.player_block_nui_callbacks = player_block_nui_callbacks;
         flush
+    }
+
+    fn drain_standalone_block_nui_callbacks(&mut self) -> (Vec<(String, PlayerId)>, usize) {
+        let inbound_nui = self.nui.drain_inbound_callbacks(MAX_NUI_CALLBACKS_PER_TICK);
+        let processed = inbound_nui.len();
+        let mut block_cbs = Vec::new();
+        for req in inbound_nui {
+            let (ok, reply_json) = if is_player_block_nui_callback(&req.callback) {
+                if req.resource != "americasm-core-ui" {
+                    (
+                        false,
+                        r#"{"ok":false,"error":"forbidden_resource"}"#.to_owned(),
+                    )
+                } else {
+                    match parse_nui_player_id(&req.payload_json) {
+                        Some(pid) => {
+                            block_cbs.push((req.callback.clone(), pid));
+                            (true, r#"{"ok":true}"#.to_owned())
+                        }
+                        None => (
+                            false,
+                            r#"{"ok":false,"error":"invalid_player_id"}"#.to_owned(),
+                        ),
+                    }
+                }
+            } else {
+                (
+                    false,
+                    r#"{"ok":false,"error":"no_active_resources"}"#.to_owned(),
+                )
+            };
+            let _ = self
+                .nui
+                .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
+        }
+        (block_cbs, processed)
     }
 
     /// Fires a client-local event (no source player) at every loaded client resource, for
@@ -2674,6 +2745,43 @@ fn parse_client_kvp_json(text: &str) -> BTreeMap<String, KvpValue> {
         i += 1;
     }
     map
+}
+
+/// Returns `true` when `callback` is one of the core F06 scoreboard block NUI callbacks.
+#[inline]
+pub(crate) fn is_player_block_nui_callback(callback: &str) -> bool {
+    matches!(
+        callback,
+        "blocks:toggleVoice" | "blocks:toggleText" | "blocks:toggleBoth" | "blocks:unblock"
+    )
+}
+
+/// Parses a non-zero `playerId` / `player_id` integer (or numeric string) from a bounded NUI
+/// callback JSON payload such as `{"playerId":7}`.
+pub(crate) fn parse_nui_player_id(payload_json: &str) -> Option<PlayerId> {
+    if payload_json.len() > 2048 {
+        return None;
+    }
+    for key in ["\"playerId\"", "\"player_id\""] {
+        let Some(key_pos) = payload_json.find(key) else {
+            continue;
+        };
+        let rest = &payload_json[key_pos + key.len()..];
+        let colon = rest.find(':')?;
+        let after = rest[colon + 1..].trim_start();
+        let digits_src = after.strip_prefix('"').unwrap_or(after);
+        let digits: String = digits_src
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let raw = digits.parse::<u16>().ok()?;
+        let pid = PlayerId(raw);
+        return pid.is_valid().then_some(pid);
+    }
+    None
 }
 
 #[cfg(test)]

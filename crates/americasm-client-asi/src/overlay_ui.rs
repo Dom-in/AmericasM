@@ -988,6 +988,12 @@ pub enum OverlayCommand {
     VoiceSetVad(Option<bool>),
     /// Play a short 440 Hz stereo audio test burst (`F8 voice_test`).
     VoiceTest,
+    /// F06 player blocking console command (`block <pid|name> [voice|text|both]`,
+    /// `unblock <pid|name|blk:...>`, `blocks [clear]`).
+    PlayerBlockConsole {
+        cmd: String,
+        args: String,
+    },
 }
 
 /// Live camera projection state sampled from `grcViewport` for native-framerate 3D overlays.
@@ -2813,6 +2819,12 @@ impl StandaloneOverlayUi {
                 Some(OverlayCommand::VoiceSetVad(mode))
             }
             "voice_test" => Some(OverlayCommand::VoiceTest),
+            "block" | "unblock" | "blocks" | "blocklist" => {
+                Some(OverlayCommand::PlayerBlockConsole {
+                    cmd: verb.to_ascii_lowercase(),
+                    args: rest.to_owned(),
+                })
+            }
             "diag" | "diagnostics" => {
                 self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
                 Some(OverlayCommand::ExportDiagnostics)
@@ -2863,7 +2875,7 @@ impl StandaloneOverlayUi {
             }
             "help" => {
                 self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | PHOTO | CAPTURE | GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | SAY <MSG> | CLEAR | QUIT",
+                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | PHOTO | CAPTURE | GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | BLOCK <PID|NAME> [VOICE|TEXT|BOTH] | UNBLOCK <PID|NAME|BLK:...> | BLOCKS [CLEAR] | SAY <MSG> | CLEAR | QUIT",
                 );
                 self.push_console_log(
                     "ANY OTHER LINE GOES TO RESOURCES AND THE SERVER AS /<LINE> (HELD WHILE JOINING)",
