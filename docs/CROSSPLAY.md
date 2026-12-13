@@ -117,7 +117,8 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
   ones, so singleplayer settings of the shell never reach a multiplayer session.
 - The controller options (`DS_TRIGGERS`, `PROMPTS`) and the upscaler folders (`DLSS_PATH`,
   `FSR_PATH`, next to the host program) are sent under the host's own prefix and, as before,
-  under the `LARP_` names.
+  under the `LARP_` names. VODKA gets no `DS_TRIGGERS`: unset, it turns the trigger effects on
+  only while a PlayStation pad is connected, while `1` would force them on Xbox pads too.
 - The mod reads `VICTORY_DATA_DIR` when `LARP_DATA_DIR` is not set.
 - The build descriptor carries the host runtime (record 6, left out when unknown). The server
   logs it per player: `americasm/2.0.0 on vodka proto 2..=2 ...`. Launchers set
@@ -134,6 +135,43 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
   `AMERICASM_HOST` in their launcher to label them.
 - The D3D12 overlay hooks the host's swap chain. OceanDrive has its own renderer path and is the
   most likely place for an overlay difference.
+
+### Starting VODKA from the official zip
+
+VODKA's zip has no `configure.cmd`, no `D3D12\` runtime, and its program lacks the text
+AmericasM looks for before it sends `--console`. Three things make it play like larp
+(`apps/americasm-installer/src/game_dir.rs`, `host.rs`):
+
+**The game folder.** Starting the game needs `<install folder>\game-dir.txt`: its first line is
+the folder that holds `game_scarlett_master.exe`. larp's `configure.cmd` writes it; for a folder
+with a detected host Setup and Play write it when it is missing. A folder counts only if it
+holds `game_scarlett_master.exe` (and, from the environment or a config file, is an absolute
+path). The sources, first match wins:
+
+1. an existing `game-dir.txt` that points to a game folder (never rewritten);
+2. VODKA's launcher config, `paths.gameDir` in `launcher-config.json`: in the install folder,
+   beside the host program (portable), then `%APPDATA%\app.skuza.vodka\`. It is the player's
+   current choice, so it comes before the variables;
+3. `LARP_GAME_DIR`, then `<host prefix>_GAME_DIR` when the host's prefix differs.
+
+Install, update and repair create the file once the install is whole. Play checks again before
+every start (for installs made earlier); when nothing is found it asks for the folder and keeps
+asking until the folder holds the game or the player cancels. The file is only ever created,
+never replaced, even by a `configure.cmd` that finished a moment before; one that already exists
+and points nowhere is left for the player to fix (it may be a disk that is unplugged). Paths are
+written with `\` separators; `\\?\` paths are refused.
+
+**The D3D12 runtime.** `vodka.exe` loads `D3D12\D3D12Core.dll` from beside itself
+(`D3D12SDKPath`), and the zip does not ship it: `vodka-launcher.exe` or
+`scripts\get-runtimes.ps1` install it. Before a start, a `vodka.exe` that exports
+`D3D12SDKPath` and has no such file is refused with "Open vodka-launcher.exe once and install
+the runtimes"; nothing is downloaded. An older build or another fork called `vodka.exe` without
+that export is not checked.
+
+**The console.** `--console series-x|series-s` is how the Series S switch reaches the host.
+VODKA's program is built with clap, so the text `--console series-s` is not in the file; a
+program named `vodka.exe` that holds `console`, `series-x` and `series-s` is sent the flag
+(`series-s` with the switch on, `series-x` otherwise, VODKA's own default).
 
 ## Supporting forks nobody listed
 

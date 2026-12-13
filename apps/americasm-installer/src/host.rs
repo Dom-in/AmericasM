@@ -482,6 +482,30 @@ fn runs_before<'a>(bytes: &'a [u8], suffix: &[u8]) -> Vec<&'a [u8]> {
     out
 }
 
+/// A file VODKA's zip does not ship: its D3D12 runtime. `vodka.exe` loads it from `.\\D3D12\\`
+/// (`D3D12SDKPath`); without it there is no D3D12 device and the window just closes.
+const VODKA_D3D12_CORE: [&str; 2] = ["D3D12", "D3D12Core.dll"];
+
+/// Checks the runtime files the host cannot start without. Only `vodka` has any: its zip leaves
+/// the runtimes to `vodka-launcher.exe` (or `scripts\get-runtimes.ps1`). Nothing is downloaded.
+/// A program that does not export `D3D12SDKPath` (an older build, or another fork that is just
+/// called `vodka.exe`) never looks in `D3D12\`, so it is not refused.
+pub fn check_host_runtimes(host: &HostProfile) -> Result<(), crate::InstallerError> {
+    let Some(dir) = host.exe.parent().filter(|_| host.name == "vodka") else {
+        return Ok(());
+    };
+    let core = dir.join(VODKA_D3D12_CORE[0]).join(VODKA_D3D12_CORE[1]);
+    let uses_sdk_path = read_capped(&host.exe, MAX_SCAN_BYTES)
+        .is_some_and(|bytes| find(&bytes, b"D3D12SDKPath").is_some());
+    if uses_sdk_path && !core.is_file() {
+        return Err(crate::InstallerError::Manifest(format!(
+            "vodka runtimes missing: '{}' not found",
+            core.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Text a host program of the larp line carries when it takes `--console series-x|series-s`.
 const CONSOLE_FLAG_MARKER: &[u8] = b"--console series-s";
 
@@ -489,8 +513,19 @@ const CONSOLE_FLAG_MARKER: &[u8] = b"--console series-s";
 /// title sees (Series X or Series S: device type and memory) from this flag, else from its own
 /// settings menu; it reads no variable for it. A fork without the flag is left alone.
 pub fn accepts_console_flag(exe: &Path) -> bool {
-    read_capped(exe, MAX_SCAN_BYTES)
-        .is_some_and(|bytes| find(&bytes, CONSOLE_FLAG_MARKER).is_some())
+    read_capped(exe, MAX_SCAN_BYTES).is_some_and(|bytes| {
+        find(&bytes, CONSOLE_FLAG_MARKER).is_some()
+            // VODKA's program has the flag too, but its command line comes from clap, so the
+            // text `--console series-s` is not in the file, only the values `series-x` and
+            // `series-s`. They are trusted only in the program called `vodka.exe`: another fork
+            // that merely holds those words is not sent a flag it may reject.
+            || (exe
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
+                && find(&bytes, b"console").is_some()
+                && find(&bytes, b"series-s").is_some()
+                && find(&bytes, b"series-x").is_some())
+    })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -816,9 +851,14 @@ impl HostProfile {
             text(target_dir.join(MODS_SUBDIR)),
         );
         // Controller trigger feedback and button prompts (DualSense-style) go under the host's
-        // own prefix and, as before, under the `LARP_` names for every host.
+        // own prefix and, as before, under the `LARP_` names for every host. VODKA is left without
+        // `DS_TRIGGERS`: unset, it turns them on only while a PlayStation pad is connected, and
+        // `1` would force the PS5 rumble curve on Xbox pads too (VODKA's own launcher leaves it
+        // unset for the same reason).
         for name in [prefix.as_str(), "LARP"] {
-            env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
+            if self.name != "vodka" {
+                env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
+            }
             env.insert(format!("{name}_PROMPTS"), "auto".to_owned());
         }
     }
