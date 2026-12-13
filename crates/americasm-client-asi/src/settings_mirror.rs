@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 pub const TITLE_DIR: &str = "7952987A";
 /// Opt-out switch: multiplayer keeps its own settings file.
 pub const KEEP_ENV: &str = "AMERICASM_KEEP_MP_SETTINGS";
+/// Singleplayer's data folder, when the launcher knows it.
+pub const SP_DATA_ENV: &str = "AMERICASM_SP_DATA_DIR";
 /// Where the last mirrored singleplayer file is remembered (a BLAKE3 hash, or `none`).
 pub const MARKER_FILE: &str = "americasm-sp-mirror.txt";
 /// Multiplayer's own file, kept when it is replaced.
@@ -215,7 +217,12 @@ pub fn mirror_for_this_run(dll_dir: Option<&Path>) {
     else {
         return;
     };
-    let Some(sp_data) = sp_data_dir_for_run(dll_dir, from_host_variable) else {
+    // The launcher names singleplayer's folder when it knows it (VODKA keeps it where its own
+    // launcher says, not beside `mods\`).
+    let named = std::env::var_os(SP_DATA_ENV)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let Some(sp_data) = named.or_else(|| sp_data_dir_for_run(dll_dir, from_host_variable)) else {
         return;
     };
     let keep = std::env::var(KEEP_ENV).is_ok_and(|v| v.trim() == "1");
