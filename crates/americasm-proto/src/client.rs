@@ -560,7 +560,9 @@ pub struct ClientTransport {
     first_unreliable_seq: u32,
     seen_unreliable_seq: u32,
     seen_unreliable_bits: u64,
-    last_rx_unreliable_seq: u32,
+    /// A loss may have swallowed the start of the next sparse player batch,
+    /// even if the first packet after the gap carries vehicle state.
+    gap_before_snapshot: bool,
     pending_snapshot_tick: Option<u32>,
     pending_snapshot_seen: BTreeSet<PlayerId>,
     pending_snapshot_had_gap: bool,
@@ -656,7 +658,7 @@ impl ClientTransport {
             first_unreliable_seq: 0,
             seen_unreliable_seq: 0,
             seen_unreliable_bits: 0,
-            last_rx_unreliable_seq: 0,
+            gap_before_snapshot: false,
             pending_snapshot_tick: None,
             pending_snapshot_seen: BTreeSet::new(),
             pending_snapshot_had_gap: false,
@@ -949,7 +951,7 @@ impl ClientTransport {
         self.first_unreliable_seq = 0;
         self.seen_unreliable_seq = 0;
         self.seen_unreliable_bits = 0;
-        self.last_rx_unreliable_seq = 0;
+        self.gap_before_snapshot = false;
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
         self.pending_snapshot_had_gap = false;
@@ -2135,24 +2137,18 @@ impl ClientTransport {
             self.record_rtt_ms(rtt.as_millis().min(u128::from(u32::MAX)) as u32);
         }
 
-        // Track unreliable packet sequence continuity to detect dropped chunks in multi-packet ticks.
-        let mut unreliable_seq_gap = false;
-        if matches!(pkt.payload, PacketPayload::Unreliable(_)) && pkt.header.seq != 0 {
-            self.note_unreliable_rx(pkt.header.seq);
-            if self.last_rx_unreliable_seq != 0 {
-                let delta = pkt.header.seq.wrapping_sub(self.last_rx_unreliable_seq) as i32;
-                if delta > 1 {
-                    unreliable_seq_gap = true;
-                    if self.pending_snapshot_tick.is_some() {
-                        self.pending_snapshot_had_gap = true;
-                    }
-                }
-                if delta > 0 {
-                    self.last_rx_unreliable_seq = pkt.header.seq;
-                }
-            } else {
-                self.last_rx_unreliable_seq = pkt.header.seq;
+        let mut forward = false;
+        if matches!(pkt.payload, PacketPayload::Unreliable(_)) {
+            let seq = pkt.header.seq;
+            let prev = self.seen_unreliable_seq;
+            forward = seq != 0 && (prev == 0 || (seq.wrapping_sub(prev) as i32) > 0);
+            if forward && seq != prev.wrapping_add(1).max(1) {
+                // With no chunk count on the wire, either side of a sequence
+                // gap can be incomplete. Never use such a tick as a delta base.
+                self.pending_snapshot_had_gap = true;
+                self.gap_before_snapshot = true;
             }
+            self.note_unreliable_rx(seq);
         }
 
         match pkt.payload {
@@ -2180,33 +2176,24 @@ impl ClientTransport {
                 states,
             }) => {
                 if self.status != ConnectionStatus::Connected {
+                    self.gap_before_snapshot |= forward;
                     return;
                 }
                 let wire_server_ms = self.unwrap_server_time_ms(server_time_ms, now_ms);
                 self.record_tick_time(server_tick, wire_server_ms);
                 let snapshot_interval = self.snapshot_interval_ms();
 
-                // Chunked snapshot ACK fence: if a newer tick arrives after a previous pending tick,
-                // only promote the previous pending tick when NO unreliable packet gap occurred
-                // (proving no chunk of that tick was dropped on the wire).
-                if let Some(prev_tick) = self.pending_snapshot_tick
-                    && server_tick != prev_tick
-                {
-                    if (server_tick.wrapping_sub(prev_tick) as i32) > 0 {
-                        if !self.pending_snapshot_had_gap && !unreliable_seq_gap {
-                            self.promote_acked_snapshot_tick(prev_tick);
-                        }
+                // Late chunks can update actors, but cannot open or seal an ACK batch.
+                if forward {
+                    let gap = std::mem::take(&mut self.gap_before_snapshot);
+                    let prev = self
+                        .pending_snapshot_tick
+                        .unwrap_or(self.last_rx_snapshot_tick);
+                    if prev == 0 || (server_tick.wrapping_sub(prev) as i32) > 0 {
+                        self.finish_snapshot_batch();
                         self.pending_snapshot_tick = Some(server_tick);
-                        self.pending_snapshot_seen.clear();
-                        self.pending_snapshot_had_gap = false;
+                        self.pending_snapshot_had_gap = gap;
                     }
-                } else if self.pending_snapshot_tick.is_none()
-                    && (self.last_rx_snapshot_tick == 0
-                        || (server_tick.wrapping_sub(self.last_rx_snapshot_tick) as i32) > 0)
-                {
-                    self.pending_snapshot_tick = Some(server_tick);
-                    self.pending_snapshot_seen.clear();
-                    self.pending_snapshot_had_gap = false;
                 }
 
                 let count = states.len();
@@ -2218,9 +2205,15 @@ impl ClientTransport {
                     let id = state.player_id;
                     // Never resurrect a recently-left or unknown peer from unreliable snapshots.
                     if self.reject_departed_update(id, server_tick) {
+                        self.pending_snapshot_had_gap |=
+                            self.pending_snapshot_tick == Some(server_tick);
                         continue;
                     }
                     let Some(peer) = self.remote_players.get_mut(&id) else {
+                        // The reliable join may still be in flight. ACKing this
+                        // batch would let the server suppress the missing pose.
+                        self.pending_snapshot_had_gap |=
+                            self.pending_snapshot_tick == Some(server_tick);
                         continue;
                     };
                     if self.pending_snapshot_tick == Some(server_tick) {
@@ -2233,12 +2226,10 @@ impl ClientTransport {
                 // Promote immediately once all currently known remote peers have been covered
                 // (single-packet tick or final chunk of a multi-packet tick).
                 if self.pending_snapshot_tick == Some(server_tick)
-                    && !self.pending_snapshot_had_gap
-                    && self.pending_snapshot_seen.len() >= self.remote_players.len()
+                    && !self.pending_snapshot_seen.is_empty()
+                    && self.pending_snapshot_seen.len() == self.remote_players.len()
                 {
-                    self.promote_acked_snapshot_tick(server_tick);
-                    self.pending_snapshot_tick = None;
-                    self.pending_snapshot_seen.clear();
+                    self.finish_snapshot_batch();
                 }
 
                 events.push(ClientEvent::SnapshotReceived { server_tick, count });
@@ -2249,13 +2240,10 @@ impl ClientTransport {
                 ..
             }) => {
                 let _ = self.unwrap_server_time_ms(server_time_ms, now_ms);
-                if let Some(prev_tick) = self.pending_snapshot_tick
-                    && !self.pending_snapshot_had_gap
-                    && !unreliable_seq_gap
-                {
-                    self.promote_acked_snapshot_tick(prev_tick);
-                    self.pending_snapshot_tick = None;
-                    self.pending_snapshot_seen.clear();
+                // Keepalives are issued between complete snapshot broadcasts.
+                if forward {
+                    self.finish_snapshot_batch();
+                    self.gap_before_snapshot = false;
                 }
                 let sample = self.elapsed_ms_u32(now).saturating_sub(client_time_ms);
                 self.record_rtt_ms(sample);
@@ -2844,6 +2832,15 @@ impl ClientTransport {
                 .is_some_and(|&last| (tick.wrapping_sub(last) as i32) <= 0)
     }
 
+    fn finish_snapshot_batch(&mut self) {
+        if let Some(tick) = self.pending_snapshot_tick.take()
+            && !self.pending_snapshot_had_gap
+        {
+            self.promote_acked_snapshot_tick(tick);
+        }
+        self.pending_snapshot_seen.clear();
+    }
+
     fn promote_acked_snapshot_tick(&mut self, tick: u32) {
         note_tick_in_window(
             &mut self.last_rx_snapshot_tick,
@@ -3021,7 +3018,7 @@ impl ClientTransport {
         self.first_unreliable_seq = 0;
         self.seen_unreliable_seq = 0;
         self.seen_unreliable_bits = 0;
-        self.last_rx_unreliable_seq = 0;
+        self.gap_before_snapshot = false;
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
         self.pending_snapshot_had_gap = false;
@@ -3855,6 +3852,81 @@ mod tests {
                 .and_then(|rp| rp.latest_state())
                 .map(|s| s.pos[0]),
             Some(12.0)
+        );
+    }
+
+    #[test]
+    fn only_complete_snapshot_ticks_enter_the_ack_window() {
+        let chunk = |seq, tick, id| {
+            let mut packet = seat_peer_packet(tick, id, tick, -1);
+            packet.header.seq = seq;
+            packet
+        };
+        let keepalive = |seq| {
+            let mut packet = vehicle_update(seq, vec![]);
+            packet.payload = PacketPayload::Unreliable(UnreliableMsg::KeepaliveAck {
+                nonce: 1,
+                client_time_ms: 0,
+                server_time_ms: 100,
+            });
+            packet
+        };
+        let now = Instant::now();
+        for lost in 4..=6 {
+            for reordered in [false, true] {
+                let mut client = connected_client_with_peers(&[2, 3, 4]);
+                let mut events = Vec::new();
+                for (seq, id) in [(1, 2), (2, 3), (3, 4)] {
+                    client.handle_packet(chunk(seq, 1, id), now, 100, &mut events);
+                }
+                assert_eq!(client.last_rx_snapshot_tick(), 1);
+                if reordered {
+                    client.handle_packet(vehicle_update(7, vec![]), now, 140, &mut events);
+                }
+                for (seq, id) in [(4, 2), (5, 3), (6, 4)] {
+                    if seq != lost {
+                        client.handle_packet(chunk(seq, 2, id), now, 140, &mut events);
+                    }
+                }
+                if !reordered {
+                    client.handle_packet(vehicle_update(7, vec![]), now, 140, &mut events);
+                }
+                client.handle_packet(keepalive(8), now, 150, &mut events);
+                assert_eq!(
+                    client.last_rx_snapshot_tick(),
+                    1,
+                    "lost seq {lost}, reordered {reordered}"
+                );
+                // A later intact sparse tick still advances the window without filling the hole.
+                client.handle_packet(chunk(9, 3, 2), now, 180, &mut events);
+                client.handle_packet(keepalive(10), now, 190, &mut events);
+                assert_eq!(
+                    (client.last_rx_snapshot_tick(), client.rx_tick_bits),
+                    (3, 0b101)
+                );
+            }
+        }
+
+        // A vehicle can expose the missing first packet before the remaining player chunk.
+        let mut client = connected_client_with_peers(&[2, 3]);
+        let mut events = Vec::new();
+        client.handle_packet(vehicle_update(2, vec![]), now, 100, &mut events);
+        client.handle_packet(chunk(3, 1, 3), now, 100, &mut events);
+        client.handle_packet(keepalive(4), now, 110, &mut events);
+        assert_eq!(client.last_rx_snapshot_tick(), 0);
+    }
+
+    #[test]
+    fn a_pose_arriving_before_player_join_is_not_a_received_baseline() {
+        let now = Instant::now();
+        let mut client = connected_client_with_peers(&[2]);
+        let mut events = Vec::new();
+        client.handle_packet(seat_peer_packet(1, 3, 1, -1), now, 100, &mut events);
+        client.handle_packet(seat_peer_packet(2, 2, 2, -1), now, 140, &mut events);
+        assert_eq!(client.last_rx_snapshot_tick(), 2);
+        assert_eq!(
+            client.rx_tick_bits, 1,
+            "tick 1 was ignored before PlayerJoined"
         );
     }
 
