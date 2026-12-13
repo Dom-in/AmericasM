@@ -1552,6 +1552,8 @@ struct RemoteAvatar {
     /// Vehicle (net id, seat, engine pointer) the ped was last warped into. The pointer is part
     /// of it so a vehicle re-created under the same net id gets its driver back.
     seated_veh: Option<SeatTarget>,
+    /// A valid sampled seat whose car has not streamed in yet. No pointer is cached.
+    waiting_for_car: bool,
     /// Seat warp still being retried: a new vehicle gets its seat component only 75–800 ms after
     /// it is created, and the engine refuses the warp until then.
     seat_try: Option<SeatTry>,
@@ -1561,6 +1563,13 @@ struct RemoteAvatar {
 }
 
 impl RemoteAvatar {
+    fn pause_walk(&mut self, stop: impl FnOnce(u32)) {
+        if self.loco.active_move_task {
+            stop(self.handle);
+        }
+        self.loco.reset_after_snap();
+    }
+
     fn begin_seat_request(&mut self, target: SeatTarget, now: Instant) -> SeatTry {
         if let Some(t) = self.seat_try
             && t.target == target
@@ -1619,6 +1628,7 @@ type SeatTarget = (NetEntityId, i8, usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AvatarDestination {
     OnFoot,
+    WaitingForCar,
     Seat(SeatTarget),
 }
 
@@ -3357,7 +3367,7 @@ impl StandaloneWorldSync {
         });
         match car {
             Some(ptr) => AvatarDestination::Seat((st.veh_net_id, st.seat_idx, ptr)),
-            None => AvatarDestination::OnFoot,
+            None => AvatarDestination::WaitingForCar,
         }
     }
 
@@ -3579,6 +3589,7 @@ impl StandaloneWorldSync {
                 && av.ped_ptr == body
                 && av.missing_comps == 0
                 && !av.downed
+                && !av.waiting_for_car
                 && av.seated_veh.is_none()
                 && av.seat_try.is_none()
                 && av.exit_retry.is_none()
@@ -5106,6 +5117,7 @@ impl StandaloneWorldSync {
             if !is_valid_world_pos(st.pos) {
                 continue;
             }
+            let destination = self.avatar_destination(st, local_veh_net_id, local_veh_ptr);
             // Validate existing avatar handle + vtable; drop & respawn if engine recycled the slot.
             let need_respawn = match self.avatars.get(&pid) {
                 Some(av) => {
@@ -5123,7 +5135,12 @@ impl StandaloneWorldSync {
                         self.despawn_avatar_ped(base, ws, ext, cv, local_veh_ptr, pid, &old, now);
                     }
                 }
-                if st.ped_model == 0 || self.avatars.len() >= MAX_REMOTE_PEDS {
+                // Keep a valid rider on the peer roster. Spawning a walking body at
+                // the car's network position would put it on the road before the car.
+                if destination == AvatarDestination::WaitingForCar
+                    || st.ped_model == 0
+                    || self.avatars.len() >= MAX_REMOTE_PEDS
+                {
                     continue;
                 }
                 if self
@@ -5171,6 +5188,7 @@ impl StandaloneWorldSync {
                             item_try: None,
                             weapon_comps: false,
                             seated_veh: None,
+                            waiting_for_car: false,
                             seat_try: None,
                             exit_retry: None,
                             face_talking: false,
@@ -5194,15 +5212,15 @@ impl StandaloneWorldSync {
                 continue;
             }
 
-            let destination = self.avatar_destination(st, local_veh_net_id, local_veh_ptr);
             let desired_seat = match destination {
                 AvatarDestination::Seat(target) => Some(target),
-                AvatarDestination::OnFoot => None,
+                AvatarDestination::OnFoot | AvatarDestination::WaitingForCar => None,
             };
 
             let Some(av) = self.avatars.get_mut(&pid) else {
                 continue;
             };
+            av.waiting_for_car = destination == AvatarDestination::WaitingForCar;
             // A far, simplified ped lacks components that the engine calls below use without
             // checking (atlas 16.2): leave it alone until it has them again. Checked every
             // PED_GUARD_EVERY ticks, staggered by player.
@@ -5231,13 +5249,12 @@ impl StandaloneWorldSync {
                 self.veh_timeline.render_ms,
                 st.tick_ms,
             );
+            let stop_walk = |handle| {
+                let _ = unsafe { crate::locomotion::clear_primary_move_task(base, ext, handle) };
+                write_ped_velocity(base, ext, handle, [0.0; 3], false);
+            };
             if playout == PedPlayout::Wait {
-                if av.loco.active_move_task {
-                    let _ =
-                        unsafe { crate::locomotion::clear_primary_move_task(base, ext, av.handle) };
-                    write_ped_velocity(base, ext, av.handle, [0.0; 3], false);
-                }
-                av.loco.reset_after_snap();
+                av.pause_walk(stop_walk);
                 continue;
             }
             if !av.ai_configured {
@@ -5423,6 +5440,15 @@ impl StandaloneWorldSync {
                 {
                     let _ = unsafe { engine_request_ped_ragdoll(base, cv, av.handle, 4000, -1, 0) };
                 }
+                av.last_update = now;
+                continue;
+            }
+
+            // Run exit checks on any previous car and process death first. A missing
+            // destination is never a request to walk, even after a long model load.
+            if av.waiting_for_car {
+                av.pause_walk(stop_walk);
+                av.height = PedHeightFollow::default();
                 av.last_update = now;
                 continue;
             }
@@ -13842,12 +13868,43 @@ mod layout_tests {
             item_try: None,
             weapon_comps: false,
             seated_veh: None,
+            waiting_for_car: false,
             seat_try: Some(pending),
             exit_retry: None,
             face_talking: false,
             face_at: None,
             downed: false,
         }
+    }
+
+    #[test]
+    fn rider_destination_waits_for_the_car_until_an_exit_or_a_live_binding() {
+        let world = StandaloneWorldSync::new();
+        let car = NetEntityId(9);
+        let mut st = PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: car,
+            seat_idx: 0,
+            ..Default::default()
+        };
+        // A walking peer's driver claim arrived 61 script frames before its car.
+        // Another local car, even a live one, cannot take the missing car's place.
+        for seat in [0, 1, 2, MAX_VEHICLE_SEAT_IDX] {
+            st.seat_idx = seat;
+            let waiting = world.avatar_destination(&st, NetEntityId(11), Some(0x230000));
+            assert_ne!(waiting, AvatarDestination::OnFoot);
+            assert!(!matches!(waiting, AvatarDestination::Seat(_)));
+            assert_eq!(world.avatar_destination(&st, car, None), waiting);
+            assert_eq!(
+                world.avatar_destination(&st, car, Some(0x240000)),
+                AvatarDestination::Seat((car, seat, 0x240000))
+            );
+        }
+        st.flags = 0;
+        assert_eq!(
+            world.avatar_destination(&st, car, None),
+            AvatarDestination::OnFoot
+        );
     }
 
     #[test]
@@ -14953,6 +15010,32 @@ mod layout_tests {
         );
         assert!(wakes(&world, &[(65538, ptrs[0])]).is_empty(), "entity key");
         std::hint::black_box(&bodies);
+    }
+
+    #[test]
+    fn rider_wait_stops_only_an_owned_walk_and_prevents_wardrobe_restarts() {
+        let now = Instant::now();
+        let mut world = StandaloneWorldSync::new();
+        let id = PlayerId(2);
+        let mut body = [0u8; 256];
+        let mut av = attached_avatar(now, &mut body, (NetEntityId(9), 0, 0x210000), false);
+        av.seat_try = None;
+        av.waiting_for_car = true;
+        av.loco.active_move_task = true;
+        let mut cleared = Vec::new();
+        for _ in 0..61 {
+            av.pause_walk(|handle| cleared.push(handle));
+        }
+        assert_eq!(cleared, [av.handle]);
+        let ptr = av.ped_ptr;
+        world.avatars.insert(id, av);
+        let mut wakes = 0;
+        world.wake_after_equip(&[(2, ptr)], |_| wakes += 1);
+        assert_eq!(wakes, 0);
+        world.avatars.get_mut(&id).unwrap().waiting_for_car = false;
+        world.wake_after_equip(&[(2, ptr)], |_| wakes += 1);
+        assert_eq!(wakes, 1);
+        std::hint::black_box(&body);
     }
 
     #[test]
