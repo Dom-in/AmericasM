@@ -2123,7 +2123,8 @@ impl StandaloneOverlayUi {
         if self.creator_name.trim().is_empty() {
             let trimmed = default_name.trim();
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Player") {
-                self.creator_name = trimmed.chars().take(28).collect();
+                self.creator_name.clear();
+                self.append_creator_name(trimmed.chars());
             }
         }
     }
@@ -3583,10 +3584,42 @@ impl StandaloneOverlayUi {
         self.creator_locked_groups = locked;
     }
 
+    const MAX_CREATOR_NAME_CHARS: usize = 28;
+    const MAX_CREATOR_NAME_PART_BYTES: usize = 32;
+
+    fn creator_name_fits_budget(candidate: &str) -> bool {
+        if candidate.chars().count() > Self::MAX_CREATOR_NAME_CHARS {
+            return false;
+        }
+        let trimmed = candidate.trim();
+        match trimmed.split_once(char::is_whitespace) {
+            Some((first, last)) => {
+                first.trim().len() <= Self::MAX_CREATOR_NAME_PART_BYTES
+                    && last.trim().len() <= Self::MAX_CREATOR_NAME_PART_BYTES
+            }
+            None => trimmed.len() <= Self::MAX_CREATOR_NAME_PART_BYTES,
+        }
+    }
+
+    fn append_creator_name(&mut self, chars: impl Iterator<Item = char>) {
+        for ch in chars {
+            let prev_len = self.creator_name.len();
+            self.creator_name.push(ch);
+            if !Self::creator_name_fits_budget(&self.creator_name) {
+                self.creator_name.truncate(prev_len);
+                break;
+            }
+        }
+    }
+
     fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
         let name = self.creator_name.trim().to_owned();
-        if name.len() < 2 {
+        if name.chars().count() < 2 {
             self.creator_error = Some("Enter a character name (at least 2 characters).".to_owned());
+            return None;
+        }
+        if !Self::creator_name_fits_budget(&name) {
+            self.creator_error = Some("Character name is too long.".to_owned());
             return None;
         }
         self.creator_error = None;
@@ -3693,9 +3726,7 @@ impl StandaloneOverlayUi {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
             }
-            if self.creator_name.len() < 28 {
-                self.creator_name.push(ch);
-            }
+            self.append_creator_name(std::iter::once(ch));
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             self.append_chat_text(std::iter::once(ch));
         }
@@ -3758,12 +3789,7 @@ impl StandaloneOverlayUi {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
             }
-            for ch in sanitized.chars() {
-                if self.creator_name.len() >= 28 {
-                    break;
-                }
-                self.creator_name.push(ch);
-            }
+            self.append_creator_name(sanitized.chars());
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             self.append_chat_text(sanitized.chars());
         }
@@ -4123,6 +4149,7 @@ impl StandaloneOverlayUi {
                     h.str(&self.creator_name);
                     h.bool(self.creator_name_select_all);
                     h.usize(self.creator_preset_idx);
+                    h.u64(self.creator_appearance.ped_model);
                     h.bool(self.creator_face_zoom);
                     h.u32(u32::from(self.creator_appearance.hair_style));
                     h.u8(self.creator_appearance.hair_color);
@@ -4166,7 +4193,9 @@ impl StandaloneOverlayUi {
                     h.usize(self.creator_looks.len());
                     h.usize(self.creator_look_pos);
                     h.bool(self.creator_game_characters);
-                    h.usize(self.creator_locked_groups.len());
+                    for g in PedGroup::ALL {
+                        h.bool(self.creator_locked_groups.contains(&g));
+                    }
                     h.opt_hit_action(self.hovered_hit_action());
                 }
                 if self.netgraph_open || self.devhud_open {
@@ -10522,5 +10551,101 @@ mod ground_ring_tests {
         assert!(drawn.area() * 6 < canvas.full_rect().area(), "{drawn:?}");
         let px = pixel_at(&canvas, &cam, [1.5 - ring_band_width(1.5) * 0.5, 0.0, 0.0]);
         assert!(px[3] >= 200);
+    }
+}
+
+#[cfg(test)]
+mod u18_creator_tests {
+    use super::*;
+
+    #[test]
+    fn creator_fingerprint_invalidates_on_equal_size_lock_swap_and_nonpreset_model_change() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.screen = OverlayScreen::InWorld;
+        ui.creator_open = true;
+        let hud = InWorldHudSnapshot::default();
+
+        ui.set_creator_character_rules(true, vec![PedGroup::Police]);
+        let fp_police = ui.compute_ui_fingerprint(1280, 720, &hud);
+
+        ui.set_creator_character_rules(true, vec![PedGroup::Story]);
+        let fp_story = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_police, fp_story,
+            "swapping equal-size locked group sets must invalidate creator UI fingerprint"
+        );
+
+        ui.creator_preset_idx = 0;
+        ui.creator_appearance.ped_model = 0x1111_2222_3333_4444;
+        let fp_model_a = ui.compute_ui_fingerprint(1280, 720, &hud);
+
+        ui.creator_appearance.ped_model = 0x5555_6666_7777_8888;
+        let fp_model_b = ui.compute_ui_fingerprint(1280, 720, &hud);
+        assert_ne!(
+            fp_model_a, fp_model_b,
+            "selecting two different non-preset ped models must invalidate creator UI fingerprint"
+        );
+    }
+
+    #[test]
+    fn creator_default_name_uses_the_same_budget_as_typed_input() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.open_character_creator(&"Å".repeat(20));
+        assert_eq!(ui.creator_name, "Å".repeat(16));
+    }
+
+    #[test]
+    fn creator_name_rejects_single_multibyte_char_and_enforces_post_append_utf8_budget() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.screen = OverlayScreen::InWorld;
+        ui.creator_open = true;
+
+        // Single multibyte character "Å" is 2 UTF-8 bytes but only 1 display character.
+        ui.on_text_char('Å');
+        assert!(
+            ui.submit_character_creator().is_none(),
+            "single character 'Å' must be rejected by >= 2 character rule"
+        );
+        assert!(ui.creator_error.is_some());
+
+        // "Åsa" is 3 characters (4 UTF-8 bytes) and must be accepted.
+        ui.on_text_char('s');
+        ui.on_text_char('a');
+        assert!(matches!(
+            ui.submit_character_creator(),
+            Some(OverlayCommand::CreateCharacter { ref name, .. }) if name == "Åsa"
+        ));
+
+        // 16 'Å' chars = 32 UTF-8 bytes (server MAX_NAME_LEN = 32 bytes per part).
+        // Typing or pasting a 17th 'Å' without a space would exceed 32 bytes and be rejected by server.
+        ui.creator_name.clear();
+        for _ in 0..17 {
+            ui.on_text_char('Å');
+        }
+        assert_eq!(ui.creator_name.chars().count(), 16);
+        assert_eq!(ui.creator_name.len(), 32);
+
+        // Same budget on paste: pasting 18 'Å's must stop at 16 (32 UTF-8 bytes).
+        ui.creator_name.clear();
+        ui.on_paste(&"Å".repeat(18));
+        assert_eq!(ui.creator_name.chars().count(), 16);
+        assert_eq!(ui.creator_name.len(), 32);
+
+        // 27 ASCII chars + 'Å' = 28 display chars (29 UTF-8 bytes <= 32): post-append candidate fits.
+        ui.creator_name.clear();
+        ui.on_paste(&"a".repeat(27));
+        ui.on_text_char('Å');
+        assert_eq!(ui.creator_name.chars().count(), 28);
+        assert_eq!(ui.creator_name.len(), 29);
+        // 29th display char must be rejected even though bytes < 32.
+        ui.on_text_char('z');
+        assert_eq!(ui.creator_name.chars().count(), 28);
+
+        // Two-part multibyte name: 14 'Å' (28 bytes) + ' ' + 13 'Å' (26 bytes) = 28 chars total.
+        ui.creator_name.clear();
+        let two_part = format!("{} {}", "Å".repeat(14), "Å".repeat(13));
+        ui.on_paste(&two_part);
+        assert_eq!(ui.creator_name, two_part);
+        assert!(ui.submit_character_creator().is_some());
     }
 }
