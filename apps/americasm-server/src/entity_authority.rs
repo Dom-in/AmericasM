@@ -1094,8 +1094,14 @@ impl EntityAuthority {
         }
         // Refresh idle-GC timestamp on exit so a vehicle occupied for a long stretch is never
         // evicted immediately when the occupant steps out.
-        if self.find_idx(net_id).is_ok() {
+        if let Ok(idx) = self.find_idx(net_id) {
             self.last_active_tick.insert(net_id, self.current_tick);
+            // Clear residual velocity when the driver vacates seat 0 so a lost or
+            // UDP-reordered Park packet cannot strand a driverless vehicle moving.
+            if seat_idx == DRIVER_SEAT_IDX {
+                self.vehicles[idx].vel = [0.0; 3];
+                self.vehicles[idx].ang_vel = [0.0; 3];
+            }
         }
         self.sync_vehicle_seat_list(net_id);
         Some((net_id, seat_idx))
@@ -1493,6 +1499,12 @@ impl EntityAuthority {
     ) -> Vec<OwnershipTransfer> {
         let _ = self.release_player_seat(disconnected);
         let _ = self.prune_orphaned_on_disconnect(disconnected);
+        let mut owned_counts: HashMap<PlayerId, usize> = HashMap::new();
+        for v in &self.vehicles {
+            if v.owner.is_valid() && v.owner != disconnected {
+                *owned_counts.entry(v.owner).or_insert(0) += 1;
+            }
+        }
         let mut transfers = Vec::new();
         for veh in &mut self.vehicles {
             veh.seat_occupants.retain(|&(_, pid)| pid != disconnected);
@@ -1504,8 +1516,31 @@ impl EntityAuthority {
                 .get(&veh.net_id)
                 .copied()
                 .unwrap_or(DEFAULT_ROUTING_BUCKET);
-            let new_owner = nearest_player_in_bucket(veh.pos, veh_bucket, disconnected, candidates)
-                .map_or(PlayerId::NONE, |(id, _)| id);
+            // Prefer a remaining seated passenger in the same bucket before falling back
+            // to the nearest quota-eligible bystander.
+            let passenger_candidate = veh.seat_occupants.iter().find_map(|&(_, pid)| {
+                (pid != disconnected
+                    && pid.is_valid()
+                    && candidates
+                        .iter()
+                        .any(|&(id, _, b)| id == pid && b == veh_bucket))
+                .then_some(pid)
+            });
+            let new_owner = if let Some(p) = passenger_candidate {
+                *owned_counts.entry(p).or_insert(0) += 1;
+                p
+            } else if let Some((best_id, _)) = nearest_eligible_player_in_bucket(
+                veh.pos,
+                veh_bucket,
+                disconnected,
+                candidates,
+                &owned_counts,
+            ) {
+                *owned_counts.entry(best_id).or_insert(0) += 1;
+                best_id
+            } else {
+                PlayerId::NONE
+            };
             veh.owner = new_owner;
             let next_epoch = self
                 .leases
@@ -2294,6 +2329,113 @@ mod tests {
         assert_eq!(disc.len(), 1);
         assert_eq!(disc[0].new_owner, PlayerId(3));
         assert_eq!(auth.owner_of(net_id), Some(PlayerId(3)));
+    }
+
+    #[test]
+    fn disconnect_migration_prefers_seated_passenger_over_closer_bystander_and_zeros_vel() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let car_pos = [100.0, 200.0, 10.0];
+        let veh = VehicleState {
+            pos: car_pos,
+            vel: [12.0, -3.0, 0.0],
+            ang_vel: [0.0, 0.0, 0.4],
+            ..VehicleState::default()
+        };
+        let (net_id, _) = auth
+            .register_or_update_in_bucket(PlayerId(1), 0, veh, &mut next_id)
+            .unwrap();
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        assert_eq!(auth.try_reserve_seat(PlayerId(2), net_id, 1), Ok(None));
+
+        // Bystander (Player 3) is closer to veh.pos than Passenger (Player 2),
+        // yet the seated passenger must inherit ownership when Driver 1 disconnects.
+        let disc = auth.migrate_on_disconnect_in_bucket(
+            PlayerId(1),
+            &[
+                (PlayerId(2), [102.0, 200.0, 10.0], 0),
+                (PlayerId(3), [100.5, 200.0, 10.0], 0),
+            ],
+        );
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].new_owner, PlayerId(2));
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(2)));
+        let v = auth.vehicle(net_id).unwrap();
+        assert_eq!(v.vel, [0.0; 3]);
+        assert_eq!(v.ang_vel, [0.0; 3]);
+        assert_eq!(v.seat_occupants, [(1, PlayerId(2))]);
+    }
+
+    #[test]
+    fn disconnect_migration_respects_bystander_vehicle_quota() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let car_pos = [100.0, 200.0, 10.0];
+        // Bystander Player 2 already owns MAX_VEHICLES_PER_PLAYER vehicles.
+        for i in 0..MAX_VEHICLES_PER_PLAYER {
+            let v = VehicleState {
+                pos: [10.0 * i as f32, 0.0, 10.0],
+                ..VehicleState::default()
+            };
+            auth.register_or_update_in_bucket(PlayerId(2), 0, v, &mut next_id)
+                .unwrap();
+        }
+        let (net_id, _) = auth
+            .register_or_update_in_bucket(
+                PlayerId(1),
+                0,
+                VehicleState {
+                    pos: car_pos,
+                    ..VehicleState::default()
+                },
+                &mut next_id,
+            )
+            .unwrap();
+        let disc = auth.migrate_on_disconnect_in_bucket(
+            PlayerId(1),
+            &[
+                (PlayerId(2), [100.5, 200.0, 10.0], 0),
+                (PlayerId(3), [105.0, 200.0, 10.0], 0),
+            ],
+        );
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].new_owner, PlayerId(3));
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(3)));
+    }
+
+    #[test]
+    fn driver_exit_handoff_clears_velocity_so_reordered_park_cannot_leave_car_moving() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let pos = [50.0, 60.0, 12.0];
+        let (net_id, _) = auth
+            .register_or_update_in_bucket(
+                PlayerId(1),
+                0,
+                VehicleState {
+                    pos,
+                    vel: [10.0, 0.0, 0.0],
+                    ang_vel: [0.0, 0.0, 0.5],
+                    ..VehicleState::default()
+                },
+                &mut next_id,
+            )
+            .unwrap();
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        assert_eq!(auth.try_reserve_seat(PlayerId(2), net_id, 1), Ok(None));
+
+        let xfer = auth
+            .handoff_on_vehicle_exit(
+                PlayerId(1),
+                net_id,
+                &[(PlayerId(2), pos, 0)],
+            )
+            .expect("handoff to seated passenger");
+        assert_eq!(xfer.new_owner, PlayerId(2));
+        let v = auth.vehicle(net_id).unwrap();
+        assert_eq!(v.pos, pos);
+        assert_eq!(v.vel, [0.0; 3]);
+        assert_eq!(v.ang_vel, [0.0; 3]);
     }
 
     #[test]

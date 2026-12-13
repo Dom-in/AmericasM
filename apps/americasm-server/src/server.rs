@@ -9487,14 +9487,18 @@ impl Server {
     }
 
     fn exit_player_vehicle(&mut self, client_id: PlayerId, now: Instant) {
-        let prev_seat_veh =
-            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
-                self.entity_authority
-                    .player_seat(client_id)
-                    .map(|(net_id, _)| net_id)
-            } else {
-                None
-            };
+        let prev_seat = self.entity_authority.player_seat(client_id);
+        let prev_seat_veh = prev_seat.and_then(|(net_id, seat_idx)| {
+            let infinity = self.config.onesync_population_mode == OneSyncPopulationMode::Infinity;
+            let has_passenger = seat_idx == 0
+                && self.entity_authority.vehicle(net_id).is_some_and(|v| {
+                    v.owner == client_id
+                        && v.seat_occupants
+                            .iter()
+                            .any(|&(_, pid)| pid != client_id && pid.is_valid())
+                });
+            (infinity || has_passenger).then_some(net_id)
+        });
         if let Some(prev_veh_id) = prev_seat_veh {
             let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
                 .clients
@@ -9506,6 +9510,12 @@ impl Server {
                 self.entity_authority
                     .handoff_on_vehicle_exit(client_id, prev_veh_id, &candidates)
             {
+                Self::apply_owner_vehicle_handoff(
+                    &mut self.owner_vehicle,
+                    transfer.net_id,
+                    transfer.old_owner,
+                    transfer.new_owner,
+                );
                 self.onesync_epoch_migrations_total =
                     self.onesync_epoch_migrations_total.saturating_add(1);
                 let bucket = self.entity_authority.bucket_of(transfer.net_id);
@@ -9524,7 +9534,36 @@ impl Server {
         } else {
             let _ = self.entity_authority.release_player_seat(client_id);
         }
-        self.park_owner_vehicle(client_id);
+        if Self::should_park_owner_vehicle(self.owner_vehicle.get(&client_id).copied(), prev_seat) {
+            self.park_owner_vehicle(client_id);
+        }
+    }
+
+    fn should_park_owner_vehicle(
+        owner_veh: Option<NetEntityId>,
+        exited_seat: Option<(NetEntityId, i8)>,
+    ) -> bool {
+        let Some(owned) = owner_veh else {
+            return false;
+        };
+        match exited_seat {
+            Some((exited_vid, _)) => exited_vid == owned,
+            None => true,
+        }
+    }
+
+    fn apply_owner_vehicle_handoff(
+        owner_vehicle: &mut HashMap<PlayerId, NetEntityId>,
+        net_id: NetEntityId,
+        old_owner: PlayerId,
+        new_owner: PlayerId,
+    ) {
+        if owner_vehicle.get(&old_owner) == Some(&net_id) {
+            owner_vehicle.remove(&old_owner);
+        }
+        if new_owner.is_valid() {
+            owner_vehicle.entry(new_owner).or_insert(net_id);
+        }
     }
 
     fn clear_player_seat(state: &mut PlayerState) {
@@ -20072,5 +20111,43 @@ mod tests {
             client.get_state_bag(BagTarget::Global, ASSET_HTTP_PORT_BAG_KEY),
             Some(&BagValue::Int(0))
         );
+    }
+
+    #[test]
+    fn exit_vehicle_owner_map_preserves_passengers_own_car_and_tracks_handoff() {
+        let driver = PlayerId(1);
+        let passenger = PlayerId(2);
+        let own_car = NetEntityId(10);
+        let shared_car = NetEntityId(20);
+
+        // Passenger exiting another player's car must not park their own unrelated car.
+        assert!(!Server::should_park_owner_vehicle(
+            Some(own_car),
+            Some((shared_car, 1))
+        ));
+        // Driver exiting their own driven car must park it.
+        assert!(Server::should_park_owner_vehicle(
+            Some(shared_car),
+            Some((shared_car, 0))
+        ));
+        // Legacy on-foot exit without reserved seat still clears stale owner_vehicle.
+        assert!(Server::should_park_owner_vehicle(Some(shared_car), None));
+        assert!(!Server::should_park_owner_vehicle(
+            None,
+            Some((shared_car, 0))
+        ));
+
+        // Handoff removes old driver mapping and assigns new owner without overwriting
+        // an unrelated driven car owned by the new owner.
+        let mut map = HashMap::from([(driver, shared_car), (passenger, own_car)]);
+        Server::apply_owner_vehicle_handoff(&mut map, shared_car, driver, passenger);
+        assert_eq!(map.get(&driver), None);
+        assert_eq!(map.get(&passenger), Some(&own_car));
+
+        let bystander = PlayerId(3);
+        let mut map2 = HashMap::from([(driver, shared_car)]);
+        Server::apply_owner_vehicle_handoff(&mut map2, shared_car, driver, bystander);
+        assert_eq!(map2.get(&driver), None);
+        assert_eq!(map2.get(&bystander), Some(&shared_car));
     }
 }
