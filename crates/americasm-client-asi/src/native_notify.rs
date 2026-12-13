@@ -75,6 +75,8 @@ pub const MSG_ID_OFF: usize = 0x30;
 /// the wrapper the call to the post function is looked for.
 const HANDLER_WRAPPER_CALL_OFF: usize = 0x7c;
 const WRAPPER_SCAN_LEN: usize = 0x60;
+/// How much of a handler is searched for its hash (the ticker's is at +0xa0).
+const HANDLER_HASH_SCAN_LEN: usize = 0x200;
 
 /// What to post.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,6 +199,28 @@ pub fn call_target(bytes: &[u8], addr: usize) -> Option<usize> {
 /// Whether the code in `bytes` (at `addr`) has a `call rel32` to `target`.
 pub fn calls_target(bytes: &[u8], addr: usize, target: usize) -> bool {
     (0..bytes.len()).any(|i| call_target(&bytes[i..], addr + i) == Some(target))
+}
+
+/// A handler's hash and its offset: the first `mov rcx, imm64; mov [rax], rcx`
+/// (`48 B9 <imm64> 48 89 08`) in `code`, which the handler runs for a negative argument count.
+pub fn handler_hash(code: &[u8]) -> Option<(usize, u64)> {
+    code.windows(13).enumerate().find_map(|(i, w)| {
+        (w[0] == 0x48 && w[1] == 0xb9 && w[10] == 0x48 && w[11] == 0x89 && w[12] == 0x08).then(
+            || {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&w[2..10]);
+                (i, u64::from_le_bytes(raw))
+            },
+        )
+    })
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Keeps the entries `keep` says yes to, in order, at the front; returns how many.
@@ -340,14 +364,32 @@ pub unsafe fn install(base: usize, r: &ResolvedNativeNotify) -> Result<(), Strin
     if !env_switch_on(std::env::var("AMERICASM_NATIVE_NOTIFY").ok().as_deref()) {
         return Err("AMERICASM_NATIVE_NOTIFY=0".into());
     }
-    let mem = crate::process_mem::SelfProcessMemory::new();
     let abs = |rva: usize| base.wrapping_add(rva);
     for (name, rva, hash) in [
         ("ticker", r.ticker_native, TICKER_NATIVE_HASH),
         ("hint", r.hint_native, HINT_NATIVE_HASH),
     ] {
-        if !crate::native_invoker::verify_handler_prologue_hash(&mem, abs(rva), hash) {
-            return Err(format!("{name} native hash not found at rva 0x{rva:x}"));
+        // The hash sits in the handler's negative-argc branch, after the body (+0xa0 here),
+        // past the 48 bytes `native_invoker` scans: read the whole handler.
+        let addr = abs(rva);
+        if !crate::discovery::is_readable_range(addr, HANDLER_HASH_SCAN_LEN) {
+            return Err(format!("{name} native at rva 0x{rva:x} is not readable"));
+        }
+        // SAFETY: readable, checked above.
+        let code = unsafe { std::slice::from_raw_parts(addr as *const u8, HANDLER_HASH_SCAN_LEN) };
+        let found = handler_hash(code);
+        let seen = match found {
+            Some((off, h)) => format!("0x{h:016x} at +0x{off:x}"),
+            None => format!("none; first bytes {}", hex_bytes(&code[..32])),
+        };
+        crate::diag_log::log(
+            "native_notify",
+            &format!("{name} handler rva 0x{rva:x}: expected 0x{hash:016x}, found {seen}"),
+        );
+        if found.map(|(_, h)| h) != Some(hash) {
+            return Err(format!(
+                "{name} native hash not found at rva 0x{rva:x} ({seen})"
+            ));
         }
     }
     for (name, handler, post) in [
@@ -659,6 +701,23 @@ mod tests {
         let code = [0x90, 0x90, 0xe8, 0x0b, 0, 0, 0, 0xc3];
         assert!(calls_target(&code, 0x2000, 0x2012));
         assert!(!calls_target(&code, 0x2000, 0x2013));
+    }
+
+    #[test]
+    fn handler_hash_is_found_past_the_body() {
+        // The ticker handler's tail at +0x9d: `mov rax, [rsi]; mov rcx, imm64; mov [rax], rcx`.
+        let mut code = vec![0xccu8; 0x200];
+        let tail = [
+            0x48, 0x8b, 0x06, 0x48, 0xb9, 0xab, 0x2c, 0x50, 0xd9, 0xa6, 0x39, 0xc4, 0xde, 0x48,
+            0x89, 0x08,
+        ];
+        code[0x9d..0x9d + tail.len()].copy_from_slice(&tail);
+        assert_eq!(handler_hash(&code), Some((0xa0, TICKER_NATIVE_HASH)));
+        // A bare `mov rcx, imm64` is not the hash.
+        let mut bare = vec![0xccu8; 0x40];
+        bare[4..14].copy_from_slice(&tail[3..13]);
+        assert_eq!(handler_hash(&bare), None);
+        assert_eq!(hex_bytes(&[0x48, 0x0b]), "48 0b");
     }
 
     #[test]
