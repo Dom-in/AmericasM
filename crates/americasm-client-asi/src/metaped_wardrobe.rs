@@ -2709,6 +2709,8 @@ const MAX_EQUIP_RETRIES: u8 = 16;
 #[derive(Debug, Default)]
 pub struct MetaPedWardrobeManager {
     jobs: HashMap<u64, PedWardrobeJob>,
+    /// One (ped key, body address) per job that equipped at least one piece this tick.
+    equipped_peds: Vec<(u64, usize)>,
     /// Asset requests this manager made, released once [`REQUEST_HOLD`] has passed.
     held_requests: Vec<(AlignedKey16, std::time::Instant)>,
 }
@@ -2739,6 +2741,7 @@ impl MetaPedWardrobeManager {
     pub fn new() -> Self {
         Self {
             jobs: HashMap::new(),
+            equipped_peds: Vec::new(),
             held_requests: Vec::new(),
         }
     }
@@ -2790,6 +2793,12 @@ impl MetaPedWardrobeManager {
     /// Clears all queued wardrobe jobs.
     pub fn clear(&mut self) {
         self.jobs.clear();
+        self.equipped_peds.clear();
+    }
+
+    /// The jobs that rebuilt a skeleton in the most recent tick.
+    pub(crate) fn equipped_peds(&self) -> &[(u64, usize)] {
+        &self.equipped_peds
     }
 
     /// Queues (or replaces) a non-blocking wardrobe & body-shape application for `ped_key`.
@@ -2880,6 +2889,7 @@ impl MetaPedWardrobeManager {
     /// - Equips resident assets via `metaped_direct_equip_item(ped, key, 1, 0, ...)`.
     /// - Applies guarded removals and `body_set_control_param` body-shape sliders safely.
     pub fn tick(&mut self, base: usize, resolved: &ResolvedMetaPedWardrobe) -> WardrobeTickStats {
+        self.equipped_peds.clear();
         let mut stats = WardrobeTickStats::default();
         if base == 0 {
             return stats;
@@ -2937,6 +2947,7 @@ impl MetaPedWardrobeManager {
                 job.removals_done = true;
             }
 
+            let equipped_before = stats.equipped;
             // 2. Non-blocking async streaming + direct equip for each wardrobe item.
             if can_equip {
                 let build_fn: unsafe extern "C" fn(*mut u8, u32, u32, u32) -> *mut u8 =
@@ -3126,6 +3137,10 @@ impl MetaPedWardrobeManager {
                 for item in &mut job.items {
                     item.state = ItemState::Done;
                 }
+            }
+
+            if stats.equipped > equipped_before {
+                self.equipped_peds.push((ped_key, job.ped_ptr));
             }
 
             // 2b. Beards: rebuild the look through the outfit collection once the beard and its
@@ -3634,6 +3649,71 @@ mod tests {
         let fem_hat = find_item_by_hash(fem_draft.hat_item_hash).expect("female hat");
         assert_eq!(fem_hat.sub_category, "Hats & Caps");
         assert!(fem_hat.gender.matches(WardrobeGender::Female));
+    }
+
+    #[test]
+    fn equipped_bodies_are_reported_once_and_only_after_a_successful_item() {
+        unsafe extern "C" fn build(out: *mut u8, _: u32, _: u32, _: u32) -> *mut u8 {
+            out
+        }
+        unsafe extern "C" fn resident(_: *const u8) -> u8 {
+            1
+        }
+        unsafe extern "C" fn request(
+            _: *mut u8,
+            _: *const u8,
+            _: u32,
+            _: *const AlignedPos4,
+            _: *const RageDelegate,
+            _: *const RageDelegate,
+        ) {
+        }
+        unsafe extern "C" fn equip(
+            _: usize,
+            key: *const u8,
+            _: u32,
+            _: u64,
+            _: *const RageDelegate,
+            _: *const RageDelegate,
+        ) -> u8 {
+            // SAFETY: the manager passes a 16-byte asset key from the live job.
+            unsafe { *key }
+        }
+        let build = build as *const () as usize;
+        let resident = resident as *const () as usize;
+        let request = request as *const () as usize;
+        let equip = equip as *const () as usize;
+        let base = build.min(resident).min(request).min(equip);
+        let resolved = ResolvedMetaPedWardrobe {
+            metaped_build_var12_item: Some(build - base),
+            metaped_is_asset_resident: Some(resident - base),
+            metaped_request_asset: Some(request - base),
+            metaped_direct_equip_item: Some(equip - base),
+            ..Default::default()
+        };
+        let mut manager = MetaPedWardrobeManager::new();
+        let info = [0u8; MODEL_INFO_GENDER_HASH_OFF + 4];
+        let mut ped = [[0u8; 256]; 2];
+        for (i, body) in ped.iter_mut().enumerate() {
+            body[PED_MODEL_INFO_OFF..PED_MODEL_INFO_OFF + size_of::<usize>()]
+                .copy_from_slice(&(info.as_ptr() as usize).to_ne_bytes());
+            let id = (i + 2) as u64;
+            let req = WardrobeRequest {
+                items: vec![1, 2],
+                ..Default::default()
+            };
+            manager.queue_ped_wardrobe(id, body.as_ptr() as usize, [0.; 3], &req);
+            for item in &mut manager.jobs.get_mut(&id).unwrap().items {
+                let mut key = AlignedKey16::default();
+                key.bytes[0] = u8::from(i == 0);
+                item.state = ItemState::ReadyToEquip { key, retries: 0 };
+            }
+        }
+        assert_eq!(manager.tick(base, &resolved).equipped, 2);
+        assert_eq!(manager.equipped_peds(), &[(2, ped[0].as_ptr() as usize)]);
+        assert_eq!(manager.tick(base, &resolved).equipped, 0);
+        assert!(manager.equipped_peds().is_empty());
+        std::hint::black_box((&ped, &info));
     }
 
     #[test]

@@ -3535,6 +3535,16 @@ impl StandaloneWorldSync {
         stats
     }
 
+    fn wake_after_equip(&self, equipped: &[(u64, usize)], mut wake: impl FnMut(&RemoteAvatar)) {
+        if !equipped.is_empty() {
+            for av in self.avatars.values() {
+                if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
+                    wake(av);
+                }
+            }
+        }
+    }
+
     /// Moves the car the local player drives to `pos`, keeping its rotation. Server
     /// corrections (anticheat snapbacks) use it with `warp`, because teleporting only the
     /// ped leaves the car, and the driver with it, where it was.
@@ -4075,24 +4085,19 @@ impl StandaloneWorldSync {
         }
         self.applied_appearances
             .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
-        let wstats = self.tick_wardrobe(title);
-        if wstats.equipped > 0 {
-            // Re-wake RAGE9's standing locomotion graph on remote peds whenever MetaPed wardrobe
-            // equip rebuilds their skeleton, preventing post-equip T-pose/A-pose.
-            for av in self.avatars.values() {
-                if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
-                    let _ = unsafe {
-                        crate::locomotion::issue_go_to_point_task(
-                            title.base,
-                            &ext,
-                            av.handle,
-                            av.last_pos,
-                            1.0,
-                        )
-                    };
-                }
-            }
-        }
+        self.tick_wardrobe(title);
+        // Re-wake the standing locomotion graph after a wardrobe skeleton rebuild.
+        self.wake_after_equip(self.wardrobe_mgr.equipped_peds(), |av| {
+            let _ = unsafe {
+                crate::locomotion::issue_go_to_point_task(
+                    title.base,
+                    &ext,
+                    av.handle,
+                    av.last_pos,
+                    1.0,
+                )
+            };
+        });
 
         // 6. Apply queued synced emotes (`WorldSyncEvent::AnimSync`) on local & remote peds.
         if !self.pending_anims.is_empty() {
