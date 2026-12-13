@@ -753,6 +753,12 @@ pub struct ResolvedWorld3dSync {
     pub blip_name_value_make: Option<usize>,
     pub blip_set_name: Option<usize>,
     pub blip_name_drop: Option<usize>,
+    /// The blip setters: the blip for a handle (handle), give a blip a style (blip, hash), move a
+    /// blip (handle, &pos), and the vtable of a target with a radius (see `script_blips`).
+    pub blip_from_handle: Option<usize>,
+    pub blip_set_style: Option<usize>,
+    pub blip_set_coords: Option<usize>,
+    pub vtable_blip_target_area: Option<usize>,
     /// Engine objects for replicated world props: fill a creation description (desc, model
     /// index, entity type), make the object from it (desc), delete one (object, now), and the
     /// global holding the object pool (entity type 4).
@@ -999,6 +1005,10 @@ impl ResolvedWorld3dSync {
             blip_name_value_make: get(&["blip_name_value_make"]),
             blip_set_name: get(&["blip_set_name"]),
             blip_name_drop: get(&["blip_name_drop"]),
+            blip_from_handle: get(&["blip_from_handle"]),
+            blip_set_style: get(&["blip_set_style"]),
+            blip_set_coords: get(&["blip_set_coords"]),
+            vtable_blip_target_area: get(&["vtable_blip_target_area"]),
             object_desc_init: get(&["object_desc_init"]),
             object_create_from_desc: get(&["object_create_from_desc"]),
             object_delete: get(&["object_delete"]),

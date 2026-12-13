@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blip_lua;
 pub mod convert;
 pub mod sandbox;
 mod settings_tab_lua;
@@ -47,9 +48,9 @@ use americasm_scripting::{
     KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES,
     MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE,
     OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics,
-    RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
-    ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
-    normalize_control_name, resource_db_table_prefix, validate_convar_key,
+    RoutingBucketOp, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
+    ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
+    SpawnWorldPropOpts, normalize_control_name, resource_db_table_prefix, validate_convar_key,
     validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
@@ -173,6 +174,8 @@ enum BlipOp {
         resource: Arc<str>,
         id: u32,
     },
+    /// The blip as the setters left it (`blip_lua`).
+    Put(ScriptBlip),
 }
 
 enum MarkerOp {
@@ -303,6 +306,8 @@ struct BridgeState {
     convars: ConVarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
+    /// Each blip as scripts set it, for the setters and getters (`blip_lua`).
+    blip_looks: BTreeMap<u32, ScriptBlip>,
     world_markers: BTreeMap<u32, Arc<str>>,
     next_marker_id: u32,
     world_texts: BTreeMap<u32, Arc<str>>,
@@ -371,6 +376,7 @@ impl Default for BridgeState {
             convars: ConVarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
+            blip_looks: BTreeMap::new(),
             world_markers: BTreeMap::new(),
             next_marker_id: 1,
             world_texts: BTreeMap::new(),
@@ -740,6 +746,9 @@ impl BridgeState {
                 }
                 BlipOp::Remove { resource, id } => {
                     let _ = host.remove_blip(&resource, id);
+                }
+                BlipOp::Put(blip) => {
+                    let _ = host.put_blip(blip);
                 }
             }
         }
@@ -1201,6 +1210,7 @@ impl LuaScriptRuntime {
                 BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
                     resource.as_ref() != name
                 }
+                BlipOp::Put(blip) => blip.resource != name,
             });
             br.marker_ops.retain(|op| match op {
                 MarkerOp::Add { resource, .. } | MarkerOp::Remove { resource, .. } => {
@@ -2808,75 +2818,8 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
-        {
-            let res = Arc::clone(&res_arc);
-            let bridge = self.bridge.clone();
-            globals.set(
-                "AddBlipForCoord",
-                lua.create_function(
-                    move |_,
-                          (x, y, z, label, sprite, color): (
-                        f64,
-                        f64,
-                        f64,
-                        Option<String>,
-                        Option<Value>,
-                        Option<Value>,
-                    )| {
-                        let pos = [x as f32, y as f32, z as f32];
-                        if !pos.iter().all(|v| v.is_finite()) {
-                            return Ok(0i64);
-                        }
-                        let sprite_u32 = sprite.and_then(parse_lua_hash_u32).unwrap_or(0);
-                        let color_u32 = color.and_then(parse_lua_hash_u32).unwrap_or(0);
-                        let mut br = bridge.lock_recover();
-                        let count = br.blips.values().filter(|owner| **owner == res).count();
-                        if count >= MAX_BLIPS_PER_RESOURCE {
-                            return Ok(0i64);
-                        }
-                        let id = br.next_blip_id.max(1);
-                        br.next_blip_id = id.wrapping_add(1).max(1);
-                        br.blips.insert(id, Arc::clone(&res));
-                        if br.blip_ops.len() < MAX_PENDING_OPS {
-                            br.blip_ops.push(BlipOp::Add {
-                                id,
-                                resource: Arc::clone(&res),
-                                pos,
-                                label: label.unwrap_or_default(),
-                                sprite: sprite_u32,
-                                color: color_u32,
-                            });
-                        }
-                        Ok(i64::from(id))
-                    },
-                )?,
-            )?;
-        }
-        {
-            let res = Arc::clone(&res_arc);
-            let bridge = self.bridge.clone();
-            globals.set(
-                "RemoveBlip",
-                lua.create_function(move |_, raw_id: i64| {
-                    let Ok(id) = u32::try_from(raw_id) else {
-                        return Ok(false);
-                    };
-                    let mut br = bridge.lock_recover();
-                    let owned = br.blips.get(&id).is_some_and(|owner| *owner == res);
-                    if !owned {
-                        return Ok(false);
-                    }
-                    br.blips.remove(&id);
-                    if br.blip_ops.len() < MAX_PENDING_OPS {
-                        br.blip_ops.push(BlipOp::Remove {
-                            resource: Arc::clone(&res),
-                            id,
-                        });
-                    }
-                    Ok(true)
-                })?,
-            )?;
-        }
+        // Map blips: `AddBlipForCoord`, `RemoveBlip` and the blip setters (`blip_lua`).
+        blip_lua::install(lua, &globals, &res_arc, &self.bridge)?;
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();

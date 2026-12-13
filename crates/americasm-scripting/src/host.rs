@@ -183,8 +183,11 @@ pub struct ScriptBlip {
     pub resource: String,
     pub pos: [f32; 3],
     pub label: String,
+    /// The blip's style hash (`0` for the default style); see [`crate::blips`].
     pub sprite: u32,
     pub color: u32,
+    /// Colour, scale, range and what it follows, as the blip setters left them.
+    pub look: crate::blips::BlipLook,
 }
 
 /// Resource-owned declarative 3D ground/world marker registered via `RegisterWorldMarker`.
@@ -1407,6 +1410,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 label: clean_label,
                 sprite: 0,
                 color: 0,
+                look: Default::default(),
             },
         );
         st.ownership.register(resource, OwnedKind::Blip(id));
@@ -1460,6 +1464,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 label: clean_label,
                 sprite,
                 color,
+                look: Default::default(),
             },
         );
         let _ = st.ownership.remove_matching(
@@ -1731,6 +1736,21 @@ impl ScriptHostApi for InMemoryHostApi {
             removed
         } else {
             false
+        }
+    }
+
+    fn put_blip(&self, blip: ScriptBlip) -> bool {
+        if !blip.pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        match st.blips.get_mut(&blip.id) {
+            Some(cur) if cur.resource == blip.resource => {
+                let label = truncate_utf8(blip.label.trim(), 64).to_owned();
+                *cur = ScriptBlip { label, ..blip };
+                true
+            }
+            _ => false,
         }
     }
 

@@ -48,6 +48,7 @@ pub mod process_mem;
 pub mod remote_actions;
 pub mod runtime;
 pub mod screen_effects;
+pub mod script_blips;
 pub mod script_keybinds;
 pub mod settings_mirror;
 pub mod settings_tabs;

@@ -1,0 +1,556 @@
+//! Lua side of map blips, style: `AddBlipForCoord`, `AddBlipForEntity`,
+//! `AddBlipForRadius`, `RemoveBlip`, `DoesBlipExist`, the setters (`SetBlipSprite`,
+//! `SetBlipColour`, `SetBlipScale`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCategory`,
+//! `SetBlipAlpha`, `SetBlipRoute`, `SetBlipRouteColour`, `SetBlipCoords`), their getters, and the
+//! name text command (`BeginTextCommandSetBlipName`, `AddTextComponentString`,
+//! `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
+//!
+//! A blip is kept whole here ([`BridgeState::blip_looks`]) and handed to the host after each
+//! change ([`BlipOp::Put`]); the client draws it with the game's blips. standard ids for sprites
+//! and colours are mapped in [`americasm_scripting::blips`].
+//!
+//! scripts pass blips to `RemoveBlip` by reference; Lua cannot, so it takes the id.
+
+use std::sync::{Arc, Mutex};
+
+use americasm_proto::PlayerId;
+use americasm_scripting::ScriptBlip;
+use americasm_scripting::blips::{
+    self, BlipLook, BlipNameBuilder, clamp_radius, clamp_scale, colour_rgb, sprite_id_for_style,
+    style_for_sprite_id,
+};
+use mlua::{Lua, Table, Value};
+
+use crate::{
+    BlipOp, BridgeState, LockRecover, MAX_BLIPS_PER_RESOURCE, MAX_PENDING_OPS, parse_lua_hash_u32,
+};
+
+/// Lua registry key of the text command being built (`BeginTextCommand*` / `AddTextComponent*`).
+/// A table `{ entry = string, parts = { string, ... } }`; other text commands may share it.
+pub const TEXT_COMMAND_KEY: &str = "americasm:text_command";
+
+/// Most components one text command keeps.
+const MAX_TEXT_PARTS: usize = 16;
+
+type Bridge = Arc<Mutex<BridgeState>>;
+
+/// A blip id from a script value: a positive whole number.
+pub fn blip_id(v: &Value) -> Option<u32> {
+    let n = match v {
+        Value::Integer(i) => *i,
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => *n as i64,
+        _ => return None,
+    };
+    u32::try_from(n).ok().filter(|&id| id > 0)
+}
+
+/// A player server id from an entity value (`AddBlipForEntity`): ped handles are player server
+/// ids in AmericasM's the common model.
+pub fn entity_player(v: &Value) -> Option<u16> {
+    blip_id(v).and_then(|id| u16::try_from(id).ok())
+}
+
+/// A whole number from a script value (`SetBlipDisplay(blip, 4)`), floats with no fraction too.
+fn whole(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(i) => Some(*i),
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Nil => false,
+        Value::Boolean(b) => *b,
+        Value::Integer(i) => *i != 0,
+        Value::Number(n) => *n != 0.0,
+        _ => true,
+    }
+}
+
+/// Queues the blip as it is now for the host, folding it into a `Put` of the same blip already
+/// queued after its last add or remove.
+fn queue_put(br: &mut BridgeState, blip: ScriptBlip) {
+    for op in br.blip_ops.iter_mut().rev() {
+        match op {
+            BlipOp::Put(b) if b.id == blip.id => {
+                *b = blip;
+                return;
+            }
+            BlipOp::Add { id, .. } | BlipOp::Remove { id, .. } if *id == blip.id => break,
+            _ => {}
+        }
+    }
+    if br.blip_ops.len() < MAX_PENDING_OPS {
+        br.blip_ops.push(BlipOp::Put(blip));
+    }
+}
+
+/// Changes a blip of `res` with `f` and queues it. `false` for no such blip of `res`.
+fn edit(bridge: &Bridge, res: &str, id: &Value, f: impl FnOnce(&mut ScriptBlip)) -> bool {
+    let Some(id) = blip_id(id) else {
+        return false;
+    };
+    let mut guard = bridge.lock_recover();
+    let br = &mut *guard;
+    if !br.blips.get(&id).is_some_and(|owner| owner.as_ref() == res) {
+        return false;
+    }
+    let Some(blip) = br.blip_looks.get_mut(&id) else {
+        return false;
+    };
+    f(blip);
+    let blip = blip.clone();
+    queue_put(br, blip);
+    true
+}
+
+/// A copy of a blip of `res`.
+fn read(bridge: &Bridge, res: &str, id: &Value) -> Option<ScriptBlip> {
+    let id = blip_id(id)?;
+    let br = bridge.lock_recover();
+    if !br.blips.get(&id).is_some_and(|owner| owner.as_ref() == res) {
+        return None;
+    }
+    br.blip_looks.get(&id).cloned()
+}
+
+/// Adds a blip for `res`: the id, or 0 at the per-resource cap or when the queue is full.
+fn add(bridge: &Bridge, res: &Arc<str>, mut blip: ScriptBlip) -> u32 {
+    if !blip.pos.iter().all(|v| v.is_finite()) {
+        return 0;
+    }
+    let mut guard = bridge.lock_recover();
+    let br = &mut *guard;
+    let count = br.blips.values().filter(|owner| **owner == *res).count();
+    if count >= MAX_BLIPS_PER_RESOURCE || br.blip_ops.len() + 2 > MAX_PENDING_OPS {
+        return 0;
+    }
+    let id = br.next_blip_id.max(1);
+    br.next_blip_id = id.wrapping_add(1).max(1);
+    br.blips.insert(id, Arc::clone(res));
+    let live = &br.blips;
+    br.blip_looks.retain(|k, _| live.contains_key(k));
+    blip.id = id;
+    blip.label = blips::clean_blip_name(&blip.label);
+    br.blip_ops.push(BlipOp::Add {
+        id,
+        resource: Arc::clone(res),
+        pos: blip.pos,
+        label: blip.label.clone(),
+        sprite: blip.sprite,
+        color: blip.color,
+    });
+    if blip.look != BlipLook::default() {
+        br.blip_ops.push(BlipOp::Put(blip.clone()));
+    }
+    br.blip_looks.insert(id, blip);
+    id
+}
+
+fn new_blip(res: &str, pos: [f32; 3]) -> ScriptBlip {
+    ScriptBlip {
+        id: 0,
+        resource: res.to_owned(),
+        pos,
+        label: String::new(),
+        sprite: 0,
+        color: 0,
+        look: BlipLook::default(),
+    }
+}
+
+/// Where a blip is now: the followed player's position for an entity blip.
+fn blip_pos(br: &BridgeState, blip: &ScriptBlip) -> [f32; 3] {
+    blip.look
+        .entity
+        .and_then(|pid| br.player_positions.get(&PlayerId(pid)).copied())
+        .unwrap_or(blip.pos)
+}
+
+fn set_colour(blip: &mut ScriptBlip, value: u32) {
+    blip.color = value;
+    blip.look.colour = Some(value);
+    if let Some(rgb) = colour_rgb(value) {
+        blip.look.rgb = Some(rgb);
+    }
+}
+
+/// Builds the `vector3` the script expects, or a `{x, y, z}` table without one.
+fn vec3_value(lua: &Lua, p: [f32; 3]) -> mlua::Result<Value> {
+    let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+    if let Ok(mlua::Value::Function(make)) = lua.globals().get::<Value>("vector3") {
+        return make.call::<Value>((x, y, z));
+    }
+    let t = lua.create_table()?;
+    t.set("x", x)?;
+    t.set("y", y)?;
+    t.set("z", z)?;
+    Ok(Value::Table(t))
+}
+
+/// Registers the blip functions for `res`.
+pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> mlua::Result<()> {
+    // Creation and removal.
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "AddBlipForCoord",
+            lua.create_function(
+                move |_,
+                      (x, y, z, label, sprite, colour): (
+                    f64,
+                    f64,
+                    f64,
+                    Option<String>,
+                    Option<Value>,
+                    Option<Value>,
+                )| {
+                    let mut blip = new_blip(&res, [x as f32, y as f32, z as f32]);
+                    blip.label = label.unwrap_or_default();
+                    if let Some(s) = sprite.and_then(parse_lua_hash_u32) {
+                        blip.sprite = style_for_sprite_id(s);
+                    }
+                    if let Some(c) = colour.and_then(parse_lua_hash_u32) {
+                        set_colour(&mut blip, c);
+                    }
+                    Ok(i64::from(add(&bridge, &res, blip)))
+                },
+            )?,
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "AddBlipForEntity",
+            lua.create_function(move |_, entity: Value| {
+                let Some(pid) = entity_player(&entity) else {
+                    return Ok(0i64);
+                };
+                let pos = bridge
+                    .lock_recover()
+                    .player_positions
+                    .get(&PlayerId(pid))
+                    .copied()
+                    .unwrap_or([0.0; 3]);
+                let mut blip = new_blip(&res, pos);
+                blip.look.entity = Some(pid);
+                Ok(i64::from(add(&bridge, &res, blip)))
+            })?,
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "AddBlipForRadius",
+            lua.create_function(move |_, (x, y, z, radius): (f64, f64, f64, f64)| {
+                let Some(radius) = clamp_radius(radius) else {
+                    return Ok(0i64);
+                };
+                let mut blip = new_blip(&res, [x as f32, y as f32, z as f32]);
+                blip.look.radius = Some(radius);
+                Ok(i64::from(add(&bridge, &res, blip)))
+            })?,
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "RemoveBlip",
+            lua.create_function(move |_, id: Value| {
+                let Some(id) = blip_id(&id) else {
+                    return Ok(false);
+                };
+                let mut br = bridge.lock_recover();
+                if !br.blips.get(&id).is_some_and(|owner| *owner == res) {
+                    return Ok(false);
+                }
+                br.blips.remove(&id);
+                br.blip_looks.remove(&id);
+                if br.blip_ops.len() < MAX_PENDING_OPS {
+                    br.blip_ops.push(BlipOp::Remove {
+                        resource: Arc::clone(&res),
+                        id,
+                    });
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+    {
+        let bridge = bridge.clone();
+        globals.set(
+            "DoesBlipExist",
+            lua.create_function(move |_, id: Value| {
+                Ok(blip_id(&id).is_some_and(|id| bridge.lock_recover().blips.contains_key(&id)))
+            })?,
+        )?;
+    }
+
+    // Setters. Each answers `true` when the blip is this resource's.
+    let setter = |name: &str,
+                  f: Box<dyn Fn(&mut ScriptBlip, &Value, &Value) -> bool + Send + 'static>|
+     -> mlua::Result<()> {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            name,
+            lua.create_function(move |_, (id, a, b): (Value, Value, Value)| {
+                let mut ok = true;
+                let found = edit(&bridge, &res, &id, |blip| ok = f(blip, &a, &b));
+                Ok(found && ok)
+            })?,
+        )
+    };
+    setter(
+        "SetBlipSprite",
+        Box::new(|blip, v, _| match parse_lua_hash_u32(v.clone()) {
+            Some(s) => {
+                blip.sprite = style_for_sprite_id(s);
+                true
+            }
+            None => false,
+        }),
+    )?;
+    setter(
+        "SetBlipSpriteRaw",
+        Box::new(|blip, v, _| match parse_lua_hash_u32(v.clone()) {
+            Some(s) => {
+                blip.sprite = s;
+                true
+            }
+            None => false,
+        }),
+    )?;
+    for name in ["SetBlipColour", "SetBlipColor"] {
+        setter(
+            name,
+            Box::new(
+                |blip, v, _| match whole(v).and_then(|n| u32::try_from(n).ok()) {
+                    Some(c) => {
+                        set_colour(blip, c);
+                        true
+                    }
+                    None => false,
+                },
+            ),
+        )?;
+    }
+    setter(
+        "SetBlipScale",
+        Box::new(|blip, v, _| match v {
+            Value::Integer(i) => {
+                blip.look.scale = clamp_scale(*i as f64);
+                true
+            }
+            Value::Number(n) => match clamp_scale(*n) {
+                Some(s) => {
+                    blip.look.scale = Some(s);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }),
+    )?;
+    setter(
+        "SetBlipAsShortRange",
+        Box::new(|blip, v, _| {
+            blip.look.short_range = truthy(v);
+            true
+        }),
+    )?;
+    setter(
+        "SetBlipDisplay",
+        Box::new(
+            |blip, v, _| match whole(v).and_then(|n| u8::try_from(n).ok()) {
+                Some(mode) => {
+                    blip.look.display = Some(mode);
+                    true
+                }
+                None => false,
+            },
+        ),
+    )?;
+    setter(
+        "SetBlipCategory",
+        Box::new(
+            |blip, v, _| match whole(v).and_then(|n| u8::try_from(n).ok()) {
+                Some(cat) => {
+                    blip.look.category = Some(cat);
+                    true
+                }
+                None => false,
+            },
+        ),
+    )?;
+    setter(
+        "SetBlipAlpha",
+        Box::new(|blip, v, _| match whole(v) {
+            Some(a) => {
+                blip.look.alpha = Some(a.clamp(0, 255) as u8);
+                true
+            }
+            None => false,
+        }),
+    )?;
+    setter(
+        "SetBlipRoute",
+        Box::new(|blip, v, _| {
+            blip.look.route = truthy(v);
+            true
+        }),
+    )?;
+    for name in ["SetBlipRouteColour", "SetBlipRouteColor"] {
+        setter(
+            name,
+            Box::new(
+                |blip, v, _| match whole(v).and_then(|n| u32::try_from(n).ok()) {
+                    Some(c) => {
+                        blip.look.route_colour = Some(c);
+                        true
+                    }
+                    None => false,
+                },
+            ),
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "SetBlipCoords",
+            lua.create_function(move |_, (id, x, y, z): (Value, f64, f64, f64)| {
+                let pos = [x as f32, y as f32, z as f32];
+                if !pos.iter().all(|v| v.is_finite()) {
+                    return Ok(false);
+                }
+                Ok(edit(&bridge, &res, &id, |blip| {
+                    blip.pos = pos;
+                    // A blip given a place stops following its entity.
+                    blip.look.entity = None;
+                }))
+            })?,
+        )?;
+    }
+
+    // Getters.
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "GetBlipCoords",
+            lua.create_function(move |lua, id: Value| {
+                let pos = read(&bridge, &res, &id).map(|blip| {
+                    let br = bridge.lock_recover();
+                    blip_pos(&br, &blip)
+                });
+                vec3_value(lua, pos.unwrap_or([0.0; 3]))
+            })?,
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "GetBlipSprite",
+            lua.create_function(move |_, id: Value| {
+                Ok(read(&bridge, &res, &id).map_or(0i64, |b| {
+                    i64::from(sprite_id_for_style(b.sprite).unwrap_or(b.sprite))
+                }))
+            })?,
+        )?;
+    }
+    for name in ["GetBlipColour", "GetBlipColor"] {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            name,
+            lua.create_function(move |_, id: Value| {
+                Ok(read(&bridge, &res, &id).map_or(0i64, |b| i64::from(b.color)))
+            })?,
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "GetBlipAlpha",
+            lua.create_function(move |_, id: Value| {
+                Ok(read(&bridge, &res, &id)
+                    .map_or(0i64, |b| i64::from(b.look.alpha.unwrap_or(255))))
+            })?,
+        )?;
+    }
+
+    // The name text command.
+    globals.set(
+        "BeginTextCommandSetBlipName",
+        lua.create_function(|lua, entry: Option<String>| {
+            let cmd = lua.create_table()?;
+            cmd.set("entry", entry.unwrap_or_default())?;
+            cmd.set("parts", lua.create_table()?)?;
+            lua.set_named_registry_value(TEXT_COMMAND_KEY, cmd)
+        })?,
+    )?;
+    for name in [
+        "AddTextComponentString",
+        "AddTextComponentSubstringPlayerName",
+        "AddTextComponentSubstringPlainText",
+    ] {
+        globals.set(
+            name,
+            lua.create_function(|lua, text: Value| {
+                let text = match text {
+                    Value::String(s) => s.to_string_lossy(),
+                    Value::Integer(i) => i.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return Ok(()),
+                };
+                let Ok(Value::Table(cmd)) = lua.named_registry_value::<Value>(TEXT_COMMAND_KEY)
+                else {
+                    return Ok(());
+                };
+                let parts: Table = cmd.get("parts")?;
+                if parts.raw_len() < MAX_TEXT_PARTS {
+                    parts.raw_push(text)?;
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let (res, bridge) = (Arc::clone(res), bridge.clone());
+        globals.set(
+            "EndTextCommandSetBlipName",
+            lua.create_function(move |lua, id: Value| {
+                let cmd = lua.named_registry_value::<Value>(TEXT_COMMAND_KEY)?;
+                lua.set_named_registry_value(TEXT_COMMAND_KEY, Value::Nil)?;
+                let Value::Table(cmd) = cmd else {
+                    return Ok(false);
+                };
+                let entry: Option<String> = cmd.get("entry")?;
+                let mut name = BlipNameBuilder::begin(entry.as_deref().unwrap_or(""));
+                let parts: Table = cmd.get("parts")?;
+                for part in parts.sequence_values::<String>() {
+                    name.push(&part?);
+                }
+                let label = name.finish();
+                Ok(edit(&bridge, &res, &id, |blip| blip.label = label))
+            })?,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_positive_whole_numbers() {
+        assert_eq!(blip_id(&Value::Integer(7)), Some(7));
+        assert_eq!(blip_id(&Value::Number(7.0)), Some(7));
+        assert_eq!(blip_id(&Value::Number(7.5)), None);
+        assert_eq!(blip_id(&Value::Integer(0)), None);
+        assert_eq!(blip_id(&Value::Integer(-3)), None);
+        assert_eq!(blip_id(&Value::Nil), None);
+        assert_eq!(entity_player(&Value::Integer(70_000)), None);
+        assert_eq!(entity_player(&Value::Integer(12)), Some(12));
+    }
+}

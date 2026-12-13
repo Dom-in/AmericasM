@@ -21,6 +21,13 @@ pub struct ApiDocEntry {
     pub example: &'static str,
 }
 
+/// The blip id parameter of the blip functions.
+const BLIP_PARAM: ApiParamDoc = ApiParamDoc {
+    name: "blip",
+    lua_type: "integer",
+    description: "Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.",
+};
+
 /// Authoritative table of all built-in resource-based Lua 5.4 host bindings.
 pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
     ApiDocEntry {
@@ -433,9 +440,9 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
     },
     ApiDocEntry {
         name: "AddBlipForCoord",
-        category: "World",
+        category: "Blips",
         side: "client",
-        summary: "Creates a resource-owned coordinate map blip (allowlisted in story blip sweep, max 64 per resource) and returns its numeric handle.",
+        summary: "Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.",
         params: &[
             ApiParamDoc {
                 name: "x",
@@ -453,9 +460,9 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
                 description: "World Z coordinate.",
             },
             ApiParamDoc {
-                name: "label",
+                name: "label?",
                 lua_type: "string",
-                description: "Short display label for the blip (<= 64 bytes).",
+                description: "Name on the map (<= 64 bytes); scripts use BeginTextCommandSetBlipName.",
             },
         ],
         returns: "integer",
@@ -463,16 +470,325 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
     },
     ApiDocEntry {
         name: "RemoveBlip",
-        category: "World",
+        category: "Blips",
         side: "client",
-        summary: "Removes a coordinate blip previously created by this resource via AddBlipForCoord.",
+        summary: "Removes a blip this resource made. scripts pass the blip by reference; Lua passes the id.",
         params: &[ApiParamDoc {
             name: "blipId",
             lua_type: "integer",
-            description: "Numeric blip handle returned by AddBlipForCoord.",
+            description: "Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.",
         }],
         returns: "boolean",
         example: "RemoveBlip(blip)",
+    },
+    ApiDocEntry {
+        name: "AddBlipForEntity",
+        category: "Blips",
+        side: "client",
+        summary: "Creates a blip that follows a player's ped. Ped handles are player server ids in AmericasM's the common model (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.",
+        params: &[ApiParamDoc {
+            name: "entity",
+            lua_type: "integer",
+            description: "The player's ped (their server id).",
+        }],
+        returns: "integer",
+        example: "local blip = AddBlipForEntity(GetPlayerPed(GetPlayerFromServerId(id)))",
+    },
+    ApiDocEntry {
+        name: "AddBlipForRadius",
+        category: "Blips",
+        side: "client",
+        summary: "Creates an area blip: a place with a radius in metres (above 0, at most 10000). Returns the blip id, or 0.",
+        params: &[
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "World X coordinate.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "World Y coordinate.",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "World Z coordinate.",
+            },
+            ApiParamDoc {
+                name: "radius",
+                lua_type: "number",
+                description: "Radius in metres.",
+            },
+        ],
+        returns: "integer",
+        example: "local zone = AddBlipForRadius(100.0, 200.0, 30.0, 150.0)",
+    },
+    ApiDocEntry {
+        name: "DoesBlipExist",
+        category: "Blips",
+        side: "client",
+        summary: "Whether a blip id names a live script blip (of any resource).",
+        params: &[BLIP_PARAM],
+        returns: "boolean",
+        example: "if DoesBlipExist(blip) then RemoveBlip(blip) end",
+    },
+    ApiDocEntry {
+        name: "SetBlipSprite",
+        category: "Blips",
+        side: "client",
+        summary: "Sets the icon from a sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "sprite",
+                lua_type: "integer|string",
+                description: "sprite id, style hash or style name.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipSprite(blip, 50)",
+    },
+    ApiDocEntry {
+        name: "SetBlipSpriteRaw",
+        category: "Blips",
+        side: "client",
+        summary: "Sets this game's blip style directly: a hash or a `BLIP_STYLE_*` name (hashed). Unknown styles leave the icon as it is.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "style",
+                lua_type: "integer|string",
+                description: "Style hash or name, for example 'BLIP_STYLE_STORE_GUN'.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipSpriteRaw(blip, 'BLIP_STYLE_SAFEHOUSE')",
+    },
+    ApiDocEntry {
+        name: "GetBlipSprite",
+        category: "Blips",
+        side: "client",
+        summary: "The sprite id of a blip's style where one is mapped, else the style hash.",
+        params: &[BLIP_PARAM],
+        returns: "integer",
+        example: "print(GetBlipSprite(blip))",
+    },
+    ApiDocEntry {
+        name: "SetBlipColour",
+        category: "Blips",
+        side: "client",
+        summary: "Sets the icon colour from a colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "colour",
+                lua_type: "integer",
+                description: "colour id, or 0xRRGGBB.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipColour(blip, 3)",
+    },
+    ApiDocEntry {
+        name: "GetBlipColour",
+        category: "Blips",
+        side: "client",
+        summary: "The colour value last set with `SetBlipColour` (0 if none). `GetBlipColor` is the same.",
+        params: &[BLIP_PARAM],
+        returns: "integer",
+        example: "print(GetBlipColour(blip))",
+    },
+    ApiDocEntry {
+        name: "SetBlipScale",
+        category: "Blips",
+        side: "client",
+        summary: "Sets the icon size (1.0 as the game draws it; kept between 0.05 and 10).",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "scale",
+                lua_type: "number",
+                description: "Size factor.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipScale(blip, 0.8)",
+    },
+    ApiDocEntry {
+        name: "SetBlipAsShortRange",
+        category: "Blips",
+        side: "client",
+        summary: "Shows the blip only when the player is near (within 400 m).",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "toggle",
+                lua_type: "boolean",
+                description: "true for short range.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipAsShortRange(blip, true)",
+    },
+    ApiDocEntry {
+        name: "SetBlipDisplay",
+        category: "Blips",
+        side: "client",
+        summary: "display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "mode",
+                lua_type: "integer",
+                description: "Display mode (0..255).",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipDisplay(blip, 4)",
+    },
+    ApiDocEntry {
+        name: "SetBlipCategory",
+        category: "Blips",
+        side: "client",
+        summary: "blip category. Kept only: the game has no list it changes yet.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "category",
+                lua_type: "integer",
+                description: "Category (0..255).",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipCategory(blip, 10)",
+    },
+    ApiDocEntry {
+        name: "SetBlipAlpha",
+        category: "Blips",
+        side: "client",
+        summary: "Sets the icon's opacity, 0 (unseen) to 255.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "alpha",
+                lua_type: "integer",
+                description: "Opacity, clamped to 0..255.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipAlpha(blip, 128)",
+    },
+    ApiDocEntry {
+        name: "GetBlipAlpha",
+        category: "Blips",
+        side: "client",
+        summary: "The opacity last set with `SetBlipAlpha` (255 if none).",
+        params: &[BLIP_PARAM],
+        returns: "integer",
+        example: "print(GetBlipAlpha(blip))",
+    },
+    ApiDocEntry {
+        name: "SetBlipRoute",
+        category: "Blips",
+        side: "client",
+        summary: "GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "enabled",
+                lua_type: "boolean",
+                description: "true for a route.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipRoute(blip, true)",
+    },
+    ApiDocEntry {
+        name: "SetBlipRouteColour",
+        category: "Blips",
+        side: "client",
+        summary: "route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "colour",
+                lua_type: "integer",
+                description: "colour id.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipRouteColour(blip, 5)",
+    },
+    ApiDocEntry {
+        name: "SetBlipCoords",
+        category: "Blips",
+        side: "client",
+        summary: "Moves a blip. An entity blip stops following its player.",
+        params: &[
+            BLIP_PARAM,
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "World X coordinate.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "World Y coordinate.",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "World Z coordinate.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetBlipCoords(blip, 10.0, 20.0, 30.0)",
+    },
+    ApiDocEntry {
+        name: "GetBlipCoords",
+        category: "Blips",
+        side: "client",
+        summary: "A blip's place as a vector3 (a `{x, y, z}` table without `vector3`); an entity blip's is its player's position.",
+        params: &[BLIP_PARAM],
+        returns: "vector3",
+        example: "local c = GetBlipCoords(blip); print(c.x, c.y, c.z)",
+    },
+    ApiDocEntry {
+        name: "BeginTextCommandSetBlipName",
+        category: "Blips",
+        side: "client",
+        summary: "Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.",
+        params: &[ApiParamDoc {
+            name: "entry",
+            lua_type: "string",
+            description: "Usually 'STRING'.",
+        }],
+        returns: "nil",
+        example: "BeginTextCommandSetBlipName('STRING')",
+    },
+    ApiDocEntry {
+        name: "AddTextComponentString",
+        category: "Blips",
+        side: "client",
+        summary: "Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.",
+        params: &[ApiParamDoc {
+            name: "text",
+            lua_type: "string",
+            description: "Text to add (a name is at most 64 bytes in all).",
+        }],
+        returns: "nil",
+        example: "AddTextComponentString('Garage')",
+    },
+    ApiDocEntry {
+        name: "EndTextCommandSetBlipName",
+        category: "Blips",
+        side: "client",
+        summary: "Gives the built text to a blip as its name on the map.",
+        params: &[BLIP_PARAM],
+        returns: "boolean",
+        example: "EndTextCommandSetBlipName(blip)",
     },
     ApiDocEntry {
         name: "ShowNotification",
