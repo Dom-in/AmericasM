@@ -139,8 +139,7 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
                     if depth == 1 && key == "paths" {
                         after_paths_key = true;
                     } else if paths_depth == Some(depth) && key == "gameDir" {
-                        let value = json[k + 1..].trim_start();
-                        let (value, _) = crate::parse_json_string(value, 0).ok()?;
+                        let value = decode_json_string(json[k + 1..].trim_start())?;
                         return (!value.is_empty()).then(|| PathBuf::from(value));
                     }
                 }
@@ -168,6 +167,50 @@ pub fn parse_vodka_game_dir(json: &str) -> Option<PathBuf> {
         i += 1;
     }
     None
+}
+
+/// Decodes the JSON string `s` starts with (`"` first), with every escape JSON allows: the
+/// saved path may hold `\uXXXX` (and surrogate pairs) for characters outside ASCII. `None` for a
+/// broken string. The installer's shared parser only takes the escapes its manifests use.
+fn decode_json_string(s: &str) -> Option<String> {
+    let mut chars = s.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    let hex4 = |chars: &mut std::str::Chars<'_>| -> Option<u32> {
+        let digits: String = chars.by_ref().take(4).collect();
+        (digits.len() == 4).then(|| u32::from_str_radix(&digits, 16).ok())?
+    };
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                c @ ('"' | '\\' | '/') => out.push(c),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hi = hex4(&mut chars)?;
+                    let code = if (0xD800..0xDC00).contains(&hi) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let lo = hex4(&mut chars)?;
+                        if !(0xDC00..0xE000).contains(&lo) {
+                            return None;
+                        }
+                        0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                    } else {
+                        hi
+                    };
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
 }
 
 /// Finds the game folder from `src`, in the order given in the module docs.
@@ -521,6 +564,20 @@ mod tests {
         // An escape this code does not decode, in a value it does not need.
         let accent = r#"{"theme":{"x":"caf\u00e9\b"},"paths":{"gameDir":"D:\\G"}}"#;
         assert_eq!(p(accent), Some(PathBuf::from(r"D:\G")));
+        // The saved path itself may carry any JSON escape: `\uXXXX` (with surrogate pairs), `\/`,
+        // `\b`, `\f`. It must still be read, not treated as missing.
+        assert_eq!(
+            p(r#"{"paths":{"gameDir":"D:\\Jogos\\Caf\u00e9 \ud83c\udfae\/GTA"}}"#),
+            Some(PathBuf::from("D:\\Jogos\\Caf\u{e9} \u{1f3ae}/GTA"))
+        );
+        assert_eq!(
+            p(r#"{"paths":{"gameDir":"D:\\a\u0042"}}"#),
+            Some(PathBuf::from(r"D:\aB"))
+        );
+        // Broken escapes in the saved path give nothing rather than a wrong folder.
+        assert_eq!(p(r#"{"paths":{"gameDir":"D:\\x\ud83c"}}"#), None);
+        assert_eq!(p(r#"{"paths":{"gameDir":"D:\\x\u00zz"}}"#), None);
+        assert_eq!(p(r#"{"paths":{"gameDir":"D:\\x\q"}}"#), None);
         assert_eq!(p(r#"{"launch":{"gameDir":"E:\\No"}}"#), None);
         assert_eq!(p(r#"{"paths":{"x":"gameDir"}}"#), None);
         assert_eq!(p(r#"{"paths":{"gameDir":""}}"#), None);
