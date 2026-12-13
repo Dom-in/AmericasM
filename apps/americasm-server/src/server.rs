@@ -3037,7 +3037,7 @@ impl Server {
                     target,
                     "veh:owner_identity",
                     BagValue::Str(pv.owner_identity),
-                    true,
+                    false,
                 );
             }
         }
@@ -5328,6 +5328,7 @@ impl Server {
             if let Some(delta) =
                 self.state_bags
                     .apply_authoritative_if_changed(target, k, BagValue::Null, true)
+                && delta.replicated
             {
                 self.pending_state_bag_deltas
                     .insert((delta.target, delta.key.clone()), delta);
@@ -5586,16 +5587,13 @@ impl Server {
                                     .insert((delta.target, delta.key.clone()), delta);
                             }
                         }
-                        if !opts.owner_identity.is_empty()
-                            && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                        if !opts.owner_identity.is_empty() {
+                            let _ = self.state_bags.apply_authoritative_if_changed(
                                 target,
                                 "veh:owner_identity",
                                 BagValue::Str(opts.owner_identity),
-                                true,
-                            )
-                        {
-                            self.pending_state_bag_deltas
-                                .insert((delta.target, delta.key.clone()), delta);
+                                false,
+                            );
                         }
                         if opts.persist {
                             self.ephemeral_vehicles.remove(&actual_id);
@@ -11500,6 +11498,9 @@ impl Server {
         let mut bucket_pending: BTreeMap<u32, Vec<StateBagDelta>> = BTreeMap::new();
         let mut private_pending: Vec<(PlayerId, StateBagDelta)> = Vec::new();
         for (_, delta) in pending {
+            if !delta.replicated {
+                continue;
+            }
             if let BagTarget::Entity(nid) = delta.target
                 && !matches!(delta.value, BagValue::Null)
                 && delta.key == WORLD_PROP_META_BAG_KEY

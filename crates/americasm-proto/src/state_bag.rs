@@ -221,6 +221,7 @@ impl StateBagStore {
         replicated: bool,
     ) -> Option<StateBagDelta> {
         let key = key.into();
+        let replicated = replicated && Self::may_replicate(target, &key);
         if matches!(value, BagValue::Null) {
             let exists = self
                 .entries
@@ -282,6 +283,12 @@ impl StateBagStore {
         Some(self.apply_authoritative(target, key, value, replicated))
     }
 
+    // The durable owner is an account identifier used by server-side lock checks.
+    // Keep it local across restores, scripted changes and deletions as well as spawns.
+    fn may_replicate(target: BagTarget, key: &str) -> bool {
+        !matches!(target, BagTarget::Entity(_)) || key != "veh:owner_identity"
+    }
+
     /// Server-authoritative mutation: assigns the next canonical monotonic revision,
     /// updates storage, and returns the resulting [`StateBagDelta`] ready for replication.
     pub fn apply_authoritative(
@@ -292,6 +299,7 @@ impl StateBagStore {
         replicated: bool,
     ) -> StateBagDelta {
         let key = key.into();
+        let replicated = replicated && Self::may_replicate(target, &key);
         let revision = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
 
@@ -717,6 +725,22 @@ impl StateBagStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vehicle_owner_identity_is_local_even_when_replication_is_requested() {
+        let mut bags = StateBagStore::new();
+        let target = BagTarget::Entity(NetEntityId(17));
+        let identity = BagValue::Str("owner-a".into());
+        let delta = bags.apply_authoritative(target, "veh:owner_identity", identity.clone(), true);
+        assert_eq!(bags.get(target, "veh:owner_identity"), Some(&identity));
+        assert!(!delta.replicated, "owner identity in live replication");
+        assert!(bags.apply_authoritative_if_changed(target, "veh:owner_identity", identity, true).is_none());
+        let public = bags.apply_authoritative(target, "veh:locked", BagValue::Bool(true), true);
+        assert_eq!(bags.replicated_snapshot(), vec![public]);
+        let removal = bags.apply_authoritative(target, "veh:owner_identity", BagValue::Null, true);
+        assert!(!removal.replicated);
+        assert_eq!(bags.get(target, "veh:owner_identity"), None);
+    }
 
     #[test]
     fn client_quota_exhaustion_never_blocks_server_authoritative_bags() {

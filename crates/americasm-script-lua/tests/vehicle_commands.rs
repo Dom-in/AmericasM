@@ -674,3 +674,138 @@ fn voluntary_exit_emits_seat_changed_minus_one_and_clears_committed() {
         "expected cta:vehicles:seatChanged with seat -1 on voluntary exit"
     );
 }
+
+#[test]
+fn creator_identity_is_forwarded_only_in_private_spawn_options() {
+    let (mut rt, host) = load(true);
+    let events = run(&mut rt, &host, "veh");
+    let ops = host.drain_world_ops();
+    let [ServerWorldOp::SpawnServerVehicle { net_id, opts, .. }] = ops.as_slice() else {
+        panic!("no personal spawn")
+    };
+    assert_eq!(opts.owner_identity, "cta:test_driver");
+    let rec = personal_car(&mut rt, &host);
+    assert!(!format!("{rec:?}{events:?}").contains("cta:test_driver"));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Entity(*net_id), "veh:owner_identity"),
+        None
+    );
+}
+
+#[test]
+fn recycled_player_slot_does_not_inherit_owner_access() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let car = accept_spawn(&rt, &host);
+    run(&mut rt, &host, "vlock");
+    assert_eq!(
+        request(&mut rt, &host, 7, car.net_id)["status"],
+        ScriptValue::Str("pending".into())
+    );
+    let replacement = String::from("cta:replacement");
+    host.set_player_identifier(DRIVER, replacement.clone());
+    rt.sync_player_identifiers([(DRIVER, replacement)].into());
+    assert_eq!(
+        request(&mut rt, &host, 7, car.net_id)["message"],
+        ScriptValue::Str("vehicle is locked".into())
+    );
+    for command in ["vlock", "vlights", "vengine", "dv", "veh"] {
+        rt.dispatch_command_checked(DRIVER, false, command, &[], &format!("/{command}"), &host)
+            .unwrap();
+    }
+    assert!(host.drain_world_ops().is_empty());
+    let target = BagTarget::Entity(car.net_id);
+    assert_eq!(
+        host.get_state_bag(target, "veh:locked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(host.get_state_bag(target, "vehicle:headlights"), None);
+    assert_eq!(host.get_state_bag(target, "vehicle:engine"), None);
+}
+
+#[test]
+fn explicit_unlock_beats_cached_lock_for_requests_queries_and_next_toggle() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let car = accept_spawn(&rt, &host);
+    run(&mut rt, &host, "vlock");
+    let other = PlayerId(8);
+    let target = BagTarget::Entity(car.net_id);
+    rt.sync_host_cache(
+        [(DRIVER, car.pos), (other, car.pos)].into(),
+        [(target, "veh:locked".into(), BagValue::Bool(false))],
+    );
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+    assert_eq!(
+        request(&mut rt, &host, 8, car.net_id)["status"],
+        ScriptValue::Str("pending".into())
+    );
+    assert_eq!(
+        personal_car(&mut rt, &host)["locked"],
+        ScriptValue::Bool(false)
+    );
+    assert_eq!(
+        rt.call_export(
+            "americasm-vehicles",
+            "isVehicleLocked",
+            vec![ScriptValue::Int(car.net_id.raw().into())],
+            &host
+        )
+        .unwrap(),
+        ScriptValue::Bool(false)
+    );
+    // Change the bag again after the query refreshed the resource's cached lock.
+    rt.sync_host_cache(
+        [(DRIVER, car.pos), (other, car.pos)].into(),
+        [(target, "veh:locked".into(), BagValue::Bool(true))],
+    );
+    run(&mut rt, &host, "vlock");
+    assert_eq!(
+        host.get_state_bag(target, "veh:locked"),
+        Some(BagValue::Bool(false))
+    );
+}
+
+#[test]
+fn locked_vehicle_only_exempts_current_server_confirmed_occupants_and_owner() {
+    let (mut rt, host) = load(true);
+    run(&mut rt, &host, "veh");
+    let mut car = accept_spawn(&rt, &host);
+    let other = PlayerId(8);
+    rt.sync_host_cache([(DRIVER, car.pos), (other, car.pos)].into(), []);
+    rt.sync_routing_buckets([(DRIVER, BUCKET), (other, BUCKET)].into());
+    run(&mut rt, &host, "vlock");
+    car.owner = other;
+    car.seat_occupants = vec![(2, other)];
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    rt.tick(40, &host).unwrap();
+    assert_eq!(
+        request(&mut rt, &host, 8, car.net_id)["status"],
+        ScriptValue::Str("pending".into())
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Player(other), "vehicle:seat"),
+        Some(BagValue::Int(2))
+    );
+    // Before the next publish, the committed seat and request are both stale.
+    car.seat_occupants.clear();
+    rt.sync_spawned_vehicles(|_| Some((&car, BUCKET)));
+    assert_eq!(
+        request(&mut rt, &host, 8, car.net_id)["message"],
+        ScriptValue::Str("vehicle is locked".into())
+    );
+}
+
+#[test]
+fn missing_identity_does_not_grant_an_owner_exception_for_locked_entry() {
+    let (mut rt, host) = load(true);
+    host.set_player_identifiers(BTreeMap::new());
+    rt.sync_player_identifiers(Default::default());
+    run(&mut rt, &host, "veh");
+    let car = accept_spawn(&rt, &host);
+    run(&mut rt, &host, "vlock");
+    assert_eq!(
+        request(&mut rt, &host, 7, car.net_id)["message"],
+        ScriptValue::Str("vehicle is locked".into())
+    );
+}

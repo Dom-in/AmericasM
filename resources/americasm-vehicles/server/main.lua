@@ -2,6 +2,7 @@
 
 local vehiclesById = {}      -- [netId] = { id, owner, model, label, maxSeats, locked, seats = { [seatIdx] = playerId }, pos = {x,y,z} }
 local playerOwnedVehicle = {} -- [playerId] = netId
+local ownerIdentities = {} -- [netId] = private identifier, never part of exported vehicle records
 local committed = {} -- Last published server seats, keyed by player
 local requests = {}  -- At most one outstanding intent per player
 local lastRevision
@@ -89,9 +90,24 @@ local function refresh(veh)
     return live
 end
 
+local function isLocked(veh)
+    local locked = GetStateBag("entity:" .. veh.id, "veh:locked")
+    if type(locked) == "boolean" then return locked end
+    return veh.locked
+end
+
+-- A host without identifiers still supports session-local management. Only
+-- a nonempty identity or a confirmed seat can bypass a lock for entry.
+local function canManage(pid, veh)
+    return veh and veh.owner == pid and ownerIdentities[veh.id] == GetPlayerIdentifier(pid)
+end
+
 local function personalVehicle(playerId)
-    local veh = vehiclesById[playerOwnedVehicle[parsePlayerId(playerId)]]
-    if veh then refresh(veh) end
+    local pid = parsePlayerId(playerId)
+    local veh = vehiclesById[playerOwnedVehicle[pid]]
+    if not canManage(pid, veh) then return nil end
+    refresh(veh)
+    veh.locked = isLocked(veh)
     return veh
 end
 
@@ -134,8 +150,13 @@ end
 local function canRequest(pid, veh)
     local live = veh and refresh(veh)
     if not live then return "vehicle not found" end
-    if veh.owner ~= pid and (veh.locked or GetStateBag("entity:" .. veh.id, "veh:locked") == true) then
-        return "vehicle is locked"
+    local owner = ownerIdentities[veh.id]
+    if isLocked(veh) and not (owner and owner == GetPlayerIdentifier(pid)) then
+        local seated = false
+        for _, occupant in pairs(veh.seats) do
+            if occupant == pid then seated = true break end
+        end
+        if not seated then return "vehicle is locked" end
     end
     if (GetPlayerHealth(pid) or 1) <= 0 then return "player is down" end
     if not isNearVehicle(pid, veh) then return "too far from vehicle (must be within 15m)" end
@@ -210,6 +231,7 @@ despawnVehicle = function(netId, reason, alreadyGone)
     end
 
     vehiclesById[netId] = nil
+    ownerIdentities[netId] = nil
     GlobalState.active_vehicles = countActiveVehicles()
     tellVehicleWorld(veh, "cta:vehicles:despawned", netId, tostring(reason or "despawn"))
     return true
@@ -226,6 +248,10 @@ local function spawnVehicleForPlayer(playerId, modelName)
     end
 
     local prevId = playerOwnedVehicle[pid]
+    if prevId and not canManage(pid, vehiclesById[prevId]) then
+        return nil, "Vehicle spawn failed. Previous vehicle belongs to another session."
+    end
+    local ownerIdentity = GetPlayerIdentifier(pid)
     local x, y, z = GetPlayerCoords(pid)
     if not isFiniteInRange(x, -1e6, 1e6) or not isFiniteInRange(y, -1e6, 1e6)
         or not isFiniteInRange(z, -1e6, 1e6) then
@@ -269,6 +295,7 @@ local function spawnVehicleForPlayer(playerId, modelName)
         locked = false,
         persist = false,
         routing_bucket = bucket,
+        owner_identity = ownerIdentity,
     })
     if not ok or not parseFiniteInt(netId, 1, 0xFFFFFFFF) then
         return nil, "Vehicle spawn failed. Please try again."
@@ -290,6 +317,7 @@ local function spawnVehicleForPlayer(playerId, modelName)
         seats = {},
     }
     vehiclesById[netId] = veh
+    ownerIdentities[netId] = ownerIdentity
     playerOwnedVehicle[pid] = netId
 
     local entityBag = "entity:" .. tostring(netId)
@@ -319,12 +347,12 @@ end
 local function toggleVehicleLock(playerId)
     local pid = math.floor(tonumber(playerId) or 0)
     local netId = playerOwnedVehicle[pid]
-    if not netId or not vehiclesById[netId] then
+    if not canManage(pid, vehiclesById[netId]) then
         return nil, "you do not own an active vehicle"
     end
     local veh = vehiclesById[netId]
     refresh(veh)
-    veh.locked = not veh.locked
+    veh.locked = not isLocked(veh)
     SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
     SetStateBag("entity:" .. tostring(netId), "veh:locked", veh.locked, true)
     tellVehicleWorld(veh, "cta:vehicles:lockChanged", netId, veh.locked)
@@ -401,7 +429,7 @@ RegisterCommand("dv", function(src, args)
         return
     end
     local veh = vehiclesById[vid]
-    if not veh or veh.owner ~= pid then
+    if not canManage(pid, veh) then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "You can only despawn your own vehicle.")
         return
     end
@@ -511,7 +539,7 @@ exports("getPlayerVehicle", personalVehicle)
 
 exports("isVehicleLocked", function(netId)
     local veh = vehiclesById[math.floor(tonumber(netId) or 0)]
-    return veh ~= nil and veh.locked == true
+    return veh ~= nil and isLocked(veh)
 end)
 
 exports("getActiveVehicleCount", function()
@@ -531,7 +559,7 @@ RegisterCommand("vlights", function(src, _args)
     end
     local netId = playerOwnedVehicle[pid]
     local veh = netId and vehiclesById[netId]
-    if not veh then
+    if not canManage(pid, veh) then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[ERROR] You do not own an active vehicle.")
         return
     end
@@ -548,7 +576,7 @@ RegisterCommand("vengine", function(src, _args)
     end
     local netId = playerOwnedVehicle[pid]
     local veh = netId and vehiclesById[netId]
-    if not veh then
+    if not canManage(pid, veh) then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[ERROR] You do not own an active vehicle.")
         return
     end
