@@ -2616,6 +2616,8 @@ pub struct Server {
     voice_router: VoiceRouter,
     webhook: WebhookDispatcher,
     resource_mgr: ResourceManager,
+    pending_resource_config_applies:
+        Arc<Mutex<Vec<(String, BTreeMap<String, americasm_resources::ConfigValue>)>>>,
     asset_http: Option<AssetHttpServer>,
     admin_http: Option<AdminHttpServer>,
     web_panel: Option<AdminHttpServer>,
@@ -3266,11 +3268,40 @@ impl Server {
                         &bundle.root_dir,
                     )
                 {
-                    let _ = store.register_schema(schema);
+                    let res_name = name.clone();
+                    if store.register_schema(schema).is_ok()
+                        && let Ok(vals) = store.runtime_values(&res_name)
+                    {
+                        for (k, v) in &vals {
+                            let cvar_name = format_resource_config_convar_name(&res_name, k);
+                            let cvar_val = format_resource_config_convar_value(v);
+                            let _ = resource_mgr.set_convar_scoped(
+                                &cvar_name,
+                                &cvar_val,
+                                americasm_scripting::ConVarScope::ServerOnly,
+                            );
+                        }
+                    }
                 }
             }
             Arc::new(Mutex::new(store))
         };
+        let pending_resource_config_applies: Arc<
+            Mutex<Vec<(String, BTreeMap<String, americasm_resources::ConfigValue>)>>,
+        > = Arc::new(Mutex::new(Vec::new()));
+        let live_apply_queue = Arc::clone(&pending_resource_config_applies);
+        let on_resource_live_apply: Arc<
+            dyn Fn(&str, &BTreeMap<String, americasm_resources::ConfigValue>) -> Result<(), String>
+                + Send
+                + Sync,
+        > = Arc::new(move |res_name, vals| {
+            let mut queue = live_apply_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() >= 256 {
+                return Err("live resource config apply queue full; retry shortly".to_owned());
+            }
+            queue.push((res_name.to_owned(), vals.clone()));
+            Ok(())
+        });
 
         let approvals = Arc::new(crate::admin_approval::SharedApprovalManager::new(
             crate::admin_approval::ApprovalManager::new(
@@ -3300,7 +3331,10 @@ impl Server {
                     config.name.clone(),
                 );
                 api.configure_server_rules(Arc::clone(&server_rules), None);
-                api.configure_resource_configs(Arc::clone(&resource_configs), None);
+                api.configure_resource_configs(
+                    Arc::clone(&resource_configs),
+                    Some(Arc::clone(&on_resource_live_apply)),
+                );
                 api.configure_approvals(Arc::clone(&approvals));
                 api.configure_temp_permissions(Arc::clone(&temp_permissions));
             }
@@ -3517,6 +3551,7 @@ impl Server {
             voice_router: VoiceRouter::default(),
             webhook,
             resource_mgr,
+            pending_resource_config_applies,
             asset_http,
             admin_http,
             web_panel,
@@ -4161,6 +4196,43 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// Drains queued F16 live resource configuration updates committed via Admin HTTP / WebPanel,
+    /// mirrors every updated setting to a `ServerOnly` ConVar (`<resource>.<key>`), and dispatches
+    /// `onResourceConfigChanged(resource, values)` to running server script VMs.
+    pub fn apply_pending_resource_configs(&mut self) -> usize {
+        let pending = {
+            let mut q = self
+                .pending_resource_config_applies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                return 0;
+            }
+            std::mem::take(&mut *q)
+        };
+        let count = pending.len();
+        for (resource, values) in pending {
+            for (k, v) in &values {
+                let cvar_name = format_resource_config_convar_name(&resource, k);
+                let cvar_val = format_resource_config_convar_value(v);
+                let _ = self.set_convar_scoped(
+                    &cvar_name,
+                    &cvar_val,
+                    americasm_scripting::ConVarScope::ServerOnly,
+                );
+            }
+            self.resource_mgr
+                .dispatch_resource_config_changed(&resource, &values);
+            self.audit_log.record(
+                "resource_config",
+                "live_apply",
+                &resource,
+                format!("applied {} live key(s)", values.len()),
+            );
+        }
+        count
     }
 
     /// Sets a server ConVar and, when `replicated == true`, replicates it to `GlobalState["__convar:<name>"]`.
@@ -8126,6 +8198,9 @@ impl Server {
             panel.poll(now, |req| self.handle_admin_api_request(req));
             self.web_panel = Some(panel);
         }
+
+        // 5e. Apply any live F16 resource config updates committed during Admin HTTP / WebPanel poll.
+        self.apply_pending_resource_configs();
 
         phases[4] = take_lap_us(&mut lap);
         // 6. Periodic signed heartbeat to configured resource-based masterlist (non-blocking).
@@ -16727,6 +16802,62 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
         }
         other => other.to_owned(),
     }
+}
+
+/// Formats an F16 `(resource, key)` pair into a valid `ServerOnly` ConVar key (`<resource>.<key>`).
+fn format_resource_config_convar_name(resource: &str, key: &str) -> String {
+    let mut out = String::with_capacity((resource.len() + 1 + key.len()).min(128));
+    for ch in resource.chars() {
+        if out.len() >= 120 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out.push('.');
+    for ch in key.chars() {
+        if out.len() >= americasm_scripting::MAX_CONVAR_KEY_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Formats an F16 [`americasm_resources::ConfigValue`] into a single-line ConVar string value.
+fn format_resource_config_convar_value(val: &americasm_resources::ConfigValue) -> String {
+    let raw = match val {
+        americasm_resources::ConfigValue::Bool(b) => b.to_string(),
+        americasm_resources::ConfigValue::Integer(i) => i.to_string(),
+        americasm_resources::ConfigValue::Float(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "0".to_owned()
+            }
+        }
+        americasm_resources::ConfigValue::Text(s)
+        | americasm_resources::ConfigValue::Dropdown(s) => s.clone(),
+        americasm_resources::ConfigValue::List(items) => items.join(","),
+    };
+    let mut clean = String::with_capacity(raw.len().min(americasm_scripting::MAX_CONVAR_VAL_LEN));
+    for ch in raw.chars() {
+        if matches!(ch, '\0' | '\r' | '\n') {
+            continue;
+        }
+        if clean.len() + ch.len_utf8() > americasm_scripting::MAX_CONVAR_VAL_LEN {
+            break;
+        }
+        clean.push(ch);
+    }
+    clean
 }
 
 #[cfg(test)]

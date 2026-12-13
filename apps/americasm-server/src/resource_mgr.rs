@@ -773,6 +773,40 @@ impl ResourceManager {
         });
     }
 
+    /// Dispatches the server-originated `onResourceConfigChanged(resource, values)` event to all
+    /// running server VMs after an F16 live settings update or reset.
+    pub fn dispatch_resource_config_changed(
+        &mut self,
+        resource: &str,
+        values: &BTreeMap<String, americasm_resources::ConfigValue>,
+    ) {
+        if self.catalog.running().is_empty() {
+            return;
+        }
+        let mut map = BTreeMap::new();
+        for (k, v) in values {
+            let sv = match v {
+                americasm_resources::ConfigValue::Bool(b) => ScriptValue::Bool(*b),
+                americasm_resources::ConfigValue::Integer(i) => ScriptValue::Int(*i),
+                americasm_resources::ConfigValue::Float(f) => ScriptValue::Float(*f),
+                americasm_resources::ConfigValue::Text(s)
+                | americasm_resources::ConfigValue::Dropdown(s) => ScriptValue::Str(s.clone()),
+                americasm_resources::ConfigValue::List(items) => {
+                    ScriptValue::Array(items.iter().cloned().map(ScriptValue::Str).collect())
+                }
+            };
+            map.insert(k.clone(), sv);
+        }
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "onResourceConfigChanged".to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Str(resource.to_owned()),
+                ScriptValue::Map(map),
+            ],
+        });
+    }
+
     pub fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
         match self.resource_runtimes.get(resource).copied() {
             Some(ResourceRuntimeKind::Js) => self.js_runtime.metrics(resource),
