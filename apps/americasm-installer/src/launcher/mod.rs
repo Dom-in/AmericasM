@@ -74,7 +74,6 @@ const WM_APP_NEWS: u32 = WM_APP + 41;
 const WM_APP_PREFLIGHT: u32 = WM_APP + 42;
 const WM_APP_MEDIA: u32 = WM_APP + 43;
 
-const TIMER_FRAME: usize = 3101;
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
 const TIMER_POLL: usize = 3104;
@@ -212,7 +211,6 @@ pub struct State {
     pub anim: Anim,
     last_frame: Option<Instant>,
     pub started: Instant,
-    frame_timer: bool,
     pub toasts: Vec<Toast>,
     launched: Option<Handoff>,
 }
@@ -346,7 +344,6 @@ impl State {
             anim: Anim::default(),
             last_frame: None,
             started: Instant::now(),
-            frame_timer: false,
             toasts: Vec::new(),
             launched: None,
         }
@@ -1362,23 +1359,17 @@ impl State {
         }
     }
 
+    /// While anything animates, ask for the next frame right away. WM_PAINT
+    /// has the lowest message priority, so input is never starved, and the
+    /// render target's EndDraw waits for vsync, so frames are paced by the
+    /// monitor (60/144/240 Hz) instead of the 15.6 ms Windows timer tick.
     fn schedule_frames(&mut self) {
         if self.hwnd.is_null() {
             return;
         }
-        let want = self.anim.busy;
-        if want && !self.frame_timer {
-            unsafe {
-                SetTimer(self.hwnd, TIMER_FRAME, 8, None);
-            }
-            self.frame_timer = true;
-        } else if !want && self.frame_timer {
-            unsafe {
-                KillTimer(self.hwnd, TIMER_FRAME);
-            }
-            self.frame_timer = false;
-        }
-        if !want {
+        if self.anim.busy {
+            self.invalidate();
+        } else {
             self.last_frame = None;
         }
     }
@@ -1593,7 +1584,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_TIMER => {
                 match wparam {
-                    TIMER_FRAME => st.invalidate(),
                     TIMER_CARET => {
                         if st.focus.as_ref().is_some_and(Id::is_input) {
                             st.caret_on = !st.caret_on;
@@ -1792,7 +1782,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_DESTROY => {
-                for t in [TIMER_FRAME, TIMER_CARET, TIMER_TOAST, TIMER_POLL] {
+                for t in [TIMER_CARET, TIMER_TOAST, TIMER_POLL] {
                     KillTimer(hwnd, t);
                 }
                 st.gfx = None;
