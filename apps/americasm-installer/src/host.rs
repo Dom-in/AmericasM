@@ -851,9 +851,14 @@ impl HostProfile {
             text(target_dir.join(MODS_SUBDIR)),
         );
         // Controller trigger feedback and button prompts (DualSense-style) go under the host's
-        // own prefix and, as before, under the `LARP_` names for every host.
+        // own prefix and, as before, under the `LARP_` names for every host. VODKA is left without
+        // `DS_TRIGGERS`: unset, it turns them on only while a PlayStation pad is connected, and
+        // `1` would force the PS5 rumble curve on Xbox pads too (VODKA's own launcher leaves it
+        // unset for the same reason).
         for name in [prefix.as_str(), "LARP"] {
-            env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
+            if self.name != "vodka" {
+                env.insert(format!("{name}_DS_TRIGGERS"), "1".to_owned());
+            }
             env.insert(format!("{name}_PROMPTS"), "auto".to_owned());
         }
     }

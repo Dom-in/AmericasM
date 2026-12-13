@@ -117,7 +117,8 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
   ones, so singleplayer settings of the shell never reach a multiplayer session.
 - The controller options (`DS_TRIGGERS`, `PROMPTS`) and the upscaler folders (`DLSS_PATH`,
   `FSR_PATH`, next to the host program) are sent under the host's own prefix and, as before,
-  under the `LARP_` names.
+  under the `LARP_` names. VODKA gets no `DS_TRIGGERS`: unset, it turns the trigger effects on
+  only while a PlayStation pad is connected, while `1` would force them on Xbox pads too.
 - The mod reads `VICTORY_DATA_DIR` when `LARP_DATA_DIR` is not set.
 - The build descriptor carries the host runtime (record 6, left out when unknown). The server
   logs it per player: `americasm/2.0.0 on vodka proto 2..=2 ...`. Launchers set
