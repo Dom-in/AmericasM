@@ -438,7 +438,152 @@ pub struct ScriptsManifest {
     pub client: Vec<String>,
 }
 
-/// `[nui]` UI page, loading screen, layer, cursor policy, and static web asset declarations.
+/// Privacy classification declared under `[nui].privacy` for F07 Streamer Mode.
+///
+/// Defaults to [`NuiPrivacyClass::Unclassified`], which Streamer Mode hides by default until the
+/// resource explicitly classifies its surface or the player opts in.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum NuiPrivacyClass {
+    #[default]
+    Unclassified,
+    Safe,
+    Sensitive,
+}
+
+impl NuiPrivacyClass {
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unclassified" | "unknown" | "" => Ok(Self::Unclassified),
+            "safe" | "public" => Ok(Self::Safe),
+            "sensitive" | "private" | "redacted" => Ok(Self::Sensitive),
+            other => Err(ResourceError::InvalidManifest(format!(
+                "invalid [nui].privacy '{other}' (expected 'unclassified', 'safe', or 'sensitive')"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unclassified => "unclassified",
+            Self::Safe => "safe",
+            Self::Sensitive => "sensitive",
+        }
+    }
+}
+
+/// Maximum number of HUD widgets a single resource manifest may declare under `[hud].widgets`.
+pub const MAX_MANIFEST_HUD_WIDGETS: usize = 32;
+
+/// 9-point viewport anchor declared under `[hud].widgets` for F04 Movable HUD Widgets.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum HudAnchorManifest {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl HudAnchorManifest {
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "top_left" | "topleft" | "tl" => Ok(Self::TopLeft),
+            "top-center" | "top_center" | "topcenter" | "tc" => Ok(Self::TopCenter),
+            "top-right" | "top_right" | "topright" | "tr" => Ok(Self::TopRight),
+            "middle-left" | "middle_left" | "middleleft" | "ml" => Ok(Self::MiddleLeft),
+            "center" | "middle-center" | "middle_center" | "mc" => Ok(Self::Center),
+            "middle-right" | "middle_right" | "middleright" | "mr" => Ok(Self::MiddleRight),
+            "bottom-left" | "bottom_left" | "bottomleft" | "bl" => Ok(Self::BottomLeft),
+            "bottom-center" | "bottom_center" | "bottomcenter" | "bc" => Ok(Self::BottomCenter),
+            "bottom-right" | "bottom_right" | "bottomright" | "br" => Ok(Self::BottomRight),
+            other => Err(ResourceError::InvalidManifest(format!(
+                "invalid [hud].widgets anchor '{other}'"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::MiddleLeft => "middle-left",
+            Self::Center => "center",
+            Self::MiddleRight => "middle-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+}
+
+/// Collapse behavior declared under `[hud].widgets` for F04 Movable HUD Widgets.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum HudCollapsePolicyManifest {
+    #[default]
+    Never,
+    CollapseOnPause,
+    CollapseOnCreator,
+    CollapseOnLowSpace,
+    AutoHideWhenIdle,
+}
+
+impl HudCollapsePolicyManifest {
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "never" | "none" => Ok(Self::Never),
+            "collapse-on-pause" | "collapse_on_pause" | "pause" => Ok(Self::CollapseOnPause),
+            "collapse-on-creator" | "collapse_on_creator" | "creator" => {
+                Ok(Self::CollapseOnCreator)
+            }
+            "collapse-on-low-space" | "collapse_on_low_space" | "low-space" | "low_space" => {
+                Ok(Self::CollapseOnLowSpace)
+            }
+            "auto-hide-when-idle" | "auto_hide_when_idle" | "idle" => Ok(Self::AutoHideWhenIdle),
+            other => Err(ResourceError::InvalidManifest(format!(
+                "invalid [hud].widgets collapse_policy '{other}'"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::CollapseOnPause => "collapse-on-pause",
+            Self::CollapseOnCreator => "collapse-on-creator",
+            Self::CollapseOnLowSpace => "collapse-on-low-space",
+            Self::AutoHideWhenIdle => "auto-hide-when-idle",
+        }
+    }
+}
+
+/// Single movable HUD widget declaration under `[hud].widgets`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HudWidgetManifest {
+    pub id: String,
+    pub label: String,
+    pub anchor: HudAnchorManifest,
+    pub min_width: u32,
+    pub min_height: u32,
+    pub default_width: u32,
+    pub default_height: u32,
+    pub collapse_policy: HudCollapsePolicyManifest,
+    pub priority: u8,
+    pub allow_hide: bool,
+}
+
+/// `[hud]` movable widget declarations for F04 Customizable HUD.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HudManifest {
+    pub widgets: Vec<HudWidgetManifest>,
+}
+
+/// `[nui]` UI page, loading screen, layer, cursor policy, privacy class, and static web asset declarations.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NuiManifest {
     pub page: Option<String>,
@@ -446,6 +591,7 @@ pub struct NuiManifest {
     pub loadscreen_manual_shutdown: bool,
     pub layer: NuiLayer,
     pub cursor_allowed: bool,
+    pub privacy: NuiPrivacyClass,
     pub files: Vec<String>,
 }
 
@@ -466,6 +612,7 @@ pub struct ResourceManifest {
     pub imports: ImportsManifest,
     pub scripts: ScriptsManifest,
     pub nui: NuiManifest,
+    pub hud: HudManifest,
     pub stream: StreamManifest,
     pub exports: ExportsManifest,
 }
@@ -535,6 +682,50 @@ impl ResourceManifest {
 
         for exp in self.exports.server.iter().chain(self.exports.client.iter()) {
             validate_export_name(&exp.name)?;
+        }
+
+        if self.hud.widgets.len() > MAX_MANIFEST_HUD_WIDGETS {
+            return Err(ResourceError::InvalidManifest(format!(
+                "[hud].widgets declares {} widgets (max {MAX_MANIFEST_HUD_WIDGETS})",
+                self.hud.widgets.len()
+            )));
+        }
+        let mut seen_widgets = std::collections::HashSet::with_capacity(self.hud.widgets.len());
+        for w in &mut self.hud.widgets {
+            validate_hud_widget_id(&w.id)?;
+            if !seen_widgets.insert(w.id.to_ascii_lowercase()) {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "duplicate [hud].widgets id '{}'",
+                    w.id
+                )));
+            }
+            if w.min_width < 16 || w.min_width > 1920 || w.min_height < 16 || w.min_height > 1080 {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "[hud].widgets '{}' min size {}x{} out of range (16..=1920 x 16..=1080)",
+                    w.id, w.min_width, w.min_height
+                )));
+            }
+            if w.default_width == 0 {
+                w.default_width = w.min_width;
+            }
+            if w.default_height == 0 {
+                w.default_height = w.min_height;
+            }
+            if w.default_width < w.min_width
+                || w.default_width > 1920
+                || w.default_height < w.min_height
+                || w.default_height > 1080
+            {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "[hud].widgets '{}' default size {}x{} must be >= min {}x{} and <= 1920x1080",
+                    w.id, w.default_width, w.default_height, w.min_width, w.min_height
+                )));
+            }
+            if w.label.trim().is_empty() {
+                w.label = w.id.clone();
+            } else if w.label.chars().count() > 64 {
+                w.label = w.label.chars().take(64).collect();
+            }
         }
 
         // Reject duplicate relative paths declared across conflicting file categories
@@ -844,7 +1035,14 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("nui", "cursor_allowed") => {
                 manifest.nui.cursor_allowed = parse_toml_bool(val)?;
             }
+            ("nui", "privacy") => {
+                let s = parse_toml_string(val)?;
+                manifest.nui.privacy = NuiPrivacyClass::parse(&s)?;
+            }
             ("nui", "files") => manifest.nui.files = parse_toml_string_array(val)?,
+            ("hud", "widgets") => {
+                manifest.hud.widgets = parse_toml_hud_widget_array(val)?;
+            }
             ("stream", "assets") => manifest.stream.assets = parse_toml_string_array(val)?,
             ("stream", "dirs") => manifest.stream.dirs = parse_toml_string_array(val)?,
             ("exports", "server") => {
@@ -1140,6 +1338,91 @@ fn parse_toml_export_array(val: &str) -> Result<Vec<ExportSignatureDoc>, Resourc
     Ok(out)
 }
 
+fn validate_hud_widget_id(id: &str) -> Result<(), ResourceError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+    {
+        return Err(ResourceError::InvalidManifest(format!(
+            "invalid [hud].widgets id '{id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_toml_hud_widget_array(val: &str) -> Result<Vec<HudWidgetManifest>, ResourceError> {
+    let trimmed = val.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(ResourceError::InvalidManifest(format!(
+            "expected [hud].widgets array [...], got '{trimmed}'"
+        )));
+    };
+    let mut out = Vec::new();
+    for piece in split_top_level_comma(inner) {
+        if !(piece.starts_with('{') && piece.ends_with('}')) {
+            return Err(ResourceError::InvalidManifest(format!(
+                "expected inline table {{ ... }} in [hud].widgets, got '{piece}'"
+            )));
+        }
+        let body = &piece[1..piece.len() - 1];
+        let mut widget = HudWidgetManifest {
+            id: String::new(),
+            label: String::new(),
+            anchor: HudAnchorManifest::TopLeft,
+            min_width: 120,
+            min_height: 40,
+            default_width: 0,
+            default_height: 0,
+            collapse_policy: HudCollapsePolicyManifest::Never,
+            priority: 50,
+            allow_hide: true,
+        };
+        for field in split_top_level_comma(body) {
+            let Some((k, v)) = field.split_once('=') else {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "invalid inline table field '{field}' in [hud].widgets"
+                )));
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "id" => widget.id = parse_toml_string(v)?,
+                "label" | "name" => widget.label = parse_toml_string(v)?,
+                "anchor" => {
+                    let s = parse_toml_string(v)?;
+                    widget.anchor = HudAnchorManifest::parse(&s)?;
+                }
+                "min_width" | "min_w" => widget.min_width = parse_toml_u32(v)?,
+                "min_height" | "min_h" => widget.min_height = parse_toml_u32(v)?,
+                "default_width" | "width" | "w" => widget.default_width = parse_toml_u32(v)?,
+                "default_height" | "height" | "h" => widget.default_height = parse_toml_u32(v)?,
+                "collapse_policy" | "collapse" => {
+                    let s = parse_toml_string(v)?;
+                    widget.collapse_policy = HudCollapsePolicyManifest::parse(&s)?;
+                }
+                "priority" => {
+                    let p = parse_toml_u32(v)?;
+                    widget.priority = u8::try_from(p).map_err(|_| {
+                        ResourceError::InvalidManifest(format!(
+                            "[hud].widgets priority {p} out of u8 range (0..=255)"
+                        ))
+                    })?;
+                }
+                "allow_hide" => widget.allow_hide = parse_toml_bool(v)?,
+                _ => {}
+            }
+        }
+        if widget.id.is_empty() {
+            return Err(ResourceError::InvalidManifest(
+                "[hud].widgets inline table entry missing 'id'".to_owned(),
+            ));
+        }
+        out.push(widget);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,5 +1517,84 @@ loadscreen = "ui/loading.html"
 "#;
         let err = parse_resource_toml(toml).expect_err("must reject conflict with server script");
         assert!(matches!(err, ResourceError::InvalidManifest(_)));
+    }
+
+    #[test]
+    fn hud_widgets_and_nui_privacy_parse_and_validate() {
+        let toml = r#"
+[resource]
+api_version = 2
+name = "custom-hud"
+version = "1.0.0"
+
+[capabilities]
+nui = true
+
+[nui]
+page = "ui/index.html"
+layer = "hud"
+privacy = "safe"
+
+[hud]
+widgets = [
+  { id = "speedo", label = "Speedometer", anchor = "bottom-right", min_width = 180, min_height = 64, default_width = 220, default_height = 72, collapse_policy = "collapse-on-pause", priority = 60, allow_hide = true },
+  { id = "fuel", anchor = "bottom_right", min_width = 140, min_height = 44, collapse_policy = "collapse_on_low_space" },
+]
+"#;
+        let m = parse_resource_toml(toml).expect("valid hud + privacy manifest");
+        assert_eq!(m.nui.privacy, NuiPrivacyClass::Safe);
+        assert_eq!(m.hud.widgets.len(), 2);
+        assert_eq!(m.hud.widgets[0].id, "speedo");
+        assert_eq!(m.hud.widgets[0].label, "Speedometer");
+        assert_eq!(m.hud.widgets[0].anchor, HudAnchorManifest::BottomRight);
+        assert_eq!(m.hud.widgets[0].min_width, 180);
+        assert_eq!(m.hud.widgets[0].default_width, 220);
+        assert_eq!(
+            m.hud.widgets[0].collapse_policy,
+            HudCollapsePolicyManifest::CollapseOnPause
+        );
+        assert_eq!(m.hud.widgets[1].label, "fuel");
+        assert_eq!(m.hud.widgets[1].default_width, 140);
+        assert_eq!(
+            m.hud.widgets[1].collapse_policy,
+            HudCollapsePolicyManifest::CollapseOnLowSpace
+        );
+    }
+
+    #[test]
+    fn nui_privacy_defaults_to_unclassified_and_rejects_invalid_values() {
+        let default_toml = r#"
+[resource]
+api_version = 2
+name = "legacy-nui"
+version = "1.0.0"
+[nui]
+page = "ui/index.html"
+"#;
+        let m = parse_resource_toml(default_toml).expect("legacy manifest stays valid");
+        assert_eq!(m.nui.privacy, NuiPrivacyClass::Unclassified);
+
+        let bad_privacy = r#"
+[resource]
+api_version = 2
+name = "bad-privacy"
+version = "1.0.0"
+[nui]
+privacy = "super_secret"
+"#;
+        assert!(parse_resource_toml(bad_privacy).is_err());
+
+        let dup_widget = r#"
+[resource]
+api_version = 2
+name = "dup-hud"
+version = "1.0.0"
+[hud]
+widgets = [
+  { id = "box", anchor = "top-left", min_width = 100, min_height = 40 },
+  { id = "BOX", anchor = "top-right", min_width = 100, min_height = 40 },
+]
+"#;
+        assert!(parse_resource_toml(dup_widget).is_err());
     }
 }

@@ -2066,8 +2066,10 @@ fn run_sync_job(
                         loadscreen_manual_shutdown: decl.nui.loadscreen_manual_shutdown,
                         layer: decl.nui.layer,
                         cursor_allowed: decl.nui.cursor_allowed,
+                        privacy: decl.nui.privacy,
                         files: nui_files,
                     },
+                    hud: decl.hud,
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
@@ -2101,8 +2103,10 @@ fn run_sync_job(
                         loadscreen_manual_shutdown: false,
                         layer: NuiLayer::Modal,
                         cursor_allowed: false,
+                        privacy: americasm_resources::manifest::NuiPrivacyClass::Unclassified,
                         files: nui_files,
                     },
+                    hud: americasm_resources::manifest::HudManifest::default(),
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
