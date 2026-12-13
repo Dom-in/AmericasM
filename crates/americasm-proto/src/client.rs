@@ -1182,6 +1182,12 @@ impl ClientTransport {
         &self.vehicles
     }
 
+    /// Copy the current car poses for the world step. The transport keeps the
+    /// original snapshots for motion history and future packet comparisons.
+    pub fn world_vehicles(&self) -> impl Iterator<Item = (NetEntityId, VehicleState)> + '_ {
+        self.vehicles.iter().map(|(&id, car)| (id, car.clone()))
+    }
+
     /// Drain the earlier, unseen poses in tick order, alongside the stamp for
     /// the current state in vehicles(). Consume once per script frame even if
     /// the model is still loading or the local driver controls the car.

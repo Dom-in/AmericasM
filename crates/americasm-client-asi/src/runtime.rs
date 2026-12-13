@@ -7013,9 +7013,9 @@ fn run_script_tick_inner(paused: bool) {
                     });
             }
             rt_ref.scratch_remote_vehs.clear();
-            for (&vid, vst) in rt_ref.transport.vehicles() {
-                rt_ref.scratch_remote_vehs.push((vid, vst.clone()));
-            }
+            rt_ref
+                .scratch_remote_vehs
+                .extend(rt_ref.transport.world_vehicles());
             let control_env = rt_ref.config.switches.server_controls_time_weather;
 
             // Reconcile client Lua script blips with real native minimap/pause map blips
