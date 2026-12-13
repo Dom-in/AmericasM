@@ -1686,6 +1686,8 @@ impl DeferredDestroy {
 struct SeatChangeFence {
     /// (ped, vehicle, alive through this tick, alive until this time).
     fences: Vec<(usize, usize, u64, Instant)>,
+    /// Cars whose local seat sample predates a warp in this script frame.
+    local_warps: Vec<(usize, Instant)>,
     parked: Vec<DeferredDestroy>,
 }
 
@@ -1700,9 +1702,14 @@ impl SeatChangeFence {
         ));
     }
 
+    fn seat_try_due(&self, retry: &SeatTry, now: Instant) -> bool {
+        now >= retry.next_at && !self.local_warps.contains(&(retry.target.2, now))
+    }
+
     /// Ends the fences that have had both their frames and their time.
     fn expire(&mut self, tick: u64, now: Instant) {
         self.fences.retain(|&(_, _, t, at)| tick < t || now < at);
+        self.local_warps.retain(|&(_, frame)| frame == now);
     }
 
     fn holds(&self, ptr: usize) -> bool {
@@ -1744,6 +1751,7 @@ impl SeatChangeFence {
 
     fn clear(&mut self) {
         self.fences.clear();
+        self.local_warps.clear();
         self.parked.clear();
     }
 }
@@ -4355,10 +4363,12 @@ impl StandaloneWorldSync {
     }
 
     /// Records a seat warp of the local player (the engine reads the ped and the car a frame
-    /// later, so the car must not be deleted before then) and lets every avatar waiting for a
-    /// seat in that car try again at once: the seat it wants may just have come free.
+    /// later, so the car must not be deleted before then). Wake waiting riders as soon as the
+    /// next local seat sample can show which seat was freed.
     pub fn note_local_seat_warp(&mut self, ped: usize, veh: usize, now: Instant) {
         self.seat_fence.record(ped, veh, self.tick_counter, now);
+        // Local sampling and remote placement share the script frame's timestamp.
+        self.seat_fence.local_warps.push((veh, now));
         for av in self.avatars.values_mut() {
             if let Some(t) = av.seat_try.as_mut()
                 && t.target.2 == veh
@@ -5004,7 +5014,7 @@ impl StandaloneWorldSync {
                         Some(t) if t.target == target => t,
                         _ => SeatTry::new(target, now),
                     };
-                    if now >= t.next_at {
+                    if self.seat_fence.seat_try_due(&t, now) {
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
                         let blocked = t.blocked(before, local_seat, &self.vehicles);
                         let warped = !blocked
@@ -12821,6 +12831,65 @@ mod layout_tests {
         assert!(retry.blocked(leaving, Some((0x400000, 1)), &vehicles));
         assert!(!retry.blocked(leaving, Some((0x200000, 1)), &vehicles));
         assert!(!retry.blocked(PedSeatState::OnFoot, Some((0x100000, 1)), &vehicles));
+    }
+
+    #[test]
+    fn local_seat_warp_wakes_a_waiting_driver_only_with_a_fresh_seat_sample() {
+        let now = Instant::now();
+        let car = 0x100000;
+        let driver = PlayerId(2);
+        let mut world = StandaloneWorldSync::new();
+        let mut pending = SeatTry::new((NetEntityId(7), 0, car), now);
+        pending.refused(now);
+        world.avatars.insert(
+            driver,
+            RemoteAvatar {
+                ped_ptr: 0x300000,
+                handle: 2,
+                vtable: 0,
+                ped_model: 0,
+                outfit: 0,
+                last_pos: [0.; 3],
+                last_heading: 0.,
+                last_portal_pos: [0.; 3],
+                last_net_pos: [0.; 3],
+                loco: crate::locomotion::RemotePedLocoState::with_initial_heading(0.),
+                height: PedHeightFollow::default(),
+                missing_comps: 0,
+                anim_graph_loco: AnimGraphLocoState::new(),
+                spawned_at: now,
+                ticks_since_spawn: 0,
+                last_update: now,
+                ai_configured: true,
+                equipped_weapon: 0,
+                item_try: None,
+                weapon_comps: false,
+                seated_veh: None,
+                seat_try: Some(pending),
+                face_talking: false,
+                face_at: None,
+                downed: false,
+            },
+        );
+        // We read the local player on foot, then queued their entry before remote sync.
+        world.note_local_seat_warp(0x200000, car, now);
+        // The world step expires old jobs before processing remote players.
+        world.seat_fence.expire(world.tick_counter + 1, now);
+        let retry = world.avatars[&driver].seat_try.unwrap();
+        let dispatch = |t: &SeatTry, at, local| {
+            world.seat_fence.seat_try_due(t, at)
+                && !t.blocked(PedSeatState::OnFoot, local, &world.vehicles)
+        };
+        assert!(!dispatch(&retry, now, None), "used the pre-warp sample");
+        let next = now + Duration::from_millis(16);
+        assert!(next < pending.next_at);
+        assert!(dispatch(&retry, next, Some((car, 1))));
+        assert!(!dispatch(&retry, next, Some((car, 0))));
+        assert!(dispatch(&retry, next, None));
+        let other = SeatTry::new((NetEntityId(8), 0, 0x400000), now);
+        assert!(dispatch(&other, now, None));
+        let fresh = SeatTry::new((NetEntityId(7), 1, car), now);
+        assert!(!dispatch(&fresh, now, None));
     }
 
     #[test]
