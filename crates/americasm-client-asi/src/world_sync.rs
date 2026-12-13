@@ -1561,6 +1561,14 @@ struct RemoteAvatar {
 }
 
 impl RemoteAvatar {
+    fn begin_seat_request(&mut self, target: SeatTarget, now: Instant) -> SeatTry {
+        self.seated_veh = None;
+        match self.seat_try {
+            Some(t) if t.target == target => t,
+            _ => SeatTry::new(target, now),
+        }
+    }
+
     /// An issued job can have seated the ped even if this tick's read failed.
     /// This hint can delay cleanup. It never authorizes an engine call.
     fn possible_vehicle(&self) -> Option<usize> {
@@ -5337,11 +5345,7 @@ impl StandaloneWorldSync {
                         );
                     }
                 } else {
-                    av.seated_veh = None;
-                    let mut t = match av.seat_try {
-                        Some(t) if t.target == target => t,
-                        _ => SeatTry::new(target, now),
-                    };
+                    let mut t = av.begin_seat_request(target, now);
                     if self.seat_fence.seat_try_due(&t, now) {
                         let before = read_ped_seat_state(base, ext, av.ped_ptr, av.handle);
                         let blocked = t.blocked(before, local_seat, &self.vehicles);
