@@ -336,6 +336,10 @@ pub enum NuiHostCmd {
         resource: String,
         rev: u64,
     },
+    SetFrameHidden {
+        resource: String,
+        hidden: bool,
+    },
     PostResourceMessage {
         resource: String,
         json: String,
@@ -413,6 +417,11 @@ pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             r#"{{"type":"__host:reloadFrame","resource":{},"rev":{}}}"#,
             json_quote(resource),
             rev
+        )),
+        NuiHostCmd::SetFrameHidden { resource, hidden } => Some(format!(
+            r#"{{"type":"__host:setFrameHidden","resource":{},"hidden":{}}}"#,
+            json_quote(resource),
+            if *hidden { "true" } else { "false" }
         )),
         // Resource-supplied JSON is embedded only as a JSON *string* (`dataJson`) that the host
         // shell parses, so it can never add or override envelope keys.
@@ -1814,6 +1823,8 @@ mod win_impl {
         pending_cmds: BoundedNuiCommandQueue,
         /// Active mounted frames retained for single recovery replay on shell retry (U10).
         mounted_frames: std::collections::BTreeMap<String, NuiHostCmd>,
+        /// Privacy-hidden frames retained for recovery replay on shell retry (F07).
+        hidden_frames: std::collections::BTreeSet<String>,
         /// Versioned shell readiness gate requiring navigation success + positive app ack (U10).
         readiness: ShellReadinessGate,
         shell_ready_flag: Arc<std::sync::atomic::AtomicBool>,
@@ -2160,6 +2171,12 @@ mod win_impl {
                     for mount_cmd in self.mounted_frames.values().cloned() {
                         self.pending_cmds.push(mount_cmd);
                     }
+                    for resource in self.hidden_frames.iter().cloned() {
+                        self.pending_cmds.push(NuiHostCmd::SetFrameHidden {
+                            resource,
+                            hidden: true,
+                        });
+                    }
                     if !self.webview.is_null() {
                         let url = format!("{VIRTUAL_HOST_SHELL_URL}?gen={next_generation}");
                         let url_w = to_wide(&url);
@@ -2230,6 +2247,14 @@ mod win_impl {
                 }
                 NuiHostCmd::UnmountFrame { resource } => {
                     self.mounted_frames.remove(resource);
+                    self.hidden_frames.remove(resource);
+                }
+                NuiHostCmd::SetFrameHidden { resource, hidden } => {
+                    if *hidden {
+                        self.hidden_frames.insert(resource.clone());
+                    } else {
+                        self.hidden_frames.remove(resource);
+                    }
                 }
                 _ => {}
             }
@@ -2926,6 +2951,7 @@ mod win_impl {
                     webview: ptr::null_mut(),
                     pending_cmds: BoundedNuiCommandQueue::new(),
                     mounted_frames: std::collections::BTreeMap::new(),
+                    hidden_frames: std::collections::BTreeSet::new(),
                     readiness: ShellReadinessGate::new(std::time::Instant::now()),
                     shell_ready_flag: shell_ready_bg,
                     shell_fallback_flag: shell_fallback_bg,
@@ -3351,6 +3377,7 @@ fn estimate_host_cmd_bytes(cmd: &NuiHostCmd) -> usize {
         NuiHostCmd::MountFrame { resource, url, .. } => 64 + resource.len() + url.len(),
         NuiHostCmd::UnmountFrame { resource } => 32 + resource.len(),
         NuiHostCmd::ReloadFrame { resource, .. } => 40 + resource.len(),
+        NuiHostCmd::SetFrameHidden { resource, .. } => 36 + resource.len(),
         NuiHostCmd::PostResourceMessage { resource, json } => 48 + resource.len() + json.len(),
         NuiHostCmd::CallbackReply {
             resource,
@@ -3472,6 +3499,15 @@ impl BoundedNuiCommandQueue {
                     self.coalesced_count = self.coalesced_count.saturating_add(1);
                 }
             }
+            NuiHostCmd::SetFrameHidden { resource, .. } => {
+                let target = resource.as_str();
+                if let Some(idx) = self.items.iter().rposition(|c| {
+                    matches!(c, NuiHostCmd::SetFrameHidden { resource: r, .. } if r == target)
+                }) {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
             NuiHostCmd::UnmountFrame { resource } => {
                 // Stopping/unmounting a resource immediately purges obsolete queued updates &
                 // mount/reload commands for that resource while preserving CallbackReply & UnmountFrame.
@@ -3481,7 +3517,8 @@ impl BoundedNuiCommandQueue {
                     let drop_item = match &self.items[i] {
                         NuiHostCmd::PostResourceMessage { resource: r, .. }
                         | NuiHostCmd::MountFrame { resource: r, .. }
-                        | NuiHostCmd::ReloadFrame { resource: r, .. } => r == target,
+                        | NuiHostCmd::ReloadFrame { resource: r, .. }
+                        | NuiHostCmd::SetFrameHidden { resource: r, .. } => r == target,
                         _ => false,
                     };
                     if drop_item {
