@@ -1869,12 +1869,194 @@ impl OverlayCanvas {
 /// Shared background directory fetch state (masterlist HTTPS/HTTP + LAN UDP + Ping probes).
 #[derive(Default)]
 struct DirectoryFetchSlot {
+    generation: u64,
+    internet_listings: Vec<ServerListing>,
+    lan_listings: Vec<ServerListing>,
     listings: Vec<ServerListing>,
     pings_ms: HashMap<String, u32>,
     fetching: bool,
     last_error: Option<String>,
     stale: bool,
     revision: u64,
+    ping_cursor: usize,
+}
+
+fn canonical_endpoint_key(endpoint: &str) -> String {
+    normalize_server_endpoint(endpoint).to_ascii_lowercase()
+}
+
+fn merge_directory_sources(
+    internet: &[ServerListing],
+    lan: &[ServerListing],
+) -> Vec<ServerListing> {
+    let mut merged: Vec<ServerListing> = internet.to_vec();
+    for lan_srv in lan {
+        let lan_key = canonical_endpoint_key(&lan_srv.endpoint);
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|s| canonical_endpoint_key(&s.endpoint) == lan_key)
+        {
+            if !existing.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")) {
+                existing.tags.push("lan".to_owned());
+            }
+            existing.players = lan_srv.players;
+            existing.max_players = existing.max_players.max(lan_srv.max_players);
+        } else {
+            merged.push(lan_srv.clone());
+        }
+    }
+    merged
+}
+
+fn select_ping_probe_endpoints(
+    listings: &[ServerListing],
+    already_pinged: &HashSet<String>,
+    favorites: &HashSet<String>,
+    visible_endpoints: &[String],
+    cursor: &mut usize,
+    budget: usize,
+) -> Vec<String> {
+    if budget == 0 || listings.is_empty() {
+        return Vec::new();
+    }
+    let mut chosen = Vec::with_capacity(budget);
+    let mut seen: HashSet<String> = already_pinged.clone();
+
+    fn try_push(
+        chosen: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+        budget: usize,
+        ep: &str,
+    ) -> bool {
+        if chosen.len() >= budget {
+            return false;
+        }
+        let key = canonical_endpoint_key(ep);
+        if seen.insert(key) {
+            chosen.push(ep.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    // 1. Prioritize favorited rows first.
+    for srv in listings {
+        if chosen.len() >= budget {
+            return chosen;
+        }
+        if favorites.contains(&canonical_endpoint_key(&srv.endpoint)) {
+            let _ = try_push(&mut chosen, &mut seen, budget, &srv.endpoint);
+        }
+    }
+
+    // 2. Prioritize currently visible rows next.
+    for vis_key in visible_endpoints {
+        if chosen.len() >= budget {
+            return chosen;
+        }
+        if let Some(srv) = listings
+            .iter()
+            .find(|s| canonical_endpoint_key(&s.endpoint) == *vis_key)
+        {
+            let _ = try_push(&mut chosen, &mut seen, budget, &srv.endpoint);
+        }
+    }
+
+    // 3. Rotate through the remaining catalog so late-page entries are covered over refreshes.
+    let n = listings.len();
+    let start = *cursor % n;
+    let mut rotated = 0usize;
+    for offset in 0..n {
+        if chosen.len() >= budget {
+            break;
+        }
+        let srv = &listings[(start + offset) % n];
+        if try_push(&mut chosen, &mut seen, budget, &srv.endpoint) {
+            rotated += 1;
+        }
+    }
+    if rotated > 0 {
+        *cursor = (start + rotated) % n;
+    }
+    chosen
+}
+
+impl DirectoryFetchSlot {
+    fn begin_generation(&mut self) -> Option<u64> {
+        if self.fetching {
+            return None;
+        }
+        self.fetching = true;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    fn publish_lan(
+        &mut self,
+        generation: u64,
+        lan_entries: Vec<ServerListing>,
+        lan_pings: HashMap<String, u32>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.lan_listings = lan_entries;
+        self.pings_ms.extend(lan_pings);
+        self.listings = merge_directory_sources(&self.internet_listings, &self.lan_listings);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    fn publish_internet(
+        &mut self,
+        generation: u64,
+        internet: Result<(Vec<ServerListing>, bool), String>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        match internet {
+            Ok((list, stale)) => {
+                self.internet_listings = list;
+                self.stale = stale;
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.stale = !self.internet_listings.is_empty();
+                self.last_error = Some(err);
+            }
+        }
+        self.listings = merge_directory_sources(&self.internet_listings, &self.lan_listings);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    fn publish_pings(&mut self, generation: u64, pings: HashMap<String, u32>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if !pings.is_empty() {
+            self.pings_ms.extend(pings);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    fn finish_generation(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.fetching = false;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn fail_spawn(&mut self, generation: u64, err: String) {
+        if generation == self.generation {
+            self.fetching = false;
+            self.last_error = Some(err);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
 }
 
 /// Complete stateful UI controller for the standalone cross-fork Design #2 overlay.
@@ -2614,46 +2796,47 @@ impl StandaloneOverlayUi {
     }
 
     /// Starts an asynchronous non-blocking fetch from `masterlist_url` (`/v1/servers`) + LAN UDP.
+    /// Publishes LAN and Internet results independently under a refresh generation and clears
+    /// `fetching` on worker-creation failure so retries are never wedged.
     pub fn trigger_directory_refresh(&mut self) {
-        let Ok(mut slot) = self.fetch_slot.lock() else {
-            return;
+        let generation = {
+            let Ok(mut slot) = self.fetch_slot.lock() else {
+                return;
+            };
+            let Some(next_gen) = slot.begin_generation() else {
+                return;
+            };
+            next_gen
         };
-        if slot.fetching {
-            return;
-        }
-        slot.fetching = true;
-        drop(slot);
 
         let url = self.masterlist_url.clone();
         let cache_path = self
             .known_servers_path
             .as_ref()
             .map(|p| p.with_file_name("masterlist_cache.txt"));
+        let mut fav_keys: HashSet<String> = self
+            .favorites
+            .iter()
+            .map(|ep| canonical_endpoint_key(ep))
+            .collect();
+        for saved in self.browser_store.favorites() {
+            fav_keys.insert(canonical_endpoint_key(&saved.endpoint));
+        }
+        let visible_keys: Vec<String> = self
+            .visible_servers()
+            .into_iter()
+            .skip(self.scroll_offset)
+            .take(16)
+            .map(|s| canonical_endpoint_key(&s.endpoint))
+            .collect();
         let slot_arc = Arc::clone(&self.fetch_slot);
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("americasm-browser-fetch".to_owned())
             .spawn(move || {
-                let mut combined = Vec::new();
-                let mut pings_ms: HashMap<String, u32> = HashMap::new();
-                let mut err_msg = None;
-                let mut masterlist_count = 0usize;
-                let mut stale = false;
-                let fetched = match &cache_path {
-                    Some(p) => fetch_masterlist_servers_cached(&url, Duration::from_secs(3), p)
-                        .map(|r| {
-                            stale = r.stale;
-                            r.servers
-                        }),
-                    None => fetch_masterlist_servers(&url, Duration::from_secs(3)),
-                };
-                match fetched {
-                    Ok(list) => {
-                        masterlist_count = list.len();
-                        combined.extend(list);
-                    }
-                    Err(e) => err_msg = Some(e.to_string()),
-                }
-                let mut lan_count = 0usize;
+                // 1. Run fast local LAN discovery first and publish immediately without waiting
+                //    for the Internet masterlist or serial UDP pings.
+                let mut lan_listings = Vec::new();
+                let mut lan_pings: HashMap<String, u32> = HashMap::new();
                 let mut lan = LanScanner::new();
                 let bcast = std::net::SocketAddr::from((
                     [255, 255, 255, 255],
@@ -2667,78 +2850,135 @@ impl StandaloneOverlayUi {
                     }
                     for entry in lan.entries() {
                         let ep = entry.addr.to_string();
-                        pings_ms.insert(
-                            normalize_server_endpoint(&ep).to_ascii_lowercase(),
-                            entry.rtt_ms,
-                        );
-                        if !combined
-                            .iter()
-                            .any(|s| s.endpoint.eq_ignore_ascii_case(&ep))
-                        {
-                            lan_count += 1;
-                            combined.push(ServerListing {
-                                server_id: format!("lan:{ep}"),
-                                name: format!("[LAN] {}", entry.name),
-                                endpoint: ep,
-                                profile: entry.profile,
-                                players: entry.players,
-                                max_players: entry.max_players,
-                                tags: vec!["lan".to_owned()],
-                                last_seen_unix: 0,
-                            });
-                        }
+                        lan_pings.insert(canonical_endpoint_key(&ep), entry.rtt_ms);
+                        lan_listings.push(ServerListing {
+                            server_id: format!("lan:{ep}"),
+                            name: format!("[LAN] {}", entry.name),
+                            endpoint: ep,
+                            profile: entry.profile,
+                            players: entry.players,
+                            max_players: entry.max_players,
+                            tags: vec!["lan".to_owned()],
+                            last_seen_unix: 0,
+                        });
                     }
                 }
-                // Probe UDP ping for up to 16 non-LAN servers with a short 220 ms timeout each.
-                for srv in combined.iter().take(16) {
-                    let key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
-                    if pings_ms.contains_key(&key) {
-                        continue;
-                    }
-                    if let Ok(res) = ping_server_udp(&srv.endpoint, Duration::from_millis(220)) {
-                        pings_ms.insert(key, res.rtt_ms);
-                    }
+                let lan_count = lan_listings.len();
+                if let Ok(mut slot) = slot_arc.lock() {
+                    let _ = slot.publish_lan(generation, lan_listings, lan_pings);
                 }
-                match &err_msg {
-                    Some(err) => crate::diag_log::log(
-                        "masterlist",
-                        &format!("url={url} status=err lan={lan_count} err={err}"),
-                    ),
-                    None => crate::diag_log::log(
-                        "masterlist",
-                        &format!("url={url} status=ok servers={masterlist_count} lan={lan_count}"),
-                    ),
+
+                // 2. Fetch Internet directory independently and merge into the same generation.
+                let mut stale = false;
+                let fetched = match &cache_path {
+                    Some(p) => fetch_masterlist_servers_cached(&url, Duration::from_secs(3), p)
+                        .map(|r| {
+                            stale = r.stale;
+                            r.servers
+                        }),
+                    None => fetch_masterlist_servers(&url, Duration::from_secs(3)),
+                };
+                let (internet_res, log_summary) = match fetched {
+                    Ok(list) => {
+                        let count = list.len();
+                        (
+                            Ok((list, stale)),
+                            format!("url={url} status=ok servers={count} lan={lan_count}"),
+                        )
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        (
+                            Err(msg.clone()),
+                            format!("url={url} status=err lan={lan_count} err={msg}"),
+                        )
+                    }
+                };
+                crate::diag_log::log("masterlist", &log_summary);
+
+                let probe_targets = if let Ok(mut slot) = slot_arc.lock() {
+                    let _ = slot.publish_internet(generation, internet_res);
+                    let already: HashSet<String> = slot.pings_ms.keys().cloned().collect();
+                    let mut cursor = slot.ping_cursor;
+                    let targets = select_ping_probe_endpoints(
+                        &slot.listings,
+                        &already,
+                        &fav_keys,
+                        &visible_keys,
+                        &mut cursor,
+                        16,
+                    );
+                    slot.ping_cursor = cursor;
+                    targets
+                } else {
+                    Vec::new()
+                };
+
+                // 3. Probe prioritized favorites/visible rows then rotating catalog entries.
+                let mut probed_pings: HashMap<String, u32> = HashMap::new();
+                for ep in probe_targets {
+                    if let Ok(res) = ping_server_udp(&ep, Duration::from_millis(220)) {
+                        probed_pings.insert(canonical_endpoint_key(&ep), res.rtt_ms);
+                    }
                 }
                 if let Ok(mut slot) = slot_arc.lock() {
-                    slot.listings = combined;
-                    slot.pings_ms = pings_ms;
-                    slot.last_error = err_msg;
-                    slot.stale = stale;
-                    slot.fetching = false;
-                    slot.revision = slot.revision.wrapping_add(1);
+                    let _ = slot.publish_pings(generation, probed_pings);
+                    slot.finish_generation(generation);
                 }
             });
+
+        if let Err(e) = spawn_res
+            && let Ok(mut slot) = self.fetch_slot.lock()
+        {
+            slot.fail_spawn(generation, format!("refresh worker failed: {e}"));
+        }
     }
 
-    /// Pulls any completed asynchronous directory fetch into `self.servers`.
+    /// Pulls any completed asynchronous directory fetch into `self.servers`, preserving the
+    /// user's currently selected row by canonical endpoint across source arrivals and reorders.
     pub fn poll_directory_results(&mut self) {
-        let Ok(slot) = self.fetch_slot.lock() else {
-            return;
-        };
-        if slot.revision != self.last_fetch_revision {
-            self.last_fetch_revision = slot.revision;
-            self.servers = slot.listings.clone();
-            self.server_pings = slot.pings_ms.clone();
-            if self.servers.is_empty() {
-                self.status_banner = slot
-                    .last_error
-                    .as_ref()
-                    .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
-            } else if slot.stale {
-                self.status_banner = Some("Offline \u{2013} cached list".to_owned());
-            } else {
-                self.status_banner = None;
+        let update = {
+            let Ok(slot) = self.fetch_slot.lock() else {
+                return;
+            };
+            if slot.revision == self.last_fetch_revision {
+                return;
             }
+            (
+                slot.revision,
+                slot.listings.clone(),
+                slot.pings_ms.clone(),
+                slot.last_error.clone(),
+                slot.stale,
+            )
+        };
+
+        let selected_endpoint = self.selected_row.and_then(|idx| {
+            self.visible_servers()
+                .get(idx)
+                .map(|s| canonical_endpoint_key(&s.endpoint))
+        });
+
+        let (revision, listings, pings_ms, last_error, stale) = update;
+        self.last_fetch_revision = revision;
+        self.servers = listings;
+        self.server_pings = pings_ms;
+
+        if let Some(ep_key) = selected_endpoint {
+            let visible = self.visible_servers();
+            self.selected_row = visible
+                .iter()
+                .position(|s| canonical_endpoint_key(&s.endpoint) == ep_key);
+        }
+
+        if self.servers.is_empty() {
+            self.status_banner = last_error
+                .as_ref()
+                .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
+        } else if stale {
+            self.status_banner = Some("Offline \u{2013} cached list".to_owned());
+        } else {
+            self.status_banner = None;
         }
     }
 
@@ -11187,5 +11427,116 @@ mod u08_overlay_invalidation_tests {
         // Label change redraws even with stationary camera.
         hud.world_texts[0].text = "Press F".to_owned();
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+}
+
+#[cfg(test)]
+mod f09_f11_browser_refresh_tests {
+    use super::*;
+
+    fn make_listing(id: &str, name: &str, endpoint: &str, players: u16, tags: &[&str]) -> ServerListing {
+        ServerListing {
+            server_id: id.to_owned(),
+            name: name.to_owned(),
+            endpoint: endpoint.to_owned(),
+            profile: ServerProfile::High,
+            players,
+            max_players: 64,
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            last_seen_unix: 0,
+        }
+    }
+
+    #[test]
+    fn poll_directory_results_preserves_selection_by_canonical_endpoint_across_reorders() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.tab = BrowserTab::All;
+        ui.servers = vec![
+            make_listing("a", "Alpha", "10.0.0.1:30120", 10, &[]),
+            make_listing("b", "Bravo", "10.0.0.2:30120", 20, &[]),
+        ];
+        // User selects Alpha (row 0 in sorted visible list: Bravo has 20 players -> row 0, Alpha -> row 1).
+        let before = ui.visible_servers();
+        let alpha_idx = before
+            .iter()
+            .position(|s| s.endpoint == "10.0.0.1:30120")
+            .expect("Alpha visible");
+        ui.selected_row = Some(alpha_idx);
+
+        // New results arrive with a third high-player server that shifts Alpha's row index.
+        {
+            let mut slot = ui.fetch_slot.lock().unwrap();
+            slot.listings = vec![
+                make_listing("c", "Charlie", "10.0.0.3:30120", 60, &[]),
+                make_listing("b", "Bravo", "10.0.0.2:30120", 20, &[]),
+                make_listing("a", "Alpha", "10.0.0.1", 10, &[]), // portless canonical form of 10.0.0.1:30120
+            ];
+            slot.revision = slot.revision.wrapping_add(1);
+        }
+        ui.poll_directory_results();
+
+        let after = ui.visible_servers();
+        let selected = ui
+            .selected_row
+            .and_then(|idx| after.get(idx))
+            .expect("selection preserved");
+        assert_eq!(
+            normalize_server_endpoint(&selected.endpoint),
+            "10.0.0.1:30120",
+            "selection must follow the same canonical endpoint when directory results reorder"
+        );
+    }
+
+    #[test]
+    fn lan_internet_merge_and_independent_generations_and_ping_rotation() {
+        let mut slot = DirectoryFetchSlot::default();
+
+        // Start gen 1, publish LAN immediately before Internet finishes.
+        let g1 = slot.begin_generation().expect("start gen 1");
+        assert!(slot.begin_generation().is_none(), "concurrent start blocked while fetching");
+
+        let lan_row = make_listing("lan:192.168.1.50:30120", "[LAN] Local RP", "192.168.1.50:30120", 7, &["lan"]);
+        assert!(slot.publish_lan(g1, vec![lan_row.clone()], HashMap::from([("192.168.1.50:30120".to_owned(), 2)])));
+        assert_eq!(slot.listings.len(), 1, "LAN row published without waiting for Internet");
+
+        // Internet arrives with duplicate canonical endpoint (portless) -> merges lan tag & fresh LAN count.
+        let inet_rows = vec![
+            make_listing("inet:1", "Local RP Official", "192.168.1.50", 5, &["rp"]),
+            make_listing("inet:2", "Far Server", "203.0.113.10:30120", 12, &["rp"]),
+        ];
+        assert!(slot.publish_internet(g1, Ok((inet_rows, false))));
+        assert_eq!(slot.listings.len(), 2, "duplicate LAN/Internet row must merge, not duplicate");
+        let merged = slot
+            .listings
+            .iter()
+            .find(|s| normalize_server_endpoint(&s.endpoint) == "192.168.1.50:30120")
+            .unwrap();
+        assert!(merged.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")));
+        assert!(merged.tags.iter().any(|t| t.eq_ignore_ascii_case("rp")));
+        assert_eq!(merged.players, 7, "fresher LAN player count merged");
+
+        // Stale generation update must be ignored.
+        assert!(!slot.publish_lan(g1.wrapping_sub(1), vec![], HashMap::new()));
+
+        // Worker spawn failure clears fetching and surfaces error so retry works.
+        slot.fail_spawn(g1, "os thread limit".to_owned());
+        assert!(!slot.fetching, "spawn failure must clear fetching");
+        assert!(slot.last_error.is_some());
+        assert!(slot.begin_generation().is_some(), "retry allowed after spawn failure");
+
+        // Ping probe priority & rotation across 512 servers: favorites + visible first, then rotate late entries.
+        let many: Vec<ServerListing> = (0..512)
+            .map(|i| make_listing(&format!("s{i}"), &format!("Srv {i}"), &format!("198.51.100.{}:{}", i % 250 + 1, 30120 + i), i as u16, &[]))
+            .collect();
+        let favs = HashSet::from([normalize_server_endpoint(&many[400].endpoint).to_ascii_lowercase()]);
+        let visible = vec![normalize_server_endpoint(&many[250].endpoint).to_ascii_lowercase()];
+        let mut cursor = 0usize;
+        let batch1 = select_ping_probe_endpoints(&many, &HashSet::new(), &favs, &visible, &mut cursor, 16);
+        assert_eq!(batch1.len(), 16);
+        assert_eq!(batch1[0], many[400].endpoint, "favorite prioritized first");
+        assert_eq!(batch1[1], many[250].endpoint, "visible row prioritized second");
+
+        let batch2 = select_ping_probe_endpoints(&many, &HashSet::new(), &HashSet::new(), &[], &mut cursor, 16);
+        assert_ne!(batch1[2], batch2[0], "non-favorite/non-visible rows must rotate across refreshes");
     }
 }
