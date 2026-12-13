@@ -9,17 +9,16 @@
 //! - Never follows HTTP 3xx redirects; enforces 16 KiB body cap, CRLF header injection guard,
 //!   and per-resource + global token-bucket rate limits off the 30 Hz tick thread.
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::Path;
+use std::sync::Arc;
 
 use americasm_scripting::HttpBridge;
 
-use crate::security::TokenBucket;
+use crate::webhook_queue::{
+    DeliveryStatus, EnqueueWebhookRequest, ReliableWebhookHandle, ReliableWebhookService,
+    WebhookDeliveryView, WebhookQueueError, WebhookQueuePolicy, WebhookTransport,
+};
 
 /// Maximum URL length accepted by `PerformHttpRequest`.
 pub const MAX_WEBHOOK_URL_LEN: usize = 2_048;
@@ -33,14 +32,8 @@ pub const MAX_WEBHOOK_HEADERS: usize = 16;
 /// Maximum byte length of a single header key or value.
 pub const MAX_WEBHOOK_HEADER_LEN: usize = 256;
 
-/// Maximum response bytes read before closing the connection.
-const MAX_RESPONSE_BYTES: usize = 16_384;
-
 /// Bounded off-tick webhook queue capacity.
 pub const WEBHOOK_QUEUE_CAPACITY: usize = 128;
-
-/// Connect/read/write timeout for outbound webhook requests.
-const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Parsed and allowlist-validated outbound webhook target.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -403,40 +396,67 @@ pub fn resolve_and_validate_ssrf(parsed: &ParsedWebhookUrl) -> Result<Vec<Socket
     })
 }
 
-struct WebhookJob {
-    resource: String,
-    parsed: ParsedWebhookUrl,
-    method: String,
-    body: String,
-    headers: Vec<(String, String)>,
-}
-
-struct RateState {
-    global: TokenBucket,
-    per_resource: HashMap<String, TokenBucket>,
-}
-
-struct DispatcherInner {
-    allowed_hosts: Vec<String>,
-    tx: Mutex<mpsc::SyncSender<WebhookJob>>,
-    rate: Mutex<RateState>,
-    enqueued_count: AtomicU64,
-    blocked_count: AtomicU64,
-}
-
 /// Cloneable thread-safe handle implementing [`HttpBridge`] for server-side `PerformHttpRequest`.
+///
+/// Backed directly by [`ReliableWebhookHandle`] (F19) so every opted-in outbound webhook flows
+/// through durable queueing, bounded exponential retry with stable `X-AmericasM-Delivery-Id`,
+/// SSRF pinning, and redacted admin inspection instead of fire-and-forget dispatch.
 #[derive(Clone)]
 pub struct WebhookHandle {
-    inner: Arc<DispatcherInner>,
+    reliable: ReliableWebhookHandle,
 }
 
 impl WebhookHandle {
     pub fn enqueued_count(&self) -> u64 {
-        self.inner.enqueued_count.load(Ordering::Relaxed)
+        self.reliable.accepted_count()
     }
 
     pub fn blocked_count(&self) -> u64 {
-        self.inner.blocked_count.load(Ordering::Relaxed)
+        self.reliable.rejected_count()
+    }
+
+    /// Returns the underlying durable [`ReliableWebhookHandle`] for queue inspection & controls.
+    pub fn reliable(&self) -> &ReliableWebhookHandle {
+        &self.reliable
+    }
+
+    /// Enqueues a durable webhook delivery and returns its initial redacted [`WebhookDeliveryView`].
+    pub fn enqueue_delivery(
+        &self,
+        req: EnqueueWebhookRequest,
+    ) -> Result<WebhookDeliveryView, WebhookQueueError> {
+        self.reliable.enqueue_delivery(req)
+    }
+
+    /// Lists queued and historical webhook deliveries as redacted JSON.
+    pub fn list_deliveries_json(
+        &self,
+        status: Option<DeliveryStatus>,
+        limit: usize,
+    ) -> Result<String, WebhookQueueError> {
+        self.reliable.list_deliveries_json(status, limit)
+    }
+
+    /// Returns redacted detail and attempt history for one `whd_*` delivery ID.
+    pub fn delivery_detail_json(&self, delivery_id: &str) -> Result<String, WebhookQueueError> {
+        self.reliable.delivery_detail_json(delivery_id)
+    }
+
+    /// Re-queues a failed, dead-lettered, or expired webhook delivery for manual retry.
+    pub fn manual_retry(
+        &self,
+        delivery_id: &str,
+        extend_ttl_secs: Option<u64>,
+    ) -> Result<WebhookDeliveryView, WebhookQueueError> {
+        self.reliable.manual_retry(delivery_id, extend_ttl_secs)
+    }
+
+    /// Cancels a pending or retrying webhook delivery.
+    pub fn cancel_delivery(
+        &self,
+        delivery_id: &str,
+    ) -> Result<WebhookDeliveryView, WebhookQueueError> {
+        self.reliable.cancel_delivery(delivery_id)
     }
 }
 
@@ -449,322 +469,73 @@ impl HttpBridge for WebhookHandle {
         body: &str,
         headers: &[(String, String)],
     ) -> Result<String, String> {
-        let parsed = match parse_and_validate_webhook_url(url, &self.inner.allowed_hosts) {
-            Ok(p) => p,
-            Err(err) => {
-                self.inner.blocked_count.fetch_add(1, Ordering::Relaxed);
-                return Err(err);
-            }
-        };
-        let clean_method = match validate_webhook_request_parts(method, body, headers) {
-            Ok(m) => m,
-            Err(err) => {
-                self.inner.blocked_count.fetch_add(1, Ordering::Relaxed);
-                return Err(err);
-            }
-        };
-
-        // Enforce per-resource (5 burst, 1 req/s) + global (20 burst, 5 req/s) token buckets!
-        let now = Instant::now();
-        {
-            let mut rate = self.inner.rate.lock().expect("webhook rate lock");
-            if !rate.global.allow(1.0, now) {
-                self.inner.blocked_count.fetch_add(1, Ordering::Relaxed);
-                return Err("global webhook rate limit exceeded".to_owned());
-            }
-            if rate.per_resource.len() >= 256 && !rate.per_resource.contains_key(resource) {
-                rate.per_resource.clear();
-            }
-            let res_bucket = rate
-                .per_resource
-                .entry(resource.to_owned())
-                .or_insert_with(|| TokenBucket::new(5.0, 1.0, now));
-            if !res_bucket.allow(1.0, now) {
-                self.inner.blocked_count.fetch_add(1, Ordering::Relaxed);
-                return Err(format!(
-                    "webhook rate limit exceeded for resource '{resource}'"
-                ));
-            }
-        }
-
-        let job = WebhookJob {
-            resource: resource.to_owned(),
-            parsed,
-            method: clean_method,
-            body: body.to_owned(),
-            headers: headers.to_vec(),
-        };
-        let send_res = {
-            let guard = self.inner.tx.lock().expect("webhook tx lock");
-            guard.try_send(job)
-        };
-        match send_res {
-            Ok(()) => {
-                self.inner.enqueued_count.fetch_add(1, Ordering::Relaxed);
-                Ok("queued".to_owned())
-            }
-            Err(mpsc::TrySendError::Full(_)) => {
-                self.inner.blocked_count.fetch_add(1, Ordering::Relaxed);
-                Err("webhook outbound queue is full".to_owned())
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.inner.blocked_count.fetch_add(1, Ordering::Relaxed);
-                Err("webhook worker is shut down".to_owned())
-            }
-        }
+        self.reliable
+            .perform_request(resource, url, method, body, headers)
     }
 }
 
 /// Owned off-tick webhook worker held by [`crate::Server`].
+///
+/// Wraps [`ReliableWebhookService`] so opted-in webhooks receive durable retry, stable delivery
+/// IDs, SSRF validation on every attempt, and redacted admin diagnostics off the 30 Hz tick loop.
 pub struct WebhookDispatcher {
+    service: ReliableWebhookService,
     handle: WebhookHandle,
-    _worker: Option<JoinHandle<()>>,
 }
 
 impl WebhookDispatcher {
-    /// Starts the off-tick SSRF-safe webhook worker with `allowed_hosts` (empty = disabled).
+    /// Starts the off-tick SSRF-safe durable webhook worker with `allowed_hosts` (empty = disabled).
     pub fn new(allowed_hosts: Vec<String>) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<WebhookJob>(WEBHOOK_QUEUE_CAPACITY);
-        let worker = thread::Builder::new()
-            .name("larp-webhook-http".to_owned())
-            .spawn(move || webhook_worker_loop(rx))
-            .ok();
-        let now = Instant::now();
-        let handle = WebhookHandle {
-            inner: Arc::new(DispatcherInner {
-                allowed_hosts,
-                tx: Mutex::new(tx),
-                rate: Mutex::new(RateState {
-                    global: TokenBucket::new(20.0, 5.0, now),
-                    per_resource: HashMap::new(),
-                }),
-                enqueued_count: AtomicU64::new(0),
-                blocked_count: AtomicU64::new(0),
-            }),
+        let policy = WebhookQueuePolicy {
+            allowed_hosts,
+            ..WebhookQueuePolicy::default()
         };
-        Self {
-            handle,
-            _worker: worker,
-        }
+        let service = ReliableWebhookService::start(None, policy)
+            .expect("in-memory reliable webhook service initialization");
+        let handle = WebhookHandle {
+            reliable: service.handle(),
+        };
+        Self { service, handle }
+    }
+
+    /// Starts the durable webhook worker persisted to a SQLite WAL database at `db_path`.
+    pub fn with_sqlite(
+        db_path: &Path,
+        policy: WebhookQueuePolicy,
+    ) -> Result<Self, WebhookQueueError> {
+        let service = ReliableWebhookService::start(Some(db_path), policy)?;
+        let handle = WebhookHandle {
+            reliable: service.handle(),
+        };
+        Ok(Self { service, handle })
+    }
+
+    /// Starts the durable webhook worker with a custom [`WebhookTransport`] (for deterministic tests).
+    pub fn with_transport(
+        db_path: Option<&Path>,
+        policy: WebhookQueuePolicy,
+        transport: Arc<dyn WebhookTransport>,
+    ) -> Result<Self, WebhookQueueError> {
+        let service = ReliableWebhookService::start_with_transport(db_path, policy, transport)?;
+        let handle = WebhookHandle {
+            reliable: service.handle(),
+        };
+        Ok(Self { service, handle })
     }
 
     pub fn handle(&self) -> WebhookHandle {
         self.handle.clone()
     }
-}
 
-fn webhook_worker_loop(rx: mpsc::Receiver<WebhookJob>) {
-    while let Ok(job) = rx.recv() {
-        let addrs = match resolve_and_validate_ssrf(&job.parsed) {
-            Ok(a) => a,
-            Err(err) => {
-                tracing::warn!(
-                    security_event = "webhook_ssrf_blocked",
-                    resource = %job.resource,
-                    host = %job.parsed.host,
-                    %err,
-                    "blocked outbound webhook after DNS resolution"
-                );
-                continue;
-            }
-        };
-        if job.parsed.is_https {
-            // The server links no TLS library, so HTTPS (every Discord webhook) goes through the
-            // system `curl` (Windows 10+ and every Linux image ship it), pinned with `--resolve` to
-            // the address that just passed the SSRF check so DNS cannot be swapped in between.
-            match send_pinned_https_via_curl(addrs[0], &job) {
-                Ok(status) if (200..300).contains(&status) => {}
-                Ok(status) => tracing::warn!(
-                    resource = %job.resource,
-                    host = %job.parsed.host,
-                    status,
-                    "outbound HTTPS webhook was refused by the remote server"
-                ),
-                Err(err) => tracing::warn!(
-                    resource = %job.resource,
-                    host = %job.parsed.host,
-                    %err,
-                    "outbound HTTPS webhook delivery failed"
-                ),
-            }
-            continue;
-        }
-        if let Err(err) = send_pinned_http_request(addrs[0], &job) {
-            tracing::debug!(
-                resource = %job.resource,
-                host = %job.parsed.host,
-                %err,
-                "outbound webhook HTTP delivery failed"
-            );
-        }
+    pub fn reliable_service(&self) -> &ReliableWebhookService {
+        &self.service
     }
-}
-
-fn pinned_https_command(addr: SocketAddr, job: &WebhookJob) -> std::process::Command {
-    use std::process::{Command, Stdio};
-    let ip = match addr.ip() {
-        IpAddr::V6(v6) => format!("[{v6}]"),
-        IpAddr::V4(v4) => v4.to_string(),
-    };
-    let host = job
-        .parsed
-        .host
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let url = format!(
-        "https://{}:{}{}",
-        if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        },
-        job.parsed.port,
-        job.parsed.path_and_query
-    );
-    let mut cmd = Command::new("curl");
-    cmd.arg("--silent")
-        .arg("--show-error")
-        // A `{a,b}` or `[1-3]` in a script's path goes out as written, not as several requests.
-        .arg("--globoff")
-        .arg("--proto")
-        .arg("=https")
-        .arg("--max-redirs")
-        .arg("0")
-        .arg("--max-time")
-        .arg(WEBHOOK_IO_TIMEOUT.as_secs().max(1).to_string())
-        .arg("--max-filesize")
-        .arg(MAX_RESPONSE_BYTES.to_string())
-        .arg("--resolve")
-        .arg(format!("{host}:{}:{ip}", job.parsed.port))
-        .arg("--request")
-        .arg(&job.method)
-        .arg("--user-agent")
-        .arg("AmericasM-Server/1.0")
-        .arg("--output")
-        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
-        .arg("--write-out")
-        .arg("%{http_code}");
-    let mut has_content_type = false;
-    for (k, v) in &job.headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
-        cmd.arg("--header").arg(format!("{k}: {v}"));
-    }
-    if !job.body.is_empty() {
-        if !has_content_type {
-            cmd.arg("--header").arg("Content-Type: application/json");
-        }
-        cmd.arg("--data-binary").arg("@-");
-    }
-    cmd.arg("--").arg(&url);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
-fn send_pinned_https_via_curl(addr: SocketAddr, job: &WebhookJob) -> Result<u16, String> {
-    let mut child = pinned_https_command(addr, job)
-        .spawn()
-        .map_err(|e| format!("HTTPS webhooks need curl on PATH ({e})"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(job.body.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("curl did not finish: {e}"))?;
-    let code = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u16>()
-        .unwrap_or(0);
-    if code == 0 {
-        return Err(format!(
-            "curl failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(code)
-}
-
-fn send_pinned_http_request(addr: SocketAddr, job: &WebhookJob) -> Result<u16, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, WEBHOOK_IO_TIMEOUT)
-        .map_err(|e| format!("TCP connect to {addr} failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
-
-    let host_formatted = if job.parsed.host.contains(':') {
-        format!("[{}]", job.parsed.host)
-    } else {
-        job.parsed.host.clone()
-    };
-    let host_hdr = if (job.parsed.is_https && job.parsed.port == 443)
-        || (!job.parsed.is_https && job.parsed.port == 80)
-    {
-        host_formatted
-    } else {
-        format!("{host_formatted}:{}", job.parsed.port)
-    };
-
-    let mut has_content_type = false;
-    let mut raw = format!(
-        "{} {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AmericasM-Server/1.0\r\nConnection: close\r\nContent-Length: {}\r\n",
-        job.method,
-        job.parsed.path_and_query,
-        job.body.len()
-    );
-    for (k, v) in &job.headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
-        raw.push_str(k);
-        raw.push_str(": ");
-        raw.push_str(v);
-        raw.push_str("\r\n");
-    }
-    if !has_content_type && !job.body.is_empty() {
-        raw.push_str("Content-Type: application/json\r\n");
-    }
-    raw.push_str("\r\n");
-    raw.push_str(&job.body);
-
-    stream
-        .write_all(raw.as_bytes())
-        .map_err(|e| format!("HTTP write failed: {e}"))?;
-    let mut resp = Vec::with_capacity(512);
-    let mut buf = [0u8; 1024];
-    while resp.len() < MAX_RESPONSE_BYTES {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let take = n.min(MAX_RESPONSE_BYTES - resp.len());
-                resp.extend_from_slice(&buf[..take]);
-            }
-            Err(_) => break,
-        }
-    }
-    // Parse HTTP status code (never follows 3xx redirects!).
-    let line = std::str::from_utf8(&resp)
-        .ok()
-        .and_then(|s| s.lines().next())
-        .unwrap_or("");
-    let status = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or(0);
-    Ok(status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webhook_queue::{OutboundWebhookRequest, pinned_https_curl_command};
 
     #[test]
     fn https_webhook_passes_one_literal_url_to_curl() {
@@ -774,14 +545,16 @@ mod tests {
             &[host.to_owned()],
         )
         .unwrap();
-        let job = WebhookJob {
+        let req = OutboundWebhookRequest {
+            delivery_id: "whd_0123456789abcdef0123456789abcdef".to_owned(),
+            attempt_no: 1,
             resource: "test".to_owned(),
-            parsed,
+            parsed_url: parsed,
             method: "POST".to_owned(),
             body: "{}".to_owned(),
             headers: Vec::new(),
         };
-        let cmd = pinned_https_command("192.0.2.1:443".parse().unwrap(), &job);
+        let cmd = pinned_https_curl_command("192.0.2.1:443".parse().unwrap(), &req, &[]);
         let args: Vec<_> = cmd.get_args().collect();
         let (options, urls) = args.split_at(args.iter().position(|arg| *arg == "--").unwrap());
         assert!(options.iter().any(|arg| *arg == "--globoff"));
