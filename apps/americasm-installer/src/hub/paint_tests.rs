@@ -894,3 +894,28 @@ fn mashup_c_v2_layout_and_hit_test_matrix_across_all_resolutions_and_views() {
         assert_eq!(st.nav, HubNav::Settings);
     }
 }
+
+#[test]
+fn hero_cover_jpg_decodes_and_scales_proportionally_when_maximized() {
+    let img = hero_cover_image().expect("embedded docs/media/portwatch/cover.jpg must decode");
+    assert!(
+        img.width >= 1000 && img.height >= 400,
+        "unexpected Hero cover dimensions: {}x{}",
+        img.width,
+        img.height
+    );
+    for (w, h, min_hero_h) in [(1280, 800, 260), (1920, 1080, 340), (2560, 1440, 340)] {
+        let mut st = state(96);
+        st.nav = HubNav::Home;
+        let shell = st.shell_layout(w, h);
+        let home = theme::compute_home_layout(shell.content_body, 96);
+        assert!(
+            home.hero_card.height() >= min_hero_h,
+            "Hero card too skinny at {w}x{h}: {}px < {min_hero_h}px",
+            home.hero_card.height()
+        );
+        offscreen(&format!("mashup-c-home-{w}x{h}"), w, h, |dc| unsafe {
+            st.paint(dc, w, h);
+        });
+    }
+}
