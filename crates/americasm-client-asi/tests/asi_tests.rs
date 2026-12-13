@@ -3873,10 +3873,17 @@ fn stale_ped_ptr_array_compaction_drops_dead_and_null_entries_only() {
     struct Storage([Block; 4]);
     const STRIDE: usize = 0x40;
 
-    // A fake "title image": live objects point their vtable inside it.
-    let mut image = [0u8; 0x100];
-    let image_base = image.as_mut_ptr() as usize;
+    // A fake "title image": live objects point their vtable inside it, and the vtable's slot 1
+    // (the method the engine calls) points back into the image as well.
+    #[repr(C, align(16))]
+    struct Image([u8; 0x100]);
+    let mut image = Image([0u8; 0x100]);
+    let image_base = image.0.as_mut_ptr() as usize;
     let vt = image_base + 0x40;
+    image.0[0x48..0x50].copy_from_slice(&(image_base + 0x10).to_le_bytes());
+    // A "vtable" that points into the image's data: its slot 1 is not an image address.
+    let data_vt = image_base + 0x80;
+    image.0[0x88..0x90].copy_from_slice(&0xffff_ffff_ffff_ffffu64.to_le_bytes());
     let set_vt = |b: &mut Block, v: usize| b.0[0..8].copy_from_slice(&v.to_le_bytes());
 
     let mut storage = Storage([
@@ -3908,29 +3915,32 @@ fn stale_ped_ptr_array_compaction_drops_dead_and_null_entries_only() {
     let mut zeroed_heap = Block([0; 0x40]);
     let mut garbage_heap = Block([0; 0x40]);
     set_vt(&mut garbage_heap, 0x000d_0000_4e49_5350);
+    let mut data_vt_heap = Block([0; 0x40]);
+    set_vt(&mut data_vt_heap, data_vt);
     // Slot 3 is allocated but its object was overwritten: the vtable check still drops it.
     set_vt(&mut storage.0[3], 0);
     let live_ptr = live_heap.0.as_mut_ptr() as usize;
 
-    let mut objs: [usize; 8] = [
-        base,                                  // slot 0: live
-        base + STRIDE,                         // slot 1: freed slot
-        0,                                     // null
-        live_ptr,                              // heap object, live vtable
-        zeroed_heap.0.as_mut_ptr() as usize,   // heap object, vtable zeroed
-        garbage_heap.0.as_mut_ptr() as usize,  // heap object, garbage vtable
-        base + 2 * STRIDE,                     // slot 2: live
-        base + 3 * STRIDE,                     // slot 3: allocated, vtable zeroed
+    let mut objs: [usize; 9] = [
+        base,                                 // slot 0: live
+        base + STRIDE,                        // slot 1: freed slot
+        0,                                    // null
+        live_ptr,                             // heap object, live vtable
+        zeroed_heap.0.as_mut_ptr() as usize,  // heap object, vtable zeroed
+        garbage_heap.0.as_mut_ptr() as usize, // heap object, garbage vtable
+        data_vt_heap.0.as_mut_ptr() as usize, // heap object, "vtable" into image data
+        base + 2 * STRIDE,                    // slot 2: live
+        base + 3 * STRIDE,                    // slot 3: allocated, vtable zeroed
     ];
     let mut container = [0u8; 0x90];
     container[PED_PTR_ARRAY_DATA_OFF..PED_PTR_ARRAY_DATA_OFF + 8]
         .copy_from_slice(&(objs.as_mut_ptr() as usize).to_le_bytes());
     container[PED_PTR_ARRAY_COUNT_OFF..PED_PTR_ARRAY_COUNT_OFF + 2]
-        .copy_from_slice(&8u16.to_le_bytes());
-    let span = Some((image_base, image.len()));
+        .copy_from_slice(&9u16.to_le_bytes());
+    let span = Some((image_base, image.0.len()));
 
     let removed = compact_ped_ptr_array(container.as_mut_ptr() as usize, pool_global_addr, span);
-    assert_eq!(removed, 5);
+    assert_eq!(removed, 6);
     let count = u16::from_le_bytes([
         container[PED_PTR_ARRAY_COUNT_OFF],
         container[PED_PTR_ARRAY_COUNT_OFF + 1],

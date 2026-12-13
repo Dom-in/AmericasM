@@ -4,11 +4,13 @@
 //!    `prune_ent2_slots_site`):** compacts dead/freed `u16` slot indices out of RAGE9's
 //!    `atArray<u16>` (`data @ +0x00`, `count @ +0x08`) right before the engine's prune loop
 //!    dereferences them, eliminating entity-despawn / teleport / death null-slot crashes.
-//! 1b. **Stale `CPed*` array compaction (`ped_ptr_array_scan_site`):** before the engine walks a
-//!    container's `CPed*` array (`data @ +0x78`, `u16 count @ +0x80`) and type-checks every entry,
-//!    drops entries that are no longer live objects (null, unreadable, a vtable outside the title
-//!    image, or a `PED_POOL` slot that is no longer allocated): a ped destroyed while still listed,
-//!    which otherwise crashes the engine's virtual type check ~1 s after the world loads.
+//!
+//!    The same idea covers the engine's `CPed*` arrays (`ped_ptr_array_scan_site`): before the
+//!    engine walks a container's array (`data @ +0x78`, `u16 count @ +0x80`) and type-checks
+//!    every entry, entries that are no longer live objects are dropped (null, unreadable, a
+//!    vtable or its slot 1 outside the title image, or a `PED_POOL` slot that is no longer
+//!    allocated). Such an entry is a ped destroyed while still listed, which otherwise crashes
+//!    the engine's virtual type check about a second after the world loads.
 //! 2. **`fwTimer` 1.0 timescale lock (`fwtimer_update_lock_site`):** locks all 7
 //!    `fwTimer::sm_fTimeScale[0..7]` slots (`g_fwtimer_scales`) and `g_effective_timescale`
 //!    to `1.0f` in MP mode so weapon wheel, death, and abilities never trigger slow-motion.
@@ -159,7 +161,8 @@ pub fn compact_entity_slot_list(list_ptr: usize, pool_global_addr: usize) -> usi
 
 /// Compacts entries that are no longer live objects out of the `CPed*` array at
 /// `container + 0x78` (`u16` count at `+0x80`). An entry is kept only when it is non-null,
-/// readable, its vtable lies inside the title image `image = (base, size)` (when known), and, if
+/// readable, its vtable and the vtable's slot 1 (the method the engine calls next) lie inside
+/// the title image `image = (base, size)` (when known), and, if
 /// it lies inside the `PED_POOL` storage (`pool_global_addr`), its pool slot is still allocated.
 /// A destroyed object's vtable is zeroed or overwritten by the allocator, which is exactly what
 /// crashes the engine's virtual type check on the next scan. Returns the number removed.
@@ -227,8 +230,15 @@ pub fn compact_ped_ptr_array(
             let obj = untag(raw);
             let mut keep = is_plausible_user_ptr(obj) && is_readable_range(obj, 8);
             if keep && let Some((base, size)) = image {
+                // The engine calls `vtbl[1]` on every entry: both the vtable and that slot must
+                // point into the title image. Freed memory can still hold a pointer into the
+                // image's data in place of the vtable, whose slot 1 is then not code.
+                let end = base.saturating_add(size);
+                let in_image = |p: usize| p >= base && p < end;
                 let vtable = (obj as *const usize).read_unaligned();
-                keep = vtable >= base && vtable < base.saturating_add(size);
+                keep = in_image(vtable)
+                    && is_readable_range(vtable + 8, 8)
+                    && in_image(((vtable + 8) as *const usize).read_unaligned());
             }
             if keep
                 && let Some((storage, end, stride, flags_ptr, alloc_mask)) = pool
