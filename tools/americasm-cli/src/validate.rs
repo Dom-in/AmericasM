@@ -45,6 +45,20 @@ pub fn validate_path(
     target: &Path,
     extra_resources_dir: Option<&Path>,
 ) -> Result<ValidationReport, String> {
+    validate_path_with_wasm_max_pages(
+        target,
+        extra_resources_dir,
+        americasm_script_wasm::decoder::DEFAULT_MAX_MEMORY_PAGES,
+    )
+}
+
+/// Validates a resource directory or collection with an explicit WASM linear-memory page ceiling
+/// so CLI validation reproduces any custom [`americasm_script_wasm::WasmSandboxConfig::max_memory_pages`].
+pub fn validate_path_with_wasm_max_pages(
+    target: &Path,
+    extra_resources_dir: Option<&Path>,
+    max_wasm_memory_pages: u32,
+) -> Result<ValidationReport, String> {
     if !target.exists() {
         return Err(format!("path does not exist: {}", target.display()));
     }
@@ -164,78 +178,90 @@ pub fn validate_path(
                 .push(format!("[{res_name}] import resolution failed: {err}"));
         }
 
-        // 2. Lua 5.4 syntax check on every script declared in [scripts].
-        let mut checked_scripts = BTreeSet::new();
-        for rel in bundle
-            .manifest
-            .scripts
-            .shared
-            .iter()
-            .chain(bundle.manifest.scripts.server.iter())
-            .chain(bundle.manifest.scripts.client.iter())
-        {
-            if !checked_scripts.insert(rel.clone()) {
-                continue;
+        // 2. Runtime selection & syntax/bytecode validation matching server startup rules.
+        let runtime_kind = match script_runtime(&bundle.root_dir) {
+            Ok(kind) => Some(kind),
+            Err(err) => {
+                report.errors.push(format!("[{res_name}] {err}"));
+                None
             }
-            let full_path = bundle.root_dir.join(rel);
-            // `runtime = "js"` / `"wasm"` resources are not Lua: check them with their own
-            // parser/decoder instead of reporting a Lua syntax error.
-            match script_runtime(&bundle.root_dir) {
-                ScriptRuntimeKind::Js => {
-                    match fs::read_to_string(&full_path) {
-                        Ok(source) => {
-                            if let Err(err) = americasm_script_js::parser::parse_program(&source) {
-                                report.errors.push(format!(
-                                    "[{res_name}] JavaScript syntax error in '{rel}': {err}"
-                                ));
-                            }
-                        }
-                        Err(err) => report
-                            .errors
-                            .push(format!("[{res_name}] cannot read script '{rel}': {err}")),
-                    }
+        };
+
+        if let Some(runtime_kind) = runtime_kind {
+            let mut checked_scripts = BTreeSet::new();
+            for rel in bundle
+                .manifest
+                .scripts
+                .shared
+                .iter()
+                .chain(bundle.manifest.scripts.server.iter())
+                .chain(bundle.manifest.scripts.client.iter())
+            {
+                if !checked_scripts.insert(rel.clone()) {
                     continue;
                 }
-                ScriptRuntimeKind::Wasm => {
-                    match fs::read(&full_path) {
-                        Ok(bytes) => {
-                            if let Err(err) =
-                                americasm_script_wasm::decoder::WasmModule::decode_and_validate(
-                                    &bytes, 256, res_name,
-                                )
-                            {
-                                report.errors.push(format!(
-                                    "[{res_name}] invalid WASM module '{rel}': {err}"
-                                ));
+                let full_path = bundle.root_dir.join(rel);
+                // `runtime = "js"` / `"wasm"` resources are not Lua: check them with their own
+                // parser/decoder instead of reporting a Lua syntax error.
+                match runtime_kind {
+                    ScriptRuntimeKind::Js => {
+                        match fs::read_to_string(&full_path) {
+                            Ok(source) => {
+                                if let Err(err) = americasm_script_js::parser::parse_program(&source) {
+                                    report.errors.push(format!(
+                                        "[{res_name}] JavaScript syntax error in '{rel}': {err}"
+                                    ));
+                                }
                             }
+                            Err(err) => report
+                                .errors
+                                .push(format!("[{res_name}] cannot read script '{rel}': {err}")),
                         }
-                        Err(err) => report
-                            .errors
-                            .push(format!("[{res_name}] cannot read script '{rel}': {err}")),
+                        continue;
                     }
-                    continue;
+                    ScriptRuntimeKind::Wasm => {
+                        match fs::read(&full_path) {
+                            Ok(bytes) => {
+                                if let Err(err) =
+                                    americasm_script_wasm::decoder::WasmModule::decode_and_validate(
+                                        &bytes,
+                                        max_wasm_memory_pages,
+                                        res_name,
+                                    )
+                                {
+                                    report.errors.push(format!(
+                                        "[{res_name}] invalid WASM module '{rel}': {err}"
+                                    ));
+                                }
+                            }
+                            Err(err) => report
+                                .errors
+                                .push(format!("[{res_name}] cannot read script '{rel}': {err}")),
+                        }
+                        continue;
+                    }
+                    ScriptRuntimeKind::Lua => {}
                 }
-                ScriptRuntimeKind::Lua => {}
-            }
-            match fs::read_to_string(&full_path) {
-                Ok(source) => {
-                    report.lua_files_checked += 1;
-                    let chunk_name = format!("@{res_name}/{rel}");
-                    if let Err(err) = lua
-                        .load(&source)
-                        .set_name(chunk_name)
-                        .set_mode(ChunkMode::Text)
-                        .into_function()
-                    {
+                match fs::read_to_string(&full_path) {
+                    Ok(source) => {
+                        report.lua_files_checked += 1;
+                        let chunk_name = format!("@{res_name}/{rel}");
+                        if let Err(err) = lua
+                            .load(&source)
+                            .set_name(chunk_name)
+                            .set_mode(ChunkMode::Text)
+                            .into_function()
+                        {
+                            report
+                                .errors
+                                .push(format!("[{res_name}] Lua syntax error in '{rel}': {err}"));
+                        }
+                    }
+                    Err(err) => {
                         report
                             .errors
-                            .push(format!("[{res_name}] Lua syntax error in '{rel}': {err}"));
+                            .push(format!("[{res_name}] cannot read script '{rel}': {err}"));
                     }
-                }
-                Err(err) => {
-                    report
-                        .errors
-                        .push(format!("[{res_name}] cannot read script '{rel}': {err}"));
                 }
             }
         }
@@ -397,27 +423,177 @@ enum ScriptRuntimeKind {
 }
 
 /// Reads `[resource] runtime = "..."` from `resource.toml` (same rules as the server).
-fn script_runtime(root: &std::path::Path) -> ScriptRuntimeKind {
+fn script_runtime(root: &std::path::Path) -> Result<ScriptRuntimeKind, String> {
     let Ok(text) = fs::read_to_string(root.join("resource.toml")) else {
-        return ScriptRuntimeKind::Lua;
+        return Ok(ScriptRuntimeKind::Lua);
     };
     let mut in_resource = false;
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') && line.ends_with(']') {
-            in_resource = line[1..line.len() - 1].trim().eq_ignore_ascii_case("resource");
+            in_resource = line[1..line.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("resource");
             continue;
         }
         if in_resource
             && let Some((k, v)) = line.split_once('=')
             && k.trim().eq_ignore_ascii_case("runtime")
         {
-            return match v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase().as_str() {
-                "js" | "javascript" => ScriptRuntimeKind::Js,
-                "wasm" | "webassembly" => ScriptRuntimeKind::Wasm,
-                _ => ScriptRuntimeKind::Lua,
+            let cleaned = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            return match cleaned.as_str() {
+                "" | "lua" => Ok(ScriptRuntimeKind::Lua),
+                "js" | "javascript" => Ok(ScriptRuntimeKind::Js),
+                "wasm" | "webassembly" => Ok(ScriptRuntimeKind::Wasm),
+                other => Err(format!(
+                    "unsupported resource runtime '{other}' (expected lua, js, or wasm)"
+                )),
             };
         }
     }
-    ScriptRuntimeKind::Lua
+    Ok(ScriptRuntimeKind::Lua)
+}
+
+#[cfg(test)]
+mod r05_tests {
+    use super::*;
+    use americasm_script_wasm::WasmSandboxConfig;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn minimal_wasm_with_initial_pages(min_pages: u32) -> Vec<u8> {
+        fn push_u32_leb(out: &mut Vec<u8>, mut val: u32) {
+            loop {
+                let mut byte = (val & 0x7F) as u8;
+                val >>= 7;
+                if val != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if val == 0 {
+                    break;
+                }
+            }
+        }
+        let mut bytes = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let mut mem_sec = Vec::new();
+        mem_sec.push(1); // 1 memory
+        mem_sec.push(0); // flags = 0 (min only)
+        push_u32_leb(&mut mem_sec, min_pages);
+        bytes.push(5); // Memory section id
+        push_u32_leb(&mut bytes, mem_sec.len() as u32);
+        bytes.extend_from_slice(&mem_sec);
+        bytes
+    }
+
+    fn make_wasm_resource(root: &Path, name: &str, min_pages: u32) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("server")).unwrap();
+        fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\n\n[scripts]\nserver = [\"server/main.wasm\"]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("server/main.wasm"),
+            minimal_wasm_with_initial_pages(min_pages),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn r05_default_validation_and_runtime_agree_on_16_17_256_pages_and_invalid_runtime() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_r05_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let default_cap = WasmSandboxConfig::default().max_memory_pages;
+        assert_eq!(default_cap, 16);
+
+        let dir16 = make_wasm_resource(&root, "wasm_16", 16);
+        let rep16 = validate_path(&dir16, None).unwrap();
+        assert!(rep16.is_ok(), "16 pages must pass: {:?}", rep16.errors);
+
+        let dir17 = make_wasm_resource(&root, "wasm_17", 17);
+        let rep17 = validate_path(&dir17, None).unwrap();
+        assert!(
+            !rep17.is_ok(),
+            "17 pages must fail default validation to agree with runtime default cap (16)"
+        );
+
+        let dir256 = make_wasm_resource(&root, "wasm_256", 256);
+        let rep256 = validate_path(&dir256, None).unwrap();
+        assert!(
+            !rep256.is_ok(),
+            "256 pages must fail default validation to agree with runtime default cap (16)"
+        );
+
+        // Runtime startup agrees with validation on 16 (pass), 17 (fail), and 256 (fail).
+        let host = americasm_scripting::InMemoryHostApi::new();
+        for (dir, pages, expect_ok) in [(&dir16, 16, true), (&dir17, 17, false), (&dir256, 256, false)] {
+            let bundle = ResourceBundle::load_from_dir(dir).unwrap();
+            let mut rt = americasm_script_wasm::WasmScriptRuntime::new(
+                americasm_scripting::ScriptSide::Server,
+                WasmSandboxConfig::default(),
+            );
+            let res = americasm_scripting::ScriptRuntime::load_resource(&mut rt, &bundle, &host);
+            assert_eq!(
+                res.is_ok(),
+                expect_ok,
+                "default runtime startup must agree with validate_path for {pages} pages (got {res:?})"
+            );
+        }
+
+        // Explicitly configured override (256 pages) is reproducible across validator and runtime.
+        let rep256_override = validate_path_with_wasm_max_pages(&dir256, None, 256).unwrap();
+        assert!(
+            rep256_override.is_ok(),
+            "256 pages must pass when override=256: {:?}",
+            rep256_override.errors
+        );
+        let bundle256 = ResourceBundle::load_from_dir(&dir256).unwrap();
+        let mut rt256 = americasm_script_wasm::WasmScriptRuntime::new(
+            americasm_scripting::ScriptSide::Server,
+            WasmSandboxConfig {
+                max_memory_pages: 256,
+                ..WasmSandboxConfig::default()
+            },
+        );
+        americasm_scripting::ScriptRuntime::load_resource(&mut rt256, &bundle256, &host)
+            .expect("256-page override must also load in WasmScriptRuntime");
+
+        // Invalid runtime language must fail validation instead of silently falling back to Lua.
+        let bad_dir = root.join("bad_lang");
+        fs::create_dir_all(bad_dir.join("server")).unwrap();
+        fs::write(
+            bad_dir.join("resource.toml"),
+            "[resource]\nname = \"bad_lang\"\nversion = \"1.0.0\"\nruntime = \"python\"\n\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        fs::write(bad_dir.join("server/main.lua"), "print('valid lua')\n").unwrap();
+        let bad_rep = validate_path(&bad_dir, None).unwrap();
+        assert!(
+            !bad_rep.is_ok()
+                && bad_rep
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("unsupported resource runtime") && e.contains("python")),
+            "invalid runtime must fail validation, got errors={:?}",
+            bad_rep.errors
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
