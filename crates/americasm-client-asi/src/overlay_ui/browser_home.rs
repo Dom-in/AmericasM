@@ -368,6 +368,8 @@ impl StandaloneOverlayUi {
         } else {
             name
         };
+        let shown_name = self.display_server_name(name, endpoint).into_owned();
+        let shown_endpoint = self.display_server_endpoint(endpoint).into_owned();
         let key = normalize_server_endpoint(endpoint).to_ascii_lowercase();
         let favorite = self.favorites.contains(&key)
             || self.favorites.contains(&endpoint.to_ascii_lowercase());
@@ -387,17 +389,26 @@ impl StandaloneOverlayUi {
         let offset = if rect.h >= 208 { 12 } else { 0 };
         let title = top + 26 + offset;
         let (name_x, name_w) = if width >= 340 {
-            draw_server_monogram(canvas, x, title, 44, name);
+            draw_server_monogram(canvas, x, title, 44, &shown_name);
             (x + 56, width - 56)
         } else {
             (x, width)
         };
-        canvas.draw_text_clipped(name_x, title, name_w, name, FONT, 21, 600, COL_TEXT_CRISP);
+        canvas.draw_text_clipped(
+            name_x,
+            title,
+            name_w,
+            &shown_name,
+            FONT,
+            21,
+            600,
+            COL_TEXT_CRISP,
+        );
         canvas.draw_text_clipped(
             name_x,
             title + 27,
             name_w,
-            endpoint,
+            &shown_endpoint,
             OverlayFont::Consolas,
             13,
             400,
@@ -470,12 +481,13 @@ impl StandaloneOverlayUi {
         canvas.fill_rect(x, field.y, width, field.h, COL_BG_APP);
         canvas.stroke_rect(x, field.y, width, field.h, 1, border);
         let placeholder = self.direct_connect.is_empty() && !focused;
+        let shown_dc = self.display_direct_connect(&self.direct_connect);
         let display = if placeholder {
             "play.example.org:30120".to_owned()
         } else if focused && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0 {
-            format!("{}|", self.direct_connect)
+            format!("{shown_dc}|")
         } else {
-            self.direct_connect.clone()
+            shown_dc
         };
         canvas.draw_text_clipped(
             x + 10,

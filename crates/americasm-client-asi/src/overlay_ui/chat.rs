@@ -122,6 +122,9 @@ impl StandaloneOverlayUi {
     }
 
     pub(super) fn render_chat(&mut self, canvas: &mut OverlayCanvas, y: i32) -> i32 {
+        if self.streamer_mode.is_enabled() {
+            return self.render_chat_redacted(canvas, y);
+        }
         let width = 440.min(canvas.width as i32 - 40);
         let room = canvas.height as i32 - y - 64;
         if width < 50 || room < 44 {
@@ -220,6 +223,139 @@ impl StandaloneOverlayUi {
                 400,
                 COL_TEXT_PRIMARY,
             );
+            if self.chat_input.starts_with('/') {
+                let _ = crate::overlay_ui::palette::render_chat_autocomplete_popup(
+                    canvas,
+                    28,
+                    iy + 32,
+                    width - 16,
+                    &self.chat_input,
+                    &self.command_catalog,
+                    &self.command_permissions,
+                    &self.palette_state.prefs,
+                    &self.completion_context,
+                );
+            }
+        }
+        y + height
+    }
+
+    fn render_chat_redacted(&mut self, canvas: &mut OverlayCanvas, y: i32) -> i32 {
+        use crate::streamer_mode::{PrivateChatPrivacyPolicy, is_private_chat_line};
+
+        let width = 440.min(canvas.width as i32 - 40);
+        let room = canvas.height as i32 - y - 64;
+        if width < 50 || room < 44 {
+            return y;
+        }
+        let extra = self.chat_chrome_height();
+        let metrics = TextMetrics::new(canvas, width - 20, 15, 400);
+        let policy = self.streamer_mode.config().private_chat_policy;
+
+        let mut hidden_private = 0usize;
+        let mut lines: Vec<String> = Vec::with_capacity(self.chat_history.len() + 1);
+        for raw in &self.chat_history {
+            if is_private_chat_line(raw) {
+                match policy {
+                    PrivateChatPrivacyPolicy::Hide => continue,
+                    PrivateChatPrivacyPolicy::Minimize => {
+                        hidden_private += 1;
+                        continue;
+                    }
+                    PrivateChatPrivacyPolicy::Show => {}
+                }
+            }
+            lines.push(self.streamer_mode.redact_freeform_text(raw).into_owned());
+        }
+        if hidden_private > 0 {
+            lines.push(format!("Private messages hidden ({hidden_private})"));
+        }
+        if lines.is_empty() && !self.chat_open {
+            return y;
+        }
+
+        let mut rows: Vec<(usize, Range<usize>)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            metrics.rows(line, |range| rows.push((idx, range)));
+        }
+        let room_rows = ((room - extra) / 20).max(0) as usize;
+        let usual = if self.chat_open { 12 } else { 6 };
+        let latest = if self.chat_layout.scroll == 0 && !lines.is_empty() {
+            rows.len() - rows.partition_point(|(index, _)| *index + 1 < lines.len())
+        } else {
+            0
+        };
+        let count = room_rows.min(usual.max(latest));
+        let scroll = self
+            .chat_layout
+            .scroll
+            .min(rows.len().saturating_sub(count));
+        let end = rows.len() - scroll;
+        let visible = &rows[end.saturating_sub(count)..end];
+        let lines_h = visible.len() as i32 * 20;
+        let height = lines_h + extra;
+        canvas.fill_rect(20, y, width, height, COL_BG_SURFACE);
+        canvas.stroke_rect(20, y, width, height, 1, COL_BORDER);
+        let show_gap = latest > count && count >= 4;
+        for (row, entry) in visible.iter().enumerate() {
+            let (index, range) = if show_gap && row == 0 {
+                &rows[end - latest]
+            } else {
+                entry
+            };
+            let text = if show_gap && row == 1 {
+                "…"
+            } else {
+                lines[*index][range.clone()].trim_end()
+            };
+            canvas.draw_text_clipped(
+                30,
+                y + 6 + row as i32 * 20,
+                width - 20,
+                text,
+                OverlayFont::SegoeUi,
+                15,
+                400,
+                COL_TEXT_PRIMARY,
+            );
+        }
+        if self.chat_open {
+            let iy = y + lines_h + 8;
+            canvas.fill_rect(28, iy, width - 16, 28, COL_BG_ROW_ALT);
+            canvas.stroke_rect(28, iy, width - 16, 28, 1, COL_ACCENT_BLUE);
+            let input_shown = if is_private_chat_line(&self.chat_input)
+                && policy != PrivateChatPrivacyPolicy::Show
+            {
+                "*".repeat(self.chat_input.chars().count().min(32))
+            } else {
+                self.streamer_mode
+                    .redact_freeform_text(&self.chat_input)
+                    .into_owned()
+            };
+            let prompt = TextMetrics::new(canvas, width - 28, 15, 400).prompt(&input_shown);
+            canvas.draw_text_clipped(
+                34,
+                iy + 6,
+                width - 28,
+                &prompt,
+                OverlayFont::SegoeUi,
+                15,
+                400,
+                COL_TEXT_PRIMARY,
+            );
+            if self.chat_input.starts_with('/') {
+                let _ = crate::overlay_ui::palette::render_chat_autocomplete_popup(
+                    canvas,
+                    28,
+                    iy + 32,
+                    width - 16,
+                    &self.chat_input,
+                    &self.command_catalog,
+                    &self.command_permissions,
+                    &self.palette_state.prefs,
+                    &self.completion_context,
+                );
+            }
         }
         y + height
     }

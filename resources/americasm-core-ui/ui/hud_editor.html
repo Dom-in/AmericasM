@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AmericasM HUD Layout Editor</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/americasm-core-ui/ui/hud_editor.css">
+</head>
+<body>
+  <div id="hud-editor-root" class="editor-root hidden" role="application" aria-label="HUD Layout Editor">
+    <header class="editor-topbar">
+      <div class="topbar-group">
+        <span class="editor-title">HUD Layout Editor</span>
+        <label class="field-inline" for="hud-profile-select">
+          <span class="micro-label">Profile</span>
+          <select id="hud-profile-select" class="ctrl-select"></select>
+        </label>
+        <input id="hud-new-profile-name" class="ctrl-input" type="text" maxlength="36" placeholder="New profile name">
+        <button id="hud-create-profile-btn" class="btn btn-secondary" type="button">Create</button>
+        <button id="hud-delete-profile-btn" class="btn btn-danger" type="button">Delete</button>
+      </div>
+
+      <div class="topbar-group">
+        <label class="toggle-chip">
+          <input id="hud-server-bind" type="checkbox">
+          <span>Per-Server Layout</span>
+        </label>
+        <label class="toggle-chip">
+          <input id="hud-snap-grid" type="checkbox" checked>
+          <span>Grid Snap</span>
+        </label>
+        <select id="hud-grid-size" class="ctrl-select ctrl-compact" aria-label="Grid Size">
+          <option value="8">8 px</option>
+          <option value="16">16 px</option>
+          <option value="24">24 px</option>
+        </select>
+        <label class="toggle-chip">
+          <input id="hud-snap-guides" type="checkbox" checked>
+          <span>Guides</span>
+        </label>
+        <label class="toggle-chip">
+          <input id="hud-ultrawide-band" type="checkbox">
+          <span>16:9 Safe Band</span>
+        </label>
+        <label class="toggle-chip">
+          <input id="hud-live-preview" type="checkbox" checked>
+          <span>Live Preview</span>
+        </label>
+      </div>
+
+      <div class="topbar-group">
+        <button id="hud-reset-all-btn" class="btn btn-secondary" type="button">Reset All</button>
+        <button id="hud-save-btn" class="btn btn-play" type="button">Save &amp; Close</button>
+        <button id="hud-close-btn" class="btn btn-secondary" type="button">Close (Esc)</button>
+      </div>
+    </header>
+
+    <div class="editor-subbar">
+      <div id="hud-inspector-empty" class="inspector-hint">
+        Click any HUD widget to move, resize, or adjust visibility and opacity. Hold Alt to bypass snapping. Arrow keys nudge selection.
+      </div>
+      <div id="hud-inspector-active" class="inspector-controls hidden">
+        <span id="hud-sel-name" class="sel-title">Widget</span>
+        <span id="hud-sel-coords" class="sel-coords">0, 0 · 0×0</span>
+        <label class="toggle-chip">
+          <input id="hud-sel-visible" type="checkbox" checked>
+          <span>Visible</span>
+        </label>
+        <label class="opacity-control" for="hud-sel-opacity">
+          <span class="micro-label">Opacity</span>
+          <input id="hud-sel-opacity" type="range" min="15" max="100" step="5" value="100">
+          <span id="hud-sel-opacity-val" class="mono-val">100%</span>
+        </label>
+        <label class="toggle-chip">
+          <input id="hud-sel-locked" type="checkbox">
+          <span>Lock</span>
+        </label>
+        <button id="hud-sel-reset-btn" class="btn btn-secondary" type="button">Reset Widget</button>
+      </div>
+      <div class="safe-area-controls">
+        <label class="opacity-control" for="hud-overscan">
+          <span class="micro-label">Safe Overscan</span>
+          <input id="hud-overscan" type="range" min="0" max="10" step="1" value="0">
+          <span id="hud-overscan-val" class="mono-val">0%</span>
+        </label>
+        <span id="hud-viewport-badge" class="viewport-badge">1920×1080 · 1.00x</span>
+      </div>
+    </div>
+
+    <main id="hud-stage" class="editor-stage">
+      <div id="hud-safe-frame" class="safe-frame">
+        <span id="hud-safe-label" class="safe-label">SAFE AREA</span>
+      </div>
+      <div id="hud-guides-layer" class="guides-layer" aria-hidden="true"></div>
+      <div id="hud-widgets-layer" class="widgets-layer"></div>
+    </main>
+  </div>
+  <script src="https://americasm-nui.local/americasm-core-ui/ui/hud_editor.js"></script>
+</body>
+</html>

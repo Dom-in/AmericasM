@@ -10,7 +10,7 @@ dependencies = []
 nui = true
 
 [scripts]
-client = ["client/nui_bridge.lua"]
+client = ["client/nui_bridge.lua", "client/palette.lua", "client/notifications.lua", "client/hud_editor.lua"]
 
 [nui]
 page = "ui/index.html"
@@ -20,6 +20,9 @@ files = [
     "ui/index.html",
     "ui/style.css",
     "ui/app.js",
+    "ui/hud_editor.html",
+    "ui/hud_editor.css",
+    "ui/hud_editor.js",
     "ui/assets/outfit-latin.woff2",
     "ui/assets/outfit-latin-ext.woff2",
 ]
