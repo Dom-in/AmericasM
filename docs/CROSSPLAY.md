@@ -113,6 +113,11 @@ All four share the command line `<host> run <title.exe> --execute [--stream-budg
   beside it. No multiplayer marker is written there.
 - `Play-AmericasM.cmd`, `bin\launch-americasm.ps1` and the silent launcher pick whichever host
   program is present and set that host's data, cache and frame-rate variables.
+- The silent launcher drops the inherited `LARP_*` variables and the host's own `<PREFIX>_*`
+  ones, so singleplayer settings of the shell never reach a multiplayer session.
+- The controller options (`DS_TRIGGERS`, `PROMPTS`) and the upscaler folders (`DLSS_PATH`,
+  `FSR_PATH`, next to the host program) are sent under the host's own prefix and, as before,
+  under the `LARP_` names.
 - The mod reads `VICTORY_DATA_DIR` when `LARP_DATA_DIR` is not set.
 - The build descriptor carries the host runtime (record 6, left out when unknown). The server
   logs it per player: `americasm/2.0.0 on vodka proto 2..=2 ...`. Launchers set
@@ -148,11 +153,20 @@ first match wins (`apps/americasm-installer/src/host.rs`).
    extra_env = ["MYFORK_OPTION=0"] # further KEY=VALUE variables set for the launch
    ```
 
-   Only `exe` is required. The defaults are larp's. `extra_env` entries are set after the
-   standard variables; `AMERICASM_*` and `CTA_*` names, names that are not plain variable names
-   and values with control characters are ignored. The built-in VODKA profile uses it for
-   `LARP_MOUSE_RAW_THREAD=0`: VODKA reads the raw mouse on a message-only window thread by
-   default, and with the WebView2 UI of the mod the camera then stops following the mouse.
+   Only `exe` is required. The defaults are larp's. `extra_env` entries only add variables:
+   they are applied last, and a name the launch already sets (compared ignoring case) keeps the
+   launch's value, so no second spelling of it appears. Entries are ignored when the name is not
+   a plain variable name, starts with `AMERICASM_` or `CTA_`, ends in a name the launcher
+   manages (`_DATA_DIR`, `_CACHE_DIR`, `_FRAME_RATE`, `_DLSS_PATH`, `_FSR_PATH`, `_MODS_DIR`,
+   `_MP`, `_DS_TRIGGERS`, `_PROMPTS`, `_SERIES_S`, `_LMB_MELEE`), is `LOCALAPPDATA`, `APPDATA` or
+   one of the profile's `data_env` names, or when the value is longer than 1024 bytes or has
+   control characters.
+
+   The built-in VODKA profile uses `extra_env` for `LARP_MOUSE_RAW_THREAD=0`. VODKA's raw mouse
+   thread exists to avoid zero or duplicate mouse deltas at a fixed frame rate, but with the
+   WebView2 UI of the mod the camera stops following the mouse. The launcher therefore reads the
+   mouse on the main thread, like VODKA's reference launcher. A profile-file entry for
+   `vodka.exe` replaces the built-in one, so it must carry that entry itself.
 2. **Built-in profiles** for larp, VODKA and OceanDrive. They are the same data as a profile
    file, kept in code only because they were verified against the sources.
 3. **Detection by content.** Every fork keeps the variable scheme of its ancestor:
@@ -271,7 +285,7 @@ The loader no longer needs a flag, and a host nobody described no longer needs a
   `LOCALAPPDATA` and `APPDATA` for the host process to
   `<data-mp>\host-appdata\Local` and `\Roaming`. A host keeps its saves under those folders
   unless told otherwise, so multiplayer gets its own. The user's real folders are untouched.
-  The profile file is only an override now (`data_env`, `env_prefix`).
+  The profile file is only an override now (`data_env`, `env_prefix`, `extra_env`).
 - **Release workflow** builds `americasm-proxy` and puts `americasm_proxy.dll` in the zip.
 
 ### What the release owner still has to do
