@@ -2778,6 +2778,7 @@ struct RemoteVehicle {
     /// Observed seat-list entry for this exact car's driver, scoped to its handle.
     driver_entry: Option<i8>,
     driver_exit_grace_until: Option<Instant>,
+    local_exit_retry_at: Option<Instant>,
     /// `car_physics = wake`: when this car was first fed its network velocity, and whether its
     /// body was checked again a second later (v10.20).
     physics_fed_at: Option<Instant>,
@@ -6293,6 +6294,33 @@ impl StandaloneWorldSync {
         None
     }
 
+    // The caller has validated the binding's handle and vtable this tick. Keep
+    // ownership of the body while the local engine refuses or delays an exit.
+    fn release_retiring_vehicle(
+        &mut self,
+        id: NetEntityId,
+        mut vehicle: RemoteVehicle,
+        local: &mut Option<usize>,
+        now: Instant,
+        unseat: impl FnOnce(&mut Self, usize) -> UnseatOutcome,
+    ) -> Option<RemoteVehicle> {
+        let ptr = vehicle.veh_ptr;
+        if vehicle.local_exit_retry_at.is_some_and(|at| now < at) {
+            self.vehicles.insert(id, vehicle);
+            return None;
+        }
+        // Missing telemetry after a refusal requires another authoritative read.
+        // The native exit only acts on the exact vehicle supplied here.
+        let mut observed = (*local).or_else(|| vehicle.local_exit_retry_at.map(|_| ptr));
+        if !release_local_occupant(&mut observed, ptr, || unseat(self, ptr)) {
+            vehicle.local_exit_retry_at = Some(now + Duration::from_millis(500));
+            self.vehicles.insert(id, vehicle);
+            return None;
+        }
+        *local = observed;
+        is_valid_vehicle_entity(ptr, vehicle.handle, vehicle.vtable).then_some(vehicle)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn sync_remote_vehicles(
         &mut self,
@@ -6355,14 +6383,16 @@ impl StandaloneWorldSync {
                 }
                 // SAFETY: the tick owns the current ped and the vehicle passed
                 // its handle check. An exit records a fence before destruction.
-                let released = release_local_occupant(&mut local_veh_ptr, rv.veh_ptr, || unsafe {
-                    self.unseat_local_ped(base, ext, cv, local_ped, rv.veh_ptr, now)
-                });
+                let Some(rv) = self.release_retiring_vehicle(
+                    vid, rv, &mut local_veh_ptr, now, |world, ptr| unsafe {
+                        world.unseat_local_ped(base, ext, cv, local_ped, ptr, now)
+                    },
+                ) else {
+                    continue;
+                };
                 unsafe {
                     self.unseat_avatars_from(base, ext, cv, vid, rv.veh_ptr, now);
-                    if released {
-                        self.destroy_vehicle_fenced(base, ws, &rv);
-                    }
+                    self.destroy_vehicle_fenced(base, ws, &rv);
                 }
                 let listed = remote_vehicles.iter().any(|&(id, _)| id == vid);
                 log_remote_veh_despawn(
@@ -6413,6 +6443,19 @@ impl StandaloneWorldSync {
                 let _respawn_timer = ElapsedUs::start(&mut respawn_us);
                 if let Some(old) = self.vehicles.remove(&vid) {
                     let was_valid = is_valid_vehicle_entity(old.veh_ptr, old.handle, old.vtable);
+                    let old = if was_valid {
+                        // Do not create the replacement while a passenger still owns the old body.
+                        let Some(released) = self.release_retiring_vehicle(
+                            vid, old, &mut local_veh_ptr, now, |world, ptr| unsafe {
+                                world.unseat_local_ped(base, ext, cv, local_ped, ptr, now)
+                            },
+                        ) else {
+                            continue;
+                        };
+                        released
+                    } else {
+                        old
+                    };
                     log_remote_veh_despawn(
                         vid,
                         &old,
@@ -6425,16 +6468,9 @@ impl StandaloneWorldSync {
                         self.vehicles.len(),
                     );
                     if was_valid {
-                        // SAFETY: both entities are live on this script tick.
-                        let released =
-                            release_local_occupant(&mut local_veh_ptr, old.veh_ptr, || unsafe {
-                                self.unseat_local_ped(base, ext, cv, local_ped, old.veh_ptr, now)
-                            });
                         unsafe {
                             self.unseat_avatars_from(base, ext, cv, vid, old.veh_ptr, now);
-                            if released {
-                                self.destroy_vehicle_fenced(base, ws, &old);
-                            }
+                            self.destroy_vehicle_fenced(base, ws, &old);
                         }
                     } else if now.saturating_duration_since(old.spawned_at) < VEH_EARLY_EVICT_WINDOW
                     {
@@ -6610,6 +6646,7 @@ impl StandaloneWorldSync {
                             was_local_driver: false,
                             driver_entry: None,
                             driver_exit_grace_until: None,
+                            local_exit_retry_at: None,
                             physics_fed_at: None,
                             parked_angle: ParkedAngle::default(),
                             physics_checked: false,
@@ -6640,6 +6677,7 @@ impl StandaloneWorldSync {
                 continue;
             };
 
+            rv.local_exit_retry_at = None;
             // Never overwrite transform while the local player is the DRIVER (`seat_idx == 0`) of
             // this exact synced vehicle! Passengers (`seat_idx > 0`) MUST receive driver updates.
             if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
@@ -6879,6 +6917,7 @@ impl StandaloneWorldSync {
                 was_local_driver: false,
                 driver_entry: None,
                 driver_exit_grace_until: None,
+                local_exit_retry_at: None,
                 physics_fed_at: None,
                 parked_angle: ParkedAngle::default(),
                 physics_checked: false,
@@ -13261,6 +13300,7 @@ mod layout_tests {
                 was_local_driver: false,
                 driver_entry: None,
                 driver_exit_grace_until: None,
+                local_exit_retry_at: None,
                 physics_fed_at: None,
                 parked_angle: ParkedAngle::default(),
                 physics_checked: false,
@@ -14172,6 +14212,41 @@ mod layout_tests {
                 }));
             }
         }
+    }
+
+    #[test]
+    fn retired_vehicle_keeps_the_binding_until_the_local_passenger_is_released() {
+        let mut world = StandaloneWorldSync::new();
+        let id = NetEntityId(19);
+        let mut slot = [0u8; 256];
+        bind_test_vehicle(&mut world, id, &mut slot, 0x0044_002c);
+        let car = slot.as_ptr() as usize;
+        let mut local = Some(car);
+        let now = Instant::now();
+        let old = world.vehicles.remove(&id).unwrap();
+        assert!(world.release_retiring_vehicle(id, old, &mut local, now, |_, _| {
+            UnseatOutcome::StillSeated
+        }).is_none());
+        assert_eq!(local, Some(car));
+        assert!(world.vehicles.contains_key(&id), "lost a still-occupied vehicle");
+
+        let old = world.vehicles.remove(&id).unwrap();
+        assert!(world.release_retiring_vehicle(id, old, &mut local, now, |_, _| {
+            panic!("a refused exit must not execute every frame")
+        }).is_none());
+        // A missing telemetry sample does not prove that the local ped exited.
+        local = None;
+        let old = world.vehicles.remove(&id).unwrap();
+        assert!(world.release_retiring_vehicle(id, old, &mut local, now + Duration::from_secs(1), |_, _| {
+            UnseatOutcome::Unknown
+        }).is_none());
+        let old = world.vehicles.remove(&id).unwrap();
+        let released = world.release_retiring_vehicle(id, old, &mut local, now + Duration::from_secs(2), |_, ptr| {
+            assert_eq!(ptr, car);
+            UnseatOutcome::OnFoot
+        }).unwrap();
+        assert_eq!(released.handle, 0x0044_002c);
+        assert!(world.vehicles.is_empty());
     }
 
     #[test]
