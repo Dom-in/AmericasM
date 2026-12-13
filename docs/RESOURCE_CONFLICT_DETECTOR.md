@@ -7,7 +7,7 @@ The Resource Conflict Detector (`americasm-cli conflicts`, integrated into `amer
 | Code | Kind | Severity | Description |
 | --- | --- | --- | --- |
 | `AM-CONF-001` | `conflicting_resource_name` | `ERROR` | Two directories (including nested `[category]` folders) declare the same `[resource].name` (exact or ASCII case-insensitive). |
-| `AM-CONF-002` | `circular_dependency` | `ERROR` | Circular dependency chains in `[resource].dependencies`. Discovers all distinct cycles and reports every edge's `resource.toml:line`. |
+| `AM-CONF-002` | `circular_dependency` | `ERROR` | Circular dependency chains in `[resource].dependencies`. Reports each detected cycle with a `resource.toml:line` for every edge. Overlapping cycles may share one diagnostic. |
 | `AM-CONF-003` | `dependency_version_conflict` | `ERROR` | Missing dependencies, installed versions violating a semver range, or multiple resources declaring mutually unsatisfiable semver constraints on the same dependency. |
 | `AM-CONF-004` | `duplicate_command` | `ERROR` | Duplicate command registrations (`RegisterCommand`, `Compat.RegisterCommand`, `ESX.RegisterCommand`, `QBCore.Commands.Add`) across overlapping execution sides (`server`, `client`, `shared`). |
 | `AM-CONF-005` | `conflicting_keybind` | `ERROR` | Conflicting `RegisterKeyMapping` bindings sharing the same non-empty `(mapper, default_key)` pair or action command name. |
@@ -47,9 +47,13 @@ americasm-cli validate ./resources
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Clean — zero confirmed conflicts (and within strictness policy). |
-| `1` | Operational error — invalid path, missing `resource.toml`, or filesystem I/O failure. |
+| `1` | Operational error — invalid target or `--resources-dir`, no target manifests, or a missing or unreadable target manifest or script. |
 | `2` | Confirmed conflict(s) detected (`ERROR` diagnostics present). |
 | `3` | Strict policy violation — zero `ERROR`s, but `--strict-unknown` failed on `UNKNOWN` findings or `--fail-on-warnings` failed on `WARNING`s. |
+
+Target manifests and scanned Lua or JavaScript sources must be readable UTF-8. A readable manifest that fails parsing yields `UNKNOWN`, as do dynamic registrations, oversized scripts and scripts rejected by path confinement. Use `--strict-unknown` to fail on these findings. The current detector emits no `WARNING` diagnostics, so `--fail-on-warnings` alone does not change the result.
+
+Sibling resources provide optional context. To require every resource in a directory to be readable, scan that directory as the target. An invalid explicit `--resources-dir` path always fails.
 
 ## JSON Output Schema (`schema_version = 1`)
 

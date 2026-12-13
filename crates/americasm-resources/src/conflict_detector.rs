@@ -459,14 +459,18 @@ pub fn detect_conflicts_in_path(
     }
 
     let mut cfg = ConflictDetectorConfig::default();
-    if let Some(extra) = extra_resources_dir
-        && extra.is_dir()
-    {
+    if let Some(extra) = extra_resources_dir {
         cfg.extra_pool_dirs.extend(collect_resource_dirs(extra)?);
     }
     if target.join("resource.toml").is_file()
         && let Some(parent) = target.parent()
     {
+        // A bare relative target such as "shop" has an empty parent path.
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         cfg.extra_pool_dirs.extend(collect_resource_dirs(parent)?);
     }
 
@@ -506,39 +510,17 @@ pub fn detect_conflicts_in_dirs(
 
     let mut loaded: Vec<LoadedResource> = Vec::new();
     for (dir, is_target) in ordered_dirs {
-        let manifest_path = dir.join("resource.toml");
-        if !manifest_path.is_file() {
-            continue;
-        }
+        let manifest_path = match resolve_confined_path(&dir, "resource.toml") {
+            Ok((_, path)) => path,
+            Err(err) if is_target => return Err(format!("{}: {err}", dir.display())),
+            Err(_) => continue,
+        };
         let raw_manifest = match fs::read_to_string(&manifest_path) {
             Ok(text) => text,
-            Err(err) => {
-                if is_target {
-                    let folder = dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    report.diagnostics.push(ConflictDiagnostic {
-                        kind: ConflictKind::UnresolvedDynamicRegistration,
-                        severity: ConflictSeverity::Unknown,
-                        code: ConflictKind::UnresolvedDynamicRegistration.code().to_owned(),
-                        identifier: format!("{folder}/resource.toml"),
-                        message: format!(
-                            "UNKNOWN: could not read resource.toml for '{folder}': {err}"
-                        ),
-                        remediation: "Ensure resource.toml is readable UTF-8 text.".to_owned(),
-                        owners: vec![ConflictOwner {
-                            resource: folder,
-                            file: "resource.toml".to_owned(),
-                            line: 1,
-                            side: ConflictSide::Manifest,
-                            detail: err.to_string(),
-                        }],
-                    });
-                }
-                continue;
+            Err(err) if is_target => {
+                return Err(format!("cannot read {}: {err}", manifest_path.display()));
             }
+            Err(_) => continue,
         };
         let manifest = match parse_resource_toml(&raw_manifest) {
             Ok(m) => m,
@@ -627,7 +609,7 @@ pub fn detect_conflicts_in_dirs(
     }
 
     for res in &loaded {
-        scan_resource_scripts(res, &mut facts, &mut report);
+        scan_resource_scripts(res, &mut facts, &mut report)?;
     }
 
     // 6. Evaluate script-level conflicts (only reporting findings that involve at least one target resource).
@@ -1897,18 +1879,16 @@ fn read_bounded_script(path: &Path, max_bytes: u64) -> std::io::Result<Option<St
     if buf.len() as u64 > max_bytes {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 fn scan_resource_scripts(
     res: &LoadedResource,
     facts: &mut CollectedScriptFacts,
     report: &mut ConflictReport,
-) {
-    if res.runtime_lang == ScriptLang::Wasm {
-        return;
-    }
-
+) -> Result<(), String> {
     let script_groups: [(ConflictSide, &[String]); 3] = [
         (ConflictSide::Shared, &res.manifest.scripts.shared),
         (ConflictSide::Server, &res.manifest.scripts.server),
@@ -1948,10 +1928,16 @@ fn scan_resource_scripts(
                     }
                     continue;
                 }
+                Err(err) if res.is_target => return Err(format!("{}/{rel}: {err}", res.name)),
                 Err(_) => continue,
             };
-            let Ok(meta) = fs::metadata(&full_path) else {
+            if res.runtime_lang == ScriptLang::Wasm {
                 continue;
+            }
+            let meta = match fs::metadata(&full_path) {
+                Ok(meta) => meta,
+                Err(err) if res.is_target => return Err(format!("{}/{rel}: {err}", res.name)),
+                Err(_) => continue,
             };
             if res.is_target {
                 report.scripts_scanned += 1;
@@ -2010,6 +1996,7 @@ fn scan_resource_scripts(
                     }
                     continue;
                 }
+                Err(err) if res.is_target => return Err(format!("{}/{rel}: {err}", res.name)),
                 Err(_) => continue,
             };
             let (tokens, truncated) = tokenize_script(&source, res.runtime_lang);
@@ -2036,6 +2023,7 @@ fn scan_resource_scripts(
             analyze_tokens(res, rel, side, &tokens, facts, report);
         }
     }
+    Ok(())
 }
 
 fn analyze_tokens(
@@ -3300,6 +3288,16 @@ mod tests {
             "unparseable manifest must be flagged as UNKNOWN rather than silently skipped"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_target_requires_a_readable_manifest() {
+        let root = tmp_root("manifest_io");
+        let scan = || detect_conflicts_in_dirs(std::slice::from_ref(&root), &Default::default());
+        assert!(scan().unwrap_err().contains("resource.toml"));
+        fs::write(root.join("resource.toml"), [0xff]).unwrap();
+        assert!(scan().unwrap_err().contains("resource.toml"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -769,6 +769,62 @@ server = ["s.lua"]
 }
 
 #[test]
+fn cli_conflicts_rejects_missing_or_unreadable_inputs() {
+    let root = unique_tmp_dir("io_errors");
+    let dir = write_resource(
+        &root,
+        "solo",
+        "[resource]\napi_version = 2\nname = \"solo\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"main.lua\"]\n",
+        &[("main.lua", "print('ok')")],
+    );
+    let check = |file: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+            .arg("conflicts")
+            .arg(&dir)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{file}: {out:?}");
+        assert!(err.contains(file), "{err}");
+    };
+    fs::remove_file(dir.join("main.lua")).unwrap();
+    check("main.lua");
+    fs::write(dir.join("main.lua"), [0xff]).unwrap();
+    check("main.lua");
+    fs::write(dir.join("resource.toml"), [0xff]).unwrap();
+    check("resource.toml");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cli_conflicts_accepts_bare_relative_resource_and_checks_explicit_pool() {
+    let root = unique_tmp_dir("relative");
+    let dir = write_resource(
+        &root,
+        "solo",
+        "[resource]\napi_version = 2\nname = \"solo\"\nversion = \"1.0.0\"\n",
+        &[],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .current_dir(&root)
+        .args(["conflicts", "solo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .arg("conflicts")
+        .arg(&dir)
+        .arg("--resources-dir")
+        .arg(root.join("absent-pool"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absent-pool"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn bundled_workspace_resources_have_zero_conflicts_and_detect_shared_events() {
     let bundled = workspace_resources_dir();
     let report = run_conflicts_check(&bundled, None).expect("scan bundled resources");
@@ -1028,4 +1084,3 @@ client = ["client.lua"]
 
     let _ = fs::remove_dir_all(&root);
 }
-
