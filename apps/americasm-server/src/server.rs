@@ -12071,8 +12071,7 @@ impl Server {
 
         if !self.resource_mgr.catalog().running().is_empty() {
             self.sync_script_snapshot();
-            let dt_ms = self.tick_interval.as_millis().min(u128::from(u32::MAX)) as u32;
-            if let Err(err) = self.resource_mgr.tick(dt_ms) {
+            if let Err(err) = self.resource_mgr.tick_fixed(self.config.tick_rate_hz) {
                 tracing::debug!(%err, "Lua resource tick isolated error");
             }
             self.flush_script_outputs(now);

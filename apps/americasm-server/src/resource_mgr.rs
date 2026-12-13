@@ -132,6 +132,8 @@ fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
 pub struct ResourceManager {
     catalog: ResourceCatalog,
     runtime: LuaScriptRuntime,
+    /// Fraction of a millisecond left after the last tick, in units of 1 / tick_rate_hz.
+    script_ms_remainder: u32,
     js_runtime: JsScriptRuntime,
     wasm_runtime: WasmScriptRuntime,
     resource_runtimes: HashMap<String, ResourceRuntimeKind>,
@@ -151,6 +153,7 @@ impl ResourceManager {
         Self {
             catalog: ResourceCatalog::new(resources_dir),
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
+            script_ms_remainder: 0,
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
             resource_runtimes: HashMap::new(),
@@ -937,6 +940,14 @@ impl ResourceManager {
             .collect()
     }
 
+    /// Advance the scheduler once per server tick, including fixed-phase catch-up ticks.
+    pub(crate) fn tick_fixed(&mut self, tick_rate_hz: u16) -> Result<(), ScriptError> {
+        let rate = u32::from(tick_rate_hz).max(1);
+        let numerator = self.script_ms_remainder + 1000;
+        self.script_ms_remainder = numerator % rate;
+        self.tick(numerator / rate)
+    }
+
     /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).
     pub fn tick(&mut self, dt_ms: u32) -> Result<(), ScriptError> {
         if self.catalog.running().is_empty() {
@@ -1121,6 +1132,54 @@ mod tests {
         .unwrap();
         std::fs::write(res.join("server/main.lua"), "print('legit')\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn fixed_ticks_keep_lua_timers_on_the_simulation_clock() {
+        let root = make_temp_bundle_root("fixed_clock");
+        std::fs::write(
+            root.join("signed_demo/server/main.lua"),
+            r#"
+            local elapsed, frames, fired = 0, 0, 0
+            OnTick(function(dt)
+                elapsed = elapsed + dt
+                frames = frames + 1
+            end)
+            SetTimeout(1000, function() fired = fired + 1 end)
+            SetTimeout(5000, function() fired = fired + 1 end)
+            exports("clock", function() return {elapsed, frames, fired} end)
+            "#,
+        )
+        .unwrap();
+        let mut failures = Vec::new();
+        for hz in [5_u16, 25, 30, 60, 120] {
+            let mut mgr = ResourceManager::new(
+                &root,
+                LuaSandboxConfig {
+                    hard_budget_us: 200_000,
+                    ..LuaSandboxConfig::default()
+                },
+            );
+            mgr.start("signed_demo").unwrap();
+            let rate = i64::from(hz);
+            for frame in 1..=5 * rate + 1 {
+                mgr.tick_fixed(hz).unwrap();
+                let observed = mgr.call_export("signed_demo", "clock", vec![]).unwrap();
+                let elapsed = frame * 1000 / rate;
+                let fired = i64::from(elapsed >= 1000) + i64::from(elapsed >= 5000);
+                let expected = ScriptValue::Array(vec![
+                    ScriptValue::Int(elapsed),
+                    ScriptValue::Int(frame),
+                    ScriptValue::Int(fired),
+                ]);
+                if observed != expected {
+                    failures.push((hz, frame, observed));
+                    break;
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(failures.is_empty(), "Lua clock drift: {failures:?}");
     }
 
     #[test]
