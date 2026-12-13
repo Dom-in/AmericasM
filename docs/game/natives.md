@@ -77,13 +77,41 @@ The hashes differ from GTA V's, so names can't be taken from GTA V lists. A hand
 | `0xc66e5c39d8f38065` | `0x4bf31a0` | `CREATE_PED` | Reaches the ped create |
 | `0x22eeef23623d1351`, `0x30732038b243cd3b` | `0x4461520`, `0x4461590` | `CREATE_OBJECT`, `CREATE_OBJECT_NO_OFFSET` | Reach `object_create_from_desc` |
 
-Other handlers with a known area: in the HUD block, `0x44cc680` shows phone messages, `0x44c1d30` the ticker, `0x44c1970` hints, `0x44c2720` reveals the map and `0x44c36e0` turns a map layer on. `0x3e83890` (MISC) takes a bool and returns ids that keep going up.
+Other handlers with a known area: in the HUD block, `0x44cc680` shows phone messages, `0x44c1d30` the ticker and `0x44c1970` hints (see [Feed ticker and hint](#feed-ticker-and-hint)), `0x44c2720` reveals the map and `0x44c36e0` turns a map layer on. `0x3e83890` (MISC) takes a bool and returns ids that keep going up.
 
 `SET_MODEL_AS_NO_LONGER_NEEDED` is `0x4460770`. It passes a model info's key (`+0x60`) back into the same lookup that `REQUEST_MODEL` uses.
 
 No native within four calls reaches the vehicle create (`vehicle_factory_create`) or the seat warp (`ped_warp_into_vehicle_seat`). Scripts probably reach them through queued or virtual calls.
 
 The game's task natives take a 16-byte entity reference, not a plain handle. They give the task through `0x1a5f680`, with a script task id in `r8d`. Which of them is the jump or the climb is not known yet.
+
+### Feed ticker and hint
+
+The ticker (`0xdec439a6d9502cab`, `0x44c1d30`) and the hint (`0x808d0c83bece7ace`, `0x44c1970`) have the same shape. Found by disassembling the handlers and following their calls (static, on the b99f876b image); not yet called in a game test.
+
+| Step | Ticker | Hint |
+| --- | --- | --- |
+| Handler: takes the HUD natives' lock (`0xaad44e0`, take `0x4b40`, release `0x4d9dab0`), reads one argument, `args[0]`, a pointer `p`, and returns a `u32` message id | `0x44c1d30` | `0x44c1970` |
+| Wrapper (marks `p` in the script heap's dirty map, then calls the post) | `0x44f2310` | `0x5a40ef0` |
+| Post: `type_info = [p]`, fields at `p+8`; gets the feed manager (`0x1390610`, `mov rax, [0x9e249b0]`), allocates the message (`0x4f97130`, `new(size)` 16-aligned), constructs it, sets `[msg+0x48]` to the type, posts it (`0x1ca1cd0`) | `0x44f2380`: size `0xc8`, type 12, constructor `0x23c08e0` | `0x1ce8b30`: size `0x68`, type 4, constructor `0x5ca74d0` |
+
+So the argument is not a text label: `p` points at a typed script struct, `{ type info pointer, fields... }`. The constructors read each field by its name hash through the game's reflection (`[0x9e24db0]`, a manager whose method `+0x30` finds the structure of a type info: id at `+0x18`, parent at `+0x20`; `0x4034bb0` finds a member by hash and gives its offset). A field that is not found keeps its default. No type info for these structs is in the image's static data (the field hashes appear only in code), so they are built at run time, and a caller outside the script VM has none to pass.
+
+The fields the constructors read (hash, then where it goes in the message):
+
+| Message | Fields |
+| --- | --- |
+| Base (both, `0x58b8960`, from the parent type) | `0x9bf4bf46` int `+0x34` (passed to the feed's filter on post), `0xe2003103` float `+0x4c`, `0x861afd5e` int `+0x38`, `0xcd8687ca` int `+0x3c`, `0xbfd8ef0d` int `+0x40` |
+| Ticker (`0x23c08e0`) | `0x0dad1543` int `+0x90`, `0x58658874` string `+0x98` (the text: the same key is the text of two other feed messages), `0xc2bb4dd7` int `+0xa0`, `0xb7df0fa2` string `+0xa8`, `0x43af5227` `+0x58`, `0x282a803f` `+0x60`, `0xdd4e6a88` int `+0x68`, `0x06eadf5b` 20 bytes `+0xb0` |
+| Hint (`0x5ca74d0`) | `0xfe39c796` int `+0x58`, `0x83d27017` string `+0x60` (the text) |
+
+A string field holds a text object; the constructor calls its virtual `+0x18` (with `1`) for a `const char*` and copies that with `0xc1b970` (`set(field, const char*)`: duplicates with the game's allocator, frees the old one). So the message keeps resolved text, not a label. `+0x4c` looks like a time in seconds: the feed's `ProcessQueue` (`0x225d420`) clamps it to `4.0` for type 11 messages.
+
+The feed post (`0x1ca1cd0(manager, type, msg)`) checks the message against a filter (`0x225c3b0`, with `[msg+0x34]`); refused, it frees the message and returns 0. Otherwise it gives the message the next id (`[manager+0x1450]`, stored at `[msg+0x30]`) and pushes it on a lock-free queue at `manager+0x1418`. `ProcessQueue` later walks the pending list (`count [manager+0x143c]`, array `[manager+0x1440]`) and skips a message whose type bit is clear in `[manager+0x1454]`; `story_purge.rs` zeroes both for the story's messages.
+
+`native_notify.rs` does what the post function does, with an empty type info (id 0, no parent: every lookup misses, every field keeps its default), then sets the text field and posts. The patterns are `native_notify_*` in `americasm-signatures.toml`: the two handlers (their patterns end in the hashes), and the post functions, checked at start-up to be the ones the handlers' wrappers call. The story purge keeps the pending messages whose id is one of ours.
+
+The phone message handler (`0x44cc680`) is different: it passes `[args[0]]` and `[args[0]+8]` (a `u32`) to `0x5915100`.
 
 ## Finding more
 

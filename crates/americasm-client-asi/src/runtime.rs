@@ -3393,6 +3393,21 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             }
         }
 
+        // Native notifications: Lua `ShowNotification` / `ShowHelpText` on the game's own feed
+        // ticker and hint box. MP only, every pattern resolved; `AMERICASM_NATIVE_NOTIFY=0` keeps
+        // the overlay's toasts.
+        if rt.enabled {
+            match title.native_notify {
+                None => crate::diag_log::log("native_notify", "off (patterns not resolved)"),
+                Some(ref r) => {
+                    // SAFETY: `title.base` is the running title the patterns were resolved in.
+                    if let Err(e) = unsafe { crate::native_notify::install(title.base, r) } {
+                        crate::diag_log::log("native_notify", &format!("off ({e})"));
+                    }
+                }
+            }
+        }
+
         // Install AOB-resolved SP Story Purge & SP currency wallet hide hooks.
         let story_purge_hooks = unsafe {
             StoryPurgeHooks::install(
@@ -4196,6 +4211,7 @@ pub fn mark_detaching() {
     crate::boot_spawn::deactivate_just_no_script();
     crate::stability_hooks::deactivate();
     crate::native_invoker::deactivate_lockfree();
+    crate::native_notify::deactivate();
     crate::pad_input::deactivate();
 }
 
@@ -4308,6 +4324,8 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
         if !paused {
             // SAFETY: running on the live RAGE9 main script thread; 1 ns fast-path when queue empty.
             let _ = unsafe { crate::native_invoker::drain_on_script_thread() };
+            // SAFETY: as above, outside any native.
+            unsafe { crate::native_notify::drain_on_script_thread() };
         }
         run_script_tick_inner(paused);
         if !paused {
@@ -4861,10 +4879,15 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     if let Some(line) = flush.proximity_chat {
         crate::overlay_d3d12::push_incoming_chat(line);
     }
+    // The game's own feed ticker and hint box when native notifications are on; the overlay's
+    // notice and help text otherwise (`AMERICASM_NATIVE_NOTIFY=0`, patterns missing, queue full,
+    // a coloured `type`, or F07 Streamer Mode active).
     for notice in flush.notifications {
-        crate::overlay_d3d12::push_notice(notice);
+        crate::native_notify::show_notice(notice);
     }
-    if let Some(help) = flush.help_text {
+    if let Some(help) = flush.help_text
+        && !crate::native_notify::show_hint(&help, 0)
+    {
         crate::overlay_d3d12::set_help_text(help);
     }
     if let Some(focus) = flush.nui_focus {
@@ -5157,7 +5180,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                             notice.kind,
                             notice.duration_ms,
                         );
-                        crate::overlay_d3d12::push_notice(n);
+                        crate::native_notify::show_notice(n);
                     }
                     continue;
                 }
@@ -12662,6 +12685,7 @@ mod tests {
             stream_content: crate::discovery::ResolvedStreamContent::default(),
             settings_tabs: None,
             pause_trim: None,
+            native_notify: None,
         };
 
         assert!(

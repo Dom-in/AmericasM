@@ -34,6 +34,8 @@ const BINDING_CONVERTER_ARG7_RSP_OFF: usize = 0x38;
 
 const UI_FEED_MSG_COUNT_OFF: usize = 0x143c;
 const UI_FEED_ENABLED_MASK_OFF: usize = 0x1454;
+/// The pending message list (`[mgr+0x1440]`, `count` entries), as `ProcessQueue` reads it.
+const UI_FEED_PENDING_LIST_OFF: usize = 0x1440;
 const FWUI_OBJ_VISIBLE_OFF: usize = 0x154;
 const FWUI_OBJ_PARENT_OFF: usize = 0x70;
 const MAX_CAPTURED_CURRENCY_OBJS: usize = 32;
@@ -482,6 +484,20 @@ extern "C" fn on_ui_feed_before(regs: *mut HookRegs, _user: usize) {
         let feed_mgr = unsafe { (*regs).rcx } as usize;
         if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&feed_mgr) {
             let count_addr = feed_mgr + UI_FEED_MSG_COUNT_OFF;
+            // Our own notifications (native_notify.rs) stay: the pending list keeps only them,
+            // and the type mask is left as the game set it so they are processed.
+            if crate::native_notify::has_own_ids() {
+                // SAFETY: the feed manager's pending count and list, on the feed's thread.
+                let kept = unsafe {
+                    crate::native_notify::keep_own_pending(
+                        count_addr,
+                        feed_mgr + UI_FEED_PENDING_LIST_OFF,
+                    )
+                };
+                if kept > 0 {
+                    return;
+                }
+            }
             if is_writable_range(count_addr, 4) {
                 unsafe { std::ptr::write_unaligned(count_addr as *mut u32, 0) };
             }
