@@ -1476,9 +1476,8 @@ fn hub_write_guards_fail_closed_on_dangling_junction() {
     let _ = fs::remove_dir_all(&base);
 }
 
-/// Crossplay across host runtimes: the mod is also placed where each host loads mods from, the
-/// launch environment uses the variable names of the detected host, and a fork nobody listed is
-/// handled by its profile file or by what its program contains.
+/// The upscaler folders (`<PREFIX>_DLSS_PATH`, `<PREFIX>_FSR_PATH`) follow the folder of the host
+/// program (`bin\` for larp, the folder root for VODKA) and are only passed when they exist.
 #[test]
 fn upscaler_paths_follow_the_host_program_folder() {
     use americasm_installer::wizard::build_game_launch_spec;
@@ -1591,6 +1590,9 @@ fn controller_options_use_the_prefix_of_the_host() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// Crossplay across host runtimes: the mod is also placed where each host loads mods from, the
+/// launch environment uses the variable names of the detected host, and a fork nobody listed is
+/// handled by its profile file or by what its program contains.
 #[test]
 fn host_forks_get_the_mod_where_they_load_it_and_their_own_launch_env() {
     use americasm_installer::host::{ASI_AS_DLL_FILENAME, HostSource, detect_host_in};
