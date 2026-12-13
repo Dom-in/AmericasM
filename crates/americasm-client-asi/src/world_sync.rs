@@ -4130,7 +4130,6 @@ impl StandaloneWorldSync {
                 &cv,
                 local_player_id,
                 local_ped,
-                local_veh_ptr,
                 remote_players,
                 remote_vehicles,
                 state_bags,
@@ -5152,7 +5151,6 @@ impl StandaloneWorldSync {
         cv: &ResolvedCombatVehicleSync,
         local_player_id: Option<PlayerId>,
         local_ped: usize,
-        local_veh_ptr: Option<usize>,
         remote_players: &[(PlayerId, PlayerState)],
         remote_vehicles: &[(NetEntityId, VehicleState)],
         state_bags: &StateBagStore,
@@ -5170,13 +5168,19 @@ impl StandaloneWorldSync {
             self.passenger_redirect.reset();
             return;
         };
-        // Always update the state machine every tick (in-car and on-foot) so voluntary passenger
-        // exits arm cooldowns and periodic in-car `comp46` pulses never emit fake rising edges.
-        let interaction = read_local_vehicle_interaction(base, ext, local_ped, local_veh_ptr);
+        // Drive the state machine strictly from `comp47` (`read_ped_seat_state`) rather than
+        // `local_veh_ptr` (which falls back to `comp46+0xda0` on approach), so a `comp46`
+        // `veh_ptr -> driver_ped` approach transition never swallows the rising edge or falsely
+        // arms the 1200 ms exit cooldown.
+        let seat_state = read_ped_seat_state(base, ext, local_ped, local_handle);
+        let Some(comp47_veh) = comp47_vehicle_ptr(seat_state) else {
+            return;
+        };
+        let interaction = read_local_vehicle_interaction(base, ext, local_ped, comp47_veh);
         let Some(target_ped_ptr) = self.passenger_redirect.observe_and_rising_target(
             local_ped,
             local_handle,
-            local_veh_ptr,
+            comp47_veh,
             interaction.comp46_alt_ptr,
             now,
         ) else {
@@ -5194,13 +5198,7 @@ impl StandaloneWorldSync {
         ) {
             return;
         }
-        // Gate 2: local ped strictly on foot in live engine seat state.
-        if !matches!(
-            read_ped_seat_state(base, ext, local_ped, local_handle),
-            PedSeatState::OnFoot
-        ) {
-            return;
-        }
+        // Gate 2: `observe_and_rising_target` already requires `comp47_veh.is_none()` (`OnFoot`).
         // Gate 3 & 4: local ped not dead/downed, not aiming, and task tree slots 0..=2 idle.
         let bag_downed = local_player_id.is_some_and(|lpid| {
             state_bags.get(BagTarget::Player(lpid), "player:downed") == Some(&BagValue::Bool(true))
@@ -5282,18 +5280,25 @@ impl StandaloneWorldSync {
         ) else {
             return;
         };
-        // Gate 8: warp into verified free passenger seat, fence entities, record cooldown.
+        // Gate 8: warp into verified free passenger seat, fence entities, and arm cooldown only
+        // when `comp47` confirms entry (so a silently refused seat-2 warp on a 2-seater does not
+        // spuriously arm the 1200 ms cooldown).
         let ok = unsafe {
             engine_warp_ped_into_vehicle_seat(base, cv, local_ped, veh_ptr, target_seat)
         };
+        let mut entered = false;
         if ok {
             self.note_local_seat_warp(local_ped, veh_ptr, now);
-            self.passenger_redirect.record_redirect(veh_ptr, now);
+            let after = read_ped_seat_state(base, ext, local_ped, local_handle);
+            entered = passenger_redirect_entered_vehicle(after, veh_ptr);
+            if entered {
+                self.passenger_redirect.record_redirect(veh_ptr, now);
+            }
         }
         crate::diag_log::log(
             "local_passenger_redirect",
             &format!(
-                "vid={} driver_pid={} seat={} ok={ok}",
+                "vid={} driver_pid={} seat={} ok={ok} entered={entered}",
                 vid.raw(),
                 driver_pid.raw(),
                 target_seat,
@@ -9422,6 +9427,33 @@ impl PassengerRedirectState {
     }
 }
 
+/// Maps live `comp47` seat state to `Some(Option<veh_ptr>)`, failing closed (`None`) on `Unknown`.
+#[inline]
+fn comp47_vehicle_ptr(state: PedSeatState) -> Option<Option<usize>> {
+    match state {
+        PedSeatState::InVehicle { veh, .. } => Some(Some(veh)),
+        PedSeatState::OnFoot => Some(None),
+        PedSeatState::Unknown => None,
+    }
+}
+
+/// Returns `true` when post-warp `comp47` seat state confirms entry into `veh_ptr`.
+#[inline]
+fn passenger_redirect_entered_vehicle(after: PedSeatState, veh_ptr: usize) -> bool {
+    matches!(after, PedSeatState::InVehicle { veh, .. } if veh == veh_ptr)
+}
+
+/// Merges authoritative `veh:locked` state bag into `VehicleVisuals::flags` so native RAGE9 door
+/// lock state stays synchronized even on Lua-locked parked cars.
+#[inline]
+pub fn effective_vehicle_visual_flags(flags: u16, bag_locked: Option<bool>) -> u16 {
+    match bag_locked {
+        Some(true) => flags | vehicle_flags::LOCKED,
+        Some(false) => flags & !vehicle_flags::LOCKED,
+        None => flags,
+    }
+}
+
 /// World/pause gate for passenger boarding redirect. Intentionally excludes NUI keyboard focus
 /// (`nui_focus`) because `comp46+0xda0` is already a live engine boarding transition accepted by
 /// RAGE9 (e.g. gamepad `Y` while a non-blocking welcome HUD holds NUI focus).
@@ -12894,8 +12926,13 @@ unsafe fn engine_apply_vehicle_visuals(
         return;
     }
 
-    // 1. Vehicle flags (lights, sirens, door lock state).
-    let flags_diff = rv.last_flags ^ st.flags;
+    // 1. Vehicle flags (lights, sirens, door lock state, merging authoritative `veh:locked` bag).
+    let bag_locked = match state_bags.get(BagTarget::Entity(st.net_id), "veh:locked") {
+        Some(BagValue::Bool(v)) => Some(*v),
+        _ => None,
+    };
+    let eff_flags = effective_vehicle_visual_flags(st.flags, bag_locked);
+    let flags_diff = rv.last_flags ^ eff_flags;
     if flags_diff != 0 {
         let lights_mask =
             vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS | vehicle_flags::BRAKE_LIGHTS;
@@ -12903,10 +12940,10 @@ unsafe fn engine_apply_vehicle_visuals(
             if let Some(rva) = cv.veh_set_lights_state {
                 type SetLightsFn = unsafe extern "C" fn(*mut u8, u16);
                 let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
-                unsafe { f(rv.veh_ptr as *mut u8, st.flags & lights_mask) };
+                unsafe { f(rv.veh_ptr as *mut u8, eff_flags & lights_mask) };
             } else {
                 let _ = unsafe {
-                    apply_vehicle_lights_comp(base, cv, rv.veh_ptr, st.flags & lights_mask)
+                    apply_vehicle_lights_comp(base, cv, rv.veh_ptr, eff_flags & lights_mask)
                 };
             }
         }
@@ -12918,8 +12955,8 @@ unsafe fn engine_apply_vehicle_visuals(
                 unsafe {
                     f(
                         rv.veh_ptr as *mut u8,
-                        u8::from((st.flags & vehicle_flags::SIREN_LIGHTS) != 0),
-                        u8::from((st.flags & vehicle_flags::SIREN_AUDIO) != 0),
+                        u8::from((eff_flags & vehicle_flags::SIREN_LIGHTS) != 0),
+                        u8::from((eff_flags & vehicle_flags::SIREN_AUDIO) != 0),
                     );
                 }
             } else {
@@ -12928,7 +12965,7 @@ unsafe fn engine_apply_vehicle_visuals(
                         base,
                         cv,
                         rv.veh_ptr,
-                        (st.flags & vehicle_flags::SIREN_LIGHTS) != 0,
+                        (eff_flags & vehicle_flags::SIREN_LIGHTS) != 0,
                     )
                 };
             }
@@ -12941,11 +12978,11 @@ unsafe fn engine_apply_vehicle_visuals(
             unsafe {
                 f(
                     rv.veh_ptr as *mut u8,
-                    u8::from((st.flags & vehicle_flags::LOCKED) != 0),
+                    u8::from((eff_flags & vehicle_flags::LOCKED) != 0),
                 );
             }
         }
-        rv.last_flags = st.flags;
+        rv.last_flags = eff_flags;
     }
 
     // 2. Front-wheel angle, written on every frame so it follows the driver's wheels.
@@ -16826,6 +16863,88 @@ mod layout_tests {
         assert!(!passenger_redirect_world_allows(false, true, false, false));
         assert!(!passenger_redirect_world_allows(false, false, true, false));
         assert!(!passenger_redirect_world_allows(false, false, false, true));
+    }
+
+    #[test]
+    fn passenger_redirect_uses_comp47_only_so_approach_comp46_veh_cannot_swallow_or_arm_exit_cooldown()
+    {
+        let t0 = Instant::now();
+        let mut st = PassengerRedirectState::default();
+        let ped = 0x2000_1000usize;
+        let ped_h = PED_HANDLE_TYPE_PED | 0x01;
+        let veh = 0x2000_2000usize;
+        let drv = 0x2000_3000usize;
+
+        // Helper mapping: Unknown fails closed; OnFoot => None; InVehicle => Some(veh).
+        assert_eq!(comp47_vehicle_ptr(PedSeatState::Unknown), None);
+        assert_eq!(comp47_vehicle_ptr(PedSeatState::OnFoot), Some(None));
+        assert_eq!(
+            comp47_vehicle_ptr(PedSeatState::InVehicle { veh, comp: 0x1000 }),
+            Some(Some(veh))
+        );
+
+        // Prime on-foot state.
+        let on_foot = comp47_vehicle_ptr(PedSeatState::OnFoot).unwrap();
+        assert_eq!(st.observe_and_rising_target(ped, ped_h, on_foot, None, t0), None);
+        // Frame 1: on foot approaching car, comp46 points to veh_ptr while comp47 is STILL OnFoot.
+        assert_eq!(
+            st.observe_and_rising_target(
+                ped,
+                ped_h,
+                on_foot,
+                Some(veh),
+                t0 + Duration::from_millis(33)
+            ),
+            Some(veh) // ignored by Gate 5 because veh is not a remote driver ped
+        );
+        // Frame 2: comp46 switches veh -> driver_ped while comp47 stays OnFoot.
+        // Because comp47 stayed None (NOT polluted by comp46 fallback), the rising edge fires
+        // AND no false 1200 ms exit cooldown is armed on `veh`!
+        let t2 = t0 + Duration::from_millis(66);
+        assert_eq!(
+            st.observe_and_rising_target(ped, ped_h, on_foot, Some(drv), t2),
+            Some(drv)
+        );
+        assert!(st.can_redirect_vehicle(veh, t2));
+    }
+
+    #[test]
+    fn passenger_redirect_only_arms_cooldown_when_post_warp_seat_confirms_target_vehicle() {
+        let veh = 0x2000_2000usize;
+        let other = 0x2000_9000usize;
+        // Silently refused 2-seater seat-2 warp leaves ped OnFoot -> must NOT confirm entry.
+        assert!(!passenger_redirect_entered_vehicle(PedSeatState::OnFoot, veh));
+        assert!(!passenger_redirect_entered_vehicle(PedSeatState::Unknown, veh));
+        assert!(!passenger_redirect_entered_vehicle(
+            PedSeatState::InVehicle { veh: other, comp: 0x1000 },
+            veh
+        ));
+        // Accepted warp places ped in target `veh` -> confirms entry and arms cooldown.
+        assert!(passenger_redirect_entered_vehicle(
+            PedSeatState::InVehicle { veh, comp: 0x1000 },
+            veh
+        ));
+    }
+
+    #[test]
+    fn effective_vehicle_visual_flags_merges_veh_locked_state_bag_over_flags() {
+        let base = vehicle_flags::HEADLIGHTS;
+        // Absent bag preserves flags verbatim.
+        assert_eq!(effective_vehicle_visual_flags(base, None), base);
+        assert_eq!(
+            effective_vehicle_visual_flags(base | vehicle_flags::LOCKED, None),
+            base | vehicle_flags::LOCKED
+        );
+        // Lua `veh:locked = true` sets LOCKED even when parked `st.flags` cleared it.
+        assert_eq!(
+            effective_vehicle_visual_flags(base, Some(true)),
+            base | vehicle_flags::LOCKED
+        );
+        // Lua `veh:locked = false` clears LOCKED while preserving lights/sirens.
+        assert_eq!(
+            effective_vehicle_visual_flags(base | vehicle_flags::LOCKED, Some(false)),
+            base
+        );
     }
 
     #[test]
