@@ -14,7 +14,8 @@ use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 use crate::{
     AceEngine, ConVarScope, ConVarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge,
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpValue, OwnedHandle, OwnedKind,
-    ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue, validate_script_args,
+    PersistentTaskBridge, ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue,
+    validate_script_args,
 };
 
 /// Maximum buffered script log entries retained per tick in [`InMemoryHostApi`].
@@ -696,6 +697,7 @@ struct HostState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
+    persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
     kvp_find_handles: KvpFindHandleTable,
     convars: ConVarStore,
@@ -765,6 +767,7 @@ impl InMemoryHostApi {
                 db_bridge: None,
                 http_bridge: None,
                 economy_bridge: None,
+                persistent_task_bridge: None,
                 kvp_bridge: Arc::new(InMemoryKvpStore::default()),
                 kvp_find_handles: KvpFindHandleTable::new(),
                 convars: ConVarStore::new(),
@@ -916,6 +919,14 @@ impl InMemoryHostApi {
     /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
     pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
         self.inner.lock().expect("host lock").economy_bridge = bridge;
+    }
+
+    /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
+    pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .persistent_task_bridge = bridge;
     }
 
     /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`] when `None`).
@@ -2360,6 +2371,14 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn economy_bridge(&self) -> Option<Arc<dyn EconomyBridge>> {
         self.inner.lock().expect("host lock").economy_bridge.clone()
+    }
+
+    fn persistent_task_bridge(&self) -> Option<Arc<dyn PersistentTaskBridge>> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .persistent_task_bridge
+            .clone()
     }
 
     fn push_deferral_action(&self, action: DeferralAction) {

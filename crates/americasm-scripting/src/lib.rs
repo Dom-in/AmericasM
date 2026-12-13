@@ -17,9 +17,11 @@ pub mod instance_world_api;
 pub mod kvp;
 pub mod mysql_compat;
 pub mod ownership;
+pub mod persistent_scheduler;
 pub mod player_blocks_api;
 pub mod presentation_api;
 pub mod settings_tabs;
+pub mod typed_events_runtime;
 pub mod value;
 
 use std::sync::{Arc, Mutex};
@@ -64,6 +66,21 @@ pub use kvp::{
     validate_kvp_value,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
+pub use persistent_scheduler::{
+    CleanupReport, DEFAULT_EXECUTION_TIMEOUT_MS, DEFAULT_MAX_CONSECUTIVE_OCCURRENCE_FAILURES,
+    DEFAULT_MISFIRE_GRACE_MS, DEFAULT_ORPHAN_GRACE_MS, DEFAULT_RETRY_BASE_BACKOFF_MS,
+    DEFAULT_RETRY_MAX_BACKOFF_MS, DELIVERY_SEMANTICS, DueJobDispatch, ExecutionOutcome,
+    JobExecutionRecord, JobInspectionView, JobKey, JobState, MAX_CATCH_UP_RUNS,
+    MAX_DUE_DISPATCHES_PER_TICK, MAX_ERROR_LEN, MAX_HANDLER_EVENT_LEN, MAX_HISTORY_ENTRIES,
+    MAX_JOB_NAME_LEN, MAX_JOB_PAYLOAD_BYTES, MAX_JOB_RETRIES, MAX_JOBS_PER_RESOURCE,
+    MAX_RECURRING_INTERVAL_MS, MAX_RETRY_BACKOFF_MS, MAX_TOTAL_PERSISTENT_JOBS,
+    MIN_EXECUTION_TIMEOUT_MS, MIN_RECURRING_INTERVAL_MS, MIN_RETRY_BACKOFF_MS,
+    MissedExecutionPolicy, OrphanCleanupPolicy, PersistentJob, PersistentScheduler,
+    PersistentTaskBridge, RecoveryReport, RetryPolicy, ScheduleJobRequest,
+    SchedulerInspectionSnapshot, SchedulerMetrics, SchedulerPersistenceOp, TaskSchedule,
+    UpsertMode, current_utc_ms, parse_schedule_job_request, validate_handler_event_name,
+    validate_job_name,
+};
 pub use player_blocks_api::{
     PLAYER_BLOCKS_API_DOCS, PlayerBlockQueryBridge, ensure_chat_message_sender_arg,
     resolve_outbound_script_chat_origin,
@@ -71,6 +88,13 @@ pub use player_blocks_api::{
 pub use presentation_api::{
     MAX_PRESENTATION_OPS_PER_TICK, PRESENTATION_API_DOCS, PresentationBridge, PresentationScriptOp,
     QueuedPresentationBridge, ScriptPresentationTarget,
+};
+pub use typed_events_runtime::{
+    FieldViolation, MAX_REPORTED_VIOLATIONS, TYPED_EVENT_ENVELOPE_ARGS_KEY,
+    TYPED_EVENT_ENVELOPE_FIELDS_KEY, TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventMetrics,
+    TypedEventRegistry, TypedEventValidationError, ValidatedTypedEvent, ValidationErrorCode,
+    encode_typed_event_envelope, encode_typed_event_positional_envelope, generate_js_bindings,
+    generate_lua_bindings, generate_typescript_bindings, validate_typed_event_args,
 };
 pub use value::{
     BAG_STRUCTURED_MAGIC, MAX_EVENT_ARGS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptValue,
@@ -694,6 +718,88 @@ pub trait ScriptHostApi: Send + Sync {
     /// Optional host-supplied server-authoritative economy bridge exposed to Lua economy natives.
     fn economy_bridge(&self) -> Option<Arc<dyn EconomyBridge>> {
         None
+    }
+
+    /// Optional host-supplied restart-safe persistent task scheduler bridge (F13, server-only).
+    fn persistent_task_bridge(&self) -> Option<Arc<dyn PersistentTaskBridge>> {
+        None
+    }
+
+    /// Schedules a named restart-safe persistent task strictly owned by `resource` (F13).
+    fn schedule_persistent_task(
+        &self,
+        resource: &str,
+        mut req: ScheduleJobRequest,
+    ) -> Result<PersistentJob, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        req.owner_resource = resource.to_owned();
+        bridge.schedule_job(req)
+    }
+
+    /// Acknowledges (`ok == true`) or negatively acknowledges (`ok == false`) an active persistent
+    /// task dispatch owned by `resource` (F13).
+    fn ack_persistent_task(
+        &self,
+        resource: &str,
+        dispatch_id: u64,
+        ok: bool,
+        error_msg: Option<&str>,
+    ) -> Result<bool, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.ack_job(resource, dispatch_id, ok, error_msg)
+    }
+
+    /// Cancels a named persistent task owned by `resource` (F13).
+    fn cancel_persistent_task(
+        &self,
+        resource: &str,
+        job_name: &str,
+        reason: &str,
+    ) -> Result<bool, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.cancel_job(resource, job_name, reason)
+    }
+
+    /// Reads status metadata for a named persistent task owned by `resource` (F13).
+    fn get_persistent_task(
+        &self,
+        resource: &str,
+        job_name: &str,
+    ) -> Result<Option<JobInspectionView>, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.get_job(resource, job_name)
+    }
+
+    /// Lists all persistent tasks owned by `resource` (F13).
+    fn list_persistent_tasks(&self, resource: &str) -> Result<Vec<JobInspectionView>, ScriptError> {
+        let Some(bridge) = self.persistent_task_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "persistent task scheduler bridge is not available on this host".to_owned(),
+            ));
+        };
+        bridge.list_jobs(resource)
+    }
+
+    /// Purges all persistent tasks owned by `resource` (used during transactional startup rollback).
+    fn purge_persistent_tasks_for_resource(&self, resource: &str) -> usize {
+        self.persistent_task_bridge()
+            .map_or(0, |b| b.purge_resource_jobs(resource))
     }
 
     /// Enqueues a `playerConnecting` deferral lifecycle action (`defer`/`update`/`done`).

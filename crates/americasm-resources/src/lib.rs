@@ -13,6 +13,7 @@ pub mod graph;
 pub mod index;
 pub mod locale;
 pub mod manifest;
+pub mod typed_events;
 
 use thiserror::Error;
 
@@ -44,6 +45,15 @@ pub use manifest::{
     ResourceCapability, ResourceManifest, ResourceMeta, ScriptsManifest, Semver, SemverComparator,
     SemverOp, SemverReq, StreamManifest, parse_import_spec, parse_resource_toml,
     resolve_confined_path, validate_relative_path, validate_resource_name,
+};
+pub use typed_events::{
+    DEFAULT_TYPED_EVENT_MAX_COLLECTION_LEN, DEFAULT_TYPED_EVENT_MAX_PAYLOAD_BYTES,
+    DEFAULT_TYPED_MAP_KEY_MAX_LEN, DEFAULT_TYPED_STRING_MAX_LEN, EventDirection, EventFieldSpec,
+    EventFieldType, FiniteF64, HARD_TYPED_EVENT_MAX_COLLECTION_LEN,
+    HARD_TYPED_EVENT_MAX_PAYLOAD_BYTES, MAX_TYPED_ENUM_VALUES, MAX_TYPED_EVENT_FIELDS,
+    MAX_TYPED_EVENT_NAME_LEN, MAX_TYPED_EVENTS_PER_RESOURCE, MAX_TYPED_FIELD_NAME_LEN,
+    MAX_TYPED_SCHEMA_DEPTH, RESERVED_TYPED_EVENT_PREFIXES, TypedEventSpec, TypedEventsManifest,
+    parse_type_expr, validate_field_name, validate_typed_event_name,
 };
 
 /// Errors produced while parsing, validating, indexing, or ordering resources.

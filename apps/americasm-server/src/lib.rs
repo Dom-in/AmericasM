@@ -29,6 +29,7 @@ pub mod security;
 pub mod server;
 pub mod server_rules;
 pub mod storage_pg;
+pub mod task_scheduler_store;
 pub mod temp_permissions;
 pub mod voice_router;
 pub mod webhook;
@@ -139,6 +140,11 @@ pub use storage_pg::{
     DEFAULT_POSTGRES_PORT, KeyValueStore, POSTGRES_MIGRATIONS_V7, POSTGRES_REQUIRED_TABLES,
     PostgresMigration, SqliteKeyValueStore, StorageBackendInfo, StorageBackendKind, StorageDsn,
     StorageDsnError, StorageError, render_postgres_schema_v7_ddl, resolve_storage_backend,
+};
+pub use task_scheduler_store::{
+    LoadedTaskSnapshot, MAX_PERSISTED_HISTORY_ROWS, PersistentTaskService,
+    SharedPersistentTaskService, TASK_STORE_QUEUE_CAPACITY, TaskExecutionResult,
+    TaskSchedulerStore, TaskStoreStats,
 };
 pub use voice_router::{
     DEFAULT_MAX_VOICE_BYTES_PER_SEC, DEFAULT_VOICE_BURST_BYTES, VoiceDropReason, VoiceRouter,

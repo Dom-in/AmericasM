@@ -7,9 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use americasm_proto::{EventTarget, NetEntityId, PlayerId};
+use americasm_resources::{EventDirection, TypedEventsManifest};
 use americasm_scripting::{
     CONVAR_GAMETYPE, CONVAR_MAPNAME, ConVarScope, DeferralAction, DeferralKind, EntityOrphanMode,
     KvpValue, RESERVED_SYSTEM_EVENT_PREFIX, ScriptError, ScriptHostApi, ScriptSide, ScriptValue,
+    current_utc_ms, encode_typed_event_envelope, parse_schedule_job_request,
+    validate_typed_event_args,
 };
 
 use crate::parser::{AssignOp, BinaryOp, Expr, Stmt, UnaryOp};
@@ -255,8 +258,10 @@ pub struct JsResourceVm {
     pub config: JsSandboxConfig,
     scopes: Vec<BTreeMap<String, VarBinding>>,
     pub net_events: BTreeMap<String, Vec<JsFunc>>,
+    pub typed_net_events: BTreeMap<String, Vec<JsFunc>>,
     pub local_events: BTreeMap<String, Vec<JsFunc>>,
     pub exports: BTreeMap<String, JsFunc>,
+    pub typed_events: TypedEventsManifest,
     steps_used: u64,
     turn_start: Instant,
     call_depth: usize,
@@ -276,8 +281,10 @@ impl JsResourceVm {
             config,
             scopes: vec![BTreeMap::new()],
             net_events: BTreeMap::new(),
+            typed_net_events: BTreeMap::new(),
             local_events: BTreeMap::new(),
             exports: BTreeMap::new(),
+            typed_events: TypedEventsManifest::default(),
             steps_used: 0,
             turn_start: Instant::now(),
             call_depth: 0,
@@ -1262,12 +1269,19 @@ impl JsResourceVm {
                 "print" => return self.builtin_print(args, host),
                 "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.as_str().into())),
                 "RegisterNetEvent" => return self.builtin_register_event(args, true),
+                "RegisterTypedNetEvent" => return self.builtin_register_typed_event(args),
                 "AddEventHandler" => return self.builtin_register_event(args, false),
                 "onResourceStart" => return self.builtin_lifecycle_hook("onResourceStart", args),
                 "onResourceStop" => return self.builtin_lifecycle_hook("onResourceStop", args),
                 "TriggerEvent" => return self.builtin_trigger_local_event(args, host),
                 "TriggerClientEvent" => return self.builtin_trigger_client_event(args, host),
                 "TriggerServerEvent" => return self.builtin_trigger_server_event(args, host),
+                "TriggerTypedClientEvent" => {
+                    return self.builtin_trigger_typed_client_event(args, host);
+                }
+                "TriggerTypedServerEvent" => {
+                    return self.builtin_trigger_typed_server_event(args, host);
+                }
                 "exports" => return self.builtin_register_export(args),
                 // ConVars API
                 "GetConvar" => return self.builtin_get_convar(args, host),
@@ -1301,6 +1315,14 @@ impl JsResourceVm {
                 "StartFindKvp" => return self.builtin_start_find_kvp(args, host),
                 "FindKvp" => return self.builtin_find_kvp(args, host),
                 "EndFindKvp" => return self.builtin_end_find_kvp(args, host),
+                // Restart-Safe Persistent Scheduled Tasks API (F13, server-only)
+                "SchedulePersistentTask" => {
+                    return self.builtin_schedule_persistent_task(args, host);
+                }
+                "AckPersistentTask" => return self.builtin_ack_persistent_task(args, host),
+                "CancelPersistentTask" => return self.builtin_cancel_persistent_task(args, host),
+                "GetPersistentTask" => return self.builtin_get_persistent_task(args, host),
+                "ListPersistentTasks" => return self.builtin_list_persistent_tasks(host),
                 _ => {
                     match self.get_var(name) {
                         Some(JsValue::Func(func)) => {
@@ -1367,6 +1389,7 @@ impl JsResourceVm {
             )));
         }
         let total: usize = self.net_events.values().map(Vec::len).sum::<usize>()
+            + self.typed_net_events.values().map(Vec::len).sum::<usize>()
             + self.local_events.values().map(Vec::len).sum::<usize>();
         if total >= MAX_JS_EVENT_HANDLERS {
             return Err(ScriptError::SandboxViolation(format!(
@@ -1383,6 +1406,39 @@ impl JsResourceVm {
         } else if is_net {
             self.net_events.entry(event_name.to_string()).or_default();
         }
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_register_typed_event(&mut self, args: Vec<JsValue>) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(event_name)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "RegisterTypedNetEvent requires event name string".to_owned(),
+            });
+        };
+        if is_reserved_system_event(event_name) {
+            return Err(ScriptError::SandboxViolation(format!(
+                "cannot register reserved system event '{event_name}'"
+            )));
+        }
+        let Some(JsValue::Func(func)) = args.get(1) else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "RegisterTypedNetEvent requires a handler function".to_owned(),
+            });
+        };
+        let total: usize = self.net_events.values().map(Vec::len).sum::<usize>()
+            + self.typed_net_events.values().map(Vec::len).sum::<usize>()
+            + self.local_events.values().map(Vec::len).sum::<usize>();
+        if total >= MAX_JS_EVENT_HANDLERS {
+            return Err(ScriptError::SandboxViolation(format!(
+                "exceeded max event handlers ({MAX_JS_EVENT_HANDLERS})"
+            )));
+        }
+        self.typed_net_events
+            .entry(event_name.to_string())
+            .or_default()
+            .push(func.clone());
         Ok(JsValue::Null)
     }
 
@@ -1485,6 +1541,279 @@ impl JsResourceVm {
         }
         host.trigger_server_event(&self.resource, name, sv_args)?;
         Ok(JsValue::Null)
+    }
+
+    fn builtin_trigger_typed_client_event(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(name)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "TriggerTypedClientEvent requires event name string".to_owned(),
+            });
+        };
+        if is_reserved_system_event(name) {
+            return Err(ScriptError::SandboxViolation(format!(
+                "cannot TriggerTypedClientEvent on reserved system prefix '{name}'"
+            )));
+        }
+        let target = match args.get(1) {
+            Some(JsValue::Int(n)) if *n < 0 => EventTarget::Broadcast,
+            Some(JsValue::Int(n)) if *n > 0 && *n <= u16::MAX as i64 => {
+                EventTarget::Player(PlayerId(*n as u16))
+            }
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message:
+                        "TriggerTypedClientEvent target must be -1 (broadcast) or player id > 0"
+                            .to_owned(),
+                });
+            }
+        };
+        let payload_fields = match args.get(2) {
+            None | Some(JsValue::Null) => BTreeMap::new(),
+            Some(val) => {
+                self.charge_copy(val)?;
+                match js_to_script_value(val)? {
+                    ScriptValue::Map(map) => map,
+                    _ => {
+                        return Err(ScriptError::InvalidPayload(format!(
+                            "TriggerTypedClientEvent('{name}') payload must be an object"
+                        )));
+                    }
+                }
+            }
+        };
+        let envelope = if let Some(spec) = self.typed_events.get(name) {
+            let candidate = encode_typed_event_envelope(spec.version, payload_fields);
+            let validated =
+                validate_typed_event_args(&self.resource, spec, EventDirection::S2C, &[candidate])
+                    .map_err(|e| e.to_script_error())?;
+            validated.to_wire_envelope()
+        } else if self.typed_events.strict {
+            return Err(ScriptError::InvalidPayload(format!(
+                "strict typed-events resource '{}' cannot emit undeclared s2c event '{name}'",
+                self.resource
+            )));
+        } else {
+            encode_typed_event_envelope(1, payload_fields)
+        };
+        host.trigger_client_event(&self.resource, name, target, vec![envelope])?;
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_trigger_typed_server_event(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(name)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "TriggerTypedServerEvent requires event name string".to_owned(),
+            });
+        };
+        if is_reserved_system_event(name) {
+            return Err(ScriptError::SandboxViolation(format!(
+                "cannot TriggerTypedServerEvent on reserved system prefix '{name}'"
+            )));
+        }
+        let payload_fields = match args.get(1) {
+            None | Some(JsValue::Null) => BTreeMap::new(),
+            Some(val) => {
+                self.charge_copy(val)?;
+                match js_to_script_value(val)? {
+                    ScriptValue::Map(map) => map,
+                    _ => {
+                        return Err(ScriptError::InvalidPayload(format!(
+                            "TriggerTypedServerEvent('{name}') payload must be an object"
+                        )));
+                    }
+                }
+            }
+        };
+        let envelope = if let Some(spec) = self.typed_events.get(name) {
+            let candidate = encode_typed_event_envelope(spec.version, payload_fields);
+            let validated =
+                validate_typed_event_args(&self.resource, spec, EventDirection::C2S, &[candidate])
+                    .map_err(|e| e.to_script_error())?;
+            validated.to_wire_envelope()
+        } else if self.typed_events.strict {
+            return Err(ScriptError::InvalidPayload(format!(
+                "strict typed-events resource '{}' cannot emit undeclared c2s event '{name}'",
+                self.resource
+            )));
+        } else {
+            encode_typed_event_envelope(1, payload_fields)
+        };
+        host.trigger_server_event(&self.resource, name, vec![envelope])?;
+        Ok(JsValue::Null)
+    }
+
+    fn require_server_side_task_api(&self, fn_name: &str) -> Result<(), ScriptError> {
+        if self.side != ScriptSide::Server {
+            return Err(ScriptError::PermissionDenied(format!(
+                "{fn_name} is only available in server-side scripts"
+            )));
+        }
+        Ok(())
+    }
+
+    fn builtin_schedule_persistent_task(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        self.require_server_side_task_api("SchedulePersistentTask")?;
+        let Some(JsValue::Str(job_name)) = args.first() else {
+            return Err(ScriptError::InvalidPayload(
+                "SchedulePersistentTask(jobName, scheduleSpec, handlerExport, payload?, options?) requires string jobName".to_owned(),
+            ));
+        };
+        let Some(schedule_val) = args.get(1) else {
+            return Err(ScriptError::InvalidPayload(
+                "SchedulePersistentTask requires scheduleSpec object".to_owned(),
+            ));
+        };
+        self.charge_copy(schedule_val)?;
+        let schedule_sv = js_to_script_value(schedule_val)?;
+
+        let Some(JsValue::Str(handler_export)) = args.get(2) else {
+            return Err(ScriptError::InvalidPayload(
+                "SchedulePersistentTask requires string handlerExport".to_owned(),
+            ));
+        };
+        let payload_sv = match args.get(3) {
+            None | Some(JsValue::Null) => ScriptValue::Null,
+            Some(v) => {
+                self.charge_copy(v)?;
+                js_to_script_value(v)?
+            }
+        };
+        let options_sv = match args.get(4) {
+            None | Some(JsValue::Null) => None,
+            Some(v) => {
+                self.charge_copy(v)?;
+                Some(js_to_script_value(v)?)
+            }
+        };
+        let now_utc_ms = host
+            .persistent_task_bridge()
+            .map_or_else(current_utc_ms, |b| b.now_utc_ms());
+        let req = parse_schedule_job_request(
+            &self.resource,
+            job_name,
+            &schedule_sv,
+            handler_export,
+            payload_sv,
+            options_sv.as_ref(),
+            now_utc_ms,
+        )?;
+        let job = host.schedule_persistent_task(&self.resource, req)?;
+        Ok(script_to_js_value(&job.inspection_view().to_script_value()))
+    }
+
+    fn builtin_ack_persistent_task(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        self.require_server_side_task_api("AckPersistentTask")?;
+        let dispatch_id = match args.first() {
+            Some(JsValue::Int(n)) if *n > 0 => *n as u64,
+            Some(JsValue::Float(f)) if f.is_finite() && *f >= 1.0 && f.fract() == 0.0 => {
+                *f as u64
+            }
+            Some(JsValue::Str(job_name)) => {
+                match host.get_persistent_task(&self.resource, job_name)? {
+                    Some(view) => match view.active_dispatch_id {
+                        Some(did) => did,
+                        None => return Ok(JsValue::Bool(false)),
+                    },
+                    None => return Ok(JsValue::Bool(false)),
+                }
+            }
+            _ => {
+                return Err(ScriptError::InvalidPayload(
+                    "AckPersistentTask(dispatchIdOrJobName, ok?, errorMsg?) requires positive dispatch_id or job_name".to_owned(),
+                ));
+            }
+        };
+        let ok = match args.get(1) {
+            None | Some(JsValue::Null) => true,
+            Some(JsValue::Bool(b)) => *b,
+            _ => {
+                return Err(ScriptError::InvalidPayload(
+                    "AckPersistentTask second argument 'ok' must be boolean".to_owned(),
+                ));
+            }
+        };
+        let error_msg = match args.get(2) {
+            None | Some(JsValue::Null) => None,
+            Some(JsValue::Str(s)) => Some(s.as_ref()),
+            _ => {
+                return Err(ScriptError::InvalidPayload(
+                    "AckPersistentTask third argument 'errorMsg' must be string".to_owned(),
+                ));
+            }
+        };
+        let acked = host.ack_persistent_task(&self.resource, dispatch_id, ok, error_msg)?;
+        Ok(JsValue::Bool(acked))
+    }
+
+    fn builtin_cancel_persistent_task(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        self.require_server_side_task_api("CancelPersistentTask")?;
+        let Some(JsValue::Str(job_name)) = args.first() else {
+            return Err(ScriptError::InvalidPayload(
+                "CancelPersistentTask(jobName, reason?) requires string jobName".to_owned(),
+            ));
+        };
+        let reason = match args.get(1) {
+            None | Some(JsValue::Null) => "cancelled by script",
+            Some(JsValue::Str(s)) => s.as_ref(),
+            _ => {
+                return Err(ScriptError::InvalidPayload(
+                    "CancelPersistentTask second argument 'reason' must be string".to_owned(),
+                ));
+            }
+        };
+        let cancelled = host.cancel_persistent_task(&self.resource, job_name, reason)?;
+        Ok(JsValue::Bool(cancelled))
+    }
+
+    fn builtin_get_persistent_task(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        self.require_server_side_task_api("GetPersistentTask")?;
+        let Some(JsValue::Str(job_name)) = args.first() else {
+            return Err(ScriptError::InvalidPayload(
+                "GetPersistentTask(jobName) requires string jobName".to_owned(),
+            ));
+        };
+        let view = host.get_persistent_task(&self.resource, job_name)?;
+        Ok(match view {
+            Some(v) => script_to_js_value(&v.to_script_value()),
+            None => JsValue::Null,
+        })
+    }
+
+    fn builtin_list_persistent_tasks(
+        &mut self,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        self.require_server_side_task_api("ListPersistentTasks")?;
+        let views = host.list_persistent_tasks(&self.resource)?;
+        let arr: Vec<ScriptValue> = views.iter().map(americasm_scripting::JobInspectionView::to_script_value).collect();
+        Ok(script_to_js_value(&ScriptValue::Array(arr)))
     }
 
     fn builtin_register_export(&mut self, args: Vec<JsValue>) -> Result<JsValue, ScriptError> {

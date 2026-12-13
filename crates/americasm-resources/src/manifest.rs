@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::ResourceError;
+use crate::typed_events::{
+    EventDirection, TypedEventDraft, TypedEventsManifest, parse_typed_event_array,
+};
 
 /// Default manifest API version when `[resource].api_version` is omitted (V1 backward-compatible).
 pub const DEFAULT_API_VERSION: u32 = 1;
@@ -468,6 +471,7 @@ pub struct ResourceManifest {
     pub nui: NuiManifest,
     pub stream: StreamManifest,
     pub exports: ExportsManifest,
+    pub events: TypedEventsManifest,
 }
 
 impl ResourceManifest {
@@ -536,6 +540,8 @@ impl ResourceManifest {
         for exp in self.exports.server.iter().chain(self.exports.client.iter()) {
             validate_export_name(&exp.name)?;
         }
+
+        self.events.validate()?;
 
         // Reject duplicate relative paths declared across conflicting file categories
         // (prevents e.g. a server-only script from being overwritten/leaked as a client script).
@@ -774,10 +780,12 @@ pub fn resolve_confined_path(
 }
 
 /// Pure-Rust zero-dependency parser for `resource.toml`
-/// (`[resource]`, `[capabilities]`, `[imports]`, `[scripts]`, `[nui]`, `[stream]`, `[exports]`).
+/// (`[resource]`, `[capabilities]`, `[imports]`, `[scripts]`, `[nui]`, `[stream]`, `[exports]`,
+/// `[events]`, `[[events]]`).
 pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError> {
     let mut manifest = ResourceManifest::default();
     let mut section = String::new();
+    let mut active_event: Option<TypedEventDraft> = None;
     let mut pending_key: Option<String> = None;
     let mut pending_val = String::new();
     let mut pending_scan = BracketScan::default();
@@ -785,10 +793,17 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
     let flush_kv = |sec: &str,
                     key: &str,
                     val: &str,
-                    manifest: &mut ResourceManifest|
+                    manifest: &mut ResourceManifest,
+                    active_event: &mut Option<TypedEventDraft>|
      -> Result<(), ResourceError> {
         let key_lc = key.trim().to_ascii_lowercase();
         let val = val.trim();
+        if sec == "events_item" {
+            if let Some(draft) = active_event.as_mut() {
+                draft.apply_kv(&key_lc, val)?;
+            }
+            return Ok(());
+        }
         match (sec, key_lc.as_str()) {
             ("resource", "api_version") => {
                 manifest.resource.api_version = parse_toml_u32(val)?;
@@ -853,6 +868,33 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("exports", "client") => {
                 manifest.exports.client = parse_toml_export_array(val)?;
             }
+            ("events", "strict") => {
+                manifest.events.strict = parse_toml_bool(val)?;
+            }
+            ("events", "c2s") => {
+                manifest
+                    .events
+                    .events
+                    .extend(parse_typed_event_array(val, Some(EventDirection::C2S))?);
+            }
+            ("events", "s2c") => {
+                manifest
+                    .events
+                    .events
+                    .extend(parse_typed_event_array(val, Some(EventDirection::S2C))?);
+            }
+            ("events", "bidirectional") => {
+                manifest.events.events.extend(parse_typed_event_array(
+                    val,
+                    Some(EventDirection::Bidirectional),
+                )?);
+            }
+            ("events", "declarations") => {
+                manifest
+                    .events
+                    .events
+                    .extend(parse_typed_event_array(val, None)?);
+            }
             _ => {}
         }
         Ok(())
@@ -873,12 +915,29 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
                 let k = key.clone();
                 let v = std::mem::take(&mut pending_val);
                 pending_key = None;
-                flush_kv(&section, &k, &v, &mut manifest)?;
+                flush_kv(&section, &k, &v, &mut manifest, &mut active_event)?;
+            }
+            continue;
+        }
+
+        if line.starts_with("[[") && line.ends_with("]]") {
+            if let Some(draft) = active_event.take() {
+                manifest.events.events.push(draft.finish()?);
+            }
+            let table_name = line[2..line.len() - 2].trim().to_ascii_lowercase();
+            if table_name == "events" {
+                section = "events_item".to_owned();
+                active_event = Some(TypedEventDraft::new());
+            } else {
+                section = table_name;
             }
             continue;
         }
 
         if line.starts_with('[') && line.ends_with(']') {
+            if let Some(draft) = active_event.take() {
+                manifest.events.events.push(draft.finish()?);
+            }
             section = line[1..line.len() - 1].trim().to_ascii_lowercase();
             continue;
         }
@@ -896,7 +955,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             pending_val = v.to_owned();
             pending_scan = scan;
         } else {
-            flush_kv(&section, k, v, &mut manifest)?;
+            flush_kv(&section, k, v, &mut manifest, &mut active_event)?;
         }
     }
 
@@ -904,6 +963,9 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
         return Err(ResourceError::InvalidManifest(format!(
             "unclosed array or inline table for key '{k}'"
         )));
+    }
+    if let Some(draft) = active_event.take() {
+        manifest.events.events.push(draft.finish()?);
     }
 
     if manifest.resource.version.is_empty() {
