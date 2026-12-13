@@ -190,6 +190,14 @@ impl RemotePlayer {
         server_time_ms: u64,
         server_tick: Option<u32>,
     ) {
+        // A compact snapshot uses the server tick as its sequence. Zero is
+        // a real publication after wrap, even though unticked samples use
+        // sequence zero to mean that no local sequence was supplied.
+        if let (Some(tick), Some(last)) = (server_tick, self.last_snapshot_tick)
+            && (tick.wrapping_sub(last) as i32) <= 0
+        {
+            return;
+        }
         if self.last_seq != 0
             && state.seq != 0
             && (state.seq.wrapping_sub(self.last_seq) as i32) <= 0

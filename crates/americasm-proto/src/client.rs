@@ -3268,6 +3268,66 @@ mod tests {
         assert_eq!(clips, [11, 12]);
     }
 
+    fn compact_peer_pose(id: u16, tick: u32, datagram: u32, x: f32) -> Packet {
+        let header = vehicle_update(datagram, vec![]).header;
+        let mut buf = vec![];
+        let offset = crate::codec::begin_compact_state_snapshot(
+            header,
+            tick,
+            tick.wrapping_mul(40),
+            &mut buf,
+        );
+        crate::codec::append_compact_player_state_wire(&make_state(id, 1, x), true, true, &mut buf)
+            .unwrap();
+        crate::codec::finish_compact_snapshot_packet(&mut buf, offset, 1);
+        crate::codec::decode_packet(&buf).unwrap()
+    }
+
+    #[test]
+    fn compact_pose_order_treats_zero_as_a_publication_tick() {
+        let now = Instant::now();
+        for (latest, stale) in [(0, u32::MAX - 2), (2, 0), (0, 0)] {
+            let mut c = connected_client_with_peers(&[2]);
+            let mut ev = Vec::new();
+            c.handle_packet(compact_peer_pose(2, latest, 4, 90.), now, 100, &mut ev);
+            c.handle_packet(compact_peer_pose(2, stale, 3, 11.), now, 150, &mut ev);
+            let peer = c.remote_player(PlayerId(2)).unwrap();
+            assert_eq!(
+                peer.latest_state().unwrap().pos[0],
+                90.,
+                "latest {latest} stale {stale}"
+            );
+            assert_eq!(peer.snapshot_count(), 1);
+            assert_eq!(peer.last_recv_ms, 100);
+            c.handle_packet(compact_peer_pose(2, latest + 1, 5, 95.), now, 190, &mut ev);
+            assert_eq!(
+                c.remote_player(PlayerId(2))
+                    .unwrap()
+                    .latest_state()
+                    .unwrap()
+                    .pos[0],
+                95.
+            );
+        }
+        let mut c = connected_client_with_peers(&[2]);
+        for (datagram, tick, x) in [(1, u32::MAX, 9.), (2, 0, 10.), (3, 1, 11.)] {
+            c.handle_packet(
+                compact_peer_pose(2, tick, datagram, x),
+                now,
+                u64::from(datagram) * 40,
+                &mut vec![],
+            );
+            assert_eq!(
+                c.remote_player(PlayerId(2))
+                    .unwrap()
+                    .latest_state()
+                    .unwrap()
+                    .pos[0],
+                x
+            );
+        }
+    }
+
     #[test]
     fn p0_10_late_snapshot_after_player_leave_does_not_resurrect_ghost() {
         let mut client = connected_client_with_peers(&[2, 3]);
