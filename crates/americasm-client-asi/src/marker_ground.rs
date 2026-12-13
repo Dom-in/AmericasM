@@ -218,6 +218,7 @@ fn key_of(pos: [f32; 3], rx: f32, ry: f32) -> [u32; 5] {
 /// Ground planes of the markers, probed once each (and again only while no hit was accepted).
 #[derive(Debug, Default)]
 pub struct GroundCache {
+    world_scope: u64,
     entries: HashMap<u32, Entry>,
     events: Vec<GroundEvent>,
 }
@@ -314,15 +315,29 @@ impl GroundCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Binds ground history to the active world/routing bucket (U09). Changing worlds immediately
+    /// drops stale ground planes and walking-feet history so reused handles never inherit another
+    /// world's terrain.
+    pub fn set_world_scope(&mut self, world_id: u64) {
+        if self.world_scope != world_id {
+            self.world_scope = world_id;
+            self.entries.clear();
+            self.events.clear();
+        }
+    }
 }
 
-thread_local! {
-    static CACHE: std::cell::RefCell<GroundCache> = std::cell::RefCell::new(GroundCache::default());
-}
+/// Process-wide, world-scoped cache: the game's script tick can migrate across OS threads, so a
+/// `thread_local!` cache would discard probed ground planes and walking-feet history (U09).
+static CACHE: std::sync::Mutex<Option<GroundCache>> = std::sync::Mutex::new(None);
 
-/// Runs `f` with the calling thread's cache (the game's script thread uses it).
+/// Runs `f` with the shared world-scoped ground cache.
 pub fn with_cache<R>(f: impl FnOnce(&mut GroundCache) -> R) -> R {
-    CACHE.with(|c| f(&mut c.borrow_mut()))
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(guard.get_or_insert_with(GroundCache::default))
 }
 
 #[cfg(test)]
@@ -616,5 +631,61 @@ mod tests {
             ground,
         );
         assert_eq!(kept, good);
+    }
+
+    #[test]
+    fn u09_ground_cache_persists_across_os_script_thread_changes() {
+        let t0 = Instant::now();
+        let pos = [1234.0, 5678.0, 10.0];
+        let handle = 0x7709_0001u32;
+        let probed_on_t1 = std::thread::spawn(move || {
+            with_cache(|cache| {
+                let mut budget = PROBES_PER_TICK;
+                cache.plane_for(handle, pos, 1.0, 1.0, pos, None, t0, &mut budget, |_, _| {
+                    Some(9.25)
+                })
+            })
+        })
+        .join()
+        .expect("thread 1")
+        .expect("plane 1");
+        assert!((probed_on_t1.z - 9.25).abs() < 1e-4);
+
+        // A different OS script thread must see the SAME cached ground without re-probing!
+        let (probed_on_t2, budget_after) = std::thread::spawn(move || {
+            with_cache(|cache| {
+                let mut budget = PROBES_PER_TICK;
+                let plane = cache.plane_for(handle, pos, 1.0, 1.0, pos, None, t0, &mut budget, |_, _| {
+                    panic!("must reuse world-scoped ground cache across OS thread change");
+                });
+                (plane, budget)
+            })
+        })
+        .join()
+        .expect("thread 2");
+        assert_eq!(probed_on_t2, Some(probed_on_t1));
+        assert_eq!(budget_after, PROBES_PER_TICK);
+    }
+
+    #[test]
+    fn u09_ground_cache_resets_on_world_scope_change() {
+        let t0 = Instant::now();
+        let mut cache = GroundCache::default();
+        let pos = [5.0, 5.0, 10.0];
+        cache.set_world_scope(1);
+        let mut b = PROBES_PER_TICK;
+        let p1 = cache
+            .plane_for(7, pos, 1.0, 1.0, pos, None, t0, &mut b, |_, _| Some(9.0))
+            .expect("world 1 plane");
+        assert!((p1.z - 9.0).abs() < 1e-4);
+        assert_eq!(cache.len(), 1);
+
+        // Switching world scope clears stale ground history so a reused handle re-probes cleanly.
+        cache.set_world_scope(2);
+        assert!(cache.is_empty(), "world switch must clear stale ground entries");
+        let p2 = cache
+            .plane_for(7, pos, 1.0, 1.0, pos, None, t0, &mut b, |_, _| Some(8.5))
+            .expect("world 2 plane");
+        assert!((p2.z - 8.5).abs() < 1e-4);
     }
 }

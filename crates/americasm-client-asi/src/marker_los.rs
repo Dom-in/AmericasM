@@ -23,12 +23,16 @@ struct MarkerLos {
     hidden: bool,
     visible: f32,
     checked_at: Option<Instant>,
+    /// Retained partial probe result: base was blocked when tick budget ran out before top probe.
+    base_blocked_at: Option<Instant>,
     updated_at: Instant,
 }
 
 /// Per-marker probe results and fade state.
 #[derive(Default)]
 pub struct LosCache {
+    world_scope: u64,
+    last_cam: Option<[f32; 3]>,
     markers: HashMap<u32, MarkerLos>,
     /// Probes run since the last [`LosCache::take_probe_count`].
     probes: u64,
@@ -41,9 +45,31 @@ impl LosCache {
         self.markers.retain(|&h, _| keep(h));
     }
 
+    /// Binds LOS history to the active world/routing bucket (U09), clearing stale hidden markers
+    /// on world switches.
+    pub fn set_world_scope(&mut self, world_id: u64) {
+        if self.world_scope != world_id {
+            self.world_scope = world_id;
+            self.last_cam = None;
+            self.markers.clear();
+        }
+    }
+
+    fn note_camera(&mut self, cam: [f32; 3]) {
+        if let Some(prev) = self.last_cam
+            && dist(prev, cam) >= CAMERA_CUT_DIST_M
+        {
+            for st in self.markers.values_mut() {
+                st.checked_at = None;
+                st.base_blocked_at = None;
+            }
+        }
+        self.last_cam = Some(cam);
+    }
+
     /// How visible marker `handle` is now (0 hidden .. 1 shown). `blocked(from, to)` is the
     /// engine's line probe (`None` when it cannot run). Markers beyond `max_dist` of the camera
-    /// are not probed.
+    /// are culled without spending probes.
     #[allow(clippy::too_many_arguments)]
     pub fn visibility(
         &mut self,
@@ -56,20 +82,42 @@ impl LosCache {
         budget: &mut u32,
         mut blocked: impl FnMut([f32; 3], [f32; 3]) -> Option<bool>,
     ) -> f32 {
+        self.note_camera(cam);
         let st = self.markers.entry(handle).or_insert(MarkerLos {
             hidden: false,
             visible: 1.0,
             checked_at: None,
+            base_blocked_at: None,
             updated_at: now,
         });
         let dist = dist(cam, base).min(dist(cam, top));
         let due = st
             .checked_at
             .is_none_or(|at| now.saturating_duration_since(at) >= RECHECK_AFTER);
-        if dist <= NEVER_HIDE_WITHIN_M || dist > max_dist {
+        if dist <= NEVER_HIDE_WITHIN_M {
             st.hidden = false;
+            st.base_blocked_at = None;
+            st.checked_at = Some(now);
+        } else if !dist.is_finite() || dist > max_dist {
+            st.hidden = true;
+            st.visible = 0.0;
+            st.base_blocked_at = None;
+            st.checked_at = Some(now);
+            st.updated_at = now;
+            return 0.0;
+        } else if *budget > 0
+            && st
+                .base_blocked_at
+                .is_some_and(|at| now.saturating_duration_since(at) < RECHECK_AFTER)
+        {
+            // Complete a retained partial probe from the previous tick by checking ONLY `top`!
+            *budget -= 1;
+            self.probes += 1;
+            st.base_blocked_at = None;
+            st.hidden = blocked(cam, top).unwrap_or(false);
             st.checked_at = Some(now);
         } else if due && *budget > 0 {
+            st.base_blocked_at = None;
             *budget -= 1;
             self.probes += 1;
             match blocked(cam, base) {
@@ -79,8 +127,10 @@ impl LosCache {
                     st.hidden = blocked(cam, top).unwrap_or(false);
                     st.checked_at = Some(now);
                 }
-                // Base hidden but no probe left for the top: check both next tick.
-                Some(true) => {}
+                // Base hidden but no probe left for the top: retain partial result for next tick!
+                Some(true) => {
+                    st.base_blocked_at = Some(now);
+                }
                 Some(false) | None => {
                     st.hidden = false;
                     st.checked_at = Some(now);
@@ -118,6 +168,70 @@ impl LosCache {
             self.last_log = Some(now);
         }
         due
+    }
+
+    /// Evaluates a batch of markers by culling against actual draw limits FIRST (e.g. ground
+    /// rings capped at [`RING_DRAW_DIST_CAP_M`]) and prioritizing the nearest markers to `cam` so
+    /// nearby interactions always win the finite per-tick probe budget (U09).
+    pub fn update_batch(
+        &mut self,
+        candidates: &mut [LosCandidate],
+        cam: [f32; 3],
+        now: Instant,
+        budget: &mut u32,
+        mut blocked: impl FnMut([f32; 3], [f32; 3]) -> Option<bool>,
+    ) {
+        self.note_camera(cam);
+        let mut order: Vec<(usize, f32, f32)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let d = dist(cam, c.base).min(dist(cam, c.top));
+                let cap = effective_los_max_dist(c.kind, c.draw_dist);
+                (idx, d, cap)
+            })
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (idx, d, cap) in order {
+            let c = &mut candidates[idx];
+            if !d.is_finite() || d > cap {
+                c.visible = 0.0;
+                continue;
+            }
+            c.visible = self.visibility(
+                c.handle,
+                c.base,
+                c.top,
+                cam,
+                cap,
+                now,
+                budget,
+                &mut blocked,
+            );
+        }
+    }
+}
+
+/// Effective draw distance limit for ground rings (matches `overlay_ui::RING_MAX_DIST_M`).
+pub const RING_DRAW_DIST_CAP_M: f32 = 45.0;
+/// Camera teleport/cut distance that invalidates cached LOS results immediately.
+pub const CAMERA_CUT_DIST_M: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LosCandidate {
+    pub handle: u32,
+    pub kind: u8,
+    pub base: [f32; 3],
+    pub top: [f32; 3],
+    pub draw_dist: f32,
+    pub visible: f32,
+}
+
+pub fn effective_los_max_dist(kind: u8, draw_dist: f32) -> f32 {
+    if kind == 1 {
+        draw_dist.clamp(1.0, 120.0)
+    } else {
+        draw_dist.clamp(1.0, RING_DRAW_DIST_CAP_M)
     }
 }
 
@@ -345,5 +459,131 @@ mod tests {
         }
         assert_eq!(runs, PROBES_PER_TICK);
         assert_eq!(c.take_probe_count(), u64::from(PROBES_PER_TICK));
+    }
+
+    #[test]
+    fn u09_partial_base_blocked_result_is_retained_across_ticks() {
+        let mut c = LosCache::default();
+        let t0 = Instant::now();
+        // Tick 1: only 1 probe left; base is blocked, so top cannot be probed yet.
+        let mut b1 = 1;
+        let mut probed = Vec::new();
+        c.visibility(1, BASE, TOP, CAM, 100.0, t0, &mut b1, |_, to| {
+            probed.push(to);
+            Some(true)
+        });
+        assert_eq!(b1, 0);
+        assert_eq!(probed, vec![BASE]);
+
+        // Tick 2 (+16ms): MUST retain partial base-blocked result and probe TOP ONLY with 1 probe!
+        let mut b2 = 1;
+        probed.clear();
+        c.visibility(
+            1,
+            BASE,
+            TOP,
+            CAM,
+            100.0,
+            t0 + Duration::from_millis(16),
+            &mut b2,
+            |_, to| {
+                probed.push(to);
+                Some(true)
+            },
+        );
+        assert_eq!(
+            probed,
+            vec![TOP],
+            "must retain partial base-blocked result instead of re-probing base"
+        );
+        assert_eq!(c.hidden_count(), 1);
+    }
+
+    #[test]
+    fn u09_camera_cut_invalidates_stale_cached_occlusion_immediately() {
+        let mut c = LosCache::default();
+        let t0 = Instant::now();
+        let mut b = PROBES_PER_TICK;
+        c.visibility(1, BASE, TOP, CAM, 100.0, t0, &mut b, |_, _| Some(true));
+        assert_eq!(c.hidden_count(), 1);
+
+        // Camera cuts 15m sideways 16ms later (well inside RECHECK_AFTER=150ms): must re-probe now!
+        let cut_cam = [0.0, 15.0, 2.0];
+        let mut b2 = PROBES_PER_TICK;
+        let mut ran = 0;
+        c.visibility(
+            1,
+            BASE,
+            TOP,
+            cut_cam,
+            100.0,
+            t0 + Duration::from_millis(16),
+            &mut b2,
+            |_, _| {
+                ran += 1;
+                Some(false)
+            },
+        );
+        assert!(ran >= 1, "camera cut must invalidate cached LOS immediately");
+        assert_eq!(c.hidden_count(), 0);
+    }
+
+    #[test]
+    fn u09_batch_culls_by_actual_draw_limit_and_prioritizes_nearby_markers() {
+        let mut c = LosCache::default();
+        let t0 = Instant::now();
+        let mut candidates = [
+            // Ground ring at 60m: draw_dist=100, but actual RING_DRAW_DIST_CAP_M=45m -> MUST NOT probe!
+            LosCandidate {
+                handle: 10,
+                kind: 0,
+                base: [60.0, 0.0, 0.3],
+                top: [60.0, 0.0, 1.3],
+                draw_dist: 100.0,
+                visible: 1.0,
+            },
+            // Ground ring at 40m (farther)
+            LosCandidate {
+                handle: 20,
+                kind: 0,
+                base: [40.0, 0.0, 0.3],
+                top: [40.0, 0.0, 1.3],
+                draw_dist: 100.0,
+                visible: 1.0,
+            },
+            // Nearby interaction ring at 10m (must be prioritized FIRST!)
+            LosCandidate {
+                handle: 30,
+                kind: 0,
+                base: [10.0, 0.0, 0.3],
+                top: [10.0, 0.0, 1.3],
+                draw_dist: 100.0,
+                visible: 1.0,
+            },
+        ];
+        let mut b = 1; // Only 1 probe available this tick!
+        let mut probed_xs = Vec::new();
+        c.update_batch(&mut candidates, CAM, t0, &mut b, |_, to| {
+            probed_xs.push(to[0]);
+            Some(false)
+        });
+        assert_eq!(
+            probed_xs,
+            vec![10.0],
+            "must cull 60m ring and spend limited budget on nearest 10m marker first"
+        );
+        assert_eq!(candidates[0].visible, 0.0, "culled ring beyond 45m should report 0 visibility");
+    }
+
+    #[test]
+    fn u09_world_scope_switch_clears_stale_hidden_marker_state() {
+        let mut c = LosCache::default();
+        let t0 = Instant::now();
+        let mut b = PROBES_PER_TICK;
+        c.set_world_scope(1);
+        c.visibility(1, BASE, TOP, CAM, 100.0, t0, &mut b, |_, _| Some(true));
+        assert_eq!(c.hidden_count(), 1);
+        c.set_world_scope(2);
+        assert_eq!(c.hidden_count(), 0, "world switch must clear stale hidden state");
     }
 }
