@@ -1582,4 +1582,142 @@ mod tests {
             "americasm-compat-framework Lua heap leaked across 350 unique join/drop cycles: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
         );
     }
+
+    #[test]
+    fn soak_character_creator_evicts_db_backed_grants_on_drop_and_reloads_from_sqlite() {
+        let res_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        assert!(res_root.is_dir(), "workspace resources/ missing");
+
+        let db_dir = std::env::temp_dir().join(format!(
+            "am_resmgr_char_creator_f1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&db_dir);
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("creator_f1.sqlite");
+        let (mut db, _snap) = crate::db::ServerDb::open(&db_path, None, None, None)
+            .expect("open temp ServerDb");
+
+        let mut mgr = ResourceManager::new(
+            &res_root,
+            LuaSandboxConfig {
+                hard_budget_us: 200_000,
+                ..LuaSandboxConfig::default()
+            },
+        );
+        mgr.set_db_bridge(Some(Arc::new(db.handle())));
+        let _ = mgr.refresh();
+        mgr.start("americasm-character-creator")
+            .expect("americasm-character-creator must start");
+        let _ = mgr.drain_flush();
+
+        let mut bags = StateBagStore::new();
+        let mut mem_at_50 = 0usize;
+
+        for cycle in 1..=400u16 {
+            let pid = PlayerId(cycle);
+            let cta = format!("cta:cc-{cycle:04}");
+            bags.apply_authoritative(
+                BagTarget::Player(pid),
+                "character:appearance",
+                BagValue::Str(format!(
+                    r#"{{"first":"Alex","last":"User{cycle}","model":"mp_m_freemode_01"}}"#
+                )),
+                true,
+            );
+            let players = BTreeMap::from([(pid, [0.0, 0.0, 30.0])]);
+            let buckets = BTreeMap::from([(pid, 0u32)]);
+            mgr.sync_player_identities(BTreeMap::from([(pid, cta)]));
+            mgr.sync_snapshot(players, buckets, &bags, Vec::new());
+
+            let done = mgr
+                .call_export(
+                    "americasm-character-creator",
+                    "CompleteCreator",
+                    vec![
+                        ScriptValue::Int(i64::from(cycle)),
+                        ScriptValue::Str("Alex".to_owned()),
+                        ScriptValue::Str(format!("User{cycle}")),
+                        ScriptValue::Str("mp_m_freemode_01".to_owned()),
+                    ],
+                )
+                .unwrap();
+            assert!(
+                format!("{done:?}").contains("ok\": Bool(true)")
+                    || format!("{done:?}").contains("(\"ok\", Bool(true))"),
+                "CompleteCreator failed at cycle {cycle}: {done:?}"
+            );
+            let _ = mgr.drain_flush();
+
+            // Mirrors end_client_session: client removed from roster before playerDropped.
+            bags.remove_player(pid);
+            mgr.sync_player_identities(BTreeMap::new());
+            mgr.sync_snapshot(BTreeMap::new(), BTreeMap::new(), &bags, Vec::new());
+            mgr.dispatch_player_dropped(pid, "quit");
+            let _ = mgr.drain_flush();
+
+            if cycle % 10 == 0 {
+                let _ = mgr.tick_fixed(25);
+                let _ = mgr.drain_flush();
+            }
+            if cycle == 50 {
+                for _ in 0..20 {
+                    let _ = mgr.tick_fixed(25);
+                    let _ = mgr.drain_flush();
+                }
+                mem_at_50 = mgr
+                    .metrics("americasm-character-creator")
+                    .expect("character-creator metrics")
+                    .memory_bytes;
+            }
+        }
+
+        for _ in 0..40 {
+            let _ = mgr.tick_fixed(25);
+            let _ = mgr.drain_flush();
+        }
+        let mem_at_400 = mgr
+            .metrics("americasm-character-creator")
+            .expect("character-creator metrics")
+            .memory_bytes;
+
+        // Reconnect cta:cc-0001 on a fresh PlayerId WITHOUT character:appearance bag;
+        // must still be RP-locked via SQLite loadLockedFromDb reload!
+        let pid_rejoin = PlayerId(500);
+        mgr.sync_player_identities(BTreeMap::from([(pid_rejoin, "cta:cc-0001".to_owned())]));
+        mgr.sync_snapshot(
+            BTreeMap::from([(pid_rejoin, [0.0, 0.0, 30.0])]),
+            BTreeMap::from([(pid_rejoin, 0u32)]),
+            &bags,
+            Vec::new(),
+        );
+        let locked = mgr
+            .call_export(
+                "americasm-character-creator",
+                "IsCharacterLocked",
+                vec![ScriptValue::Int(500)],
+            )
+            .unwrap();
+        assert_eq!(
+            locked,
+            ScriptValue::Bool(true),
+            "evicted DB-backed grant must reload as RP-locked on reconnect"
+        );
+        mgr.sync_player_identities(BTreeMap::new());
+        mgr.dispatch_player_dropped(pid_rejoin, "quit");
+        let _ = mgr.drain_flush();
+
+        drop(mgr);
+        let _ = db.shutdown();
+        let _ = std::fs::remove_dir_all(&db_dir);
+
+        let growth = mem_at_400.saturating_sub(mem_at_50);
+        assert!(
+            growth <= 40 * 1024,
+            "americasm-character-creator Lua heap leaked across 350 unique character creations: at_50={mem_at_50} B, at_400={mem_at_400} B (growth={growth} B)"
+        );
+    }
 }

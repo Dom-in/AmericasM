@@ -4,8 +4,19 @@
 
 local lockedCharacters = {}   -- [ownerCtaId] = { fullName, model, createdAt }
 local grantedIdentities = {}  -- [ownerCtaId] = true
+local persistedIdentities = {} -- [ownerCtaId] = true once persisted to/loaded from SQLite
+local activeCtaByPid = {}     -- [playerId] = ownerCtaId (for playerDropped eviction)
 local activeSessions = {}     -- [playerId] = true
 local dbReady = false
+
+local function hasActivePidForCta(ctaId)
+    for _, activeCta in pairs(activeCtaByPid) do
+        if activeCta == ctaId then
+            return true
+        end
+    end
+    return false
+end
 
 local function isFiniteNumber(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -32,6 +43,7 @@ local function resolvePlayerIdentity(rawPlayerId)
     if type(ctaId) ~= "string" or ctaId == "" then
         return nil, nil
     end
+    activeCtaByPid[pid] = ctaId
     return pid, ctaId
 end
 
@@ -65,6 +77,7 @@ local function loadLockedFromDb(ctaId)
             createdAt = tonumber(rows[1].granted_at) or os.time(),
         }
         grantedIdentities[ctaId] = true
+        persistedIdentities[ctaId] = true
         return true
     end
     return false
@@ -72,13 +85,18 @@ end
 
 local function persistCreatorGrant(ctaId, fullName, model, createdAt)
     if not dbReady or type(ctaId) ~= "string" or ctaId == "" then
-        return
+        return false
     end
-    pcall(
+    local ok = pcall(
         DbExecute,
         "INSERT OR IGNORE INTO res_americasm_character_creator_grants (owner_cta_id, full_name, model, granted_at) VALUES (?, ?, ?, ?)",
         { ctaId, fullName, model, createdAt }
     )
+    if ok == true then
+        persistedIdentities[ctaId] = true
+        return true
+    end
+    return false
 end
 
 local function isLocked(playerId)
@@ -310,7 +328,20 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
+        local ctaId = activeCtaByPid[pid]
+        if ctaId == nil and type(GetPlayerIdentifier) == "function" then
+            local resolved = GetPlayerIdentifier(pid)
+            if type(resolved) == "string" and resolved ~= "" then
+                ctaId = resolved
+            end
+        end
         activeSessions[pid] = nil
+        activeCtaByPid[pid] = nil
+        if dbReady and ctaId ~= nil and persistedIdentities[ctaId] and not hasActivePidForCta(ctaId) then
+            lockedCharacters[ctaId] = nil
+            grantedIdentities[ctaId] = nil
+            persistedIdentities[ctaId] = nil
+        end
     end
 end)
 
