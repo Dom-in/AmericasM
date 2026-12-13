@@ -600,7 +600,7 @@ fn webhook_worker_loop(rx: mpsc::Receiver<WebhookJob>) {
     }
 }
 
-fn send_pinned_https_via_curl(addr: SocketAddr, job: &WebhookJob) -> Result<u16, String> {
+fn pinned_https_command(addr: SocketAddr, job: &WebhookJob) -> std::process::Command {
     use std::process::{Command, Stdio};
     let ip = match addr.ip() {
         IpAddr::V6(v6) => format!("[{v6}]"),
@@ -667,7 +667,11 @@ fn send_pinned_https_via_curl(addr: SocketAddr, job: &WebhookJob) -> Result<u16,
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd
+    cmd
+}
+
+fn send_pinned_https_via_curl(addr: SocketAddr, job: &WebhookJob) -> Result<u16, String> {
+    let mut child = pinned_https_command(addr, job)
         .spawn()
         .map_err(|e| format!("HTTPS webhooks need curl on PATH ({e})"))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -761,6 +765,39 @@ fn send_pinned_http_request(addr: SocketAddr, job: &WebhookJob) -> Result<u16, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_webhook_passes_one_literal_url_to_curl() {
+        let host = "hooks.example.com";
+        let parsed = parse_and_validate_webhook_url(
+            "https://hooks.example.com/events/{a,b}/[1-3]?team=blue",
+            &[host.to_owned()],
+        )
+        .unwrap();
+        let job = WebhookJob {
+            resource: "test".to_owned(),
+            parsed,
+            method: "POST".to_owned(),
+            body: "{}".to_owned(),
+            headers: Vec::new(),
+        };
+        let cmd = pinned_https_command("192.0.2.1:443".parse().unwrap(), &job);
+        let args: Vec<_> = cmd.get_args().collect();
+        let (options, urls) = args.split_at(args.iter().position(|arg| *arg == "--").unwrap());
+        assert!(options.iter().any(|arg| *arg == "--globoff"));
+        assert!(
+            options
+                .windows(2)
+                .any(|p| p == ["--resolve", "hooks.example.com:443:192.0.2.1"])
+        );
+        assert_eq!(
+            urls,
+            [
+                "--",
+                "https://hooks.example.com:443/events/{a,b}/[1-3]?team=blue"
+            ]
+        );
+    }
 
     #[test]
     fn blocks_nat64_teredo_ipv4_translated_non_http_ports_and_hop_by_hop_headers() {
