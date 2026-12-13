@@ -14,12 +14,17 @@
 
 pub mod audit;
 pub mod auth;
+pub mod authz_features_routes;
 pub mod http;
+pub mod ops_features_routes;
+pub mod rules_routes;
+pub mod whitelist_routes;
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audit::{AuditBuffer, encode_audit_json, redact_secrets};
 pub use crate::auth::{AdminIdentity, AdminRole, read_token_file};
@@ -213,6 +218,8 @@ pub struct WebPanelServer {
     auth: AuthManager,
     audit: AuditBuffer,
     world: WorldControlState,
+    authz_features: authz_features_routes::AuthzFeaturesState,
+    clock_override: Option<u64>,
     pending: Vec<PendingConn>,
 }
 
@@ -255,7 +262,32 @@ impl WebPanelServer {
             auth,
             audit: AuditBuffer::new(),
             world: WorldControlState::default(),
+            authz_features: authz_features_routes::AuthzFeaturesState::new(),
+            clock_override: None,
             pending: Vec::with_capacity(MAX_PENDING_CONNS),
+        })
+    }
+
+    /// Overrides the UTC wall clock used by F18/F20 approval & temp-shift checks (deterministic test helper).
+    pub fn set_clock_override(&mut self, now_unix: Option<u64>) {
+        self.clock_override = now_unix;
+    }
+
+    /// Mutable access to F18/F20 authorization feature state (e.g. registering identity aliases).
+    pub fn authz_features_mut(&mut self) -> &mut authz_features_routes::AuthzFeaturesState {
+        &mut self.authz_features
+    }
+
+    /// Processes a single raw HTTP/1.1 request in-process without opening a client TCP socket.
+    pub fn dispatch_in_process(&mut self, raw: &[u8], ip: IpAddr, now: Instant) -> Vec<u8> {
+        self.dispatch_request(raw, ip, now)
+    }
+
+    fn now_unix_secs(&self) -> u64 {
+        self.clock_override.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
         })
     }
 
@@ -491,6 +523,33 @@ impl WebPanelServer {
                     &[],
                 );
             }
+            ("GET", "/whitelist_apps.js") => {
+                return build_http_response(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    whitelist_routes::WHITELIST_APPS_JS,
+                    &[],
+                );
+            }
+            ("GET", "/server_rules.js") => {
+                return build_http_response(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    rules_routes::SERVER_RULES_JS,
+                    &[],
+                );
+            }
+            ("GET", "/ops_features.js") => {
+                return build_http_response(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    ops_features_routes::OPS_FEATURES_JS,
+                    &[],
+                );
+            }
+            ("GET", "/authz_features.js") => {
+                return authz_features_routes::serve_authz_features_js();
+            }
             ("GET", "/style.css") => {
                 return build_http_response(200, "text/css; charset=utf-8", STYLE_CSS, &[]);
             }
@@ -548,17 +607,41 @@ impl WebPanelServer {
                 }
                 return build_json_response(401, r#"{"error":"unauthorized"}"#);
             };
+            let now_unix = self.now_unix_secs();
             let required = required_role_for_route(method, path);
-            if !identity.role.allows(required) {
+            // F20 live execution-time UTC recheck WITHOUT requiring logout or rotating the
+            // 12-hour `cta_session` cookie. Permanent-only governance routes (`/api/admins*`,
+            // `/api/approvals/policy`, `/api/temp-permissions/{grant,revoke,audit}`) ALWAYS
+            // require the caller's permanent role so temporary staff cannot self-escalate.
+            let effective_role = self.authz_features.effective_role_for(&identity, now_unix);
+            let is_perm_only = authz_features_routes::is_permanent_only_governance_route(method, path);
+            let allowed = if is_perm_only {
+                identity.role.allows(required)
+            } else {
+                let required_perm = route_permission_name(method, path);
+                effective_role.allows(required)
+                    || self.authz_features.is_route_allowed_at(
+                        &identity,
+                        required,
+                        required_perm,
+                        now_unix,
+                    )
+            };
+            if !allowed {
+                let reported_role = if is_perm_only {
+                    identity.role
+                } else {
+                    effective_role
+                };
                 self.audit.record_as(
                     &identity.username,
-                    identity.role.as_str(),
+                    reported_role.as_str(),
                     "rbac_denied",
                     path,
                     &format!(
                         "required={} current={}",
                         required.as_str(),
-                        identity.role.as_str()
+                        reported_role.as_str()
                     ),
                 );
                 return build_json_response(
@@ -566,16 +649,115 @@ impl WebPanelServer {
                     &format!(
                         r#"{{"error":"forbidden: insufficient role","required_role":"{}","current_role":"{}"}}"#,
                         required.as_str(),
-                        identity.role.as_str()
+                        reported_role.as_str()
                     ),
                 );
             }
+            let effective_identity = AdminIdentity {
+                username: identity.username.clone(),
+                role: effective_role,
+            };
             let before = self.audit.sequence();
-            let response = self.handle_authed_api(&identity, method, path, query, body_str);
+            // 1. F18 & F20 routes (wired with REAL action execution on `/api/approvals/execute`).
+            let authz_identity = if is_perm_only {
+                &identity
+            } else {
+                &effective_identity
+            };
+            let response = if let Some(resp) = {
+                let cfg = &self.config;
+                let auth = &mut self.auth;
+                let world = &mut self.world;
+                let audit = &mut self.audit;
+                let exec_actor = effective_identity.clone();
+                self.authz_features.handle_route_with_executor(
+                    authz_identity,
+                    bearer,
+                    session_cookie,
+                    audit,
+                    method,
+                    path,
+                    body_str,
+                    now_unix,
+                    |action, target, params| {
+                        execute_approved_panel_action(cfg, auth, world, &exec_actor, action, target, params)
+                    },
+                )
+            } {
+                resp
+            } else if let Some(gated_action) =
+                authz_features_routes::required_approval_action_for_route(method, path, body_str)
+                && self
+                    .authz_features
+                    .policy()
+                    .requires_approval(gated_action, "webpanel")
+            {
+                // F18 dual-control enforcement across EVERY privileged WebPanel entry point:
+                // when enabled for this action, direct unapproved execution is strictly refused!
+                self.audit.record_as(
+                    &effective_identity.username,
+                    effective_identity.role.as_str(),
+                    "approval_gate_blocked",
+                    path,
+                    &format!("action={gated_action} requires dual approval"),
+                );
+                build_json_response(
+                    409,
+                    &format!(
+                        r#"{{"error":"dual approval required: submit a proposal via /api/approvals/propose and execute via /api/approvals/execute after second-admin approval","requires_approval":true,"action":"{}"}}"#,
+                        escape_json_str(gated_action)
+                    ),
+                )
+            } else if let Some(resp) = whitelist_routes::handle_route(
+                &self.config.api_url,
+                &self.config.api_token,
+                &mut self.audit,
+                &effective_identity,
+                whitelist_routes::WhitelistRouteRequest {
+                    method,
+                    path,
+                    query,
+                    body: body_str,
+                },
+            ) {
+                resp
+            } else if let Some(resp) = rules_routes::handle_rules_api(
+                &self.config.api_url,
+                &self.config.api_token,
+                &mut self.audit,
+                &effective_identity,
+                &rules_routes::RulesApiRequest {
+                    method,
+                    path,
+                    query,
+                    body: body_str,
+                },
+            ) {
+                resp
+            } else if let Some(resp) = ops_features_routes::handle_ops_api(
+                &self.config,
+                &mut self.audit,
+                &effective_identity,
+                method,
+                path,
+                query,
+                body_str,
+            ) {
+                resp
+            } else {
+                self.handle_authed_api(
+                    &effective_identity,
+                    &identity,
+                    method,
+                    path,
+                    query,
+                    body_str,
+                )
+            };
             self.audit.finish_request(
                 before,
                 &identity.username,
-                identity.role.as_str(),
+                effective_role.as_str(),
                 &response,
             );
             return response;
@@ -720,6 +902,7 @@ impl WebPanelServer {
     fn handle_authed_api(
         &mut self,
         identity: &AdminIdentity,
+        permanent_identity: &AdminIdentity,
         method: &str,
         path: &str,
         query: Option<&str>,
@@ -730,10 +913,13 @@ impl WebPanelServer {
         match (method, path) {
             ("GET", "/api/session") => {
                 let ml = self.config.masterlist_url.as_deref().unwrap_or("");
+                let temp_elevated = identity.role > permanent_identity.role;
                 let json = format!(
-                    r#"{{"authenticated":true,"username":"{}","role":"{}","api_url":"{}","masterlist_url":"{}","security":{{"transport":"LMP2 ChaCha20-Poly1305 AEAD","identity":"Ed25519","csp":"default-src 'self'"}}}}"#,
+                    r#"{{"authenticated":true,"username":"{}","role":"{}","permanent_role":"{}","temporary_elevated":{},"api_url":"{}","masterlist_url":"{}","security":{{"transport":"LMP2 ChaCha20-Poly1305 AEAD","identity":"Ed25519","csp":"default-src 'self'"}}}}"#,
                     escape_json_str(actor),
                     role,
+                    permanent_identity.role.as_str(),
+                    temp_elevated,
                     escape_json_str(&self.config.api_url),
                     escape_json_str(ml),
                 );
@@ -1036,8 +1222,8 @@ impl WebPanelServer {
                 resp
             }
             ("GET", "/api/admins") => self.handle_list_admins(),
-            ("POST", "/api/admins") => self.handle_upsert_admin(identity, body),
-            ("POST", "/api/admins/delete") => self.handle_delete_admin(identity, body),
+            ("POST", "/api/admins") => self.handle_upsert_admin(permanent_identity, body),
+            ("POST", "/api/admins/delete") => self.handle_delete_admin(permanent_identity, body),
             ("GET", "/api/masterlist") => self.handle_masterlist_status(),
             _ => build_json_response(404, r#"{"error":"not found"}"#),
         }
@@ -1707,6 +1893,18 @@ fn validate_framing_headers(headers: &str) -> Result<(), &'static str> {
 
 /// Keep unclassified routes owner-only until explicitly reviewed.
 pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
+    if let Some(role) = authz_features_routes::required_role_for_authz_route(method, path) {
+        return role;
+    }
+    if let Some(role) = whitelist_routes::required_role_for_route(method, path) {
+        return role;
+    }
+    if let Some(role) = rules_routes::required_role_for_rules_route(method, path) {
+        return role;
+    }
+    if let Some(role) = ops_features_routes::required_role_for_ops_route(method, path) {
+        return role;
+    }
     match (method, path) {
         (
             "GET",
@@ -1803,4 +2001,250 @@ fn has_json_content_type(headers: &str) -> bool {
         }
     }
     found
+}
+
+/// Maps a WebPanel API route to an optional fine-grained F20 temporary permission name.
+fn route_permission_name(method: &str, path: &str) -> Option<&'static str> {
+    match (method, path) {
+        ("POST", "/api/kick") => Some("command.kick"),
+        ("POST", "/api/ban") => Some("command.ban"),
+        ("POST", "/api/unban") => Some("command.unban"),
+        ("POST", "/api/warn") => Some("command.warn"),
+        ("POST", "/api/announce") => Some("command.announce"),
+        ("POST", "/api/console") => Some("command.console"),
+        ("POST", "/api/resource/start") => Some("resource.start"),
+        ("POST", "/api/resource/stop") => Some("resource.stop"),
+        ("POST", "/api/resource/restart") => Some("resource.restart"),
+        ("GET", "/api/resmon") => Some("admin.resmon"),
+        ("GET", "/api/logs") => Some("admin.logs"),
+        ("GET", "/api/audit") => Some("admin.audit"),
+        ("POST", "/api/whitelist/applications/review") => Some("whitelist.review"),
+        ("POST", "/api/ops/resource-config/apply") => Some("resource.config"),
+        ("GET", "/api/ops/webhooks" | "/api/ops/webhooks/detail") => Some("admin.webhooks"),
+        _ => None,
+    }
+}
+
+/// Real single-use executor for approved F18 proposals invoked by `POST /api/approvals/execute`.
+///
+/// Dispatches the actual upstream `americasm-server` HTTP API mutation or real panel state update,
+/// failing closed (`Err`) on invalid parameters, non-2xx upstream status, or unsupported actions.
+fn execute_approved_panel_action(
+    config: &WebPanelConfig,
+    auth: &mut AuthManager,
+    world: &mut WorldControlState,
+    executor: &AdminIdentity,
+    action: &str,
+    target: &str,
+    params: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let call_upstream = |path: &str, payload: Option<&str>| -> Result<String, String> {
+        let (status, resp_body) = upstream_http_request(
+            &config.api_url,
+            DEFAULT_API_PORT,
+            "POST",
+            path,
+            Some(&config.api_token),
+            payload,
+        )
+        .map_err(|e| format!("upstream {path} failed: {e}"))?;
+        if (200..300).contains(&status) {
+            Ok(format!("upstream {path} HTTP {status}"))
+        } else {
+            Err(format!(
+                "upstream {path} returned HTTP {status}: {}",
+                resp_body.chars().take(160).collect::<String>()
+            ))
+        }
+    };
+
+    let parse_pid = || -> Result<u16, String> {
+        let raw = params
+            .get("player_id")
+            .map(String::as_str)
+            .unwrap_or_else(|| target.strip_prefix("player:").unwrap_or(target).trim_start_matches('#'));
+        raw.trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("missing valid numeric player_id for target '{target}'"))
+    };
+
+    match action {
+        "ban_permanent" => {
+            let pid = parse_pid()?;
+            let reason = params
+                .get("reason")
+                .map(String::as_str)
+                .unwrap_or("Approved permanent ban");
+            let payload = format!(
+                r#"{{"player_id":{pid},"reason":"{}","actor":"{}"}}"#,
+                escape_json_str(reason),
+                escape_json_str(&executor.username)
+            );
+            call_upstream("/v1/ban", Some(&payload))
+        }
+        "unban" => {
+            let unban_target = params
+                .get("target")
+                .map(String::as_str)
+                .unwrap_or(target)
+                .trim();
+            if unban_target.is_empty() {
+                return Err("missing unban target".to_owned());
+            }
+            let payload = format!(
+                r#"{{"target":"{}","actor":"{}"}}"#,
+                escape_json_str(unban_target),
+                escape_json_str(&executor.username)
+            );
+            call_upstream("/v1/unban", Some(&payload))
+        }
+        "mass_kick" | "kick" => {
+            let pid = parse_pid()?;
+            let reason = params
+                .get("reason")
+                .map(String::as_str)
+                .unwrap_or("Approved kick");
+            let payload = format!(
+                r#"{{"player_id":{pid},"reason":"{}","actor":"{}"}}"#,
+                escape_json_str(reason),
+                escape_json_str(&executor.username)
+            );
+            call_upstream("/v1/kick", Some(&payload))
+        }
+        "stop_resource" => {
+            let resource = params
+                .get("resource")
+                .map(String::as_str)
+                .unwrap_or(target)
+                .trim();
+            if !is_valid_resource_name(resource) {
+                return Err(format!("invalid resource name '{resource}'"));
+            }
+            let payload = format!(r#"{{"resource":"{}"}}"#, escape_json_str(resource));
+            call_upstream("/v1/resource/stop", Some(&payload))
+        }
+        "console_command" => {
+            let cmd = params
+                .get("command")
+                .or_else(|| params.get("cmd"))
+                .map(String::as_str)
+                .unwrap_or(target)
+                .trim();
+            if cmd.is_empty() || cmd.len() > 512 {
+                return Err("console command must be 1..=512 characters".to_owned());
+            }
+            let payload = format!(r#"{{"command":"{}"}}"#, escape_json_str(cmd));
+            call_upstream("/v1/console", Some(&payload))
+        }
+        "modify_whitelist" => {
+            let mut fields = Vec::new();
+            if let Some(wl) = params.get("whitelist_only")
+                && matches!(wl.as_str(), "true" | "false")
+            {
+                fields.push(format!(r#""whitelist_only":{wl}"#));
+            }
+            if let Some(add) = params.get("add").filter(|s| !s.trim().is_empty()) {
+                fields.push(format!(r#""add":"{}""#, escape_json_str(add.trim())));
+            }
+            if let Some(rem) = params.get("remove").filter(|s| !s.trim().is_empty()) {
+                fields.push(format!(r#""remove":"{}""#, escape_json_str(rem.trim())));
+            }
+            if fields.is_empty() {
+                return Err(
+                    "modify_whitelist proposal requires whitelist_only, add, or remove param"
+                        .to_owned(),
+                );
+            }
+            let payload = format!("{{{}}}", fields.join(","));
+            call_upstream("/v1/whitelist", Some(&payload))
+        }
+        "modify_server_policy" => {
+            if let Some(weather) = params.get("weather") {
+                let upper = weather.trim().to_ascii_uppercase();
+                if !is_valid_weather(&upper) {
+                    return Err(format!("invalid weather preset '{upper}'"));
+                }
+                world.weather = upper.clone();
+                let payload = format!(r#"{{"weather":"{}"}}"#, escape_json_str(&upper));
+                return call_upstream("/v1/world-policy", Some(&payload));
+            }
+            if let Some(route) = params.get("route") {
+                let allowed_routes = [
+                    "/v1/switches",
+                    "/v1/world-policy",
+                    "/v1/loading-screen",
+                    "/v1/supervisor",
+                    "/v1/rules/config",
+                    "/v1/rules/publish",
+                    "/v1/ops/resource-config/apply",
+                    "/v1/ops/resource-config/reset",
+                    "/v1/ops/resource-config/rollback",
+                ];
+                if !allowed_routes.contains(&route.as_str()) {
+                    return Err(format!("disallowed policy execution route '{route}'"));
+                }
+                let payload = params.get("payload").map(String::as_str).unwrap_or("{}");
+                return call_upstream(route, Some(payload));
+            }
+            Err("modify_server_policy proposal requires weather or route+payload params".to_owned())
+        }
+        "modify_admin_account" => {
+            let op = params
+                .get("op")
+                .map(String::as_str)
+                .unwrap_or("upsert")
+                .trim()
+                .to_ascii_lowercase();
+            let username = params
+                .get("username")
+                .map(String::as_str)
+                .unwrap_or(target)
+                .trim();
+            if username.is_empty() {
+                return Err("missing username for modify_admin_account".to_owned());
+            }
+            if op == "delete" {
+                if username.eq_ignore_ascii_case("owner") {
+                    return Err("cannot delete built-in owner account".to_owned());
+                }
+                let removed = auth
+                    .delete_account(&username.to_ascii_lowercase())
+                    .map_err(|_| "could not save panel accounts".to_owned())?;
+                if removed {
+                    Ok(format!("deleted admin account '{username}'"))
+                } else {
+                    Err(format!("admin account '{username}' not found"))
+                }
+            } else {
+                let role_str = params
+                    .get("role")
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing role param for modify_admin_account".to_owned())?;
+                let role = AdminRole::parse_role(role_str)
+                    .ok_or_else(|| format!("invalid role '{role_str}'"))?;
+                let token = params
+                    .get("token")
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing token param for modify_admin_account".to_owned())?;
+                let info = auth
+                    .upsert_account(username, role, token)
+                    .map_err(str::to_owned)?;
+                Ok(format!(
+                    "upserted admin account '{}' ({})",
+                    info.username,
+                    info.role.as_str()
+                ))
+            }
+        }
+        "trigger_backup" => call_upstream("/v1/backup", None),
+        "schedule_restart" => {
+            let payload = params.get("payload").map(String::as_str).unwrap_or("{}");
+            call_upstream("/v1/schedule", Some(payload))
+        }
+        other => Err(format!(
+            "unsupported approved action '{other}' — refusing stub execution"
+        )),
+    }
 }

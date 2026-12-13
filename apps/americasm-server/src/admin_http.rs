@@ -13,14 +13,40 @@
 //!   ([`MAX_UPLOAD_BYTES`]) and longer deadline are granted only after the Bearer token, Host
 //!   and Origin were verified from the headers, and only one upload may be in flight at a time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use americasm_browser::whitelist_client::{
+    parse_signed_notification_ack_json, parse_signed_status_query_json, parse_signed_submit_json,
+    parse_signed_withdraw_json,
+};
 use americasm_proto::{MAX_STRING_LEN, PlayerId, SpDisableSwitches};
+use americasm_resources::{ConfigAdminRole, ConfigValue};
 
+use crate::admin_approval::{
+    ActorContext, AdminInterface, ApprovalError, ApprovalManager, ApprovalPolicyConfig,
+    ApprovalProposalSpec, SensitiveAction, SharedApprovalManager,
+};
+use crate::resource_config_store::{
+    ConfigActor, ConfigStoreError, ResourceConfigStore, parse_config_patch_json,
+};
 use crate::security::TokenBucket;
+use crate::server_rules::{RulesPromptPayload, ServerRulesConfig, ServerRulesManager};
+use crate::temp_permissions::TempPermissionManager;
+use crate::webhook::{WebhookDispatcher, WebhookHandle};
+use crate::webhook_queue::{DeliveryStatus, WebhookQueueError};
+use crate::whitelist_apps::{
+    DeleteWhitelistAppTarget, ReviewerContext, ReviewerRole, WhitelistAppError, WhitelistAppStore,
+    dispatch_discord_webhook, encode_config_json_redacted, encode_error_json,
+    encode_form_spec_response, encode_list_page_json, encode_purge_report_json,
+    encode_review_outcome_json, encode_status_response, encode_submit_response,
+    parse_config_patch_json as parse_whitelist_app_config_patch_json, parse_delete_request_json,
+    parse_list_filter_query, parse_review_decision_json, parse_reviewer_context_json,
+};
 
 /// Default loopback bind address for the Admin REST API (disabled unless token configured).
 pub const DEFAULT_ADMIN_API_BIND: &str = "127.0.0.1:30123";
@@ -30,6 +56,11 @@ const MAX_ADMIN_REQ_BYTES: usize = 8192;
 
 /// Maximum JSON request body size accepted by Admin REST API (4 KiB).
 pub const MAX_ADMIN_BODY_BYTES: usize = 4096;
+
+/// Maximum JSON request body size accepted by structured feature routes (24 KiB:
+/// `/v1/rules/publish`, `/v1/whitelist/apply`, `/v1/whitelist/applications/config`,
+/// `/v1/ops/resource-config/apply`).
+pub const MAX_FEATURE_JSON_BODY_BYTES: usize = 24 * 1024;
 
 /// Maximum HTTP client response size accepted by [`admin_http_request`] (2 MiB).
 const MAX_ADMIN_CLIENT_RESP_BYTES: usize = 2 * 1024 * 1024;
@@ -357,6 +388,8 @@ struct PendingAdminConn {
     max_total: usize,
     /// `true` once the headers of an authenticated upload were admitted.
     upload: bool,
+    /// `true` when an extended-body (<= 24 KiB) feature JSON route was admitted.
+    extended_json: bool,
 }
 
 struct TrackedAdminBucket {
@@ -372,6 +405,86 @@ struct AdminAuthFailureWindow {
     locked_until: Option<Instant>,
 }
 
+type WhitelistCheckHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type WhitelistAdmitHook = Arc<dyn Fn(&str) + Send + Sync>;
+type RulesPromptRefreshHook = Arc<dyn Fn(PlayerId, RulesPromptPayload) + Send + Sync>;
+type ResourceConfigApplyHook =
+    Arc<dyn Fn(&str, &BTreeMap<String, ConfigValue>) -> Result<(), String> + Send + Sync>;
+
+/// Live feature runtime hosted by [`AdminHttpServer`], wiring F02, F08, F16, F18, F19, and F20
+/// end-to-end with clean server integration hooks (admission, live resource apply, prompt refresh).
+struct AdminFeatureHost {
+    server_name: String,
+    whitelist_apps: Arc<Mutex<WhitelistAppStore>>,
+    whitelist_sqlite_path: Option<PathBuf>,
+    is_whitelisted_hook: Option<WhitelistCheckHook>,
+    on_whitelist_admit_hook: Option<WhitelistAdmitHook>,
+    server_rules: Arc<Mutex<ServerRulesManager>>,
+    on_rules_prompt_refresh: Option<RulesPromptRefreshHook>,
+    resource_configs: Arc<Mutex<ResourceConfigStore>>,
+    on_resource_apply_hook: Option<ResourceConfigApplyHook>,
+    _default_webhook: Option<WebhookDispatcher>,
+    webhook_handle: WebhookHandle,
+    approvals: Arc<SharedApprovalManager>,
+    temp_permissions: Arc<Mutex<TempPermissionManager>>,
+    clock_override: Option<u64>,
+}
+
+impl AdminFeatureHost {
+    fn new_default() -> Self {
+        let default_webhook = WebhookDispatcher::new(Vec::new());
+        let webhook_handle = default_webhook.handle();
+        let resource_configs =
+            ResourceConfigStore::open_in_memory().expect("in-memory resource config store");
+        Self {
+            server_name: "AmericasM Server".to_owned(),
+            whitelist_apps: Arc::new(Mutex::new(WhitelistAppStore::new(
+                "cta:00000000000000000000000000000000",
+                "AmericasM Server",
+            ))),
+            whitelist_sqlite_path: None,
+            is_whitelisted_hook: None,
+            on_whitelist_admit_hook: None,
+            server_rules: Arc::new(Mutex::new(ServerRulesManager::new(
+                "AmericasM Server",
+                ServerRulesConfig::default(),
+            ))),
+            on_rules_prompt_refresh: None,
+            resource_configs: Arc::new(Mutex::new(resource_configs)),
+            on_resource_apply_hook: None,
+            _default_webhook: Some(default_webhook),
+            webhook_handle,
+            approvals: Arc::new(SharedApprovalManager::new(ApprovalManager::new(
+                ApprovalPolicyConfig::default(),
+            ))),
+            temp_permissions: Arc::new(Mutex::new(TempPermissionManager::new())),
+            clock_override: None,
+        }
+    }
+
+    fn now_unix(&self) -> u64 {
+        self.clock_override.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        })
+    }
+
+    fn persist_whitelist_if_configured(&self, store: &WhitelistAppStore) -> Result<(), String> {
+        let Some(path) = self.whitelist_sqlite_path.as_deref() else {
+            return Ok(());
+        };
+        let mut conn = rusqlite::Connection::open(path)
+            .map_err(|e| format!("open whitelist sqlite failed: {e}"))?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        WhitelistAppStore::init_sqlite_schema(&conn)
+            .map_err(|e| format!("init whitelist sqlite schema failed: {e}"))?;
+        store
+            .save_to_sqlite(&mut conn)
+            .map_err(|e| format!("save whitelist sqlite failed: {e}"))
+    }
+}
+
 /// Strictly non-blocking bearer-token-authenticated Admin REST API & optional built-in Web Panel server.
 pub struct AdminHttpServer {
     listener: TcpListener,
@@ -381,6 +494,7 @@ pub struct AdminHttpServer {
     ip_buckets: HashMap<IpAddr, TrackedAdminBucket>,
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
+    features: AdminFeatureHost,
 }
 
 impl AdminHttpServer {
@@ -414,7 +528,127 @@ impl AdminHttpServer {
             ip_buckets: HashMap::new(),
             auth_failures: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_ADMIN_CONNS),
+            features: AdminFeatureHost::new_default(),
         })
+    }
+
+    /// Configures the persistent F02 [`WhitelistAppStore`] and optional SQLite WAL path.
+    pub fn configure_whitelist_store(
+        &mut self,
+        store: Arc<Mutex<WhitelistAppStore>>,
+        sqlite_path: Option<PathBuf>,
+        server_name: impl Into<String>,
+    ) {
+        self.features.whitelist_apps = store;
+        self.features.whitelist_sqlite_path = sqlite_path;
+        self.features.server_name = server_name.into();
+    }
+
+    /// Registers server-join whitelist check and auto-admit hooks for F02 (`server.rs` integration).
+    pub fn set_whitelist_hooks(
+        &mut self,
+        is_whitelisted: WhitelistCheckHook,
+        on_admit: WhitelistAdmitHook,
+    ) {
+        self.features.is_whitelisted_hook = Some(is_whitelisted);
+        self.features.on_whitelist_admit_hook = Some(on_admit);
+    }
+
+    /// Returns a shared handle to the live F02 [`WhitelistAppStore`].
+    pub fn whitelist_store(&self) -> Arc<Mutex<WhitelistAppStore>> {
+        Arc::clone(&self.features.whitelist_apps)
+    }
+
+    /// Configures the F08 [`ServerRulesManager`] and optional live prompt-refresh callback.
+    pub fn configure_server_rules(
+        &mut self,
+        rules: Arc<Mutex<ServerRulesManager>>,
+        on_prompt_refresh: Option<RulesPromptRefreshHook>,
+    ) {
+        self.features.server_rules = rules;
+        self.features.on_rules_prompt_refresh = on_prompt_refresh;
+    }
+
+    /// Returns a shared handle to the live F08 [`ServerRulesManager`].
+    pub fn server_rules(&self) -> Arc<Mutex<ServerRulesManager>> {
+        Arc::clone(&self.features.server_rules)
+    }
+
+    /// Configures the F16 [`ResourceConfigStore`] and live runtime apply callback.
+    pub fn configure_resource_configs(
+        &mut self,
+        store: Arc<Mutex<ResourceConfigStore>>,
+        on_live_apply: Option<ResourceConfigApplyHook>,
+    ) {
+        self.features.resource_configs = store;
+        self.features.on_resource_apply_hook = on_live_apply;
+    }
+
+    /// Returns a shared handle to the live F16 [`ResourceConfigStore`].
+    pub fn resource_configs(&self) -> Arc<Mutex<ResourceConfigStore>> {
+        Arc::clone(&self.features.resource_configs)
+    }
+
+    /// Attaches the server's durable F19 [`WebhookHandle`] for `/v1/ops/webhooks*` and F02 alerts.
+    pub fn attach_webhook_handle(&mut self, handle: WebhookHandle) {
+        self.features.webhook_handle = handle;
+        self.features._default_webhook = None;
+    }
+
+    /// Returns a clone of the attached durable F19 [`WebhookHandle`].
+    pub fn webhook_handle(&self) -> WebhookHandle {
+        self.features.webhook_handle.clone()
+    }
+
+    /// Attaches a shared F18 [`SharedApprovalManager`] for dual-control enforcement.
+    pub fn configure_approvals(&mut self, approvals: Arc<SharedApprovalManager>) {
+        self.features.approvals = approvals;
+    }
+
+    /// Returns a shared handle to the F18 [`SharedApprovalManager`].
+    pub fn approvals(&self) -> Arc<SharedApprovalManager> {
+        Arc::clone(&self.features.approvals)
+    }
+
+    /// Attaches a shared F20 [`TempPermissionManager`] for per-request UTC shift checks.
+    pub fn configure_temp_permissions(&mut self, temp_perms: Arc<Mutex<TempPermissionManager>>) {
+        self.features.temp_permissions = temp_perms;
+    }
+
+    /// Returns a shared handle to the F20 [`TempPermissionManager`].
+    pub fn temp_permissions(&self) -> Arc<Mutex<TempPermissionManager>> {
+        Arc::clone(&self.features.temp_permissions)
+    }
+
+    /// Overrides the UTC wall clock used by feature stores (deterministic test helper).
+    pub fn set_clock_override(&mut self, now_unix: Option<u64>) {
+        self.features.clock_override = now_unix;
+    }
+
+    /// Processes a single raw HTTP/1.1 request in-process without opening client sockets.
+    pub fn dispatch_in_process<F>(
+        &mut self,
+        raw: &[u8],
+        ip: IpAddr,
+        now: Instant,
+        handler: &mut F,
+    ) -> Vec<u8>
+    where
+        F: FnMut(AdminApiRequest) -> (u16, String),
+    {
+        let extended_json = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .and_then(|hdr_end| std::str::from_utf8(&raw[..hdr_end]).ok())
+            .and_then(|hdrs| hdrs.lines().next())
+            .is_some_and(|first_line| {
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                is_extended_feature_json_route(method, path)
+                    && raw.len() <= MAX_FEATURE_JSON_BODY_BYTES + 4096
+            });
+        self.process_request(raw, ip, now, false, extended_json, handler)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -451,6 +685,7 @@ impl AdminHttpServer {
                         deadline: now + CONN_DEADLINE,
                         max_total: MAX_ADMIN_REQ_BYTES,
                         upload: false,
+                        extended_json: false,
                     });
                 }
                 Err(e)
@@ -560,7 +795,8 @@ impl AdminHttpServer {
                 } else {
                     let raw = std::mem::take(&mut self.pending[idx].req_buf);
                     let upload = self.pending[idx].upload;
-                    self.process_request(&raw, ip, now, upload, &mut handler)
+                    let extended_json = self.pending[idx].extended_json;
+                    self.process_request(&raw, ip, now, upload, extended_json, &mut handler)
                 };
                 self.pending[idx].resp_buf = resp;
                 self.pending[idx].resp_written = 0;
@@ -623,7 +859,8 @@ impl AdminHttpServer {
         let mut first = headers.lines().next().unwrap_or("").split_whitespace();
         let method = first.next().unwrap_or("");
         let path = first.next().unwrap_or("").split('?').next().unwrap_or("");
-        if method != "POST" || path != UPLOAD_ROUTE {
+        let is_ext_json = is_extended_feature_json_route(method, path);
+        if method != "POST" || (path != UPLOAD_ROUTE && !is_ext_json) {
             return Err(TOO_LARGE);
         }
         if has_duplicate_security_header(&headers) {
@@ -634,6 +871,30 @@ impl AdminHttpServer {
         }
         if !is_allowed_admin_origin(extract_header(&headers, "origin"), self.local_addr) {
             return Err((403, r#"{"error":"forbidden origin"}"#));
+        }
+        if is_ext_json {
+            if !is_player_signed_whitelist_route(method, path) {
+                if self.is_auth_locked_out(ip, now) {
+                    return Err((429, r#"{"error":"auth throttled"}"#));
+                }
+                let token = extract_bearer_token(&headers).unwrap_or("");
+                if !verify_token_hash_ct(&self.token_hash, token) {
+                    if !token.is_empty() {
+                        let _ = self.record_auth_failure(ip, now);
+                    }
+                    return Err((401, r#"{"error":"unauthorized"}"#));
+                }
+            }
+            if content_length > MAX_FEATURE_JSON_BODY_BYTES {
+                return Err(TOO_LARGE);
+            }
+            let conn = &mut self.pending[idx];
+            let total = hdr_end + 4 + content_length;
+            conn.max_total = total;
+            conn.extended_json = true;
+            conn.req_buf
+                .reserve(total.saturating_sub(conn.req_buf.len()));
+            return Ok(());
         }
         if self.is_auth_locked_out(ip, now) {
             return Err((429, r#"{"error":"auth throttled"}"#));
@@ -766,6 +1027,7 @@ impl AdminHttpServer {
         ip: IpAddr,
         now: Instant,
         upload_admitted: bool,
+        extended_json: bool,
         handler: &mut F,
     ) -> Vec<u8>
     where
@@ -787,10 +1049,15 @@ impl AdminHttpServer {
             return build_json_response(403, r#"{"error":"forbidden host"}"#);
         }
         let body_bytes = &raw[hdr_end + 4..];
-        if body_bytes.len() > MAX_ADMIN_BODY_BYTES && !upload_admitted {
+        let body_cap = if extended_json {
+            MAX_FEATURE_JSON_BODY_BYTES
+        } else {
+            MAX_ADMIN_BODY_BYTES
+        };
+        if body_bytes.len() > body_cap && !upload_admitted {
             return build_json_response(413, r#"{"error":"payload too large"}"#);
         }
-        let body_str = if body_bytes.len() > MAX_ADMIN_BODY_BYTES {
+        let body_str = if body_bytes.len() > body_cap {
             ""
         } else {
             std::str::from_utf8(body_bytes).unwrap_or("")
@@ -818,6 +1085,13 @@ impl AdminHttpServer {
         // Lightweight unauthenticated liveness probe (zero secrets leaked) for Docker / Pterodactyl.
         if method == "GET" && path == "/health" {
             return build_json_response(200, r#"{"ok":true}"#);
+        }
+
+        // F02 Player-signed whitelist application endpoints (Ed25519 signature + server_id +
+        // clock skew + anti-replay nonce; no admin Bearer token required).
+        if is_player_signed_whitelist_route(method, path) {
+            let (status, resp_body) = self.handle_player_whitelist_route(method, path, body_str);
+            return build_json_response(status, &resp_body);
         }
 
         // Public static UI assets when serving the built-in localhost Web Admin Panel / /setup wizard.
@@ -871,6 +1145,18 @@ impl AdminHttpServer {
                 let _ = self.record_auth_failure(ip, now);
             }
             return build_json_response(401, r#"{"error":"unauthorized"}"#);
+        }
+
+        // F20 per-request live UTC shift verification when delegated operator headers are present.
+        if let Some(err_resp) = self.check_temp_shift_headers(header_str) {
+            return err_resp;
+        }
+
+        // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks).
+        if let Some((status, resp_body)) =
+            self.try_handle_feature_admin_route(method, path, query, body_str, header_str)
+        {
+            return build_json_response(status, &resp_body);
         }
 
         let req = match (method, path) {
@@ -1150,13 +1436,907 @@ impl AdminHttpServer {
         };
 
         let is_metrics = matches!(req, AdminApiRequest::Metrics);
-        let (status, body) = handler(req);
+        let restarted_resource = match &req {
+            AdminApiRequest::RestartResource { resource } => Some(resource.clone()),
+            _ => None,
+        };
+        let (status, body) = self.execute_with_approval_gate(header_str, body_str, req, handler);
+        if status == 200
+            && let Some(resource) = restarted_resource
+            && let Ok(mut cfg_store) = self.features.resource_configs.lock()
+        {
+            let _ = cfg_store.mark_resource_restarted(&resource);
+        }
         if is_metrics {
             build_static_response(status, "text/plain; version=0.0.4; charset=utf-8", &body)
         } else {
             build_json_response(status, &body)
         }
     }
+
+    fn check_temp_shift_headers(&self, header_str: &str) -> Option<Vec<u8>> {
+        let actor = extract_header(header_str, "x-americasm-actor")?;
+        let req_role_str = extract_header(header_str, "x-americasm-required-role")?;
+        let perm_role_str = extract_header(header_str, "x-americasm-permanent-role")?;
+        let required_level = parse_role_level(req_role_str)?;
+        let permanent_level = parse_role_level(perm_role_str)?;
+        if permanent_level >= required_level {
+            return None;
+        }
+        let now_unix = self.features.now_unix();
+        let allowed = self
+            .features
+            .temp_permissions
+            .lock()
+            .map(|mgr| mgr.check_role_at(actor, permanent_level, required_level, now_unix))
+            .unwrap_or(false);
+        if allowed {
+            None
+        } else {
+            Some(build_json_response(
+                403,
+                r#"{"error":"forbidden: temporary staff shift is inactive, expired, or revoked"}"#,
+            ))
+        }
+    }
+
+    fn handle_player_whitelist_route(
+        &self,
+        method: &str,
+        path: &str,
+        body_str: &str,
+    ) -> (u16, String) {
+        let now_unix = self.features.now_unix();
+        match (method, path) {
+            ("GET", "/v1/whitelist/form") => {
+                let store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (200, encode_form_spec_response(&store))
+            }
+            ("POST", "/v1/whitelist/apply") => {
+                let req = match parse_signed_submit_json(body_str) {
+                    Ok(r) => r,
+                    Err(e) => return (400, encode_error_json(&e)),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let candidate_id = req.verify(store.server_id(), now_unix).ok();
+                let already_whitelisted = candidate_id.as_ref().is_some_and(|cid| {
+                    let cid = cid.as_str();
+                    self.features
+                        .is_whitelisted_hook
+                        .as_ref()
+                        .is_some_and(|f| f(cid))
+                        || store.is_identity_admitted(cid)
+                });
+                match store.submit_signed(&req, already_whitelisted, now_unix) {
+                    Ok(outcome) => {
+                        if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                            return (500, encode_error_json(&err));
+                        }
+                        if let (Some(url), Some(ev)) = (
+                            store.config().discord_webhook_url.as_deref(),
+                            outcome.discord_event.as_ref(),
+                        ) {
+                            let _ = dispatch_discord_webhook(&self.features.webhook_handle, url, ev);
+                        }
+                        (201, encode_submit_response(&outcome.record))
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+            ("POST", "/v1/whitelist/withdraw") => {
+                let req = match parse_signed_withdraw_json(body_str) {
+                    Ok(r) => r,
+                    Err(e) => return (400, encode_error_json(&e)),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match store.withdraw_signed(&req, now_unix) {
+                    Ok(rec) => {
+                        if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                            return (500, encode_error_json(&err));
+                        }
+                        (200, encode_submit_response(&rec))
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+            ("POST", "/v1/whitelist/status") => {
+                let req = match parse_signed_status_query_json(body_str) {
+                    Ok(r) => r,
+                    Err(e) => return (400, encode_error_json(&e)),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let candidate_id = req.verify(store.server_id(), now_unix).ok();
+                let is_wl = candidate_id.as_ref().is_some_and(|cid| {
+                    let cid = cid.as_str();
+                    self.features
+                        .is_whitelisted_hook
+                        .as_ref()
+                        .is_some_and(|f| f(cid))
+                        || store.is_identity_admitted(cid)
+                });
+                match store.query_status_signed(&req, is_wl, now_unix) {
+                    Ok(status) => (200, encode_status_response(&status)),
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+            ("POST", "/v1/whitelist/notifications/ack") => {
+                let req = match parse_signed_notification_ack_json(body_str) {
+                    Ok(r) => r,
+                    Err(e) => return (400, encode_error_json(&e)),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match store.ack_notifications_signed(&req, now_unix) {
+                    Ok(acked) => {
+                        if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                            return (500, encode_error_json(&err));
+                        }
+                        (200, format!(r#"{{"ok":true,"acknowledged":{acked}}}"#))
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                }
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        }
+    }
+
+    fn try_handle_feature_admin_route(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        body_str: &str,
+        header_str: &str,
+    ) -> Option<(u16, String)> {
+        let now_unix = self.features.now_unix();
+        match (method, path) {
+            // ---- F02 Whitelist Applications (Admin routes) ----
+            ("GET", "/v1/whitelist/applications") => {
+                let filter = parse_list_filter_query(query);
+                let ctx = ReviewerContext::new("admin_http", ReviewerRole::Superadmin);
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Some(match store.list_applications(&ctx, &filter, now_unix) {
+                    Ok(page) => (200, encode_list_page_json(&page)),
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                })
+            }
+            ("GET", "/v1/whitelist/applications/config") => {
+                let store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Some((
+                    200,
+                    encode_config_json_redacted(
+                        store.server_id(),
+                        &self.features.server_name,
+                        store.config(),
+                    ),
+                ))
+            }
+            ("POST", "/v1/whitelist/applications/config") => {
+                let ctx = match parse_reviewer_context_json(body_str) {
+                    Ok(c) => c,
+                    Err(e) => return Some((400, encode_error_json(&e))),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let res = parse_whitelist_app_config_patch_json(body_str, store.config())
+                    .map_err(WhitelistAppError::InvalidConfig)
+                    .and_then(|next| store.update_config(&ctx, next));
+                Some(match res {
+                    Ok(()) => {
+                        if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                            return Some((500, encode_error_json(&err)));
+                        }
+                        (
+                            200,
+                            encode_config_json_redacted(
+                                store.server_id(),
+                                &self.features.server_name,
+                                store.config(),
+                            ),
+                        )
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/whitelist/applications/review") => {
+                let ctx = match parse_reviewer_context_json(body_str) {
+                    Ok(c) => c,
+                    Err(e) => return Some((400, encode_error_json(&e))),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let res = parse_review_decision_json(body_str)
+                    .map_err(WhitelistAppError::ValidationFailed)
+                    .and_then(|req| store.review_application(&ctx, req, now_unix));
+                Some(match res {
+                    Ok(outcome) => {
+                        if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                            return Some((500, encode_error_json(&err)));
+                        }
+                        if let Some(ref cid) = outcome.should_add_to_whitelist
+                            && let Some(ref admit) = self.features.on_whitelist_admit_hook
+                        {
+                            admit(cid);
+                        }
+                        if let (Some(url), Some(ev)) = (
+                            store.config().discord_webhook_url.as_deref(),
+                            outcome.discord_event.as_ref(),
+                        ) {
+                            let _ =
+                                dispatch_discord_webhook(&self.features.webhook_handle, url, ev);
+                        }
+                        (200, encode_review_outcome_json(&outcome))
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/whitelist/applications/delete") => {
+                let ctx = match parse_reviewer_context_json(body_str) {
+                    Ok(c) => c,
+                    Err(e) => return Some((400, encode_error_json(&e))),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let res = match parse_delete_request_json(body_str) {
+                    Ok(DeleteWhitelistAppTarget::ApplicationId(aid)) => store
+                        .delete_application(&ctx, &aid)
+                        .map(|removed| format!(r#"{{"ok":true,"removed":{removed}}}"#)),
+                    Ok(DeleteWhitelistAppTarget::IdentityId(cid)) => store
+                        .delete_identity_data(&ctx, &cid)
+                        .map(|deleted| format!(r#"{{"ok":true,"deleted":{deleted}}}"#)),
+                    Err(e) => Err(WhitelistAppError::ValidationFailed(e)),
+                };
+                Some(match res {
+                    Ok(json) => {
+                        if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                            return Some((500, encode_error_json(&err)));
+                        }
+                        (200, json)
+                    }
+                    Err(e) => (e.http_status(), encode_error_json(&e.to_string())),
+                })
+            }
+            ("POST", "/v1/whitelist/applications/purge") => {
+                let ctx = match parse_reviewer_context_json(body_str) {
+                    Ok(c) => c,
+                    Err(e) => return Some((400, encode_error_json(&e))),
+                };
+                let mut store = self
+                    .features
+                    .whitelist_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !ctx.role.allows(store.config().min_config_role) {
+                    return Some((
+                        403,
+                        encode_error_json(
+                            "permission denied: insufficient role for retention purge",
+                        ),
+                    ));
+                }
+                let report = store.purge_retention(now_unix);
+                if let Err(err) = self.features.persist_whitelist_if_configured(&store) {
+                    return Some((500, encode_error_json(&err)));
+                }
+                Some((200, encode_purge_report_json(report)))
+            }
+
+            // ---- F08 Interactive Versioned Server Rules ----
+            ("GET" | "POST", p) if p == "/v1/rules" || p.starts_with("/v1/rules/") => {
+                let actor = extract_header(header_str, "x-americasm-actor")
+                    .or_else(|| parse_json_str(body_str, "actor").as_deref().map(|_| ""))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| parse_json_str(body_str, "actor"))
+                    .unwrap_or_else(|| "admin_http".to_owned());
+                let mut rules = self
+                    .features
+                    .server_rules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (status, resp, effects) = rules.handle_admin_json_request_with_effects(
+                    method, p, query, body_str, &actor, now_unix,
+                );
+                if let Some(pub_res) = effects
+                    && let Some(ref refresh_cb) = self.features.on_rules_prompt_refresh
+                {
+                    for (pid, refreshed_prompt) in pub_res.invalidated_pending_players {
+                        refresh_cb(pid, refreshed_prompt);
+                    }
+                }
+                Some((status, resp))
+            }
+
+            // ---- F16 Visual Resource Configuration ----
+            ("GET", "/v1/ops/resource-config") => {
+                let store = self
+                    .features
+                    .resource_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Some(match query.and_then(|q| parse_query_str(q, "resource")) {
+                    Some(resource) => match store.get_redacted_config_json(&resource) {
+                        Ok(json) => (200, json),
+                        Err(err) => (config_err_status(&err), err.to_json()),
+                    },
+                    None => (200, store.list_resources_json()),
+                })
+            }
+            ("GET", "/v1/ops/resource-config/history") => {
+                let Some(resource) = query.and_then(|q| parse_query_str(q, "resource")) else {
+                    return Some((400, r#"{"error":"missing resource parameter"}"#.to_owned()));
+                };
+                let limit = query
+                    .and_then(|q| parse_query_usize(q, "limit"))
+                    .unwrap_or(50)
+                    .clamp(1, 200);
+                let store = self
+                    .features
+                    .resource_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Some(match store.history_json(&resource, limit) {
+                    Ok(json) => (200, json),
+                    Err(err) => (config_err_status(&err), err.to_json()),
+                })
+            }
+            ("POST", "/v1/ops/resource-config/apply") => {
+                let Some(resource) = parse_json_str(body_str, "resource") else {
+                    return Some((400, r#"{"error":"missing resource name"}"#.to_owned()));
+                };
+                let Some(values_json) = extract_top_level_json_object(body_str, "values") else {
+                    return Some((400, r#"{"error":"missing values JSON object"}"#.to_owned()));
+                };
+                let actor = parse_config_actor(body_str, header_str);
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Updated via Admin HTTP".to_owned());
+                let mut store = self
+                    .features
+                    .resource_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let schema = match store.schema(&resource) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let err = ConfigStoreError::UnknownResource(resource);
+                        return Some((config_err_status(&err), err.to_json()));
+                    }
+                };
+                let patch = match parse_config_patch_json(&schema, &values_json) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        let err = ConfigStoreError::ValidationFailed(errs);
+                        return Some((config_err_status(&err), err.to_json()));
+                    }
+                };
+                let hook = self.features.on_resource_apply_hook.clone();
+                let res = store.apply_patch_with_hook(
+                    &resource,
+                    &actor,
+                    &patch,
+                    &reason,
+                    |res_name, vals| match &hook {
+                        Some(cb) => cb(res_name, vals),
+                        None => Ok(()),
+                    },
+                );
+                Some(match res {
+                    Ok(outcome) => (200, outcome.to_json()),
+                    Err(err) => (config_err_status(&err), err.to_json()),
+                })
+            }
+            ("POST", "/v1/ops/resource-config/reset") => {
+                let Some(resource) = parse_json_str(body_str, "resource") else {
+                    return Some((400, r#"{"error":"missing resource name"}"#.to_owned()));
+                };
+                let actor = parse_config_actor(body_str, header_str);
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| "Reset to defaults".to_owned());
+                let mut store = self
+                    .features
+                    .resource_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let hook = self.features.on_resource_apply_hook.clone();
+                let res = store.reset_to_defaults_with_hook(
+                    &resource,
+                    &actor,
+                    None,
+                    &reason,
+                    |res_name, vals| match &hook {
+                        Some(cb) => cb(res_name, vals),
+                        None => Ok(()),
+                    },
+                );
+                Some(match res {
+                    Ok(outcome) => (200, outcome.to_json()),
+                    Err(err) => (config_err_status(&err), err.to_json()),
+                })
+            }
+            ("POST", "/v1/ops/resource-config/rollback") => {
+                let Some(resource) = parse_json_str(body_str, "resource") else {
+                    return Some((400, r#"{"error":"missing resource name"}"#.to_owned()));
+                };
+                let Some(revision) = parse_json_u64(body_str, "revision") else {
+                    return Some((400, r#"{"error":"missing valid revision"}"#.to_owned()));
+                };
+                let actor = parse_config_actor(body_str, header_str);
+                let reason = parse_json_str(body_str, "reason")
+                    .unwrap_or_else(|| format!("Rollback to revision {revision}"));
+                let mut store = self
+                    .features
+                    .resource_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let hook = self.features.on_resource_apply_hook.clone();
+                let res = store.rollback_to_revision_with_hook(
+                    &resource,
+                    &actor,
+                    revision,
+                    &reason,
+                    |res_name, vals| match &hook {
+                        Some(cb) => cb(res_name, vals),
+                        None => Ok(()),
+                    },
+                );
+                Some(match res {
+                    Ok(outcome) => (200, outcome.to_json()),
+                    Err(err) => (config_err_status(&err), err.to_json()),
+                })
+            }
+
+            // ---- F19 Reliable Webhook Delivery Admin Routes ----
+            ("GET", "/v1/ops/webhooks") => {
+                let status = match query.and_then(|q| parse_query_str(q, "status")) {
+                    Some(raw) => match DeliveryStatus::parse(&raw) {
+                        Some(s) => Some(s),
+                        None => {
+                            return Some((
+                                400,
+                                r#"{"error":"invalid webhook status filter"}"#.to_owned(),
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                let limit = query
+                    .and_then(|q| parse_query_usize(q, "limit"))
+                    .unwrap_or(50)
+                    .clamp(1, 200);
+                Some(match self.features.webhook_handle.list_deliveries_json(status, limit) {
+                    Ok(json) => (200, json),
+                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
+                })
+            }
+            ("GET", "/v1/ops/webhooks/detail") => {
+                let Some(id) = query.and_then(|q| parse_query_str(q, "id")) else {
+                    return Some((400, r#"{"error":"missing id parameter"}"#.to_owned()));
+                };
+                Some(match self.features.webhook_handle.delivery_detail_json(&id) {
+                    Ok(json) => (200, json),
+                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
+                })
+            }
+            ("POST", "/v1/ops/webhooks/retry") => {
+                let Some(id) = parse_json_str(body_str, "delivery_id") else {
+                    return Some((400, r#"{"error":"missing delivery_id"}"#.to_owned()));
+                };
+                let extend_ttl = parse_json_u64(body_str, "extend_ttl_secs");
+                Some(match self.features.webhook_handle.manual_retry(&id, extend_ttl) {
+                    Ok(view) => (200, format!(r#"{{"ok":true,"delivery":{}}}"#, view.to_json())),
+                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
+                })
+            }
+            ("POST", "/v1/ops/webhooks/cancel") => {
+                let Some(id) = parse_json_str(body_str, "delivery_id") else {
+                    return Some((400, r#"{"error":"missing delivery_id"}"#.to_owned()));
+                };
+                Some(match self.features.webhook_handle.cancel_delivery(&id) {
+                    Ok(view) => (200, format!(r#"{{"ok":true,"delivery":{}}}"#, view.to_json())),
+                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn execute_with_approval_gate<F>(
+        &self,
+        header_str: &str,
+        body_str: &str,
+        req: AdminApiRequest,
+        handler: &mut F,
+    ) -> (u16, String)
+    where
+        F: FnMut(AdminApiRequest) -> (u16, String),
+    {
+        let Some((action, target, params)) = sensitive_action_for_request(&req) else {
+            return handler(req);
+        };
+        let requires = self
+            .features
+            .approvals
+            .lock()
+            .policy()
+            .requires_approval(&action, AdminInterface::AdminHttp);
+        if !requires {
+            return handler(req);
+        }
+
+        let proposal_id = extract_header(header_str, "x-americasm-proposal-id")
+            .map(str::to_owned)
+            .or_else(|| parse_json_str(body_str, "proposal_id"));
+        let Some(proposal_id) = proposal_id.filter(|s| !s.trim().is_empty()) else {
+            return (
+                409,
+                format!(
+                    r#"{{"error":"dual approval required","requires_approval":true,"action":"{}"}}"#,
+                    json_escape_min(action.as_str())
+                ),
+            );
+        };
+        let actor_name = extract_header(header_str, "x-americasm-actor")
+            .map(str::to_owned)
+            .or_else(|| parse_json_str(body_str, "actor"))
+            .unwrap_or_else(|| "admin_http".to_owned());
+        let actor_role = extract_header(header_str, "x-americasm-actor-role")
+            .and_then(parse_role_level)
+            .unwrap_or(4);
+        let reason = parse_json_str(body_str, "reason")
+            .unwrap_or_else(|| format!("Admin HTTP {}", action.as_str()));
+        let spec = match ApprovalProposalSpec::new(action, target, params, reason) {
+            Ok(s) => s,
+            Err(e) => return (400, encode_error_json(&e.to_string())),
+        };
+        let sess = extract_header(header_str, "x-americasm-session").map(str::to_owned);
+        let actor = match ActorContext::new(
+            &actor_name,
+            actor_role,
+            AdminInterface::AdminHttp,
+            sess,
+            None,
+        ) {
+            Ok(a) => a,
+            Err(e) => return (400, encode_error_json(&e.to_string())),
+        };
+        let now_unix = self.features.now_unix();
+        let mut response_slot: Option<(u16, String)> = None;
+        let exec_res =
+            self.features
+                .approvals
+                .execute_approved(&proposal_id, &actor, &spec, now_unix, || {
+                    let (st, resp) = handler(req);
+                    let ok = (200..300).contains(&st);
+                    response_slot = Some((st, resp.clone()));
+                    if ok {
+                        Ok(format!("HTTP {st}"))
+                    } else {
+                        Err(format!("HTTP {st}: {resp}"))
+                    }
+                });
+        match exec_res {
+            Ok(_) => response_slot.unwrap_or((200, r#"{"ok":true}"#.to_owned())),
+            Err(ApprovalError::ExecutionFailed(_)) => {
+                response_slot.unwrap_or((500, r#"{"error":"approved action execution failed"}"#.to_owned()))
+            }
+            Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
+        }
+    }
+}
+
+fn is_player_signed_whitelist_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/v1/whitelist/form")
+            | (
+                "POST",
+                "/v1/whitelist/apply"
+                    | "/v1/whitelist/withdraw"
+                    | "/v1/whitelist/status"
+                    | "/v1/whitelist/notifications/ack"
+            )
+    )
+}
+
+fn is_extended_feature_json_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            "POST",
+            "/v1/rules/publish"
+                | "/v1/whitelist/apply"
+                | "/v1/whitelist/applications/config"
+                | "/v1/ops/resource-config/apply"
+        )
+    )
+}
+
+fn parse_role_level(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "viewer" | "1" => Some(1),
+        "moderator" | "mod" | "2" => Some(2),
+        "admin" | "3" => Some(3),
+        "superadmin" | "owner" | "4" => Some(4),
+        _ => None,
+    }
+}
+
+fn parse_config_actor(body_str: &str, header_str: &str) -> ConfigActor {
+    let username = parse_json_str(body_str, "actor")
+        .or_else(|| extract_header(header_str, "x-americasm-actor").map(str::to_owned))
+        .unwrap_or_else(|| "admin_http".to_owned());
+    let role = parse_json_str(body_str, "actor_role")
+        .or_else(|| extract_header(header_str, "x-americasm-actor-role").map(str::to_owned))
+        .and_then(|s| ConfigAdminRole::parse(&s))
+        .unwrap_or(ConfigAdminRole::Superadmin);
+    ConfigActor::new(username, role)
+}
+
+fn config_err_status(err: &ConfigStoreError) -> u16 {
+    match err {
+        ConfigStoreError::UnknownResource(_) | ConfigStoreError::RevisionNotFound { .. } => 404,
+        ConfigStoreError::PermissionDenied { .. } => 403,
+        ConfigStoreError::ValidationFailed(_) => 400,
+        ConfigStoreError::ApplyFailedRolledBack(_) => 422,
+        ConfigStoreError::Storage(_) => 500,
+    }
+}
+
+fn webhook_err_status(err: &WebhookQueueError) -> u16 {
+    match err {
+        WebhookQueueError::NotFound(_) => 404,
+        WebhookQueueError::InvalidState(_) | WebhookQueueError::QueueFull { .. } => 409,
+        WebhookQueueError::InvalidRequest(_) | WebhookQueueError::PolicyRejected(_) => 400,
+        WebhookQueueError::Storage(_) => 500,
+    }
+}
+
+fn approval_err_status(err: &ApprovalError) -> u16 {
+    match err {
+        ApprovalError::NotFound => 404,
+        ApprovalError::Forbidden
+        | ApprovalError::SelfApprovalForbidden
+        | ApprovalError::InsufficientRole { .. }
+        | ApprovalError::DistinctInterfaceRequired => 403,
+        ApprovalError::Expired => 410,
+        ApprovalError::InvalidSpec(_) | ApprovalError::InvalidActor => 400,
+        _ => 409,
+    }
+}
+
+fn sensitive_action_for_request(
+    req: &AdminApiRequest,
+) -> Option<(SensitiveAction, String, BTreeMap<String, String>)> {
+    let mut params = BTreeMap::new();
+    match req {
+        AdminApiRequest::Ban {
+            player_id,
+            minutes: None,
+            ..
+        } => {
+            params.insert("player_id".to_owned(), player_id.raw().to_string());
+            Some((
+                SensitiveAction::PermanentBan,
+                format!("player:{}", player_id.raw()),
+                params,
+            ))
+        }
+        AdminApiRequest::Unban { target, .. } => {
+            params.insert("target".to_owned(), target.clone());
+            Some((SensitiveAction::Unban, target.clone(), params))
+        }
+        AdminApiRequest::StopResource { resource } => {
+            params.insert("resource".to_owned(), resource.clone());
+            Some((SensitiveAction::StopResource, resource.clone(), params))
+        }
+        AdminApiRequest::UploadResource { pack } => {
+            params.insert("resource".to_owned(), pack.name.clone());
+            Some((SensitiveAction::UploadResource, pack.name.clone(), params))
+        }
+        AdminApiRequest::Console { command } => {
+            params.insert("command".to_owned(), command.clone());
+            Some((SensitiveAction::ConsoleCommand, "server".to_owned(), params))
+        }
+        AdminApiRequest::SetWhitelist { patch } => {
+            if let Some(wl) = patch.whitelist_only {
+                params.insert("whitelist_only".to_owned(), wl.to_string());
+            }
+            if let Some(ref add) = patch.add {
+                params.insert("add".to_owned(), add.clone());
+            }
+            if let Some(ref rem) = patch.remove {
+                params.insert("remove".to_owned(), rem.clone());
+            }
+            Some((SensitiveAction::ModifyWhitelist, "whitelist".to_owned(), params))
+        }
+        AdminApiRequest::SetSwitches { .. }
+        | AdminApiRequest::SetWorldPolicy { .. }
+        | AdminApiRequest::SetLoadingScreen { .. }
+        | AdminApiRequest::SaveSetup { .. } => {
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
+        AdminApiRequest::Backup => {
+            Some((SensitiveAction::TriggerBackup, "sqlite".to_owned(), params))
+        }
+        AdminApiRequest::Maintenance {
+            supervisor: false,
+            body: Some(_),
+        } => Some((SensitiveAction::ScheduleRestart, "server".to_owned(), params)),
+        _ => None,
+    }
+}
+
+/// Extracts a top-level JSON object field value (`"values":{...}`) using a depth-1 scanner
+/// that properly tracks string quotes, escapes, and nested braces/arrays.
+fn extract_top_level_json_object(body: &str, field_name: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'}' {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if depth == 1 && bytes[i] == b'"' {
+            let key_start = i + 1;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            let key = &body[key_start..i.min(bytes.len())];
+            if i < bytes.len() {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i).copied() != Some(b':') {
+                return None;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if key == field_name && bytes.get(i).copied() == Some(b'{') {
+                let start = i;
+                let mut obj_depth = 0usize;
+                let mut in_str = false;
+                let mut esc2 = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if esc2 {
+                            esc2 = false;
+                        } else if b == b'\\' {
+                            esc2 = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' => obj_depth += 1,
+                            b'}' => {
+                                obj_depth = obj_depth.saturating_sub(1);
+                                if obj_depth == 0 {
+                                    return Some(body[start..=i].to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+            // Skip value at depth 1
+            let mut in_str = false;
+            let mut esc2 = false;
+            let mut nest = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if esc2 {
+                        esc2 = false;
+                    } else if b == b'\\' {
+                        esc2 = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => nest += 1,
+                        b'}' | b']' => {
+                            if nest == 0 {
+                                break;
+                            }
+                            nest -= 1;
+                        }
+                        b',' if nest == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_json_u64(body: &str, key: &str) -> Option<u64> {
+    let val = find_json_field_value(body, key)?;
+    let end = val
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if end == 0 {
+        return None;
+    }
+    val[..end].parse::<u64>().ok()
 }
 
 /// Minimal JSON string escaping for error messages built in this module.
@@ -2629,6 +3809,7 @@ mod tests {
                 req.as_bytes(),
                 "127.0.0.1".parse().unwrap(),
                 std::time::Instant::now(),
+                false,
                 false,
                 &mut |request| {
                     actions.push(request);
