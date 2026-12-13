@@ -44,6 +44,13 @@ pub enum Id {
     Favorite,
     Website,
     Discord,
+    WhitelistToggleForm,
+    WhitelistRefresh,
+    WhitelistDisplayName,
+    WhitelistTextField(usize),
+    WhitelistOptionField(usize),
+    WhitelistSubmit,
+    WhitelistWithdraw,
     DirectInput,
     Connect,
     SeriesToggle,
@@ -64,7 +71,13 @@ pub enum Id {
 
 impl Id {
     pub fn is_input(&self) -> bool {
-        matches!(self, Self::Search | Self::DirectInput)
+        matches!(
+            self,
+            Self::Search
+                | Self::DirectInput
+                | Self::WhitelistDisplayName
+                | Self::WhitelistTextField(_)
+        )
     }
 }
 

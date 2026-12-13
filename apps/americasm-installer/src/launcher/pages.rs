@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use americasm_browser::{ApplicationStatus, FormFieldType};
 use americasm_installer::hub::HubServerEntry;
 use americasm_installer::hub::alerts::{
     AlertBannerViewModel, AvailabilityAlertKind, JoinConfirmationViewModel,
@@ -18,7 +19,10 @@ use super::ui::{
     self, BG_CANVAS, BG_INSET, BG_SIDEBAR, BG_SURFACE, BG_SURFACE_HI, BORDER, Btn, BtnKind, DANGER,
     GREEN, GREEN_LIGHT, Icon, Id, OK, STAR, TEXT, TEXT_2, TEXT_3, WARN, ease_out, icon, left, ts,
 };
-use super::{Cursor, FILTERS, HEADER_H, Hit, Page, State, ToastKind};
+use super::{
+    Cursor, FILTERS, HEADER_H, Hit, Page, State, ToastKind, WhitelistAnswer, WhitelistPhase,
+    server_supports_in_launcher_apply,
+};
 
 const PAD: f32 = 40.0;
 const MAX_W: f32 = 1440.0;
@@ -181,7 +185,7 @@ fn server_subtitle(st: &State, e: &HubServerEntry) -> String {
         .filter(|t| {
             !matches!(
                 t.to_ascii_lowercase().as_str(),
-                "lan" | "whitelisted" | "whitelist"
+                "lan" | "whitelisted" | "whitelist" | "whitelist-apps" | "apply"
             )
         })
         .take(4)
@@ -1520,7 +1524,7 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         .filter(|t| {
             !matches!(
                 t.to_ascii_lowercase().as_str(),
-                "lan" | "whitelisted" | "whitelist"
+                "lan" | "whitelisted" | "whitelist" | "whitelist-apps" | "apply"
             )
         })
         .map(|t| title_case(t))
@@ -1575,6 +1579,14 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     if is_whitelisted(&e) {
         info_rows.push(("Access", "Whitelist".to_owned(), false));
     }
+    let supports_f02 = server_supports_in_launcher_apply(&e);
+    let wl_section_h = if supports_f02 {
+        98.0
+    } else if is_whitelisted(&e) {
+        56.0
+    } else {
+        0.0
+    };
     let links = usize::from(website.is_some()) + usize::from(discord.is_some());
     let info_h = pad
         + 30.0
@@ -1586,7 +1598,7 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         }
         + pad
         - 6.0
-        + if is_whitelisted(&e) { 56.0 } else { 0.0 };
+        + wl_section_h;
     let ir = R::new(ix, iy, info_w, info_h);
     card(g, ir);
     g.text(
@@ -1617,7 +1629,126 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         );
         ry += 34.0;
     }
-    if is_whitelisted(&e) {
+    if supports_f02 {
+        ry += 4.0;
+        let iw = info_w - pad * 2.0;
+        let phase_summary = st
+            .whitelist
+            .as_ref()
+            .filter(|w| w.endpoint.eq_ignore_ascii_case(&endpoint))
+            .map(|w| match &w.phase {
+                WhitelistPhase::Loading => (
+                    "Checking application status...",
+                    TEXT_2,
+                    None::<(&'static str, C, C)>,
+                    None::<(Id, &'static str, BtnKind)>,
+                    None::<(Id, &'static str)>,
+                ),
+                WhitelistPhase::Unavailable => (
+                    "Apply on this server's website or Discord.",
+                    TEXT_2,
+                    Some(("External apply", ui::BLUE, BG_SURFACE_HI)),
+                    None,
+                    Some((Id::WhitelistRefresh, "Retry")),
+                ),
+                WhitelistPhase::Ready {
+                    status,
+                    form_open,
+                    submitting,
+                    ..
+                } => {
+                    let active = status.as_ref().and_then(|s| s.active_application.as_ref());
+                    match active.map(|a| a.status) {
+                        Some(ApplicationStatus::Accepted) => (
+                            "Your player ID is whitelisted on this server.",
+                            OK,
+                            Some(("Approved", OK, OK.a(0.14))),
+                            None,
+                            Some((Id::WhitelistRefresh, "Refresh")),
+                        ),
+                        Some(ApplicationStatus::Pending) => (
+                            "Application submitted and awaiting staff review.",
+                            WARN,
+                            Some(("Pending review", WARN, WARN.a(0.14))),
+                            Some((
+                                Id::WhitelistWithdraw,
+                                if *submitting { "Withdrawing..." } else { "Withdraw" },
+                                BtnKind::Secondary,
+                            )),
+                            Some((Id::WhitelistRefresh, "Check status")),
+                        ),
+                        Some(ApplicationStatus::Rejected) => {
+                            let can_reapply = status.as_ref().is_none_or(|s| s.can_submit);
+                            (
+                                if can_reapply {
+                                    "Previous application was declined."
+                                } else {
+                                    "Previous application declined (cooldown active)."
+                                },
+                                DANGER,
+                                Some(("Declined", DANGER, DANGER.a(0.14))),
+                                can_reapply.then_some((
+                                    Id::WhitelistToggleForm,
+                                    if *form_open { "Close form" } else { "Apply again" },
+                                    BtnKind::Secondary,
+                                )),
+                                Some((Id::WhitelistRefresh, "Refresh")),
+                            )
+                        }
+                        _ => (
+                            "Apply right here using your AmericasM player ID.",
+                            TEXT_2,
+                            Some(("Applications open", ui::BLUE, ui::BLUE.a(0.14))),
+                            Some((
+                                Id::WhitelistToggleForm,
+                                if *form_open { "Close form" } else { "Apply to server" },
+                                BtnKind::Primary,
+                            )),
+                            None,
+                        ),
+                    }
+                }
+            })
+            .unwrap_or((
+                "Apply right here using your AmericasM player ID.",
+                TEXT_2,
+                Some(("Applications open", ui::BLUE, ui::BLUE.a(0.14))),
+                Some((Id::WhitelistRefresh, "Load form", BtnKind::Secondary)),
+                None,
+            ));
+
+        if let Some((chip_txt, fg, bg)) = phase_summary.2 {
+            ui::chip(g, chip_txt, ir.x + pad, ry, fg, bg);
+        }
+        g.text(
+            phase_summary.0,
+            R::new(ir.x + pad, ry + 28.0, iw, 22.0),
+            left(ts::SMALL),
+            phase_summary.1,
+        );
+        let mut bx = ir.x + pad;
+        let by = ry + 54.0;
+        if let Some((bid, blbl, bkind)) = phase_summary.3 {
+            let bw = (g.measure(blbl, ts::BODY_M, 260.0).0 + 32.0).clamp(96.0, iw);
+            button(st, g, bid, R::new(bx, by, bw, 36.0), blbl, None, bkind);
+            bx += bw + 8.0;
+        }
+        if let Some((gid, glbl)) = phase_summary.4 {
+            let gw = (g.measure(glbl, ts::BODY_M, 200.0).0 + 24.0).max(68.0);
+            if bx + gw <= ir.right() - pad + 4.0 {
+                button(
+                    st,
+                    g,
+                    gid,
+                    R::new(bx, by, gw, 36.0),
+                    glbl,
+                    None,
+                    BtnKind::Ghost,
+                );
+            }
+        }
+        ry += 94.0;
+    } else if is_whitelisted(&e) {
         g.text(
             "This server only lets in approved players. Apply on their website or Discord first.",
             R::new(ir.x + pad, ry + 2.0, info_w - pad * 2.0, 44.0),
@@ -1674,8 +1805,272 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             ry += 52.0;
         }
     }
-    let bottom = (ar.bottom()).max(ir.bottom());
+    let mut bottom = (ar.bottom()).max(ir.bottom());
+    if supports_f02 {
+        bottom = paint_whitelist_form_card(st, g, &endpoint, x, bottom + 24.0, w).unwrap_or(bottom);
+    }
     bottom + 40.0 - y0
+}
+
+fn paint_whitelist_form_card(
+    st: &mut State,
+    g: &mut Gfx,
+    endpoint: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> Option<f32> {
+    let p = st
+        .whitelist
+        .as_ref()
+        .filter(|p| p.endpoint.eq_ignore_ascii_case(endpoint))?;
+    let (form, submitting, error) = match &p.phase {
+        WhitelistPhase::Ready {
+            form,
+            form_open: true,
+            submitting,
+            error,
+            ..
+        } => ((**form).clone(), *submitting, error.clone()),
+        _ => return None,
+    };
+
+    let pad = 26.0;
+    let inner_w = w - pad * 2.0;
+    let intro_h = if form.intro_text.trim().is_empty() {
+        0.0
+    } else {
+        g.measure(form.intro_text.trim(), ts::BODY.wrap(1.5), inner_w).1 + 14.0
+    };
+    let field_block_h: f32 = form
+        .fields
+        .iter()
+        .map(|f| match f.field_type {
+            FormFieldType::Checkbox => 46.0,
+            FormFieldType::Select => 78.0,
+            FormFieldType::ShortText | FormFieldType::LongText => 84.0,
+        })
+        .sum();
+    let err_h = if error.is_some() { 32.0 } else { 0.0 };
+    let total_h = pad + 32.0 + intro_h + 84.0 + field_block_h + err_h + 52.0 + pad;
+    let cr = R::new(x, y, w, total_h);
+    card(g, cr);
+
+    let mut fy = cr.y + pad;
+    g.text(
+        "Whitelist application",
+        R::new(cr.x + pad, fy - 4.0, inner_w, 26.0),
+        left(ts::H3),
+        TEXT,
+    );
+    fy += 32.0;
+    if !form.intro_text.trim().is_empty() {
+        let ih = g.measure(form.intro_text.trim(), ts::BODY.wrap(1.5), inner_w).1;
+        g.text(
+            form.intro_text.trim(),
+            R::new(cr.x + pad, fy, inner_w, ih + 4.0),
+            ts::BODY.wrap(1.5),
+            TEXT_2,
+        );
+        fy += ih + 14.0;
+    }
+
+    // Display name TextBox
+    g.text(
+        "Display name *",
+        R::new(cr.x + pad, fy, inner_w, 20.0),
+        left(ts::SMALL_M),
+        TEXT_2,
+    );
+    fy += 24.0;
+    let dn_rect = R::new(cr.x + pad, fy, inner_w.min(420.0), 46.0);
+    hit_cursor(st, Id::WhitelistDisplayName, dn_rect, Cursor::Text);
+    let dn_hv = hover(st, &Id::WhitelistDisplayName);
+    let dn_foc = st.focus == Some(Id::WhitelistDisplayName);
+    let dn_fa = st
+        .anim
+        .to(&Id::WhitelistDisplayName, 2, if dn_foc { 1.0 } else { 0.0 }, 14.0);
+    let caret = st.caret_on;
+    if let Some(panel) = st.whitelist.as_mut() {
+        let mut tb = std::mem::take(&mut panel.display_name);
+        ui::paint_textbox(
+            g,
+            dn_rect,
+            &mut tb,
+            input_style(false),
+            "Your in-game name",
+            dn_foc,
+            dn_hv,
+            dn_fa,
+            caret,
+            None,
+        );
+        panel.display_name = tb;
+    }
+    fy += 60.0;
+
+    // Configurable server form fields
+    for (idx, field) in form.fields.iter().enumerate() {
+        let label = if field.required {
+            format!("{} *", field.label)
+        } else {
+            field.label.clone()
+        };
+        match field.field_type {
+            FormFieldType::ShortText | FormFieldType::LongText => {
+                g.text(
+                    &label,
+                    R::new(cr.x + pad, fy, inner_w, 20.0),
+                    left(ts::SMALL_M),
+                    TEXT_2,
+                );
+                fy += 24.0;
+                let id = Id::WhitelistTextField(idx);
+                let fr = R::new(cr.x + pad, fy, inner_w, 46.0);
+                hit_cursor(st, id.clone(), fr, Cursor::Text);
+                let hv = hover(st, &id);
+                let is_foc = st.focus.as_ref() == Some(&id);
+                let fa = st.anim.to(&id, 2, if is_foc { 1.0 } else { 0.0 }, 14.0);
+                let ph = if field.placeholder.is_empty() {
+                    "Type your answer..."
+                } else {
+                    field.placeholder.as_str()
+                };
+                if let Some(panel) = st.whitelist.as_mut()
+                    && let Some(WhitelistAnswer::Text(slot)) = panel.answers.get_mut(idx)
+                {
+                    let mut tb = std::mem::take(slot);
+                    ui::paint_textbox(g, fr, &mut tb, input_style(false), ph, is_foc, hv, fa, caret, None);
+                    *slot = tb;
+                }
+                fy += 60.0;
+            }
+            FormFieldType::Select => {
+                g.text(
+                    &label,
+                    R::new(cr.x + pad, fy, inner_w, 20.0),
+                    left(ts::SMALL_M),
+                    TEXT_2,
+                );
+                fy += 24.0;
+                let id = Id::WhitelistOptionField(idx);
+                let sel_idx = st
+                    .whitelist
+                    .as_ref()
+                    .and_then(|p| match p.answers.get(idx) {
+                        Some(WhitelistAnswer::Select(i)) => Some(*i),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let cur_opt = field
+                    .options
+                    .get(sel_idx)
+                    .map(String::as_str)
+                    .unwrap_or("Select an option");
+                let sr = R::new(cr.x + pad, fy, inner_w.min(420.0), 42.0);
+                hit(st, id.clone(), sr);
+                let hv = hover(st, &id);
+                g.round(sr, 10.0, BG_INSET.mix(BG_SURFACE_HI, hv * 0.5));
+                g.round_stroke(sr, 10.0, BORDER.mix(ui::BLUE, hv * 0.5), 1.0);
+                g.text(
+                    cur_opt,
+                    R::new(sr.x + 14.0, sr.y, sr.w - 110.0, sr.h),
+                    left(ts::BODY),
+                    TEXT,
+                );
+                g.text(
+                    "Click to cycle",
+                    R::new(sr.right() - 104.0, sr.y, 90.0, sr.h),
+                    ts::SMALL.right(),
+                    TEXT_3,
+                );
+                if focused(st, &id) {
+                    g.round_stroke(sr, 10.0, ui::BLUE, 2.0);
+                }
+                fy += 54.0;
+            }
+            FormFieldType::Checkbox => {
+                let id = Id::WhitelistOptionField(idx);
+                let checked = st
+                    .whitelist
+                    .as_ref()
+                    .and_then(|p| match p.answers.get(idx) {
+                        Some(WhitelistAnswer::Checkbox(on)) => Some(*on),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let rr = R::new(cr.x + pad, fy, inner_w, 36.0);
+                hit(st, id.clone(), rr);
+                let hv = hover(st, &id);
+                let box_r = R::new(rr.x, rr.cy() - 10.0, 20.0, 20.0);
+                g.round(
+                    box_r,
+                    5.0,
+                    if checked {
+                        GREEN
+                    } else {
+                        BG_INSET.mix(BG_SURFACE_HI, hv * 0.6)
+                    },
+                );
+                g.round_stroke(
+                    box_r,
+                    5.0,
+                    if checked { GREEN_LIGHT } else { BORDER },
+                    1.0,
+                );
+                if checked {
+                    icon(g, Icon::Check, box_r.x + 3.0, box_r.y + 3.0, 14.0, TEXT);
+                }
+                g.text(
+                    &label,
+                    R::new(box_r.right() + 12.0, rr.y, inner_w - 36.0, rr.h),
+                    left(ts::BODY),
+                    TEXT,
+                );
+                if focused(st, &id) {
+                    g.round_stroke(rr, 8.0, ui::BLUE, 2.0);
+                }
+                fy += 46.0;
+            }
+        }
+    }
+
+    if let Some(ref err) = error {
+        g.text(
+            err,
+            R::new(cr.x + pad, fy, inner_w, 24.0),
+            left(ts::SMALL_M),
+            DANGER,
+        );
+        fy += 32.0;
+    }
+
+    let sub_lbl = if submitting {
+        "Submitting..."
+    } else {
+        "Submit application"
+    };
+    let sub_w = (g.measure(sub_lbl, ts::BODY_M, 260.0).0 + 36.0).max(164.0);
+    button(
+        st,
+        g,
+        Id::WhitelistSubmit,
+        R::new(cr.x + pad, fy + 4.0, sub_w, 42.0),
+        sub_lbl,
+        None,
+        BtnKind::Primary,
+    );
+    let can_w = (g.measure("Cancel", ts::BODY_M, 140.0).0 + 28.0).max(84.0);
+    button(
+        st,
+        g,
+        Id::WhitelistToggleForm,
+        R::new(cr.x + pad + sub_w + 10.0, fy + 4.0, can_w, 42.0),
+        "Cancel",
+        None,
+        BtnKind::Ghost,
+    );
+    Some(cr.bottom())
 }
 
 // ------------------------------------------------------------------ direct connect

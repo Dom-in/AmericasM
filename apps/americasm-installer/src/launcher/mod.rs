@@ -11,6 +11,12 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use americasm_browser::{
+    ApplicantStatusResponse, ApplicationAnswer, ApplicationFormSpec, ApplicationStatus,
+    BrowserApplicationRecord, FormFieldType, MAX_ANSWER_LEN, MAX_DISPLAY_NAME_LEN, NONCE_BYTES,
+    SignedApplicationStatusQuery, SignedApplicationSubmit, SignedApplicationWithdraw,
+    SignedNotificationAck, WhitelistBrowserClient,
+};
 use americasm_installer::hub::alerts::{
     AvailabilityAlertTracker, PendingJoinConfirmation, WindowsDesktopNotifier,
     availability_alerts_path_for_target, load_alert_config, save_alert_config,
@@ -25,6 +31,7 @@ use americasm_installer::hub::news::{
 };
 use americasm_installer::hub::preflight::{PreflightReport, start_preflight_check};
 use americasm_installer::hub::refresh::{self, Update};
+use americasm_proto::PlayerIdentity;
 use americasm_installer::hub::{
     HubServerEntry, HubTab, filter_hub_servers, guard_installer_mp_write_path,
     known_servers_path_for_target, load_hub_servers, sanitize_direct_connect_addr,
@@ -73,6 +80,7 @@ const WM_APP_REFRESH: u32 = WM_APP + 40;
 const WM_APP_NEWS: u32 = WM_APP + 41;
 const WM_APP_PREFLIGHT: u32 = WM_APP + 42;
 const WM_APP_MEDIA: u32 = WM_APP + 43;
+const WM_APP_WHITELIST: u32 = WM_APP + 44;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -114,6 +122,136 @@ pub struct Showcase {
     pub description: Option<String>,
     pub website: Option<String>,
     pub discord: Option<String>,
+}
+
+/// Returns `true` when `entry` advertises both whitelist access and built-in F02 applications.
+pub fn server_supports_in_launcher_apply(entry: &HubServerEntry) -> bool {
+    let whitelisted = entry
+        .tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("whitelisted") || t.eq_ignore_ascii_case("whitelist"));
+    let apps = entry
+        .tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("whitelist-apps") || t.eq_ignore_ascii_case("apply"));
+    whitelisted && apps
+}
+
+/// Derives a server's public F02 whitelist HTTP base URL (`http://<host>:<udp_port + 2>`)
+/// matching `americasm-server`'s default `AssetHttpServer` port offset.
+pub fn whitelist_base_url_for_endpoint(endpoint: &str) -> Option<String> {
+    let target = sanitize_direct_connect_addr(endpoint).ok()?;
+    let http_port = target.port.saturating_add(2);
+    if target.host.contains(':') {
+        Some(format!("http://[{}]:{http_port}", target.host))
+    } else {
+        Some(format!("http://{}:{http_port}", target.host))
+    }
+}
+
+fn fresh_whitelist_nonce() -> [u8; NONCE_BYTES] {
+    let mut nonce = [0u8; NONCE_BYTES];
+    if let Ok(id) = PlayerIdentity::generate() {
+        nonce.copy_from_slice(&id.verifying_key_bytes()[..NONCE_BYTES]);
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        nonce.copy_from_slice(&nanos.to_le_bytes());
+    }
+    nonce
+}
+
+fn default_player_display_name() -> String {
+    std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().chars().take(MAX_DISPLAY_NAME_LEN).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Player".to_owned())
+}
+
+/// Per-field input state inside the Server Detail F02 Whitelist Application form.
+pub enum WhitelistAnswer {
+    Text(TextBox),
+    Select(usize),
+    Checkbox(bool),
+}
+
+/// Lifecycle phase of the F02 Whitelist Application card on the Server Detail page.
+pub enum WhitelistPhase {
+    Loading,
+    Unavailable,
+    Ready {
+        form: Box<ApplicationFormSpec>,
+        status: Option<Box<ApplicantStatusResponse>>,
+        form_open: bool,
+        submitting: bool,
+        error: Option<String>,
+    },
+}
+
+/// State for the Server Detail page's F02 Whitelist Apply / Status / Withdraw flow.
+pub struct WhitelistPanel {
+    pub endpoint: String,
+    pub phase: WhitelistPhase,
+    pub display_name: TextBox,
+    pub answers: Vec<WhitelistAnswer>,
+}
+
+impl WhitelistPanel {
+    pub fn loading(endpoint: &str) -> Self {
+        Self {
+            endpoint: endpoint.to_owned(),
+            phase: WhitelistPhase::Loading,
+            display_name: TextBox::new(&default_player_display_name()),
+            answers: Vec::new(),
+        }
+    }
+
+    pub fn sync_answers_to_form(&mut self, form: &ApplicationFormSpec) {
+        if self.answers.len() == form.fields.len() {
+            return;
+        }
+        self.answers = form
+            .fields
+            .iter()
+            .map(|f| match f.field_type {
+                FormFieldType::ShortText | FormFieldType::LongText => {
+                    WhitelistAnswer::Text(TextBox::default())
+                }
+                FormFieldType::Select => WhitelistAnswer::Select(0),
+                FormFieldType::Checkbox => WhitelistAnswer::Checkbox(false),
+            })
+            .collect();
+    }
+
+    #[cfg(test)]
+    pub fn active_application(&self) -> Option<&BrowserApplicationRecord> {
+        match &self.phase {
+            WhitelistPhase::Ready {
+                status: Some(st), ..
+            } => st.active_application.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+type WhitelistLoadedPayload = (ApplicationFormSpec, Option<ApplicantStatusResponse>);
+
+enum WhitelistEvent {
+    Loaded {
+        endpoint: String,
+        result: Result<Box<WhitelistLoadedPayload>, String>,
+    },
+    Submitted {
+        endpoint: String,
+        result: Result<Box<BrowserApplicationRecord>, String>,
+    },
+    Withdrawn {
+        endpoint: String,
+        result: Result<Box<BrowserApplicationRecord>, String>,
+    },
 }
 
 pub enum Media {
@@ -187,6 +325,11 @@ pub struct State {
     pub hero: Option<ImageId>,
     pub alert_tracker: AvailabilityAlertTracker,
     pub pending_alert_join: Option<PendingJoinConfirmation>,
+    pub whitelist: Option<WhitelistPanel>,
+    whitelist_tx: Sender<WhitelistEvent>,
+    whitelist_rx: Receiver<WhitelistEvent>,
+    #[cfg(test)]
+    pub whitelist_base_override: Option<String>,
 
     // Navigation and UI state.
     pub page: Page,
@@ -293,6 +436,7 @@ impl State {
             .map(|e| e.endpoint.clone())
             .unwrap_or_default();
         let (media_tx, media_rx) = mpsc::channel();
+        let (whitelist_tx, whitelist_rx) = mpsc::channel();
         Self {
             hwnd: null_mut(),
             gfx: None,
@@ -322,6 +466,11 @@ impl State {
             hero: None,
             alert_tracker,
             pending_alert_join: None,
+            whitelist: None,
+            whitelist_tx,
+            whitelist_rx,
+            #[cfg(test)]
+            whitelist_base_override: None,
             page: Page::Home,
             page_t: 0.0,
             detail: None,
@@ -683,6 +832,469 @@ impl State {
         self.detail = Some(endpoint.to_owned());
         self.scroll.insert(Page::Detail, (0.0, 0.0));
         self.go(Page::Detail);
+        if self
+            .entry(endpoint)
+            .is_some_and(server_supports_in_launcher_apply)
+        {
+            self.start_whitelist_load(endpoint);
+        } else {
+            self.whitelist = None;
+        }
+    }
+
+    fn whitelist_base_url(&self, endpoint: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(ref base) = self.whitelist_base_override {
+            return Some(base.clone());
+        }
+        whitelist_base_url_for_endpoint(endpoint)
+    }
+
+    fn load_player_identity(&self, create_if_missing: bool) -> Result<PlayerIdentity, String> {
+        let key_path = player_id_key_path(self.target_dir.as_deref())
+            .ok_or_else(|| "Couldn't locate your player identity key path.".to_owned())?;
+        if create_if_missing {
+            PlayerIdentity::load_or_generate(&key_path)
+                .map_err(|e| format!("Couldn't prepare your player ID: {e}"))
+        } else {
+            PlayerIdentity::load(&key_path)
+                .map_err(|e| format!("Player ID not created yet: {e}"))
+        }
+    }
+
+    pub fn start_whitelist_load(&mut self, endpoint: &str) {
+        let ep = endpoint.to_owned();
+        let Some(base_url) = self.whitelist_base_url(&ep) else {
+            self.whitelist = Some(WhitelistPanel {
+                endpoint: ep,
+                phase: WhitelistPhase::Unavailable,
+                display_name: TextBox::new(&default_player_display_name()),
+                answers: Vec::new(),
+            });
+            return;
+        };
+        let keep_name = self
+            .whitelist
+            .as_ref()
+            .filter(|w| w.endpoint.eq_ignore_ascii_case(&ep))
+            .map(|w| w.display_name.text.clone());
+        let mut panel = WhitelistPanel::loading(&ep);
+        if let Some(name) = keep_name {
+            panel.display_name = TextBox::new(&name);
+        }
+        self.whitelist = Some(panel);
+        if self.hwnd.is_null() {
+            return;
+        }
+        let identity = self.load_player_identity(false).ok();
+        let tx = self.whitelist_tx.clone();
+        let w = self.hwnd as usize;
+        let _ = std::thread::Builder::new()
+            .name("launcher-whitelist".to_owned())
+            .spawn(move || {
+                let res = (|| -> Result<(ApplicationFormSpec, Option<ApplicantStatusResponse>), String> {
+                    let client = WhitelistBrowserClient::new(&base_url, Duration::from_secs(4))
+                        .map_err(|e| format!("{e}"))?;
+                    let form = client.fetch_form().map_err(|e| format!("{e}"))?;
+                    if !form.enabled {
+                        return Err("This server isn't taking in-launcher applications right now.".to_owned());
+                    }
+                    let status = if let Some(ref id) = identity {
+                        let q = SignedApplicationStatusQuery::sign(
+                            id,
+                            &form.server_id,
+                            now_unix(),
+                            fresh_whitelist_nonce(),
+                        );
+                        match client.fetch_status(&q) {
+                            Ok(st) => {
+                                if !st.unread_notifications.is_empty() {
+                                    let ids: Vec<String> = st
+                                        .unread_notifications
+                                        .iter()
+                                        .map(|n| n.notification_id.clone())
+                                        .collect();
+                                    let ack = SignedNotificationAck::sign(
+                                        id,
+                                        &form.server_id,
+                                        ids,
+                                        now_unix(),
+                                        fresh_whitelist_nonce(),
+                                    );
+                                    let _ = client.ack_notifications(&ack);
+                                }
+                                Some(st)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((form, status))
+                })();
+                let _ = tx.send(WhitelistEvent::Loaded {
+                    endpoint: ep,
+                    result: res.map(Box::new),
+                });
+                unsafe {
+                    PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                }
+            });
+    }
+
+    pub fn validate_whitelist_form(&self) -> Result<(String, String, Vec<ApplicationAnswer>), String> {
+        let panel = self
+            .whitelist
+            .as_ref()
+            .ok_or_else(|| "Whitelist form is not loaded.".to_owned())?;
+        let WhitelistPhase::Ready { form, .. } = &panel.phase else {
+            return Err("Whitelist form is still loading.".to_owned());
+        };
+        let display_name = panel.display_name.text.trim().to_owned();
+        if display_name.is_empty() {
+            return Err("Enter your display name before submitting.".to_owned());
+        }
+        let mut answers = Vec::with_capacity(form.fields.len());
+        for (i, field) in form.fields.iter().enumerate() {
+            let value = match panel.answers.get(i) {
+                Some(WhitelistAnswer::Text(tb)) => tb.text.trim().to_owned(),
+                Some(WhitelistAnswer::Select(idx)) => field
+                    .options
+                    .get(*idx)
+                    .cloned()
+                    .unwrap_or_default(),
+                Some(WhitelistAnswer::Checkbox(on)) => {
+                    if *on {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    }
+                }
+                None => String::new(),
+            };
+            if field.required {
+                let missing = match field.field_type {
+                    FormFieldType::Checkbox => value != "true",
+                    _ => value.is_empty(),
+                };
+                if missing {
+                    return Err(format!("Please fill in \"{}\".", field.label));
+                }
+            }
+            if value.chars().count() > field.max_len {
+                return Err(format!(
+                    "\"{}\" must be at most {} characters.",
+                    field.label, field.max_len
+                ));
+            }
+            answers.push(ApplicationAnswer {
+                field_id: field.id.clone(),
+                value,
+            });
+        }
+        Ok((form.server_id.clone(), display_name, answers))
+    }
+
+    fn submit_whitelist(&mut self) {
+        let Some(ep) = self.whitelist.as_ref().map(|w| w.endpoint.clone()) else {
+            return;
+        };
+        let (server_id, display_name, answers) = match self.validate_whitelist_form() {
+            Ok(v) => v,
+            Err(msg) => {
+                if let Some(panel) = self.whitelist.as_mut()
+                    && let WhitelistPhase::Ready { error, .. } = &mut panel.phase
+                {
+                    *error = Some(msg);
+                }
+                return;
+            }
+        };
+        let identity = match self.load_player_identity(true) {
+            Ok(id) => id,
+            Err(msg) => {
+                self.toast(msg, ToastKind::Error);
+                return;
+            }
+        };
+        let Some(base_url) = self.whitelist_base_url(&ep) else {
+            self.toast("Invalid server address.", ToastKind::Error);
+            return;
+        };
+        if let Some(panel) = self.whitelist.as_mut()
+            && let WhitelistPhase::Ready {
+                submitting, error, ..
+            } = &mut panel.phase
+        {
+            if *submitting {
+                return;
+            }
+            *submitting = true;
+            *error = None;
+        }
+        let signed = SignedApplicationSubmit::sign(
+            &identity,
+            &server_id,
+            display_name,
+            answers,
+            now_unix(),
+            fresh_whitelist_nonce(),
+        );
+        if self.hwnd.is_null() {
+            return;
+        }
+        let tx = self.whitelist_tx.clone();
+        let w = self.hwnd as usize;
+        let _ = std::thread::Builder::new()
+            .name("launcher-wl-submit".to_owned())
+            .spawn(move || {
+                let res = WhitelistBrowserClient::new(&base_url, Duration::from_secs(5))
+                    .and_then(|c| c.submit_application(&signed))
+                    .map_err(|e| format!("{e}"));
+                let _ = tx.send(WhitelistEvent::Submitted {
+                    endpoint: ep,
+                    result: res.map(Box::new),
+                });
+                unsafe {
+                    PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                }
+            });
+    }
+
+    fn withdraw_whitelist(&mut self) {
+        let Some((ep, server_id, app_id)) = self.whitelist.as_ref().and_then(|w| {
+            let WhitelistPhase::Ready {
+                form,
+                status: Some(st),
+                submitting,
+                ..
+            } = &w.phase
+            else {
+                return None;
+            };
+            if *submitting {
+                return None;
+            }
+            let app = st.active_application.as_ref()?;
+            if app.status != ApplicationStatus::Pending {
+                return None;
+            }
+            Some((
+                w.endpoint.clone(),
+                form.server_id.clone(),
+                app.application_id.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let identity = match self.load_player_identity(false) {
+            Ok(id) => id,
+            Err(msg) => {
+                self.toast(msg, ToastKind::Error);
+                return;
+            }
+        };
+        let Some(base_url) = self.whitelist_base_url(&ep) else {
+            return;
+        };
+        if let Some(panel) = self.whitelist.as_mut()
+            && let WhitelistPhase::Ready {
+                submitting, error, ..
+            } = &mut panel.phase
+        {
+            *submitting = true;
+            *error = None;
+        }
+        let signed = SignedApplicationWithdraw::sign(
+            &identity,
+            &server_id,
+            &app_id,
+            now_unix(),
+            fresh_whitelist_nonce(),
+        );
+        if self.hwnd.is_null() {
+            return;
+        }
+        let tx = self.whitelist_tx.clone();
+        let w = self.hwnd as usize;
+        let _ = std::thread::Builder::new()
+            .name("launcher-wl-withdraw".to_owned())
+            .spawn(move || {
+                let res = WhitelistBrowserClient::new(&base_url, Duration::from_secs(5))
+                    .and_then(|c| c.withdraw_application(&signed))
+                    .map_err(|e| format!("{e}"));
+                let _ = tx.send(WhitelistEvent::Withdrawn {
+                    endpoint: ep,
+                    result: res.map(Box::new),
+                });
+                unsafe {
+                    PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                }
+            });
+    }
+
+    pub fn apply_whitelist(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.whitelist_rx.try_recv() {
+            events.push(ev);
+        }
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                WhitelistEvent::Loaded { endpoint, result } => {
+                    if !self
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&endpoint))
+                    {
+                        continue;
+                    }
+                    let notif = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|pair| pair.1.as_ref())
+                        .and_then(|st| st.unread_notifications.first())
+                        .map(|n| (n.status, n.decision_note.clone()));
+                    let Some(panel) = self.whitelist.as_mut() else {
+                        continue;
+                    };
+                    match result {
+                        Ok(boxed) => {
+                            let (form, status) = *boxed;
+                            panel.sync_answers_to_form(&form);
+                            panel.phase = WhitelistPhase::Ready {
+                                form: Box::new(form),
+                                status: status.map(Box::new),
+                                form_open: false,
+                                submitting: false,
+                                error: None,
+                            };
+                        }
+                        Err(_) => {
+                            panel.phase = WhitelistPhase::Unavailable;
+                        }
+                    }
+                    if let Some((st, note)) = notif {
+                        let (msg, kind) = match st {
+                            ApplicationStatus::Accepted => (
+                                "Your whitelist application was approved — you can join now!"
+                                    .to_owned(),
+                                ToastKind::Success,
+                            ),
+                            ApplicationStatus::Rejected => (
+                                if note.trim().is_empty() {
+                                    "Your whitelist application was declined.".to_owned()
+                                } else {
+                                    format!("Application declined: {}", note.trim())
+                                },
+                                ToastKind::Info,
+                            ),
+                            _ => ("Whitelist application status updated.".to_owned(), ToastKind::Info),
+                        };
+                        self.toast(msg, kind);
+                    }
+                }
+                WhitelistEvent::Submitted { endpoint, result } => {
+                    let Some(panel) = self
+                        .whitelist
+                        .as_mut()
+                        .filter(|w| w.endpoint.eq_ignore_ascii_case(&endpoint))
+                    else {
+                        continue;
+                    };
+                    match result {
+                        Ok(record) => {
+                            let record = *record;
+                            if let WhitelistPhase::Ready {
+                                form,
+                                status,
+                                form_open,
+                                submitting,
+                                error,
+                            } = &mut panel.phase
+                            {
+                                *submitting = false;
+                                *form_open = false;
+                                *error = None;
+                                *status = Some(Box::new(ApplicantStatusResponse {
+                                    server_id: form.server_id.clone(),
+                                    identity_id: record.identity_id.clone(),
+                                    whitelisted: record.status == ApplicationStatus::Accepted,
+                                    applications_enabled: true,
+                                    can_submit: false,
+                                    cooldown_remaining_secs: 0,
+                                    active_application: Some(record),
+                                    history: Vec::new(),
+                                    unread_notifications: Vec::new(),
+                                }));
+                            }
+                            self.toast(
+                                "Whitelist application submitted. Check back here for approval.",
+                                ToastKind::Success,
+                            );
+                        }
+                        Err(msg) => {
+                            if let WhitelistPhase::Ready {
+                                submitting, error, ..
+                            } = &mut panel.phase
+                            {
+                                *submitting = false;
+                                *error = Some(format!("Couldn't submit application: {msg}"));
+                            }
+                        }
+                    }
+                }
+                WhitelistEvent::Withdrawn { endpoint, result } => {
+                    let Some(panel) = self
+                        .whitelist
+                        .as_mut()
+                        .filter(|w| w.endpoint.eq_ignore_ascii_case(&endpoint))
+                    else {
+                        continue;
+                    };
+                    match result {
+                        Ok(record) => {
+                            let record = *record;
+                            if let WhitelistPhase::Ready {
+                                form,
+                                status,
+                                submitting,
+                                error,
+                                ..
+                            } = &mut panel.phase
+                            {
+                                *submitting = false;
+                                *error = None;
+                                *status = Some(Box::new(ApplicantStatusResponse {
+                                    server_id: form.server_id.clone(),
+                                    identity_id: record.identity_id.clone(),
+                                    whitelisted: false,
+                                    applications_enabled: true,
+                                    can_submit: true,
+                                    cooldown_remaining_secs: 0,
+                                    active_application: Some(record),
+                                    history: Vec::new(),
+                                    unread_notifications: Vec::new(),
+                                }));
+                            }
+                            self.toast("Whitelist application withdrawn.", ToastKind::Info);
+                        }
+                        Err(msg) => {
+                            if let WhitelistPhase::Ready {
+                                submitting, error, ..
+                            } = &mut panel.phase
+                            {
+                                *submitting = false;
+                                *error = Some(format!("Couldn't withdraw application: {msg}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.invalidate();
     }
 
     fn start_caret(&mut self) {
@@ -698,7 +1310,31 @@ impl State {
         match self.focus {
             Some(Id::Search) => Some(&mut self.search),
             Some(Id::DirectInput) => Some(&mut self.direct),
+            Some(Id::WhitelistDisplayName) => {
+                self.whitelist.as_mut().map(|w| &mut w.display_name)
+            }
+            Some(Id::WhitelistTextField(idx)) => self.whitelist.as_mut().and_then(|w| {
+                match w.answers.get_mut(idx) {
+                    Some(WhitelistAnswer::Text(tb)) => Some(tb),
+                    _ => None,
+                }
+            }),
             _ => None,
+        }
+    }
+
+    fn focused_box_max_len(&self) -> usize {
+        match self.focus {
+            Some(Id::WhitelistDisplayName) => MAX_DISPLAY_NAME_LEN,
+            Some(Id::WhitelistTextField(idx)) => self
+                .whitelist
+                .as_ref()
+                .and_then(|w| match &w.phase {
+                    WhitelistPhase::Ready { form, .. } => form.fields.get(idx).map(|f| f.max_len),
+                    _ => None,
+                })
+                .unwrap_or(MAX_ANSWER_LEN),
+            _ => 300,
         }
     }
 
@@ -1076,6 +1712,56 @@ impl State {
                     }
                 }
             }
+            Id::WhitelistToggleForm => {
+                if let Some(panel) = self.whitelist.as_mut()
+                    && let WhitelistPhase::Ready {
+                        form_open, error, ..
+                    } = &mut panel.phase
+                {
+                    *form_open = !*form_open;
+                    *error = None;
+                    if *form_open {
+                        self.focus = Some(Id::WhitelistDisplayName);
+                        self.start_caret();
+                        // Scroll smoothly so the newly opened inline form glides into view.
+                        let s = self.scroll.entry(Page::Detail).or_insert((0.0, 0.0));
+                        s.1 = s.1.max(360.0);
+                    }
+                }
+            }
+            Id::WhitelistRefresh => {
+                if let Some(ep) = self.detail.clone() {
+                    self.start_whitelist_load(&ep);
+                }
+            }
+            Id::WhitelistDisplayName => {
+                self.focus = Some(Id::WhitelistDisplayName);
+                self.start_caret();
+            }
+            Id::WhitelistTextField(idx) => {
+                self.focus = Some(Id::WhitelistTextField(idx));
+                self.start_caret();
+            }
+            Id::WhitelistOptionField(idx) => {
+                if let Some(panel) = self.whitelist.as_mut()
+                    && let WhitelistPhase::Ready { form, error, .. } = &mut panel.phase
+                {
+                    *error = None;
+                    if let Some(field) = form.fields.get(idx) {
+                        match panel.answers.get_mut(idx) {
+                            Some(WhitelistAnswer::Select(sel)) if !field.options.is_empty() => {
+                                *sel = (*sel + 1) % field.options.len();
+                            }
+                            Some(WhitelistAnswer::Checkbox(on)) => {
+                                *on = !*on;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Id::WhitelistSubmit => self.submit_whitelist(),
+            Id::WhitelistWithdraw => self.withdraw_whitelist(),
             Id::DirectInput => {
                 self.focus = Some(Id::DirectInput);
                 self.start_caret();
@@ -1193,6 +1879,7 @@ impl State {
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
         let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
         let is_search = self.focus == Some(Id::Search);
+        let max_len = self.focused_box_max_len();
         let hwnd = self.hwnd;
         let mut copy_text = None;
         let mut changed = false;
@@ -1217,7 +1904,7 @@ impl State {
             }
             _ if ctrl && vk == u16::from(b'V') => {
                 if let Some(clip) = read_clipboard(hwnd) {
-                    changed = tb.insert(&clip, 300);
+                    changed = tb.insert(&clip, max_len);
                 }
             }
             _ => return false,
@@ -1240,8 +1927,9 @@ impl State {
             return;
         }
         let is_search = self.focus == Some(Id::Search);
+        let max_len = self.focused_box_max_len();
         if let Some(tb) = self.focused_box() {
-            tb.insert(&c.to_string(), 300);
+            tb.insert(&c.to_string(), max_len);
             self.caret_on = true;
             if is_search {
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
@@ -1614,6 +2302,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 st.apply_media();
                 0
             }
+            WM_APP_WHITELIST => {
+                st.apply_whitelist();
+                0
+            }
             WM_MOUSEMOVE => {
                 if !st.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -1934,5 +2626,261 @@ mod render_tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn f05_toggle_favorite_arms_disarms_alerts_and_dismiss_clears_watch() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_d2d_f05_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_mp = dir.join("data-mp");
+        std::fs::create_dir_all(&data_mp).unwrap();
+        let ks_path = data_mp.join("known_servers.json");
+        let alerts_path = data_mp.join("availability_alerts.json");
+
+        let mut st = State::new(None);
+        st.known_servers_path = Some(ks_path.clone());
+        st.alerts_config_path = Some(alerts_path.clone());
+        let mut srv = entry(
+            "Sunset Coast RP",
+            "sunset.example.net:30120",
+            (64, 64),
+            28,
+            &["roleplay"],
+        );
+        srv.online = Some(false);
+        srv.players = None;
+        st.entries = vec![srv];
+
+        // 1. Toggling favorite ON arms the F05 availability alert watch and persists config.
+        st.toggle_favorite("sunset.example.net:30120");
+        assert!(st.entries[0].favorite);
+        assert!(
+            st.alert_tracker
+                .watch_rule("sunset.example.net:30120")
+                .is_some(),
+            "favoriting a server must arm F05 availability alert watch"
+        );
+        assert!(
+            alerts_path.is_file(),
+            "arming F05 watch must persist availability_alerts.json"
+        );
+
+        // 2. Refresh observes offline baseline -> 2 consecutive online refresh cycles -> emits alert.
+        let offline = Update::Status(vec![Err("sunset.example.net:30120".to_owned())]);
+        let _ = st.alert_tracker.ingest_refresh_update(&offline, 1_765_700_000);
+        let _ = st.alert_tracker.ingest_refresh_update(&Update::Finished, 1_765_700_001);
+        let online = Update::Status(vec![Ok(americasm_installer::HubPingResult {
+            endpoint: "sunset.example.net:30120".to_owned(),
+            rtt_ms: 28,
+            server_name: Some("Sunset Coast RP".to_owned()),
+            player_count: 40,
+            max_players: 64,
+        })]);
+        let mut emitted = st
+            .alert_tracker
+            .ingest_refresh_update(&online, 1_765_700_030);
+        let _ = st.alert_tracker.ingest_refresh_update(&Update::Finished, 1_765_700_031);
+        if emitted.is_empty() {
+            emitted = st
+                .alert_tracker
+                .ingest_refresh_update(&online, 1_765_700_060);
+            let _ = st.alert_tracker.ingest_refresh_update(&Update::Finished, 1_765_700_061);
+        }
+        assert_eq!(emitted.len(), 1, "coming online must emit 1 F05 alert");
+        let alert_id = emitted[0].alert_id;
+        assert_eq!(st.alert_tracker.active_alerts().len(), 1);
+
+        // 3. Clicking AlertJoin enters 2-step confirmation; AlertCancel cancels cleanly.
+        st.click(Id::AlertJoin(alert_id));
+        assert!(st.pending_alert_join.is_some());
+        st.click(Id::AlertCancel(alert_id));
+        assert!(st.pending_alert_join.is_none());
+
+        // 4. Clicking AlertDismiss removes the active alert & persists cleanly.
+        st.click(Id::AlertDismiss(alert_id));
+        assert!(st.alert_tracker.active_alerts().is_empty());
+
+        // 5. Toggling favorite OFF disarms the F05 watch.
+        st.toggle_favorite("sunset.example.net:30120");
+        assert!(!st.entries[0].favorite);
+        assert!(
+            st.alert_tracker
+                .watch_rule("sunset.example.net:30120")
+                .is_none(),
+            "unfavoriting a server must disarm F05 availability alert watch"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_whitelist_apply_detection_validation_state_machine_and_render() {
+        use americasm_browser::ApplicationFormField;
+
+        // 1. Tag detection: whitelisted-only keeps website/Discord fallback; `whitelist-apps` opts in.
+        let fallback_only = entry(
+            "Classic Whitelist",
+            "classic.example.net:30120",
+            (20, 64),
+            30,
+            &["roleplay", "whitelisted"],
+        );
+        assert!(!server_supports_in_launcher_apply(&fallback_only));
+
+        let in_launcher = entry(
+            "Harbor City RP",
+            "harbor.example.net:30120",
+            (48, 64),
+            24,
+            &["roleplay", "whitelisted", "whitelist-apps"],
+        );
+        assert!(server_supports_in_launcher_apply(&in_launcher));
+        assert_eq!(
+            whitelist_base_url_for_endpoint("harbor.example.net:30120").as_deref(),
+            Some("http://harbor.example.net:30122")
+        );
+
+        // 2. Form validation + Select/Checkbox toggles + Apply/Status/Withdraw event transitions.
+        let mut st = State::new(None);
+        st.entries = vec![in_launcher.clone()];
+        st.open_detail("harbor.example.net:30120");
+        assert!(matches!(
+            st.whitelist.as_ref().map(|w| &w.phase),
+            Some(WhitelistPhase::Loading)
+        ));
+
+        let form = ApplicationFormSpec {
+            server_id: "harbor-city-rp".to_owned(),
+            server_name: "Harbor City RP".to_owned(),
+            enabled: true,
+            intro_text: "Tell us about your character concept.".to_owned(),
+            cooldown_secs: 3600,
+            expiry_secs: 604_800,
+            fields: vec![
+                ApplicationFormField {
+                    id: "character".to_owned(),
+                    label: "Character Bio".to_owned(),
+                    field_type: FormFieldType::LongText,
+                    required: true,
+                    max_len: 500,
+                    options: Vec::new(),
+                    placeholder: "Who are you playing?".to_owned(),
+                    help_text: String::new(),
+                },
+                ApplicationFormField {
+                    id: "role".to_owned(),
+                    label: "Preferred Role".to_owned(),
+                    field_type: FormFieldType::Select,
+                    required: true,
+                    max_len: 64,
+                    options: vec!["Civilian".to_owned(), "EMS".to_owned(), "PD".to_owned()],
+                    placeholder: String::new(),
+                    help_text: String::new(),
+                },
+                ApplicationFormField {
+                    id: "rules".to_owned(),
+                    label: "I agree to server rules".to_owned(),
+                    field_type: FormFieldType::Checkbox,
+                    required: true,
+                    max_len: 16,
+                    options: Vec::new(),
+                    placeholder: String::new(),
+                    help_text: String::new(),
+                },
+            ],
+        };
+        st.whitelist_tx
+            .send(WhitelistEvent::Loaded {
+                endpoint: "harbor.example.net:30120".to_owned(),
+                result: Ok(Box::new((form.clone(), None))),
+            })
+            .unwrap();
+        st.apply_whitelist();
+
+        // Open form -> missing required text & checkbox rejected cleanly.
+        st.click(Id::WhitelistToggleForm);
+        assert!(st.validate_whitelist_form().is_err());
+
+        // Fill text, cycle Select option ("Civilian" -> "EMS"), check rules checkbox -> valid!
+        if let Some(panel) = st.whitelist.as_mut() {
+            panel.display_name = TextBox::new("Alex Rivera");
+            if let Some(WhitelistAnswer::Text(tb)) = panel.answers.get_mut(0) {
+                tb.set("Paramedic transferring from the mainland.");
+            }
+        }
+        st.click(Id::WhitelistOptionField(1));
+        st.click(Id::WhitelistOptionField(2));
+        let (sid, name, answers) = st.validate_whitelist_form().expect("valid form answers");
+        assert_eq!(sid, "harbor-city-rp");
+        assert_eq!(name, "Alex Rivera");
+        assert_eq!(answers[1].value, "EMS");
+        assert_eq!(answers[2].value, "true");
+
+        // Paint the Detail page with the open inline Whitelist Application form scrolled into view.
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 1280, 96.0).unwrap();
+        st.size = (1280.0, 1280.0);
+        st.scroll.insert(Page::Detail, (480.0, 480.0));
+        st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+        assert!(st.hits.iter().any(|h| h.id == Id::WhitelistSubmit));
+        assert!(st.hits.iter().any(|h| h.id == Id::WhitelistDisplayName));
+        assert!(st.hits.iter().any(|h| h.id == Id::WhitelistTextField(0)));
+        assert!(st.hits.iter().any(|h| h.id == Id::WhitelistOptionField(1)));
+        assert!(st.hits.iter().any(|h| h.id == Id::WhitelistOptionField(2)));
+
+        // Simulated Submitted -> Pending -> Withdrawn transitions update status cleanly.
+        let pending = BrowserApplicationRecord {
+            application_id: "app-001".to_owned(),
+            server_id: "harbor-city-rp".to_owned(),
+            identity_id: "cta:0123456789abcdef0123456789abcdef".to_owned(),
+            display_name: "Alex Rivera".to_owned(),
+            status: ApplicationStatus::Pending,
+            expired: false,
+            submitted_at_unix: 1_765_700_000,
+            updated_at_unix: 1_765_700_000,
+            expires_at_unix: Some(1_766_304_800),
+            decided_at_unix: None,
+            decision_note: String::new(),
+            revision: 1,
+            answers: answers.clone(),
+        };
+        st.whitelist_tx
+            .send(WhitelistEvent::Submitted {
+                endpoint: "harbor.example.net:30120".to_owned(),
+                result: Ok(Box::new(pending.clone())),
+            })
+            .unwrap();
+        st.apply_whitelist();
+        assert_eq!(
+            st.whitelist
+                .as_ref()
+                .and_then(WhitelistPanel::active_application)
+                .map(|a| a.status),
+            Some(ApplicationStatus::Pending)
+        );
+
+        let mut withdrawn = pending;
+        withdrawn.status = ApplicationStatus::Withdrawn;
+        st.whitelist_tx
+            .send(WhitelistEvent::Withdrawn {
+                endpoint: "harbor.example.net:30120".to_owned(),
+                result: Ok(Box::new(withdrawn)),
+            })
+            .unwrap();
+        st.apply_whitelist();
+        assert_eq!(
+            st.whitelist
+                .as_ref()
+                .and_then(WhitelistPanel::active_application)
+                .map(|a| a.status),
+            Some(ApplicationStatus::Withdrawn)
+        );
     }
 }
