@@ -2023,6 +2023,12 @@ struct ClientSlot {
     /// across ticks so large 64-player servers never overflow `ReplayWindow` (256) on join.
     pending_join_msgs: VecDeque<ReliableMsg>,
     last_self_death_report: Option<Instant>,
+    /// Monotonic life generation incremented on every authoritative respawn or revive (B09).
+    life_generation: u32,
+    /// Life generation in which a death was already recorded for this client.
+    last_death_life_gen: Option<u32>,
+    /// Timestamp of the last authoritative respawn or revive (guards delayed pre-revive `PlayerDied`).
+    last_revive_at: Option<Instant>,
     seen_peers: SeenIdBitset,
     seen_vehicles: SeenIdBitset,
     /// Index into the per-tick vehicle table where the next vehicle pass starts: the first
@@ -3545,10 +3551,24 @@ impl Server {
         };
         if prev_bucket != bucket {
             self.forget_peer(player_id, PeerDeparture::BucketChange);
+            let auth = &self.entity_authority;
             if let Some(client) = self.clients.get_mut(&player_id) {
-                client
-                    .pending_join_msgs
-                    .retain(|msg| !matches!(msg, ReliableMsg::PlayerJoin { .. }));
+                // Strip stale old-bucket peer joins and entity bag deltas/batches queued during join (S10).
+                client.pending_join_msgs.retain_mut(|msg| match msg {
+                    ReliableMsg::PlayerJoin { .. } => false,
+                    ReliableMsg::StateBagDelta(delta) => match delta.target {
+                        BagTarget::Entity(net_id) => auth.bucket_of(net_id) == bucket,
+                        _ => true,
+                    },
+                    ReliableMsg::StateBagBatch(deltas) => {
+                        deltas.retain(|delta| match delta.target {
+                            BagTarget::Entity(net_id) => auth.bucket_of(net_id) == bucket,
+                            _ => true,
+                        });
+                        !deltas.is_empty()
+                    }
+                    _ => true,
+                });
             }
         }
         let now = Instant::now();
@@ -5450,6 +5470,8 @@ impl Server {
                             .grant_teleport_grace(now + Duration::from_secs(5));
                         client.guard.reset_accepted_pos(pos, now);
                         client.latest_state.vel = [0.0; 3];
+                        client.life_generation = client.life_generation.wrapping_add(1).max(1);
+                        client.last_revive_at = Some(now);
                     }
                     let now_ms = self.elapsed_ms_u32(now);
                     self.lag_comp.record_sample(target_id, now_ms, pos);
@@ -8742,6 +8764,9 @@ impl Server {
                 recent_seated_frames: VecDeque::new(),
                 pending_join_msgs,
                 last_self_death_report: None,
+                life_generation: 1,
+                last_death_life_gen: None,
+                last_revive_at: None,
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
                 vehicle_cursor: 0,
@@ -9371,6 +9396,7 @@ impl Server {
                 match claim {
                     Ok(maybe_transfer) => {
                         if let Some(transfer) = maybe_transfer {
+                            self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
                             if self.owner_vehicle.get(&transfer.old_owner) == Some(&transfer.net_id)
                             {
                                 self.owner_vehicle.remove(&transfer.old_owner);
@@ -9549,25 +9575,49 @@ impl Server {
         }
     }
 
+    /// Deterministically freezes outgoing owner relay stamps and per-vehicle rx state when
+    /// vehicle authority leaves `old_owner` (exit, handoff, seat takeover, or migration — S07).
+    fn freeze_outgoing_vehicle_owner(&mut self, old_owner: PlayerId, net_id: NetEntityId) {
+        if self
+            .vehicle_relay_stamps
+            .get(&net_id)
+            .is_some_and(|(o, _)| *o == old_owner)
+        {
+            self.vehicle_relay_stamps.remove(&net_id);
+        }
+        if let Some(client) = self.clients.get_mut(&old_owner) {
+            client.vehicle_rx_seq.remove(&net_id);
+            client.last_vehicle_update_at.remove(&net_id);
+            client.recent_seated_frames.retain(|f| f.vehicle != net_id);
+            if client
+                .pending_vehicle_stamp
+                .is_some_and(|(id, _, _)| id == net_id)
+            {
+                client.pending_vehicle_stamp = None;
+            }
+        }
+    }
+
     fn exit_player_vehicle(&mut self, client_id: PlayerId, now: Instant) {
         let prev_seat = self.entity_authority.player_seat(client_id);
-        let prev_seat_veh =
-            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
-                prev_seat.map(|(net_id, _)| net_id)
+        let is_infinity = self.config.onesync_population_mode == OneSyncPopulationMode::Infinity;
+        if let Some((prev_veh_id, _)) = prev_seat {
+            let candidates: Vec<(PlayerId, [f32; 3], u32)> = if is_infinity {
+                self.clients
+                    .values()
+                    .filter(|c| c.has_state)
+                    .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
-        if let Some(prev_veh_id) = prev_seat_veh {
-            let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
-                .clients
-                .values()
-                .filter(|c| c.has_state)
-                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
-                .collect();
-            if let Some(transfer) =
-                self.entity_authority
-                    .handoff_on_vehicle_exit(client_id, prev_veh_id, &candidates)
-            {
+            if let Some(transfer) = self.entity_authority.handoff_on_vehicle_exit_mode(
+                client_id,
+                prev_veh_id,
+                &candidates,
+                is_infinity,
+            ) {
+                self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
                 Self::apply_owner_vehicle_handoff(
                     &mut self.owner_vehicle,
                     transfer.net_id,
@@ -9588,6 +9638,8 @@ impl Server {
                     None,
                     now,
                 );
+            } else {
+                self.freeze_outgoing_vehicle_owner(client_id, prev_veh_id);
             }
         } else {
             let _ = self.entity_authority.release_player_seat(client_id);
@@ -10623,6 +10675,16 @@ impl Server {
                         "shot hit claim"
                     );
                 }
+                // Re-read current routing buckets after `OnWeaponDamage` + `flush_script_outputs`
+                // in case a Lua hook moved either participant to another instance (B11).
+                let post_damage_shooter_bucket = self
+                    .clients
+                    .get(&client_id)
+                    .map_or(shooter_bucket, |c| c.routing_bucket);
+                let post_damage_victim_bucket = self
+                    .clients
+                    .get(&ack.victim_id)
+                    .map_or(post_damage_shooter_bucket, |c| c.routing_bucket);
                 if ack.accepted {
                     self.lag_comp.note_damage(ack.victim_id, now_ms);
                     if self.config.anticheat.enabled && ack.damage > 0.0 {
@@ -10632,11 +10694,19 @@ impl Server {
                         );
                     }
                     self.broadcast_reliable_in_bucket(
-                        shooter_bucket,
+                        post_damage_victim_bucket,
                         ReliableMsg::DamageAck(ack.clone()),
                         None,
                         now,
                     );
+                    if post_damage_shooter_bucket != post_damage_victim_bucket {
+                        self.broadcast_reliable_in_bucket(
+                            post_damage_shooter_bucket,
+                            ReliableMsg::DamageAck(ack.clone()),
+                            None,
+                            now,
+                        );
+                    }
                 } else {
                     // Rejected DamageAck sent UNICAST to shooter only (never leaks cross-bucket or amplifies N×!).
                     let _ = self.queue_client_reliable(
@@ -10647,6 +10717,9 @@ impl Server {
                     );
                 }
                 if ack.accepted && ack.lethal {
+                    if let Some(victim) = self.clients.get_mut(&ack.victim_id) {
+                        victim.last_death_life_gen = Some(victim.life_generation);
+                    }
                     let (victim_pos, victim_name) = self.clients.get(&ack.victim_id).map_or(
                         (ack.hit_pos, format!("Player {}", ack.victim_id.raw())),
                         |c| (c.latest_state.pos, c.nickname.clone()),
@@ -10656,7 +10729,7 @@ impl Server {
                         |c| c.nickname.clone(),
                     );
                     self.broadcast_reliable_in_bucket(
-                        shooter_bucket,
+                        post_damage_victim_bucket,
                         ReliableMsg::PlayerDied(PlayerDied {
                             player_id: ack.victim_id,
                             killer_id: Some(client_id),
@@ -10685,19 +10758,6 @@ impl Server {
                     feed_map.insert("x".to_owned(), ScriptValue::Float(f64::from(victim_pos[0])));
                     feed_map.insert("y".to_owned(), ScriptValue::Float(f64::from(victim_pos[1])));
                     feed_map.insert("z".to_owned(), ScriptValue::Float(f64::from(victim_pos[2])));
-                    if let Ok(payload) = encode_script_args(&[ScriptValue::Map(feed_map)]) {
-                        self.broadcast_reliable_in_bucket(
-                            shooter_bucket,
-                            ReliableMsg::NetEvent {
-                                target: EventTarget::Broadcast,
-                                sender_id: PlayerId::SERVER,
-                                name: "combat:kill_feed".to_owned(),
-                                payload,
-                            },
-                            None,
-                            now,
-                        );
-                    }
                     // Server Lua `playerDied(victimId, killerId, weaponHash, x, y, z)` hook so
                     // `americasm-death-respawn` activates downed state without trusting client reports.
                     self.script_revived_in_hook.clear();
@@ -10716,6 +10776,24 @@ impl Server {
                         );
                         self.flush_script_outputs(now);
                     }
+                    // Re-read shooter bucket after `playerDied` hook + `flush_script_outputs` (B11).
+                    let post_hook_shooter_bucket = self
+                        .clients
+                        .get(&client_id)
+                        .map_or(post_damage_shooter_bucket, |c| c.routing_bucket);
+                    if let Ok(payload) = encode_script_args(&[ScriptValue::Map(feed_map)]) {
+                        self.broadcast_reliable_in_bucket(
+                            post_hook_shooter_bucket,
+                            ReliableMsg::NetEvent {
+                                target: EventTarget::Broadcast,
+                                sender_id: PlayerId::SERVER,
+                                name: "combat:kill_feed".to_owned(),
+                                payload,
+                            },
+                            None,
+                            now,
+                        );
+                    }
                     if !self.script_owns_respawn(ack.victim_id) {
                         self.trigger_server_respawn(ack.victim_id, now);
                     }
@@ -10723,12 +10801,15 @@ impl Server {
             }
             ReliableMsg::PlayerDied(died) => {
                 let policy = self.config.rate_limit;
-                let (action, last_self_report, client_bucket) =
+                let (action, last_self_report, client_bucket, life_gen, last_death_gen, last_revive_at) =
                     match self.clients.get_mut(&client_id) {
                         Some(c) => (
                             c.guard.allow_event(&policy, now),
                             c.last_self_death_report,
                             c.routing_bucket,
+                            c.life_generation,
+                            c.last_death_life_gen,
+                            c.last_revive_at,
                         ),
                         None => return,
                     };
@@ -10743,6 +10824,24 @@ impl Server {
                 }
                 let server_confirmed_dead =
                     self.lag_comp.is_dead(client_id) || self.lag_comp.health(client_id) <= 0.0;
+                // B09: Reject delayed pre-revive or duplicate same-generation PlayerDied reports
+                // even after `has_pending_respawn` clears and >= 10 s elapsed since prior death.
+                if !server_confirmed_dead {
+                    let same_life_duplicate = last_death_gen == Some(life_gen);
+                    let post_revive_grace = last_revive_at.is_some_and(|revived_at| {
+                        now.saturating_duration_since(revived_at) < Duration::from_secs(3)
+                    });
+                    if same_life_duplicate || post_revive_grace {
+                        tracing::debug!(
+                            %client_id,
+                            life_gen,
+                            same_life_duplicate,
+                            post_revive_grace,
+                            "ignored stale or duplicate PlayerDied for current life generation"
+                        );
+                        return;
+                    }
+                }
                 let env_cooldown_ok = last_self_report.is_none_or(|prev| {
                     now.saturating_duration_since(prev) >= Duration::from_secs(10)
                 });
@@ -10756,6 +10855,7 @@ impl Server {
                 }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.last_self_death_report = Some(now);
+                    c.last_death_life_gen = Some(c.life_generation);
                 }
                 let authoritative_pos = self
                     .clients
@@ -12208,6 +12308,8 @@ impl Server {
             client.latest_state.heading = respawn.heading;
             client.latest_state.vel = [0.0; 3];
             client.has_state = true;
+            client.life_generation = client.life_generation.wrapping_add(1).max(1);
+            client.last_revive_at = Some(now);
         }
         let now_ms = self.elapsed_ms_u32(now);
         self.lag_comp.record_sample(player_id, now_ms, respawn.pos);
@@ -12246,6 +12348,7 @@ impl Server {
                     .entity_authority
                     .check_infinity_migrations_with_epoch(&self.scratch_player_positions);
                 for transfer in epoch_transfers {
+                    self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
                     self.onesync_epoch_migrations_total =
                         self.onesync_epoch_migrations_total.saturating_add(1);
                     let bucket = self.entity_authority.bucket_of(transfer.net_id);
@@ -12270,6 +12373,7 @@ impl Server {
                 if !self.scratch_migrations.is_empty() {
                     let mut migrations = std::mem::take(&mut self.scratch_migrations);
                     for transfer in migrations.drain(..) {
+                        self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
                         let bucket = self.entity_authority.bucket_of(transfer.net_id);
                         self.broadcast_reliable_in_bucket(
                             bucket,
@@ -13606,6 +13710,13 @@ impl Server {
             .entity_authority
             .migrate_all_on_disconnect_with_epoch(client_id, &remaining_players);
         for transfer in ownership_transfers {
+            self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
+            Self::apply_owner_vehicle_handoff(
+                &mut self.owner_vehicle,
+                transfer.net_id,
+                transfer.old_owner,
+                transfer.new_owner,
+            );
             self.onesync_epoch_migrations_total =
                 self.onesync_epoch_migrations_total.saturating_add(1);
             let bucket = self.entity_authority.bucket_of(transfer.net_id);
@@ -17577,6 +17688,256 @@ mod tests {
         assert!(
             inferred_ms.abs_diff(1_040) <= 2,
             "expected trapezoidal stamp ~1040 ms, got {inferred_ms} ms"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn s07_non_infinity_driver_exit_hands_off_to_passenger_and_freezes_outgoing_owner() {
+        let mut server = review_server();
+        // Explicitly verify default non-Infinity mode.
+        assert_ne!(
+            server.config.onesync_population_mode,
+            OneSyncPopulationMode::Infinity
+        );
+        let (driver, _c1) = review_connect(&mut server);
+        let (passenger, _c2) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        let s_driver = PlayerState {
+            player_id: driver,
+            seq: 1,
+            tick_ms: 1_000,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: 0,
+            pos: [10.0, 20.0, 30.0],
+            vel: [15.0, 0.0, 0.0],
+            veh_pos: [10.0, 20.0, 30.0],
+            veh_model: 0x56c8_a501,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(driver, s_driver, now);
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        server.handle_local_vehicle_state(
+            driver,
+            VehicleState {
+                net_id: car_id,
+                owner: driver,
+                model: 0x56c8_a501,
+                pos: [10.0, 20.0, 30.0],
+                vel: [15.0, 0.0, 0.0],
+                ..VehicleState::default()
+            },
+            7,
+            now,
+        );
+        // Passenger boards seat 1.
+        server.handle_local_state(
+            passenger,
+            PlayerState {
+                player_id: passenger,
+                seq: 1,
+                tick_ms: 1_010,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 1,
+                pos: [10.0, 20.0, 30.0],
+                veh_net_id: car_id,
+                veh_pos: [10.0, 20.0, 30.0],
+                veh_model: 0x56c8_a501,
+                ..PlayerState::default()
+            },
+            now + Duration::from_millis(10),
+        );
+        assert!(server.vehicle_relay_stamps.contains_key(&car_id));
+        assert!(
+            server
+                .clients
+                .get(&driver)
+                .unwrap()
+                .vehicle_rx_seq
+                .contains_key(&car_id)
+        );
+
+        // Driver exits the car: ownership must hand off to passenger and outgoing owner's
+        // relay stamp / rx_seq must be deterministically frozen/cleared.
+        server.exit_player_vehicle(driver, now + Duration::from_millis(40));
+        assert_eq!(
+            server.entity_authority.owner_of(car_id),
+            Some(passenger),
+            "non-Infinity driver exit must transfer ownership to remaining passenger"
+        );
+        assert!(
+            !server.vehicle_relay_stamps.contains_key(&car_id),
+            "outgoing owner's relay stamp was not cleared on handoff"
+        );
+        assert!(
+            !server
+                .clients
+                .get(&driver)
+                .unwrap()
+                .vehicle_rx_seq
+                .contains_key(&car_id),
+            "outgoing owner's vehicle_rx_seq was not cleared on handoff"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn s10_bucket_move_strips_queued_old_bucket_entity_bags_from_pending_join_msgs() {
+        let mut server = review_server();
+        let (pid, _c1) = review_connect(&mut server);
+        let prop_a = NetEntityId(501);
+        let prop_b = NetEntityId(502);
+        server
+            .entity_authority
+            .set_entity_bucket(prop_a, DEFAULT_ROUTING_BUCKET);
+        server.entity_authority.set_entity_bucket(prop_b, 7);
+        let mk_delta = |id: NetEntityId, key: &str| StateBagDelta {
+            target: BagTarget::Entity(id),
+            key: key.to_owned(),
+            value: BagValue::Str("{}".to_owned()),
+            revision: 1,
+            replicated: true,
+        };
+        if let Some(c) = server.clients.get_mut(&pid) {
+            c.pending_join_msgs
+                .push_back(ReliableMsg::StateBagDelta(mk_delta(prop_a, "prop:meta")));
+            c.pending_join_msgs
+                .push_back(ReliableMsg::StateBagBatch(vec![
+                    mk_delta(prop_a, "prop:meta"),
+                    mk_delta(prop_b, "prop:meta"),
+                ]));
+        }
+        assert!(server.set_player_routing_bucket(pid, 7));
+        let pending = &server.clients.get(&pid).unwrap().pending_join_msgs;
+        for msg in pending {
+            match msg {
+                ReliableMsg::StateBagDelta(d) => assert_ne!(d.target, BagTarget::Entity(prop_a)),
+                ReliableMsg::StateBagBatch(ds) => {
+                    assert!(ds.iter().all(|d| d.target != BagTarget::Entity(prop_a)));
+                }
+                _ => {}
+            }
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    fn b09_stale_player_died_after_revive_is_rejected_by_life_generation() {
+        let mut server = review_server();
+        server.sp_switches.server_controls_respawn = false;
+        let (pid, _c1) = review_connect(&mut server);
+        let t0 = server.started_at + Duration::from_secs(1);
+        // Death #1 in life_generation 1.
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [0.0, 0.0, 10.0],
+            }),
+            t0,
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().life_generation, 1);
+        assert_eq!(server.clients.get(&pid).unwrap().last_death_life_gen, Some(1));
+        // Duplicate PlayerDied 15 s later (past the old 10 s cooldown!) in the SAME life gen 1
+        // without a revive must be rejected.
+        let t_dup = t0 + Duration::from_secs(15);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [0.0, 0.0, 10.0],
+            }),
+            t_dup,
+        );
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_self_death_report,
+            Some(t0),
+            "duplicate same-generation PlayerDied bypassed life_generation guard"
+        );
+        // Authoritative respawn bumps life_generation -> 2 and sets last_revive_at.
+        let t_revive = t0 + Duration::from_secs(20);
+        server.trigger_server_respawn(pid, t_revive);
+        assert_eq!(server.clients.get(&pid).unwrap().life_generation, 2);
+        // Delayed pre-revive PlayerDied 1 s after revive (>10 s after t0!) must be rejected.
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [0.0, 0.0, 10.0],
+            }),
+            t_revive + Duration::from_secs(1),
+        );
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_self_death_report,
+            Some(t0),
+            "delayed pre-revive PlayerDied re-downed revived player"
+        );
+        // Genuine new death in life_generation 2 after post-revive grace is accepted!
+        let t_real = t_revive + Duration::from_secs(5);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [0.0, 0.0, 10.0],
+            }),
+            t_real,
+        );
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_self_death_report,
+            Some(t_real)
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().last_death_life_gen, Some(2));
+        server.shutdown();
+    }
+
+    #[test]
+    fn b11_revive_op_increments_life_generation_and_blocks_stale_pre_revive_death() {
+        let mut server = review_server();
+        server.sp_switches.server_controls_respawn = false;
+        let (pid, _c1) = review_connect(&mut server);
+        let t0 = server.started_at + Duration::from_secs(1);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [0.0, 0.0, 10.0],
+            }),
+            t0,
+        );
+        // Script revives player via ServerWorldOp::RevivePlayer 12 s later.
+        let t_revive = t0 + Duration::from_secs(12);
+        server.process_server_world_ops(
+            vec![americasm_scripting::ServerWorldOp::RevivePlayer {
+                target_id: pid,
+                health: 100.0,
+            }],
+            t_revive,
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().life_generation, 2);
+        // Delayed pre-revive PlayerDied 1 s later (>10 s after t0) must be ignored.
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [0.0, 0.0, 10.0],
+            }),
+            t_revive + Duration::from_secs(1),
+        );
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_self_death_report,
+            Some(t0)
         );
         server.shutdown();
     }

@@ -7,7 +7,7 @@
 //!   `CWeather::FindIndex` / `ForceNow` / `SetOverTime`, clean release on disconnect)
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -2960,6 +2960,75 @@ pub enum OwnVehSpot {
     Move { pos: [f32; 3], dir: &'static str },
 }
 
+/// Maximum number of desired authoritative world doors retained by `door_hash` (S09).
+pub const MAX_DESIRED_DOORS: usize = 2_048;
+
+/// Maximum door apply/restream probes performed per script tick (S09).
+pub const MAX_DOOR_PROBES_PER_TICK: usize = 16;
+
+/// Explicit 2.0.0 client capability matrix for replicated `ServerPed` entities (S11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerPedBodySupport {
+    /// Replicated `ServerPed` metadata (`ped:meta` state bag, bucket filtering, lifecycle,
+    /// blips/markers, and `replicated_peds()` inspection) is supported; native engine NPC ped
+    /// body spawning remains gated until live RAGE9 NPC ped AI/scenario verification lands.
+    MetadataOnly,
+}
+
+/// Reads the local player's authoritative routing bucket from `StateBagStore` (`0` default — S10).
+pub fn local_routing_bucket(
+    state_bags: &StateBagStore,
+    local_player_id: Option<PlayerId>,
+) -> u32 {
+    let Some(pid) = local_player_id else {
+        return 0;
+    };
+    match state_bags.get(BagTarget::Player(pid), "routing_bucket") {
+        Some(BagValue::Int(b)) if *b >= 0 => u32::try_from(*b).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Selects a farthest unoccupied non-local remote vehicle to evict when at `MAX_REMOTE_VEHICLES`
+/// so approaching occupied vehicles are never blocked by distant parked cars (S08).
+#[allow(clippy::too_many_arguments)]
+fn select_remote_vehicle_eviction(
+    vehicles: &HashMap<NetEntityId, RemoteVehicle>,
+    states: &[(NetEntityId, VehicleState)],
+    local_pos: [f32; 3],
+    local_player_id: Option<PlayerId>,
+    local_veh_ptr: Option<usize>,
+    local_veh_net_id: NetEntityId,
+    incoming_occupied: bool,
+    incoming_pos: [f32; 3],
+) -> Option<NetEntityId> {
+    let incoming_dist = dist_sq_3d(incoming_pos, local_pos).sqrt();
+    let mut victim: Option<(NetEntityId, f32)> = None;
+    for (&vid, rv) in vehicles {
+        if Some(rv.veh_ptr) == local_veh_ptr || vid == local_veh_net_id || rv.was_local_driver {
+            continue;
+        }
+        let state = states.iter().find(|(id, _)| *id == vid).map(|(_, st)| st);
+        if state.is_some_and(|st| {
+            !st.seat_occupants.is_empty()
+                || (st.owner.is_valid() && Some(st.owner) == local_player_id)
+        }) {
+            continue;
+        }
+        let pos = state.map_or(rv.last_pos, |st| st.pos);
+        let d = dist_sq_3d(pos, local_pos).sqrt();
+        if victim.is_none_or(|(_, best_d)| d > best_d) {
+            victim = Some((vid, d));
+        }
+    }
+    let (vid, victim_dist) = victim?;
+    if incoming_occupied || incoming_dist + 25.0 < victim_dist {
+        Some(vid)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
@@ -2994,7 +3063,12 @@ pub struct StandaloneWorldSync {
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
     env: EnvSyncState,
-    pending_doors: Vec<DoorState>,
+    /// Desired authoritative world door states deduplicated by `door_hash` (S09).
+    desired_doors: BTreeMap<u32, DoorState>,
+    /// Doors awaiting immediate apply or retry after an unstreamed chunk miss.
+    dirty_doors: BTreeSet<u32>,
+    /// Round-robin cursor over `desired_doors` for bounded restream verification.
+    door_retry_cursor: Option<u32>,
     applied_doors: HashMap<u32, DoorState>,
     /// Shots of other players relayed by the server, played on their characters next tick.
     pending_remote_shots: Vec<americasm_proto::combat_sync::RemoteShot>,
@@ -3011,9 +3085,19 @@ pub struct StandaloneWorldSync {
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
+    /// Cached `"prop:meta"` state-bag revisions so unchanged props are not re-parsed each frame (S10).
+    prop_bag_revisions: HashMap<NetEntityId, u64>,
+    /// Last routing bucket used to filter `replicated_props` (forces rebuild on bucket hop).
+    prop_sync_bucket: Option<u32>,
     /// Engine objects standing for `replicated_props` near the local player.
     engine_props: crate::world_props::EnginePropMirror,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
+    /// Cached `"ped:meta"` state-bag revisions (S10).
+    ped_bag_revisions: HashMap<NetEntityId, u64>,
+    /// Last routing bucket used to filter `replicated_peds`.
+    ped_sync_bucket: Option<u32>,
+    /// Whether the S11 `ServerPedBodySupport::MetadataOnly` notice was logged this session.
+    server_ped_matrix_logged: bool,
     onesync_pop_mode: String,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
@@ -3244,10 +3328,100 @@ impl StandaloneWorldSync {
     }
 
     pub fn queue_door_state(&mut self, door: DoorState) {
-        if self.pending_doors.len() >= 256 {
-            self.pending_doors.remove(0);
+        if !self.desired_doors.contains_key(&door.door_hash)
+            && self.desired_doors.len() >= MAX_DESIRED_DOORS
+            && let Some(&oldest_key) = self.desired_doors.keys().next()
+        {
+            self.desired_doors.remove(&oldest_key);
+            self.dirty_doors.remove(&oldest_key);
         }
-        self.pending_doors.push(door);
+        let hash = door.door_hash;
+        self.desired_doors.insert(hash, door);
+        self.dirty_doors.insert(hash);
+    }
+
+    /// Applies dirty and unapplied/restreamed desired doors within a bounded per-tick probe budget
+    /// (`MAX_DOOR_PROBES_PER_TICK` = 16). Doors whose native apply returns `false` (unstreamed
+    /// interior/chunk) stay in `desired_doors` for retry on later ticks instead of being dropped (S09).
+    pub(crate) fn step_desired_doors(&mut self, mut apply: impl FnMut(&DoorState) -> bool) -> usize {
+        if self.desired_doors.is_empty() {
+            self.dirty_doors.clear();
+            self.door_retry_cursor = None;
+            return 0;
+        }
+        let mut probed = 0usize;
+        let mut probed_hashes = [0u32; MAX_DOOR_PROBES_PER_TICK];
+
+        // 1. Prioritize newly received / dirty doors first.
+        let mut retry_later = Vec::new();
+        while probed < MAX_DOOR_PROBES_PER_TICK
+            && let Some(hash) = self.dirty_doors.pop_first()
+        {
+            let Some(door) = self.desired_doors.get(&hash).cloned() else {
+                continue;
+            };
+            probed_hashes[probed] = hash;
+            probed += 1;
+            if apply(&door) {
+                record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
+            } else {
+                retry_later.push(hash);
+            }
+        }
+        for hash in retry_later {
+            self.dirty_doors.insert(hash);
+        }
+
+        // 2. Use remaining budget to retry unapplied / restreamed doors round-robin.
+        if probed < MAX_DOOR_PROBES_PER_TICK && !self.desired_doors.is_empty() {
+            let start = self.door_retry_cursor;
+            let mut next_cursor = None;
+            let total = self.desired_doors.len();
+            let iter = match start {
+                Some(cursor) => self
+                    .desired_doors
+                    .range((std::ops::Bound::Excluded(cursor), std::ops::Bound::Unbounded))
+                    .chain(
+                        self.desired_doors
+                            .range((std::ops::Bound::Unbounded, std::ops::Bound::Included(cursor))),
+                    ),
+                None => self
+                    .desired_doors
+                    .range(..)
+                    .chain(self.desired_doors.range(0..0)),
+            };
+            let mut to_probe: Vec<DoorState> = Vec::new();
+            for (visited, (&hash, door)) in iter.enumerate() {
+                if probed + to_probe.len() >= MAX_DOOR_PROBES_PER_TICK || visited >= total {
+                    break;
+                }
+                next_cursor = Some(hash);
+                if probed_hashes[..probed].contains(&hash) {
+                    continue;
+                }
+                if self.applied_doors.get(&hash) != Some(door) {
+                    to_probe.push(door.clone());
+                }
+            }
+            self.door_retry_cursor = next_cursor;
+            for door in to_probe {
+                probed += 1;
+                if apply(&door) {
+                    record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
+                }
+            }
+        }
+        probed
+    }
+
+    /// Returns the desired authoritative [`DoorState`] tracked for `door_hash`, if any.
+    pub fn desired_door(&self, door_hash: u32) -> Option<&DoorState> {
+        self.desired_doors.get(&door_hash)
+    }
+
+    /// Returns the explicit 2.0.0 client capability mode for replicated `ServerPed` entities (S11).
+    pub const fn server_ped_body_support() -> ServerPedBodySupport {
+        ServerPedBodySupport::MetadataOnly
     }
 
     /// Returns the most recently applied [`DoorState`] for `door_hash`, if any.
@@ -3324,20 +3498,58 @@ impl StandaloneWorldSync {
         self.emotes.active_anim(player_id)
     }
 
-    /// Reconciles client-tracked replicated `WorldProp`s directly from `BagTarget::Entity(id)`
-    /// `"prop:meta"` state bags (removing deleted props cleanly).
+    /// Reconciles all client-tracked replicated `WorldProp`s from `BagTarget::Entity(id)`
+    /// `"prop:meta"` state bags without bucket filtering. Live world ticks use
+    /// [`Self::sync_replicated_props_for_bucket`] to isolate routing buckets (S10).
     pub fn sync_replicated_props(&mut self, state_bags: &StateBagStore) {
+        self.sync_replicated_props_inner(state_bags, None);
+    }
+
+    /// Reconciles client-tracked replicated `WorldProp`s filtered strictly to `local_bucket`,
+    /// caching parsed metadata by per-entity state-bag revision so unchanged props are not
+    /// re-parsed every frame and out-of-bucket solid props are immediately removed on bucket hop (S10).
+    pub fn sync_replicated_props_for_bucket(
+        &mut self,
+        state_bags: &StateBagStore,
+        local_bucket: u32,
+    ) {
+        self.sync_replicated_props_inner(state_bags, Some(local_bucket));
+    }
+
+    fn sync_replicated_props_inner(
+        &mut self,
+        state_bags: &StateBagStore,
+        filter_bucket: Option<u32>,
+    ) {
+        let bucket_changed = self.prop_sync_bucket != filter_bucket;
+        self.prop_sync_bucket = filter_bucket;
         let mut next: BTreeMap<NetEntityId, ReplicatedWorldProp> = BTreeMap::new();
+        let mut next_revs: HashMap<NetEntityId, u64> = HashMap::new();
         for delta in state_bags.replicated_snapshot() {
             if let BagTarget::Entity(net_id) = delta.target
                 && delta.key == WORLD_PROP_META_BAG_KEY
                 && let BagValue::Str(ref json) = delta.value
-                && let Some(prop) = parse_world_prop_meta_json(net_id, json)
             {
-                next.insert(net_id, prop);
+                if !bucket_changed
+                    && self.prop_bag_revisions.get(&net_id) == Some(&delta.revision)
+                    && let Some(existing) = self.replicated_props.get(&net_id)
+                {
+                    if filter_bucket.is_none_or(|b| existing.routing_bucket == b) {
+                        next.insert(net_id, existing.clone());
+                    }
+                    next_revs.insert(net_id, delta.revision);
+                    continue;
+                }
+                if let Some(prop) = parse_world_prop_meta_json(net_id, json) {
+                    next_revs.insert(net_id, delta.revision);
+                    if filter_bucket.is_none_or(|b| prop.routing_bucket == b) {
+                        next.insert(net_id, prop);
+                    }
+                }
             }
         }
         self.replicated_props = next;
+        self.prop_bag_revisions = next_revs;
     }
 
     /// Returns all currently replicated server-authoritative `WorldProp`s tracked on the client.
@@ -3345,18 +3557,53 @@ impl StandaloneWorldSync {
         &self.replicated_props
     }
 
-    /// Reconciles client-tracked replicated `ServerPed`s directly from `BagTarget::Entity(id)`
-    /// `"ped:meta"` state bags (anti-cloning 1:1 `NetEntityId` map + removal on delete/disconnect)
-    /// and caches the server's active `world:pop_mode` (`"off" | "vehicles" | "full"`).
+    /// Reconciles all client-tracked replicated `ServerPed`s from `BagTarget::Entity(id)`
+    /// `"ped:meta"` state bags without bucket filtering. Live world ticks use
+    /// [`Self::sync_replicated_peds_for_bucket`] to isolate routing buckets (S10/S11).
     pub fn sync_replicated_peds(&mut self, state_bags: &StateBagStore) {
+        self.sync_replicated_peds_inner(state_bags, None);
+    }
+
+    /// Reconciles client-tracked replicated `ServerPed`s filtered strictly to `local_bucket`,
+    /// caching parsed metadata by per-entity state-bag revision (S10/S11).
+    pub fn sync_replicated_peds_for_bucket(
+        &mut self,
+        state_bags: &StateBagStore,
+        local_bucket: u32,
+    ) {
+        self.sync_replicated_peds_inner(state_bags, Some(local_bucket));
+    }
+
+    fn sync_replicated_peds_inner(
+        &mut self,
+        state_bags: &StateBagStore,
+        filter_bucket: Option<u32>,
+    ) {
+        let bucket_changed = self.ped_sync_bucket != filter_bucket;
+        self.ped_sync_bucket = filter_bucket;
         let mut next: BTreeMap<NetEntityId, ReplicatedServerPed> = BTreeMap::new();
+        let mut next_revs: HashMap<NetEntityId, u64> = HashMap::new();
         for delta in state_bags.replicated_snapshot() {
             if let BagTarget::Entity(net_id) = delta.target
                 && delta.key == SERVER_PED_META_BAG_KEY
                 && let BagValue::Str(ref json) = delta.value
-                && let Some(ped) = parse_server_ped_meta_json(net_id, json)
             {
-                next.insert(net_id, ped);
+                if !bucket_changed
+                    && self.ped_bag_revisions.get(&net_id) == Some(&delta.revision)
+                    && let Some(existing) = self.replicated_peds.get(&net_id)
+                {
+                    if filter_bucket.is_none_or(|b| existing.routing_bucket == b) {
+                        next.insert(net_id, existing.clone());
+                    }
+                    next_revs.insert(net_id, delta.revision);
+                    continue;
+                }
+                if let Some(ped) = parse_server_ped_meta_json(net_id, json) {
+                    next_revs.insert(net_id, delta.revision);
+                    if filter_bucket.is_none_or(|b| ped.routing_bucket == b) {
+                        next.insert(net_id, ped);
+                    }
+                }
             } else if delta.target == BagTarget::Global
                 && delta.key == "world:pop_mode"
                 && let BagValue::Str(ref mode) = delta.value
@@ -3364,7 +3611,20 @@ impl StandaloneWorldSync {
                 self.onesync_pop_mode = mode.clone();
             }
         }
+        if !next.is_empty() && !self.server_ped_matrix_logged {
+            self.server_ped_matrix_logged = true;
+            crate::diag_log::log(
+                "server_ped_support",
+                &format!(
+                    "mode={:?} tracked={} bucket={:?} (metadata/bags/bucket replicated; engine NPC body spawn gated)",
+                    Self::server_ped_body_support(),
+                    next.len(),
+                    filter_bucket
+                ),
+            );
+        }
         self.replicated_peds = next;
+        self.ped_bag_revisions = next_revs;
     }
 
     /// Returns all currently replicated server-authoritative `ServerPed`s tracked on the client.
@@ -3988,15 +4248,10 @@ impl StandaloneWorldSync {
             release_world_env(title.base, &ws, &ext, &mut self.env);
         }
 
-        // 2. Apply queued authoritative world door state updates (`WorldSyncEvent::DoorState`).
-        if !self.pending_doors.is_empty() {
-            let doors = std::mem::take(&mut self.pending_doors);
-            for door in doors {
-                if unsafe { engine_apply_door_state(title.base, &cv, &door) } {
-                    record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
-                }
-            }
-        }
+        // 2. Apply queued & restreamed authoritative world door states (`WorldSyncEvent::DoorState`).
+        let _ = self.step_desired_doors(|door| unsafe {
+            engine_apply_door_state(title.base, &cv, door)
+        });
 
         // 2b. Shots other players fired, played on their avatar with the engine's own fire call
         //     (muzzle flash, sound, tracer). Cosmetic: the server applies the damage.
@@ -4259,16 +4514,40 @@ impl StandaloneWorldSync {
                 let _ = unsafe {
                     engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
                 };
+            } else if !is_stop {
+                // Avatar is still streaming in: retain persistent/looping emotes up to 15 s (S12).
+                self.emotes.defer_remote_anim(anim, now);
+            }
+        }
+        // Trigger deferred persistent emotes whose remote avatar has now finished spawning/streaming.
+        let ready_deferred = self.emotes.take_ready_deferred(|pid| {
+            self.avatars.get(&pid).is_some_and(|av| {
+                av.missing_comps == 0 && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+            })
+        });
+        for anim in ready_deferred {
+            if let Some(av) = self.avatars.get(&anim.player_id)
+                && av.missing_comps == 0
+                && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+            {
+                let _ = unsafe {
+                    engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
+                };
             }
         }
         let avatars = &self.avatars;
-        self.emotes
-            .retain_live(|pid| Some(pid) == local_player_id || avatars.contains_key(&pid));
+        self.emotes.retain_live_with_deadline(
+            now,
+            |pid| Some(pid) == local_player_id || avatars.contains_key(&pid),
+            |pid| remote_players.iter().any(|(rpid, _)| *rpid == pid),
+        );
         // Start emote clips whose set streamed in; keep playing ones updated.
         unsafe { crate::emote_clip::tick(Instant::now()) };
 
-        // 7. Reconcile replicated `WorldProp` and `ServerPed` entries from State Bags.
-        self.sync_replicated_props(state_bags);
+        // 7. Reconcile replicated `WorldProp` and `ServerPed` entries strictly for the local
+        //    player's authoritative routing bucket so zero solid cross-world ghost props leak (S10).
+        let local_bucket = local_routing_bucket(state_bags, local_player_id);
+        self.sync_replicated_props_for_bucket(state_bags, local_bucket);
         if local_ped >= MIN_USER_ADDR {
             unsafe {
                 self.engine_props.tick(
@@ -4281,7 +4560,7 @@ impl StandaloneWorldSync {
                 )
             };
         }
-        self.sync_replicated_peds(state_bags);
+        self.sync_replicated_peds_for_bucket(state_bags, local_bucket);
     }
 
     /// How many world props stand in the world as engine objects.
@@ -4510,7 +4789,9 @@ impl StandaloneWorldSync {
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
         self.passenger_redirect.reset();
-        self.pending_doors.clear();
+        self.desired_doors.clear();
+        self.dirty_doors.clear();
+        self.door_retry_cursor = None;
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
@@ -4523,7 +4804,12 @@ impl StandaloneWorldSync {
                 .remove_all(title.base, &title.world_3d_sync)
         };
         self.replicated_props.clear();
+        self.prop_bag_revisions.clear();
+        self.prop_sync_bucket = None;
         self.replicated_peds.clear();
+        self.ped_bag_revisions.clear();
+        self.ped_sync_bucket = None;
+        self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
@@ -5048,7 +5334,9 @@ impl StandaloneWorldSync {
         self.pending_local_swap = None;
         self.stale_local_reqs.clear();
         self.last_local_swap_at = None;
-        self.pending_doors.clear();
+        self.desired_doors.clear();
+        self.dirty_doors.clear();
+        self.door_retry_cursor = None;
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
@@ -5058,7 +5346,12 @@ impl StandaloneWorldSync {
         self.wardrobe_mgr.clear();
         self.engine_props.forget_all();
         self.replicated_props.clear();
+        self.prop_bag_revisions.clear();
+        self.prop_sync_bucket = None;
         self.replicated_peds.clear();
+        self.ped_bag_revisions.clear();
+        self.ped_sync_bucket = None;
+        self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
@@ -6577,8 +6870,40 @@ impl StandaloneWorldSync {
                         continue;
                     }
                 }
-                if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
+                if st.model == 0 {
                     continue;
+                }
+                if self.vehicles.len() >= MAX_REMOTE_VEHICLES {
+                    let incoming_occupied = !st.seat_occupants.is_empty()
+                        || (st.owner.is_valid() && Some(st.owner) == local_player_id);
+                    if let Some(victim_id) = select_remote_vehicle_eviction(
+                        &self.vehicles,
+                        remote_vehicles,
+                        local_pos,
+                        local_player_id,
+                        local_veh_ptr,
+                        local_veh_net_id,
+                        incoming_occupied,
+                        st.pos,
+                    ) && let Some(evicted) = self.vehicles.remove(&victim_id)
+                    {
+                        if is_valid_vehicle_entity(evicted.veh_ptr, evicted.handle, evicted.vtable)
+                        {
+                            unsafe {
+                                self.unseat_avatars_from(
+                                    base,
+                                    ext,
+                                    cv,
+                                    victim_id,
+                                    evicted.veh_ptr,
+                                    now,
+                                );
+                                self.destroy_vehicle_fenced(base, ws, &evicted);
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
                 }
                 if self
                     .veh_spawn_cooldown
@@ -13789,6 +14114,204 @@ mod layout_tests {
                 .vel,
             [0.0; 3]
         );
+    }
+
+    #[test]
+    fn s08_remote_vehicle_eviction_prefers_farthest_unoccupied_and_protects_occupied() {
+        let now = Instant::now();
+        let mut vehicles = HashMap::new();
+        let mut states = Vec::new();
+        let mk_rv = |ptr: usize, pos: [f32; 3]| RemoteVehicle {
+            veh_ptr: ptr,
+            handle: ptr as u32,
+            vtable: 0x1000,
+            model_hash: 0x1234,
+            last_pos: pos,
+            last_rot_quat: [0.0, 0.0, 0.0, 1.0],
+            interp: VehicleInterpBuffer::default(),
+            last_flags: 0,
+            steer_seen: false,
+            last_plate: String::new(),
+            last_color_primary: None,
+            last_color_secondary: None,
+            last_body_hp: None,
+            last_engine_hp: None,
+            spawned_at: now,
+            was_local_driver: false,
+            driver_entry: None,
+            driver_exit_grace_until: None,
+            local_exit_retry_at: None,
+            physics_fed_at: None,
+            parked_angle: ParkedAngle::default(),
+            physics_checked: false,
+            damage_proof: CarProtection::Unchecked,
+        };
+        // Car 1: parked at 100 m; Car 2: parked at 400 m; Car 3: occupied at 600 m.
+        vehicles.insert(NetEntityId(1), mk_rv(0x10000, [100.0, 0.0, 0.0]));
+        vehicles.insert(NetEntityId(2), mk_rv(0x20000, [400.0, 0.0, 0.0]));
+        vehicles.insert(NetEntityId(3), mk_rv(0x30000, [600.0, 0.0, 0.0]));
+        states.push((
+            NetEntityId(1),
+            VehicleState {
+                net_id: NetEntityId(1),
+                pos: [100.0, 0.0, 0.0],
+                ..VehicleState::default()
+            },
+        ));
+        states.push((
+            NetEntityId(2),
+            VehicleState {
+                net_id: NetEntityId(2),
+                pos: [400.0, 0.0, 0.0],
+                ..VehicleState::default()
+            },
+        ));
+        states.push((
+            NetEntityId(3),
+            VehicleState {
+                net_id: NetEntityId(3),
+                owner: PlayerId(5),
+                pos: [600.0, 0.0, 0.0],
+                seat_occupants: vec![(0, PlayerId(5))],
+                ..VehicleState::default()
+            },
+        ));
+        // Approaching occupied car evicts Car 2 (farthest unoccupied), NEVER Car 3 (occupied).
+        assert_eq!(
+            select_remote_vehicle_eviction(
+                &vehicles,
+                &states,
+                [0.0; 3],
+                Some(PlayerId(1)),
+                None,
+                NetEntityId::NONE,
+                true,
+                [20.0, 0.0, 0.0],
+            ),
+            Some(NetEntityId(2))
+        );
+        // Unoccupied car only 10 m closer than Car 2 is rejected by 25 m hysteresis.
+        assert_eq!(
+            select_remote_vehicle_eviction(
+                &vehicles,
+                &states,
+                [0.0; 3],
+                Some(PlayerId(1)),
+                None,
+                NetEntityId::NONE,
+                false,
+                [390.0, 0.0, 0.0],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn s09_desired_doors_deduplicate_beyond_256_and_retry_unstreamed_chunks() {
+        let mut ws = StandaloneWorldSync::new();
+        // Queue 300 distinct doors (exceeding old 256 FIFO cap) plus duplicate updates.
+        for i in 1..=300u32 {
+            ws.queue_door_state(DoorState {
+                door_hash: i,
+                locked: true,
+                open_ratio: 0.0,
+            });
+        }
+        // Update door 1 to unlocked: must coalesce in place without losing door 2..300.
+        ws.queue_door_state(DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 0.5,
+        });
+        assert_eq!(ws.desired_doors.len(), 300);
+        assert!(!ws.desired_door(1).unwrap().locked);
+        assert!(ws.desired_door(2).is_some(), "old 256 FIFO cap dropped door");
+
+        // Tick 1: door 1's chunk is NOT streamed yet (returns false), others succeed.
+        let mut chunk_streamed = false;
+        let probed = ws.step_desired_doors(|d| d.door_hash != 1 || chunk_streamed);
+        assert_eq!(probed, MAX_DOOR_PROBES_PER_TICK);
+        assert!(
+            ws.applied_door(1).is_none(),
+            "failed door must not be marked applied"
+        );
+        // Once chunk streams in, door 1 is retried on the next tick and applied!
+        chunk_streamed = true;
+        let _ = ws.step_desired_doors(|d| d.door_hash != 1 || chunk_streamed);
+        assert_eq!(
+            ws.applied_door(1).map(|d| (d.locked, d.open_ratio)),
+            Some((false, 0.5))
+        );
+    }
+
+    #[test]
+    fn s10_and_s11_replicated_props_and_peds_filter_strictly_by_local_routing_bucket() {
+        let mut ws = StandaloneWorldSync::new();
+        let mut bags = americasm_proto::StateBagStore::new();
+        let local_pid = PlayerId(1);
+        // Prop 10 and Ped 20 in bucket 0; Prop 11 and Ped 21 in bucket 4.
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(10)),
+            WORLD_PROP_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":100,"pos":[1.0,2.0,3.0],"heading":0.0,"bucket":0}"#.into(),
+            ),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(11)),
+            WORLD_PROP_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":101,"pos":[4.0,5.0,6.0],"heading":0.0,"bucket":4}"#.into(),
+            ),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(20)),
+            SERVER_PED_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":200,"pos":[1.0,2.0,3.0],"heading":0.0,"bucket":0}"#.into(),
+            ),
+            true,
+        );
+        bags.apply_authoritative(
+            BagTarget::Entity(NetEntityId(21)),
+            SERVER_PED_META_BAG_KEY,
+            BagValue::Str(
+                r#"{"model":201,"pos":[4.0,5.0,6.0],"heading":0.0,"bucket":4}"#.into(),
+            ),
+            true,
+        );
+
+        // Local player in bucket 0 sees ONLY bucket 0 props/peds.
+        let b0 = local_routing_bucket(&bags, Some(local_pid));
+        assert_eq!(b0, 0);
+        ws.sync_replicated_props_for_bucket(&bags, b0);
+        ws.sync_replicated_peds_for_bucket(&bags, b0);
+        assert!(ws.replicated_props().contains_key(&NetEntityId(10)));
+        assert!(!ws.replicated_props().contains_key(&NetEntityId(11)));
+        assert!(ws.replicated_peds().contains_key(&NetEntityId(20)));
+        assert!(!ws.replicated_peds().contains_key(&NetEntityId(21)));
+        assert_eq!(
+            StandaloneWorldSync::server_ped_body_support(),
+            ServerPedBodySupport::MetadataOnly
+        );
+
+        // Local player hops to bucket 4: bucket 0 props/peds immediately vanish, bucket 4 appear.
+        bags.apply_authoritative(
+            BagTarget::Player(local_pid),
+            "routing_bucket",
+            BagValue::Int(4),
+            true,
+        );
+        let b4 = local_routing_bucket(&bags, Some(local_pid));
+        assert_eq!(b4, 4);
+        ws.sync_replicated_props_for_bucket(&bags, b4);
+        ws.sync_replicated_peds_for_bucket(&bags, b4);
+        assert!(!ws.replicated_props().contains_key(&NetEntityId(10)));
+        assert!(ws.replicated_props().contains_key(&NetEntityId(11)));
+        assert!(!ws.replicated_peds().contains_key(&NetEntityId(20)));
+        assert!(ws.replicated_peds().contains_key(&NetEntityId(21)));
     }
 
     #[test]

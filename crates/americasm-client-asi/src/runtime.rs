@@ -1278,6 +1278,217 @@ const ASSET_PORT_BAG_WAIT: Duration = Duration::from_millis(1500);
 /// How often the resource monitor's per-resource metrics are re-collected on the game thread.
 const RESMON_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
+/// Maximum ticks to retry a failed local health/downed/revive native write before giving up (S13).
+const MAX_LOCAL_HEALTH_RETRIES: u8 = 15;
+
+/// Cold-start budget while waiting for the host emulator to finish shader/pipeline compilation
+/// and load the game title image before title attach (Issue #39 / M3-39-01).
+const AWAITING_TITLE_ATTACH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default cold-boot DXIL shader/pipeline compilation wait once the script-tick hook is armed
+/// (`M3-39-01`, overridable via `AMERICASM_FIRST_TICK_TIMEOUT_SECS`).
+const ARMED_COLD_SHADER_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Grace period after connect + live script ticks before bypassing an unrendered D3D12 overlay
+/// so `runtime.rs` never freezes a player in an invisible Character Creator (`M3-35-01`).
+const OVERLAY_PRESENT_BYPASS_AFTER: Duration = Duration::from_secs(5);
+
+/// Grace period after Save-Free Boot reaches `Ready` with streaming enabled before retrying a
+/// missing `LOCAL_PLAYER` ped (Issue #35 — AMD 7900 GRE stationary no-character load).
+const LOCAL_PED_STALL_GRACE: Duration = Duration::from_millis(1_500);
+const LOCAL_PED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_LOCAL_PED_RETRIES: u32 = 12;
+
+/// Decision for opening the modal Character Creator relative to D3D12 overlay readiness (`M3-35-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreatorOverlayGate {
+    /// Overlay has actually rendered a frame / captured the game HWND: safe to open Creator.
+    Ready,
+    /// Overlay hooks installed, still waiting briefly for first Present frame: hold opening.
+    WaitForPresent,
+    /// Overlay is disabled OR never rendered a frame after 5 s of live script ticks: bypass
+    /// the modal studio freeze so the player is never trapped with 0 HUD and 0 input.
+    BypassUnrendered,
+}
+
+fn evaluate_creator_overlay_gate(
+    overlay_active: bool,
+    captured_hwnd: usize,
+    overlay_fps: u32,
+    connected_elapsed: Option<Duration>,
+    has_script_tick: bool,
+) -> CreatorOverlayGate {
+    if !overlay_active {
+        return CreatorOverlayGate::BypassUnrendered;
+    }
+    if captured_hwnd != 0 || overlay_fps > 0 {
+        return CreatorOverlayGate::Ready;
+    }
+    if has_script_tick
+        && connected_elapsed.is_some_and(|elapsed| elapsed >= OVERLAY_PRESENT_BYPASS_AFTER)
+    {
+        CreatorOverlayGate::BypassUnrendered
+    } else {
+        CreatorOverlayGate::WaitForPresent
+    }
+}
+
+fn armed_first_tick_budget() -> Duration {
+    std::env::var("AMERICASM_FIRST_TICK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs >= 60)
+        .map_or(ARMED_COLD_SHADER_TIMEOUT, |secs| {
+            Duration::from_secs(secs.min(3_600))
+        })
+}
+
+/// Classifies why no script tick has fired yet during join (Issue #39).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstTickSource {
+    /// Title module has not even attached yet (e.g., Vodka/AMD shader/pipeline compilation).
+    AwaitingTitleAttach,
+    /// Script-tick hook or host ABI callback is installed; waiting for game startup/shaders.
+    HookInstalled,
+    /// Title attached, but script-tick hook installation genuinely failed.
+    HookFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstTickWaitOutcome {
+    KeepWaiting,
+    GiveUp(&'static str),
+}
+
+fn evaluate_first_tick_wait(
+    source: FirstTickSource,
+    since_connected: Duration,
+    since_attached: Option<Duration>,
+) -> FirstTickWaitOutcome {
+    match source {
+        FirstTickSource::AwaitingTitleAttach => {
+            if since_connected >= AWAITING_TITLE_ATTACH_TIMEOUT {
+                FirstTickWaitOutcome::GiveUp(
+                    "The game is still compiling shaders or starting up. Wait until it finishes loading, then reconnect.",
+                )
+            } else {
+                FirstTickWaitOutcome::KeepWaiting
+            }
+        }
+        FirstTickSource::HookInstalled => {
+            let wait = since_attached.unwrap_or(since_connected);
+            let budget = armed_first_tick_budget();
+            if wait >= budget {
+                FirstTickWaitOutcome::GiveUp(
+                    "The game did not finish compiling shaders or starting in time. Let it finish loading, then reconnect.",
+                )
+            } else {
+                FirstTickWaitOutcome::KeepWaiting
+            }
+        }
+        FirstTickSource::HookFailed => {
+            let wait = since_attached.unwrap_or(since_connected);
+            if wait >= first_tick_timeout(false) {
+                FirstTickWaitOutcome::GiveUp(
+                    "AmericasM could not hook this game build's script tick, so the world cannot sync. Update AmericasM or the game.",
+                )
+            } else {
+                FirstTickWaitOutcome::KeepWaiting
+            }
+        }
+    }
+}
+
+/// Evaluates whether the local player's environmental death is owned by a server death/respawn
+/// resource (B10 — checks `player:downed`, `death:respawnPending`, and `spawn:alive == false`).
+fn server_owns_local_death(
+    state_bags: &americasm_proto::StateBagStore,
+    local_pid: Option<PlayerId>,
+) -> bool {
+    let Some(pid) = local_pid else {
+        return false;
+    };
+    let target = BagTarget::Player(pid);
+    matches!(state_bags.get(target, "player:downed"), Some(BagValue::Bool(true)))
+        || matches!(
+            state_bags.get(target, "death:respawnPending"),
+            Some(BagValue::Bool(true))
+        )
+        || matches!(state_bags.get(target, "spawn:alive"), Some(BagValue::Bool(false)))
+}
+
+/// Grace period before releasing an unclaimed local environmental death (B10).
+fn env_death_release_timeout(server_controls_respawn: bool) -> Duration {
+    if server_controls_respawn {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(8)
+    }
+}
+
+/// Applies the native outcome of a queued `(hp, downed)` write; re-queues up to
+/// [`MAX_LOCAL_HEALTH_RETRIES`] ticks when a transient native write returns `false` (S13).
+#[allow(clippy::too_many_arguments)]
+fn apply_pending_local_health_outcome(
+    pending: &mut Option<(f32, bool)>,
+    retries: &mut u8,
+    hp: f32,
+    downed: bool,
+    downed_ok: bool,
+    revive_needed: bool,
+    revive_ok: bool,
+    health_ok: bool,
+) -> bool {
+    if downed_ok && (!revive_needed || revive_ok) && health_ok {
+        *retries = 0;
+        true
+    } else if *retries < MAX_LOCAL_HEALTH_RETRIES {
+        *retries = retries.saturating_add(1);
+        *pending = Some((hp, downed));
+        false
+    } else {
+        *retries = 0;
+        false
+    }
+}
+
+/// Bounded post-`Ready` recovery gate for Issue #35 (stationary world load with no local ped).
+/// Never fires before world streaming has passed the AMD session-settle gate.
+#[allow(clippy::too_many_arguments)]
+fn should_retry_missing_local_ped(
+    savefree_ready: bool,
+    streaming_enabled: bool,
+    frontend_or_paused: bool,
+    local_ped: usize,
+    missing_since: &mut Option<Instant>,
+    next_retry_at: &mut Option<Instant>,
+    retries: &mut u32,
+    now: Instant,
+) -> bool {
+    if local_ped != 0 {
+        *missing_since = None;
+        *next_retry_at = None;
+        *retries = 0;
+        return false;
+    }
+    if !savefree_ready || !streaming_enabled || frontend_or_paused {
+        return false;
+    }
+    let first = *missing_since.get_or_insert(now);
+    if now.saturating_duration_since(first) < LOCAL_PED_STALL_GRACE {
+        return false;
+    }
+    if *retries >= MAX_LOCAL_PED_RETRIES {
+        return false;
+    }
+    if next_retry_at.is_some_and(|at| now < at) {
+        return false;
+    }
+    *retries = retries.saturating_add(1);
+    *next_retry_at = Some(now + LOCAL_PED_RETRY_INTERVAL);
+    true
+}
+
 /// Cold boots can take over 105 s before the first script tick. Retain the
 /// full startup budget for a registered source while bounding a missing hook.
 fn first_tick_timeout(has_source: bool) -> Duration {
@@ -1627,6 +1838,16 @@ pub struct AsiRuntime {
     /// When the local ped died to the environment and is held downed waiting for the server's
     /// death-respawn flow; released after a grace period if no server resource takes it over.
     env_death_at: Option<Instant>,
+    /// Consecutive transient failures applying `pending_local_health` (S13).
+    local_health_apply_retries: u8,
+    /// When `attach_discovered` attached the game title module (Issue #39).
+    attached_at: Option<Instant>,
+    /// Whether `awaiting_title_attach` was already logged while shaders compile (Issue #39).
+    awaiting_title_logged: bool,
+    /// Post-`Ready` missing local ped recovery timers/count (Issue #35).
+    missing_local_ped_since: Option<Instant>,
+    local_ped_retry_at: Option<Instant>,
+    local_ped_retries: u32,
     /// When the last server respawn ran, and where it put the ped (death-loop check).
     last_respawn_exec: Option<(Instant, [f32; 3], f32)>,
     /// Watches the landing after a teleport (the area may not be streamed in yet).
@@ -1773,6 +1994,11 @@ impl AsiRuntime {
         self.downed_after_respawn = false;
         self.pending_local_health = None;
         self.env_death_at = None;
+        self.local_health_apply_retries = 0;
+        self.awaiting_title_logged = false;
+        self.missing_local_ped_since = None;
+        self.local_ped_retry_at = None;
+        self.local_ped_retries = 0;
         self.death_loop_fix = None;
         self.last_respawn_exec = None;
     }
@@ -2334,6 +2560,11 @@ impl AsiRuntime {
         self.local_health = 100.0;
         self.local_downed = false;
         self.env_death_at = None;
+        self.local_health_apply_retries = 0;
+        self.awaiting_title_logged = false;
+        self.missing_local_ped_since = None;
+        self.local_ped_retry_at = None;
+        self.local_ped_retries = 0;
         // The script tick still needs the old freeze marker to release a live ped.
         self.reset_downed_timers();
         self.engine_death_revives = 0;
@@ -2445,6 +2676,12 @@ impl AsiRuntime {
             hook_fired_weapons: std::collections::HashSet::new(),
             local_downed: false,
             env_death_at: None,
+            local_health_apply_retries: 0,
+            attached_at: None,
+            awaiting_title_logged: false,
+            missing_local_ped_since: None,
+            local_ped_retry_at: None,
+            local_ped_retries: 0,
             last_respawn_exec: None,
             landing_guard: None,
             death_loop_fix: None,
@@ -3176,6 +3413,8 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         set_creator_camera_override(None);
         crate::world_sync::set_block_ambient_vehicles(false);
         rt.title = Some(title);
+        rt.attached_at = Some(Instant::now());
+        rt.awaiting_title_logged = false;
         rt.tick_hook = tick_hook;
         rt.script_hook = script_hook;
         rt.veh_spawn_gate_hook = veh_spawn_gate_hook;
@@ -4862,7 +5101,15 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         Duration::from_millis(800)
     };
     if rt.transport.status() == ConnectionStatus::Connected && !rt.entered_world_notified {
-        rt.join_ready = if crate::overlay_d3d12::is_overlay_active() {
+        let overlay_presenting = crate::overlay_d3d12::captured_game_hwnd() != 0
+            || crate::overlay_d3d12::current_fps() > 0;
+        let overlay_unrendered_bypass = crate::overlay_d3d12::is_overlay_active()
+            && !overlay_presenting
+            && rt.last_script_tick.is_some()
+            && rt
+                .connected_at
+                .is_some_and(|t| t.elapsed() >= OVERLAY_PRESENT_BYPASS_AFTER);
+        rt.join_ready = if crate::overlay_d3d12::is_overlay_active() && !overlay_unrendered_bypass {
             update_join_progress(rt, loading_release_cap)
         } else {
             rt.world_ready
@@ -4872,30 +5119,44 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         };
     }
     // Entering the world needs the game thread: remote peds, vehicles and the local player are
-    // all driven from the script tick. If the build gave us no tick at all (no call-site hook and
-    // no host callback), the network poll thread alone would report a playable session that
-    // never syncs. Hold the loading screen and give up with a clear reason instead.
-    let has_tick_source = rt.tick_hook.is_some() || rt.host_tick_registered;
+    // all driven from the script tick. Distinguish Vodka/AMD cold shader compilation before title
+    // attach (`AwaitingTitleAttach`) from a genuinely failed hook (`HookFailed`) so slow shader
+    // compilation never triggers a false "could not hook this game build's script tick" error (#39).
+    let tick_source = if rt.tick_hook.is_some() || rt.host_tick_registered {
+        FirstTickSource::HookInstalled
+    } else if rt.title.is_none() {
+        FirstTickSource::AwaitingTitleAttach
+    } else {
+        FirstTickSource::HookFailed
+    };
     if rt.transport.status() == ConnectionStatus::Connected
         && !rt.entered_world_notified
         && rt.last_script_tick.is_none()
-        && rt
-            .connected_at
-            .is_some_and(|t| t.elapsed() >= first_tick_timeout(has_tick_source))
+        && let Some(connected_at) = rt.connected_at
     {
-        let reason = if has_tick_source {
-            "The game did not finish starting in four minutes. Let it finish loading, then reconnect."
-        } else {
-            "AmericasM could not hook this game build's script tick, so the world cannot sync. Update AmericasM or the game."
+        if tick_source == FirstTickSource::AwaitingTitleAttach && !rt.awaiting_title_logged {
+            rt.awaiting_title_logged = true;
+            crate::diag_log::log(
+                "awaiting_title_attach",
+                "connected while game shaders/pipelines are still loading; waiting for title attach",
+            );
         }
-        .to_owned();
-        crate::diag_log::log("no_game_tick", &reason);
-        rt.transport.disconnect("client has no game tick");
-        rt.end_session_state();
-        rt.last_error = Some(reason.clone());
-        let ep = rt.last_connected_endpoint.clone();
-        crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
-        return;
+        let since_connected = connected_at.elapsed();
+        let since_attached = rt
+            .attached_at
+            .map(|att| att.max(connected_at).elapsed());
+        if let FirstTickWaitOutcome::GiveUp(reason_str) =
+            evaluate_first_tick_wait(tick_source, since_connected, since_attached)
+        {
+            let reason = reason_str.to_owned();
+            crate::diag_log::log("no_game_tick", &reason);
+            rt.transport.disconnect("client has no game tick");
+            rt.end_session_state();
+            rt.last_error = Some(reason.clone());
+            let ep = rt.last_connected_endpoint.clone();
+            crate::overlay_d3d12::notify_unexpected_disconnect(ep.clone(), ep, reason);
+            return;
+        }
     }
     if rt.transport.status() == ConnectionStatus::Connected
         && !rt.entered_world_notified
@@ -5144,18 +5405,75 @@ fn run_script_tick_inner(paused: bool) {
     if pause_menu_visible {
         crate::pause_ui::sweep_from_tick();
     }
-    let local_ped = read_u64_safe(title.base + title.resolved.local_player)
+    let mut local_ped = read_u64_safe(title.base + title.resolved.local_player)
         .map(untag_ptr)
         .unwrap_or(0);
     let ped_pool_global = title.base + title.resolved.ped_pool;
-    let in_play = !frontend_or_paused
-        && local_ped != 0
-        && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
-    LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     let savefree_ready = rt
         .boot_machine
         .as_ref()
         .is_some_and(SaveFreeBootMachine::is_ready);
+    let streaming_enabled = rt
+        .boot_machine
+        .as_ref()
+        .is_some_and(|bm| bm.first_stream_enabled_at().is_some());
+    // Issue #35 recovery: if Save-Free Boot reached `Ready` after world streaming enabled, but
+    // `EnsureLocalPlayer` got `local_ped == 0` on a single cold AMD frame (leaving the player in
+    // a stationary camera with no character), retry creating the local player on a bounded backoff.
+    let mut missing_since = rt.missing_local_ped_since;
+    let mut next_retry = rt.local_ped_retry_at;
+    let mut ped_retries = rt.local_ped_retries;
+    let retry_local_ped = should_retry_missing_local_ped(
+        savefree_ready,
+        streaming_enabled,
+        frontend_or_paused,
+        local_ped,
+        &mut missing_since,
+        &mut next_retry,
+        &mut ped_retries,
+        now,
+    );
+    rt.missing_local_ped_since = missing_since;
+    rt.local_ped_retry_at = next_retry;
+    rt.local_ped_retries = ped_retries;
+    if retry_local_ped {
+        let spawn_pos = rt
+            .pending_respawn
+            .as_ref()
+            .map(|r| r.pos)
+            .or_else(|| rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos))
+            .unwrap_or(DEFAULT_SAVEFREE_SPAWN_POS);
+        let ped_model = rt
+            .pending_respawn
+            .as_ref()
+            .map(|r| r.ped_model)
+            .filter(|&m| m != 0)
+            .unwrap_or(rt.config.ped_model);
+        let mut ops = EngineBootOps::new(&title);
+        use crate::boot_spawn::BootEngineOps as _;
+        let created = ops.create_local_player(spawn_pos, ped_model);
+        let unfrozen = if created != 0 {
+            let u = ops.unfreeze_physics(created);
+            let _ = ops.clear_focus();
+            u
+        } else {
+            false
+        };
+        crate::diag_log::log(
+            "local_ped_stall_recovery",
+            &format!(
+                "attempt={} pos=[{:.1},{:.1},{:.1}] model=0x{:x} created=0x{:x} unfrozen={unfrozen}",
+                rt.local_ped_retries, spawn_pos[0], spawn_pos[1], spawn_pos[2], ped_model, created
+            ),
+        );
+        local_ped = read_u64_safe(title.base + title.resolved.local_player)
+            .map(untag_ptr)
+            .unwrap_or(created);
+    }
+    let in_play = !frontend_or_paused
+        && local_ped != 0
+        && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
+    LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     if !rt.world_ready {
         let occ = if in_play {
             ped_pool_occupied_count(ped_pool_global)
@@ -5784,18 +6102,15 @@ fn run_script_tick_inner(paused: bool) {
         );
     }
     if let Some(died_at) = rt.env_death_at {
-        let server_downed = rt.transport.local_player_id().is_some_and(|pid| {
-            matches!(
-                rt.transport
-                    .state_bags()
-                    .get(BagTarget::Player(pid), "player:downed"),
-                Some(BagValue::Bool(true))
-            )
-        });
+        let server_downed = server_owns_local_death(
+            rt.transport.state_bags(),
+            rt.transport.local_player_id(),
+        );
+        let release_timeout = env_death_release_timeout(rt.config.switches.server_controls_respawn);
         if !rt.local_downed || server_downed || rt.pending_respawn.is_some() {
-            // A server respawn/revive cleared it, or the death-respawn resource owns it now.
+            // A server respawn/revive cleared it, or a server death/respawn resource owns it now.
             rt.env_death_at = None;
-        } else if now.saturating_duration_since(died_at) >= Duration::from_secs(8) {
+        } else if now.saturating_duration_since(died_at) >= release_timeout {
             // No server resource took the death over: let the game's own respawn run.
             rt.env_death_at = None;
             rt.local_downed = false;
@@ -5803,7 +6118,10 @@ fn run_script_tick_inner(paused: bool) {
             rt.pending_local_health = Some((100.0, false));
             crate::diag_log::log(
                 "local_env_death_released",
-                "no server downed state after 8s",
+                &format!(
+                    "no server downed/respawn state after {}s",
+                    release_timeout.as_secs()
+                ),
             );
         }
     }
@@ -5836,43 +6154,70 @@ fn run_script_tick_inner(paused: bool) {
             if !downed {
                 rt.local_engine_dead = false;
             }
-            unsafe {
-                let _ =
+            let (downed_ok, revive_needed, revive_ok, health_ok) = unsafe {
+                let d_ok =
                     engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, downed);
                 // That set or cleared the engine's invincibility: the band guard is set again.
                 rt.band_guard_ped = 0;
-                if !downed
+                let need_revive = !downed
                     && (rt.downed_frozen_ped != 0
                         || engine_is_ped_dead_or_fatal(
                             title.base,
                             &title.combat_veh_sync,
                             local_ped,
-                        ))
-                {
-                    let _ = crate::world_sync::engine_revive_ped(
+                        ));
+                let r_ok = if need_revive {
+                    crate::world_sync::engine_revive_ped(
                         title.base,
                         &title.extended_sync,
                         &title.combat_veh_sync,
                         local_ped,
-                    );
-                }
-                let _ = engine_set_ped_health(
+                    )
+                } else {
+                    true
+                };
+                let h_ok = engine_set_ped_health(
                     title.base,
                     &title.combat_veh_sync,
                     local_ped,
                     hp,
                     downed,
                 );
-            }
-            rt.local_health_server = if downed {
-                0.0
-            } else {
-                hp.min(SERVER_FULL_HEALTH)
+                (d_ok, need_revive, r_ok, h_ok)
             };
-            rt.health_ref = Some(crate::world_sync::HealthRef::new(hp, now));
-            // The write can create the health component, which moves the threshold and the
-            // full health: read both again before the write settles.
-            rt.dead_threshold_at = None;
+            let prev_retries = rt.local_health_apply_retries;
+            let mut pending_health = rt.pending_local_health;
+            let mut health_retries = rt.local_health_apply_retries;
+            let applied = apply_pending_local_health_outcome(
+                &mut pending_health,
+                &mut health_retries,
+                hp,
+                downed,
+                downed_ok,
+                revive_needed,
+                revive_ok,
+                health_ok,
+            );
+            rt.pending_local_health = pending_health;
+            rt.local_health_apply_retries = health_retries;
+            if applied {
+                rt.local_health_server = if downed {
+                    0.0
+                } else {
+                    hp.min(SERVER_FULL_HEALTH)
+                };
+                rt.health_ref = Some(crate::world_sync::HealthRef::new(hp, now));
+                // The write can create the health component, which moves the threshold and the
+                // full health: read both again before the write settles.
+                rt.dead_threshold_at = None;
+            } else if rt.pending_local_health.is_none() {
+                crate::diag_log::log(
+                    "local_health_apply_failed",
+                    &format!(
+                        "hp={hp:.1} downed={downed} retries={prev_retries} downed_ok={downed_ok} revive_needed={revive_needed} revive_ok={revive_ok} health_ok={health_ok}"
+                    ),
+                );
+            }
         }
         // Keep a downed player lying on the floor until the server revives or respawns them.
         // The engine never lets the local player's health drop below its dead threshold (it
@@ -6546,13 +6891,40 @@ fn run_script_tick_inner(paused: bool) {
                     rt.world_sync.queue_local_model_swap(saved_model);
                 }
             } else if rt.pending_open_creator {
-                rt.pending_open_creator = false;
-                crate::overlay_d3d12::notify_character_required(&rt.config.nickname);
-                if !rt.creator_auto_swapped {
-                    rt.creator_auto_swapped = true;
-                    // Always run an async streamed local model swap on creator open so even a
-                    // save-free boot ped whose model wasn't resident yet streams in visibly!
-                    rt.world_sync.queue_local_model_swap(DEFAULT_RP_PED_MODEL);
+                // M3-35-01: Never open/freeze Character Creator unless the D3D12 overlay has
+                // actually presented a frame or captured the game HWND; otherwise bypass the
+                // studio freeze after 5 s of live ticks so AMD/multi-queue users are never
+                // trapped stationary facing a studio camera with 0 HUD and 0 input.
+                match evaluate_creator_overlay_gate(
+                    crate::overlay_d3d12::is_overlay_active(),
+                    crate::overlay_d3d12::captured_game_hwnd(),
+                    crate::overlay_d3d12::current_fps(),
+                    rt.connected_at.map(|t| t.elapsed()),
+                    rt.last_script_tick.is_some(),
+                ) {
+                    CreatorOverlayGate::Ready => {
+                        rt.pending_open_creator = false;
+                        crate::overlay_d3d12::notify_character_required(&rt.config.nickname);
+                        if !rt.creator_auto_swapped {
+                            rt.creator_auto_swapped = true;
+                            // Always run an async streamed local model swap on creator open so even a
+                            // save-free boot ped whose model wasn't resident yet streams in visibly!
+                            rt.world_sync.queue_local_model_swap(DEFAULT_RP_PED_MODEL);
+                        }
+                    }
+                    CreatorOverlayGate::WaitForPresent => {}
+                    CreatorOverlayGate::BypassUnrendered => {
+                        rt.pending_open_creator = false;
+                        crate::diag_log::log(
+                            "overlay_not_presenting_fallback",
+                            &format!(
+                                "bypassed modal Character Creator freeze: overlay_active={} hwnd=0x{:x} fps={}",
+                                crate::overlay_d3d12::is_overlay_active(),
+                                crate::overlay_d3d12::captured_game_hwnd(),
+                                crate::overlay_d3d12::current_fps()
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -9639,6 +10011,209 @@ mod tests {
             Some(LocalVehicleReport::Skip),
             "yielding_seat consumed StateSendPacer::due slot"
         );
+    }
+
+    #[test]
+    fn s13_failed_local_health_or_revive_write_requeues_with_bounded_retry() {
+        let mut pending = None;
+        let mut retries = 0u8;
+        // Transient revive failure re-queues the pending write instead of dropping it silently.
+        assert!(!apply_pending_local_health_outcome(
+            &mut pending,
+            &mut retries,
+            100.0,
+            false,
+            true,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(pending, Some((100.0, false)));
+        assert_eq!(retries, 1);
+        // Subsequent tick succeeds and resets retry counter.
+        let (hp, downed) = pending.take().unwrap();
+        assert!(apply_pending_local_health_outcome(
+            &mut pending,
+            &mut retries,
+            hp,
+            downed,
+            true,
+            true,
+            true,
+            true,
+        ));
+        assert_eq!(pending, None);
+        assert_eq!(retries, 0);
+        // Exhausting MAX_LOCAL_HEALTH_RETRIES stops re-queueing so missing optional RVAs never loop.
+        for _ in 0..=MAX_LOCAL_HEALTH_RETRIES {
+            let _ = apply_pending_local_health_outcome(
+                &mut pending,
+                &mut retries,
+                100.0,
+                false,
+                false,
+                false,
+                true,
+                false,
+            );
+            if pending.is_none() {
+                break;
+            }
+            pending = None;
+        }
+        assert_eq!(pending, None);
+        assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn b10_server_owns_local_death_recognizes_all_respawn_bags_and_server_switch() {
+        let mut bags = americasm_proto::StateBagStore::new();
+        let pid = PlayerId(4);
+        assert!(!server_owns_local_death(&bags, Some(pid)));
+        // Custom death resource using `death:respawnPending` (not `player:downed`).
+        bags.apply_authoritative(
+            BagTarget::Player(pid),
+            "death:respawnPending",
+            BagValue::Bool(true),
+            true,
+        );
+        assert!(server_owns_local_death(&bags, Some(pid)));
+        bags.apply_authoritative(
+            BagTarget::Player(pid),
+            "death:respawnPending",
+            BagValue::Bool(false),
+            true,
+        );
+        // Spawn resource setting `spawn:alive = false`.
+        bags.apply_authoritative(
+            BagTarget::Player(pid),
+            "spawn:alive",
+            BagValue::Bool(false),
+            true,
+        );
+        assert!(server_owns_local_death(&bags, Some(pid)));
+        assert!(env_death_release_timeout(true) > env_death_release_timeout(false));
+    }
+
+    #[test]
+    fn issue39_cold_shader_compile_before_title_attach_never_claims_hook_failed() {
+        // After 90 s of Vodka shader compilation with no title attached yet, we MUST keep waiting
+        // instead of hitting the 45 s HookFailed timeout!
+        assert_eq!(
+            evaluate_first_tick_wait(
+                FirstTickSource::AwaitingTitleAttach,
+                Duration::from_secs(90),
+                None,
+            ),
+            FirstTickWaitOutcome::KeepWaiting
+        );
+        // Even if title finally attaches at 90 s with hook installed, cold DXIL shader compile
+        // keeps waiting past 240 s up to ARMED_COLD_SHADER_TIMEOUT (900 s) without dropping session.
+        assert_eq!(
+            evaluate_first_tick_wait(
+                FirstTickSource::HookInstalled,
+                Duration::from_secs(400),
+                Some(Duration::from_secs(310)),
+            ),
+            FirstTickWaitOutcome::KeepWaiting
+        );
+        // Only genuinely failed hook AFTER title attach reports "could not hook".
+        let FirstTickWaitOutcome::GiveUp(msg) = evaluate_first_tick_wait(
+            FirstTickSource::HookFailed,
+            Duration::from_secs(50),
+            Some(Duration::from_secs(46)),
+        ) else {
+            panic!("expected HookFailed to give up after 45 s post-attach");
+        };
+        assert!(msg.contains("could not hook"));
+    }
+
+    #[test]
+    fn m3_35_01_unrendered_overlay_never_freezes_player_in_invisible_creator() {
+        // Overlay hooks installed, 0 rendered frames, 0 HWND, early boot (< 5 s): wait, don't freeze!
+        assert_eq!(
+            evaluate_creator_overlay_gate(true, 0, 0, Some(Duration::from_secs(2)), true),
+            CreatorOverlayGate::WaitForPresent
+        );
+        // After 5 s of live script ticks with 0 rendered frames / 0 HWND: bypass modal freeze!
+        assert_eq!(
+            evaluate_creator_overlay_gate(true, 0, 0, Some(Duration::from_secs(6)), true),
+            CreatorOverlayGate::BypassUnrendered
+        );
+        // Once overlay actually captures HWND or renders frames: Ready!
+        assert_eq!(
+            evaluate_creator_overlay_gate(true, 0x1234, 60, Some(Duration::from_secs(1)), true),
+            CreatorOverlayGate::Ready
+        );
+        assert_eq!(
+            evaluate_creator_overlay_gate(true, 0, 60, Some(Duration::from_secs(1)), true),
+            CreatorOverlayGate::Ready
+        );
+    }
+
+    #[test]
+    fn issue35_missing_local_ped_stall_recovery_waits_for_streaming_then_retries_bounded() {
+        let t0 = Instant::now();
+        let mut missing_since = None;
+        let mut next_retry = None;
+        let mut retries = 0u32;
+        // Must NEVER fire before world streaming cleared the AMD session-settle gate!
+        assert!(!should_retry_missing_local_ped(
+            true,
+            false,
+            false,
+            0,
+            &mut missing_since,
+            &mut next_retry,
+            &mut retries,
+            t0,
+        ));
+        // Streaming enabled, ped still 0: waits LOCAL_PED_STALL_GRACE (1.5 s).
+        assert!(!should_retry_missing_local_ped(
+            true,
+            true,
+            false,
+            0,
+            &mut missing_since,
+            &mut next_retry,
+            &mut retries,
+            t0,
+        ));
+        assert!(should_retry_missing_local_ped(
+            true,
+            true,
+            false,
+            0,
+            &mut missing_since,
+            &mut next_retry,
+            &mut retries,
+            t0 + LOCAL_PED_STALL_GRACE,
+        ));
+        assert_eq!(retries, 1);
+        // Backoff prevents immediate retry on the very next frame.
+        assert!(!should_retry_missing_local_ped(
+            true,
+            true,
+            false,
+            0,
+            &mut missing_since,
+            &mut next_retry,
+            &mut retries,
+            t0 + LOCAL_PED_STALL_GRACE + Duration::from_millis(500),
+        ));
+        // Once ped spawns (non-zero), state resets cleanly.
+        assert!(!should_retry_missing_local_ped(
+            true,
+            true,
+            false,
+            0x2000_0000,
+            &mut missing_since,
+            &mut next_retry,
+            &mut retries,
+            t0 + LOCAL_PED_STALL_GRACE + Duration::from_secs(1),
+        ));
+        assert_eq!(retries, 0);
+        assert!(missing_since.is_none());
     }
 
     #[test]
