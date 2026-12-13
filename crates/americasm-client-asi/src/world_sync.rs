@@ -2779,10 +2779,9 @@ struct RemoteVehicle {
     /// body was checked again a second later (v10.20).
     physics_fed_at: Option<Instant>,
     physics_checked: bool,
-    /// `car_physics = wake`: this car was made damage-proof on our screen. An awake copy that hit
-    /// a wall took damage locally and caught fire while the owner's car was fine; damage belongs
-    /// to the owner. Cleared when we drive it ourselves.
-    damage_proof: bool,
+    /// Wake requires owner-only damage. Cache refusal for this binding so
+    /// unsupported cars stay on pose updates without a retry every frame.
+    damage_proof: CarProtection,
 }
 
 #[derive(Default)]
@@ -6014,7 +6013,7 @@ impl StandaloneWorldSync {
                             driver_exit_grace_until: None,
                             physics_fed_at: None,
                             physics_checked: false,
-                            damage_proof: false,
+                            damage_proof: CarProtection::Unchecked,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -6054,11 +6053,11 @@ impl StandaloneWorldSync {
                 {
                     rv.driver_entry = seat_of_handle(&seats, handle);
                 }
-                if rv.damage_proof {
+                if rv.damage_proof == CarProtection::Applied {
                     // Our car now: the engine's own damage applies again.
                     // SAFETY: live tracked car on the script thread; verified RVA.
                     unsafe { engine_set_ped_invincible(base, cv, rv.veh_ptr, false) };
-                    rv.damage_proof = false;
+                    rv.damage_proof = CarProtection::Unchecked;
                     crate::diag_log::log("car_damage_proof", &format!("vid={} on=false", vid.0));
                 }
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
@@ -6265,7 +6264,7 @@ impl StandaloneWorldSync {
                 driver_exit_grace_until: None,
                 physics_fed_at: None,
                 physics_checked: false,
-                damage_proof: false,
+                damage_proof: CarProtection::Unchecked,
             },
         );
         if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -8946,12 +8945,19 @@ impl StandaloneWorldSync {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CarProtection {
+    Unchecked,
+    Refused,
+    Applied,
+}
+
 /// What happened when a remote car was handed its network motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CarFeed {
     /// Body awake, velocity and spin set.
     Fed,
-    /// The engine refused the wake or only queued it this frame (tried again next frame).
+    /// Protection was unavailable or the engine declined the wake.
     Refused,
     /// No body or a missing signature.
     NoBody,
@@ -9024,15 +9030,23 @@ unsafe fn drive_car_physics(
     ang_vel: [f32; 3],
     now: Instant,
 ) -> CarFeed {
-    if !rv.damage_proof {
-        // An awake copy collides for real; only its owner's game may damage it.
-        // SAFETY: live remote car on the script thread; verified RVA.
-        let ok = unsafe { engine_set_ped_invincible(base, cv, rv.veh_ptr, true) };
-        rv.damage_proof = true;
+    if rv.damage_proof == CarProtection::Unchecked {
+        // The current health setter rejects vehicles. Keep the interpolated
+        // pose instead of waking a copy that can take damage on this client.
+        // SAFETY: live entity on the script thread. The wrapper checks its type.
+        let applied = unsafe { engine_set_ped_invincible(base, cv, rv.veh_ptr, true) };
+        rv.damage_proof = if applied {
+            CarProtection::Applied
+        } else {
+            CarProtection::Refused
+        };
         crate::diag_log::log(
             "car_damage_proof",
-            &format!("vid={} on=true call={ok}", vid.0),
+            &format!("vid={} on={applied} wake={:?}", vid.0, rv.damage_proof),
         );
+    }
+    if rv.damage_proof != CarProtection::Applied {
+        return CarFeed::Refused;
     }
     let (feed, before) = unsafe { wake_and_feed_car(base, cv, rv.handle, vel, ang_vel) };
     // Every frame: the engine may rebuild the filter when the body changes level state.
@@ -11342,11 +11356,11 @@ pub unsafe fn engine_request_ped_ragdoll(
     !unsafe { f(ped_handle, min_ms, max_ms, flags) }.is_null()
 }
 
-/// Makes the engine leave an entity's health alone (`entity_set_invincible`; a ped, or a remote
-/// car under `car_physics = wake`). Returns whether the call is there.
+/// Only dispatch the health setter for a ped. The resolved routine can fault
+/// on a vehicle despite its generic name. A refused call changes no state.
 ///
 /// # Safety
-/// Must run on the main script tick thread with a valid `ped` pointer.
+/// Main script tick with a live entity and a verified setter RVA.
 pub unsafe fn engine_set_ped_invincible(
     base: usize,
     cv: &ResolvedCombatVehicleSync,
@@ -11356,7 +11370,11 @@ pub unsafe fn engine_set_ped_invincible(
     let Some(rva) = cv.entity_set_invincible else {
         return false;
     };
-    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(ped)
+        || read_u8_safe(ped + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_PED)
+        || !read_u32_safe(ped + ENTITY_HANDLE_OFF).is_some_and(is_valid_ped_handle)
+    {
         return false;
     }
     type SetInvFn = unsafe extern "C" fn(*mut u8, u8);
@@ -13421,14 +13439,14 @@ mod layout_tests {
         }
     }
 
-    #[test]
-    fn vehicle_binding_does_not_follow_the_address_into_the_next_engine_handle() {
-        let mut world = StandaloneWorldSync::new();
-        let id = NetEntityId(19);
-        let mut slot = [0u8; 256];
+    fn bind_test_vehicle(
+        world: &mut StandaloneWorldSync,
+        id: NetEntityId,
+        slot: &mut [u8; 256],
+        handle: u32,
+    ) {
         let ptr = slot.as_ptr() as usize;
         let vtable = 0x1234_9870usize;
-        let handle = 0x20000027u32;
         let rot = [0., 0., 0., 1.];
         slot[..size_of::<usize>()].copy_from_slice(&vtable.to_ne_bytes());
         slot[ENTITY_TYPE_OFF] = ENTITY_TYPE_VEHICLE;
@@ -13456,9 +13474,82 @@ mod layout_tests {
                 driver_exit_grace_until: None,
                 physics_fed_at: None,
                 physics_checked: false,
-                damage_proof: false,
+                damage_proof: CarProtection::Unchecked,
             },
         );
+    }
+
+    #[test]
+    fn car_wake_requires_confirmed_protection_before_feeding_motion() {
+        let mut world = StandaloneWorldSync::new();
+        let id = NetEntityId(19);
+        let mut slot = [0u8; 256];
+        bind_test_vehicle(&mut world, id, &mut slot, 0x0044_002c);
+        let rv = world.vehicles.get_mut(&id).unwrap();
+        let missing = ResolvedCombatVehicleSync::default();
+        for _ in 0..2 {
+            // SAFETY: local fixture with no callable engine functions.
+            let feed = unsafe {
+                drive_car_physics(
+                    0x1000_0000,
+                    &missing,
+                    id,
+                    rv,
+                    [4., 0., 0.],
+                    [0.; 3],
+                    Instant::now(),
+                )
+            };
+            assert_eq!(rv.damage_proof, CarProtection::Refused);
+            assert_eq!(feed, CarFeed::Refused);
+            assert!(rv.physics_fed_at.is_none());
+        }
+    }
+
+    #[test]
+    fn car_wake_rejects_a_ped_only_health_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count_call(_entity: *mut u8, _on: u8) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let base = count_call as *const () as usize;
+        let cb = ResolvedCombatVehicleSync {
+            entity_set_invincible: Some(0),
+            ..Default::default()
+        };
+        let mut slot = [0u8; 256];
+        let id = NetEntityId(19);
+        let mut world = StandaloneWorldSync::new();
+        bind_test_vehicle(&mut world, id, &mut slot, 0x0044_002c);
+        let rv = world.vehicles.get_mut(&id).unwrap();
+        for _ in 0..2 {
+            // SAFETY: local fixture with only one resolved function, the
+            // counting stub. Neither the engine nor a real body is involved.
+            let feed = unsafe {
+                drive_car_physics(base, &cb, id, rv, [4., 0., 0.], [0.; 3], Instant::now())
+            };
+            assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(feed, CarFeed::Refused);
+            assert!(rv.physics_fed_at.is_none());
+        }
+        // The same callback should still be reached for a genuine ped.
+        slot[ENTITY_TYPE_OFF] = ENTITY_TYPE_PED;
+        slot[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4]
+            .copy_from_slice(&0x0086_0000u32.to_ne_bytes());
+        // SAFETY: the live local fixture and the counting stub above.
+        assert!(unsafe { engine_set_ped_invincible(base, &cb, slot.as_ptr() as usize, true) });
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn vehicle_binding_does_not_follow_the_address_into_the_next_engine_handle() {
+        let mut world = StandaloneWorldSync::new();
+        let id = NetEntityId(19);
+        let mut slot = [0u8; 256];
+        let ptr = slot.as_ptr() as usize;
+        let handle = 0x20000027u32;
+        bind_test_vehicle(&mut world, id, &mut slot, handle);
         let both = |world: &StandaloneWorldSync| {
             (world.net_id_for_veh_ptr(ptr), world.veh_ptr_for_net_id(id))
         };
