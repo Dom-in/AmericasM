@@ -852,68 +852,23 @@ pub fn try_delta_update_asi(
     target_dir: &Path,
     assets: &[GitHubReleaseAsset],
     expected_pubkey_hex: &str,
-    mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, InstallerError>,
+    fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, InstallerError>,
     on_progress: &mut impl FnMut(u8, &str),
 ) -> Option<Vec<u8>> {
     let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())?;
-    let installed = target_dir.join(MODS_SUBDIR).join(ASI_FILENAME);
-    let meta = fs::symlink_metadata(&installed).ok()?;
-    if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_ASI_BYTES {
-        return None;
-    }
-    let old_bytes = fs::read(&installed).ok()?;
-    let pre_hex = blake3::hash(&old_bytes).to_hex().to_string();
-    let wanted = delta_patch_asset_name(&pre_hex);
-    let asset = assets.iter().find(|a| a.name == wanted)?;
-    validate_allowed_https_url(&asset.browser_download_url, GITHUB_ASSET_ALLOWED_HOSTS).ok()?;
-    on_progress(40, "Downloading only what changed...");
-    let patch = match fetch(&asset.browser_download_url, MAX_ASI_BYTES as usize) {
-        Ok(p) => p,
-        Err(_) => {
-            on_progress(
-                40,
-                "The small update could not be downloaded; getting the full file...",
-            );
-            return None;
-        }
-    };
-    match crate::delta_patch::verify_and_apply_delta_patch(&old_bytes, &patch, &pubkey) {
-        Ok((new_bytes, _ops)) => {
-            on_progress(
-                52,
-                &format!(
-                    "Downloaded {} KB instead of {} KB.",
-                    patch.len().div_ceil(1024),
-                    new_bytes.len().div_ceil(1024)
-                ),
-            );
-            Some(new_bytes)
-        }
-        Err(_) => {
-            on_progress(
-                40,
-                "The small update did not fit this install; getting the full file...",
-            );
-            None
-        }
-    }
+    rebuild_signed_delta(target_dir, assets, &pubkey, |_| true, fetch, on_progress)
 }
 
-/// Like [`try_delta_update_asi`], but binds the reconstructed bytes to the chosen release's
-/// signed detached sidecar (`asi_sig`, `asi_asset_name`, `expected_version`) BEFORE reporting
-/// bandwidth savings or returning `Some`. Returns `None` on any mismatch so the caller retries
-/// the full download once. Never writes anything.
-pub fn try_delta_update_asi_for_sidecar(
+// Verify the patch signature and both hashes in one place. Release downloads
+// must additionally match the selected release before announcing any savings.
+fn rebuild_signed_delta(
     target_dir: &Path,
     assets: &[GitHubReleaseAsset],
-    expected_pubkey_hex: &str,
-    expected_version: &str,
-    asi_asset_name: &str,
-    asi_sig: &AsiReleaseSignature,
+    pubkey: &[u8; 32],
+    matches_release: impl FnOnce(&[u8]) -> bool,
     mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, InstallerError>,
     on_progress: &mut impl FnMut(u8, &str),
 ) -> Option<Vec<u8>> {
-    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())?;
     let installed = target_dir.join(MODS_SUBDIR).join(ASI_FILENAME);
     let meta = fs::symlink_metadata(&installed).ok()?;
     if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_ASI_BYTES {
@@ -935,17 +890,9 @@ pub fn try_delta_update_asi_for_sidecar(
             return None;
         }
     };
-    match crate::delta_patch::verify_and_apply_delta_patch(&old_bytes, &patch, &pubkey) {
+    match crate::delta_patch::verify_and_apply_delta_patch(&old_bytes, &patch, pubkey) {
         Ok((new_bytes, _ops)) => {
-            if verify_asi_bytes(
-                &new_bytes,
-                asi_asset_name,
-                Some(expected_version),
-                asi_sig,
-                &pubkey,
-            )
-            .is_err()
-            {
+            if !matches_release(&new_bytes) {
                 on_progress(
                     40,
                     "The small update targeted a different release; getting the full file...",
@@ -1007,13 +954,20 @@ pub fn fetch_verified_asi_for_release(
         )));
     }
 
-    if let Some(rebuilt) = try_delta_update_asi_for_sidecar(
+    if let Some(rebuilt) = rebuild_signed_delta(
         target_dir,
         &release.assets,
-        expected_pubkey_hex,
-        &release.version,
-        &asi_asset.name,
-        &asi_sig,
+        &pubkey,
+        |bytes| {
+            verify_asi_bytes(
+                bytes,
+                &asi_asset.name,
+                Some(&release.version),
+                &asi_sig,
+                &pubkey,
+            )
+            .is_ok()
+        },
         &mut fetch,
         on_progress,
     ) {

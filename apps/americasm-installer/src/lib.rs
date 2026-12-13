@@ -88,7 +88,7 @@ pub use updater::{
     perform_signed_github_update, perform_signed_github_update_with_progress,
     plan_signed_update_for_release, read_installed_version, recover_interrupted_update,
     release_is_complete, release_list_url_for, release_replaces_running_setup,
-    resolve_github_release_check, try_delta_update_asi, try_delta_update_asi_for_sidecar,
+    resolve_github_release_check, try_delta_update_asi,
     try_recover_interrupted_update, verified_release_floor,
 };
 pub use winhttp::{
