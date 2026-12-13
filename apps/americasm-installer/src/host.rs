@@ -843,6 +843,20 @@ impl HostProfile {
         for name in [prefix.as_str(), "LARP"] {
             env.insert(format!("{name}_DLSS_PATH"), text(bin_dir.join("dlss")));
             env.insert(format!("{name}_FSR_PATH"), text(bin_dir.join("fsr")));
+            env.insert(format!("{name}_XESS_PATH"), text(bin_dir.join("xess")));
+        }
+        // Frame generation through NVIDIA Streamline, and on RTX 20/30/40 the MFG-Unlocker
+        // VODKA's runtime downloader installs beside it: set as VODKA's own launcher sets them,
+        // only when the files are there (without them the host keeps its frame generation off).
+        let streamline = bin_dir.join("streamline");
+        if streamline.join("sl.interposer.dll").is_file() {
+            let unlocker = bin_dir.join("mfg").join("MFGUnlocker.dll");
+            for name in [prefix.as_str(), "LARP"] {
+                env.insert(format!("{name}_STREAMLINE_DIR"), text(streamline.clone()));
+                if unlocker.is_file() {
+                    env.insert(format!("{name}_MFG_UNLOCKER"), text(unlocker.clone()));
+                }
+            }
         }
         // Hosts with a mods-folder variable (VODKA and its forks) also read this folder, so the
         // standard install location works there even when no profile names the right one.
@@ -1223,6 +1237,56 @@ mod tests {
         // The built-in hosts keep larp's command line.
         let larp = detect("root", &["bin/larp.exe"]).unwrap();
         assert_eq!(larp.custom_launch_args(&game, Path::new("root")), None);
+    }
+
+    #[test]
+    fn frame_generation_runtimes_are_passed_only_when_installed() {
+        let root =
+            std::env::temp_dir().join(format!("americasm_host_runtimes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vodka = profile(
+            builtin_specs()
+                .into_iter()
+                .find(|s| s.name == "vodka")
+                .unwrap(),
+            root.join("vodka.exe"),
+            HostSource::BuiltIn,
+        );
+        let env_now = || {
+            let mut env = BTreeMap::new();
+            vodka.apply_launch_env(
+                &mut env,
+                &root,
+                &root.join("data-mp"),
+                &root.join("cache"),
+                "60",
+            );
+            env
+        };
+        let env = env_now();
+        assert!(env.contains_key("LARP_XESS_PATH"));
+        assert!(!env.contains_key("LARP_STREAMLINE_DIR"));
+        assert!(!env.contains_key("LARP_MFG_UNLOCKER"));
+
+        // The unlocker alone does nothing: it works through Streamline.
+        std::fs::create_dir_all(root.join("mfg")).unwrap();
+        std::fs::write(root.join("mfg").join("MFGUnlocker.dll"), b"MZ").unwrap();
+        assert!(!env_now().contains_key("LARP_MFG_UNLOCKER"));
+
+        std::fs::create_dir_all(root.join("streamline")).unwrap();
+        std::fs::write(root.join("streamline").join("sl.interposer.dll"), b"MZ").unwrap();
+        let env = env_now();
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(
+            env.get("LARP_STREAMLINE_DIR"),
+            Some(&text(root.join("streamline")))
+        );
+        assert_eq!(
+            env.get("LARP_MFG_UNLOCKER"),
+            Some(&text(root.join("mfg").join("MFGUnlocker.dll")))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
