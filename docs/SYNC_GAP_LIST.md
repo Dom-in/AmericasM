@@ -64,6 +64,10 @@ Siren sound, horn and indicators: no native for them is known in this game build
 14. pma-voice's talking indicator lights up while A speaks.
 15. Radio and call loudness feel right next to normal voice (scripts pass their volume setting, 0.3 for radio by default, straight to the engine).
 
+## In-game check for parked cars (issue #115)
+
+16. A and B walk the same street, starting 200 m apart and closing in. Each parked car A sees, B sees too, in the same spot and model, and the other way round. Keep walking for a minute: no parked car shows on only one screen, and the client logs show `ambient_promote` and sometimes `ambient_unshared_removed`, with no frame rate drop.
+
 ## Beyond sync
 
 | # | Gap | Technique | Status |

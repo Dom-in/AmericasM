@@ -339,6 +339,45 @@ const ADOPT_MATCH_RADIUS_M: f32 = 2.0;
 /// behind stops at.
 const PROMOTE_STILL_M: f32 = 0.3;
 
+/// A population owner shares its parked cars this far out: as far as the other players create
+/// shared parked cars, so every car one of them could see near the owner is shared or gone.
+const AMBIENT_SHARE_RADIUS_M: f32 = IDLE_VEH_STREAM_IN_RADIUS_M;
+/// The server refuses a shared car this close to a car it already has.
+const AMBIENT_SHARE_OVERLAP_M: f32 = 5.5;
+/// A parked car the server refused this many times (its zone is full) is removed here, so the
+/// owner's street matches everyone else's.
+const AMBIENT_SHARE_TRIES: u8 = 2;
+
+/// What a population owner does with one of its own parked cars that nobody else sees yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmbientShare {
+    /// Offer it to the server.
+    Share,
+    /// Offered a moment ago: wait for the server's copy.
+    Wait,
+    /// The server will not take it: remove it here, as the other players never see it.
+    Drop,
+}
+
+/// Decides an owner's unshared parked car: `overlaps_shared` when a server car already stands
+/// within [`AMBIENT_SHARE_OVERLAP_M`], `tries` the offers made so far, `offered_recently` while
+/// the last offer may still come back.
+pub fn ambient_share_verdict(
+    overlaps_shared: bool,
+    tries: u8,
+    offered_recently: bool,
+) -> AmbientShare {
+    if overlaps_shared {
+        AmbientShare::Drop
+    } else if offered_recently {
+        AmbientShare::Wait
+    } else if tries >= AMBIENT_SHARE_TRIES {
+        AmbientShare::Drop
+    } else {
+        AmbientShare::Share
+    }
+}
+
 /// A server car nobody drives or sits in, standing still: a parked or shared car.
 pub fn is_idle_server_vehicle(st: &VehicleState) -> bool {
     st.owner == PlayerId::NONE
@@ -3195,6 +3234,8 @@ pub struct StandaloneWorldSync {
     pending_veh_models: HashMap<u64, Instant>,
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
+    /// How often each of our own parked cars was offered to the server (population owner).
+    ambient_share_tries: HashMap<usize, u8>,
     /// Where each nearby local street car stood at the last population sweep.
     ambient_prev_pos: HashMap<usize, [f32; 3]>,
     /// Most recent local vehicle pointer + timestamp (protects newly-exited cars from ambient sweep).
@@ -5376,8 +5417,10 @@ impl StandaloneWorldSync {
     }
 
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
-    /// - When `is_pop_owner == true` (empty fresh zone): promotes up to 6 nearby local ambient
-    ///   street vehicles within `120 m` to the server so all players see the exact same cars.
+    /// - When `is_pop_owner == true` (empty fresh zone): promotes up to 6 nearby local parked
+    ///   cars a sweep within [`AMBIENT_SHARE_RADIUS_M`] to the server so all players see the exact
+    ///   same cars, and removes the ones the server will not take (max 4/sweep), so no parked car
+    ///   stands only on the owner's screen.
     /// - When `is_pop_owner == false` (populated zone / relog): cleanly despawns leftover local
     ///   untracked ambient vehicles (max 4/sweep) so only server-synced vehicles exist.
     ///
@@ -5423,25 +5466,30 @@ impl StandaloneWorldSync {
         if is_pop_owner {
             let prev_pos = std::mem::take(&mut self.ambient_prev_pos);
             let mut candidates: Vec<(f32, usize, u64, [f32; 3], f32)> = Vec::new();
+            let mut doomed: Vec<(f32, usize)> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
             for (veh_ptr, model, pos, heading) in pool_entries {
                 let d2 = dist_sq_3d(local_pos, pos);
-                if d2 > 120.0 * 120.0 {
+                if d2 > AMBIENT_SHARE_RADIUS_M * AMBIENT_SHARE_RADIUS_M {
                     continue;
                 }
                 self.ambient_prev_pos.insert(veh_ptr, pos);
-                if local_veh_ptr == Some(veh_ptr)
+                seen.insert(veh_ptr);
+                let ours = local_veh_ptr == Some(veh_ptr)
+                    || self.last_local_veh_ptr.is_some_and(|(p, at)| {
+                        p == veh_ptr && now.saturating_duration_since(at) < Duration::from_secs(5)
+                    })
+                    || read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)
+                        .is_some_and(|h| self.recent_local_vehs.contains(&h));
+                if ours
                     || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
-                    || self.promoted_local_vehs.contains_key(&veh_ptr)
-                    || !ambient_car_stood_still(prev_pos.get(&veh_ptr).copied(), pos)
+                    || self.seat_fence.holds(veh_ptr)
+                    || self.seat_fence.is_parked(veh_ptr)
                 {
+                    self.ambient_share_tries.remove(&veh_ptr);
                     continue;
                 }
-                // Skip if already within 5.5 m of a server-tracked vehicle.
-                if self
-                    .vehicles
-                    .values()
-                    .any(|rv| dist_sq_3d(rv.last_pos, pos) <= 5.5 * 5.5)
-                {
+                if !ambient_car_stood_still(prev_pos.get(&veh_ptr).copied(), pos) {
                     continue;
                 }
                 // Empty cars only. A car with a game driver in it is shared as parked, so every
@@ -5454,11 +5502,36 @@ impl StandaloneWorldSync {
                 {
                     continue;
                 }
-                candidates.push((d2, veh_ptr, model, pos, heading));
+                let overlaps_shared = self.vehicles.values().any(|rv| {
+                    dist_sq_3d(rv.last_pos, pos)
+                        <= AMBIENT_SHARE_OVERLAP_M * AMBIENT_SHARE_OVERLAP_M
+                });
+                match ambient_share_verdict(
+                    overlaps_shared,
+                    self.ambient_share_tries.get(&veh_ptr).copied().unwrap_or(0),
+                    self.promoted_local_vehs.contains_key(&veh_ptr),
+                ) {
+                    AmbientShare::Share => candidates.push((d2, veh_ptr, model, pos, heading)),
+                    AmbientShare::Wait => {}
+                    AmbientShare::Drop => doomed.push((d2, veh_ptr)),
+                }
+            }
+            self.ambient_share_tries.retain(|p, _| seen.contains(p));
+            // Farthest first: the ones least likely to be watched as they go.
+            doomed.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let dropped = doomed.len().min(4);
+            for &(_, veh_ptr) in doomed.iter().take(4) {
+                self.ambient_share_tries.remove(&veh_ptr);
+                self.ambient_prev_pos.remove(&veh_ptr);
+                unsafe { engine_destroy_vehicle(title.base, &ws, &title.combat_veh_sync, veh_ptr) };
+            }
+            if dropped > 0 {
+                crate::diag_log::log("ambient_unshared_removed", &format!("n={dropped}"));
             }
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut shared = Vec::new();
             for (_, veh_ptr, model, pos, heading) in candidates.into_iter().take(6) {
+                *self.ambient_share_tries.entry(veh_ptr).or_default() += 1;
                 shared.push(format!(
                     "0x{:08x}@[{:.1},{:.1},{:.1}]",
                     read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF).unwrap_or(0),
@@ -5490,6 +5563,7 @@ impl StandaloneWorldSync {
             }
         } else {
             self.ambient_prev_pos.clear();
+            self.ambient_share_tries.clear();
             let mut destroyed = 0usize;
             for (veh_ptr, _model, pos, _heading) in pool_entries {
                 if destroyed >= 4 {
@@ -5594,6 +5668,7 @@ impl StandaloneWorldSync {
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
+        self.ambient_share_tries.clear();
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
         self.passenger_redirect.reset();
@@ -6142,6 +6217,7 @@ impl StandaloneWorldSync {
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
+        self.ambient_share_tries.clear();
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
         self.passenger_redirect.reset();
@@ -16238,6 +16314,21 @@ mod layout_tests {
             assert_eq!(car_physics_mode(&bags), mode, "{value}");
         }
         assert_eq!(parse_car_physics_mode("probe"), None);
+    }
+
+    #[test]
+    fn an_owners_parked_car_is_shared_or_removed_never_left_unshared() {
+        use AmbientShare::*;
+        assert_eq!(ambient_share_verdict(false, 0, false), Share);
+        assert_eq!(ambient_share_verdict(false, 1, true), Wait);
+        assert_eq!(ambient_share_verdict(false, 1, false), Share);
+        // Refused twice (the zone is full): nobody else will see it, so it goes here too.
+        assert_eq!(ambient_share_verdict(false, AMBIENT_SHARE_TRIES, false), Drop);
+        // A server car already stands on it: the server refuses it, the others see only theirs.
+        assert_eq!(ambient_share_verdict(true, 0, false), Drop);
+        assert_eq!(ambient_share_verdict(true, 0, true), Drop);
+        // Shared as far out as the others create shared parked cars.
+        assert!(AMBIENT_SHARE_RADIUS_M >= IDLE_VEH_STREAM_IN_RADIUS_M);
     }
 
     #[test]
