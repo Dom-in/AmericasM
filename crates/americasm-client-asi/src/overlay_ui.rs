@@ -4691,6 +4691,9 @@ impl StandaloneOverlayUi {
                 h.opt_str(self.status_banner.as_deref());
             }
             OverlayScreen::InWorld => {
+                // The status boxes, toasts and chat hide while the game's pause menu, map or
+                // settings are up: without this the cached in-world frame stayed on top of them.
+                h.bool(crate::overlay_d3d12::is_game_paused());
                 h.bool(hud.map_self_hover);
                 if hud.map_self_hover {
                     h.str(&hud.local_nickname);
@@ -10956,6 +10959,22 @@ mod browser_perf_tests {
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(ui.help_text.is_none() && ui.toasts.is_empty());
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+
+    #[test]
+    fn the_game_pausing_redraws_the_in_world_hud() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+        let before = crate::overlay_d3d12::is_game_paused();
+        crate::overlay_d3d12::set_game_paused(false);
+        let running = ui.compute_ui_fingerprint(1280, 720, &hud);
+        crate::overlay_d3d12::set_game_paused(true);
+        let paused = ui.compute_ui_fingerprint(1280, 720, &hud);
+        crate::overlay_d3d12::set_game_paused(before);
+        assert_ne!(running, paused);
+        let _ = ui.render_if_dirty(&mut canvas, &hud, false);
     }
 
     #[test]
