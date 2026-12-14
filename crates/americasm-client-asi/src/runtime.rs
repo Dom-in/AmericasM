@@ -8396,6 +8396,17 @@ fn run_script_tick_inner(paused: bool) {
                     .find(|(p, _)| p.0 == pid)
                     .map(|(_, st)| st.pos)
             };
+            let world_vehs = &rt_ref.scratch_remote_vehs;
+            let local_veh = (lp.veh_net_id.0, lp.veh_pos);
+            let vehicle_pos = |net: u32| {
+                if net == local_veh.0 && lp.flags & player_flags::IN_VEHICLE != 0 {
+                    return Some(local_veh.1);
+                }
+                world_vehs
+                    .iter()
+                    .find(|(id, _)| id.0 == net)
+                    .map(|(_, st)| st.pos)
+            };
             // SAFETY: running on main script tick thread with valid `title`.
             let fallback_radar_blips = unsafe {
                 rt_ref.script_blip_sync.reconcile(
@@ -8404,6 +8415,7 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.script_to_native_blips,
                     &script_blips,
                     &player_pos,
+                    &vehicle_pos,
                 )
             };
 
