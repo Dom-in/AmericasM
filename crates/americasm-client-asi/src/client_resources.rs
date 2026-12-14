@@ -290,6 +290,8 @@ pub struct ClientResourceManager {
     host: InMemoryHostApi,
     /// Which engine ground probe `GetGroundZAt` uses (see `ensure_ground_probe`).
     ground_probe_key: Option<(usize, usize)>,
+    /// Whether client scripts got the game native caller (`InvokeNative`).
+    native_host_set: bool,
     /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
     screen_effects_key: Option<crate::screen_effects::ScreenEffectAddrs>,
     vfs: MountTable,
@@ -352,6 +354,7 @@ impl ClientResourceManager {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
             ground_probe_key: None,
+            native_host_set: false,
             screen_effects_key: None,
             vfs: MountTable::new(),
             vfs_cache: None,
@@ -885,6 +888,24 @@ impl ClientResourceManager {
     /// so SP `data\` can NEVER be touched.
     /// Attaches the engine's ground probe behind client `GetGroundZAt` once (`key` identifies it:
     /// the game base and the probe's address).
+    /// Gives client scripts the game native caller once the native table is built.
+    pub fn ensure_native_host(&mut self) {
+        if self.native_host_set {
+            return;
+        }
+        let Some(table) = crate::native_table::table() else {
+            return;
+        };
+        self.native_host_set = true;
+        self.runtime.set_native_host(
+            Some(Arc::new(crate::native_table::invoke)),
+            Some(Arc::new(|hash| {
+                crate::native_table::table().map(|t| t.get(hash).is_some())
+            })),
+            table.len(),
+        );
+    }
+
     pub fn ensure_ground_probe(
         &mut self,
         key: (usize, usize),
