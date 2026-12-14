@@ -60,6 +60,7 @@ pub mod screen_effects;
 pub mod script_blips;
 pub mod script_controls;
 pub mod script_keybinds;
+pub mod script_log;
 pub mod settings_mirror;
 pub mod settings_mouse;
 pub mod settings_tabs;
