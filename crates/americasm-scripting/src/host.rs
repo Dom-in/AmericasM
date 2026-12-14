@@ -185,6 +185,8 @@ pub struct LocalPlayerSnapshot {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the local ped's hands (0 = empty hands).
     pub held_weapon: u32,
+    /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
+    pub game_paused: bool,
 }
 
 /// One entry of [`LocalPlayerSnapshot::weapons`].

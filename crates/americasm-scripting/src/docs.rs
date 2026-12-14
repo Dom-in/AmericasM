@@ -1287,8 +1287,8 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
     ApiDocEntry {
         name: "GetWorldTime",
         category: "World",
-        side: "server",
-        summary: "The server's world clock: hour, minute, second, and whether it is frozen.",
+        side: "shared",
+        summary: "The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock.",
         params: &[],
         returns: "integer, integer, integer, boolean",
         example: "local h, m = GetWorldTime()",
@@ -1296,11 +1296,20 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
     ApiDocEntry {
         name: "GetWorldWeather",
         category: "World",
-        side: "server",
-        summary: "The server's weather preset name.",
+        side: "shared",
+        summary: "The server's weather preset name (on a client, nil while the server does not control the weather).",
         params: &[],
         returns: "string?",
         example: "print(GetWorldWeather())",
+    },
+    ApiDocEntry {
+        name: "IsPauseMenuActive",
+        category: "World",
+        side: "client",
+        summary: "Whether the game's pause menu, map or settings screen is up (for example to hide a HUD).",
+        params: &[],
+        returns: "boolean",
+        example: "if IsPauseMenuActive() then return end",
     },
     ApiDocEntry {
         name: "SetPlayerRoutingBucket",
