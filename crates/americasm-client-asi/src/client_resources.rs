@@ -52,6 +52,9 @@ pub const MAX_HELP_TEXT_CHARS: usize = 160;
 /// The longest notice title shown, in characters.
 pub const MAX_TOAST_TITLE_CHARS: usize = 48;
 
+/// Rounds of local events raised by local event handlers delivered in one flush.
+const MAX_LOCAL_EVENT_ROUNDS: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
     pub pos: [f32; 3],
@@ -1726,6 +1729,53 @@ impl ClientResourceManager {
         );
     }
 
+    /// Delivers one batch of script events: server events into `flush`, local events to every
+    /// client resource (except a chat echo of `line` and the core UI bridge events).
+    fn deliver_outbound_events(
+        &mut self,
+        events: Vec<OutboundEvent>,
+        line: Option<&str>,
+        flush: &mut ClientScriptFlush,
+    ) {
+        for ev in events {
+            match ev {
+                OutboundEvent::Server { name, args, .. } => {
+                    if let Ok(encoded) = encode_script_args(&args) {
+                        flush.server_events.push((name, encoded));
+                    }
+                }
+                OutboundEvent::Local {
+                    resource,
+                    name,
+                    args,
+                } => {
+                    if let Some(line) = line
+                        && resource == "americasm-chat"
+                        && name == "americasm:lib:nui:send"
+                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
+                            args.as_slice()
+                        && action == "notify"
+                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
+                    {
+                        continue;
+                    }
+                    if handle_core_ui_local_bridge_event(&resource, &name, &args) {
+                        continue;
+                    }
+                    let _ = self.runtime.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: None,
+                            args,
+                        },
+                        &self.host,
+                    );
+                }
+                OutboundEvent::Client { .. } => {}
+            }
+        }
+    }
+
     fn drain_flush(&mut self) -> ClientScriptFlush {
         self.drain_flush_except_proximity(None)
     }
@@ -1770,42 +1820,24 @@ impl ClientResourceManager {
                 }
             }
         }
-        for ev in self.host.drain_outbound_events() {
-            match ev {
-                OutboundEvent::Server { name, args, .. } => {
-                    if let Ok(encoded) = encode_script_args(&args) {
-                        flush.server_events.push((name, encoded));
-                    }
-                }
-                OutboundEvent::Local {
-                    resource,
-                    name,
-                    args,
-                } => {
-                    if let Some(line) = line
-                        && resource == "americasm-chat"
-                        && name == "americasm:lib:nui:send"
-                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
-                            args.as_slice()
-                        && action == "notify"
-                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
-                    {
-                        continue;
-                    }
-                    if handle_core_ui_local_bridge_event(&resource, &name, &args) {
-                        continue;
-                    }
-                    let _ = self.runtime.dispatch_event(
-                        &ScriptEvent {
-                            name,
-                            source: None,
-                            args,
-                        },
-                        &self.host,
-                    );
-                }
-                OutboundEvent::Client { .. } => {}
+        // A handler of a local event can raise local events of its own (a lib UI reply that
+        // opens another lib UI): deliver those too, in rounds, up to `MAX_LOCAL_EVENT_ROUNDS`.
+        for round in 0..MAX_LOCAL_EVENT_ROUNDS {
+            let events = self.host.drain_outbound_events();
+            if events.is_empty() {
+                break;
             }
+            if round + 1 == MAX_LOCAL_EVENT_ROUNDS
+                && events
+                    .iter()
+                    .any(|ev| matches!(ev, OutboundEvent::Local { .. }))
+            {
+                crate::diag_log::log(
+                    "local_event_rounds",
+                    "local events still raising local events after the last round; the rest are dropped",
+                );
+            }
+            self.deliver_outbound_events(events, line, &mut flush);
         }
         for notice in self.host.drain_hud_notices() {
             let limit = if notice.is_help {
@@ -3288,6 +3320,74 @@ end)
                 ]
             );
         }
+    }
+
+    fn load_temp_client_resource(
+        manager: &mut ClientResourceManager,
+        name: &str,
+        lua: &str,
+    ) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("amtest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\napi_version = 2\nname = \"{name}\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"main.lua\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.lua"), lua).unwrap();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&dir).unwrap())
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn local_events_raised_by_local_event_handlers_are_delivered() {
+        let mut manager = ClientResourceManager::new();
+        let a = load_temp_client_resource(
+            &mut manager,
+            "evchain-a",
+            r#"
+AddEventHandler("t:first", function() TriggerEvent("t:second") end)
+AddEventHandler("t:third", function() ShowNotification("third") end)
+"#,
+        );
+        let b = load_temp_client_resource(
+            &mut manager,
+            "evchain-b",
+            r#"
+AddEventHandler("t:second", function() ShowNotification("second"); TriggerEvent("t:third") end)
+"#,
+        );
+        let _ = manager.drain_flush();
+        let out = manager.dispatch_local_event("t:first", Vec::new());
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
+        assert_eq!(
+            out.notifications,
+            [HudNotice::text("second"), HudNotice::text("third")]
+        );
+    }
+
+    #[test]
+    fn a_local_event_loop_stops_after_the_last_round() {
+        let mut manager = ClientResourceManager::new();
+        let dir = load_temp_client_resource(
+            &mut manager,
+            "evloop",
+            r#"
+local n = 0
+AddEventHandler("t:loop", function() n = n + 1; ShowNotification("n" .. n); TriggerEvent("t:loop") end)
+"#,
+        );
+        let _ = manager.drain_flush();
+        let out = manager.dispatch_local_event("t:loop", Vec::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The first run plus one per round, then the loop is cut.
+        assert_eq!(out.notifications.len(), MAX_LOCAL_EVENT_ROUNDS + 1);
     }
 
     #[test]
