@@ -1963,5 +1963,90 @@ end
 
 lib.timers = { step = stepTimers }
 
+-- ============================================================================
+-- lib.addKeybind: a rebindable key with press and release handlers (client)
+-- ============================================================================
+local keybinds = {}
+local Keybind = {}
+Keybind.__index = Keybind
+
+function Keybind:disable(state)
+    self.disabled = state ~= false
+    if self.disabled and self.isPressed then
+        self:_release()
+    end
+    return self
+end
+
+function Keybind:isDisabled()
+    return self.disabled
+end
+
+function Keybind:_press()
+    if self.disabled or self.isPressed then
+        return
+    end
+    self.isPressed = true
+    if type(self.onPressed) == "function" then
+        local ok, err = pcall(self.onPressed, self)
+        if not ok and type(print) == "function" then
+            print(("[lib.addKeybind] %s onPressed error: %s"):format(self.name, tostring(err)))
+        end
+    end
+end
+
+function Keybind:_release()
+    if not self.isPressed then
+        return
+    end
+    self.isPressed = false
+    if type(self.onReleased) == "function" then
+        local ok, err = pcall(self.onReleased, self)
+        if not ok and type(print) == "function" then
+            print(("[lib.addKeybind] %s onReleased error: %s"):format(self.name, tostring(err)))
+        end
+    end
+end
+
+-- `lib.addKeybind({ name, description, defaultKey, defaultMapper?, onPressed?, onReleased?,
+-- disabled? })`: registers `+name` / `-name` and a key mapping players can rebind; returns the
+-- keybind (`isPressed`, `disable(state)`, `isDisabled()`), or nil (server side, bad name, or a
+-- name already used by this resource).
+function lib.addKeybind(data)
+    if not isClientSide or type(data) ~= "table" or type(RegisterCommand) ~= "function" then
+        return nil
+    end
+    local name = data.name
+    if type(name) ~= "string" or not name:match("^[%w_%.:]+$") or #name > 64 or keybinds[name] then
+        return nil
+    end
+    local kb = setmetatable({
+        name = name,
+        description = tostring(data.description or name),
+        defaultKey = tostring(data.defaultKey or ""),
+        defaultMapper = tostring(data.defaultMapper or "keyboard"),
+        onPressed = data.onPressed,
+        onReleased = data.onReleased,
+        disabled = data.disabled == true,
+        isPressed = false,
+    }, Keybind)
+    keybinds[name] = kb
+    RegisterCommand("+" .. name, function()
+        kb:_press()
+    end)
+    RegisterCommand("-" .. name, function()
+        kb:_release()
+    end)
+    if type(RegisterKeyMapping) == "function" then
+        RegisterKeyMapping("+" .. name, kb.description, kb.defaultMapper, kb.defaultKey)
+    end
+    return kb
+end
+
+function lib.getKeybind(name)
+    return keybinds[name]
+end
+
+
 
 return lib
