@@ -13642,6 +13642,47 @@ impl Server {
             {
                 return;
             }
+            // FiveM-style cancellable hook: `explosionEvent(sender, ev)`. A script that calls
+            // CancelEvent() keeps the explosion from everyone else. Dispatched as a server event
+            // (no client source), like `OnWeaponDamage`; the sender is the first argument.
+            if !self.resource_mgr.catalog().running().is_empty() {
+                let mut ev = std::collections::BTreeMap::new();
+                ev.insert(
+                    "posX".to_owned(),
+                    ScriptValue::Float(f64::from(report.pos[0])),
+                );
+                ev.insert(
+                    "posY".to_owned(),
+                    ScriptValue::Float(f64::from(report.pos[1])),
+                );
+                ev.insert(
+                    "posZ".to_owned(),
+                    ScriptValue::Float(f64::from(report.pos[2])),
+                );
+                ev.insert(
+                    "explosionType".to_owned(),
+                    ScriptValue::Int(i64::from(report.kind)),
+                );
+                ev.insert("damageScale".to_owned(), ScriptValue::Float(0.0));
+                ev.insert("cameraShake".to_owned(), ScriptValue::Float(1.0));
+                ev.insert("isAudible".to_owned(), ScriptValue::Bool(true));
+                ev.insert("isInvisible".to_owned(), ScriptValue::Bool(false));
+                let canceled = self
+                    .resource_mgr
+                    .dispatch_server_hook(
+                        "explosionEvent",
+                        None,
+                        vec![
+                            ScriptValue::Int(i64::from(sender_id.raw())),
+                            ScriptValue::Map(ev),
+                        ],
+                    )
+                    .unwrap_or(false);
+                self.flush_script_outputs(now);
+                if canceled {
+                    return;
+                }
+            }
             let encoded = report.encode();
             let recipients: Vec<PlayerId> = self
                 .clients
