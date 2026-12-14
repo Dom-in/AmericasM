@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod blip_lua;
+mod hash_literals;
 pub mod controls;
 mod controls_lua;
 pub mod convert;
@@ -7558,6 +7559,8 @@ impl ScriptRuntime for LuaScriptRuntime {
             .saturating_mul(LOAD_BUDGET_MULTIPLIER);
 
         for (rel_path, src) in sources {
+            // Many mod scripts write model and weapon hashes as `` `name` `` literals.
+            let src = crate::hash_literals::rewrite_backtick_hashes(&src);
             let exec_res = if let Err(message) = crate::sandbox::reject_to_be_closed_syntax(&src) {
                 Err(mlua::Error::RuntimeError(format!(
                     "{name}/{rel_path}: {message}"
@@ -7566,7 +7569,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 let _guard = watchdog.arm(Some(load_budget));
                 // Force text-only mode (`set_mode(ChunkMode::Text)`) so compiled binary Lua
                 // bytecode can NEVER bypass source inspection or exploit the Lua VM!
-                lua.load(&src)
+                lua.load(&*src)
                     .set_name(format!("@{name}/{rel_path}"))
                     .set_mode(mlua::ChunkMode::Text)
                     .exec()
