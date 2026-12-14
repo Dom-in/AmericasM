@@ -1,5 +1,5 @@
 //! Client Lua access to every game native by hash: `InvokeNative(hash, ...)` and its typed
-//! variants, `PointerValueInt/Float/Vector()` out-arguments, `DoesNativeExist(hash)` and
+//! variants, `InvokeNativeHandle` for 16-byte entity handles, `PointerValueInt/Float/Vector()` out-arguments, `DoesNativeExist(hash)` and
 //! `GetNativeCount()`.
 //!
 //! The call itself is the client's job ([`NativeHost`]): it finds the handler for the hash and
@@ -31,6 +31,8 @@ pub enum NativeArg {
     Str(String),
     /// A 16-byte vector in two slots: `x, y` then `z, 0`.
     Vector([f32; 3]),
+    /// A 16-byte entity handle in two slots (what `InvokeNativeHandle` returns).
+    Handle([u64; 2]),
     /// A pointer to 16 zeroed bytes the native may write; read back as an integer.
     OutInt,
     /// As [`NativeArg::OutInt`], read back as a float.
@@ -60,6 +62,8 @@ pub type NativeLookup = Arc<dyn Fn(u64) -> Option<bool> + Send + Sync>;
 
 /// Marker table key of a `PointerValue*()` argument.
 const POINTER_KEY: &str = "__americasm_native_pointer";
+/// Marker table key of an entity handle (`InvokeNativeHandle`).
+const HANDLE_KEY: &str = "__americasm_native_handle";
 
 /// A native hash from a Lua integer (any 64-bit pattern) or a `"0x..."` string.
 pub fn native_hash(v: &Value) -> Option<u64> {
@@ -92,6 +96,10 @@ pub fn pack_args(args: &[NativeArg]) -> (Vec<u64>, Vec<usize>) {
             NativeArg::Vector([x, y, z]) => {
                 slots.push(f32_bits(*x) | (f32_bits(*y) << 32));
                 slots.push(f32_bits(*z));
+            }
+            NativeArg::Handle([lo, hi]) => {
+                slots.push(*lo);
+                slots.push(*hi);
             }
             NativeArg::Str(_) | NativeArg::OutInt | NativeArg::OutFloat | NativeArg::OutVector => {
                 out_ptrs.push(slots.len());
@@ -127,6 +135,10 @@ fn lua_arg(lua_v: &Value) -> mlua::Result<NativeArg> {
             }
             NativeArg::Str(s)
         }
+        Value::Table(t) if t.raw_get::<bool>(HANDLE_KEY).unwrap_or(false) => NativeArg::Handle([
+            t.raw_get::<i64>(1).unwrap_or(0) as u64,
+            t.raw_get::<i64>(2).unwrap_or(0) as u64,
+        ]),
         Value::Table(t) => {
             if let Ok(kind) = t.raw_get::<String>(POINTER_KEY) {
                 match kind.as_str() {
@@ -160,6 +172,7 @@ enum RetKind {
     Bool,
     Vector,
     Str,
+    Handle,
 }
 
 fn push_vector(lua: &Lua, out: &mut Vec<Value>, v: [f32; 3]) -> mlua::Result<()> {
@@ -180,6 +193,7 @@ impl LuaScriptRuntime {
             ("InvokeNativeBool", RetKind::Bool),
             ("InvokeNativeVector", RetKind::Vector),
             ("InvokeNativeString", RetKind::Str),
+            ("InvokeNativeHandle", RetKind::Handle),
         ] {
             let bridge = self.bridge.clone();
             globals.set(
@@ -227,6 +241,13 @@ impl LuaScriptRuntime {
                         RetKind::Bool => out.push(Value::Boolean(res.ret[0] as u32 != 0)),
                         RetKind::Vector => {
                             push_vector(lua, &mut out, slots_vector(res.ret[0], res.ret[1]))?;
+                        }
+                        RetKind::Handle => {
+                            let t = lua.create_table()?;
+                            t.raw_set(HANDLE_KEY, true)?;
+                            t.raw_set(1, res.ret[0] as i64)?;
+                            t.raw_set(2, res.ret[1] as i64)?;
+                            out.push(Value::Table(t));
                         }
                         RetKind::Str => out.push(match res.string {
                             Some(s) => Value::String(lua.create_string(&s)?),
@@ -325,6 +346,13 @@ mod tests {
         assert_eq!(slots[1], u64::from(1.5f32.to_bits()));
         assert_eq!(slots_vector(slots[2], slots[3]), [1.0, 2.0, 3.0]);
         assert_eq!(ptrs, [4, 5]);
+    }
+
+    #[test]
+    fn handles_take_two_slots() {
+        let (slots, ptrs) = pack_args(&[NativeArg::Handle([7, 9]), NativeArg::Int(1)]);
+        assert_eq!(slots, [7, 9, 1]);
+        assert!(ptrs.is_empty());
     }
 
     #[test]
