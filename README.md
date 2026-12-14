@@ -64,7 +64,9 @@ On Linux and Steam Deck, the Windows client includes a fallback for on-screen me
 <details>
 <summary>Admin web panel & gameplay screenshots (earlier build)</summary>
 
-![Server admin web panel dashboard](docs/media/webpanel.jpg)
+![Standalone staff panel (americasm-webpanel) dashboard](docs/media/webpanel.jpg)
+
+The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americasm-webpanel/README.md), with staff accounts and roles. The server's built-in panel at `http://127.0.0.1:40120/` is a simpler page.
 
 ![Two players outside the airport terminal](docs/media/two-players.jpg)
 
