@@ -422,3 +422,66 @@ AddEventHandler("onResourceStop", function(resName)
         interactZones = {}
     end
 end)
+
+-- Checks of the pure-logic helpers (`americasm-cli test resources/americasm-lib`).
+exports("SelfTest", function()
+    local checks, failures = 0, {}
+    local function check(ok, what)
+        checks = checks + 1
+        if not ok then
+            failures[#failures + 1] = what
+        end
+    end
+
+    -- lib.points: enter, nearby, closest, exit, remove.
+    lib.points.clear()
+    local log = {}
+    local a = lib.points.new({
+        coords = { x = 0, y = 0, z = 0 },
+        distance = 5,
+        label = "a",
+        onEnter = function(p) log[#log + 1] = "enter:" .. p.label end,
+        onExit = function(p) log[#log + 1] = "exit:" .. p.label end,
+        nearby = function(p) log[#log + 1] = "near:" .. p.label end,
+    })
+    local b = lib.points.new({ coords = { x = 3, y = 0, z = 0 }, distance = 2, label = "b" })
+    check(a ~= nil and b ~= nil and a.label == "a", "points.new keeps fields")
+    check(lib.points.new({ coords = { x = 0, y = 0, z = 0 }, distance = -1 }) == nil, "bad distance refused")
+    lib.points.step(20, 0, 0)
+    check(#log == 0 and lib.points.getClosestPoint() == nil, "far away: nothing")
+    lib.points.step(1, 0, 0)
+    check(log[1] == "enter:a" and log[2] == "near:a", "enter then nearby")
+    check(lib.points.getClosestPoint() == a and a.isClosest, "closest is a")
+    lib.points.step(2.6, 0, 0)
+    check(lib.points.getClosestPoint() == b and not a.isClosest, "closest moves to b")
+    check(#lib.points.getNearbyPoints() == 2, "inside both")
+    check(math.abs(a.currentDistance - 2.6) < 1e-6, "currentDistance")
+    lib.points.step(9, 0, 0)
+    check(log[#log] == "exit:a", "exit when leaving")
+    lib.points.step(1, 0, 0)
+    check(a:remove() and log[#log] == "exit:a", "remove while inside exits")
+    check(lib.points.count() == 1, "count after remove")
+    lib.points.clear()
+    check(lib.points.count() == 0, "clear")
+
+    -- lib.timer: runs out, pause holds, restart, force end.
+    local ended = 0
+    local t = lib.timer(1000, function() ended = ended + 1 end, false)
+    check(t:isPaused() and t:getTimeLeft() == 1000, "not started")
+    t:play(0)
+    lib.timers.step(500)
+    check(ended == 0 and t:getTimeLeft(nil, 500) == 500, "half way")
+    t:pause(500)
+    lib.timers.step(5000)
+    check(ended == 0 and t:getTimeLeft() == 500, "paused holds")
+    t:play(6000)
+    check(t:getTimeLeft("s", 6250) == 0.25, "seconds format")
+    lib.timers.step(6500)
+    check(ended == 1 and t:hasEnded(), "ends after the rest")
+    t:restart(10000)
+    t:forceEnd(false)
+    check(ended == 1 and t:hasEnded(), "force end without onEnd")
+    check(lib.timer(-5) == nil, "negative length refused")
+
+    return { ok = #failures == 0, checks = checks, failures = failures }
+end)
