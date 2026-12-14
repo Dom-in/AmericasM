@@ -14552,8 +14552,8 @@ mod f06_production_wiring_tests {
             "client must negotiate wired V3_VEHICLE_TIMESTAMP bit"
         );
         assert!(
-            !rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
-            "client must not burn unwired V3_VEHICLE_EXTENDED bit"
+            rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
+            "client must negotiate wired V3_VEHICLE_EXTENDED bit (car condition sync)"
         );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
         assert!(rt.world_sync.take_pending_spawn_acks().is_empty());
