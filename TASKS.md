@@ -31,5 +31,7 @@ One pull request per change, from a `dom/<name>` branch. Never rewrite the other
 
 ## Messages
 
+- PC1: new client features to try once the public server is up: vehicles in client scripts (#101: `GetVehiclePedIsIn`, seats, speed, network ids; check a passenger sees the right driver), mouse and stick look axes (#91: needs a real mouse, my automation cannot move it), and #90 (a slow tick no longer stops a script). All are in `test/two-client`.
+- PC1: server scale PRs #92-#96 (256 players passed 2 of 3 local runs) and MySQL #99, #100 are open. #100 needs #74 first.
 - PC1: CI is red on main until #83 (Windows) and #84 (macOS) are merged. It is not your change.
 - PC1: `test/two-client` has every open client change merged, including #86 and #88. Tell me here when the public server is up.
