@@ -56,10 +56,10 @@ pub struct TickProfile {
     pub resource: String,
     /// `server` or `client`.
     pub side: &'static str,
-    /// Moving average of the tick time, microseconds.
-    pub ema_us: f64,
-    pub p99_us: u64,
-    pub last_us: u64,
+    /// Mean tick time over the idle ticks, microseconds.
+    pub idle_avg_us: f64,
+    /// Longest tick over the idle ticks, microseconds.
+    pub idle_max_us: u64,
     /// Ticks over the warning budget so far (the test ticks included).
     pub warnings: u64,
     pub memory_bytes: usize,
@@ -726,26 +726,41 @@ pub fn run_resource_tests_profiled(
     let mut profile = Vec::new();
     if idle_ticks > 0 {
         let mut st = state.lock().expect("state lock");
-        st.advance_ticks(idle_ticks, 50)?;
-        for name in &st.loaded_order {
-            for (side, metrics) in [
-                ("server", st.server_rt.metrics(name)),
-                ("client", st.client_rt.metrics(name)),
-            ] {
-                if let Some(m) = metrics {
-                    profile.push(TickProfile {
-                        resource: name.clone(),
-                        side,
-                        ema_us: m.tick_ema_us,
-                        p99_us: m.tick_p99_us,
-                        last_us: m.last_tick_us,
-                        warnings: m.warnings,
-                        memory_bytes: m.memory_bytes,
-                    });
+        // (resource, side) -> (sum, max, ticks) of the tick time after each idle tick.
+        let mut acc: BTreeMap<(String, &'static str), (u64, u64, u64)> = BTreeMap::new();
+        for _ in 0..idle_ticks {
+            st.advance_ticks(1, 50)?;
+            for name in &st.loaded_order {
+                for (side, metrics) in [
+                    ("server", st.server_rt.metrics(name)),
+                    ("client", st.client_rt.metrics(name)),
+                ] {
+                    if let Some(m) = metrics {
+                        let e = acc.entry((name.clone(), side)).or_insert((0, 0, 0));
+                        e.0 += m.last_tick_us;
+                        e.1 = e.1.max(m.last_tick_us);
+                        e.2 += 1;
+                    }
                 }
             }
         }
-        profile.sort_by(|a, b| b.ema_us.total_cmp(&a.ema_us));
+        for ((resource, side), (sum, max, ticks)) in acc {
+            let metrics = if side == "server" {
+                st.server_rt.metrics(&resource)
+            } else {
+                st.client_rt.metrics(&resource)
+            };
+            let (warnings, memory_bytes) = metrics.map_or((0, 0), |m| (m.warnings, m.memory_bytes));
+            profile.push(TickProfile {
+                resource,
+                side,
+                idle_avg_us: sum as f64 / ticks.max(1) as f64,
+                idle_max_us: max,
+                warnings,
+                memory_bytes,
+            });
+        }
+        profile.sort_by(|a, b| b.idle_avg_us.total_cmp(&a.idle_avg_us));
     }
 
     // Deterministic teardown: unload in reverse dependency order and assert zero handle leaks!
