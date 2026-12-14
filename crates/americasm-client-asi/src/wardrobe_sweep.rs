@@ -3,7 +3,8 @@
 //!
 //! It runs only when `AMERICASM_QA_CAPTURE_DIR` is set, while the Creator is open, after a
 //! `wardrobe_sweep.req` file appears in that folder. The file holds `key=value` lines:
-//! `slots=Top,Accessory` (or `all`), `start=0`, `limit=100000`, `settle_ms=350`, `capture=1`.
+//! `slots=Top,Accessory` (or `all`), `sub=Glasses,Hats & Caps`, `start=0`, `limit=100000`,
+//! `settle_ms=350`, `capture=1`.
 //! A `wardrobe_sweep.stop` file ends a running sweep. Results go to a CSV in the same folder.
 
 use std::io::Write as _;
@@ -43,6 +44,8 @@ pub struct SweepRequest {
     pub model: Option<u64>,
     /// Items to skip between two tested ones (`stride=1` tests every item).
     pub stride: usize,
+    /// Only these catalog sub-categories (`sub=Glasses,Hats & Caps`); empty means all.
+    pub subs: Vec<String>,
 }
 
 impl Default for SweepRequest {
@@ -55,6 +58,7 @@ impl Default for SweepRequest {
             capture: true,
             model: None,
             stride: 1,
+            subs: Vec::new(),
         }
     }
 }
@@ -124,6 +128,13 @@ pub fn parse_request(text: &str) -> SweepRequest {
                         .filter(|&m| m != 0);
             }
             "stride" => req.stride = v.parse::<usize>().unwrap_or(1).max(1),
+            "sub" => {
+                req.subs = v
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -145,6 +156,11 @@ fn build_entries(req: &SweepRequest, gender: WardrobeGender) -> Vec<SweepEntry> 
             .into_iter()
             .enumerate()
         {
+            if !req.subs.is_empty()
+                && !req.subs.contains(&item.sub_category.to_ascii_lowercase())
+            {
+                continue;
+            }
             out.push(SweepEntry {
                 item,
                 slot_index: i + 1,
@@ -438,6 +454,17 @@ pub fn take_request(dir: &Path) -> Option<SweepRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sub_filter_keeps_only_glasses_and_hats() {
+        let req = parse_request("slots=accessory\nsub=Glasses, hats & caps");
+        let entries = build_entries(&req, WardrobeGender::Male);
+        assert!(!entries.is_empty());
+        assert!(entries
+            .iter()
+            .all(|e| matches!(e.item.sub_category, "Glasses" | "Hats & Caps")));
+        assert!(entries.iter().any(|e| e.item.sub_category == "Glasses"));
+    }
 
     #[test]
     fn request_parses_slots_and_numbers() {
