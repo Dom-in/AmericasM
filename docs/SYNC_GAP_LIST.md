@@ -53,6 +53,16 @@ Siren sound, horn and indicators: no native for them is known in this game build
 9. A throws a grenade or blows up a gas tank. B (within 400 m) sees, hears and feels it once, with no damage from the copy. A doesn't see a second blast.
 10. A parks a car and stays near it. B rams or shoots it. Everyone sees the dents.
 
+## In-game check for 16 (named natives)
+
+11. Start a converted FiveM resource that calls named natives, for example `SetEntityVisible(PlayerPedId(), false, false)` then `true`, `IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 0, false)` in a car, and `GetActualScreenResolution()`. Each one works, nothing errors, and the game does not crash.
+
+## In-game check for 15 (pma-voice, once it lands)
+
+12. A and B far apart on the same radio channel in pma-voice. A holds the radio key: B hears A through the radio filter. Players near A also hear A normally. A player far away on no channel hears nothing.
+13. A calls B with a phone resource that uses pma-voice calls. Both hear each other at any distance, without the radio filter. Hanging up returns both to proximity voice.
+14. pma-voice's talking indicator lights up while A speaks.
+
 ## Beyond sync
 
 | # | Gap | Technique | Status |
