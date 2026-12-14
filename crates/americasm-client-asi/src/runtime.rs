@@ -3473,6 +3473,11 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             )
         };
 
+        // Every game native by hash for client scripts: the table is built off-thread.
+        if rt.enabled {
+            crate::native_table::build_in_background(title.base);
+        }
+
         // Install panic-safe, SP-dormant RAGE9 script-VM native invoker hook (non-fatal if absent).
         let native_invoker = unsafe {
             crate::native_invoker::NativeInvoker::install(
@@ -4361,7 +4366,12 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
             // SAFETY: as above, outside any native.
             unsafe { crate::native_notify::drain_on_script_thread() };
         }
+        // Client scripts may call game natives only inside the script tick, on this thread. A
+        // paused tick (pause menu, window in the background) runs here too, after the game's
+        // own update: scripts keep their natives rather than failing while the game is paused.
+        let native_scope = crate::native_table::ScriptTickScope::enter(true);
         run_script_tick_inner(paused);
+        drop(native_scope);
         if !paused {
             crate::perf_stats::record_tick(entered.elapsed());
         }
@@ -8700,6 +8710,8 @@ fn run_script_tick_inner(paused: bool) {
             };
             // `GetGroundZAt` (FiveM `GetGroundZFor_3dCoord`): the engine's ground probe, called
             // by the VM on this thread.
+            // `InvokeNative` and friends, once the native table is built.
+            rt_ref.resources.ensure_native_host();
             if let Some(rva) = title.save_free_boot.world_find_ground_z {
                 let game_base = title.base;
                 rt_ref

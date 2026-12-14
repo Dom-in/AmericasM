@@ -13,6 +13,10 @@
 #![forbid(unsafe_code)]
 
 mod blip_lua;
+mod natives_lua;
+pub use natives_lua::{
+    NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32, slots_vector,
+};
 pub mod controls;
 mod controls_lua;
 pub mod convert;
@@ -351,6 +355,9 @@ struct BridgeState {
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
+    native_host: Option<NativeHost>,
+    native_lookup: Option<NativeLookup>,
+    native_count: usize,
     kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
@@ -431,6 +438,9 @@ impl Default for BridgeState {
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             screen_effects: None,
+            native_host: None,
+            native_lookup: None,
+            native_count: 0,
             kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),
@@ -3214,6 +3224,8 @@ impl LuaScriptRuntime {
         //     `RemoveSettingsTab`, `GetSettingsValue`, `SetSettingsValue`.
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
+            // Every game native by hash: `InvokeNative` and friends.
+            self.install_natives(&globals, lua)?;
         }
         // 8c. The world clock and weather (server only): `SetWorldTime`, `SetWorldWeather`,
         //     `FreezeWorldTime`, `GetWorldTime`, `GetWorldWeather`.

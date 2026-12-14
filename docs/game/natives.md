@@ -11,6 +11,7 @@ This page covers what is known about the game's own script natives on build 1.0.
 | The handler gets one argument in `rcx`, a call context that the VM builds on its stack (see the next table). | Disassembly of the opcode |
 | Each handler carries its own 64-bit hash in its code. Called with a negative argument count, a handler writes that hash to `[args]` and returns (`mov rcx, imm64; mov [rax], rcx`). `native_invoker.rs` reads the hash from the prologue to check a handler before calling it. | Disassembly. The hashes AmericasM uses all match. |
 | No table maps hashes to handlers in the image. No code or data holds a handler's address, as a pointer or as a 32-bit RVA; only `.pdata` covers them. The game probably builds the map at start-up by asking each handler for its hash, from a list that hasn't been found yet. | Static search of the whole image |
+| AmericasM builds the map itself at attach (`native_table.rs`): it walks `.pdata` and keeps every function in an executable section whose first 0x200 bytes write `48 B9 <hash> 48 89 08`. On b99f876b this finds 6837 natives in about 0.3 s (2 hashes claimed twice are left out). Client scripts call them with `InvokeNative` and friends. | Live run: `native_table natives=6837 ambiguous=2 functions=299257` |
 
 ### The call context
 
