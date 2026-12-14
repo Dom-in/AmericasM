@@ -1393,6 +1393,22 @@ fn should_mute_audio_on_session_end(entered_world_notified: bool) -> bool {
     entered_world_notified
 }
 
+/// Returns `true` only when the local ped state may be transmitted to the active server.
+/// Suppresses stale Server-A coords/weapons/vehicle sends while `pending_despawn_all` or
+/// `pending_local_session_reset` is still pending after `end_session_state()` (Bug #2).
+#[inline]
+const fn should_send_local_state(
+    world_ready: bool,
+    status: ConnectionStatus,
+    pending_despawn_all: bool,
+    pending_local_session_reset: bool,
+) -> bool {
+    world_ready
+        && matches!(status, ConnectionStatus::Connected)
+        && !pending_despawn_all
+        && !pending_local_session_reset
+}
+
 /// Resolves fallback weapon ammo for `local_weapon_check`, preferring the weapon's
 /// authoritative ledger entry over the last-given `local_weapon_ammo`.
 #[inline]
@@ -1846,6 +1862,10 @@ pub struct AsiRuntime {
     world_sync: StandaloneWorldSync,
     resources: ClientResourceManager,
     pending_despawn_all: bool,
+    /// Set by `end_session_state()` so the next main script tick strips Server-A weapons, ejects
+    /// from any Server-A vehicle, teleports off Server-A's position, restores full health, and
+    /// unfreezes the local ped before any state is sent to Server B (Bug #2).
+    pending_local_session_reset: bool,
     pending_respawn: Option<ServerRespawn>,
     // The respawn still owns placement and seat release even if this life has already ended.
     downed_after_respawn: bool,
@@ -2729,6 +2749,7 @@ impl AsiRuntime {
         self.entered_world_notified = false;
         self.join_ready = false;
         self.pending_despawn_all = true;
+        self.pending_local_session_reset = true;
         self.clear_session_intents();
         self.pending_respawn = None;
         self.pending_force_teleport = None;
@@ -2807,6 +2828,7 @@ impl AsiRuntime {
             world_sync: StandaloneWorldSync::new(),
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
+            pending_local_session_reset: false,
             pending_respawn: None,
             downed_after_respawn: false,
             pending_force_teleport: None,
@@ -3665,6 +3687,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.native_invoker = native_invoker;
         rt.boot_machine = boot_machine;
         rt.pending_despawn_all = false;
+        rt.pending_local_session_reset = false;
         rt.pending_local_health = None;
         rt.health_ref = None;
         rt.pending_local_weapon = None;
@@ -4293,6 +4316,7 @@ pub fn detach() {
         rt.world_ready = false;
         rt.world_ready_since = None;
         rt.pending_despawn_all = false;
+        rt.pending_local_session_reset = false;
         rt.pending_respawn = None;
         rt.pending_force_teleport = None;
         rt.pending_local_health = None;
@@ -8088,9 +8112,91 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
-    if let Some(ref mut state) = local_state
-        && rt.world_ready
-        && rt.transport.status() == ConnectionStatus::Connected
+    // Bug #2: Cleanly reset local ped state (weapons, vehicle seat, position, health, freeze)
+    // after `end_session_state()` before any state is transmitted to a new server.
+    let mut ran_local_session_reset = false;
+    if rt.world_ready && in_play && rt.pending_local_session_reset && local_ped != 0 {
+        rt.pending_local_session_reset = false;
+        ran_local_session_reset = true;
+        let (base, ext, cv) = (title.base, &title.extended_sync, &title.combat_veh_sync);
+        let ped_handle = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).unwrap_or(0);
+
+        // (a) Strip all local ped weapons (zero ammo on every owned item, strip active clip,
+        //     unarmed equip, clear local gadget) and clear weapon tracking.
+        let body_items = unsafe { crate::world_sync::engine_owned_weapons(base, cv, local_ped) };
+        let stripped_count = body_items.len();
+        for w in &body_items {
+            let _ = unsafe {
+                crate::world_sync::engine_give_item(base, cv, local_ped, w.hash, 0, false)
+            };
+        }
+        if ped_handle != 0 {
+            let _ = unsafe {
+                crate::world_sync::engine_strip_active_weapon_clip(base, cv, ped_handle)
+            };
+        }
+        let _ = unsafe { engine_equip_ped_weapon(base, cv, local_ped, 0) };
+        crate::world_sync::set_local_gadget(0);
+        rt.owned_weapons.clear();
+        rt.owned_weapons_read_at = None;
+        rt.held_weapon = 0;
+        rt.granted_weapons.clear();
+        rt.weapon_ammo_ledger.clear();
+        rt.pending_local_weapon = None;
+        rt.pending_body_loadout_sync = false;
+
+        // (b) Eject local ped from any Server-A vehicle and teleport to a clean spawn point.
+        let had_veh = local_veh_ptr.is_some();
+        if let Some(veh_ptr) = local_veh_ptr.take() {
+            let _ = unsafe {
+                rt.world_sync
+                    .unseat_local_ped(base, ext, cv, local_ped, veh_ptr, now)
+            };
+            synced_ptr_nid = None;
+        }
+        let (spawn_pos, spawn_heading) = rt
+            .server_join_spawn
+            .or(americasm_proto::NEW_CHARACTER_SPAWN)
+            .unwrap_or((DEFAULT_SAVEFREE_SPAWN_POS, 0.0));
+        let tp_ok = unsafe {
+            StandaloneWorldSync::teleport_local_ped(title, local_ped, spawn_pos, spawn_heading)
+        };
+        if tp_ok {
+            start_landing_guard(&mut rt, title, spawn_pos, spawn_heading, now);
+        }
+
+        // (c) Restore full health, clear downed/ragdoll, and unfreeze.
+        rt.local_health = SERVER_FULL_HEALTH;
+        rt.local_health_server = SERVER_FULL_HEALTH;
+        rt.local_downed = false;
+        rt.env_death_at = None;
+        rt.pending_local_health = None;
+        rt.reset_downed_timers();
+        unsafe {
+            let _ = engine_set_ped_downed(base, cv, local_ped, false);
+            if rt.downed_frozen_ped != 0 || engine_is_ped_dead_or_fatal(base, cv, local_ped) {
+                let _ = crate::world_sync::engine_revive_ped(base, ext, cv, local_ped);
+            }
+            let _ = engine_set_ped_health(base, cv, local_ped, SERVER_FULL_HEALTH, false);
+            let _ = StandaloneWorldSync::set_local_ped_frozen(title, local_ped, false);
+        }
+        crate::diag_log::log(
+            "local_session_reset",
+            &format!(
+                "stripped_weapons={stripped_count} ejected_veh={had_veh} tp_ok={tp_ok} spawn=[{:.1},{:.1},{:.1}]",
+                spawn_pos[0], spawn_pos[1], spawn_pos[2]
+            ),
+        );
+    }
+
+    if !ran_local_session_reset
+        && should_send_local_state(
+            rt.world_ready,
+            rt.transport.status(),
+            rt.pending_despawn_all,
+            rt.pending_local_session_reset,
+        )
+        && let Some(ref mut state) = local_state
         && let Some(report) = rt.prepare_local_frame(state, local_veh_ptr, synced_ptr_nid, now)
     {
         let local_pid = state.player_id;
@@ -8198,6 +8304,7 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready && in_play {
         if rt.pending_despawn_all {
             rt.pending_despawn_all = false;
+        rt.pending_local_session_reset = false;
             for (_, native_handle) in rt.script_to_native_blips.drain() {
                 mp_blip_allowlist_remove(native_handle);
                 // SAFETY: running on main script tick thread with valid `title`.
@@ -13301,5 +13408,56 @@ mod f06_production_wiring_tests {
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn end_session_state_arms_local_session_reset_suppresses_stale_sends_and_clears_weapons() {
+        let mut rt = AsiRuntime::new();
+        rt.world_ready = true;
+        rt.granted_weapons.insert(0x1B06_D571);
+        rt.held_weapon = 0x1B06_D571;
+        rt.pending_local_weapon = Some(0x1B06_D571);
+        rt.local_health = 25.0;
+        rt.local_downed = true;
+        rt.server_join_spawn = Some(([100.0, 200.0, 30.0], 1.5));
+
+        rt.end_session_state();
+
+        assert!(
+            rt.pending_local_session_reset,
+            "end_session_state must arm pending_local_session_reset (Bug #2)"
+        );
+        assert!(rt.pending_despawn_all);
+        assert!(rt.granted_weapons.is_empty());
+        assert!(rt.owned_weapons.is_empty());
+        assert_eq!(rt.pending_local_weapon, None);
+        assert_eq!(rt.local_health, 100.0);
+        assert!(!rt.local_downed);
+        assert_eq!(rt.server_join_spawn, None);
+
+        assert!(!should_send_local_state(
+            true,
+            ConnectionStatus::Connected,
+            false,
+            true
+        ));
+        assert!(!should_send_local_state(
+            true,
+            ConnectionStatus::Connected,
+            true,
+            false
+        ));
+        assert!(should_send_local_state(
+            true,
+            ConnectionStatus::Connected,
+            false,
+            false
+        ));
+        assert!(!should_send_local_state(
+            true,
+            ConnectionStatus::Disconnected,
+            false,
+            false
+        ));
     }
 }
