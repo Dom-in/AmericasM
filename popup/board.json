@@ -1,0 +1,8 @@
+{
+  "progress": [
+    { "title": "What you are doing now", "detail": "One or two plain sentences: where it stands, what is next." }
+  ],
+  "todo": [
+    { "title": "What comes after" }
+  ]
+}
