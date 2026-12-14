@@ -2060,6 +2060,57 @@ pub fn load_external_signatures_toml(dll_dir: Option<&Path>) -> Option<String> {
     None
 }
 
+/// The signature file this build was made with.
+const BUILT_WITH_SIGNATURES: &str = include_str!("../../../americasm-signatures.toml");
+
+/// Names of the `[[signatures]]` entries of a profile.
+fn signature_names(toml: &str) -> impl Iterator<Item = &str> {
+    let mut in_signature = false;
+    toml.lines().filter_map(move |line| {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_signature = line == "[[signatures]]";
+            return None;
+        }
+        let value = line.strip_prefix("name")?.trim_start().strip_prefix('=')?;
+        in_signature.then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// Entries this build knows that `loaded` does not have. What needs them stays off.
+pub fn missing_signatures(loaded: &str) -> Vec<&'static str> {
+    let have: std::collections::HashSet<&str> = signature_names(loaded).collect();
+    signature_names(BUILT_WITH_SIGNATURES)
+        .filter(|name| !have.contains(name))
+        .collect()
+}
+
+/// Says so when the signature file beside the client is older than the client.
+fn report_missing_signatures(loaded: &str) {
+    // Discovery can run again until the title is ready.
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let missing = missing_signatures(loaded);
+    if missing.is_empty() || TOLD.is_completed() {
+        return;
+    }
+    TOLD.call_once(|| {});
+    crate::diag_log::log(
+        "signatures_old",
+        &format!(
+            "{} entries this build uses are not in the file, their features stay off; use the {} \
+             that came with this build: {}",
+            missing.len(),
+            SIGNATURES_TOML_FILENAME,
+            missing.join(",")
+        ),
+    );
+    crate::overlay_d3d12::push_console_log(format!(
+        "{SIGNATURES_TOML_FILENAME} IS OLDER THAN THIS CLIENT: {} FEATURES MAY STAY OFF. REPLACE IT WITH \
+         THE ONE FROM THE SAME BUILD.",
+        missing.len()
+    ));
+}
+
 /// Parses an in-memory PE64 header slice (e.g. first 4096 bytes of a mapped module)
 /// and locates its virtual `.text` section (`VirtualAddress`, `VirtualSize`, `SizeOfImage`).
 pub fn parse_mapped_pe_info(header: &[u8]) -> Option<MappedPeInfo> {
@@ -2159,6 +2210,7 @@ pub unsafe fn validate_mapped_candidate(
         unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
     let dll_dir = current_asi_dll_dir();
     let toml_text = load_external_signatures_toml(dll_dir.as_deref())?;
+    report_missing_signatures(&toml_text);
     let mut toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
     let dropped = retain_symbols_in_image(&mut toml_map, image_size);
     if !dropped.is_empty() {
@@ -2778,4 +2830,32 @@ pub fn is_writable_range(addr: usize, len: usize) -> bool {
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 pub fn is_writable_range(_addr: usize, _len: usize) -> bool {
     false
+}
+
+#[cfg(test)]
+mod signature_file_tests {
+    use super::*;
+
+    #[test]
+    fn the_file_of_the_same_build_misses_nothing() {
+        assert!(signature_names(BUILT_WITH_SIGNATURES).count() > 400);
+        assert_eq!(
+            missing_signatures(BUILT_WITH_SIGNATURES),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn an_older_file_is_told_by_the_entries_it_lacks() {
+        // The profile's own name is not a signature; a comment is not an entry.
+        let older = BUILT_WITH_SIGNATURES
+            .replace("\r\n", "\n")
+            .replace("name = \"create_thread\"", "# name = \"create_thread\"")
+            .replace("name = \"ped_factory_create\"", "name = \"renamed\"");
+        assert_eq!(
+            missing_signatures(&older),
+            ["create_thread", "ped_factory_create"]
+        );
+        assert!(!missing_signatures("").contains(&"default-x64-host"));
+    }
 }
