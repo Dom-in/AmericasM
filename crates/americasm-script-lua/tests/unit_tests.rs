@@ -32,7 +32,6 @@ fn make_resource(label: &str, name: &str, server_lua: &str) -> (PathBuf, Resourc
     (dir, bundle)
 }
 
-
 /// The sandbox defaults with a roomy watchdog, for tests that check behaviour rather than
 /// timing: the 2 ms default trips on a busy shared CI machine. Tests of the watchdog itself
 /// keep the real budget.
@@ -876,7 +875,11 @@ end)
     // The good and the failing list each reached the bridge once, whole; the bad one never did.
     assert_eq!(txs.len(), 2);
     assert_eq!(txs[0].len(), 2);
-    assert!(txs[0].iter().all(|(sql, _, query)| sql.contains("res_mysql__users") && !query));
+    assert!(
+        txs[0]
+            .iter()
+            .all(|(sql, _, query)| sql.contains("res_mysql__users") && !query)
+    );
     assert_eq!(*db.single_calls.lock().unwrap(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -5568,8 +5571,9 @@ fn death_ems_cpr_completion_revives_only_the_patient_without_public_chat() {
     assert_eq!(requests.len(), 1);
     let (mut rt, host) = ems_session();
     // Place medic #64 next to patient #1 (within the 8 m CPR proximity guard).
-    let mut positions: std::collections::HashMap<PlayerId, [f32; 3]> =
-        (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.])).collect();
+    let mut positions: std::collections::HashMap<PlayerId, [f32; 3]> = (1..=64)
+        .map(|p| (PlayerId(p), [10., f32::from(p), 2.]))
+        .collect();
     positions.insert(PlayerId(64), [10., 2., 2.]);
     host.set_player_snapshot(positions.iter().map(|(&k, &v)| (k, v)).collect());
     rt.sync_host_cache(positions, []);
@@ -5672,7 +5676,11 @@ fn death_ems_cpr_requires_a_real_medic_and_integer_patient_in_the_same_bucket() 
     // Once `medic` is in the same bucket and within 8 m of the patient, `/revive 1` succeeds once.
     rt.sync_routing_buckets([(medic, 3), (PlayerId(1), 3)].into());
     rt.sync_host_cache(
-        [(medic, [10.0, 10.0, 20.0]), (PlayerId(1), [12.0, 10.0, 20.0])].into(),
+        [
+            (medic, [10.0, 10.0, 20.0]),
+            (PlayerId(1), [12.0, 10.0, 20.0]),
+        ]
+        .into(),
         Vec::new(),
     );
     for (sender, expected) in [(PlayerId(2), 0), (medic, 1), (medic, 0)] {
@@ -6197,4 +6205,55 @@ end)
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_thread_step_over_budget_is_a_strike_not_a_stop() {
+    // Every step finishes cleanly (far below the 10k-instruction hook) but takes longer than a
+    // 1 us budget: before, the first one stopped the resource. Now it takes strikes as OnTick
+    // handlers do, and other threads still due wait for the next tick.
+    let (dir, bundle) = make_resource(
+        "thread_strikes",
+        "thread-strikes",
+        r#"
+GlobalState.steps = 0
+for _ = 1, 2 do
+    CreateThread(function()
+        while true do
+            GlobalState.steps = GlobalState.steps + 1
+            Wait(0)
+        end
+    end)
+end
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let config = LuaSandboxConfig {
+        hard_budget_us: 1,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config);
+    rt.load_resource(&bundle, &host).unwrap();
+    let steps = || match host.get_state_bag(BagTarget::Global, "steps") {
+        Some(BagValue::Int(n)) => n,
+        other => panic!("steps: {other:?}"),
+    };
+    let mut stopped_at = None;
+    for tick in 1..=6 {
+        let res = rt.tick(16, &host);
+        if rt.is_quarantined("thread-strikes") {
+            assert!(
+                matches!(res, Err(ScriptError::WatchdogTimeout { .. })),
+                "{res:?}"
+            );
+            stopped_at = Some(tick);
+            break;
+        }
+        assert!(res.is_ok(), "tick {tick}: {res:?}");
+        // One thread ran; the other waited for the next tick.
+        assert_eq!(steps(), tick, "tick {tick}");
+    }
+    // Strikes add 4, a clean OnTick phase takes 1 away, 12 stops: ticks 1-3 run, 4 stops.
+    assert_eq!(stopped_at, Some(4));
+    let _ = fs::remove_dir_all(dir);
 }
