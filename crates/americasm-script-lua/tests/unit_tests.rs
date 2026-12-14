@@ -6198,3 +6198,92 @@ end)
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn client_scripts_list_replicated_vehicles_with_their_seats() {
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_lua_vehicles_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_dir = dir.join("veh-list");
+    fs::create_dir_all(res_dir.join("client")).unwrap();
+    fs::write(
+        res_dir.join("resource.toml"),
+        r#"[resource]
+name = "veh-list"
+version = "1.0.0"
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        res_dir.join("client/main.lua"),
+        r#"
+RegisterNetEvent("test:run", function()
+    local cars = GetVehicles()
+    GlobalState.veh_count = #cars
+    local v = cars[1]
+    GlobalState.veh_id = v.netId
+    GlobalState.veh_model = v.model
+    GlobalState.veh_heading = v.heading
+    GlobalState.veh_vx = v.vx
+    GlobalState.veh_driver = v.seats[0]
+    GlobalState.veh_back = v.seats[2]
+    GlobalState.veh_empty = v.seats[1] == nil
+end)
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&res_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        vehicles: vec![ScriptVehicle {
+            net_id: 9,
+            model: 0x8000_0000_0000_0001,
+            pos: [1.0, 2.0, 3.0],
+            heading_deg: 90.0,
+            vel: [12.5, 0.0, 0.0],
+            seats: vec![(0, PlayerId(4)), (2, PlayerId(7))],
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.sync_local_player_snapshot(snap);
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:run".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+
+    let bag = |k: &str| host.get_state_bag(BagTarget::Global, k);
+    assert_eq!(bag("veh_count"), Some(BagValue::Int(1)));
+    assert_eq!(bag("veh_id"), Some(BagValue::Int(9)));
+    // The 64-bit model key comes back bit for bit, as the spawn natives take it.
+    assert_eq!(
+        bag("veh_model"),
+        Some(BagValue::Int(0x8000_0000_0000_0001_u64 as i64))
+    );
+    assert_eq!(bag("veh_heading"), Some(BagValue::Float(90.0)));
+    assert_eq!(bag("veh_vx"), Some(BagValue::Float(12.5)));
+    assert_eq!(bag("veh_driver"), Some(BagValue::Int(4)));
+    assert_eq!(bag("veh_back"), Some(BagValue::Int(7)));
+    assert_eq!(bag("veh_empty"), Some(BagValue::Bool(true)));
+
+    let _ = fs::remove_dir_all(&dir);
+}

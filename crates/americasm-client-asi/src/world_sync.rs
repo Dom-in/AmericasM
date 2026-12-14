@@ -7910,7 +7910,7 @@ fn quat_norm_sq(q: [f32; 4]) -> f32 {
 }
 
 #[inline]
-fn heading_from_quat(q: [f32; 4]) -> f32 {
+pub(crate) fn heading_from_quat(q: [f32; 4]) -> f32 {
     let siny_cosp = 2.0 * (q[3] * q[2] + q[0] * q[1]);
     let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
     sanitize_f32(siny_cosp.atan2(cosy_cosp))

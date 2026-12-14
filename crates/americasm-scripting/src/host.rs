@@ -185,6 +185,24 @@ pub struct LocalPlayerSnapshot {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the local ped's hands (0 = empty hands).
     pub held_weapon: u32,
+    /// Replicated vehicles this client knows about, the local player's own car included.
+    pub vehicles: Vec<ScriptVehicle>,
+}
+
+/// One entry of [`LocalPlayerSnapshot::vehicles`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptVehicle {
+    /// The vehicle's network ID.
+    pub net_id: u32,
+    /// The game's model hash.
+    pub model: u64,
+    pub pos: [f32; 3],
+    /// Heading in degrees (0..360, 0 = facing +Y).
+    pub heading_deg: f32,
+    /// Velocity in metres per second.
+    pub vel: [f32; 3],
+    /// Occupied `(seat, player)` pairs: seat 0 is the driver, `1..` the passengers.
+    pub seats: Vec<(i8, PlayerId)>,
 }
 
 /// One entry of [`LocalPlayerSnapshot::weapons`].

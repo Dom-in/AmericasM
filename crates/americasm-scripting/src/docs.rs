@@ -2323,6 +2323,28 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "for _, w in ipairs(GetOwnedWeapons()) do print(w.group, w.hash) end",
     },
     ApiDocEntry {
+        name: "GetModelKey",
+        category: "Vehicles",
+        side: "client",
+        summary: "The 64-bit model key for a model name (what `GetVehicles` reports and the spawn natives take). Numbers pass through unchanged; 0 for anything else.",
+        params: &[ApiParamDoc {
+            name: "model",
+            lua_type: "string|integer",
+            description: "Model name or key.",
+        }],
+        returns: "integer",
+        example: "local key = GetModelKey(modelName)",
+    },
+    ApiDocEntry {
+        name: "GetVehicles",
+        category: "Vehicles",
+        side: "client",
+        summary: "Replicated vehicles this client knows about, the local player's own car included: `{ netId, model, x, y, z, heading, vx, vy, vz, seats }` per entry. `heading` is in degrees; `seats` maps a seat (0 = driver) to the player's server ID.",
+        params: &[],
+        returns: "table[]",
+        example: "for _, v in ipairs(GetVehicles()) do print(v.netId, v.seats[0]) end",
+    },
+    ApiDocEntry {
         name: "GetSelectedWeapon",
         category: "Combat",
         side: "client",

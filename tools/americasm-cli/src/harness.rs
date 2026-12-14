@@ -24,7 +24,7 @@ use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     DbBridge, DbRow, DbValue, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, EconomyBridge,
     InMemoryHostApi, LocalPlayerSnapshot, OutboundEvent, ScriptEvent, ScriptHostApi, ScriptRuntime,
-    ScriptSide, ScriptValue, validate_economy_account_name, validate_resource_sql,
+    ScriptSide, ScriptValue, ScriptVehicle, validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{ChunkMode, Lua, MultiValue, Value};
 
@@ -255,6 +255,7 @@ struct DualVmState {
     players: BTreeMap<PlayerId, [f32; 3]>,
     local_player_id: PlayerId,
     local_pos: [f32; 3],
+    local_vehicles: Vec<ScriptVehicle>,
     loaded_order: Vec<String>,
     ticks_executed: u64,
     next_rpc_req_id: u32,
@@ -318,6 +319,7 @@ impl DualVmState {
             players: BTreeMap::new(),
             local_player_id: initial_id,
             local_pos: [0.0, 0.0, 0.0],
+            local_vehicles: Vec::new(),
             loaded_order: Vec::new(),
             ticks_executed: 0,
             next_rpc_req_id: 1,
@@ -361,6 +363,7 @@ impl DualVmState {
             health: 100.0,
             in_vehicle: false,
             current_shop_zone: None,
+            vehicles: self.local_vehicles.clone(),
             ..LocalPlayerSnapshot::default()
         };
         self.client_host.set_local_player_snapshot(snap.clone());
@@ -835,6 +838,46 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
                 lua.create_function(move |_, (x, y, z): (f32, f32, f32)| {
                     let mut st = st_arc.lock().expect("state lock");
                     st.local_pos = [x, y, z];
+                    st.update_local_snapshot();
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setVehicles({ { netId, model, x, y, z, heading, vx, vy, vz, seats = { [0] = pid } } })
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setVehicles",
+                lua.create_function(move |_, list: mlua::Table| {
+                    let mut cars = Vec::new();
+                    for entry in list.sequence_values::<mlua::Table>() {
+                        let t = entry?;
+                        let f = |k: &str| -> mlua::Result<f32> {
+                            Ok(t.get::<Option<f64>>(k)?.unwrap_or(0.0) as f32)
+                        };
+                        let mut seats = Vec::new();
+                        if let Some(s) = t.get::<Option<mlua::Table>>("seats")? {
+                            for pair in s.pairs::<i64, u16>() {
+                                let (seat, pid) = pair?;
+                                seats.push((seat as i8, PlayerId(pid)));
+                            }
+                        }
+                        seats.sort_unstable_by_key(|&(s, _)| s);
+                        cars.push(ScriptVehicle {
+                            net_id: t.get("netId")?,
+                            model: t.get::<Option<i64>>("model")?.unwrap_or(0) as u64,
+                            pos: [f("x")?, f("y")?, f("z")?],
+                            heading_deg: f("heading")?,
+                            vel: [f("vx")?, f("vy")?, f("vz")?],
+                            seats,
+                        });
+                    }
+                    let mut st = st_arc.lock().expect("state lock");
+                    st.local_vehicles = cars;
                     st.update_local_snapshot();
                     Ok(())
                 })

@@ -103,3 +103,42 @@ Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedF
 Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "thrown"), 2, "thrown is flag 2")
 Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "rifle"), 4, "guns are flag 4")
 Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "gadget"), 0, "gadgets do not arm the ped")
+
+-- Vehicles: a handle is the network ID with bit 30 set; seats count from -1 (driver).
+local function client(name, ...)
+    return Test.callClientExport("americasm-compat-fivem", name, ...)
+end
+local CAR = 0x40000000 | 7
+Test.assertEq(client("NetToVeh", 7), CAR, "NetToVeh sets bit 30")
+Test.assertEq(client("VehToNet", CAR), 7, "VehToNet clears it again")
+Test.assertEq(client("VehToNet", 7), 0, "a ped handle is not a vehicle")
+Test.assertEq(client("NetToVeh", 0), 0, "network ID 0 has no vehicle")
+
+local list = {
+    { netId = 7, model = 111, x = 10.0, y = 0.0, z = 0.0, heading = 90.0, vx = 3.0, vy = 4.0, vz = 0.0, seats = { [0] = 3, [2] = 5 } },
+    { netId = 3, model = 222, x = 50.0, y = 0.0, z = 0.0, heading = 0.0, vx = 0.0, vy = 0.0, vz = 0.0, seats = {} },
+}
+Test.assertEq(client("FindVehicle", list, CAR).model, 111, "FindVehicle looks the handle up")
+Test.assertEq(client("FindVehicle", list, 7), nil, "FindVehicle ignores ped handles")
+local car = client("VehicleOfPlayer", list, 5)
+Test.assert(car ~= nil and car.netId == 7, "a passenger is found in their car")
+Test.assertEq(client("ClosestVehicle", list, 0.0, 0.0, 0.0, 100.0, nil), CAR, "the nearest car wins")
+Test.assertEq(client("ClosestVehicle", list, 0.0, 0.0, 0.0, 5.0, nil), 0, "nothing inside the radius gives 0")
+Test.assertEq(client("ClosestVehicle", list, 0.0, 0.0, 0.0, 100.0, 222), 0x40000000 | 3, "a model filter skips other models")
+
+-- The same answers through the host's vehicle list (the local player is Alice, server ID 3).
+Test.setVehicles(list)
+Test.assertEq(client("GetVehiclePedIsIn", -1, false), CAR, "the local ped drives car 7")
+Test.assertEq(client("GetPedInVehicleSeat", CAR, -1), 3, "seat -1 is the driver")
+Test.assertEq(client("GetPedInVehicleSeat", CAR, 1), 5, "seat 1 is the second passenger")
+Test.assertEq(client("GetPedInVehicleSeat", CAR, 0), 0, "an empty seat gives 0")
+local at = client("GetEntityCoordsVec", CAR)
+Test.assert(at.x == 10.0 and at.y == 0.0, "GetEntityCoords reads the car's position")
+Test.assertEq(client("GetClosestVehicle", 45.0, 0.0, 0.0, 10.0, 0, 70), 0x40000000 | 3, "GetClosestVehicle searches the host list")
+Test.assertEq(client("NetworkIdOf", CAR), 7, "a car's network ID")
+Test.assertEq(client("EntityOfNetworkId", 3), 3, "a number that is also a player resolves to the ped")
+Test.assertEq(client("HasControlOf", CAR), true, "the driver controls the car")
+Test.assertEq(client("HasControlOf", 0x40000000 | 3), false, "nobody controls an empty car here")
+Test.setVehicles({})
+Test.assertEq(client("GetVehiclePedIsIn", -1, false), 0, "out of the car")
+Test.assertEq(client("GetVehiclePedIsIn", -1, true), 0, "the last car is gone too")
