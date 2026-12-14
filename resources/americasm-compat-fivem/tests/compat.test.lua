@@ -56,3 +56,50 @@ Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RegisterDataVehic
 local found = Test.callServerExport("americasm-compat-fivem", "FindDataVehicle", "MYCAR")
 Test.assert(type(found) == "table" and found.model == "mycar" and found.resource == "my-cars", "vehicle found by model name")
 Test.assertEq(#Test.callServerExport("americasm-compat-fivem", "GetDataVehicles"), 2, "vehicles listed")
+
+-- Motion from position samples: 0.5 m per 100 ms reads 5 m/s; a teleport or a sample older
+-- than a second restarts the measurement instead of reporting a wrong speed.
+local function step(m, x, t)
+    return Test.callClientExport("americasm-compat-fivem", "MotionStep", m, x, 0.0, 0.0, t)
+end
+local m = step(nil, 0.0, 1000)
+Test.assertEq(m.vx, 0.0, "the first sample has no speed")
+for i = 1, 10 do
+    m = step(m, i * 0.5, 1000 + i * 100)
+end
+Test.assert(math.abs(m.vx - 5.0) < 1e-6 and m.vy == 0.0, "walking 0.5 m per 100 ms reads 5 m/s")
+Test.assertEq(step(m, m.x, m.t).vx, m.vx, "a second sample at the same time keeps the speed")
+Test.assertEq(step(m, m.x + 500.0, m.t + 100).vx, 0.0, "a teleport is not reported as speed")
+Test.assertEq(step(m, m.x + 5.0, m.t + 2000).vx, 0.0, "a sample older than 1 s restarts the measurement")
+
+-- Offsets: (0, 0, 0) is the ped itself, z is up.
+Test.setLocalPlayerPos(10.0, 20.0, 30.0)
+local up = Test.callClientExport("americasm-compat-fivem", "GetOffsetFromEntityInWorldCoords", -1, 0.0, 0.0, 2.0)
+Test.assert(math.abs(up.x - 10.0) < 1e-3 and math.abs(up.y - 20.0) < 1e-3 and math.abs(up.z - 32.0) < 1e-3, "offset z is straight up")
+local fwd = Test.callClientExport("americasm-compat-fivem", "GetEntityForwardVector", -1)
+Test.assert(math.abs(math.sqrt(fwd.x * fwd.x + fwd.y * fwd.y) - 1.0) < 1e-3 and fwd.z == 0.0, "the forward vector is a flat unit vector")
+local ahead = Test.callClientExport("americasm-compat-fivem", "GetOffsetFromEntityInWorldCoords", -1, 0.0, 3.0, 0.0)
+Test.assert(math.abs(ahead.x - (10.0 + fwd.x * 3.0)) < 1e-3 and math.abs(ahead.y - (20.0 + fwd.y * 3.0)) < 1e-3, "offset y is along the forward vector")
+
+-- Weapons: the game's own hash matches exactly; FiveM WEAPON_* names match an owned weapon of
+-- the same kind; unknown or missing kinds match nothing.
+local owned = {
+    { hash = 0xDEAD0001, group = "pistol", label = "", held = false },
+    { hash = 0xDEAD0002, group = "rifle", label = "", held = true },
+    { hash = 0xDEAD0003, group = "gadget", label = "Fishing rod", held = false },
+}
+local function find(hash)
+    local w = Test.callClientExport("americasm-compat-fivem", "FindOwnedWeapon", owned, hash)
+    return w and w.hash or nil
+end
+Test.assertEq(find(0xDEAD0002), 0xDEAD0002, "the game's own hash finds its weapon")
+Test.assertEq(find("WEAPON_PISTOL"), 0xDEAD0001, "WEAPON_PISTOL finds the owned pistol")
+Test.assertEq(find("weapon_carbinerifle"), 0xDEAD0002, "FiveM names are case-insensitive and match by kind")
+Test.assertEq(find(GetHashKey and GetHashKey("WEAPON_ASSAULTRIFLE") or "WEAPON_ASSAULTRIFLE"), 0xDEAD0002, "a FiveM hash (signed) matches like its name")
+Test.assertEq(find("WEAPON_PUMPSHOTGUN"), nil, "a kind the player does not own matches nothing")
+Test.assertEq(find("WEAPON_DOES_NOT_EXIST"), nil, "an unknown name matches nothing")
+Test.assertEq(find(0), nil, "hash 0 matches nothing")
+Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "melee"), 1, "melee is IsPedArmed flag 1")
+Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "thrown"), 2, "thrown is flag 2")
+Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "rifle"), 4, "guns are flag 4")
+Test.assertEq(Test.callClientExport("americasm-compat-fivem", "WeaponGroupArmedFlags", "gadget"), 0, "gadgets do not arm the ped")

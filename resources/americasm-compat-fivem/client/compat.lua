@@ -558,6 +558,240 @@ function Compat.EndTextCommandDisplayHelp()
     end
 end
 
+-- ============================================================================
+-- Entity maths, motion and weapons (client)
+-- ============================================================================
+-- Ped handles are player server IDs (see GetPlayerPed). These natives answer from the
+-- player's position, heading and weapon wheel; other entities give FiveM's "not found" values.
+
+local function headingRad(entity)
+    return math.rad(Compat.GetEntityHeading(entity))
+end
+
+--- `GetEntityForwardVector(entity)`: unit vector the ped faces (FiveM: heading 0 = +Y).
+function Compat.GetEntityForwardVector(entity)
+    local h = headingRad(entity)
+    return Compat.vector3(-math.sin(h), math.cos(h), 0.0)
+end
+
+--- `GetOffsetFromEntityInWorldCoords(entity, x, y, z)`: x to the ped's right, y ahead, z up.
+function Compat.GetOffsetFromEntityInWorldCoords(entity, ox, oy, oz)
+    local px, py, pz = Compat.GetEntityCoords(entity == Compat.LocalServerId() and -1 or entity)
+    local h = headingRad(entity)
+    local s, c = math.sin(h), math.cos(h)
+    ox, oy, oz = tonumber(ox) or 0.0, tonumber(oy) or 0.0, tonumber(oz) or 0.0
+    return Compat.vector3(px + ox * c - oy * s, py + ox * s + oy * c, pz + oz)
+end
+
+--- `GetEntityRotation(entity)`: peds stand upright, so pitch and roll are 0.
+function Compat.GetEntityRotation(entity)
+    return Compat.vector3(0.0, 0.0, Compat.GetEntityHeading(entity))
+end
+
+-- Velocity from position samples: one sample per player per game time, kept for 1 s. A jump
+-- faster than any car (a teleport or respawn) restarts the measurement instead of reporting it.
+local MOTION_WINDOW_MS = 1000
+local MOTION_MAX_SPEED = 150.0
+local motion = {}
+
+local function now_ms()
+    if type(GetGameTimer) == "function" then
+        return tonumber(GetGameTimer()) or 0
+    end
+    return 0
+end
+
+--- One position sample at game time `t` (ms) into motion state `m` (nil to start); returns the
+--- new state with its velocity `vx, vy, vz`. Pure, for tests.
+function Compat.MotionStep(m, x, y, z, t)
+    if m == nil then
+        return { x = x, y = y, z = z, t = t, vx = 0.0, vy = 0.0, vz = 0.0 }
+    end
+    local dt = (t - m.t) / 1000.0
+    if dt <= 0 then
+        return m
+    end
+    local vx, vy, vz = (x - m.x) / dt, (y - m.y) / dt, (z - m.z) / dt
+    if (t - m.t) > MOTION_WINDOW_MS or math.sqrt(vx * vx + vy * vy + vz * vz) > MOTION_MAX_SPEED then
+        vx, vy, vz = 0.0, 0.0, 0.0
+    end
+    return { x = x, y = y, z = z, t = t, vx = vx, vy = vy, vz = vz }
+end
+
+function Compat.GetEntityVelocity(entity)
+    local pid = math.tointeger(tonumber(entity))
+    if pid == nil or pid == -1 then
+        pid = Compat.LocalServerId()
+    end
+    if not Compat.DoesEntityExist(pid) then
+        return Compat.vector3(0.0, 0.0, 0.0)
+    end
+    local x, y, z = Compat.GetEntityCoords(pid == Compat.LocalServerId() and -1 or pid)
+    local m = Compat.MotionStep(motion[pid], x, y, z, now_ms())
+    motion[pid] = m
+    return Compat.vector3(m.vx, m.vy, m.vz)
+end
+
+--- `GetEntitySpeed(entity)` in metres per second (a car's speed while the player drives it).
+function Compat.GetEntitySpeed(entity)
+    local v = Compat.GetEntityVelocity(entity)
+    return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+end
+
+-- Weapons: the game's own items are not GTA V weapons, so a FiveM `WEAPON_*` name matches
+-- any owned weapon of the same kind (WEAPON_PISTOL -> a pistol).
+local FIVEM_WEAPON_GROUPS = {
+    pistol = { "WEAPON_PISTOL", "WEAPON_PISTOL_MK2", "WEAPON_COMBATPISTOL", "WEAPON_APPISTOL",
+        "WEAPON_HEAVYPISTOL", "WEAPON_SNSPISTOL", "WEAPON_VINTAGEPISTOL", "WEAPON_PISTOL50" },
+    revolver = { "WEAPON_REVOLVER", "WEAPON_REVOLVER_MK2", "WEAPON_DOUBLEACTION" },
+    smg = { "WEAPON_MICROSMG", "WEAPON_SMG", "WEAPON_SMG_MK2", "WEAPON_ASSAULTSMG", "WEAPON_COMBATPDW",
+        "WEAPON_MINISMG", "WEAPON_MACHINEPISTOL" },
+    rifle = { "WEAPON_ASSAULTRIFLE", "WEAPON_ASSAULTRIFLE_MK2", "WEAPON_CARBINERIFLE",
+        "WEAPON_CARBINERIFLE_MK2", "WEAPON_ADVANCEDRIFLE", "WEAPON_SPECIALCARBINE", "WEAPON_BULLPUPRIFLE",
+        "WEAPON_COMPACTRIFLE" },
+    shotgun = { "WEAPON_PUMPSHOTGUN", "WEAPON_SAWNOFFSHOTGUN", "WEAPON_ASSAULTSHOTGUN",
+        "WEAPON_BULLPUPSHOTGUN", "WEAPON_HEAVYSHOTGUN", "WEAPON_DBSHOTGUN" },
+    sniper = { "WEAPON_SNIPERRIFLE", "WEAPON_HEAVYSNIPER", "WEAPON_MARKSMANRIFLE" },
+    launcher = { "WEAPON_RPG", "WEAPON_GRENADELAUNCHER", "WEAPON_HOMINGLAUNCHER" },
+    heavy = { "WEAPON_MINIGUN", "WEAPON_MG", "WEAPON_COMBATMG" },
+    thrown = { "WEAPON_GRENADE", "WEAPON_MOLOTOV", "WEAPON_STICKYBOMB", "WEAPON_PIPEBOMB",
+        "WEAPON_SMOKEGRENADE", "WEAPON_BZGAS" },
+    stungun = { "WEAPON_STUNGUN" },
+    melee = { "WEAPON_KNIFE", "WEAPON_BAT", "WEAPON_NIGHTSTICK", "WEAPON_CROWBAR", "WEAPON_HAMMER",
+        "WEAPON_GOLFCLUB", "WEAPON_MACHETE", "WEAPON_SWITCHBLADE", "WEAPON_KNUCKLE", "WEAPON_FLASHLIGHT" },
+}
+local fivemWeaponGroup = {}
+for group, names in pairs(FIVEM_WEAPON_GROUPS) do
+    for i = 1, #names do
+        fivemWeaponGroup[Compat.GetHashKey(names[i])] = group
+    end
+end
+local WEAPON_UNARMED = Compat.GetHashKey("WEAPON_UNARMED")
+
+local function weaponHash(value)
+    if type(value) == "string" then
+        return Compat.GetHashKey(value)
+    end
+    return math.tointeger(tonumber(value)) or 0
+end
+
+local function sameHash(a, b)
+    return (a & 0xFFFFFFFF) == (b & 0xFFFFFFFF)
+end
+
+--- The owned item (a `GetOwnedWeapons` entry) that `hash` names: the game's own item hash, or a
+--- FiveM `WEAPON_*` name/hash matched by kind. Pure, for tests: `owned` is the wheel's list.
+function Compat.FindOwnedWeapon(owned, hash)
+    local h = weaponHash(hash)
+    if h == 0 or type(owned) ~= "table" then
+        return nil
+    end
+    for i = 1, #owned do
+        local w = owned[i]
+        if type(w) == "table" and sameHash(math.tointeger(w.hash) or 0, h) then
+            return w
+        end
+    end
+    local group = fivemWeaponGroup[h] or fivemWeaponGroup[h - 0x100000000] or fivemWeaponGroup[h + 0x100000000]
+    if group then
+        for i = 1, #owned do
+            local w = owned[i]
+            if type(w) == "table" and w.group == group then
+                return w
+            end
+        end
+    end
+    return nil
+end
+
+--- FiveM `IsPedArmed` flags for a weapon group: 1 melee, 2 explosives, 4 other guns.
+function Compat.WeaponGroupArmedFlags(group)
+    if group == "melee" then
+        return 1
+    elseif group == "thrown" then
+        return 2
+    elseif group == nil or group == "unarmed" or group == "gadget" then
+        return 0
+    end
+    return 4
+end
+
+local function ownedWeapons()
+    if type(GetOwnedWeapons) == "function" then
+        return GetOwnedWeapons() or {}
+    end
+    return {}
+end
+
+local function heldItem()
+    if type(GetSelectedWeapon) ~= "function" then
+        return 0, nil
+    end
+    local held = math.tointeger(tonumber(GetSelectedWeapon())) or 0
+    if held == 0 then
+        return 0, nil
+    end
+    local w = Compat.FindOwnedWeapon(ownedWeapons(), held)
+    return held, w and w.group or nil
+end
+
+--- `GetSelectedPedWeapon(ped)`: the game's item hash in the local player's hands, or
+--- `WEAPON_UNARMED` (also for other players, whose hands this client does not read).
+function Compat.GetSelectedPedWeapon(ped)
+    if not isLocalPed(ped) then
+        return WEAPON_UNARMED
+    end
+    local held = heldItem()
+    return held ~= 0 and held or WEAPON_UNARMED
+end
+
+--- `GetCurrentPedWeapon(ped)` -> armed, hash.
+function Compat.GetCurrentPedWeapon(ped, _p2)
+    local hash = Compat.GetSelectedPedWeapon(ped)
+    return hash ~= WEAPON_UNARMED, hash
+end
+
+function Compat.IsPedArmed(ped, flags)
+    if not isLocalPed(ped) then
+        return false
+    end
+    local held, group = heldItem()
+    if held == 0 then
+        return false
+    end
+    return (Compat.WeaponGroupArmedFlags(group) & (math.tointeger(tonumber(flags)) or 7)) ~= 0
+end
+
+function Compat.HasPedGotWeapon(ped, hash, _p2)
+    return isLocalPed(ped) and Compat.FindOwnedWeapon(ownedWeapons(), hash) ~= nil
+end
+
+--- `SetCurrentPedWeapon(ped, hash, equipNow)`: draws an owned weapon (FiveM names match by
+--- kind); `WEAPON_UNARMED` puts the hands away. Other players' peds are not ours to change.
+function Compat.SetCurrentPedWeapon(ped, hash, _equipNow)
+    if not isLocalPed(ped) or type(SelectWeapon) ~= "function" then
+        return
+    end
+    local h = weaponHash(hash)
+    if sameHash(h, WEAPON_UNARMED) then
+        SelectWeapon(0)
+        return
+    end
+    local w = Compat.FindOwnedWeapon(ownedWeapons(), h)
+    if w then
+        SelectWeapon(w.hash)
+    end
+end
+
+-- Network IDs: a player's ped is its own network ID (other entities have none here).
+local function playerNetId(value)
+    local id = math.tointeger(tonumber(value))
+    if id and id > 0 and Compat.DoesEntityExist(id) then
+        return id
+    end
+    return 0
+end
+
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -619,6 +853,25 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "EndTextCommandDisplayHelp", Compat.EndTextCommandDisplayHelp },
         { "ThefeedSetNextPostBackgroundColor", function() end },
         { "ThefeedRemoveItem", function() end },
+        { "GetEntityForwardVector", Compat.GetEntityForwardVector },
+        { "GetOffsetFromEntityInWorldCoords", Compat.GetOffsetFromEntityInWorldCoords },
+        { "GetEntityRotation", Compat.GetEntityRotation },
+        { "GetEntityVelocity", Compat.GetEntityVelocity },
+        { "GetEntitySpeed", Compat.GetEntitySpeed },
+        { "IsPedOnFoot", function(ped) return Compat.DoesEntityExist(ped) and not Compat.IsPedInAnyVehicle(ped) end },
+        { "GetSelectedPedWeapon", Compat.GetSelectedPedWeapon },
+        { "GetCurrentPedWeapon", Compat.GetCurrentPedWeapon },
+        { "IsPedArmed", Compat.IsPedArmed },
+        { "HasPedGotWeapon", Compat.HasPedGotWeapon },
+        { "SetCurrentPedWeapon", Compat.SetCurrentPedWeapon },
+        { "NetworkGetNetworkIdFromEntity", playerNetId },
+        { "NetworkGetEntityFromNetworkId", playerNetId },
+        { "NetworkDoesNetworkIdExist", function(id) return playerNetId(id) ~= 0 end },
+        { "NetworkDoesEntityExistWithNetworkId", function(id) return playerNetId(id) ~= 0 end },
+        { "PedToNet", playerNetId },
+        { "NetToPed", playerNetId },
+        { "NetworkHasControlOfEntity", function(entity) return isLocalPed(entity) end },
+        { "NetworkRequestControlOfEntity", function(entity) return isLocalPed(entity) end },
         { "LoadResourceFile", Compat.UnsupportedStub("LoadResourceFile", nil, "ship data as Lua tables in shared scripts") },
     }
     for i = 1, #fivemNatives do
@@ -652,6 +905,12 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("IsPlayerDead", Compat.IsPlayerDead)
     exports("DrawMarker", Compat.DrawMarker)
     exports("DrawnMarkerCount", Compat.DrawnMarkerCount)
+    exports("FindOwnedWeapon", Compat.FindOwnedWeapon)
+    exports("WeaponGroupArmedFlags", Compat.WeaponGroupArmedFlags)
+    exports("MotionStep", Compat.MotionStep)
+    exports("GetEntityVelocity", Compat.GetEntityVelocity)
+    exports("GetOffsetFromEntityInWorldCoords", Compat.GetOffsetFromEntityInWorldCoords)
+    exports("GetEntityForwardVector", Compat.GetEntityForwardVector)
     exports("SafeExport", Compat.SafeExport)
     exports("SelfTest", Compat.SelfTest)
 end
