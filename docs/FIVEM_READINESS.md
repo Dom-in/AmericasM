@@ -114,7 +114,7 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 - Exports: `exports.oxmysql:query(...)` and the rest of its names (including `execute`, `fetchSync`, `scalar_async`), `exports['mysql-async']:mysql_fetch_all(...)`, `exports.ghmattimysql:execute(...)`.
 - Parameters: `?` with a list, or `@name` / `:name` with a table (keys with or without the `@`).
 
-**SQL that works:** MySQL syntax as scripts write it. Backtick names, `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE` with `VALUES(col)`, `NOW()`, `UNIX_TIMESTAMP()`, `CURDATE()`, `LAST_INSERT_ID()`, `IF()`, `TRUNCATE`, `SELECT ... FOR UPDATE`. `CREATE TABLE` accepts `AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, keys, character sets, comments and table options. `ALTER TABLE ... ADD COLUMN` works.
+**SQL that works:** MySQL syntax as scripts write it. Backtick names, `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE` with `VALUES(col)`, `NOW()`, `UNIX_TIMESTAMP()`, `CURDATE()`, `LAST_INSERT_ID()`, `IF()`, `TRUNCATE`, `SELECT ... FOR UPDATE`. `CREATE TABLE` accepts `AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, keys, character sets, comments and table options. `ALTER TABLE` with `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN a TO b` and `RENAME TO`, plus `CREATE [UNIQUE] INDEX` and `DROP INDEX` (index names are namespaced like tables).
 
 **Tables:** every MySQL-style resource shares one set of tables, the way FiveM resources share one MySQL database. They live in the server's SQLite file (`res_mysql__<table>`), next to the server's own data, which they cannot reach.
 
@@ -122,8 +122,8 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 
 **Limits:**
 
-- One statement per call, at most 2048 characters after conversion; long `INSERT`s in `.sql` files are split for you.
-- `ALTER TABLE` only adds columns. Stored procedures, triggers, views and `CREATE INDEX` are not available (indexes are left out; they only change speed).
+- One statement per call, at most 16384 characters after conversion; long `INSERT`s in `.sql` files are split for you.
+- One change per `ALTER TABLE` (no `MODIFY`/`CHANGE`). Stored procedures, triggers and views are not available. In imported `.sql` files, unique indexes are folded into their `CREATE TABLE` and other indexes are left out (they only change speed); scripts can create them with `CREATE INDEX`.
 - `MySQL.transaction` runs its statements in order and stops at the first failure, but earlier statements stay applied.
 - Values come back as SQLite stores them: `TINYINT(1)` is a number (not `true` / `false`), dates are text.
 - At most 8 statements run per server tick per resource; calls from `CreateThread` and callbacks wait for the next tick automatically.

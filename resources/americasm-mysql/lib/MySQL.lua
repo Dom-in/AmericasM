@@ -6,7 +6,7 @@
 -- the way FiveM resources share one MySQL database. Needs [capabilities] db = true; the FiveM
 -- converter sets it and imports this file for resources that use MySQL.
 --
--- Differences from a MySQL server: one statement per call, no ALTER TABLE, and callback forms
+-- Differences from a MySQL server: one statement per call, one change per ALTER TABLE, and callback forms
 -- answer on a later tick. Transactionality: `MySQL.transaction` (and Async/Sync/oxmysql/ghmattimysql
 -- transaction forms) are atomic via `MySqlTransaction` (all statements commit or none); `.sql`
 -- schema migrations execute statement-by-statement and halt on the first failure, transitioning
