@@ -63,6 +63,10 @@ pub struct LocalPlayerNativeState {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the hands (0 = empty hands).
     pub held_weapon: u32,
+    /// The server's clock and weather while it controls them (client `GetWorldTime`).
+    pub world_env: Option<americasm_scripting::WorldEnvView>,
+    /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
+    pub game_paused: bool,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -75,7 +79,49 @@ impl Default for LocalPlayerNativeState {
             current_shop: None,
             weapons: Vec::new(),
             held_weapon: 0,
+            world_env: None,
+            game_paused: false,
         }
+    }
+}
+
+/// The weather preset whose hash the server sends (`joaat` of the lower-case name), named the
+/// way server scripts' `GetWorldWeather` names it; other hashes as `0x...`.
+pub fn weather_preset_name(hash: u32) -> String {
+    const PRESETS: [&str; 10] = [
+        "EXTRASUNNY",
+        "CLEAR",
+        "CLOUDS",
+        "OVERCAST",
+        "RAIN",
+        "THUNDER",
+        "CLEARING",
+        "FOGGY",
+        "SMOG",
+        "SNOWLIGHT",
+    ];
+    PRESETS
+        .iter()
+        .find(|name| crate::metaped_wardrobe::joaat(name) == hash)
+        .map_or_else(|| format!("0x{hash:08X}"), |name| (*name).to_owned())
+}
+
+/// `env`'s clock after `elapsed` real time at the server's rate (one game minute every two
+/// seconds), unless it is frozen.
+pub fn clock_after(
+    env: &americasm_scripting::WorldEnvView,
+    elapsed: std::time::Duration,
+) -> americasm_scripting::WorldEnvView {
+    if env.frozen {
+        return env.clone();
+    }
+    let start = u64::from(env.hour) * 3600 + u64::from(env.minute) * 60 + u64::from(env.second);
+    let t = (start + elapsed.as_secs() * 30 + u64::from(elapsed.subsec_millis()) * 30 / 1000) % 86_400;
+    americasm_scripting::WorldEnvView {
+        hour: (t / 3600) as u8,
+        minute: (t / 60 % 60) as u8,
+        second: (t % 60) as u8,
+        ..env.clone()
     }
 }
 
@@ -288,6 +334,8 @@ pub struct ClientScriptFlush {
 pub struct ClientResourceManager {
     runtime: LuaScriptRuntime,
     host: InMemoryHostApi,
+    /// The server clock last received and when (`GetWorldTime` runs it forward).
+    clock_anchor: std::sync::Mutex<Option<(americasm_scripting::WorldEnvView, Instant)>>,
     /// Which engine ground probe `GetGroundZAt` uses (see `ensure_ground_probe`).
     ground_probe_key: Option<(usize, usize)>,
     /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
@@ -351,6 +399,7 @@ impl ClientResourceManager {
         Self {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
+            clock_anchor: std::sync::Mutex::new(None),
             ground_probe_key: None,
             screen_effects_key: None,
             vfs: MountTable::new(),
@@ -1706,7 +1755,21 @@ impl ClientResourceManager {
                 current_shop_zone: lp.current_shop.clone(),
                 weapons: lp.weapons.clone(),
                 held_weapon: lp.held_weapon,
+                game_paused: lp.game_paused,
             };
+            if let Some(env) = &lp.world_env {
+                // The server sends its clock when it changes (not every minute to every client),
+                // and the game runs it on locally: do the same from the last value received.
+                let now = Instant::now();
+                let mut slot = self.clock_anchor.lock().unwrap_or_else(|e| e.into_inner());
+                let anchor = match slot.take() {
+                    Some((base, at)) if base == *env => (base, at),
+                    _ => (env.clone(), now),
+                };
+                self.host
+                    .set_world_env_snapshot(clock_after(&anchor.0, now.duration_since(anchor.1)));
+                *slot = Some(anchor);
+            }
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
         }
@@ -3848,5 +3911,45 @@ mod throttle_retry_tests {
         crate::script_controls::publish_blocks(&masks);
         mgr.unload_all();
         assert!(mgr.control_block_masks(Instant::now()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod weather_name_tests {
+    #[test]
+    fn the_clock_runs_on_at_the_servers_rate_unless_frozen() {
+        use std::time::Duration;
+        let env = americasm_scripting::WorldEnvView {
+            hour: 23,
+            minute: 59,
+            second: 0,
+            weather: "CLEAR".to_owned(),
+            frozen: false,
+        };
+        let at = |ms: u64| {
+            let v = super::clock_after(&env, Duration::from_millis(ms));
+            (v.hour, v.minute, v.second)
+        };
+        assert_eq!(at(0), (23, 59, 0));
+        assert_eq!(at(1000), (23, 59, 30));
+        assert_eq!(at(2000), (0, 0, 0), "midnight wraps to hour 0");
+        assert_eq!(at(2_000 * 61), (1, 0, 0), "61 game minutes later");
+        let frozen = americasm_scripting::WorldEnvView {
+            frozen: true,
+            ..env.clone()
+        };
+        assert_eq!(super::clock_after(&frozen, Duration::from_secs(600)), frozen);
+    }
+    #[test]
+    fn the_servers_weather_hash_names_its_preset() {
+        assert_eq!(
+            super::weather_preset_name(crate::metaped_wardrobe::joaat("rain")),
+            "RAIN"
+        );
+        assert_eq!(
+            super::weather_preset_name(crate::metaped_wardrobe::joaat("extrasunny")),
+            "EXTRASUNNY"
+        );
+        assert_eq!(super::weather_preset_name(0x1234_ABCD), "0x1234ABCD");
     }
 }

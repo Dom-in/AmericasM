@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use americasm_scripting::{ServerWorldOp, WorldEnvPatch};
+use americasm_scripting::{ScriptSide, ServerWorldOp, WorldEnvPatch};
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::{LockRecover, LuaScriptRuntime, MAX_PENDING_OPS};
@@ -109,6 +109,17 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        Ok(())
+    }
+
+    /// The clock and weather as scripts read them, on both sides: `GetWorldTime` and
+    /// `GetWorldWeather` (on the client, what the server last sent; nothing while the server does
+    /// not control them), and on the client `IsPauseMenuActive` (pause menu, map or settings up).
+    pub(crate) fn install_world_env_reads(
+        &self,
+        globals: &Table,
+        lua: &Lua,
+    ) -> Result<(), mlua::Error> {
         {
             let bridge = self.bridge.clone();
             globals.set(
@@ -136,6 +147,19 @@ impl LuaScriptRuntime {
                         .world_env
                         .as_ref()
                         .map(|e| e.weather.clone()))
+                })?,
+            )?;
+        }
+        if self.side == ScriptSide::Client {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "IsPauseMenuActive",
+                lua.create_function(move |_, ()| {
+                    Ok(bridge
+                        .lock_recover()
+                        .local_player
+                        .as_ref()
+                        .is_some_and(|l| l.game_paused))
                 })?,
             )?;
         }
@@ -268,6 +292,82 @@ end)
             cli.call_export("env_demo", "hasSetWorldTime", vec![], &host).unwrap(),
             ScriptValue::Bool(false)
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn client_lua_reads_the_server_clock_and_the_pause_menu() {
+        use americasm_resources::ResourceBundle;
+        use americasm_scripting::{
+            InMemoryHostApi, LocalPlayerSnapshot, ScriptRuntime, ScriptSide, ScriptValue,
+            WorldEnvView,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "americasm_world_env_client_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("client")).unwrap();
+        std::fs::write(
+            root.join("resource.toml"),
+            "[resource]\nname = \"env_client\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("client/main.lua"),
+            r#"
+exports("read", function()
+    local h, m, s, frozen = GetWorldTime()
+    return {
+        h = h, m = m, s = s, frozen = frozen, weather = GetWorldWeather(),
+        paused = IsPauseMenuActive(),
+        setters = type(SetWorldTime) == "function" or type(SetWorldWeather) == "function",
+    }
+end)
+"#,
+        )
+        .unwrap();
+        let bundle = ResourceBundle::load_from_dir(&root).unwrap();
+        let host = InMemoryHostApi::new();
+        let mut cli =
+            LuaScriptRuntime::new(ScriptSide::Client, crate::sandbox::LuaSandboxConfig::default());
+        cli.load_resource(&bundle, &host).unwrap();
+        let read = |cli: &mut LuaScriptRuntime| {
+            let ScriptValue::Map(m) = cli.call_export("env_client", "read", vec![], &host).unwrap()
+            else {
+                panic!("expected a map");
+            };
+            m
+        };
+
+        // Before the server sends a clock: nothing to read, and the menu is not up.
+        let m = read(&mut cli);
+        assert_eq!(m.get("h"), None);
+        assert_eq!(m.get("paused"), Some(&ScriptValue::Bool(false)));
+        assert_eq!(m.get("setters"), Some(&ScriptValue::Bool(false)));
+
+        host.set_world_env_snapshot(WorldEnvView {
+            hour: 21,
+            minute: 5,
+            second: 30,
+            weather: "RAIN".to_owned(),
+            frozen: true,
+        });
+        let snap = LocalPlayerSnapshot {
+            game_paused: true,
+            ..LocalPlayerSnapshot::default()
+        };
+        host.set_local_player_snapshot(snap.clone());
+        cli.sync_local_player_snapshot(snap);
+        cli.tick(50, &host).unwrap();
+        let m = read(&mut cli);
+        assert_eq!(m.get("h"), Some(&ScriptValue::Int(21)));
+        assert_eq!(m.get("m"), Some(&ScriptValue::Int(5)));
+        assert_eq!(m.get("s"), Some(&ScriptValue::Int(30)));
+        assert_eq!(m.get("frozen"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(m.get("weather"), Some(&ScriptValue::Str("RAIN".to_owned())));
+        assert_eq!(m.get("paused"), Some(&ScriptValue::Bool(true)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

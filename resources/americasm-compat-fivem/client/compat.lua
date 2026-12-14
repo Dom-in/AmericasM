@@ -558,6 +558,16 @@ function Compat.EndTextCommandDisplayHelp()
     end
 end
 
+-- The game clock as the server runs it (`GetWorldTime`); noon when the server does not control
+-- the clock.
+local function clockPart(index, fallback)
+    if type(GetWorldTime) ~= "function" then
+        return fallback
+    end
+    local parts = { GetWorldTime() }
+    return math.tointeger(parts[index]) or fallback
+end
+
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -619,6 +629,9 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "EndTextCommandDisplayHelp", Compat.EndTextCommandDisplayHelp },
         { "ThefeedSetNextPostBackgroundColor", function() end },
         { "ThefeedRemoveItem", function() end },
+        { "GetClockHours", function() return clockPart(1, 12) end },
+        { "GetClockMinutes", function() return clockPart(2, 0) end },
+        { "GetClockSeconds", function() return clockPart(3, 0) end },
         { "LoadResourceFile", Compat.UnsupportedStub("LoadResourceFile", nil, "ship data as Lua tables in shared scripts") },
     }
     for i = 1, #fivemNatives do

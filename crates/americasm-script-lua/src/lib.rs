@@ -3215,11 +3215,12 @@ impl LuaScriptRuntime {
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
         }
-        // 8c. The world clock and weather (server only): `SetWorldTime`, `SetWorldWeather`,
-        //     `FreezeWorldTime`, `GetWorldTime`, `GetWorldWeather`.
+        // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
+        //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).
         if self.side == ScriptSide::Server {
             self.install_world_env(&globals, lua, &res_arc)?;
         }
+        self.install_world_env_reads(&globals, lua)?;
 
         // 8c. F12 typed network event helpers + server-only F13 persistent scheduled tasks.
         self.install_typed_events_and_scheduler(

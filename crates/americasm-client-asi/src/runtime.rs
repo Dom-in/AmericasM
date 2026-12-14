@@ -8806,6 +8806,21 @@ fn run_script_tick_inner(paused: bool) {
                 current_shop: None,
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
+                world_env: rt_ref
+                    .config
+                    .switches
+                    .server_controls_time_weather
+                    .then(|| {
+                        let env = rt_ref.transport.world_env();
+                        americasm_scripting::WorldEnvView {
+                            hour: env.hour,
+                            minute: env.minute,
+                            second: env.second,
+                            weather: crate::client_resources::weather_preset_name(env.weather_hash),
+                            frozen: env.freeze_clock,
+                        }
+                    }),
+                game_paused: crate::overlay_d3d12::is_game_paused(),
             };
             // `GetGroundZAt` (FiveM `GetGroundZFor_3dCoord`): the engine's ground probe, called
             // by the VM on this thread.
