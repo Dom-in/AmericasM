@@ -91,7 +91,7 @@ add_ace group.vip americasm.appearance allow   # these players may always change
 
 ## Blips
 
-Client scripts make blips the FiveM way, and they show on the pause map and the minimap as the game's own blips: `AddBlipForCoord`, `AddBlipForEntity` (player peds; it follows the player), `AddBlipForRadius`, `RemoveBlip` (takes the id, as Lua has no references), `DoesBlipExist`, `SetBlipSprite`, `SetBlipColour`, `SetBlipScale`, `SetBlipAlpha`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCoords`, `GetBlipCoords`, and the name text command (`BeginTextCommandSetBlipName("STRING")`, `AddTextComponentString` / `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
+Client scripts make blips the FiveM way, and they show on the pause map and the minimap as the game's own blips: `AddBlipForCoord`, `AddBlipForEntity` (player peds and vehicles; it follows them, see [Vehicles in client scripts](#vehicles-in-client-scripts)), `AddBlipForRadius`, `RemoveBlip` (takes the id, as Lua has no references), `DoesBlipExist`, `SetBlipSprite`, `SetBlipColour`, `SetBlipScale`, `SetBlipAlpha`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCoords`, `GetBlipCoords`, and the name text command (`BeginTextCommandSetBlipName("STRING")`, `AddTextComponentString` / `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
 
 - **Sprites:** this game names its blip icons with styles (`BLIP_STYLE_*` hashes), not GTA V's numbers. Common FiveM sprite ids map to the closest style: 1 plain, 8 waypoint, 40 safehouse, 50 and 357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas station, 446 spray shop. Other ids (police 60, hospital 61, ...) have no known match: they pass through raw and the icon stays as it was. `SetBlipSpriteRaw(blip, "BLIP_STYLE_...")` sets a style directly.
 - **Colours:** FiveM colour ids 0 to 85 map to RGB; values above 255 are `0xRRGGBB`.
@@ -101,14 +101,14 @@ Client scripts make blips the FiveM way, and they show on the pause map and the 
 
 ## Vehicles in client scripts
 
-Client scripts see the vehicles players sit in, their own included. A vehicle handle is the vehicle's network id plus `0x100000`, so it never equals a ped handle (a player server id).
+Client scripts see the vehicles the server sent, parked ones included, and the vehicles players sit in. A vehicle handle is the vehicle's network id plus `0x100000`, so it never equals a ped handle (a player server id).
 
 - `GetVehiclePedIsIn(ped, last)` (`last` keeps the local player's last vehicle after getting out), `GetVehiclePedIsUsing`, `IsPedInVehicle`, `GetPedInVehicleSeat` (-1 is the driver), `IsVehicleSeatFree`.
 - `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed` (metres per second; a ped in a vehicle reads the vehicle's speed, on foot 0), `GetEntityModel`, `DoesEntityExist`, `IsEntityAVehicle`, `IsEntityAPed`.
 - `NetworkGetNetworkIdFromEntity`, `NetworkGetEntityFromNetworkId`, `NetworkDoesNetworkIdExist`, `VehToNet`, `NetToVeh`, and `GetGamePool("CVehicle")`.
 - Under them: `GetPlayerVehicle([player])` (network id and seat, driver 0), `GetVehicleState(netId)` (model, position, heading in radians, speed, occupants by seat) and `GetKnownVehicles()`.
 
-What a vehicle reports comes from its players: its driver if it has one. A vehicle nobody sits in is not seen yet, and the vehicle setters (engine, doors, colours, ...) are not covered.
+A vehicle's place, speed and seats come from the server; a driver's own report places their car. At most 512 vehicles are listed. The vehicle setters (engine, doors, colours, ...) are not covered.
 
 ## Markers
 

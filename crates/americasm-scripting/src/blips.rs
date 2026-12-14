@@ -47,6 +47,8 @@ pub struct BlipLook {
     pub route_colour: Option<u32>,
     /// `AddBlipForEntity`: the server id of the player whose ped the blip follows.
     pub entity: Option<u16>,
+    /// `AddBlipForEntity` on a vehicle: the network id of the vehicle the blip follows.
+    pub vehicle: Option<u32>,
     /// `AddBlipForRadius`: the area's radius in metres.
     pub radius: Option<f32>,
 }
