@@ -632,11 +632,15 @@ pub fn parsed_appearance_to_wardrobe_request(
         let preserve_overlay_gear = items
             .iter()
             .any(|&h| crate::metaped_wardrobe::outfit_apply_flags_for_item(h).keep_existing);
-        remove_categories.extend(
+        // A game character loses accessories only; the player bodies' wider list also takes
+        // their starter jackets and tank tops, which on a game character is its outfit.
+        remove_categories.extend(if npc {
+            crate::metaped_wardrobe::accessory_strip_preserving_overlay_gear(preserve_overlay_gear)
+        } else {
             crate::metaped_wardrobe::strip_categories_preserving_overlay_gear(
                 preserve_overlay_gear,
-            ),
-        );
+            )
+        });
     }
     // A game character's own pieces in the region of each chosen piece come off, so a chosen top
     // is not hidden under its hoodie or harness. Peds with no body under their clothes keep them
@@ -22032,5 +22036,37 @@ mod layout_tests {
             driver_exit_grace_duration(u32::MAX),
             Duration::from_millis(800)
         );
+    }
+}
+
+#[cfg(test)]
+mod npc_accessory_tests {
+    use super::*;
+    use crate::metaped_wardrobe::{BASE_OUTFIT_LAYER_CATEGORIES, joaat};
+
+    /// Andrea (`cs_andrea`), a game character that a glasses pick used to undress.
+    const ANDREA: u64 = 0xE964_8A99_E287_0F62;
+
+    #[test]
+    fn an_accessory_on_a_game_character_never_takes_its_clothes_off() {
+        for app in [
+            ParsedAppearance { ped_model: ANDREA, glasses: 1, ..Default::default() },
+            ParsedAppearance { ped_model: ANDREA, hat: 1, ..Default::default() },
+            ParsedAppearance { ped_model: ANDREA, accessories_drawable: 1, ..Default::default() },
+        ] {
+            let req = parsed_appearance_to_wardrobe_request(&app);
+            assert!(!req.items.is_empty(), "the accessory is put on: {app:?}");
+            let clothing = ["tanktops", "jackets", "tshirts", "shirts", "hoodies", "pants", "mustache"]
+                .map(joaat)
+                .into_iter()
+                .chain(BASE_OUTFIT_LAYER_CATEGORIES.iter().copied());
+            for cat in clothing {
+                assert!(
+                    !req.remove_categories.contains(&cat),
+                    "{cat:08X} would come off Andrea for {app:?}"
+                );
+            }
+            assert!(req.remove_categories.contains(&joaat("shades")), "old glasses still go");
+        }
     }
 }

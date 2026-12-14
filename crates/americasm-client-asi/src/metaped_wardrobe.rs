@@ -1666,37 +1666,48 @@ pub fn top_layering_with(
     (under, removals)
 }
 
+/// Accessory categories only: what comes off a game character before its chosen hat, glasses
+/// or accessory goes on. Never a clothing layer, so the character keeps its outfit (seen on
+/// 2026-12-14: glasses on Andrea took her tank top off with the wider player-body list).
+pub fn accessory_strip_categories() -> Vec<u32> {
+    ACCESSORY_STRIP_NAMES.into_iter().map(joaat).collect()
+}
+
+const ACCESSORY_STRIP_NAMES: [&str; 15] = [
+    "hats",
+    "headwear",
+    "shades",
+    "bandanas",
+    "glasses",
+    "eyewear",
+    "neckwear",
+    "necklaces",
+    "masks",
+    "gloves",
+    "earrings",
+    "watches",
+    "wristwear",
+    "bags",
+    "piercings",
+];
+
 /// Random accessory categories stripped on Creator open when no accessory is selected so every
 /// player starts from the exact same clean plain character (no random hats/sunglasses/gloves/chains).
 pub fn plain_starter_strip_categories() -> Vec<u32> {
-    [
-        "hats",
-        "headwear",
-        "shades",
-        "bandanas",
-        "glasses",
-        "eyewear",
-        "neckwear",
-        "necklaces",
-        "masks",
-        "gloves",
-        "earrings",
-        "watches",
-        "wristwear",
-        "bags",
-        "piercings",
-        "tanktops",
-        // Starter pieces of the other player bodies, seen live on 2026-12-11: Male 2
-        // (`ag_beu_player03_m_00`) wears a camo jacket over every top, and Male 3
-        // (`ag_tss_player01_m_00`) a moustache that stayed under every Facial Hair pick. A chosen
-        // jacket or moustache is put back on after this pass.
-        "jackets",
-        "mustache",
-    ]
-    .into_iter()
-    .map(joaat)
-    .chain(BASE_OUTFIT_LAYER_CATEGORIES.iter().copied())
-    .collect()
+    ACCESSORY_STRIP_NAMES
+        .into_iter()
+        .chain([
+            "tanktops",
+            // Starter pieces of the other player bodies, seen live on 2026-12-11: Male 2
+            // (`ag_beu_player03_m_00`) wears a camo jacket over every top, and Male 3
+            // (`ag_tss_player01_m_00`) a moustache that stayed under every Facial Hair pick. A chosen
+            // jacket or moustache is put back on after this pass.
+            "jackets",
+            "mustache",
+        ])
+        .map(joaat)
+        .chain(BASE_OUTFIT_LAYER_CATEGORIES.iter().copied())
+        .collect()
 }
 
 /// Overlay gear category names (bags, backpacks, holsters, pouches, etc.) that layer on top of
@@ -1789,7 +1800,15 @@ pub fn outfit_apply_flags_for_item(item_hash: u32) -> OutfitApplyFlags {
 /// Starter strip categories with overlay bag protection: when `preserve_overlay_gear` is `true`,
 /// `"bags"` is omitted so an equipped overlay bag/gear item is not stripped off.
 pub fn strip_categories_preserving_overlay_gear(preserve_overlay_gear: bool) -> Vec<u32> {
-    let mut cats = plain_starter_strip_categories();
+    strip_list_preserving_overlay_gear(plain_starter_strip_categories(), preserve_overlay_gear)
+}
+
+/// [`accessory_strip_categories`] with the same overlay-bag protection, for game characters.
+pub fn accessory_strip_preserving_overlay_gear(preserve_overlay_gear: bool) -> Vec<u32> {
+    strip_list_preserving_overlay_gear(accessory_strip_categories(), preserve_overlay_gear)
+}
+
+fn strip_list_preserving_overlay_gear(mut cats: Vec<u32>, preserve_overlay_gear: bool) -> Vec<u32> {
     if preserve_overlay_gear {
         let bags_hash = joaat("bags");
         cats.retain(|&c| c != bags_hash);
