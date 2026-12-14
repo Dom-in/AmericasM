@@ -6255,6 +6255,10 @@ end
     }
     // Strikes add 4, a clean OnTick phase takes 1 away, 12 stops: ticks 1-3 run, 4 stops.
     assert_eq!(stopped_at, Some(4));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn client_vehicle_natives_follow_the_vehicles_players_sit_in() {
     use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
 
