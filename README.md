@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
   <a href="https://americasm.tech/servers.html">Servers</a> &nbsp;·&nbsp;
+  <a href="https://discord.gg/8CRqESWxuS"><b>Discord</b></a> &nbsp;·&nbsp;
   <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v2.0.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
@@ -219,9 +220,17 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
+## Community
+
+Come hang out with other players, server owners and contributors on the [AmericasM Discord](https://discord.gg/8CRqESWxuS). It's the place to ask questions, share your server, show off what you're building and talk about where the project goes next.
+
+<p align="center">
+  <a href="https://discord.gg/8CRqESWxuS"><img src="docs/media/discord.svg" width="231" height="46" alt="Join the Discord"></a>
+</p>
+
 ## Contributing
 
-[Build status](https://github.com/Vonsek/AmericasM/actions/workflows/ci.yml) · [Open issues](https://github.com/Vonsek/AmericasM/issues) · [Pull requests](https://github.com/Vonsek/AmericasM/pulls)
+[Build status](https://github.com/Vonsek/AmericasM/actions/workflows/ci.yml) · [Discord](https://discord.gg/8CRqESWxuS) · [Open issues](https://github.com/Vonsek/AmericasM/issues) · [Pull requests](https://github.com/Vonsek/AmericasM/pulls)
 
 For bug reports, include steps to reproduce, expected vs actual behavior, and a redacted `americasm-diag.exe` bundle if relevant. Please report security issues privately.
 
