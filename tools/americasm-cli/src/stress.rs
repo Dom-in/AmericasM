@@ -38,6 +38,12 @@ pub const DEFAULT_DISCONTINUITY_THRESHOLD_M: f32 = 3.0;
 const DEFAULT_ORBIT_RADIUS_M: f32 = 25.0;
 /// Default tangential movement speed in m/s (realistic jog/sprint speed).
 const DEFAULT_ORBIT_SPEED_MPS: f32 = 6.0;
+/// Clients driven by one thread while measuring. Every client decodes every other client, so a
+/// single thread falls behind in a crowd and then reports its own delay as server lag.
+const CLIENTS_PER_DRIVER: usize = 32;
+/// How often each client sends a chat line and a state bag write.
+const CHAT_INTERVAL: Duration = Duration::from_secs(3);
+const BAG_INTERVAL: Duration = Duration::from_secs(2);
 /// Orbit center coordinates in world space.
 const ORBIT_CENTER: [f32; 3] = [100.0, 100.0, 10.0];
 /// Default ped model hash used by synthetic stress clients.
@@ -671,45 +677,41 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
         c.force_teleports_received = 0;
     }
 
-    // Phase 2: Steady-state N-client movement, chat/state-bag updates, RTT & rubber-banding verification.
+    // Spread the first chat line and bag write of all clients over one interval. The start
+    // times set at connect are long past here, and every client would send in the same instant.
     let steady_start = Instant::now();
-    let steady_deadline = steady_start + steady_target;
-    let mut next_telemetry_at = steady_start + Duration::from_millis(500);
-
-    while Instant::now() < steady_deadline {
-        let now = Instant::now();
-        let do_tick = now >= next_tick_at;
-        if do_tick {
-            next_tick_at = now + tick_period;
-        }
-        let elapsed_secs = now.saturating_duration_since(run_origin).as_secs_f32();
-
-        poll_and_drive_clients(
-            &mut clients,
-            config,
-            now,
-            elapsed_secs,
-            do_tick,
-            true,
-            &mut errors,
-        );
-
-        if now >= next_telemetry_at {
-            next_telemetry_at = now + Duration::from_millis(500);
-            for c in &clients {
-                if c.transport.status() == ConnectionStatus::Connected {
-                    let rtt = c.transport.rtt_ms();
-                    if rtt > 0 {
-                        rtt_samples.push(rtt);
-                    }
-                    loss_samples.push(c.transport.packet_loss_pct());
-                    rx_pps_samples.push(c.transport.rx_packets_per_sec());
-                }
-            }
-        }
-
-        thread::sleep(Duration::from_millis(2));
+    for c in &mut clients {
+        let share = c.idx as f64 / config.clients as f64;
+        c.next_chat_at = steady_start + CHAT_INTERVAL.mul_f64(share);
+        c.next_bag_at = steady_start + BAG_INTERVAL.mul_f64(share);
     }
+
+    // Phase 2: Steady-state N-client movement, chat/state-bag updates, RTT & rubber-banding verification.
+    let steady_deadline = steady_start + steady_target;
+    let drivers = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(clients.len().div_ceil(CLIENTS_PER_DRIVER));
+    let chunk_size = clients.len().div_ceil(drivers);
+    thread::scope(|scope| -> Result<(), String> {
+        let handles: Vec<_> = clients
+            .chunks_mut(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    drive_steady_state(chunk, config, run_origin, steady_deadline, tick_period)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let t = handle
+                .join()
+                .map_err(|_| "a client driver thread panicked".to_owned())?;
+            rtt_samples.extend(t.rtt);
+            loss_samples.extend(t.loss);
+            rx_pps_samples.extend(t.rx_pps);
+            errors.extend(t.errors);
+        }
+        Ok(())
+    })?;
 
     let steady_duration_ms = steady_start.elapsed().as_millis() as u64;
 
@@ -844,6 +846,63 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
     })
 }
 
+/// What one driver thread measured.
+#[derive(Default)]
+struct DriverTelemetry {
+    rtt: Vec<u32>,
+    loss: Vec<f32>,
+    rx_pps: Vec<u32>,
+    errors: Vec<String>,
+}
+
+/// Runs `clients` in the measured phase until `deadline`.
+fn drive_steady_state(
+    clients: &mut [StressClient],
+    config: &StressConfig,
+    run_origin: Instant,
+    deadline: Instant,
+    tick_period: Duration,
+) -> DriverTelemetry {
+    let mut out = DriverTelemetry::default();
+    let mut next_tick_at = Instant::now();
+    let mut next_telemetry_at = next_tick_at + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        let now = Instant::now();
+        let do_tick = now >= next_tick_at;
+        if do_tick {
+            next_tick_at = now + tick_period;
+        }
+        let elapsed_secs = now.saturating_duration_since(run_origin).as_secs_f32();
+
+        poll_and_drive_clients(
+            clients,
+            config,
+            now,
+            elapsed_secs,
+            do_tick,
+            true,
+            &mut out.errors,
+        );
+
+        if now >= next_telemetry_at {
+            next_telemetry_at = now + Duration::from_millis(500);
+            for c in &*clients {
+                if c.transport.status() == ConnectionStatus::Connected {
+                    let rtt = c.transport.rtt_ms();
+                    if rtt > 0 {
+                        out.rtt.push(rtt);
+                    }
+                    out.loss.push(c.transport.packet_loss_pct());
+                    out.rx_pps.push(c.transport.rx_packets_per_sec());
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(2));
+    }
+    out
+}
+
 fn poll_and_drive_clients(
     clients: &mut [StressClient],
     config: &StressConfig,
@@ -853,7 +912,7 @@ fn poll_and_drive_clients(
     steady_state: bool,
     errors: &mut Vec<String>,
 ) {
-    let total_clients = clients.len();
+    let total_clients = config.clients;
     for c in clients.iter_mut() {
         if !c.started || c.handshake_failed || c.disconnected_unexpectedly {
             continue;
@@ -974,7 +1033,7 @@ fn poll_and_drive_clients(
         // Periodic chat and state-bag updates during steady-state.
         if steady_state {
             if now >= c.next_chat_at {
-                c.next_chat_at = now + Duration::from_secs(3);
+                c.next_chat_at = now + CHAT_INTERVAL;
                 let msg = format!("stress-ping c={} n={}", c.idx, c.chat_sent);
                 if c.transport.send_chat(&msg).is_ok() {
                     c.chat_sent += 1;
@@ -983,7 +1042,7 @@ fn poll_and_drive_clients(
             if now >= c.next_bag_at
                 && let Some(local_id) = c.local_id
             {
-                c.next_bag_at = now + Duration::from_secs(2);
+                c.next_bag_at = now + BAG_INTERVAL;
                 c.bag_counter += 1;
                 if c.transport
                     .set_state_bag(
