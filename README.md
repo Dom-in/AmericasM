@@ -3,9 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe"><img src="docs/media/download.svg" width="231" height="46" alt="Download for Windows"></a>
-  <a href="#host-a-server"><img src="docs/media/host.svg" width="231" height="46" alt="Host a server"></a>
-  <a href="#make-a-gamemode"><img src="docs/media/develop.svg" width="231" height="46" alt="Build a game mode"></a>
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe"><img src="docs/media/download.svg" width="184" height="37" alt="Download for Windows"></a>
+  <a href="#host-a-server"><img src="docs/media/host.svg" width="184" height="37" alt="Host a server"></a>
+  <a href="#make-a-gamemode"><img src="docs/media/develop.svg" width="184" height="37" alt="Build a game mode"></a>
+  <a href="https://discord.gg/8CRqESWxuS"><img src="docs/media/discord.svg" width="184" height="37" alt="Join the Discord"></a>
 </p>
 
 <p align="center">
@@ -223,10 +224,6 @@ cargo test --workspace
 ## Community
 
 Come hang out with other players, server owners and contributors on the [AmericasM Discord](https://discord.gg/8CRqESWxuS). It's the place to ask questions, share your server, show off what you're building and talk about where the project goes next.
-
-<p align="center">
-  <a href="https://discord.gg/8CRqESWxuS"><img src="docs/media/discord.svg" width="231" height="46" alt="Join the Discord"></a>
-</p>
 
 ## Contributing
 
