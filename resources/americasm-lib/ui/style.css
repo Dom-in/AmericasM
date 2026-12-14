@@ -587,3 +587,79 @@ body {
   background-color: var(--bg-surface-hover);
   border-left-color: var(--accent-blue);
 }
+
+/* 8. Alert Dialog */
+.alert-content {
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+/* 9. Radial Menu */
+.radial-dock {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 340px;
+  height: 340px;
+  margin: -170px 0 0 -170px;
+  z-index: 45;
+}
+
+.radial-ring {
+  position: absolute;
+  inset: 0;
+}
+
+.radial-item {
+  position: absolute;
+  width: 96px;
+  height: 56px;
+  margin: -28px 0 0 -48px;
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.radial-item:hover,
+.radial-item:focus-visible {
+  border-color: var(--accent-blue);
+  outline: none;
+}
+
+.radial-item.has-menu::after {
+  content: " ›";
+  color: var(--text-secondary);
+}
+
+.radial-center {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 72px;
+  height: 72px;
+  margin: -36px 0 0 -36px;
+  border-radius: 50%;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background-color: var(--bg-topbar);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.radial-center:hover {
+  border-color: var(--accent-blue);
+  color: var(--text-primary);
+}

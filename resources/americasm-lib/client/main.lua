@@ -282,7 +282,14 @@ AddEventHandler("americasm:lib:nui:send", function(action, data)
     end
 end)
 
+-- Set when a lib UI asks for focus; the reply callbacks below use it to not take focus away from
+-- a UI that the reply's own handler just opened (e.g. a radial item opening an alert dialog).
+local focusAskedDuringReply = false
+
 AddEventHandler("americasm:lib:nui:focus", function(hasFocus, hasCursor, keepInput)
+    if hasFocus == true then
+        focusAskedDuringReply = true
+    end
     if type(SetNuiFocus) == "function" then
         pcall(SetNuiFocus, hasFocus == true, hasCursor == true)
     end
@@ -298,6 +305,15 @@ if type(RegisterNUICallback) == "function" then
         end
         if type(SetNuiFocusKeepInput) == "function" then
             pcall(SetNuiFocusKeepInput, false)
+        end
+    end
+
+    -- Delivers a reply, then releases focus unless its handler opened another lib UI.
+    local function replyThenRelease(kind, data)
+        focusAskedDuringReply = false
+        TriggerEvent("americasm:lib:nui:reply", kind, data or {})
+        if not focusAskedDuringReply then
+            releaseLibFocus()
         end
     end
 
@@ -338,6 +354,21 @@ if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("lib:inputCancel", function(data, cb)
         releaseLibFocus()
         TriggerEvent("americasm:lib:nui:reply", "inputCancel", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:alertResult", function(data, cb)
+        replyThenRelease("alertResult", data)
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:radialSelect", function(data, cb)
+        replyThenRelease("radialSelect", data)
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:radialClose", function(data, cb)
+        replyThenRelease("radialClose", data)
         if type(cb) == "function" then cb({ ok = true }) end
     end)
 
@@ -506,6 +537,32 @@ exports("SelfTest", function()
     check(releases == 2 and kb:isDisabled(), "disable releases a held key")
     kb:_press()
     check(presses == 2, "disabled ignores presses")
+
+    -- lib.registerRadial / showRadial: submenu, back, select, close.
+    local picked = nil
+    check(lib.registerRadial({ id = "st_main", items = {
+        { label = "Car", menu = "st_car" },
+        { label = "Wave", onSelect = function(args) picked = args end, args = "wave" },
+    } }), "radial registered")
+    lib.registerRadial({ id = "st_car", items = { { label = "Lock", onSelect = function() picked = "lock" end } } })
+    check(lib.registerRadial({ items = {} }) == false, "radial without id refused")
+    check(lib.showRadial("st_main") and lib.getOpenRadial() == "st_main", "radial open")
+    lib._handleRadialReply("radialSelect", { id = "st_main", index = 1 })
+    check(lib.getOpenRadial() == "st_car", "submenu opens")
+    lib._handleRadialReply("radialClose", { id = "st_car" })
+    check(lib.getOpenRadial() == "st_main", "back returns to the parent")
+    lib._handleRadialReply("radialSelect", { id = "st_main", index = 2 })
+    check(picked == "wave" and lib.getOpenRadial() == nil, "select runs onSelect and closes")
+    lib.showRadial("st_main")
+    lib._handleRadialReply("radialSelect", { id = "st_other", index = 2 })
+    check(lib.getOpenRadial() == "st_main", "reply for another menu ignored")
+    check(lib.hideRadial() and lib.getOpenRadial() == nil, "hide")
+
+    -- lib.alertDialog: closing it answers "cancel".
+    local answer = nil
+    check(type(lib.alertDialog({ header = "Sure?", content = "Line 1\nLine 2", cancel = true }, function(r) answer = r end)) == "number", "alert opens")
+    check(lib.closeAlertDialog() and answer == "cancel", "close answers cancel")
+    check(lib.closeAlertDialog() == false, "nothing to close")
 
     return { ok = #failures == 0, checks = checks, failures = failures }
 end)
