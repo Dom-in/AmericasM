@@ -562,13 +562,13 @@ end
 -- Entity maths, motion and weapons (client)
 -- ============================================================================
 -- Ped handles are player server IDs (see GetPlayerPed). These natives answer from the
--- player's position, heading and weapon wheel; other entities give FiveM's "not found" values.
+-- player's position, heading and weapon wheel; other entities give the usual "not found" values.
 
 local function headingRad(entity)
     return math.rad(Compat.GetEntityHeading(entity))
 end
 
---- `GetEntityForwardVector(entity)`: unit vector the ped faces (FiveM: heading 0 = +Y).
+--- `GetEntityForwardVector(entity)`: unit vector the ped faces (heading 0 = +Y).
 function Compat.GetEntityForwardVector(entity)
     local h = headingRad(entity)
     return Compat.vector3(-math.sin(h), math.cos(h), 0.0)
@@ -638,9 +638,9 @@ function Compat.GetEntitySpeed(entity)
     return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
 end
 
--- Weapons: the game's own items are not GTA V weapons, so a FiveM `WEAPON_*` name matches
+-- Weapons: the game's own items are not GTA V weapons, so a legacy `WEAPON_*` name matches
 -- any owned weapon of the same kind (WEAPON_PISTOL -> a pistol).
-local FIVEM_WEAPON_GROUPS = {
+local LEGACY_WEAPON_GROUPS = {
     pistol = { "WEAPON_PISTOL", "WEAPON_PISTOL_MK2", "WEAPON_COMBATPISTOL", "WEAPON_APPISTOL",
         "WEAPON_HEAVYPISTOL", "WEAPON_SNSPISTOL", "WEAPON_VINTAGEPISTOL", "WEAPON_PISTOL50" },
     revolver = { "WEAPON_REVOLVER", "WEAPON_REVOLVER_MK2", "WEAPON_DOUBLEACTION" },
@@ -660,10 +660,10 @@ local FIVEM_WEAPON_GROUPS = {
     melee = { "WEAPON_KNIFE", "WEAPON_BAT", "WEAPON_NIGHTSTICK", "WEAPON_CROWBAR", "WEAPON_HAMMER",
         "WEAPON_GOLFCLUB", "WEAPON_MACHETE", "WEAPON_SWITCHBLADE", "WEAPON_KNUCKLE", "WEAPON_FLASHLIGHT" },
 }
-local fivemWeaponGroup = {}
-for group, names in pairs(FIVEM_WEAPON_GROUPS) do
+local legacyWeaponGroup = {}
+for group, names in pairs(LEGACY_WEAPON_GROUPS) do
     for i = 1, #names do
-        fivemWeaponGroup[Compat.GetHashKey(names[i])] = group
+        legacyWeaponGroup[Compat.GetHashKey(names[i])] = group
     end
 end
 local WEAPON_UNARMED = Compat.GetHashKey("WEAPON_UNARMED")
@@ -680,7 +680,7 @@ local function sameHash(a, b)
 end
 
 --- The owned item (a `GetOwnedWeapons` entry) that `hash` names: the game's own item hash, or a
---- FiveM `WEAPON_*` name/hash matched by kind. Pure, for tests: `owned` is the wheel's list.
+--- legacy `WEAPON_*` name/hash matched by kind. Pure, for tests: `owned` is the wheel's list.
 function Compat.FindOwnedWeapon(owned, hash)
     local h = weaponHash(hash)
     if h == 0 or type(owned) ~= "table" then
@@ -692,7 +692,7 @@ function Compat.FindOwnedWeapon(owned, hash)
             return w
         end
     end
-    local group = fivemWeaponGroup[h] or fivemWeaponGroup[h - 0x100000000] or fivemWeaponGroup[h + 0x100000000]
+    local group = legacyWeaponGroup[h] or legacyWeaponGroup[h - 0x100000000] or legacyWeaponGroup[h + 0x100000000]
     if group then
         for i = 1, #owned do
             local w = owned[i]
@@ -704,7 +704,7 @@ function Compat.FindOwnedWeapon(owned, hash)
     return nil
 end
 
---- FiveM `IsPedArmed` flags for a weapon group: 1 melee, 2 explosives, 4 other guns.
+--- `IsPedArmed` flags for a weapon group: 1 melee, 2 explosives, 4 other guns.
 function Compat.WeaponGroupArmedFlags(group)
     if group == "melee" then
         return 1
@@ -766,7 +766,7 @@ function Compat.HasPedGotWeapon(ped, hash, _p2)
     return isLocalPed(ped) and Compat.FindOwnedWeapon(ownedWeapons(), hash) ~= nil
 end
 
---- `SetCurrentPedWeapon(ped, hash, equipNow)`: draws an owned weapon (FiveM names match by
+--- `SetCurrentPedWeapon(ped, hash, equipNow)`: draws an owned weapon (legacy names match by
 --- kind); `WEAPON_UNARMED` puts the hands away. Other players' peds are not ours to change.
 function Compat.SetCurrentPedWeapon(ped, hash, _equipNow)
     if not isLocalPed(ped) or type(SelectWeapon) ~= "function" then
