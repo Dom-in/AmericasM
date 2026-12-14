@@ -118,6 +118,12 @@ pub enum MySqlVerb {
     DropTable,
     /// `ALTER TABLE t ADD [COLUMN] <definition>`.
     AddColumn,
+    /// `ALTER TABLE t DROP [COLUMN] c`, `RENAME COLUMN a TO b` or `RENAME TO t2`.
+    AlterTable,
+    /// `CREATE [UNIQUE] INDEX ... ON t (...)`.
+    CreateIndex,
+    /// `DROP INDEX name`.
+    DropIndex,
 }
 
 impl MySqlVerb {
@@ -188,6 +194,9 @@ pub fn translate_mysql(sql: &str, params: &MySqlParams) -> Result<TranslatedSql,
         }
         MySqlVerb::CreateTable => rewrite_create_table(&mut toks)?,
         MySqlVerb::AddColumn => rewrite_add_column(&mut toks)?,
+        MySqlVerb::CreateIndex => rewrite_create_index(&mut toks, &prefix)?,
+        MySqlVerb::DropIndex => rewrite_drop_index(&mut toks, &prefix)?,
+        MySqlVerb::AlterTable => rewrite_alter_change(&mut toks, &prefix)?,
         MySqlVerb::Select => strip_locking_reads(&mut toks),
         MySqlVerb::Update | MySqlVerb::Delete | MySqlVerb::DropTable => {}
     }
@@ -588,14 +597,21 @@ fn normalize_verb(toks: &mut Vec<Tok>) -> Result<MySqlVerb, String> {
             Ok(MySqlVerb::Delete)
         }
         "CREATE" if is_kw_at(toks, 1, "TABLE") => Ok(MySqlVerb::CreateTable),
+        "CREATE"
+            if is_kw_at(toks, 1, "INDEX")
+                || (is_kw_at(toks, 1, "UNIQUE") && is_kw_at(toks, 2, "INDEX")) =>
+        {
+            Ok(MySqlVerb::CreateIndex)
+        }
         "CREATE" => Err(
-            "only CREATE TABLE is available (declare indexes as PRIMARY KEY or UNIQUE inside it)"
-                .to_owned(),
+            "only CREATE TABLE and CREATE [UNIQUE] INDEX are available".to_owned(),
         ),
         "DROP" if is_kw_at(toks, 1, "TABLE") => Ok(MySqlVerb::DropTable),
+        "DROP" if is_kw_at(toks, 1, "INDEX") => Ok(MySqlVerb::DropIndex),
         "ALTER" if is_add_column_statement(toks) => Ok(MySqlVerb::AddColumn),
+        "ALTER" if is_alter_change_statement(toks) => Ok(MySqlVerb::AlterTable),
         "ALTER" => Err(
-            "ALTER TABLE is only available as ALTER TABLE ... ADD [COLUMN] <definition>; put keys and other changes in the CREATE TABLE statement"
+            "ALTER TABLE is available as ADD [COLUMN] <definition>, DROP [COLUMN] c, RENAME COLUMN a TO b or RENAME TO t; put keys in the CREATE TABLE statement or use CREATE INDEX"
                 .to_owned(),
         ),
         "" => Err("SQL must start with a statement keyword".to_owned()),
@@ -628,6 +644,83 @@ fn is_add_column_statement(toks: &[Tok]) -> bool {
     let next = toks.get(add + 1);
     !is_sym_at(toks, add + 1, "(")
         && next.is_some_and(|t| !KEY_ACTION_WORDS.iter().any(|k| t.is_kw(k)))
+}
+
+/// `ALTER TABLE t DROP [COLUMN] c`, `RENAME COLUMN a TO b` or `RENAME [TO | AS] t2`.
+fn is_alter_change_statement(toks: &[Tok]) -> bool {
+    if !is_kw_at(toks, 1, "TABLE") {
+        return false;
+    }
+    let at = 3;
+    (is_kw_at(toks, at, "DROP") && !KEY_ACTION_WORDS.iter().any(|k| is_kw_at(toks, at + 1, k)))
+        || (is_kw_at(toks, at, "RENAME")
+            && !is_kw_at(toks, at + 1, "INDEX")
+            && !is_kw_at(toks, at + 1, "KEY"))
+}
+
+/// Puts `prefix` on the identifier at `idx` (a table or index name), dropping a `db.` part.
+fn prefix_name_at(toks: &mut Vec<Tok>, idx: usize, prefix: &str) -> Result<(), String> {
+    if is_sym_at(toks, idx + 1, ".") && toks.get(idx + 2).and_then(Tok::name).is_some() {
+        toks.drain(idx..idx + 2);
+    }
+    let name = toks
+        .get(idx)
+        .and_then(Tok::name)
+        .ok_or_else(|| "a table or index name is missing".to_owned())?
+        .to_ascii_lowercase();
+    if !name.starts_with(prefix) {
+        toks[idx] = Tok::Word(format!("{prefix}{name}"));
+    }
+    Ok(())
+}
+
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name [USING x] ON t [USING x] (cols)`: the index and
+/// table names get the namespace; `USING` and key lengths go.
+fn rewrite_create_index(toks: &mut Vec<Tok>, prefix: &str) -> Result<(), String> {
+    let mut i = 0;
+    while i + 1 < toks.len() {
+        if toks[i].is_kw("USING") && toks[i + 1].name().is_some() {
+            toks.drain(i..i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    let mut name_at = if is_kw_at(toks, 1, "UNIQUE") { 3 } else { 2 };
+    if is_kw_at(toks, name_at, "IF") {
+        name_at += 3;
+    }
+    prefix_name_at(toks, name_at, prefix)?;
+    let on = toks
+        .iter()
+        .position(|t| t.is_kw("ON"))
+        .ok_or_else(|| "CREATE INDEX needs ON <table>".to_owned())?;
+    prefix_name_at(toks, on + 1, prefix)?;
+    let rest = strip_key_lengths(&toks[on + 2..]);
+    toks.truncate(on + 2);
+    toks.extend(rest);
+    Ok(())
+}
+
+/// `DROP INDEX [IF EXISTS] name [ON t]`: SQLite has no `ON` part.
+fn rewrite_drop_index(toks: &mut Vec<Tok>, prefix: &str) -> Result<(), String> {
+    let name_at = if is_kw_at(toks, 2, "IF") { 4 } else { 2 };
+    if let Some(on) = toks.iter().position(|t| t.is_kw("ON")) {
+        toks.truncate(on);
+    }
+    prefix_name_at(toks, name_at, prefix)?;
+    if toks.len() != name_at + 1 {
+        return Err("DROP INDEX takes one index name".to_owned());
+    }
+    Ok(())
+}
+
+/// `ALTER TABLE t RENAME AS t2` becomes `RENAME TO t2`, and the new name gets the namespace.
+fn rewrite_alter_change(toks: &mut Vec<Tok>, prefix: &str) -> Result<(), String> {
+    if is_kw_at(toks, 3, "RENAME") && (is_kw_at(toks, 4, "TO") || is_kw_at(toks, 4, "AS")) {
+        toks[4] = Tok::word("TO");
+        prefix_name_at(toks, 5, prefix)?;
+    }
+    Ok(())
 }
 
 /// `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] col def [FIRST | AFTER x]` in the form SQLite
@@ -1781,12 +1874,46 @@ mod tests {
     }
 
     #[test]
+    fn indexes_and_column_changes_are_namespaced() {
+        let cases = [
+            (
+                "CREATE INDEX idx_owner ON vehicles (owner)",
+                "CREATE INDEX res_mysql__idx_owner ON res_mysql__vehicles ( owner )",
+            ),
+            (
+                "CREATE UNIQUE INDEX IF NOT EXISTS u_plate USING BTREE ON `owned_vehicles` (plate(8))",
+                "CREATE UNIQUE INDEX IF NOT EXISTS res_mysql__u_plate ON res_mysql__owned_vehicles ( plate )",
+            ),
+            (
+                "DROP INDEX idx_owner ON vehicles",
+                "DROP INDEX res_mysql__idx_owner",
+            ),
+            (
+                "ALTER TABLE users DROP COLUMN legacy",
+                "ALTER TABLE res_mysql__users DROP COLUMN legacy",
+            ),
+            (
+                "ALTER TABLE users RENAME COLUMN cash TO money",
+                "ALTER TABLE res_mysql__users RENAME COLUMN cash TO money",
+            ),
+            (
+                "ALTER TABLE users RENAME AS players_v2",
+                "ALTER TABLE res_mysql__users RENAME TO res_mysql__players_v2",
+            ),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(tr(sql, MySqlParams::None).sql, want, "{sql}");
+        }
+        assert!(translate_mysql("DROP INDEX a, b", &MySqlParams::None).is_err());
+    }
+
+    #[test]
     fn unsupported_statements_explain_themselves() {
         for (sql, needle) in [
-            ("ALTER TABLE users DROP COLUMN x", "ALTER TABLE"),
+            ("ALTER TABLE users MODIFY x INT", "ALTER TABLE"),
             ("SELECT 1; DROP TABLE users", "one statement"),
             ("SHOW TABLES", "not available"),
-            ("CREATE INDEX i ON users (x)", "CREATE TABLE"),
+            ("CREATE VIEW v AS SELECT 1", "CREATE TABLE"),
             ("SELECT * FROM t WHERE a = ?", "no parameters"),
             ("SELECT * FROM t WHERE a = `odd name`", "letters, digits"),
         ] {
@@ -1830,16 +1957,25 @@ mod tests {
         );
         for sql in [
             "ALTER TABLE users ADD PRIMARY KEY (id)",
-            "ALTER TABLE users DROP COLUMN x",
+            "ALTER TABLE users MODIFY x INT",
+            "ALTER TABLE users RENAME INDEX a TO b",
             "ALTER TABLE users ADD a INT, ADD b INT",
         ] {
             assert!(translate_mysql(sql, &MySqlParams::None).is_err(), "{sql}");
         }
-        // The validator allows exactly this ALTER form.
+        // The validator allows one ALTER action per statement, inside the namespace.
         for sql in [
             "ALTER TABLE res_mysql__users RENAME TO res_mysql__x",
-            "ALTER TABLE res_mysql__users ADD COLUMN x INT, RENAME TO y",
             "ALTER TABLE res_mysql__users DROP COLUMN x",
+        ] {
+            assert!(
+                validate_resource_sql(MYSQL_SHARED_RESOURCE, sql, 0, false).is_ok(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "ALTER TABLE res_mysql__users RENAME TO characters",
+            "ALTER TABLE res_mysql__users ADD COLUMN x INT, RENAME TO y",
             "ALTER TABLE characters ADD COLUMN x INT",
         ] {
             assert!(
@@ -1922,7 +2058,7 @@ COMMIT;
 
     #[test]
     fn long_inserts_in_a_dump_are_cut_to_fit() {
-        let rows: Vec<String> = (0..120)
+        let rows: Vec<String> = (0..400)
             .map(|i| format!("('item_{i}', 'A rather long label for item number {i}', {i})"))
             .collect();
         let script = format!(
@@ -1937,7 +2073,7 @@ COMMIT;
             assert!(out.sql.len() <= crate::db::MAX_DB_SQL_LEN);
             total += out.sql.matches("'item_").count();
         }
-        assert_eq!(total, 120);
+        assert_eq!(total, 400);
         assert!(dump.notes.is_empty(), "{:?}", dump.notes);
     }
     #[test]

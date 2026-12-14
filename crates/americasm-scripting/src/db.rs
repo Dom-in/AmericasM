@@ -6,7 +6,7 @@
 //! system/pragma statements are strictly forbidden.
 
 /// Maximum SQL statement length accepted from a Lua resource.
-pub const MAX_DB_SQL_LEN: usize = 2048;
+pub const MAX_DB_SQL_LEN: usize = 16_384;
 
 /// Maximum positional `?` parameters accepted per query/execute call.
 pub const MAX_DB_PARAMS: usize = 32;
@@ -172,24 +172,42 @@ pub fn validate_resource_sql(
             || upper[0] == "DELETE"
             || (upper.len() >= 2 && upper[0] == "CREATE" && upper[1] == "TABLE")
             || (upper.len() >= 2 && upper[0] == "DROP" && upper[1] == "TABLE")
-            || is_add_column(&upper);
+            || alter_table_kind(&upper).is_some()
+            || index_statement(&upper).is_some();
         if !allowed_verb {
             return Err(
-                "DbExecute only permits CREATE TABLE, INSERT, UPDATE, DELETE, DROP TABLE or ALTER TABLE ... ADD COLUMN"
+                "DbExecute only permits CREATE TABLE, INSERT, UPDATE, DELETE, DROP TABLE, CREATE INDEX, DROP INDEX or ALTER TABLE ... ADD COLUMN / DROP COLUMN / RENAME"
                     .to_owned(),
             );
         }
     }
-    // `ALTER TABLE <table> ADD [COLUMN] <definition>` is the one schema change allowed on an
-    // existing table: no renames, no drops, no second ALTER.
-    let add_column = is_add_column(&upper);
-    if add_column
-        && upper
-            .iter()
-            .skip(1)
-            .any(|t| matches!(t.as_str(), "ALTER" | "RENAME" | "DROP" | "TO"))
-    {
-        return Err("ALTER TABLE only permits ADD [COLUMN] <definition>".to_owned());
+    // `ALTER TABLE` on an existing table: one ADD [COLUMN], DROP [COLUMN], RENAME [COLUMN] a TO b
+    // or RENAME TO <new table> (in the same namespace), nothing more.
+    let alter = alter_table_kind(&upper);
+    match alter {
+        Some(AlterKind::AddColumn) => {
+            if upper
+                .iter()
+                .skip(1)
+                .any(|t| matches!(t.as_str(), "ALTER" | "RENAME" | "DROP" | "TO"))
+            {
+                return Err("ALTER TABLE only permits ADD [COLUMN] <definition>".to_owned());
+            }
+        }
+        Some(AlterKind::RenameTable) => {
+            validate_table_token(tokens.get(5), "RENAME TO", &prefix)?;
+        }
+        Some(AlterKind::DropColumn | AlterKind::RenameColumn) | None => {}
+    }
+    let alter = alter.is_some();
+    // `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ON <table> (...)` and
+    // `DROP INDEX [IF EXISTS] <name>`: index names share the table namespace.
+    let index = index_statement(&upper);
+    if let Some((name_idx, on_idx)) = index {
+        validate_table_token(tokens.get(name_idx), "INDEX", &prefix)?;
+        if let Some(on_idx) = on_idx {
+            validate_table_token(tokens.get(on_idx + 1), "ON", &prefix)?;
+        }
     }
 
     // 2. Reject forbidden keywords, system catalogs, OOM blob functions, and core server tables.
@@ -251,7 +269,7 @@ pub fn validate_resource_sql(
         "INDEXED",
     ];
     for (idx, tok) in upper.iter().enumerate() {
-        if add_column && idx == 0 {
+        if alter && idx == 0 {
             continue;
         }
         if FORBIDDEN_TOKENS.contains(&tok.as_str())
@@ -379,15 +397,69 @@ pub fn validate_resource_sql(
         i += 1;
     }
 
+    if index.is_some() {
+        found_table = true;
+    }
     if !found_table {
         return Err("SQL statement must target a resource-namespaced table".to_owned());
     }
     Ok(())
 }
 
-/// `ALTER TABLE <table> ADD ...` (token 2 is the table, checked like every other table position).
-fn is_add_column(upper: &[String]) -> bool {
-    upper.len() >= 5 && upper[0] == "ALTER" && upper[1] == "TABLE" && upper[3] == "ADD"
+/// The `ALTER TABLE <table> ...` forms resources may use (token 2 is the table, checked like
+/// every other table position).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlterKind {
+    /// `ADD [COLUMN] <definition>`.
+    AddColumn,
+    /// `DROP [COLUMN] <name>`.
+    DropColumn,
+    /// `RENAME [COLUMN] <old> TO <new>`.
+    RenameColumn,
+    /// `RENAME TO <new table>`.
+    RenameTable,
+}
+
+fn alter_table_kind(upper: &[String]) -> Option<AlterKind> {
+    if upper.len() < 5 || upper[0] != "ALTER" || upper[1] != "TABLE" {
+        return None;
+    }
+    let rest: Vec<&str> = upper[3..].iter().map(String::as_str).collect();
+    match rest.as_slice() {
+        ["ADD", ..] => Some(AlterKind::AddColumn),
+        ["DROP", "COLUMN", _] | ["DROP", _] => Some(AlterKind::DropColumn),
+        ["RENAME", "TO", _] => Some(AlterKind::RenameTable),
+        ["RENAME", "COLUMN", _, "TO", _] | ["RENAME", _, "TO", _] => Some(AlterKind::RenameColumn),
+        _ => None,
+    }
+}
+
+/// For `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ON <table> ...` the index of the name
+/// token and of `ON`; for `DROP INDEX [IF EXISTS] <name>` the name only.
+fn index_statement(upper: &[String]) -> Option<(usize, Option<usize>)> {
+    let at = |i: usize| upper.get(i).map(String::as_str);
+    match (at(0), at(1)) {
+        (Some("CREATE"), Some(_)) => {
+            let mut i = if at(1) == Some("UNIQUE") { 2 } else { 1 };
+            if at(i) != Some("INDEX") {
+                return None;
+            }
+            i += 1;
+            if at(i) == Some("IF") && at(i + 1) == Some("NOT") && at(i + 2) == Some("EXISTS") {
+                i += 3;
+            }
+            (at(i + 1) == Some("ON")).then_some((i, Some(i + 1)))
+        }
+        (Some("DROP"), Some("INDEX")) => {
+            let i = if at(2) == Some("IF") && at(3) == Some("EXISTS") {
+                4
+            } else {
+                2
+            };
+            (upper.len() == i + 1).then_some((i, None))
+        }
+        _ => None,
+    }
 }
 
 /// Clause keywords that genuinely terminate a `FROM`/`JOIN` table list (excluding `OFFSET`,
