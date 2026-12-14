@@ -40,11 +40,18 @@ fn load_client(name: &str, lua: &str) -> (LuaScriptRuntime, InMemoryHostApi) {
             ..LuaSandboxConfig::default()
         },
     );
-    rt.sync_local_player_snapshot(LocalPlayerSnapshot {
+    let snap = LocalPlayerSnapshot {
         player_id: PlayerId(3),
         pos: [10.0, 20.0, 5.0],
+        vehicles: vec![americasm_scripting::ScriptVehicle {
+            net_id: 42,
+            pos: [70.0, 80.0, 9.0],
+            ..Default::default()
+        }],
         ..LocalPlayerSnapshot::default()
-    });
+    };
+    host.set_local_player_snapshot(snap.clone());
+    rt.sync_local_player_snapshot(snap);
     rt.load_resource(&bundle, &host).unwrap();
     (rt, host)
 }
@@ -234,4 +241,23 @@ GlobalState.blip_id = b
     let report = rt.unload_resource_with_host("blips-hardening", &host).unwrap();
     assert!(report.total_disposed() >= 1);
     assert!(host.blips().is_empty());
+}
+
+#[test]
+fn a_vehicle_blip_follows_the_vehicle() {
+    let (_rt, host) = load_client(
+        "blips-vehicle",
+        r#"
+local v = AddBlipForEntity(0x100000 + 42)
+local c = GetBlipCoords(v)
+GlobalState.vx = c.x
+GlobalState.unknown = AddBlipForEntity(0x100000 + 7)
+"#,
+    );
+    let blips = host.blips();
+    let veh = blips.iter().find(|b| b.look.vehicle == Some(42)).unwrap();
+    assert_eq!((veh.look.entity, veh.pos), (None, [70.0, 80.0, 9.0]));
+    assert_eq!(bag(&host, "vx"), Some(BagValue::Float(70.0)));
+    // A vehicle not known yet still gets its blip; the client places it once it is seen.
+    assert!(blips.iter().any(|b| b.look.vehicle == Some(7)));
 }
