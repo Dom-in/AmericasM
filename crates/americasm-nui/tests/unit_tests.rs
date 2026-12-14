@@ -1480,3 +1480,15 @@ fn audio_mute_is_native_only_coalesces_and_is_idempotent() {
     assert!(nui.set_audio_muted(false));
     assert!(!nui.is_audio_muted());
 }
+
+#[test]
+fn svg_namespace_names_pass_the_csp_audit_but_real_urls_do_not() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><rect/></svg>"#;
+    assert!(americasm_nui::security::audit_nui_asset_csp("ui/assets/logo.svg", svg).is_ok());
+    for bad in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://www.w3.org/2000/svg.png"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://evil.example/x.png"/></svg>"#,
+    ] {
+        assert!(americasm_nui::security::audit_nui_asset_csp("ui/assets/logo.svg", bad).is_err(), "{bad}");
+    }
+}
