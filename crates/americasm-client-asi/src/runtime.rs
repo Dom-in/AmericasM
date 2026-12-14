@@ -7068,14 +7068,11 @@ fn run_script_tick_inner(paused: bool) {
                 now,
             );
         }
-        // Jason (male) / Lucia (female) movement for the local MP ped. Idempotent; re-applied after
-        // every model swap or respawn, which recreates the component with no override.
-        // Protagonist locomotion & default move-context overrides apply ONLY to MP player base
-        // models that received the matching model-record fields (`apply_protagonist_movement_fields`).
-        // Applying them to NPC bodies (Creator Men/Women groups) puts a protagonist loco group on
-        // an unpatched NPC model record and breaks hip-fire weapon handling (Issue #70).
+        // Jason (male) / Lucia (female) movement for all local player peds (MP bases and Creator
+        // NPC bodies alike — every swapped local model receives all 7 matching protagonist
+        // `CPedModelInfo` hashes, and `apply_default_move_context` only resets walk-only boot
+        // context `0xFC73_C36B` so active locomotion/aim transitions stay untouched).
         if let Some(ref lp) = local_state
-            && crate::loco_archetype::uses_protagonist_loco_override(lp.ped_model)
             && let Some(ped_handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
         {
             let ext = &title.extended_sync;
