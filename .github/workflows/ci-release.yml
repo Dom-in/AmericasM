@@ -205,11 +205,11 @@ jobs:
       matrix:
         include:
           - artifact: americasm-linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             cross: false
           - artifact: americasm-linux-aarch64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             target: aarch64-unknown-linux-gnu
             cross: true
           - artifact: americasm-macos-aarch64

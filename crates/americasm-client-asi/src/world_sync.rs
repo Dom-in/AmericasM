@@ -4106,8 +4106,9 @@ impl StandaloneWorldSync {
             crate::diag_log::log(
                 "local_move_fields",
                 &format!(
-                    "model=0x{:016x} protagonist_fields={fields}/2",
-                    swap.model_hash
+                    "model=0x{:016x} protagonist_fields={fields}/{}",
+                    swap.model_hash,
+                    crate::loco_archetype::PROTAGONIST_FIELD_COUNT,
                 ),
             );
             swap.fw_model_id = fw_id;
