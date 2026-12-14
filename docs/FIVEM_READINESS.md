@@ -28,7 +28,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
 | Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; other `data_file` types are not loaded yet. |
-| MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No `ALTER TABLE` beyond adding columns; transactions do not roll back. See [MySQL](#mysql). |
+| MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No `ALTER TABLE` beyond adding columns. See [MySQL](#mysql). |
 
 ---
 
@@ -124,11 +124,11 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 
 - One statement per call, at most 2048 characters after conversion; long `INSERT`s in `.sql` files are split for you.
 - `ALTER TABLE` only adds columns. Stored procedures, triggers, views and `CREATE INDEX` are not available (indexes are left out; they only change speed).
-- `MySQL.transaction` runs its statements in order and stops at the first failure, but earlier statements stay applied.
+- Transactions (`MySQL.transaction`, `MySQL.Async.transaction`, `MySQL.Sync.transaction`, `exports.ghmattimysql:transaction`) are all or nothing: every statement is translated and checked before the first one runs, they run as one database transaction, and if any statement fails none of them stay applied and the call gives `false` (the callback gets `false`). Up to 64 statements per transaction, counted as one database call. A malformed list also gives `false`. Table changes inside a transaction roll back too (MySQL would commit them on the spot).
 - Values come back as SQLite stores them: `TINYINT(1)` is a number (not `true` / `false`), dates are text.
 - At most 8 statements run per server tick per resource; calls from `CreateThread` and callbacks wait for the next tick automatically.
 
-Check it on a server: type `mysqltest` in the server console. It prints `[americasm-mysql] self-test passed (11 checks)`.
+Check it on a server: type `mysqltest` in the server console. It prints `[americasm-mysql] self-test passed (15 checks)`.
 
 ---
 
@@ -219,7 +219,7 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 
 ## Not yet available
 
-- MySQL features beyond the [limits](#mysql) above: `ALTER TABLE` changes other than adding columns, stored procedures, rollback.
+- MySQL features beyond the [limits](#mysql) above: `ALTER TABLE` changes other than adding columns, stored procedures.
 - `data_file` game data other than vehicle names (handling, carcols, carvariations, layouts, audio, weapons, map data).
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.

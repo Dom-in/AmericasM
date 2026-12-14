@@ -221,12 +221,18 @@ local function transactionSteps(queries, params)
 end
 
 --- Runs the statements as one database transaction: every statement applies, or (at the first
---- failure) none does. Returns true, or false after logging the error.
+--- failure) none does. Returns true, or false after logging the error. A malformed list also
+--- gives false, so the callback forms always answer.
 local function runTransaction(queries, params)
     if type(queries) ~= "table" then
-        error("MySQL.transaction: pass a list of queries", 0)
+        logError("transaction refused: pass a list of queries (nothing was applied)")
+        return false
     end
-    local steps = transactionSteps(queries, params)
+    local stepsOk, steps = pcall(transactionSteps, queries, params)
+    if not stepsOk then
+        logError("transaction refused: " .. tostring(steps) .. " (nothing was applied)")
+        return false
+    end
     if type(MySqlTransaction) ~= "function" then
         -- Running the statements one by one could keep a debit without its credit: refuse
         -- before the first write instead.
