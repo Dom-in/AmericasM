@@ -5045,7 +5045,27 @@ fn export_diagnostics_from_runtime() {
     }
 }
 
+/// Client script output (`print`, errors, stops): all of it in the F8 console, a bounded number of
+/// lines per second in the log file.
+fn show_script_lines(lines: Vec<(String, String)>) {
+    static GATE: Mutex<Option<crate::script_log::FileLineGate>> = Mutex::new(None);
+    let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = gate.get_or_insert_default();
+    for (resource, text) in lines {
+        if gate.admit(Instant::now()) {
+            let one_line = text.replace('\n', " | ");
+            crate::diag_log::log("script", &format!("[{resource}] {one_line}"));
+        }
+        for line in text.lines() {
+            crate::overlay_d3d12::push_console_log(format!("[{resource}] {line}"));
+        }
+    }
+}
+
 fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
+    if !flush.logs.is_empty() {
+        show_script_lines(flush.logs);
+    }
     for (name, payload) in flush.server_events {
         let _ = rt.transport.send_net_event(&name, &payload);
     }

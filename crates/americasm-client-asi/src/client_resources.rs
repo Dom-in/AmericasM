@@ -318,6 +318,9 @@ pub struct ClientResourceManager {
     downloaded_count: usize,
     cached_hit_count: usize,
     pending_notifications: Vec<HudNotice>,
+    /// Script errors, watchdog stops and start-time `print` lines, sent with the next flush.
+    pending_script_lines: Vec<(String, String)>,
+    script_errors: crate::script_log::ScriptErrorLog,
     pending_help_text: Option<String>,
     /// An owner or browser changed outside a script flush. Refresh input routing next time.
     nui_focus_dirty: bool,
@@ -372,6 +375,8 @@ impl ClientResourceManager {
             sync_rx: None,
             syncing: false,
             last_lua_tick: None,
+            pending_script_lines: Vec::new(),
+            script_errors: crate::script_log::ScriptErrorLog::default(),
             downloaded_count: 0,
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
@@ -1178,17 +1183,22 @@ impl ClientResourceManager {
                 &self.host,
             ) {
                 Ok((ok, json)) => (ok, json),
-                Err(_) => (
-                    false,
-                    r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned(),
-                ),
+                Err(e) => {
+                    self.note_script_error(&e);
+                    (
+                        false,
+                        r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned(),
+                    )
+                }
             };
             let _ = self
                 .nui
                 .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
         }
 
-        let _ = self.runtime.tick(dt_ms, &self.host);
+        if let Err(e) = self.runtime.tick(dt_ms, &self.host) {
+            self.note_script_error(&e);
+        }
         let mut flush = self.drain_flush();
         flush.nui_callbacks_processed = nui_callbacks_processed;
         flush.player_block_nui_callbacks = player_block_nui_callbacks;
@@ -1246,7 +1256,9 @@ impl ClientResourceManager {
             source: None,
             args,
         };
-        let _ = self.runtime.dispatch_event(&ev, &self.host);
+        if let Err(e) = self.runtime.dispatch_event(&ev, &self.host) {
+            self.note_script_error(&e);
+        }
         self.drain_flush()
     }
 
@@ -1311,7 +1323,7 @@ impl ClientResourceManager {
                 ..Default::default()
             };
         }
-        let _ = self.runtime.dispatch_event(
+        let sent = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
                 source: Some(sender_id),
@@ -1319,6 +1331,9 @@ impl ClientResourceManager {
             },
             &self.host,
         );
+        if let Err(e) = sent {
+            self.note_script_error(&e);
+        }
         let mut flush = self.drain_flush_except_proximity(proximity_chat.as_deref());
         flush.proximity_chat = proximity_chat;
         flush
@@ -1339,7 +1354,10 @@ impl ClientResourceManager {
             .dispatch_command(local_player, cmd, args, raw, &self.host)
         {
             Ok(handled) => (handled, self.drain_flush()),
-            Err(_) => (true, self.drain_flush()),
+            Err(e) => {
+                self.note_script_error(&e);
+                (true, self.drain_flush())
+            }
         }
     }
 
@@ -1543,6 +1561,7 @@ impl ClientResourceManager {
                 bundle.manifest.resource.api_version,
                 bundle.manifest.capabilities,
             );
+            self.script_errors.restarted(&name);
             self.runtime
                 .load_resource(&bundle, &self.host)
                 .map_err(|e| {
@@ -1593,7 +1612,7 @@ impl ClientResourceManager {
         // (same as the server side); `onClientResourceStart` is kept for FiveM-style scripts.
         if has_scripts {
             for event in ["onClientResourceStart", "onResourceStart"] {
-                let _ = self.runtime.dispatch_event(
+                let sent = self.runtime.dispatch_event(
                     &ScriptEvent {
                         name: event.to_owned(),
                         source: None,
@@ -1601,11 +1620,15 @@ impl ClientResourceManager {
                     },
                     &self.host,
                 );
+                if let Err(e) = sent {
+                    self.note_script_error(&e);
+                }
             }
             // Sync F01 client commands BEFORE draining local events so start-time
             // `RegisterCommandMetadata` enriches the freshly registered entries immediately.
             self.sync_palette_commands_for_resource(&name);
             let startup = self.drain_flush();
+            self.pending_script_lines.extend(startup.logs);
             self.pending_notifications.extend(startup.notifications);
             self.pending_server_events.extend(startup.server_events);
             if let Some(h) = startup.help_text {
@@ -1726,6 +1749,12 @@ impl ClientResourceManager {
         );
     }
 
+    fn note_script_error(&mut self, err: &ScriptError) {
+        let stopped = self.runtime.quarantined_resources();
+        self.pending_script_lines
+            .extend(self.script_errors.lines(err, &stopped, Instant::now()));
+    }
+
     fn drain_flush(&mut self) -> ClientScriptFlush {
         self.drain_flush_except_proximity(None)
     }
@@ -1735,12 +1764,13 @@ impl ClientResourceManager {
     // Filter only that resource's matching outputs during this dispatch.
     fn drain_flush_except_proximity(&mut self, line: Option<&str>) -> ClientScriptFlush {
         let mut flush = ClientScriptFlush {
-            logs: self.host.drain_logs(),
+            logs: std::mem::take(&mut self.pending_script_lines),
             notifications: std::mem::take(&mut self.pending_notifications),
             help_text: self.pending_help_text.take(),
             server_events: std::mem::take(&mut self.pending_server_events),
             ..Default::default()
         };
+        flush.logs.extend(self.host.drain_logs());
         for notice in self.host.drain_hud_notices() {
             if !notice.is_help
                 && notice.resource == "americasm-chat"
@@ -3848,5 +3878,44 @@ mod throttle_retry_tests {
         crate::script_controls::publish_blocks(&masks);
         mgr.unload_all();
         assert!(mgr.control_block_masks(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn script_prints_errors_and_stops_reach_the_flush() {
+        let root = std::env::temp_dir().join(format!("am_script_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("resource.toml"),
+            "[resource]\napi_version = 2\nname = \"logdemo\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"main.lua\"]\n",
+        )
+        .unwrap();
+        let script = r#"
+print("hello", 7)
+AddEventHandler("t:fail", function() error("boom") end)
+AddEventHandler("t:spin", function() while true do end end)
+"#;
+        let mut mgr = ClientResourceManager::new();
+        std::fs::write(root.join("main.lua"), script).unwrap();
+        mgr.load_verified_bundle(ResourceBundle::load_from_dir(&root).unwrap())
+            .unwrap();
+        let flush = mgr.dispatch_local_event("t:fail", Vec::new());
+        let texts: Vec<&str> = flush.logs.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(texts.contains(&"hello\t7"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.starts_with("ERROR: ") && t.contains("boom")),
+            "{texts:?}"
+        );
+        let mut texts = Vec::new();
+        for _ in 0..16 {
+            let flush = mgr.dispatch_local_event("t:spin", Vec::new());
+            texts.extend(flush.logs.into_iter().map(|(_, t)| t));
+        }
+        assert_eq!(
+            texts.iter().filter(|t| t.starts_with("STOPPED: ")).count(),
+            1,
+            "{texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
