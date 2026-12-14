@@ -125,3 +125,34 @@ The phone message handler (`0x44cc680`) is different: it passes `[args[0]]` and 
 - Log the natives the game's own scripts call during play: hook `script_vm_native_dispatch_site` and record each handler, its arguments and how often it is called.
 - Natives that take a ped or vehicle handle resolve it through the handle-to-pool code (see [engine facts](engine-facts.md#entities-and-handles)). The callers of that code are the entity natives.
 - When a handler is named, add it here with its hash and the way it was found.
+
+## Catalog of every native
+
+[`native-catalog.tsv`](native-catalog.tsv) lists all 6834 handlers on b99f876b: hash, handler RVA, code size, and up to three hints.
+- A **hint** is a named engine function (from `americasm-signatures.toml`) that the handler reaches within four calls, written as `name@depth`. Hints are listed rarest first, so the first one is the most telling.
+- Helpers that more than 40 handlers share are skipped. So is the general allocator `native_notify_ui_alloc`.
+- 1302 natives have at least one hint.
+- **Checks against natives already named:** `SET_BLIP_COORDS` gets `blip_set_coords@1`, `SET_CURRENT_PED_WEAPON` gets `set_current_ped_weapon_core@1`, the add-blip native gets `blip_mgr_alloc_and_create@2`, and `GET_ENTITY_HEALTH` gets `entity_get_health@2`.
+
+Any of them can be called from client Lua with `InvokeNative(hash, ...)`. A hint says what a native touches, not its name or its arguments.
+
+| First hint | Natives | Probable area |
+| --- | ---: | --- |
+| `ped_comp_intelligence_get` | 161 | Ped AI and behaviour |
+| `event_give_ped_task_ctor` | 140 | Ped tasks (`TASK_*`) |
+| `entity_get_script_ref` | 65 | Entity handles |
+| `veh_comp_seats_get` | 62 | Vehicle seats |
+| `model_info_from_hash` | 51 | Models |
+| `viewport_get_grc` | 48 | Camera and viewport |
+| `ped_flags_comp_get` | 46 | Ped config flags |
+| `ped_comp_motion_data` | 46 | Ped movement |
+| `ped_get_anim_comp` | 38 | Animation |
+| `physical_comp_by_id` | 32 | Physics |
+| `ped_comp_weapon_get`, `weapon_manager_get` | 38 | Weapons |
+| `veh_comp_siren_get`, `veh_comp_lights_get` | 36 | Sirens and lights |
+| `veh_comp_damage_get`, `veh_comp_doors_get` | 34 | Vehicle damage and doors |
+| `shape_probe_init_line`, `shape_probe_run` | 30 | Ray casts (shape tests) |
+| `skel_get_bone_index` | 13 | Bones |
+| `world_find_ground_z` | 8 | Ground height |
+
+The catalog was made with a local research tool: it walks `.pdata`, decodes every handler with `iced-x86`, and follows direct calls. It is not part of the repo; rerunning it on a new build regenerates the file.
