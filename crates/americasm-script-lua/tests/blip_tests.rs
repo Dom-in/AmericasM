@@ -261,3 +261,30 @@ GlobalState.unknown = AddBlipForEntity(0x100000 + 7)
     // A vehicle not known yet still gets its blip; the client places it once it is seen.
     assert!(blips.iter().any(|b| b.look.vehicle == Some(7)));
 }
+
+#[test]
+fn a_vehicle_blip_reads_where_the_vehicle_is_now() {
+    let (mut rt, host) = load_client(
+        "blips-vehicle-moves",
+        r#"
+local v = AddBlipForEntity(0x100000 + 42)
+RegisterCommand("where", function()
+    GlobalState.wx = GetBlipCoords(v).x
+end, false)
+"#,
+    );
+    let moved = LocalPlayerSnapshot {
+        player_id: PlayerId(3),
+        vehicles: vec![americasm_scripting::ScriptVehicle {
+            net_id: 42,
+            pos: [75.0, 80.0, 9.0],
+            ..Default::default()
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(moved.clone());
+    rt.sync_local_player_snapshot(moved);
+    rt.dispatch_command(PlayerId(3), "where", &[], "where", &host)
+        .unwrap();
+    assert_eq!(bag(&host, "wx"), Some(BagValue::Float(75.0)));
+}

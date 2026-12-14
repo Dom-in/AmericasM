@@ -195,9 +195,19 @@ fn new_blip(res: &str, pos: [f32; 3]) -> ScriptBlip {
 
 /// Where a blip is now: the followed player's position for an entity blip.
 fn blip_pos(br: &BridgeState, blip: &ScriptBlip) -> [f32; 3] {
+    let vehicle = || {
+        let net = blip.look.vehicle?;
+        br.local_player
+            .as_ref()?
+            .vehicles
+            .iter()
+            .find(|v| v.net_id == net)
+            .map(|v| v.pos)
+    };
     blip.look
         .entity
         .and_then(|pid| br.player_positions.get(&PlayerId(pid)).copied())
+        .or_else(vehicle)
         .unwrap_or(blip.pos)
 }
 
