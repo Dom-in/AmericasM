@@ -2880,6 +2880,8 @@ impl AsiRuntime {
         self.active_speakers.clear();
         self.last_talking.clear();
         self.deferred_script_net_events.clear();
+        self.resources
+            .set_entity_handles(americasm_script_lua::EntityHandles::default());
         crate::voice_listen::clear();
         self.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
         self.lmp3_negotiated = false;
@@ -9895,6 +9897,15 @@ fn run_script_tick_inner(paused: bool) {
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);
+                // Scripts pass these to natives next tick (other players' cars and characters).
+                let handles = rt_ref.world_sync.script_entity_handles(
+                    title,
+                    local_pid,
+                    local_ped,
+                    local_veh_ptr,
+                    lp.veh_net_id,
+                );
+                rt_ref.resources.set_entity_handles(handles);
             }
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.

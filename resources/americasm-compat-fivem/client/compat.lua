@@ -1514,11 +1514,20 @@ local function toEntity(value)
     local h
     if n == Compat.LocalServerId() then
         h = nativeHandle(PLAYER_PED_ID)
-    elseif n > Compat.VEHICLE_HANDLE_BASE and n == Compat.GetVehiclePedIsIn(Compat.LocalServerId(), false) then
-        local ped = nativeHandle(PLAYER_PED_ID)
-        if ped ~= NO_ENTITY then
-            h = nativeHandle(GET_VEHICLE_PED_IS_USING, ped, false)
+    elseif n > Compat.VEHICLE_HANDLE_BASE then
+        -- Any synced car the client shows (parked, other players', ours).
+        if type(GetVehicleNativeHandle) == "function" then
+            h = GetVehicleNativeHandle(n - Compat.VEHICLE_HANDLE_BASE)
         end
+        if h == nil and n == Compat.GetVehiclePedIsIn(Compat.LocalServerId(), false) then
+            local ped = nativeHandle(PLAYER_PED_ID)
+            if ped ~= NO_ENTITY then
+                h = nativeHandle(GET_VEHICLE_PED_IS_USING, ped, false)
+            end
+        end
+    elseif n <= 0xFFFF and type(GetPlayerPedNativeHandle) == "function" then
+        -- Another player's character.
+        h = GetPlayerPedNativeHandle(n)
     end
     -- Always a handle table: an entity parameter takes two argument slots.
     return type(h) == "table" and h or nil
@@ -1667,6 +1676,20 @@ Compat._registerSideInstaller(function(installIfMissing)
                 count = count + 1
             end
         end
+    end
+    -- The game has no direct relative-camera setters: cut to the asked angle, keeping the other.
+    local cut = Compat.MakeNamedNative(0x19A22EB794602C16, "0", "ff")
+    local camHeading = Compat.MakeNamedNative(0xFB7667553B540AC9, "f", "")
+    local camPitch = Compat.MakeNamedNative(0x57FC07D866552144, "f", "")
+    if installIfMissing("SetGameplayCamRelativeHeading", function(heading)
+        cut(tonumber(heading) or 0.0, camPitch() or 0.0)
+    end) then
+        count = count + 1
+    end
+    if installIfMissing("SetGameplayCamRelativePitch", function(pitch, _scale)
+        cut(camHeading() or 0.0, tonumber(pitch) or 0.0)
+    end) then
+        count = count + 1
     end
     Compat.NamedNativesInstalled = Compat.NamedNativesInstalled + count
     return {}

@@ -3645,6 +3645,47 @@ impl StandaloneWorldSync {
         }
     }
 
+    /// The game handles of the synced cars and characters shown here, for client scripts that pass
+    /// them to natives (`GetVehicleNativeHandle`, `GetPlayerPedNativeHandle`).
+    ///
+    /// # Safety
+    /// Main script thread, with `local_ped` / `local_veh_ptr` live or zero / `None`.
+    pub unsafe fn script_entity_handles(
+        &self,
+        title: DiscoveredTitle,
+        local_player_id: Option<PlayerId>,
+        local_ped: usize,
+        local_veh_ptr: Option<usize>,
+        local_veh_net_id: NetEntityId,
+    ) -> americasm_script_lua::EntityHandles {
+        let base = title.base;
+        let cv = &title.combat_veh_sync;
+        let mut out = americasm_script_lua::EntityHandles::default();
+        let guid = |ptr: usize| unsafe { entity_ptr_to_native_guid(base, cv, ptr) }.map(|g| g.0);
+        for (id, rv) in &self.vehicles {
+            if let Some(g) = guid(rv.veh_ptr) {
+                out.vehicles.insert(id.0, g);
+            }
+        }
+        if let Some(ptr) = local_veh_ptr.filter(|_| local_veh_net_id.is_valid())
+            && let Some(g) = guid(ptr)
+        {
+            out.vehicles.insert(local_veh_net_id.0, g);
+        }
+        for (pid, av) in &self.avatars {
+            if let Some(g) = guid(av.ped_ptr) {
+                out.peds.insert(pid.0, g);
+            }
+        }
+        if let Some(pid) = local_player_id
+            && local_ped != 0
+            && let Some(g) = guid(local_ped)
+        {
+            out.peds.insert(pid.0, g);
+        }
+        out
+    }
+
     /// Milliseconds on this sync's own clock.
     fn sync_ms(&mut self, now: Instant) -> u64 {
         let epoch = *self.condition_epoch.get_or_insert(now);

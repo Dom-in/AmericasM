@@ -6,8 +6,8 @@ Usage: python3 tools/gen_named_natives.py <natives.json> [out.lua]
 Each named native becomes four values (name, hash, return code, parameter codes), which the Lua side turns into a
 FiveM-style global (`GetEntityCoords(...)` and so on) when a script has not defined it already.
 
-Kept: natives with a real name whose argument cells match their parameters. Dropped: unnamed
-natives, names the database marks as contradicting the binary, parameters of unknown size
+Kept: natives with a real name whose argument cells match their parameters, plus the few
+unnamed ones in KNOWN_NAMES that the client already uses. Dropped: other unnamed natives, names the database marks as contradicting the binary, parameters of unknown size
 (`Any*`), and calls over the script runtime's argument and out-pointer limits.
 
 Codes. Return: 0 void, i int, f float, b bool, e entity handle, v vector, s string.
@@ -19,6 +19,12 @@ import json
 import sys
 
 DROP_CONFIDENCE = {"unnamed", "guide-order-conflict", "verified-deny"}
+# Natives the database leaves unnamed whose behaviour the client already relies on
+# (see crates/americasm-client-asi/src/native_hashes.rs).
+KNOWN_NAMES = {
+    "0x6E20D1C36CF323AE": "SMASH_VEHICLE_WINDOW",
+    "0x224E1DBA852E7778": "SET_GAMEPLAY_CAM_WORLD_HEADING",
+}
 MAX_ARGS = 24
 MAX_POINTERS = 8
 
@@ -83,6 +89,9 @@ def build(db):
         for hash_text, nat in sorted(db[namespace].items()):
             name = nat.get("name", "")
             vi = nat.get("vi", {})
+            if hash_text.upper().replace("0X", "0x") in KNOWN_NAMES:
+                name = KNOWN_NAMES[hash_text.upper().replace("0X", "0x")]
+                vi = dict(vi, confidence="known")
             if not name or name.startswith("_0x") or vi.get("confidence") in DROP_CONFIDENCE:
                 continue
             params = nat.get("params", [])

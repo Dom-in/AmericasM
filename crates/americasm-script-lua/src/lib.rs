@@ -16,7 +16,8 @@ mod blip_lua;
 mod hash_literals;
 mod natives_lua;
 pub use natives_lua::{
-    NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32, slots_vector,
+    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
+    slots_vector,
 };
 pub mod controls;
 mod controls_lua;
@@ -364,6 +365,7 @@ struct BridgeState {
     native_host: Option<NativeHost>,
     native_lookup: Option<NativeLookup>,
     native_count: usize,
+    entity_handles: EntityHandles,
     kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
@@ -449,6 +451,7 @@ impl Default for BridgeState {
             native_host: None,
             native_lookup: None,
             native_count: 0,
+            entity_handles: EntityHandles::default(),
             kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),

@@ -6978,7 +6978,11 @@ fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
     const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
     const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
     const GET_GROUND_Z_AND_NORMAL: u64 = 0x9CE6_1954_D5D6_3565;
-    const GET_ACTUAL_SCREEN_RESOLUTION: u64 = 0xB7AE_79EB_148B_BA50;
+    const GET_FORCED_WEATHER: u64 = 0x0A2C_87B3_22A9_F541;
+    const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+    const SMASH_VEHICLE_WINDOW: u64 = 0x6E20_D1C3_6CF3_23AE;
+    const CUT_GAMEPLAY_CAM_TO_RELATIVE: u64 = 0x19A2_2EB7_9460_2C16;
+    const GET_GAMEPLAY_CAM_RELATIVE_PITCH: u64 = 0x57FC_07D8_6655_2144;
     const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
     const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
     const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
@@ -7012,12 +7016,20 @@ fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
         r#"
 exports("probe", function()
     local found, ground, normal = GetGroundZAndNormalFor_3dCoord(1.0, 2, 3.5)
-    local w, h = GetActualScreenResolution()
+    local w, h = GetForcedWeather()
+    local sw, sh = GetActualScreenResolution()
+    local aw, ah = GetActiveScreenResolution()
+    local parked = Compat.VEHICLE_HANDLE_BASE + 88
+    SetPedIntoVehicle(PlayerPedId(), parked, -1)
+    SetPedIntoVehicle(9, parked, 0)
+    SmashVehicleWindow(parked, 2)
+    SetGameplayCamRelativeHeading(30)
     local burst = IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 1, false)
     local strangerBurst = IsVehicleTyreBurst(999, 2, false)
     local nothing = AddExplosion(vector3(4.0, 5.0, 6.0), 2, 1, true, false, 0)
     local cam = GetGameplayCamCoord()
     return {
+        windowSize = sw == aw and sh == ah and sw > 0,
         found = found, groundZ = ground.z, normalZ = normal.z, w = w, h = h, burst = burst, strangerBurst = strangerBurst,
         nothingIsNil = nothing == nil, camZ = cam.z, camIsVector = type(cam) ~= "number",
         installed = Compat.NamedNativesInstalled,
@@ -7044,7 +7056,8 @@ end)
                         [0, u64::from(0.75f32.to_bits())],
                     ];
                 }
-                GET_ACTUAL_SCREEN_RESOLUTION => res.outs = vec![[1920, 0], [1080, 0]],
+                GET_FORCED_WEATHER => res.outs = vec![[1920, 0], [1080, 0]],
+                GET_GAMEPLAY_CAM_RELATIVE_PITCH => res.ret[0] = u64::from((-5.0f32).to_bits()),
                 IS_VEHICLE_TYRE_BURST => res.ret[0] = 1,
                 GET_GAMEPLAY_CAM_COORD => {
                     res.ret[0] = u64::from(1.0f32.to_bits()) | (u64::from(2.0f32.to_bits()) << 32);
@@ -7073,6 +7086,11 @@ end)
     let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
     rt.set_native_host(Some(rt_host), None, 1);
     rt.sync_local_player_snapshot(snap);
+    // A parked car and another player's character the client shows.
+    let mut handles = americasm_script_lua::EntityHandles::default();
+    handles.vehicles.insert(88, [0x55, 0x66]);
+    handles.peds.insert(9, [0x77, 0x88]);
+    rt.set_entity_handles(handles);
     rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
         .unwrap();
     rt.reset_native_tick_budget();
@@ -7098,6 +7116,10 @@ end)
         "a void native returns its outs"
     );
     assert!(flag("burst") && flag("strangerBurst"));
+    assert!(
+        flag("windowSize"),
+        "the screen resolution is the game window's"
+    );
     assert!(flag("nothingIsNil"), "a void native returns nothing");
     assert!(flag("camIsVector"));
     assert_eq!(float("camZ"), 9.5);
@@ -7125,8 +7147,33 @@ end)
         ]]
     );
     assert_eq!(
-        args_of(GET_ACTUAL_SCREEN_RESOLUTION),
+        args_of(GET_FORCED_WEATHER),
         vec![vec![NativeArg::OutInt, NativeArg::OutInt]]
+    );
+    // Cars and characters the client shows become their game handles.
+    assert_eq!(
+        args_of(SET_PED_INTO_VEHICLE),
+        vec![
+            vec![
+                NativeArg::Handle([0x11, 0x22]),
+                NativeArg::Handle([0x55, 0x66]),
+                NativeArg::Int(-1)
+            ],
+            vec![
+                NativeArg::Handle([0x77, 0x88]),
+                NativeArg::Handle([0x55, 0x66]),
+                NativeArg::Int(0)
+            ],
+        ]
+    );
+    assert_eq!(
+        args_of(SMASH_VEHICLE_WINDOW),
+        vec![vec![NativeArg::Handle([0x55, 0x66]), NativeArg::Int(2)]]
+    );
+    // The relative heading setter keeps the current pitch.
+    assert_eq!(
+        args_of(CUT_GAMEPLAY_CAM_TO_RELATIVE),
+        vec![vec![NativeArg::Float(30.0), NativeArg::Float(-5.0)]]
     );
     // The local player's car number becomes the game's handle for it; a stranger's number is
     // passed as no entity.

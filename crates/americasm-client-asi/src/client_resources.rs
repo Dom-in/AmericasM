@@ -1077,6 +1077,11 @@ impl ClientResourceManager {
         self.runtime.set_ground_probe(Some(Arc::new(probe)));
     }
 
+    /// Replaces the game handles client scripts see for synced cars and characters.
+    pub fn set_entity_handles(&self, handles: americasm_script_lua::EntityHandles) {
+        self.runtime.set_entity_handles(handles);
+    }
+
     /// Attaches the game's screen effects behind client `GetScreenEffects`, `StopScreenEffect`
     /// and `SetGameDeathScreenEnabled` once per set of addresses.
     pub fn ensure_screen_effects(&mut self, addrs: crate::screen_effects::ScreenEffectAddrs) {
