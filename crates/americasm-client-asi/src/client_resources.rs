@@ -24,7 +24,9 @@ use americasm_nui::{
     AssetResolver, NuiBackendMode, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX,
     VirtualHostMapper,
 };
-use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
+use americasm_proto::{
+    BagTarget, BagValue, NetEntityId, PlayerId, PlayerState, ServerProfile, ShopZone, StateBagStore,
+};
 use americasm_resources::{
     CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
     NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
@@ -63,6 +65,8 @@ pub struct LocalPlayerNativeState {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the hands (0 = empty hands).
     pub held_weapon: u32,
+    /// Vehicles players sit in (`GetVehiclePedIsIn` and the like), see [`script_vehicles`].
+    pub vehicles: Vec<americasm_scripting::ScriptVehicle>,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -75,8 +79,47 @@ impl Default for LocalPlayerNativeState {
             current_shop: None,
             weapons: Vec::new(),
             held_weapon: 0,
+            vehicles: Vec::new(),
         }
     }
+}
+
+/// The vehicles players sit in, from their own reports: one entry per network id, with the
+/// driver's report preferred for where the vehicle is. Players with no vehicle id are skipped.
+pub fn script_vehicles<'a>(
+    players: impl IntoIterator<Item = (PlayerId, &'a PlayerState)>,
+) -> Vec<americasm_scripting::ScriptVehicle> {
+    use americasm_proto::player_flags;
+    let mut out: Vec<americasm_scripting::ScriptVehicle> = Vec::new();
+    for (pid, st) in players {
+        let id = st.veh_net_id.0;
+        if st.flags & player_flags::IN_VEHICLE == 0 || id == NetEntityId::NONE.0 {
+            continue;
+        }
+        let speed = st.vel.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let i = match out.iter().position(|v| v.net_id == id) {
+            Some(i) => i,
+            None => {
+                out.push(americasm_scripting::ScriptVehicle {
+                    net_id: id,
+                    ..Default::default()
+                });
+                out.len() - 1
+            }
+        };
+        let v = &mut out[i];
+        let driver = st.seat_idx == 0;
+        if v.occupants.is_empty() || driver {
+            v.model = st.veh_model;
+            v.pos = st.veh_pos;
+            v.heading = st.veh_heading;
+            v.speed = if speed.is_finite() { speed } else { 0.0 };
+        }
+        if v.occupants.len() < 16 {
+            v.occupants.push((st.seat_idx, pid));
+        }
+    }
+    out
 }
 
 pub type AuthenticatedManifestMap = BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>;
@@ -1750,6 +1793,7 @@ impl ClientResourceManager {
                 current_shop_zone: lp.current_shop.clone(),
                 weapons: lp.weapons.clone(),
                 held_weapon: lp.held_weapon,
+                vehicles: lp.vehicles.clone(),
             };
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);

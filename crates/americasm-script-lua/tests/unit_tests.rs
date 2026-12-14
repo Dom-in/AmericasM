@@ -6255,5 +6255,129 @@ end
     }
     // Strikes add 4, a clean OnTick phase takes 1 away, 12 stops: ticks 1-3 run, 4 stops.
     assert_eq!(stopped_at, Some(4));
+fn client_vehicle_natives_follow_the_vehicles_players_sit_in() {
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let compat_dir = repo_root.join("resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_vehicles_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"veh-probe\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/install.lua", "client/c.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local me = PlayerPedId()
+    local veh = GetVehiclePedIsIn(me, false)
+    local c = GetEntityCoords(veh)
+    local pool = GetGamePool("CVehicle")
+    return {
+        veh = veh,
+        net = NetworkGetNetworkIdFromEntity(veh),
+        back = NetToVeh(NetworkGetNetworkIdFromEntity(veh)),
+        inThis = IsPedInVehicle(me, veh, false),
+        driver = GetPedInVehicleSeat(veh, -1),
+        passenger = GetPedInVehicleSeat(veh, 0),
+        freeSeat = IsVehicleSeatFree(veh, 1),
+        speed = GetEntitySpeed(veh),
+        pedSpeed = GetEntitySpeed(me),
+        model = GetEntityModel(veh),
+        x = c.x,
+        heading = GetEntityHeading(veh),
+        isVeh = IsEntityAVehicle(veh),
+        pedIsVeh = IsEntityAVehicle(me),
+        exists = DoesEntityExist(veh),
+        gone = DoesEntityExist(veh + 1),
+        pool = #pool,
+        last = GetVehiclePedIsIn(me, true),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    let snap = |in_car: bool| LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        in_vehicle: in_car,
+        vehicles: if in_car {
+            vec![ScriptVehicle {
+                net_id: 77,
+                model: 0x1234,
+                pos: [10.0, 20.0, 30.0],
+                heading: std::f32::consts::FRAC_PI_2,
+                speed: 12.5,
+                occupants: vec![(1, PlayerId(4)), (0, PlayerId(9))],
+            }]
+        } else {
+            Vec::new()
+        },
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap(true));
+    rt.sync_local_player_snapshot(snap(true));
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("veh-probe", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let m = probe(&mut rt);
+    let int = |k: &str| match m.get(k) {
+        Some(ScriptValue::Int(n)) => *n,
+        Some(ScriptValue::Float(f)) => *f as i64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let float = |k: &str| match m.get(k) {
+        Some(ScriptValue::Float(f)) => *f,
+        Some(ScriptValue::Int(n)) => *n as f64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let flag = |k: &str| m.get(k) == Some(&ScriptValue::Bool(true));
+    assert_eq!(int("veh"), 0x100000 + 77);
+    assert_eq!((int("net"), int("back")), (77, 0x100000 + 77));
+    assert!(flag("inThis") && flag("isVeh") && flag("exists"));
+    assert!(!flag("pedIsVeh") && !flag("gone"));
+    // Seat -1 is the driver (player 9); the local player sits in the first passenger seat.
+    assert_eq!((int("driver"), int("passenger")), (9, 4));
+    assert!(flag("freeSeat"));
+    assert_eq!((float("speed"), float("pedSpeed")), (12.5, 12.5));
+    assert_eq!((int("model"), float("x")), (0x1234, 10.0));
+    assert!((float("heading") - 90.0).abs() < 1e-3);
+    assert_eq!(int("pool"), 1);
+
+    // Out of the car: no vehicle, but the last one is remembered.
+    host.set_local_player_snapshot(snap(false));
+    rt.sync_local_player_snapshot(snap(false));
+    let m = probe(&mut rt);
+    assert_eq!(m.get("veh"), Some(&ScriptValue::Int(0)));
+    assert_eq!(m.get("last"), Some(&ScriptValue::Int(0x100000 + 77)));
+    assert_eq!(m.get("pool"), Some(&ScriptValue::Int(0)));
     let _ = fs::remove_dir_all(dir);
 }
