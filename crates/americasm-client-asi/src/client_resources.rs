@@ -26,6 +26,7 @@ use americasm_nui::{
 };
 use americasm_proto::{
     BagTarget, BagValue, NetEntityId, PlayerId, PlayerState, ServerProfile, ShopZone, StateBagStore,
+    VehicleState,
 };
 use americasm_resources::{
     CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
@@ -84,37 +85,62 @@ impl Default for LocalPlayerNativeState {
     }
 }
 
-/// The vehicles players sit in, from their own reports: one entry per network id, with the
-/// driver's report preferred for where the vehicle is. Players with no vehicle id are skipped.
+/// Most vehicles handed to client scripts per tick.
+pub const MAX_SCRIPT_VEHICLES: usize = 512;
+
+/// The vehicles client scripts see: every vehicle the server sent (parked ones too, with their
+/// own speed and seats), then the players' reports of the vehicles they sit in, which add the
+/// ones the server has not sent yet and give the freshest place of a car its driver reports.
 pub fn script_vehicles<'a>(
+    world: &[(NetEntityId, VehicleState)],
     players: impl IntoIterator<Item = (PlayerId, &'a PlayerState)>,
 ) -> Vec<americasm_scripting::ScriptVehicle> {
     use americasm_proto::player_flags;
-    let mut out: Vec<americasm_scripting::ScriptVehicle> = Vec::new();
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let speed_of = |vel: &[f32; 3]| finite(vel.iter().map(|v| v * v).sum::<f32>().sqrt());
+    let mut out: Vec<americasm_scripting::ScriptVehicle> = world
+        .iter()
+        .filter(|(id, _)| id.0 != NetEntityId::NONE.0)
+        .take(MAX_SCRIPT_VEHICLES)
+        .map(|(id, st)| americasm_scripting::ScriptVehicle {
+            net_id: id.0,
+            model: st.model,
+            pos: st.pos,
+            heading: finite(crate::world_sync::heading_from_quat(st.rot_quat)),
+            speed: speed_of(&st.vel),
+            occupants: st.seat_occupants.iter().take(16).map(|&(s, p)| (s, p)).collect(),
+        })
+        .collect();
+    let from_world = out.len();
     for (pid, st) in players {
         let id = st.veh_net_id.0;
         if st.flags & player_flags::IN_VEHICLE == 0 || id == NetEntityId::NONE.0 {
             continue;
         }
-        let speed = st.vel.iter().map(|v| v * v).sum::<f32>().sqrt();
         let i = match out.iter().position(|v| v.net_id == id) {
             Some(i) => i,
-            None => {
+            None if out.len() < MAX_SCRIPT_VEHICLES => {
                 out.push(americasm_scripting::ScriptVehicle {
                     net_id: id,
                     ..Default::default()
                 });
                 out.len() - 1
             }
+            None => continue,
         };
+        let known = i < from_world;
         let v = &mut out[i];
         let driver = st.seat_idx == 0;
-        if v.occupants.is_empty() || driver {
+        if driver || (!known && v.occupants.is_empty()) {
             v.model = st.veh_model;
             v.pos = st.veh_pos;
-            v.heading = st.veh_heading;
-            v.speed = if speed.is_finite() { speed } else { 0.0 };
+            v.heading = finite(st.veh_heading);
+            if !known {
+                v.speed = speed_of(&st.vel);
+            }
         }
+        // The player's own report of their seat wins over the server's list.
+        v.occupants.retain(|&(s, p)| p != pid && s != st.seat_idx);
         if v.occupants.len() < 16 {
             v.occupants.push((st.seat_idx, pid));
         }
@@ -3982,5 +4008,59 @@ AddEventHandler("t:spin", function() while true do end end)
             "{texts:?}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod script_vehicle_tests {
+    use super::*;
+    use americasm_proto::player_flags;
+
+    fn rider(veh: u32, seat: i8, pos: [f32; 3]) -> PlayerState {
+        PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: NetEntityId(veh),
+            veh_model: 0xAB,
+            veh_pos: pos,
+            veh_heading: 1.0,
+            seat_idx: seat,
+            ..PlayerState::default()
+        }
+    }
+
+    #[test]
+    fn world_vehicles_come_first_and_drivers_place_their_own() {
+        let parked = VehicleState {
+            net_id: NetEntityId(5),
+            model: 0x55,
+            pos: [1.0, 2.0, 3.0],
+            vel: [3.0, 4.0, 0.0],
+            ..VehicleState::default()
+        };
+        let driven = VehicleState {
+            model: 0x77,
+            pos: [100.0, 0.0, 0.0],
+            seat_occupants: vec![(0, PlayerId(9)), (1, PlayerId(8))],
+            ..VehicleState::default()
+        };
+        let world = [(NetEntityId(5), parked), (NetEntityId(7), driven)];
+        let me = rider(7, 0, [101.0, 0.0, 0.0]);
+        let unknown = rider(12, 1, [50.0, 0.0, 0.0]);
+        let on_foot = PlayerState::default();
+        let v = script_vehicles(
+            &world,
+            [(PlayerId(9), &me), (PlayerId(3), &unknown), (PlayerId(4), &on_foot)],
+        );
+        assert_eq!(v.iter().map(|v| v.net_id).collect::<Vec<_>>(), [5, 7, 12]);
+        // A parked car: the server's place, speed from its own velocity, nobody in it.
+        assert_eq!((v[0].model, v[0].pos, v[0].speed), (0x55, [1.0, 2.0, 3.0], 5.0));
+        assert!(v[0].occupants.is_empty());
+        // The local driver's report places the car; the server's passenger stays.
+        assert_eq!(v[1].pos, [101.0, 0.0, 0.0]);
+        let mut seats = v[1].occupants.clone();
+        seats.sort();
+        assert_eq!(seats, [(0, PlayerId(9)), (1, PlayerId(8))]);
+        // A car the server has not sent yet comes from its passenger's report.
+        assert_eq!((v[2].model, v[2].occupants.as_slice()), (0xAB, &[(1, PlayerId(3))][..]));
     }
 }

@@ -8900,6 +8900,7 @@ fn run_script_tick_inner(paused: bool) {
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
                 vehicles: crate::client_resources::script_vehicles(
+                    &rt_ref.scratch_remote_vehs,
                     rt_ref
                         .transport
                         .local_player_id()
