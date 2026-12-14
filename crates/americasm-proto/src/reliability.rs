@@ -66,6 +66,9 @@ struct PendingReliable {
     first_sent: Instant,
     last_sent: Instant,
     retries: u32,
+    /// Queued by [`ReliableChannel::queue_deferred`] and not handed to the transport yet, so
+    /// there is nothing to retransmit.
+    deferred: bool,
 }
 
 struct LaneState {
@@ -238,6 +241,7 @@ impl ReliableChannel {
                 first_sent: now,
                 last_sent: now,
                 retries: 0,
+                deferred: false,
             },
         );
         state.ack_dirty = false;
@@ -326,6 +330,56 @@ impl ReliableChannel {
         let msg: Arc<ReliableMsg> = msg.into();
         let lane = ReliableLane::for_message(&msg);
         self.queue_reliable_header_on_lane(lane, msg, now)
+    }
+
+    /// Gives `msg` its place in `lane` without sending it, for a sender that batches many
+    /// recipients. The caller sends it later with the header [`Self::release_deferred`] returns.
+    /// Messages queued and sent in between arrive first and wait in the receiver's reorder
+    /// buffer, so the lane order is the queue order.
+    ///
+    /// Returns the sequence, or `None` (and sets [`Self::is_overflowed`]) when the lane is full.
+    pub fn queue_deferred(
+        &mut self,
+        lane: ReliableLane,
+        msg: Arc<ReliableMsg>,
+        now: Instant,
+    ) -> Option<u32> {
+        let ack_dirty = self.lanes[lane.as_index()].ack_dirty;
+        let Ok(header) = self.try_queue_reliable_header_on_lane(lane, msg, now) else {
+            self.overflowed = true;
+            return None;
+        };
+        let state = &mut self.lanes[lane.as_index()];
+        // No datagram carries the acknowledgement yet.
+        state.ack_dirty = ack_dirty;
+        if let Some(entry) = state.in_flight.get_mut(&header.seq) {
+            entry.deferred = true;
+        }
+        Some(header.seq)
+    }
+
+    /// Header for the first send of a [`Self::queue_deferred`] message, with the newest
+    /// acknowledgement. The retransmit and round-trip clocks start at `now`.
+    pub fn release_deferred(
+        &mut self,
+        lane: ReliableLane,
+        seq: u32,
+        now: Instant,
+    ) -> Option<PacketHeader> {
+        let state = &mut self.lanes[lane.as_index()];
+        let entry = state.in_flight.get_mut(&seq).filter(|e| e.deferred)?;
+        entry.deferred = false;
+        entry.first_sent = now;
+        entry.last_sent = now;
+        state.ack_dirty = false;
+        let (ack, ack_bits) = state.ack_pair();
+        Some(PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::RELIABLE | lane.to_flag_bits(),
+            seq,
+            ack,
+            ack_bits,
+        })
     }
 
     /// Queues an outgoing reliable message on an explicit [`ReliableLane`] and returns the framed [`Packet`].
@@ -641,7 +695,7 @@ impl ReliableChannel {
                 }
                 let shift = entry.retries.min(4);
                 let backoff = interval.saturating_mul(1u32 << shift);
-                if now.saturating_duration_since(entry.last_sent) >= backoff {
+                if !entry.deferred && now.saturating_duration_since(entry.last_sent) >= backoff {
                     out.push(Packet {
                         header: PacketHeader {
                             version: PROTOCOL_VERSION,
@@ -941,6 +995,39 @@ mod tests {
         assert_eq!(ok.drain_ordered().len(), 40);
         assert_eq!(reorder_bytes_of(&ok), 0);
         assert_eq!(ok.lanes[0].reorder_bytes, 0);
+    }
+
+    /// A deferred message holds its place in the lane, is not retransmitted before its first
+    /// send, and leaves the pending acknowledgement alone until then.
+    #[test]
+    fn deferred_message_waits_for_its_release() {
+        let t0 = Instant::now();
+        let later = t0 + DEFAULT_RESEND_INTERVAL * 2;
+        let lane = ReliableLane::Events;
+        let mut ch = ReliableChannel::new();
+        ch.on_receive_reliable_on_lane(lane, 1, ping(1));
+        let _ = ch.drain_ordered();
+        let seq = ch.queue_deferred(lane, Arc::new(ping(1)), t0).unwrap();
+        assert!(ch.needs_ack());
+        let next = ch.queue_reliable_on_lane(lane, ping(2), t0);
+        assert_eq!(next.header.seq, seq + 1);
+
+        let due: Vec<u32> = ch
+            .collect_resends(later, DEFAULT_RESEND_INTERVAL)
+            .iter()
+            .map(|p| p.header.seq)
+            .collect();
+        assert_eq!(due, [seq + 1], "only the sent message is retransmitted");
+
+        let hdr = ch.release_deferred(lane, seq, later).unwrap();
+        assert_eq!((hdr.seq, hdr.ack), (seq, 1));
+        assert!(ch.release_deferred(lane, seq, later).is_none());
+        let retry_at = later + DEFAULT_RESEND_INTERVAL;
+        assert!(
+            ch.collect_resends(retry_at, DEFAULT_RESEND_INTERVAL)
+                .iter()
+                .any(|p| p.header.seq == seq)
+        );
     }
 
     /// wire-04: a gap that is never filled is reported after the timeout; progress resets it.
