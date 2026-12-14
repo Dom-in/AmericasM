@@ -5678,10 +5678,12 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         rt.join_ready = if crate::overlay_d3d12::is_overlay_active() && !overlay_unrendered_bypass {
             update_join_progress(rt, loading_release_cap)
         } else {
-            rt.world_ready
+            let ready = rt.world_ready
                 || rt
                     .connected_at
-                    .is_some_and(|t| t.elapsed() >= loading_release_cap)
+                    .is_some_and(|t| t.elapsed() >= loading_release_cap);
+            log_join_without_overlay(rt, ready);
+            ready
         };
     }
     // Entering the world needs the game thread: remote peds, vehicles and the local player are
@@ -5804,6 +5806,11 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 peers,
                 ..InWorldHudSnapshot::default()
             });
+        } else {
+            // Not drawing, but its state still holds the loading screen, which captures the
+            // keyboard and mouse: left there, the player stands in the world unable to move
+            // (only larp's camera turns).
+            crate::overlay_d3d12::notify_entered_world();
         }
         crate::diag_log::log(
             "overlay_entered_world",
@@ -5814,6 +5821,34 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         }
         flush_pending_console_commands(rt);
     }
+}
+
+/// The join's steps in the log when the overlay is not drawing (it never started, or the GPU
+/// stopped it): the loading screen is not shown then, and without these lines a join that hangs
+/// in the world leaves no trace of how far it got. Logged once per step, like
+/// [`update_join_progress`] does.
+fn log_join_without_overlay(rt: &mut AsiRuntime, ready: bool) {
+    use crate::join_gate::JoinStep;
+    let step = if ready {
+        JoinStep::Enter
+    } else if rt.resources.is_syncing() {
+        JoinStep::Downloading
+    } else {
+        JoinStep::LoadingWorld
+    };
+    if rt.join_last_step == Some(step) {
+        return;
+    }
+    rt.join_last_step = Some(step);
+    let (_, total) = rt.resources.sync_progress();
+    let since_ms = rt.connected_at.map_or(0, |t| t.elapsed().as_millis());
+    crate::diag_log::log(
+        "join_step",
+        &format!(
+            "{step:?} overlay=false total={total} world_ready={} connected_ms={since_ms}",
+            rt.world_ready
+        ),
+    );
 }
 
 /// Feeds this tick's resource and world state to the join gate, shows the loading screen what is
@@ -12607,6 +12642,18 @@ mod tests {
         assert!(rt.dead_threshold_at.is_none());
         assert!(rt.health_ref.is_none());
         assert_eq!(rt.pending_local_health, None);
+    }
+
+    #[test]
+    fn a_join_without_the_overlay_logs_each_step_once() {
+        use crate::join_gate::JoinStep;
+        let mut rt = AsiRuntime::new();
+        log_join_without_overlay(&mut rt, false);
+        assert_eq!(rt.join_last_step, Some(JoinStep::LoadingWorld));
+        log_join_without_overlay(&mut rt, false);
+        assert_eq!(rt.join_last_step, Some(JoinStep::LoadingWorld));
+        log_join_without_overlay(&mut rt, true);
+        assert_eq!(rt.join_last_step, Some(JoinStep::Enter));
     }
 
     #[test]
