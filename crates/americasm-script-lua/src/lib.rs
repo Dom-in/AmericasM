@@ -4036,6 +4036,47 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        globals.set(
+            "GetModelKey",
+            lua.create_function(|_, raw: Value| {
+                Ok(parse_lua_hash_u64(raw).map_or(0, |key| key as i64))
+            })?,
+        )?;
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetVehicles",
+                lua.create_function(move |lua, ()| {
+                    let cars = bridge
+                        .lock_recover()
+                        .local_player
+                        .as_ref()
+                        .map(|l| l.vehicles.clone())
+                        .unwrap_or_default();
+                    let tbl = lua.create_table_with_capacity(cars.len(), 0)?;
+                    for (idx, car) in cars.iter().enumerate() {
+                        let entry = lua.create_table_with_capacity(0, 11)?;
+                        entry.set("netId", i64::from(car.net_id))?;
+                        // The 64-bit model key, as the spawn natives take it.
+                        entry.set("model", car.model as i64)?;
+                        entry.set("x", f64::from(car.pos[0]))?;
+                        entry.set("y", f64::from(car.pos[1]))?;
+                        entry.set("z", f64::from(car.pos[2]))?;
+                        entry.set("heading", f64::from(car.heading_deg))?;
+                        entry.set("vx", f64::from(car.vel[0]))?;
+                        entry.set("vy", f64::from(car.vel[1]))?;
+                        entry.set("vz", f64::from(car.vel[2]))?;
+                        let seats = lua.create_table()?;
+                        for &(seat, pid) in &car.seats {
+                            seats.set(i64::from(seat), i64::from(pid.0))?;
+                        }
+                        entry.set("seats", seats)?;
+                        tbl.set(idx + 1, entry)?;
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+        }
         {
             let bridge = self.bridge.clone();
             globals.set(

@@ -24,7 +24,10 @@ use americasm_nui::{
     AssetResolver, NuiBackendMode, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX,
     VirtualHostMapper,
 };
-use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
+use americasm_proto::{
+    BagTarget, BagValue, NetEntityId, PlayerId, PlayerState, ServerProfile, ShopZone,
+    StateBagStore, VehicleState, player_flags,
+};
 use americasm_resources::{
     CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
     NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
@@ -37,9 +40,9 @@ use americasm_scripting::{
     InMemoryHostApi, KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
     MAX_CLIENT_KVP_KEYS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind,
     OwnedWeapon, ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi,
-    ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
-    encode_script_args, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
-    validate_kvp_value,
+    ScriptRuntime, ScriptSide, ScriptValue, ScriptVehicle, ScriptWorldMarker, ScriptWorldText,
+    decode_script_args, encode_script_args, validate_kvp_key, validate_kvp_prefix,
+    validate_kvp_resource, validate_kvp_value,
 };
 use americasm_vfs::{
     MountTable, ResourceCacheStore, ResourceVramBudgetTracker, StreamingManifest, vfs_budget_bytes,
@@ -63,6 +66,8 @@ pub struct LocalPlayerNativeState {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the hands (0 = empty hands).
     pub held_weapon: u32,
+    /// Replicated vehicles, the local player's own car included (`GetVehicles`).
+    pub vehicles: Vec<ScriptVehicle>,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -75,8 +80,53 @@ impl Default for LocalPlayerNativeState {
             current_shop: None,
             weapons: Vec::new(),
             held_weapon: 0,
+            vehicles: Vec::new(),
         }
     }
+}
+
+/// The vehicles client scripts see (`GetVehicles`): every replicated car, with the local
+/// player's own seat taken from `local`, which also adds the car if it is not replicated yet.
+pub fn script_vehicles(
+    remote: &[(NetEntityId, VehicleState)],
+    local: Option<&PlayerState>,
+    out: &mut Vec<ScriptVehicle>,
+) {
+    out.clear();
+    out.extend(remote.iter().map(|(id, car)| ScriptVehicle {
+        net_id: id.0,
+        model: car.model,
+        pos: car.pos,
+        heading_deg: heading_deg(crate::world_sync::heading_from_quat(car.rot_quat)),
+        vel: car.vel,
+        seats: car.seat_occupants.clone(),
+    }));
+    let Some(me) = local.filter(|s| {
+        s.flags & player_flags::IN_VEHICLE != 0 && s.seat_idx >= 0 && s.veh_net_id.is_valid()
+    }) else {
+        return;
+    };
+    let seat = (me.seat_idx, me.player_id);
+    if let Some(car) = out.iter_mut().find(|v| v.net_id == me.veh_net_id.0) {
+        car.seats
+            .retain(|&(s, pid)| pid != me.player_id && s != me.seat_idx);
+        car.seats.push(seat);
+        car.seats.sort_unstable_by_key(|&(s, _)| s);
+    } else {
+        out.push(ScriptVehicle {
+            net_id: me.veh_net_id.0,
+            model: me.veh_model,
+            pos: me.veh_pos,
+            heading_deg: heading_deg(me.veh_heading),
+            vel: me.vel,
+            seats: vec![seat],
+        });
+    }
+}
+
+fn heading_deg(rad: f32) -> f32 {
+    let deg = rad.to_degrees().rem_euclid(360.0);
+    if deg.is_finite() { deg } else { 0.0 }
 }
 
 pub type AuthenticatedManifestMap = BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>;
@@ -1706,6 +1756,7 @@ impl ClientResourceManager {
                 current_shop_zone: lp.current_shop.clone(),
                 weapons: lp.weapons.clone(),
                 held_weapon: lp.held_weapon,
+                vehicles: lp.vehicles.clone(),
             };
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
@@ -3848,5 +3899,84 @@ mod throttle_retry_tests {
         crate::script_controls::publish_blocks(&masks);
         mgr.unload_all();
         assert!(mgr.control_block_masks(Instant::now()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod script_vehicle_tests {
+    use super::*;
+
+    fn car(id: u32, seats: Vec<(i8, PlayerId)>) -> (NetEntityId, VehicleState) {
+        let half = std::f32::consts::FRAC_PI_4.sin();
+        (
+            NetEntityId(id),
+            VehicleState {
+                net_id: NetEntityId(id),
+                model: 0xdead_beef_0000_0001,
+                pos: [1.0, 2.0, 3.0],
+                // 90 degrees about +Z.
+                rot_quat: [0.0, 0.0, half, half],
+                vel: [4.0, 0.0, 0.0],
+                seat_occupants: seats,
+                ..VehicleState::default()
+            },
+        )
+    }
+
+    fn seated(pid: u16, car: u32, seat: i8) -> PlayerState {
+        PlayerState {
+            player_id: PlayerId(pid),
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: NetEntityId(car),
+            veh_model: 7,
+            veh_pos: [9.0, 8.0, 7.0],
+            veh_heading: -std::f32::consts::FRAC_PI_2,
+            seat_idx: seat,
+            vel: [0.0, 5.0, 0.0],
+            ..PlayerState::default()
+        }
+    }
+
+    #[test]
+    fn replicated_cars_keep_their_pose_and_seats() {
+        let mut out = Vec::new();
+        script_vehicles(&[car(3, vec![(0, PlayerId(8))])], None, &mut out);
+        assert_eq!(out.len(), 1);
+        let v = &out[0];
+        assert_eq!((v.net_id, v.model), (3, 0xdead_beef_0000_0001));
+        assert_eq!((v.pos, v.vel), ([1.0, 2.0, 3.0], [4.0, 0.0, 0.0]));
+        assert!((v.heading_deg - 90.0).abs() < 0.01, "{}", v.heading_deg);
+        assert_eq!(v.seats, vec![(0, PlayerId(8))]);
+    }
+
+    #[test]
+    fn the_local_seat_is_merged_into_its_car() {
+        let mut out = Vec::new();
+        // The replicated copy lags: it still lists us in the back and someone else as driver.
+        let cars = [car(3, vec![(0, PlayerId(8)), (2, PlayerId(5))])];
+        script_vehicles(&cars, Some(&seated(5, 3, 0)), &mut out);
+        assert_eq!(out[0].seats, vec![(0, PlayerId(5))]);
+    }
+
+    #[test]
+    fn a_car_not_replicated_yet_comes_from_the_local_state() {
+        let mut out = vec![ScriptVehicle::default(); 4];
+        script_vehicles(&[], Some(&seated(5, 11, 1)), &mut out);
+        assert_eq!(out.len(), 1);
+        let v = &out[0];
+        assert_eq!((v.net_id, v.model, v.pos), (11, 7, [9.0, 8.0, 7.0]));
+        assert!((v.heading_deg - 270.0).abs() < 0.01, "{}", v.heading_deg);
+        assert_eq!(v.seats, vec![(1, PlayerId(5))]);
+    }
+
+    #[test]
+    fn on_foot_or_unsynced_cars_add_nothing() {
+        let mut out = Vec::new();
+        let mut walking = seated(5, 11, 0);
+        walking.flags = 0;
+        script_vehicles(&[], Some(&walking), &mut out);
+        assert!(out.is_empty());
+        script_vehicles(&[], Some(&seated(5, 0, 0)), &mut out);
+        assert!(out.is_empty());
     }
 }
