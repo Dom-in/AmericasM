@@ -78,7 +78,7 @@ local allowed = exports["americasm-compat-fivem"].IsAceAllowed(source, "admin.me
 | `Compat.GetPlayerIdentifier(src)` / `Compat.GetPlayerIdentifiers(src)` | Server | Wraps verified Ed25519 `cta:<hex>` player identity. |
 | `Compat.IsAceAllowed(src, object)` | Server | Wraps native `IsPlayerAceAllowed(src, object)`. |
 | `Compat.Callback.register(name, fn)` | Server | Delegates to `lib.callback.register` or native `RegisterServerCallback`. |
-| `Compat.LocalPlayerState` | Client | State Bag proxy for the local player (`player:local`). |
+| `Compat.LocalPlayerState` | Client | State Bag proxy for the local player (`player:<own server id>`). |
 | `Compat.GetPlayerPed(playerId?)` | Client | Clean-room ped handle shim (`1` for local player, player ID otherwise). |
 | `Compat.Callback.trigger(name, cb, ...)` / `Compat.Callback.await(name, timeoutMs?, ...)` | Client | Delegates to `lib.callback` or native `TriggerServerCallback` / `AwaitServerCallback`. |
 | `Compat.GetHashKey(name)` | Shared | Signed 32-bit name hash (also installed as `GetHashKey` and `joaat`). Natives accept the plain name too. |

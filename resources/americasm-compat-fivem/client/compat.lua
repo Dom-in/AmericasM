@@ -3,7 +3,10 @@
 
 Compat.IS_SERVER = false
 
-Compat.LocalPlayerState = Compat.MakeStateBagProxy("player:local")
+-- The host knows bags by player id, so the local player's bag follows our server id.
+Compat.LocalPlayerState = Compat.MakeStateBagProxy(function()
+    return "player:" .. tostring(Compat.LocalServerId())
+end)
 
 --- The local player's server ID (falls back to 1 before the host reports it).
 function Compat.LocalServerId()
@@ -1176,6 +1179,305 @@ Compat._registerSideInstaller(function(installIfMissing)
     end
     if installIfMissing("IsPlayerDead", Compat.IsPlayerDead) then
         added[#added + 1] = "IsPlayerDead"
+    end
+    return added
+end)
+
+-- Mumble-style voice functions (pma-voice and the radio and phone scripts built on it), mapped
+-- onto AmericasM voice. Proximity voice and channels need nothing: the server already routes
+-- by distance and routing bucket. What scripts add on top is kept here:
+--   * voice targets: players this player's voice reaches at any distance (radio, calls), sent
+--     to the server as `__americasm:voice:targets`;
+--   * volume overrides and submixes: players heard directly, at a gain, through the radio
+--     filter when the submix has radio effects (`__americasm:voice:listen`);
+--   * who is talking, from the client's `__americasm:voice:talking` and `cta:voice:txState`.
+Compat.Mumble = {
+    proximity = 12.0,
+    channel = -1,
+    activeTarget = 0,
+    targets = {},
+    sentTargets = "",
+    flushQueued = false,
+    talking = {},
+    localTalking = false,
+    overrides = {},
+    submixOf = {},
+    submixes = {},
+    nextSubmix = 0,
+}
+local M = Compat.Mumble
+local EVENT_VOICE_TARGETS = "__americasm:voice:targets"
+local EVENT_VOICE_LISTEN = "__americasm:voice:listen"
+
+local function serverIdOf(v)
+    local n = math.tointeger(tonumber(v))
+    if n and n > 0 then
+        return n
+    end
+    return nil
+end
+
+--- The active voice target's players, sorted, as the server gets them.
+function Compat.MumbleTargetList()
+    local list = {}
+    local players = M.targets[M.activeTarget]
+    if players then
+        for id in pairs(players) do
+            list[#list + 1] = id
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local function flushTargets()
+    M.flushQueued = false
+    local list = Compat.MumbleTargetList()
+    local key = table.concat(list, ",")
+    if key == M.sentTargets then
+        return
+    end
+    M.sentTargets = key
+    if type(TriggerServerEvent) == "function" then
+        TriggerServerEvent(EVENT_VOICE_TARGETS, list)
+    end
+end
+
+-- Radio scripts clear and refill the list in one go: send once, after they finish.
+local function targetsChanged(target)
+    if target ~= M.activeTarget or M.flushQueued then
+        return
+    end
+    M.flushQueued = true
+    if type(Compat.SetTimeout) == "function" then
+        Compat.SetTimeout(0, flushTargets)
+    else
+        flushTargets()
+    end
+end
+
+local function targetPlayers(target)
+    local t = math.tointeger(tonumber(target)) or 0
+    M.targets[t] = M.targets[t] or {}
+    return M.targets[t], t
+end
+
+function Compat.MumbleSetVoiceTarget(target)
+    M.activeTarget = math.tointeger(tonumber(target)) or 0
+    targetsChanged(M.activeTarget)
+end
+
+function Compat.MumbleGetVoiceTarget()
+    return M.activeTarget
+end
+
+function Compat.MumbleAddVoiceTargetPlayerByServerId(target, serverId)
+    local id = serverIdOf(serverId)
+    if not id or id == Compat.LocalServerId() then
+        return
+    end
+    local players, t = targetPlayers(target)
+    if not players[id] then
+        players[id] = true
+        targetsChanged(t)
+    end
+end
+
+function Compat.MumbleRemoveVoiceTargetPlayerByServerId(target, serverId)
+    local players, t = targetPlayers(target)
+    local id = serverIdOf(serverId)
+    if id and players[id] then
+        players[id] = nil
+        targetsChanged(t)
+    end
+end
+
+function Compat.MumbleClearVoiceTargetPlayers(target)
+    local players, t = targetPlayers(target)
+    if next(players) ~= nil then
+        M.targets[t] = {}
+        targetsChanged(t)
+    end
+end
+
+function Compat.MumbleIsPlayerTalking(player)
+    local id = serverIdOf(player)
+    if id == nil or id == Compat.LocalServerId() then
+        return M.localTalking
+    end
+    return M.talking[id] == true
+end
+
+-- What a player hears for one speaker: their override volume, and the radio filter when the
+-- submix they set has radio effects.
+local function sendListen(id)
+    local volume = M.overrides[id]
+    if type(TriggerEvent) ~= "function" then
+        return
+    end
+    if volume == nil then
+        TriggerEvent(EVENT_VOICE_LISTEN, id, -1.0, false)
+        return
+    end
+    local submix = M.submixes[M.submixOf[id] or -1]
+    TriggerEvent(EVENT_VOICE_LISTEN, id, volume + 0.0, submix ~= nil and submix.radio == true)
+end
+
+function Compat.MumbleSetVolumeOverrideByServerId(serverId, volume)
+    local id = serverIdOf(serverId)
+    if not id then
+        return
+    end
+    local v = tonumber(volume)
+    M.overrides[id] = (v ~= nil and v >= 0) and v or nil
+    sendListen(id)
+end
+
+function Compat.MumbleSetSubmixForServerId(serverId, submixId)
+    local id = serverIdOf(serverId)
+    if not id then
+        return
+    end
+    local s = math.tointeger(tonumber(submixId))
+    M.submixOf[id] = (s ~= nil and s >= 0) and s or nil
+    if M.overrides[id] ~= nil then
+        sendListen(id)
+    end
+end
+
+function Compat.CreateAudioSubmix(_name)
+    local id = M.nextSubmix
+    M.nextSubmix = id + 1
+    M.submixes[id] = { radio = false }
+    return id
+end
+
+function Compat.SetAudioSubmixEffectRadioFx(submixId, _slot)
+    local s = M.submixes[math.tointeger(tonumber(submixId)) or -1]
+    if s then
+        s.radio = true
+    end
+end
+
+--- Proximity in metres maps to the nearest voice range (whisper, normal, shout).
+function Compat.MumbleSetTalkerProximity(distance)
+    local d = tonumber(distance)
+    if not d or d <= 0 then
+        return
+    end
+    M.proximity = d + 0.0
+    local range = d <= 5.0 and "whisper" or (d <= 20.0 and "normal" or "shout")
+    if exports ~= nil then
+        pcall(function()
+            return exports["americasm-voice-ui"]:RequestVoiceRange(range)
+        end)
+    end
+end
+
+function Compat.MumbleGetTalkerProximity()
+    return M.proximity
+end
+
+function Compat.MumbleSetVoiceChannel(channel)
+    M.channel = math.tointeger(tonumber(channel)) or -1
+end
+
+--- Everyone is reachable: our own channel once set, otherwise a known player's id.
+function Compat.MumbleGetVoiceChannelFromServerId(serverId)
+    local id = serverIdOf(serverId)
+    if not id then
+        return -1
+    end
+    if id == Compat.LocalServerId() then
+        return M.channel
+    end
+    return Compat.GetPlayerFromServerId(id) ~= -1 and id or -1
+end
+
+if type(AddEventHandler) == "function" then
+    AddEventHandler("__americasm:voice:talking", function(list)
+        local now = {}
+        if type(list) == "table" then
+            for _, id in ipairs(list) do
+                local n = serverIdOf(id)
+                if n then
+                    now[n] = true
+                end
+            end
+        end
+        M.talking = now
+    end)
+    AddEventHandler("cta:voice:txState", function(on)
+        M.localTalking = on == true
+    end)
+end
+
+-- Voice is always connected here. Scripts wait for `mumbleConnected` before they set up, so the
+-- compat resource itself sends it once resources have started (debounced: one after a burst).
+if type(GetCurrentResourceName) == "function" and type(AddEventHandler) == "function"
+    and GetCurrentResourceName() == "americasm-compat-fivem" then
+    local generation = 0
+    AddEventHandler("onClientResourceStart", function(res)
+        if res == "americasm-compat-fivem" then
+            return
+        end
+        generation = generation + 1
+        local mine = generation
+        Compat.SetTimeout(1000, function()
+            if mine == generation and type(TriggerEvent) == "function" then
+                TriggerEvent("mumbleConnected", "", false)
+            end
+        end)
+    end)
+end
+
+local function noop() end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    local added = {}
+    local fns = {
+        { "MumbleIsConnected", function() return true end },
+        { "MumbleSetServerAddress", noop },
+        { "MumbleSetAudioInputIntent", noop },
+        { "MumbleSetAudioOutputIntent", noop },
+        { "MumbleSetAudioInputDistance", Compat.MumbleSetTalkerProximity },
+        { "MumbleSetAudioOutputDistance", noop },
+        { "MumbleSetTalkerProximity", Compat.MumbleSetTalkerProximity },
+        { "MumbleGetTalkerProximity", Compat.MumbleGetTalkerProximity },
+        { "MumbleSetVoiceChannel", Compat.MumbleSetVoiceChannel },
+        { "MumbleGetVoiceChannelFromServerId", Compat.MumbleGetVoiceChannelFromServerId },
+        { "MumbleAddVoiceChannelListen", noop },
+        { "MumbleRemoveVoiceChannelListen", noop },
+        { "MumbleAddVoiceTargetChannel", noop },
+        { "MumbleRemoveVoiceTargetChannel", noop },
+        { "MumbleClearVoiceTargetChannels", noop },
+        { "MumbleSetVoiceTarget", Compat.MumbleSetVoiceTarget },
+        { "MumbleGetVoiceTarget", Compat.MumbleGetVoiceTarget },
+        { "MumbleClearVoiceTarget", Compat.MumbleClearVoiceTargetPlayers },
+        { "MumbleClearVoiceTargetPlayers", Compat.MumbleClearVoiceTargetPlayers },
+        { "MumbleAddVoiceTargetPlayerByServerId", Compat.MumbleAddVoiceTargetPlayerByServerId },
+        { "MumbleAddVoiceTargetPlayer", Compat.MumbleAddVoiceTargetPlayerByServerId },
+        { "MumbleRemoveVoiceTargetPlayerByServerId", Compat.MumbleRemoveVoiceTargetPlayerByServerId },
+        { "MumbleRemoveVoiceTargetPlayer", Compat.MumbleRemoveVoiceTargetPlayerByServerId },
+        -- 1 while talking and false otherwise, so both `== 1` and plain truth tests work.
+        { "MumbleIsPlayerTalking", function(p) return Compat.MumbleIsPlayerTalking(p) and 1 or false end },
+        { "NetworkIsPlayerTalking", Compat.MumbleIsPlayerTalking },
+        { "MumbleSetVolumeOverrideByServerId", Compat.MumbleSetVolumeOverrideByServerId },
+        { "MumbleSetVolumeOverride", Compat.MumbleSetVolumeOverrideByServerId },
+        { "MumbleSetSubmixForServerId", Compat.MumbleSetSubmixForServerId },
+        { "CreateAudioSubmix", Compat.CreateAudioSubmix },
+        { "SetAudioSubmixEffectRadioFx", Compat.SetAudioSubmixEffectRadioFx },
+        { "SetAudioSubmixEffectParamInt", noop },
+        { "SetAudioSubmixEffectParamFloat", noop },
+        { "SetAudioSubmixOutputVolumes", noop },
+        { "AddAudioSubmixOutput", noop },
+        { "GetRenderingCam", function() return -1 end },
+        { "NetworkIsInSpectatorMode", function() return false end },
+    }
+    for i = 1, #fns do
+        if installIfMissing(fns[i][1], fns[i][2]) then
+            added[#added + 1] = fns[i][1]
+        end
     end
     return added
 end)

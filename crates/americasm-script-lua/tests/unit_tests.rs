@@ -7159,3 +7159,183 @@ end)
     drop(calls);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn compat_fivem_mumble_voice_targets_listening_and_talking() {
+    use americasm_scripting::LocalPlayerSnapshot;
+    let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_mumble_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"voice-probe\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/d.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/natives_named.lua", "client/c.lua"),
+        ("client/install.lua", "client/d.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+local radio = CreateAudioSubmix("Radio")
+SetAudioSubmixEffectRadioFx(radio, 0)
+local call = CreateAudioSubmix("Call")
+exports("radioOn", function()
+    MumbleSetVoiceTarget(1)
+    MumbleClearVoiceTargetPlayers(1)
+    MumbleAddVoiceTargetPlayerByServerId(1, 9)
+    MumbleAddVoiceTargetPlayerByServerId(1, 12)
+    MumbleAddVoiceTargetPlayerByServerId(1, 4) -- ourselves: ignored
+    MumbleAddVoiceTargetChannel(1, 9)
+    return true
+end)
+exports("radioOff", function()
+    MumbleClearVoiceTargetPlayers(1)
+    return true
+end)
+exports("listen", function()
+    MumbleSetVolumeOverrideByServerId(9, 0.3)
+    MumbleSetSubmixForServerId(9, radio)
+    MumbleSetVolumeOverrideByServerId(12, 0.6)
+    MumbleSetSubmixForServerId(12, call)
+    MumbleSetVolumeOverrideByServerId(12, -1.0)
+    return true
+end)
+exports("state", function()
+    MumbleSetTalkerProximity(15.0)
+    MumbleSetVoiceChannel(4)
+    return {
+        connected = MumbleIsConnected(),
+        prox = MumbleGetTalkerProximity(),
+        ownChannel = MumbleGetVoiceChannelFromServerId(4),
+        meTalkingIsOne = MumbleIsPlayerTalking(4) == 1,
+        meTalking = NetworkIsPlayerTalking(4),
+        nineTalking = NetworkIsPlayerTalking(9),
+        twelveTalking = MumbleIsPlayerTalking(12) and true or false,
+        game = GetGameName(),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.sync_local_player_snapshot(snap);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let _ = host.drain_outbound_events();
+    let call = |rt: &mut LuaScriptRuntime, name: &str| {
+        rt.call_export("voice-probe", name, vec![], &host).unwrap()
+    };
+    let targets_sent = |host: &InMemoryHostApi| -> Vec<Vec<ScriptValue>> {
+        host.drain_outbound_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                OutboundEvent::Server { name, args, .. } if name == "__americasm:voice:targets" => {
+                    Some(args)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // A radio press: one list after the script finishes, without ourselves; sent only on change.
+    call(&mut rt, "radioOn");
+    rt.tick(16, &host).unwrap();
+    assert_eq!(
+        targets_sent(&host),
+        vec![vec![ScriptValue::Array(vec![
+            ScriptValue::Int(9),
+            ScriptValue::Int(12)
+        ])]]
+    );
+    call(&mut rt, "radioOn");
+    rt.tick(16, &host).unwrap();
+    assert!(
+        targets_sent(&host).is_empty(),
+        "same list is not sent again"
+    );
+    call(&mut rt, "radioOff");
+    rt.tick(16, &host).unwrap();
+    let off = targets_sent(&host);
+    assert_eq!(off.len(), 1);
+    assert!(
+        matches!(&off[0][..], [ScriptValue::Array(a)] if a.is_empty())
+            || matches!(&off[0][..], [ScriptValue::Map(m)] if m.is_empty()),
+        "{off:?}"
+    );
+
+    // Volume overrides become direct listening; the radio submix adds the radio filter.
+    call(&mut rt, "listen");
+    let listens: Vec<Vec<ScriptValue>> = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            OutboundEvent::Local { name, args, .. } if name == "__americasm:voice:listen" => {
+                Some(args)
+            }
+            _ => None,
+        })
+        .collect();
+    let f = |v: f64| ScriptValue::Float(v);
+    assert_eq!(
+        listens,
+        vec![
+            vec![ScriptValue::Int(9), f(0.3), ScriptValue::Bool(false)],
+            vec![ScriptValue::Int(9), f(0.3), ScriptValue::Bool(true)],
+            vec![ScriptValue::Int(12), f(0.6), ScriptValue::Bool(false)],
+            vec![ScriptValue::Int(12), f(0.6), ScriptValue::Bool(false)],
+            vec![ScriptValue::Int(12), f(-1.0), ScriptValue::Bool(false)],
+        ]
+    );
+
+    // Talking comes from the client's events.
+    for (name, args) in [
+        (
+            "__americasm:voice:talking",
+            vec![ScriptValue::Array(vec![ScriptValue::Int(9)])],
+        ),
+        ("cta:voice:txState", vec![ScriptValue::Bool(true)]),
+    ] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: None,
+                args,
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    let m = match call(&mut rt, "state") {
+        ScriptValue::Map(m) => m,
+        other => panic!("{other:?}"),
+    };
+    let flag = |k: &str| m.get(k) == Some(&ScriptValue::Bool(true));
+    assert!(flag("connected"));
+    assert_eq!(m.get("prox"), Some(&ScriptValue::Float(15.0)));
+    assert_eq!(m.get("ownChannel"), Some(&ScriptValue::Int(4)));
+    assert!(flag("meTalkingIsOne") && flag("meTalking") && flag("nineTalking"));
+    assert!(!flag("twelveTalking"));
+    assert_eq!(m.get("game"), Some(&ScriptValue::Str("gta6".into())));
+    let _ = fs::remove_dir_all(dir);
+}

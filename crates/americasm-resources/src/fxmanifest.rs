@@ -71,10 +71,6 @@ const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
 /// FiveM resources with no drop-in replacement, and what to use instead.
 const UNAVAILABLE_DEPENDENCY_HINTS: &[(&str, &str)] = &[
     (
-        "pma-voice",
-        "voice is built in; remove the dependency and use the americasm-voice-ui exports",
-    ),
-    (
         "spawnmanager",
         "use americasm-spawnmanager (exports requestRespawn / getSpawnPoints)",
     ),
