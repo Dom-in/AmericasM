@@ -496,6 +496,11 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_set_window_state: Option<usize>,
     pub veh_comp_lights_get: Option<usize>,
     pub veh_comp_siren_get: Option<usize>,
+    /// `fn(store, out: *mut {f32, u32}, key: u64)` and `fn(store, key: u64, value: *const {f32, u32},
+    /// flags: u32, owner: u32)`: one driver input in a vehicle's control store, the component
+    /// `veh_comp_siren_get` returns (`vehicle_inputs`; optional, not in [`Self::resolved_count`]).
+    pub veh_control_read: Option<usize>,
+    pub veh_control_write: Option<usize>,
     pub veh_set_light_flags_by_handle: Option<usize>,
     pub veh_set_siren_active: Option<usize>,
     pub veh_comp_damage_get: Option<usize>,
@@ -612,6 +617,8 @@ impl ResolvedCombatVehicleSync {
             veh_set_window_state: get(&["veh_set_window_state"]),
             veh_comp_lights_get: get(&["veh_comp_lights_get"]),
             veh_comp_siren_get: get(&["veh_comp_siren_get"]),
+            veh_control_read: get(&["veh_control_read"]),
+            veh_control_write: get(&["veh_control_write"]),
             veh_set_light_flags_by_handle: get(&["veh_set_light_flags_by_handle"]),
             veh_set_siren_active: get(&["veh_set_siren_active"]),
             veh_comp_damage_get: get(&["veh_comp_damage_get"]),

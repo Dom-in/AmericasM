@@ -31,8 +31,8 @@ use crate::reliability::{DEFAULT_RESEND_INTERVAL, ReliableChannel};
 use crate::state_bag::{BagTarget, BagValue, StateBagDelta, StateBagStore};
 use crate::sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
-    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, VehicleState, VoiceFrame,
-    WeaponFireEvent, WorldEnvState,
+    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, VehicleInputs,
+    VehicleState, VoiceFrame, WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
     DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_PACKET_SIZE, NetEntityId,
@@ -1618,10 +1618,19 @@ impl ClientTransport {
         };
         let mut stamped = state.clone();
         stamped.owner = local_id;
+        stamped.inputs = self.sendable_inputs(state);
         let pkt = self
             .reliable
             .build_unreliable(UnreliableMsg::LocalVehicleState(stamped));
         self.send_packet(&pkt)
+    }
+
+    /// The driver inputs to send with `state`. They are appended bytes, over which a server that
+    /// never told its build drops the whole message.
+    fn sendable_inputs(&self, state: &VehicleState) -> Option<VehicleInputs> {
+        state
+            .inputs
+            .filter(|_| self.server_compat().tolerates_unknown())
     }
 
     /// Sends a weapon fire event for server lag-compensation validation.
@@ -5260,6 +5269,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(1))],
+            inputs: None,
         };
 
         // Tick 20 arrives first.
@@ -5428,6 +5438,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let snap = |seq: u32, server_tick: u32, vehicles: Vec<VehicleState>| Packet {
             header: PacketHeader {
@@ -6069,6 +6080,11 @@ mod tests {
         let mut events = Vec::new();
         assert!(client.server_build_info().is_none());
         assert!(!client.server_compat().tolerates_unknown());
+        let driven = VehicleState {
+            inputs: Some(VehicleInputs::from_f32(0.5, 1.0, 0.0, 0.0)),
+            ..VehicleState::default()
+        };
+        assert_eq!(client.sendable_inputs(&driven), None);
         assert!(client.server_compat().is_compatible());
 
         let build_event = |sender_id: PlayerId, payload: Vec<u8>| ReliableMsg::NetEvent {
@@ -6103,6 +6119,7 @@ mod tests {
         assert_eq!(client.server_build_info(), Some(&BuildInfo::local()));
         assert!(client.server_compat().tolerates_unknown());
         assert!(client.server_compat().same_release);
+        assert_eq!(client.sendable_inputs(&driven), driven.inputs);
         assert!(
             !events
                 .iter()

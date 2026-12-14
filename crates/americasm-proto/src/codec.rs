@@ -8,8 +8,8 @@ use crate::state_bag::{
 use crate::sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
-    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleState,
-    VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
+    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleInputs,
+    VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
     EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN, MAX_MANIFEST_FILES_PER_PACKET,
@@ -125,6 +125,16 @@ const CV_HAS_STEER: u8 = 1 << 4;
 const CV_HAS_FLAGS: u8 = 1 << 5;
 const CV_HAS_SEATS: u8 = 1 << 6;
 const CV_POS_FALLBACK_F32: u8 = 1 << 7;
+
+// Optional extension of the two vehicle messages carrying driver inputs. Every bit of the
+// compact record mask is taken and a record cannot grow without breaking older decoders, so the
+// inputs follow the message's last known field, where wire schema revision 1 and later decoders
+// ignore bytes they do not know. Senders gate it on `tolerates_unknown`.
+//
+// - `LocalVehicleState`: `marker(1) inputs(4)`.
+// - compact `VehicleSnapshot`: `marker(1) count(1)` then `count` of `record_index(1) inputs(4)`.
+const EXT_VEHICLE_INPUTS: u8 = 0xC1;
+const VEHICLE_INPUTS_ENTRY_SIZE: usize = 1 + VehicleInputs::WIRE_SIZE;
 
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const Q11_MAX: f32 = 2047.0;
@@ -743,6 +753,33 @@ pub fn begin_compact_vehicle_snapshot(
     let count_offset = w.buf.len();
     w.u8(0);
     count_offset
+}
+
+/// Encoded size of the driver-inputs extension for `entries` vehicles (`0` when there are none).
+#[inline]
+pub const fn vehicle_inputs_ext_len(entries: usize) -> usize {
+    if entries == 0 {
+        0
+    } else {
+        2 + entries * VEHICLE_INPUTS_ENTRY_SIZE
+    }
+}
+
+/// Appends driver inputs after the last record of a compact vehicle snapshot, as
+/// `(record index, inputs)` pairs. Only for peers that ignore unknown trailing bytes
+/// ([`crate::compat::WIRE_SCHEMA_REV_TOLERANT`]). Writes nothing for no entries.
+pub fn append_vehicle_inputs_ext(entries: &[(u8, VehicleInputs)], out: &mut Vec<u8>) {
+    debug_assert!(entries.len() <= MAX_COMPACT_VEHICLES_PER_PACKET);
+    if entries.is_empty() {
+        return;
+    }
+    let mut w = Writer { buf: out };
+    w.u8(EXT_VEHICLE_INPUTS);
+    w.u8(entries.len() as u8);
+    for &(record, inputs) in entries {
+        w.u8(record);
+        w.bytes(&inputs.to_bytes());
+    }
 }
 
 /// Finalizes the record count byte for a compact state or vehicle snapshot packet.
@@ -1571,6 +1608,10 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
         UnreliableMsg::LocalVehicleState(veh) => {
             w.u8(TAG_LOCAL_VEHICLE_STATE);
             encode_vehicle_state(w, veh)?;
+            if let Some(inputs) = veh.inputs {
+                w.u8(EXT_VEHICLE_INPUTS);
+                w.bytes(&inputs.to_bytes());
+            }
         }
         UnreliableMsg::VehicleSnapshot {
             server_tick,
@@ -1654,7 +1695,14 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
             client_time_ms: r.u32()?,
             server_time_ms: r.u32()?,
         }),
-        TAG_LOCAL_VEHICLE_STATE => Ok(UnreliableMsg::LocalVehicleState(decode_vehicle_state(r)?)),
+        TAG_LOCAL_VEHICLE_STATE => {
+            let mut veh = decode_vehicle_state(r)?;
+            if next_is_vehicle_inputs(r) {
+                r.u8()?;
+                veh.inputs = Some(decode_vehicle_inputs(r)?);
+            }
+            Ok(UnreliableMsg::LocalVehicleState(veh))
+        }
         TAG_VEHICLE_SNAPSHOT => {
             let server_tick = r.u32()?;
             let count = r.u8()? as usize;
@@ -1726,6 +1774,17 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
             let mut vehicles = Vec::with_capacity(count.min(r.remaining() / 19));
             for _ in 0..count {
                 vehicles.push(decode_compact_vehicle_state(r)?);
+            }
+            if next_is_vehicle_inputs(r) {
+                r.u8()?;
+                let entries = r.u8()?;
+                for _ in 0..entries {
+                    let record = r.u8()? as usize;
+                    let inputs = decode_vehicle_inputs(r)?;
+                    if let Some(veh) = vehicles.get_mut(record) {
+                        veh.inputs = Some(inputs);
+                    }
+                }
             }
             Ok(UnreliableMsg::VehicleSnapshot {
                 server_tick,
@@ -1903,6 +1962,17 @@ fn encode_vehicle_state(w: &mut Writer<'_>, v: &VehicleState) -> Result<(), Code
     Ok(())
 }
 
+/// True when the next bytes are the driver-inputs extension. Any other trailing bytes are a newer
+/// build's and stay unread.
+fn next_is_vehicle_inputs(r: &Reader<'_>) -> bool {
+    r.peek_u8().is_ok_and(|marker| marker == EXT_VEHICLE_INPUTS)
+}
+
+fn decode_vehicle_inputs(r: &mut Reader<'_>) -> Result<VehicleInputs, CodecError> {
+    let b = r.take(VehicleInputs::WIRE_SIZE)?;
+    Ok(VehicleInputs::from_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, CodecError> {
     let net_id = NetEntityId(r.u32()?);
     let owner = PlayerId(r.u16()?);
@@ -1935,6 +2005,7 @@ fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, CodecError> 
         steer_angle,
         flags,
         seat_occupants,
+        inputs: None,
     })
 }
 
@@ -2159,6 +2230,7 @@ fn decode_compact_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, Code
         steer_angle,
         flags,
         seat_occupants,
+        inputs: None,
     })
 }
 

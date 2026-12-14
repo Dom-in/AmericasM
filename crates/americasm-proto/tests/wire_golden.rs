@@ -68,6 +68,7 @@ fn vehicle_state() -> VehicleState {
         steer_angle: 0.25,
         flags: 0x21,
         seat_occupants: vec![(0, PlayerId(7)), (1, PlayerId(8))],
+        inputs: None,
     }
 }
 

@@ -2135,6 +2135,24 @@ pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D 
 resolve = "direct"
 offset = 0
 
+# A vehicle's control store (the component of veh_comp_siren_get) holds the driver inputs by key,
+# name hash << 32: steering 0x74D5E091, throttle 0xEA0151DC, brake 0x0E83633C, handbrake 0x281E61A5.
+# fn(store, out: *mut {f32 value, u32 kind}, key: u64): the keyed read, from the game's steering getter.
+[[signatures]]
+name = "veh_control_read"
+pattern = "56 57 53 48 83 EC 30 48 89 CF 8B 49 1C 48 BE 00 00 00 00 91 E0 D5 74 48 8B 57 20 49 89 F0 E8 ?? ?? ?? ?? 84 C0 74 26 48 8D 5C 24 28 48 89 F9 49 89 F0 48 89 DA E8 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 54
+instr_end_offset = 58
+
+# fn(store, key: u64, value: *const {f32 value, u32 kind}, flags: u32, owner: u32): requests a value
+# for the vehicle's next update. Flags 0 is a plain set (the game's drivers and handbrake call).
+[[signatures]]
+name = "veh_control_write"
+pattern = "48 83 EC 38 8B 44 24 60 4D 8B 10 4C 8D 44 24 30 44 89 4C 24 20 41 89 C1 4D 89 10 E8 ?? ?? ?? ?? 90 48 83 C4 38 C3"
+resolve = "direct"
+offset = 0
+
 [[signatures]]
 name = "veh_set_light_flags_by_handle"
 pattern = "56 48 83 EC 30 48 8B 01 48 8B 49 08 48 89 44 24 20 48 89 4C 24 28 48 85 C0 74 69 48 8D 4C 24 20 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 58 8B 88 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0"

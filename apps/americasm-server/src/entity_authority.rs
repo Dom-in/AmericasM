@@ -702,6 +702,7 @@ impl EntityAuthority {
             steer_angle: 0.0,
             flags,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
@@ -750,6 +751,7 @@ impl EntityAuthority {
             steer_angle: 0.0,
             flags,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
@@ -1256,6 +1258,7 @@ impl EntityAuthority {
         v.vel = vel;
         v.ang_vel = ang_vel;
         v.steer_angle = steer_angle;
+        v.inputs = None;
         self.last_active_tick.insert(net_id, self.current_tick);
         self.server_driven.insert(net_id, self.current_tick);
         true
@@ -3270,6 +3273,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
 
         let (v_default, _) = auth
