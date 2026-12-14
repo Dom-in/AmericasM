@@ -13726,6 +13726,28 @@ impl Server {
 
     /// Returns the wall time for the scheduled script phase, including
     /// the host snapshot and flushing edits. Receive handlers are timed separately.
+    /// Runs the world clock one server tick and, when its minute ticks over, sends it to players.
+    /// The instance environment's global clock follows it: join and bucket-change frames are
+    /// built from that copy, and capable clients take their clock from those frames.
+    fn advance_world_clock(&mut self, now: Instant) {
+        if !self
+            .world_state
+            .advance_clock(self.tick_interval.as_secs_f32())
+        {
+            return;
+        }
+        let env = self.world_state.env();
+        let (hour, minute, second) = (env.hour, env.minute, env.second);
+        let _ = self.instance_env.set_global_time(hour, minute, second);
+        if !self.clients.is_empty() {
+            self.broadcast_reliable(
+                ReliableMsg::WorldEnvState(self.world_state.env().clone()),
+                None,
+                now,
+            );
+        }
+    }
+
     fn step_world_sync(&mut self, now: Instant) -> Duration {
         let now_ms = self.elapsed_ms_u32(now);
         self.scratch_player_positions.clear();
@@ -13794,17 +13816,7 @@ impl Server {
         // V3 OneSync Infinity spatial hash grid + 4-tier LOD + ScopeDelta dispatch.
         self.step_onesync_spatial_scope(now);
 
-        if self
-            .world_state
-            .advance_clock(self.tick_interval.as_secs_f32())
-            && !self.clients.is_empty()
-        {
-            self.broadcast_reliable(
-                ReliableMsg::WorldEnvState(self.world_state.env().clone()),
-                None,
-                now,
-            );
-        }
+        self.advance_world_clock(now);
 
         if self.resource_mgr.catalog().running().is_empty() {
             return Duration::ZERO;
@@ -22859,5 +22871,39 @@ end)
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Join and bucket-change frames carry the clock as it is now, not as it was at start-up:
+    /// the instance environment's global clock follows the world clock as it runs.
+    #[test]
+    fn the_instance_clock_follows_the_running_world_clock() {
+        let cfg = ServerConfig::parse_toml("[server]\nbind = \"127.0.0.1:0\"\n");
+        let mut server = Server::bind(cfg).expect("bind server");
+        let start = server.world_state.env().clone();
+        assert!(!start.freeze_clock, "the default clock runs");
+        // Five game minutes: one every two seconds of server ticks.
+        let ticks = (10.0 / server.tick_interval.as_secs_f32()).ceil() as u32 + 1;
+        let now = Instant::now();
+        for _ in 0..ticks {
+            server.advance_world_clock(now);
+        }
+        let world = server.world_state.env().clone();
+        let minutes = |e: &WorldEnvState| u32::from(e.hour) * 60 + u32::from(e.minute);
+        assert_eq!(
+            (minutes(&world) + 24 * 60 - minutes(&start)) % (24 * 60),
+            5,
+            "the world clock ran five minutes"
+        );
+        let b0 = server.instance_env.resolve_env(0);
+        assert_eq!((b0.hour, b0.minute), (world.hour, world.minute));
+        let frame = server
+            .instance_env
+            .on_player_moved_bucket(PlayerId(3), 0, 0, 0)
+            .to_sync_frame();
+        assert_eq!(
+            (frame.env.hour, frame.env.minute),
+            (world.hour, world.minute),
+            "a joining player gets the clock as it is now"
+        );
     }
 }
