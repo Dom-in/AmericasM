@@ -46,8 +46,8 @@ pub use convars::{
     validate_convar_key, validate_convar_value,
 };
 pub use db::{
-    DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
-    resource_db_table_prefix, validate_resource_sql,
+    ColumnChange, DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS,
+    MAX_DB_SQL_LEN, TableSchema, resource_db_table_prefix, run_column_change, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{

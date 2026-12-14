@@ -4547,6 +4547,24 @@ impl LuaScriptRuntime {
                             r.db_calls_remaining -= 1;
                         }
                         let params = lua_table_to_mysql_params(params)?;
+                        // `ALTER TABLE ... MODIFY / CHANGE`: the bridge rebuilds the table in one
+                        // transaction (every statement validated there).
+                        if let Some(change) = mysql_compat::translate_mysql_column_change(&sql) {
+                            let change = change
+                                .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                            let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "database bridge is not available on this server".to_owned(),
+                                )
+                            })?;
+                            let io_started = std::time::Instant::now();
+                            let outcome = db.change_column(MYSQL_SHARED_RESOURCE, &change);
+                            crate::sandbox::credit_native_io(io_started);
+                            outcome
+                                .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                            wd.check_budget()?;
+                            return mysql_outcome_to_lua(lua, MySqlOutcome::Changed(0));
+                        }
                         let t = mysql_compat::translate_mysql(&sql, &params)
                             .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
                         validate_resource_sql(

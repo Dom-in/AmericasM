@@ -150,6 +150,55 @@ impl DbBridge for MemorySqliteBridge {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(out)
     }
+
+    fn change_column(
+        &self,
+        resource: &str,
+        change: &americasm_scripting::ColumnChange,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().expect("sqlite lock");
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        americasm_scripting::run_column_change(
+            resource,
+            change,
+            &mut |table| read_table_schema(&tx, table),
+            &mut |sql| tx.execute_batch(sql).map_err(|e| e.to_string()),
+        )?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+}
+
+/// `CREATE TABLE` and named `CREATE INDEX` statements of `table` (`None`: no such table).
+fn read_table_schema(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> Result<Option<americasm_scripting::TableSchema>, String> {
+    use rusqlite::OptionalExtension;
+    let create_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(create_sql) = create_sql else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL ORDER BY rowid",
+        )
+        .map_err(|e| e.to_string())?;
+    let index_sqls = stmt
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Some(americasm_scripting::TableSchema {
+        create_sql,
+        index_sqls,
+    }))
 }
 fn db_to_sql_value(v: &DbValue) -> rusqlite::types::Value {
     match v {

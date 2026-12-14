@@ -72,6 +72,331 @@ pub trait DbBridge: Send + Sync {
         let _ = (resource, steps);
         Err("this database bridge does not support transactions".to_owned())
     }
+
+    /// Changes one column's definition (and name) by rebuilding its table inside one
+    /// transaction, with [`run_column_change`] doing the work: everything applies, or nothing
+    /// does. The default refuses.
+    fn change_column(&self, resource: &str, change: &ColumnChange) -> Result<(), String> {
+        let _ = (resource, change);
+        Err("this database bridge cannot change column definitions".to_owned())
+    }
+}
+
+/// A new definition for one column (`ALTER TABLE ... MODIFY` / `CHANGE COLUMN` in MySQL).
+/// SQLite cannot change a column's type, `NOT NULL` or default in place, so the table is
+/// rebuilt: see [`run_column_change`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnChange {
+    /// Table name, in the resource's namespace.
+    pub table: String,
+    /// The column as it is named now.
+    pub column: String,
+    /// The name it gets (the same as `column` when only the definition changes).
+    pub new_name: String,
+    /// SQLite type of the new definition (`VARCHAR ( 255 )`); empty for none.
+    pub column_type: String,
+    /// Column constraints after the type (`NOT NULL DEFAULT 0`); may be empty.
+    pub constraints: String,
+}
+
+/// What [`run_column_change`] reads about a table: its `CREATE TABLE` statement and the
+/// `CREATE INDEX` statements of its named indexes, as SQLite stores them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableSchema {
+    pub create_sql: String,
+    pub index_sqls: Vec<String>,
+}
+
+/// Suffix of the scratch table a column change copies the rows into.
+const REBUILD_SUFFIX: &str = "_amrebuild";
+
+/// Applies `change`. The caller runs this inside one transaction and rolls it back on `Err`
+/// (with foreign key enforcement off around it, as SQLite documents for table rebuilds: the table
+/// is dropped and made again, so the caller checks the references before the commit).
+/// `read_schema` returns the table's schema (`None` when there is no such table); `exec` runs one
+/// statement. Every statement is checked with [`validate_resource_sql`] before it runs.
+///
+/// Steps: a rename (`RENAME COLUMN`, which also updates indexes and constraints) when the name
+/// changes, then the rebuild SQLite documents for column changes: a new table with the new
+/// definition, the rows copied over, the old table dropped, the new one renamed into its place
+/// and the named indexes made again. As in MySQL, the column keeps its keys: an inline
+/// `PRIMARY KEY` or `UNIQUE` stays unless the new definition says so itself, and an
+/// `INTEGER PRIMARY KEY` (SQLite's own row numbering) stays `INTEGER` while the new type is a
+/// whole-number type.
+pub fn run_column_change(
+    resource: &str,
+    change: &ColumnChange,
+    read_schema: &mut dyn FnMut(&str) -> Result<Option<TableSchema>, String>,
+    exec: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let prefix = resource_db_table_prefix(resource);
+    for name in [&change.table, &change.column, &change.new_name] {
+        if !is_simple_identifier(name) {
+            return Err(format!(
+                "`{name}` must use only letters, digits and _ to change a column"
+            ));
+        }
+    }
+    let table = change.table.to_ascii_lowercase();
+    if !is_table_in_resource_namespace(&table, &prefix) {
+        return Err(format!(
+            "table '{}' is outside resource namespace '{prefix}*'",
+            change.table
+        ));
+    }
+    let mut run = |sql: String| -> Result<(), String> {
+        validate_resource_sql(resource, &sql, 0, false)?;
+        exec(&sql)
+    };
+    let schema =
+        read_schema(&table)?.ok_or_else(|| format!("table '{}' does not exist", change.table))?;
+    let mut column = change.column.clone();
+    if !change.new_name.eq_ignore_ascii_case(&change.column) {
+        let (entries, _) = split_create_table(&schema.create_sql)?;
+        if entries
+            .iter()
+            .any(|e| column_entry_name(e).is_some_and(|n| n.eq_ignore_ascii_case(&change.new_name)))
+        {
+            return Err(format!(
+                "table '{}' already has a column '{}'",
+                change.table, change.new_name
+            ));
+        }
+        run(format!(
+            "ALTER TABLE {table} RENAME COLUMN {} TO {}",
+            change.column, change.new_name
+        ))?;
+        column = change.new_name.clone();
+    }
+    let schema = if column == change.column {
+        schema
+    } else {
+        read_schema(&table)?.ok_or_else(|| format!("table '{}' does not exist", change.table))?
+    };
+    for sql in plan_column_rebuild(&table, &schema, &column, change)? {
+        run(sql)?;
+    }
+    Ok(())
+}
+
+/// The statements that rebuild `table` with `change` applied to `column` (see
+/// [`run_column_change`]).
+fn plan_column_rebuild(
+    table: &str,
+    schema: &TableSchema,
+    column: &str,
+    change: &ColumnChange,
+) -> Result<Vec<String>, String> {
+    let (entries, suffix) = split_create_table(&schema.create_sql)?;
+    let table_pk_on_column = entries.iter().any(|e| {
+        let w = sql_words(e);
+        let at = if w
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("CONSTRAINT"))
+        {
+            2
+        } else {
+            0
+        };
+        w.get(at).is_some_and(|t| t.eq_ignore_ascii_case("PRIMARY"))
+            && w.get(at + 1).is_some_and(|t| t.eq_ignore_ascii_case("KEY"))
+            && w.get(at + 2).is_some_and(|t| t == "(")
+            && w.get(at + 3)
+                .is_some_and(|t| t.eq_ignore_ascii_case(column))
+            && w.get(at + 4).is_some_and(|t| t == ")")
+    });
+    let mut columns = Vec::new();
+    let mut rebuilt = Vec::with_capacity(entries.len());
+    let mut found = false;
+    for entry in &entries {
+        let Some(name) = column_entry_name(entry) else {
+            rebuilt.push(entry.clone());
+            continue;
+        };
+        if !is_simple_identifier(&name) {
+            return Err(format!(
+                "column `{name}` must use only letters, digits and _ to rebuild the table"
+            ));
+        }
+        if name.eq_ignore_ascii_case(column) {
+            found = true;
+            rebuilt.push(new_column_entry(entry, change, table_pk_on_column));
+        } else {
+            rebuilt.push(entry.clone());
+        }
+        columns.push(name);
+    }
+    if !found {
+        return Err(format!(
+            "table '{}' has no column '{}'",
+            change.table, change.column
+        ));
+    }
+    let scratch = format!("{table}{REBUILD_SUFFIX}");
+    let list = columns.join(", ");
+    let mut steps = vec![
+        format!("CREATE TABLE {scratch} ({}){suffix}", rebuilt.join(", ")),
+        format!("INSERT INTO {scratch} ({list}) SELECT {list} FROM {table}"),
+        format!("DROP TABLE {table}"),
+        format!("ALTER TABLE {scratch} RENAME TO {table}"),
+    ];
+    steps.extend(schema.index_sqls.iter().cloned());
+    Ok(steps)
+}
+
+/// The new definition of the changed column, keeping its keys as MySQL does.
+fn new_column_entry(old_entry: &str, change: &ColumnChange, table_pk_on_column: bool) -> String {
+    let old = sql_words(old_entry);
+    let has = |words: &[String], kw: &str| words.iter().any(|w| w.eq_ignore_ascii_case(kw));
+    let mut constraints = sql_words(&change.constraints);
+    let mut column_type = change.column_type.clone();
+    let old_inline_pk = has(&old, "PRIMARY");
+    if table_pk_on_column {
+        // The table's own `PRIMARY KEY (col)` stays; a second one would be refused.
+        if let Some(p) = constraints
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("PRIMARY"))
+            && constraints
+                .get(p + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("KEY"))
+        {
+            constraints.drain(p..p + 2);
+        }
+    }
+    let new_pk = has(&constraints, "PRIMARY");
+    let integer_type = column_type.to_ascii_uppercase().contains("INT");
+    let old_rowid = old
+        .get(1)
+        .is_some_and(|t| t.eq_ignore_ascii_case("INTEGER"))
+        && (old_inline_pk || table_pk_on_column);
+    if old_rowid && integer_type {
+        column_type = "INTEGER".to_owned();
+    }
+    let mut extra = Vec::new();
+    if old_inline_pk && !new_pk {
+        extra.push("PRIMARY KEY".to_owned());
+        if has(&old, "AUTOINCREMENT") && column_type.eq_ignore_ascii_case("INTEGER") {
+            extra.push("AUTOINCREMENT".to_owned());
+        }
+    }
+    if has(&old, "UNIQUE") && !has(&constraints, "UNIQUE") {
+        extra.push("UNIQUE".to_owned());
+    }
+    let mut parts = vec![change.new_name.clone()];
+    if !column_type.trim().is_empty() {
+        parts.push(column_type.trim().to_owned());
+    }
+    parts.extend(constraints);
+    parts.extend(extra);
+    parts.join(" ")
+}
+
+fn is_simple_identifier(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The column name of a `CREATE TABLE` entry, or `None` for a table constraint.
+fn column_entry_name(entry: &str) -> Option<String> {
+    let first = sql_words(entry).into_iter().next()?;
+    let constraint = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
+        .iter()
+        .any(|k| first.eq_ignore_ascii_case(k));
+    (!constraint).then_some(first)
+}
+
+/// Words, quoted strings and single punctuation marks of `sql`, in order.
+fn sql_words(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '\'' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+        } else if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+            {
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+        } else {
+            out.push(c.to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The entries between the outer parentheses of a `CREATE TABLE` statement, and what follows
+/// the closing one (`WITHOUT ROWID`, `STRICT`).
+fn split_create_table(sql: &str) -> Result<(Vec<String>, String), String> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = None;
+    let mut entries = Vec::new();
+    let mut piece = String::new();
+    for (idx, c) in sql.char_indices() {
+        if in_str {
+            in_str = c != '\'';
+            piece.push(c);
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_str = true;
+                piece.push(c);
+            }
+            '(' => {
+                depth += 1;
+                if depth == 1 && start.is_none() {
+                    start = Some(idx);
+                } else {
+                    piece.push(c);
+                }
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && start.is_some() {
+                    entries.push(piece.trim().to_owned());
+                    let suffix = sql[idx + 1..].trim().trim_end_matches(';').trim_end();
+                    if entries.iter().any(String::is_empty) {
+                        return Err("could not read the table's columns".to_owned());
+                    }
+                    let suffix = if suffix.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {suffix}")
+                    };
+                    return Ok((entries, suffix));
+                }
+                piece.push(c);
+            }
+            ',' if depth == 1 => entries.push(std::mem::take(&mut piece).trim().to_owned()),
+            _ if depth >= 1 => piece.push(c),
+            _ => {}
+        }
+    }
+    Err("could not read the table's columns".to_owned())
 }
 
 /// Computes the canonical SQL table prefix `res_<sanitized_name>__` for `resource`.
