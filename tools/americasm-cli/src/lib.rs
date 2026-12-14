@@ -28,7 +28,7 @@ pub use dev::{
     wait_for_directory_change,
 };
 pub use doctor::{Finding, Severity, has_errors, run_doctor};
-pub use harness::{TestRunReport, run_resource_tests};
+pub use harness::{TestRunReport, TickProfile, run_resource_tests, run_resource_tests_profiled};
 pub use i18n::{
     I18nCheckSummary, format_extraction_json, resolve_i18n_resource_name, run_i18n_check,
     run_i18n_extract, run_i18n_template,

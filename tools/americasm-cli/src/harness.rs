@@ -45,6 +45,24 @@ pub struct TestRunReport {
     pub client_leaked_handles: usize,
     pub quarantined_resources: Vec<String>,
     pub conflict_report: ConflictReport,
+    /// Tick cost per loaded resource and side after the idle ticks of
+    /// [`run_resource_tests_profiled`] (empty without them).
+    pub profile: Vec<TickProfile>,
+}
+
+/// One resource's Lua tick cost on one side, from the runtime's own metrics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TickProfile {
+    pub resource: String,
+    /// `server` or `client`.
+    pub side: &'static str,
+    /// Moving average of the tick time, microseconds.
+    pub ema_us: f64,
+    pub p99_us: u64,
+    pub last_us: u64,
+    /// Ticks over the warning budget so far (the test ticks included).
+    pub warnings: u64,
+    pub memory_bytes: usize,
 }
 
 /// In-memory SQLite [`DbBridge`] enforcing strict `validate_resource_sql` isolation.
@@ -529,6 +547,16 @@ pub fn run_resource_tests(
     target_dir: &Path,
     extra_resources_dir: Option<&Path>,
 ) -> Result<TestRunReport, String> {
+    run_resource_tests_profiled(target_dir, extra_resources_dir, 0)
+}
+
+/// [`run_resource_tests`], then `idle_ticks` more ticks with nothing happening, and the tick
+/// cost of every loaded resource on both sides in [`TestRunReport::profile`].
+pub fn run_resource_tests_profiled(
+    target_dir: &Path,
+    extra_resources_dir: Option<&Path>,
+    idle_ticks: u32,
+) -> Result<TestRunReport, String> {
     if !target_dir.join("resource.toml").is_file() {
         return Err(format!(
             "resource.toml not found in {}",
@@ -695,6 +723,31 @@ pub fn run_resource_tests(
         }
     }
 
+    let mut profile = Vec::new();
+    if idle_ticks > 0 {
+        let mut st = state.lock().expect("state lock");
+        st.advance_ticks(idle_ticks, 50)?;
+        for name in &st.loaded_order {
+            for (side, metrics) in [
+                ("server", st.server_rt.metrics(name)),
+                ("client", st.client_rt.metrics(name)),
+            ] {
+                if let Some(m) = metrics {
+                    profile.push(TickProfile {
+                        resource: name.clone(),
+                        side,
+                        ema_us: m.tick_ema_us,
+                        p99_us: m.tick_p99_us,
+                        last_us: m.last_tick_us,
+                        warnings: m.warnings,
+                        memory_bytes: m.memory_bytes,
+                    });
+                }
+            }
+        }
+        profile.sort_by(|a, b| b.ema_us.total_cmp(&a.ema_us));
+    }
+
     // Deterministic teardown: unload in reverse dependency order and assert zero handle leaks!
     let mut st = state.lock().expect("state lock");
     let mut quarantined = Vec::new();
@@ -748,6 +801,7 @@ pub fn run_resource_tests(
         client_leaked_handles: client_leaks,
         quarantined_resources: quarantined,
         conflict_report,
+        profile,
     })
 }
 

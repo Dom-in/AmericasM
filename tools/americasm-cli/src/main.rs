@@ -12,7 +12,7 @@ use americasm_cli::{
     DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, StressConfig,
     TemplateKind, WorkbenchConfig, check_assets, evaluate_conflicts_exit_code,
     format_extraction_json, generate_docs, import_fivem, run_conflicts_check, run_dev_watch,
-    run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests, run_stress_test,
+    run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests_profiled, run_stress_test,
     run_workbench, scaffold_resource, validate_path, verify_signatures,
 };
 use americasm_nui::workbench::{DEFAULT_TIMEOUT_MS, LatencyConfig, ViewportConfig, ViewportPreset};
@@ -104,6 +104,10 @@ enum Commands {
         /// Optional resources directory containing dependencies (e.g. americasm-lib).
         #[arg(long)]
         resources_dir: Option<PathBuf>,
+        /// After the tests, run this many idle ticks and print each loaded resource's Lua tick
+        /// cost per side (average, p99, warnings, memory).
+        #[arg(long)]
+        profile: Option<u32>,
     },
     /// Generate AMERICASM_LUA_API.md and americasm_natives.lua (+ legacy CTA aliases) from bindings & [exports].
     Docgen {
@@ -424,8 +428,24 @@ fn main() -> ExitCode {
         Commands::Test {
             path,
             resources_dir,
-        } => match run_resource_tests(&path, resources_dir.as_deref()) {
+            profile,
+        } => match run_resource_tests_profiled(
+            &path,
+            resources_dir.as_deref(),
+            profile.unwrap_or(0),
+        ) {
             Ok(report) => {
+                for p in &report.profile {
+                    println!(
+                        "PROFILE {:<6} {:<34} avg={:>8.1}us p99={:>6}us warnings={} mem={}KiB",
+                        p.side,
+                        p.resource,
+                        p.ema_us,
+                        p.p99_us,
+                        p.warnings,
+                        p.memory_bytes / 1024
+                    );
+                }
                 println!(
                     "PASS: '{}' ({} test file(s), {} ticks, loaded=[{}], leaks=0/0)",
                     report.target_resource,
