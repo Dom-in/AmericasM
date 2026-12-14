@@ -274,6 +274,20 @@ RegisterCommand("-weaponwheel", function()
 end)
 RegisterKeyMapping("+weaponwheel", "Weapon wheel", "keyboard", WeaponWheelConfig.key)
 
+local function acceptPick(id, seq)
+    if not wheelOpen then
+        recordTrace("stale_pick", tonumber(seq) or 0, "wheel_closed")
+        return false
+    end
+    if seq ~= nil and tonumber(seq) ~= openSeq then
+        recordTrace("stale_pick", tonumber(seq) or 0, "seq_mismatch")
+        return false
+    end
+    local ok = selectById(id)
+    closeWheel("pick")
+    return ok
+end
+
 if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("ready", function(_data, cb)
         uiReady = true
@@ -326,16 +340,43 @@ if type(RegisterNUICallback) == "function" then
     end)
     RegisterNUICallback("pick", function(data, cb)
         local id = type(data) == "table" and data.id or nil
-        local ok = selectById(id)
-        closeWheel("pick")
+        local seq = type(data) == "table" and data.seq or nil
+        local ok = acceptPick(id, seq)
         if type(cb) == "function" then
             cb({ ok = ok })
         end
     end)
-    RegisterNUICallback("close", function(_data, cb)
+    RegisterNUICallback("close", function(data, cb)
+        local seq = type(data) == "table" and tonumber(data.seq) or nil
+        if seq ~= nil and seq ~= openSeq then
+            if type(cb) == "function" then
+                cb({ ok = false, reason = "stale_seq" })
+            end
+            return
+        end
         closeWheel("ui_close")
         if type(cb) == "function" then
             cb({ ok = true })
+        end
+    end)
+end
+
+if type(RegisterNetEvent) == "function" then
+    RegisterNetEvent("cta:death:downed", function()
+        if wheelOpen or pendingOpen ~= nil or focusOwned then
+            closeWheel("player_downed")
+        end
+    end)
+end
+
+if type(AddStateBagChangeHandler) == "function" then
+    AddStateBagChangeHandler("player:downed", nil, function(bag, _key, val)
+        if val ~= true then
+            return
+        end
+        local me = type(GetLocalPlayerServerId) == "function" and GetLocalPlayerServerId() or nil
+        if me and bag == "player:" .. tostring(me) and (wheelOpen or pendingOpen ~= nil or focusOwned) then
+            closeWheel("player_downed")
         end
     end)
 end
@@ -386,4 +427,8 @@ end)
 
 exports("GetTrace", function()
     return trace
+end)
+
+exports("AcceptPickForSeq", function(id, seq)
+    return acceptPick(id, seq)
 end)

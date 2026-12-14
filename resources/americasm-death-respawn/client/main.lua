@@ -4,7 +4,21 @@ local localDowned = false
 local localRespawnPending = false
 local localRecoveryGen = 0
 local lastHospital = nil
+local hospitalBlips = {}
 local distressBlips = {} -- [patientId] = blipHandle
+
+local function nowMs()
+    if type(GetGameTimer) == "function" then
+        local ok, t = pcall(GetGameTimer)
+        if ok and type(t) == "number" then
+            return t
+        end
+    end
+    if type(os) == "table" and type(os.time) == "function" then
+        return os.time() * 1000
+    end
+    return 0
+end
 
 local function acceptGeneration(info)
     if type(info) ~= "table" or info.generation == nil then
@@ -38,7 +52,7 @@ local function registerHospitalBlips()
     end
     for i = 1, #DeathRespawnConfig.hospitals do
         local h = DeathRespawnConfig.hospitals[i]
-        lib.blips.add({ x = h.x, y = h.y, z = h.z, label = h.label })
+        hospitalBlips[#hospitalBlips + 1] = lib.blips.add({ x = h.x, y = h.y, z = h.z, label = h.label })
     end
 end
 
@@ -63,8 +77,9 @@ RegisterCommand("emsrevive", function(_src, args)
     end
 end, false)
 
-local respawnAt = nil -- os.time() at which /respawn unlocks while downed
+local respawnAtMs = nil -- monotonic ms at which /respawn unlocks while downed
 local shownSecsLeft = nil
+local countdownWatcherRunning = false
 
 local function showDownedText(text)
     if type(lib) == "table" and type(lib.showTextUI) == "function" then
@@ -74,12 +89,23 @@ local function showDownedText(text)
     end
 end
 
+local function computeRespawnSecondsLeft()
+    if not localDowned or respawnAtMs == nil then
+        return 0
+    end
+    local remMs = respawnAtMs - nowMs()
+    if remMs <= 0 then
+        return 0
+    end
+    return math.ceil(remMs / 1000)
+end
+
 -- Redraws the downed prompt only when the whole-second countdown changes.
 local function refreshDownedCountdown()
-    if not localDowned or respawnAt == nil then
+    if not localDowned or respawnAtMs == nil then
         return
     end
-    local left = math.max(0, respawnAt - os.time())
+    local left = computeRespawnSecondsLeft()
     if left == shownSecsLeft then
         return
     end
@@ -95,9 +121,23 @@ local function refreshDownedCountdown()
     end
 end
 
+local function startCountdownWatcher()
+    if countdownWatcherRunning or type(CreateThread) ~= "function" or type(Wait) ~= "function" then
+        return
+    end
+    countdownWatcherRunning = true
+    CreateThread(function()
+        while localDowned and respawnAtMs ~= nil do
+            Wait(250)
+            refreshDownedCountdown()
+        end
+        countdownWatcherRunning = false
+    end)
+end
+
 local function clearDownedCountdown()
     localDowned = false
-    respawnAt = nil
+    respawnAtMs = nil
     shownSecsLeft = nil
 end
 
@@ -126,13 +166,23 @@ RegisterNetEvent("cta:death:downed", function(info)
     localRespawnPending = true
     localDowned = true
     local secs = (type(info) == "table" and tonumber(info.respawnTimerSecs)) or DeathRespawnConfig.respawnTimerSecs
-    respawnAt = os.time() + math.max(0, math.floor(tonumber(secs) or 0))
+    respawnAtMs = nowMs() + math.max(0, math.floor(tonumber(secs) or 0)) * 1000
     shownSecsLeft = nil
     refreshDownedCountdown()
+    startCountdownWatcher()
 end)
 
-OnTick(function(_dtMs)
-    refreshDownedCountdown()
+RegisterNetEvent("cta:death:timerSync", function(info)
+    if type(info) ~= "table" or not acceptGeneration(info) or not localDowned then
+        return
+    end
+    local left = tonumber(info.respawnSecsLeft)
+    if left ~= nil then
+        respawnAtMs = nowMs() + math.max(0, math.floor(left)) * 1000
+        shownSecsLeft = nil
+        refreshDownedCountdown()
+        startCountdownWatcher()
+    end
 end)
 
 local function clearDistress(pid)
@@ -205,6 +255,32 @@ end)
 
 exports("GetLastHospital", function()
     return lastHospital
+end)
+
+exports("GetRespawnSecondsLeft", function()
+    return computeRespawnSecondsLeft()
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-death-respawn" then
+        clearDownedCountdown()
+        localRespawnPending = false
+        for i = 1, #hospitalBlips do
+            if hospitalBlips[i] and type(hospitalBlips[i].remove) == "function" then
+                pcall(function() hospitalBlips[i]:remove() end)
+            end
+        end
+        hospitalBlips = {}
+        for pid, blip in pairs(distressBlips) do
+            if blip and type(blip.remove) == "function" then
+                pcall(function() blip:remove() end)
+            end
+            distressBlips[pid] = nil
+        end
+        if type(lib) == "table" and type(lib.hideTextUI) == "function" then
+            pcall(lib.hideTextUI)
+        end
+    end
 end)
 
 AddEventHandler("onResourceStart", function(resName)

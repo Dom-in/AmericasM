@@ -69,3 +69,133 @@ fn reports_symlinks() {
     std::os::unix::fs::symlink("/etc", r.join("a/link")).unwrap();
     assert!(run_doctor(&r).iter().any(|f| f.message.contains("symlink")));
 }
+
+#[test]
+fn cli_doctor_reports_one_line_per_check_for_port_resources_db_and_firewall() {
+    use std::net::UdpSocket;
+    use std::process::Command;
+
+    let dir = tmp("cli_doctor_ok");
+    let res_dir = dir.join("resources");
+    fs::create_dir_all(&res_dir).unwrap();
+    res(&res_dir, "demo", "demo", &[]);
+    let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let free_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    fs::write(
+        dir.join("server.toml"),
+        format!(
+            "[server]\nname = \"Doctor Test\"\nbind = \"127.0.0.1:{free_port}\"\n[resources]\nresources_dir = \"resources\"\nenabled_resources = [\"demo\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .args(["doctor", &dir.display().to_string()])
+        .env_remove("AMERICASM_DATABASE_URL")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "doctor should succeed on healthy server dir:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for needle in ["udp-port", "resources-dir", "resources", "database", "firewall"] {
+        assert!(
+            stdout.contains(needle),
+            "doctor output missing '{needle}' check:\n{stdout}"
+        );
+    }
+
+    // Now occupy the UDP port and list a missing resource + unreachable DB -> FAIL lines + non-zero exit.
+    let busy = UdpSocket::bind(format!("127.0.0.1:{free_port}")).unwrap();
+    fs::write(
+        dir.join("server.toml"),
+        format!(
+            "[server]\nname = \"Doctor Fail\"\nbind = \"127.0.0.1:{free_port}\"\ndatabase_url = \"postgres://u:pw@127.0.0.1:1/db\"\n[resources]\nresources_dir = \"resources\"\nenabled_resources = [\"missing-res\"]\n"
+        ),
+    )
+    .unwrap();
+    let fail_out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .args(["doctor", &dir.display().to_string()])
+        .env_remove("AMERICASM_DATABASE_URL")
+        .output()
+        .unwrap();
+    drop(busy);
+
+    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+    assert!(
+        !fail_out.status.success(),
+        "doctor must exit non-zero when checks FAIL:\n{fail_stdout}"
+    );
+    assert!(
+        fail_stdout.contains("FAIL")
+            && fail_stdout.contains(&free_port.to_string())
+            && fail_stdout.contains("missing-res")
+            && fail_stdout.contains("database")
+            && !fail_stdout.contains("pw@"),
+        "doctor failure output must report busy port, missing resource, and redacted DB failure:\n{fail_stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_init_supports_freeroam_and_roleplay_templates() {
+    use std::process::Command;
+
+    let freeroam_dir = tmp("init_freeroam");
+    let out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .args([
+            "init",
+            "--template",
+            "freeroam",
+            &freeroam_dir.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init --template freeroam failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let freeroam_toml = fs::read_to_string(freeroam_dir.join("server.toml")).unwrap();
+    assert!(
+        freeroam_toml.contains("AmericasM 3.0 Official Server")
+            && freeroam_toml.contains("preset = \"freeroam\"")
+            && freeroam_toml.contains("americasm-map-markers"),
+        "freeroam template missing expected defaults:\n{freeroam_toml}"
+    );
+
+    let rp_dir = tmp("init_roleplay");
+    let rp_out = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .args([
+            "init",
+            "--template",
+            "roleplay",
+            &rp_dir.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rp_out.status.success(),
+        "init --template roleplay failed:\n{}\n{}",
+        String::from_utf8_lossy(&rp_out.stdout),
+        String::from_utf8_lossy(&rp_out.stderr)
+    );
+
+    // Must copy templates/asx-rp-starter/ byte-for-byte without editing it.
+    let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../templates/asx-rp-starter");
+    for file in ["server.toml", "README.md"] {
+        assert_eq!(
+            fs::read(rp_dir.join(file)).unwrap(),
+            fs::read(starter.join(file)).unwrap(),
+            "roleplay init must copy templates/asx-rp-starter/{file} as-is"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&freeroam_dir);
+    let _ = fs::remove_dir_all(&rp_dir);
+}

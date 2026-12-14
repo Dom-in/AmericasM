@@ -41,6 +41,243 @@ pub struct ScaffoldReport {
     pub created_files: Vec<PathBuf>,
 }
 
+/// Server starter template kind supported by `americasm-cli init --template <freeroam|roleplay>`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ServerTemplateKind {
+    Freeroam,
+    Roleplay,
+}
+
+impl ServerTemplateKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Freeroam => "freeroam",
+            Self::Roleplay => "roleplay",
+        }
+    }
+}
+
+/// Summary of a newly initialized server directory from `americasm-cli init`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InitServerReport {
+    pub template: ServerTemplateKind,
+    pub target_dir: PathBuf,
+    pub created_files: Vec<PathBuf>,
+}
+
+const EMBEDDED_ASX_RP_STARTER_TOML: &str =
+    include_str!("../../../templates/asx-rp-starter/server.toml");
+const EMBEDDED_ASX_RP_STARTER_README: &str =
+    include_str!("../../../templates/asx-rp-starter/README.md");
+
+const FREEROAM_SERVER_TOML: &str = r#"# ==============================================================================
+# AmericasM Dedicated Server Configuration (server.toml) -- Freeroam Template
+# ==============================================================================
+# Edit this file to customize your server name, visibility, world rules, and
+# enabled resources. Restart americasm-server after editing to apply changes.
+
+[server]
+# Display name shown in the server browser and welcome banner.
+name = "AmericasM 3.0 Official Server"
+
+# UDP socket address to bind on (0.0.0.0:30120 listens on all interfaces).
+bind = "0.0.0.0:30120"
+
+# TCP Resource Asset HTTP bind address (serves client Lua/NUI manifests; set "" or "off" to disable).
+asset_http_bind = "0.0.0.0:30122"
+
+# Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
+profile = "high"
+
+# Maximum concurrent players allowed (1..=1024).
+max_players = 64
+
+# Authoritative snapshot broadcast tick rate in Hz (5..=120; 25-30 recommended).
+tick_rate_hz = 25
+
+# Discovery tags shown in the server browser.
+tags = ["freeroam", "cross-play"]
+
+[visibility]
+# "private" (Direct Connect / LAN), "public", or "public-whitelisted".
+visibility = "private"
+whitelist_enabled = false
+whitelist_ids = []
+
+[world]
+preset = "freeroam"
+enable_police = true
+enable_wanted_police = true
+police_chatter = false
+enable_npc_encounters = true
+traffic_density = 1.0
+ped_density = 1.0
+onesync_population_mode = "vehicles"
+enable_pvp = true
+purge_story_hud = true
+weather = "CLEAR"
+time_hour = 12
+time_minute = 0
+freeze_clock = false
+enable_economy = false
+disable_sp_economy = true
+enable_voice = true
+
+[resources]
+resources_dir = "resources"
+enabled_resources = [
+    "americasm-lib",
+    "americasm-permissions",
+    "americasm-core-ui",
+    "americasm-loadingscreen",
+    "americasm-freeroam-template",
+    "americasm-spawnmanager",
+    "americasm-chat",
+    "americasm-admin",
+    "americasm-admin-menu",
+    "americasm-vehicles",
+    "americasm-voice-ui",
+    "americasm-resmon",
+    "americasm-queue",
+    "americasm-emotes",
+    "americasm-weaponwheel",
+    "americasm-welcome",
+    "americasm-map-markers",
+]
+disabled_resources = []
+
+[admin]
+enable_anticheat = true
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
+allow_loopback_admin = false
+admin_identities = []
+admin_api_bind = "127.0.0.1:30123"
+rcon_bind = "127.0.0.1:30121"
+web_panel_bind = "127.0.0.1:40120"
+
+[ace]
+principals = []
+rules = []
+
+[capabilities]
+allow_http_resources = []
+allow_ace_mutate_resources = ["americasm-permissions"]
+allow_csharp_resources = []
+
+[characters]
+game_characters = true
+locked_groups = []
+
+[shop_zones]
+harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
+harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"
+"#;
+
+fn locate_asx_rp_starter_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("templates").join("asx-rp-starter"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("templates").join("asx-rp-starter"));
+        if let Some(parent) = exe_dir.parent() {
+            candidates.push(parent.join("templates").join("asx-rp-starter"));
+            if let Some(grand) = parent.parent() {
+                candidates.push(grand.join("templates").join("asx-rp-starter"));
+            }
+        }
+    }
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("templates")
+            .join("asx-rp-starter"),
+    );
+    candidates
+        .into_iter()
+        .find(|p| p.is_dir() && p.join("server.toml").is_file())
+}
+
+fn copy_dir_as_is(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("failed to create directory '{}': {e}", dst.display()))?;
+    let mut entries: Vec<_> = fs::read_dir(src)
+        .map_err(|e| format!("failed to read template directory '{}': {e}", src.display()))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("failed to inspect '{}': {e}", src_path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_as_is(&src_path, &dst_path, created)?;
+        } else if meta.is_file() {
+            let bytes = fs::read(&src_path)
+                .map_err(|e| format!("failed to read template file '{}': {e}", src_path.display()))?;
+            fs::write(&dst_path, bytes)
+                .map_err(|e| format!("failed to write '{}': {e}", dst_path.display()))?;
+            created.push(dst_path);
+        }
+    }
+    Ok(())
+}
+
+/// Initializes a server directory from a starter template (`freeroam` or `roleplay`).
+///
+/// `roleplay` copies `templates/asx-rp-starter/` as-is without modifying its contents.
+pub fn init_server_dir(
+    target_dir: &Path,
+    template: ServerTemplateKind,
+    force: bool,
+) -> Result<InitServerReport, String> {
+    let server_toml_dst = target_dir.join("server.toml");
+    if server_toml_dst.exists() && !force {
+        return Err(format!(
+            "'{}' already exists (pass --force to overwrite or choose another directory)",
+            server_toml_dst.display()
+        ));
+    }
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("failed to create '{}': {e}", target_dir.display()))?;
+
+    let mut created_files = Vec::new();
+    match template {
+        ServerTemplateKind::Freeroam => {
+            fs::write(&server_toml_dst, FREEROAM_SERVER_TOML)
+                .map_err(|e| format!("failed to write '{}': {e}", server_toml_dst.display()))?;
+            created_files.push(server_toml_dst);
+        }
+        ServerTemplateKind::Roleplay => {
+            if let Some(starter_dir) = locate_asx_rp_starter_dir() {
+                copy_dir_as_is(&starter_dir, target_dir, &mut created_files)?;
+            } else {
+                let readme_dst = target_dir.join("README.md");
+                fs::write(&server_toml_dst, EMBEDDED_ASX_RP_STARTER_TOML)
+                    .map_err(|e| format!("failed to write '{}': {e}", server_toml_dst.display()))?;
+                fs::write(&readme_dst, EMBEDDED_ASX_RP_STARTER_README)
+                    .map_err(|e| format!("failed to write '{}': {e}", readme_dst.display()))?;
+                created_files.push(server_toml_dst);
+                created_files.push(readme_dst);
+            }
+        }
+    }
+
+    Ok(InitServerReport {
+        template,
+        target_dir: target_dir.to_path_buf(),
+        created_files,
+    })
+}
+
 /// Scaffolds a new `api_version = 2` resource under `out_dir/<name>`.
 pub fn scaffold_resource(
     name: &str,

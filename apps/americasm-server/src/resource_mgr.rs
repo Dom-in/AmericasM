@@ -1826,11 +1826,17 @@ end)
             .unwrap();
         assert_eq!(mgr.drain_flush().dirty_state_bags.len(), 1);
         assert!(mgr.host().drain_abandoned_player_flags().is_empty());
-        let err = mgr
-            .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
-            .unwrap_err();
-        assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
-        assert!(mgr.runtime().is_quarantined("signed_demo"));
+        // One slow call is a strike, not a kill: quarantine needs 3 trips inside 60 s.
+        for strike in 1..=3 {
+            let err = mgr
+                .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
+                .unwrap_err();
+            assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
+            assert_eq!(mgr.runtime().is_quarantined("signed_demo"), strike == 3);
+            if strike < 3 {
+                assert!(mgr.host().drain_abandoned_player_flags().is_empty());
+            }
+        }
         let _ = mgr.drain_flush();
         let mut lost = mgr.host().drain_abandoned_player_flags();
         lost.sort();

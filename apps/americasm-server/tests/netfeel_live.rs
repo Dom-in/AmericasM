@@ -196,6 +196,28 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
         ConnectionStatus::Connected,
         "{name}: observer did not connect"
     );
+    // Negotiate client-implemented LMP3 capabilities (matching shipping `runtime.rs`) so
+    // `V3_VEHICLE_TIMESTAMP` and `V3_OWNERSHIP_EPOCH` are active on the live vehicle relay.
+    let lmp3_hello = americasm_server::encode_lmp3_caps_payload(
+        americasm_proto::Lmp3Capabilities::CLIENT_IMPLEMENTED,
+    );
+    for c in senders.iter_mut().chain(std::iter::once(&mut observer)) {
+        let _ = c.send_net_event(americasm_server::EVENT_LMP3_HELLO, &lmp3_hello);
+    }
+    let lmp3_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < lmp3_deadline {
+        server.step(Instant::now());
+        for c in senders.iter_mut().chain(std::iter::once(&mut observer)) {
+            let _ = c.poll();
+        }
+        if senders.iter().all(|c| {
+            c.negotiated_lmp3_caps()
+                .contains(americasm_proto::Lmp3Capabilities::V3_VEHICLE_TIMESTAMP)
+        }) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
     let ids: Vec<PlayerId> = senders
         .iter()
         .map(|c| c.local_player_id().expect("mover id"))
@@ -242,6 +264,7 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
             next_send[i] = now + m.send_every;
             let (pos, vel, heading) = m.pose(t);
             let c = &mut senders[i];
+            let capture_ms = c.local_tick_ms();
             if m.drives {
                 if car_id == NetEntityId::NONE {
                     car_id = server
@@ -252,17 +275,21 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
                         .map_or(NetEntityId::NONE, |v| v.net_id);
                 }
                 let half = heading * 0.5;
-                let _ = c.send_vehicle_state(&VehicleState {
-                    net_id: car_id,
-                    owner: ids[i],
-                    model: CAR_MODEL,
-                    pos,
-                    rot_quat: [0.0, 0.0, half.sin(), half.cos()],
-                    vel,
-                    ang_vel: [0.0, 0.0, m.speed / m.radius],
-                    ..VehicleState::default()
-                });
+                let _ = c.send_vehicle_state_at(
+                    &VehicleState {
+                        net_id: car_id,
+                        owner: ids[i],
+                        model: CAR_MODEL,
+                        pos,
+                        rot_quat: [0.0, 0.0, half.sin(), half.cos()],
+                        vel,
+                        ang_vel: [0.0, 0.0, m.speed / m.radius],
+                        ..VehicleState::default()
+                    },
+                    capture_ms,
+                );
                 let _ = c.send_local_state(&PlayerState {
+                    tick_ms: capture_ms,
                     pos,
                     vel,
                     heading,
@@ -276,6 +303,7 @@ fn run_scenario(name: &'static str, impair: Option<NetImpairmentConfig>) -> Repo
                 });
             } else {
                 let _ = c.send_local_state(&PlayerState {
+                    tick_ms: capture_ms,
                     pos,
                     vel,
                     heading,

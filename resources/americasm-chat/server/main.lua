@@ -78,19 +78,28 @@ RegisterCommand("ooc", function(src, args)
     broadcastPlayerChat(src, "OOC #" .. tostring(src), msg)
 end, false)
 
-RegisterCommand("players", function(src, args)
+RegisterCommand("players", function(src, _args)
+    if not src or src <= 0 then
+        return
+    end
     local count = GetPlayersCount()
     sendSystem(src, "Players online: " .. tostring(count))
 end, false)
 
-RegisterCommand("id", function(src, args)
+RegisterCommand("id", function(src, _args)
+    if not src or src <= 0 then
+        return
+    end
     local bag = "player:" .. tostring(src)
     local appearance = GetStateBag(bag, "character:appearance")
     local lockText = (appearance ~= nil) and "RP-locked" or "pending first-login creator"
     sendSystem(src, "Your server ID is #" .. tostring(src) .. " (" .. lockText .. ").")
 end, false)
 
-RegisterCommand("pos", function(src, args)
+RegisterCommand("pos", function(src, _args)
+    if not src or src <= 0 then
+        return
+    end
     local x, y, z = GetPlayerCoords(src)
     if x == nil then
         sendSystem(src, "Position unavailable (not spawned yet).")
@@ -100,13 +109,23 @@ RegisterCommand("pos", function(src, args)
 end, false)
 
 -- Explicitly reject /appearance to uphold strict RP-locked character identity.
-RegisterCommand("appearance", function(src, args)
+RegisterCommand("appearance", function(src, _args)
+    if not src or src <= 0 then
+        return
+    end
     sendSystem(src, "[RP-LOCK] " .. ChatConfig.rpLockAppearanceMessage)
     TriggerClientEvent("cta:chat:appearanceRejected", src, ChatConfig.rpLockAppearanceMessage)
 end, false)
 
 -- Synced V2.3 RP emotes: /e <emote|c> and /stopemote
 RegisterCommand("e", function(src, args)
+    if not src or src <= 0 then
+        return
+    end
+    if not lib.throttle("chat:emote", src, 4, 1) then
+        sendSystem(src, "[DENIED] Slow down.")
+        return
+    end
     local name = args and args[1] and string.lower(tostring(args[1])) or ""
     if name == "" then
         local names = {}
@@ -130,6 +149,12 @@ RegisterCommand("e", function(src, args)
 end, false)
 
 RegisterCommand("stopemote", function(src, _args)
+    if not src or src <= 0 then
+        return
+    end
+    if not lib.throttle("chat:emote", src, 4, 1) then
+        return
+    end
     TriggerClientEvent("cta:chat:stopEmote", src)
 end, false)
 

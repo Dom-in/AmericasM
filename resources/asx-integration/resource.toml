@@ -1,0 +1,23 @@
+[resource]
+api_version = 2
+name = "asx-integration"
+version = "0.1.0"
+author = "AmericasM"
+description = "Development checks across ASX resources. Not needed on a live server."
+dependencies = ["americasm-lib", "asx-core", "asx-compat-esx", "asx-inventory", "asx-vehicles"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/imports.lua", "@asx-compat-esx/shared/esx.lua"]
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "EsxItems", params = ["src: integer"], returns = "table", description = "Runs the ESX item methods for a loaded player and returns what each gave." },
+    { name = "PushBig", params = ["src: integer", "rows: integer"], returns = "boolean", description = "Sends an asx: event with that many rows to the player." },
+]
+client = [
+    { name = "Received", params = [], returns = "table", description = "What the big reply and the big event delivered." },
+]

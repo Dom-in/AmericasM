@@ -1,0 +1,34 @@
+[resource]
+api_version = 2
+name = "asx-shops"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX stores: markets, hardware and licensed gun stores. Prices and distance are checked on the server; money and items change in one transaction."
+dependencies = ["americasm-lib", "asx-core", "asx-inventory"]
+
+[capabilities]
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/imports.lua", "@asx-inventory/shared/items.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "GetShops", params = [], returns = "table", description = "Shop locations and their catalogs." },
+]

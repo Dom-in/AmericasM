@@ -71,6 +71,35 @@ local function runChecks()
             and MySQL.scalar.await("SELECT money FROM americasm_selftest WHERE identifier = ?", { "a" }) == 105,
         "transaction rolls back on failure"
     )
+    local function moneyOfA()
+        return MySQL.scalar.await("SELECT money FROM americasm_selftest WHERE identifier = ?", { "a" })
+    end
+    -- The mysql-async callback form gets false, and nothing stays applied.
+    local asyncTx = nil
+    MySQL.Async.transaction({
+        "UPDATE americasm_selftest SET money = 1 WHERE identifier = 'a'",
+        "INSERT INTO americasm_selftest (identifier, money) VALUES ('a', 1)",
+    }, {}, function(ok)
+        asyncTx = ok
+    end)
+    for _ = 1, 50 do
+        if asyncTx ~= nil then
+            break
+        end
+        Wait(0)
+    end
+    check(asyncTx == false and moneyOfA() == 105, "mysql-async transaction rolls back and reports false")
+    check(
+        exports.ghmattimysql:transactionSync({
+            {
+                query = "UPDATE americasm_selftest SET money = @m WHERE identifier = @id",
+                values = { ["@m"] = 7, ["@id"] = "a" },
+            },
+            { query = "UPDATE americasm_selftest SET no_such_column = 1" },
+        }) == false and moneyOfA() == 105,
+        "ghmattimysql transaction rolls back and reports false"
+    )
+    check(MySQL.transaction.await("not a list") == false, "a malformed transaction reports false")
 
     local asyncCount = nil
     MySQL.Async.fetchScalar("SELECT COUNT(*) FROM americasm_selftest", {}, function(n)

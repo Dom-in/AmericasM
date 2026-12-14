@@ -112,6 +112,7 @@ fn apply_listings(
             continue;
         }
         row.listed = true;
+        row.server_id = label(&listing.server_id);
         if row.name.is_empty() {
             row.name = label(&listing.name);
         }
@@ -186,6 +187,7 @@ pub fn merge_discovery(
         }
         saved.listed = false;
         saved.lan = false;
+        saved.server_id.clear();
         saved.players = None;
         saved.ping_ms = None;
         saved.online = None;
@@ -215,6 +217,7 @@ pub fn merge_internet_discovery(
             continue;
         }
         row.listed = false;
+        row.server_id.clear();
         row.tags = if row.lan {
             vec!["lan".to_owned()]
         } else {

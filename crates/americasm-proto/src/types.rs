@@ -687,6 +687,17 @@ pub enum UnreliableMsg {
     },
     /// Authoritative owner->server 6-DOF vehicle state update.
     LocalVehicleState(VehicleState),
+    /// Authoritative owner->server 6-DOF vehicle state update with optional LMP3 sender capture
+    /// timestamp (`V3_VEHICLE_TIMESTAMP`) and/or monotonic ownership epoch (`V3_OWNERSHIP_EPOCH`).
+    /// Encodes on `TAG_LOCAL_VEHICLE_STATE` with trailing extension markers so older decoders
+    /// ignore unknown trailing bytes and older servers never receive them.
+    LocalVehicleStateStamped {
+        state: VehicleState,
+        /// Sender monotonic capture clock in ms (`0` = unset / legacy).
+        client_time_ms: u32,
+        /// Sender observed monotonic `owner_epoch` (`0` = unset / legacy).
+        owner_epoch: u32,
+    },
     /// Server->client chunked 6-DOF vehicle snapshot.
     VehicleSnapshot {
         server_tick: u32,

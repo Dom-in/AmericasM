@@ -4,13 +4,17 @@ use super::catalog::{
     canonical_endpoint_key, find_selected_index, mark_internet_stale, mark_lan_stale,
     merge_internet_discovery, merge_lan_discovery,
 };
+use super::trust::{MasterlistServerTrust, parse_masterlist_trust_json};
 use super::{
     HubPingResult, HubServerEntry, apply_ping_result, mark_ping_offline, probe_server_udp,
 };
 use americasm_browser::{
     CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, fetch_masterlist_servers,
 };
-use americasm_proto::{DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing};
+use americasm_proto::{
+    DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing, parse_server_listings_json,
+};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -42,6 +46,7 @@ pub enum Update {
         directory_failed: bool,
         lan_failed: bool,
     },
+    Trust(HashMap<String, MasterlistServerTrust>),
     Status(Vec<Result<HubPingResult, String>>),
     Finished,
 }
@@ -50,7 +55,7 @@ impl Update {
     pub fn generation(&self) -> Option<u64> {
         match self {
             Self::Discovered { generation, .. } => Some(*generation),
-            Self::Status(_) | Self::Finished => None,
+            Self::Trust(_) | Self::Status(_) | Self::Finished => None,
         }
     }
 
@@ -103,6 +108,14 @@ impl Update {
                     }
                 }
             },
+            Self::Trust(trust_map) => {
+                for entry in entries.iter_mut() {
+                    let key = canonical_endpoint_key(&entry.endpoint);
+                    if let Some(&trust) = trust_map.get(&key) {
+                        entry.apply_masterlist_trust(trust);
+                    }
+                }
+            }
             Self::Status(batch) => {
                 for result in batch {
                     match result {
@@ -316,7 +329,48 @@ pub fn select_probe_targets<'a>(
 
 enum SourceDone {
     Lan(Option<Vec<LanDiscoveryEntry>>),
-    Internet(Option<Vec<ServerListing>>),
+    Internet(Option<(Vec<ServerListing>, HashMap<String, MasterlistServerTrust>)>),
+}
+
+/// Fetches the masterlist `/v1/servers` directory AND parses optional 3.0 `AmericasM-Ops` trust
+/// metadata (`verified_identity`, `signed_resources`, `anomaly_score`, `delta_manifest_bytes`),
+/// staying 100% compatible with legacy 2.0 masterlists.
+pub fn fetch_masterlist_servers_and_trust(
+    base_url: &str,
+    timeout: Duration,
+) -> Option<(Vec<ServerListing>, HashMap<String, MasterlistServerTrust>)> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if let Some(after_scheme) = trimmed.strip_prefix("https://") {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        if !host.is_empty() {
+            let candidates = if after_scheme.contains('/') {
+                vec![format!("{trimmed}/v1/servers")]
+            } else {
+                vec![
+                    format!("{trimmed}/v1/servers"),
+                    format!("{trimmed}/api/v1/servers"),
+                ]
+            };
+            for candidate_url in candidates {
+                if let Ok(bytes) = crate::winhttp::https_get_bytes(
+                    &candidate_url,
+                    &[host],
+                    "application/json",
+                    2 * 1024 * 1024,
+                    timeout,
+                ) && let Ok(body) = std::str::from_utf8(&bytes)
+                    && let Ok(listings) = parse_server_listings_json(body)
+                {
+                    let trust = parse_masterlist_trust_json(body);
+                    return Some((listings, trust));
+                }
+            }
+        }
+    }
+    fetch_masterlist_servers(base_url, timeout)
+        .ok()
+        .map(|listings| (listings, HashMap::new()))
 }
 
 pub fn start(
@@ -334,11 +388,11 @@ pub fn start_with_visible(
 ) -> std::io::Result<Receiver<Update>> {
     let url = masterlist_url();
     let generation = next_generation();
-    start_with_sources_and_visible(
+    start_with_sources_and_trust(
         entries,
         visible_endpoints,
         generation,
-        move || fetch_masterlist_servers(&url, Duration::from_secs(3)).ok(),
+        move || fetch_masterlist_servers_and_trust(&url, Duration::from_secs(3)),
         move || {
             let target = SocketAddr::from(([255; 4], CTA_LAN_PING_PORT));
             scan(target).ok()
@@ -368,11 +422,34 @@ pub(crate) fn start_with_sources(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn start_with_sources_and_visible(
     entries: Vec<HubServerEntry>,
     visible_endpoints: Vec<String>,
     generation: u64,
     fetch_directory: impl FnOnce() -> Option<Vec<ServerListing>> + Send + 'static,
+    scan_lan: impl FnOnce() -> Option<Vec<LanDiscoveryEntry>> + Send + 'static,
+    probe_udp: impl Fn(&str) -> Option<HubPingResult> + Send + Sync + 'static,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> std::io::Result<Receiver<Update>> {
+    start_with_sources_and_trust(
+        entries,
+        visible_endpoints,
+        generation,
+        move || fetch_directory().map(|v| (v, HashMap::new())),
+        scan_lan,
+        probe_udp,
+        notify,
+    )
+}
+
+pub(crate) fn start_with_sources_and_trust(
+    entries: Vec<HubServerEntry>,
+    visible_endpoints: Vec<String>,
+    generation: u64,
+    fetch_directory: impl FnOnce() -> Option<(Vec<ServerListing>, HashMap<String, MasterlistServerTrust>)>
+        + Send
+        + 'static,
     scan_lan: impl FnOnce() -> Option<Vec<LanDiscoveryEntry>> + Send + 'static,
     probe_udp: impl Fn(&str) -> Option<HubPingResult> + Send + Sync + 'static,
     notify: impl Fn() + Send + Sync + 'static,
@@ -445,8 +522,8 @@ pub(crate) fn start_with_sources_and_visible(
                     }
                     SourceDone::Internet(listing_opt) => {
                         directory_failed = listing_opt.is_none();
-                        let listings = listing_opt
-                            .unwrap_or_default()
+                        let (raw_listings, trust_map) = listing_opt.unwrap_or_default();
+                        let listings = raw_listings
                             .into_iter()
                             .take(super::catalog::MAX_LISTED)
                             .collect::<Vec<_>>();
@@ -463,6 +540,9 @@ pub(crate) fn start_with_sources_and_visible(
                             directory_failed,
                             lan_failed,
                         }) {
+                            return;
+                        }
+                        if !trust_map.is_empty() && !deliver(Update::Trust(trust_map)) {
                             return;
                         }
                     }

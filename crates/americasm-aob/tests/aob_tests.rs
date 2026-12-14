@@ -1,6 +1,7 @@
 use americasm_aob::{
-    AobError, Pattern, ResolveKind, Signature, SignatureProfile, extract_call_rel32,
-    extract_rip_rel32, find_pe_text_section, resolve_all, resolve_signature,
+    AobError, Pattern, PeImageIdentity, ResolveKind, Signature, SignatureProfile, SignatureTier,
+    extract_call_rel32, extract_rip_rel32, find_pe_text_section, read_pe_identity, resolve_all,
+    resolve_signature, resolve_tiered,
 };
 
 fn build_synthetic_pe(text_rva: u32, text_bytes: &[u8]) -> Vec<u8> {
@@ -202,4 +203,150 @@ fn workspace_cta_signatures_toml_parses_cleanly() {
     }
     assert!(names.contains("script_tick_call_site"));
     assert!(names.contains("create_thread"));
+}
+
+#[test]
+fn workspace_signatures_toml_has_explicit_tiers_across_all_435_plus_entries() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let toml_path = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("americasm-signatures.toml");
+    let raw = std::fs::read_to_string(&toml_path).expect("read root americasm-signatures.toml");
+    let profile = SignatureProfile::from_toml_str(&raw).expect("parse root signatures TOML");
+
+    assert!(
+        profile.signatures.len() >= 435,
+        "expected >= 435 signatures in root americasm-signatures.toml, got {}",
+        profile.signatures.len()
+    );
+
+    // Every single `[[signatures]]` block must declare an explicit `tier = "..."` key.
+    let explicit_tier_lines = raw
+        .lines()
+        .filter(|l| l.trim().starts_with("tier = "))
+        .count();
+    assert_eq!(
+        explicit_tier_lines,
+        profile.signatures.len(),
+        "every signature block in americasm-signatures.toml must declare an explicit tier"
+    );
+
+    let (mut crit, mut sync, mut cosmetic, mut opt) = (0usize, 0usize, 0usize, 0usize);
+    for sig in &profile.signatures {
+        match sig.tier {
+            SignatureTier::Critical => crit += 1,
+            SignatureTier::Sync => sync += 1,
+            SignatureTier::Cosmetic => cosmetic += 1,
+            SignatureTier::Optional => opt += 1,
+        }
+    }
+    assert_eq!(crit, 13, "expected exact 13 ResolvedHostCore critical boot signatures");
+    assert!(sync >= 100, "expected >= 100 sync signatures, got {sync}");
+    assert!(cosmetic >= 50, "expected >= 50 cosmetic signatures, got {cosmetic}");
+    assert!(opt >= 100, "expected >= 100 optional signatures, got {opt}");
+    assert_eq!(crit + sync + cosmetic + opt, profile.signatures.len());
+
+    // Spot-check canonical tier assignments across all four tiers.
+    let by_name: std::collections::HashMap<&str, SignatureTier> = profile
+        .signatures
+        .iter()
+        .map(|s| (s.name.as_str(), s.tier))
+        .collect();
+    assert_eq!(by_name.get("script_tick_call_site"), Some(&SignatureTier::Critical));
+    assert_eq!(by_name.get("veh_pending_drop"), Some(&SignatureTier::Sync));
+    assert_eq!(by_name.get("veh_comp_appearance_get"), Some(&SignatureTier::Cosmetic));
+}
+
+#[test]
+fn tiered_signature_parsing_degrades_optional_and_cosmetic_cleanly() {
+    let mut text = vec![0xCCu8; 4096];
+    let crit_seq: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20];
+    text[0x100..0x100 + crit_seq.len()].copy_from_slice(&crit_seq);
+
+    let toml = r#"
+[profile]
+name = "tiered-test"
+
+[[signatures]]
+name = "boot_tick"
+pattern = "48 89 5C 24 08 57 48 83 EC 20"
+resolve = "direct"
+
+[[signatures]]
+name = "pause_logo_node"
+pattern = "DE AD BE EF 11 22 33 44 55 66"
+resolve = "direct"
+tier = "cosmetic"
+
+[[signatures]]
+name = "veh_appearance_opt"
+pattern = "FE ED FA CE 99 88 77 66 55 44"
+resolve = "direct"
+tier = "optional"
+
+[[signatures]]
+name = "sync_extra"
+pattern = "AA BB CC DD 01 02 03 04 05 06"
+resolve = "direct"
+tier = "sync"
+"#;
+
+    let profile = SignatureProfile::from_toml_str(toml).expect("parse tiered TOML");
+    assert_eq!(profile.signatures[0].tier, SignatureTier::Critical);
+    assert_eq!(profile.signatures[1].tier, SignatureTier::Cosmetic);
+    assert_eq!(profile.signatures[2].tier, SignatureTier::Optional);
+    assert_eq!(profile.signatures[3].tier, SignatureTier::Sync);
+
+    let tiered = profile
+        .resolve_tiered(&text, 0x1000)
+        .expect("non-critical misses must not fail boot");
+    assert_eq!(tiered.resolved.get("boot_tick"), Some(&0x1100));
+    assert_eq!(tiered.degraded.len(), 3);
+    let summary = tiered
+        .diagnostic_summary()
+        .expect("summary emitted when degraded");
+    assert!(summary.contains("pause_logo_node[cosmetic]"));
+    assert!(summary.contains("veh_appearance_opt[optional]"));
+    assert!(summary.contains("sync_extra[sync]"));
+
+    // Missing a Critical signature MUST fail fast.
+    let fatal_sigs = vec![
+        Signature::new("missing_boot", "12 34 56 78 9A BC DE F0", ResolveKind::Direct { offset: 0 })
+            .with_tier(SignatureTier::Critical),
+    ];
+    assert!(matches!(
+        resolve_tiered(&text, 0x1000, &fatal_sigs),
+        Err(AobError::NotFound { name }) if name == "missing_boot"
+    ));
+
+    // Invalid tier value rejected at TOML parse time.
+    let bad_toml = r#"
+[[signatures]]
+name = "bad"
+pattern = "48 83 EC 28"
+tier = "bogus"
+"#;
+    assert!(matches!(
+        SignatureProfile::from_toml_str(bad_toml),
+        Err(AobError::InvalidProfile(_))
+    ));
+}
+
+#[test]
+fn pe_identity_extracts_timestamp_and_size_of_image() {
+    let mut pe = build_synthetic_pe(0x1000, &[0x90; 64]);
+    // Set TimeDateStamp at lfanew(0x80) + 8 and SizeOfImage at opt_off(0x98) + 0x38.
+    pe[0x88..0x8C].copy_from_slice(&0x675A_1234u32.to_le_bytes());
+    pe[0x98 + 0x38..0x98 + 0x3C].copy_from_slice(&0x07A0_0000u32.to_le_bytes());
+
+    let ident = read_pe_identity(&pe).expect("read PE identity");
+    assert_eq!(
+        ident,
+        PeImageIdentity {
+            time_date_stamp: 0x675A_1234,
+            size_of_image: 0x07A0_0000,
+        }
+    );
 }

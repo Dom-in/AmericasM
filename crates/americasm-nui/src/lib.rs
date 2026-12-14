@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod dui;
 pub mod host;
 pub mod platform;
 pub mod proton_fallback;
@@ -47,6 +48,7 @@ pub use security::{
 };
 pub use webview2::{
     AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
+    DuiStatus, css_matrix3d, drain_dui_status,
     RawInputApi, RawInputDeviceRecord, RawInputQueryResult, RawInputSnapshot, WebView2Bridge,
     WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
     is_verified_existing_dll, parse_edge_webview_semver, parse_inbound_web_message,
@@ -165,6 +167,20 @@ pub fn nui_profile_dir_for_server(nui_cache_root: &Path, server_endpoint: &str) 
     nui_cache_root.join(format!("srv-{}", &hex[..16]))
 }
 
+/// Metadata for a single active DUI iframe tracked by [`NuiManager`] so DUIs created before
+/// WebView2 attaches (or across detach/re-attach) replay cleanly into `__host__.html`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountedDui {
+    pub id: u32,
+    pub url: String,
+    pub w: u32,
+    pub h: u32,
+    pub matrix: Option<String>,
+}
+
+/// Hard maximum number of concurrently active DUIs tracked by [`NuiManager`].
+pub const MAX_ACTIVE_DUIS: usize = 32;
+
 /// Manages the WebView2 NUI overlay lifecycle, multi-frame stacking (`MAX_ACTIVE_NUI_FRAMES = 16`),
 /// exclusive Focus Lease ownership, outbound `SendNUIMessage` queue, `RegisterNUICallback`
 /// dispatch, and RP-locked character/shop UI guards.
@@ -179,6 +195,12 @@ pub struct NuiManager {
     mounted_frames: BTreeMap<String, MountedNuiFrame>,
     /// Mounted resource frames hidden under active F07 Streamer Privacy Mode.
     hidden_frames: BTreeSet<String>,
+    /// Active DUI iframes tracked across headless/pre-attach and WebView2 re-attach lifecycles.
+    mounted_duis: BTreeMap<u32, MountedDui>,
+    /// Active DUI IDs hidden under F07 Streamer Privacy Mode.
+    hidden_duis: BTreeSet<u32>,
+    /// Page sound muted (`set_audio_muted`), sent again to a newly attached backend.
+    audio_muted: bool,
     /// Keyed by (owning resource or `None` for host, callback name).
     callbacks: HashMap<(Option<String>, String), NuiCallbackFn>,
     outbound_messages: VecDeque<String>,
@@ -257,6 +279,9 @@ impl NuiManager {
             active_url: None,
             mounted_frames: BTreeMap::new(),
             hidden_frames: BTreeSet::new(),
+            mounted_duis: BTreeMap::new(),
+            hidden_duis: BTreeSet::new(),
+            audio_muted: false,
             callbacks: HashMap::new(),
             outbound_messages: VecDeque::with_capacity(64),
             outbound_resource_messages: VecDeque::with_capacity(64),
@@ -317,6 +342,9 @@ impl NuiManager {
                         });
                     }
                 }
+                for dui_cmd in self.replay_dui_cmds() {
+                    bridge.send(dui_cmd);
+                }
                 bridge.send(NuiHostCmd::SetFocus {
                     has_focus: self.focus.has_focus,
                     has_cursor: self.focus.has_cursor,
@@ -328,6 +356,9 @@ impl NuiManager {
                         width: self.surface.width,
                         height: self.surface.height,
                     });
+                }
+                if self.audio_muted {
+                    bridge.send(NuiHostCmd::SetAudioMuted { muted: true });
                 }
                 self.bridge = Some(bridge);
                 true
@@ -433,6 +464,25 @@ impl NuiManager {
             }
         }
         Ok(frame)
+    }
+
+    /// Mutes or unmutes the sound of every NUI page and DUI (streamer mode: music in a page can
+    /// be copyrighted). The game's own sound and voice chat keep playing. Returns `true` if the
+    /// state changed.
+    pub fn set_audio_muted(&mut self, muted: bool) -> bool {
+        if self.audio_muted == muted {
+            return false;
+        }
+        self.audio_muted = muted;
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::SetAudioMuted { muted });
+        }
+        true
+    }
+
+    /// Whether NUI page sound is muted (`set_audio_muted`).
+    pub const fn is_audio_muted(&self) -> bool {
+        self.audio_muted
     }
 
     /// Hides or restores a resource's NUI frame (F07 Streamer Privacy Mode).
@@ -762,6 +812,125 @@ impl NuiManager {
         Ok(())
     }
 
+    /// Builds the ordered replay command sequence needed to recreate all currently active DUIs
+    /// (plus their privacy-hidden flag and latest placement matrix) on a freshly attached WebView2
+    /// shell.
+    pub fn replay_dui_cmds(&self) -> Vec<NuiHostCmd> {
+        let mut cmds = Vec::with_capacity(self.mounted_duis.len() * 3);
+        for dui in self.mounted_duis.values() {
+            cmds.push(NuiHostCmd::MountDui {
+                id: dui.id,
+                url: dui.url.clone(),
+                w: dui.w,
+                h: dui.h,
+            });
+            if self.hidden_duis.contains(&dui.id) {
+                cmds.push(NuiHostCmd::SetDuiHidden {
+                    id: dui.id,
+                    hidden: true,
+                });
+            }
+            if let Some(matrix) = &dui.matrix {
+                cmds.push(NuiHostCmd::PlaceDui {
+                    id: dui.id,
+                    matrix: Some(matrix.clone()),
+                });
+            }
+        }
+        cmds
+    }
+
+    /// Returns all currently active DUIs sorted deterministically by `id`.
+    pub fn mounted_duis(&self) -> Vec<MountedDui> {
+        self.mounted_duis.values().cloned().collect()
+    }
+
+    /// Hides or reveals DUI `id` under F07 Streamer Privacy Mode. Returns `true` if state changed.
+    pub fn set_dui_hidden(&mut self, id: u32, hidden: bool) -> bool {
+        let changed = if hidden {
+            self.hidden_duis.insert(id)
+        } else {
+            self.hidden_duis.remove(&id)
+        };
+        if !changed {
+            return false;
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::SetDuiHidden { id, hidden });
+        }
+        true
+    }
+
+    /// Returns `true` if DUI `id` is currently hidden by F07 Streamer Privacy Mode.
+    pub fn is_dui_hidden(&self, id: u32) -> bool {
+        self.hidden_duis.contains(&id)
+    }
+
+    /// Sends a DUI command (`CreateDui` and friends) to the host page, updating tracked DUI state
+    /// even while the WebView2 bridge is not yet attached so `try_attach_live_webview2_with_dir`
+    /// replays every active DUI cleanly. Returns `true` when the command was valid and accepted.
+    pub fn send_dui_cmd(&mut self, cmd: NuiHostCmd) -> bool {
+        let valid = match &cmd {
+            NuiHostCmd::MountDui { url, .. } | NuiHostCmd::SetDuiUrl { url, .. } => {
+                validate_nui_url(url).is_ok()
+            }
+            NuiHostCmd::PostDuiMessage { json, .. } => validate_nui_json_payload(json).is_ok(),
+            NuiHostCmd::UnmountDui { .. }
+            | NuiHostCmd::PlaceDui { .. }
+            | NuiHostCmd::SetDuiHidden { .. } => true,
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        match &cmd {
+            NuiHostCmd::MountDui { id, url, w, h } => {
+                if self.mounted_duis.contains_key(id) || self.mounted_duis.len() >= MAX_ACTIVE_DUIS
+                {
+                    return false;
+                }
+                self.mounted_duis.insert(
+                    *id,
+                    MountedDui {
+                        id: *id,
+                        url: url.clone(),
+                        w: *w,
+                        h: *h,
+                        matrix: None,
+                    },
+                );
+            }
+            NuiHostCmd::UnmountDui { id } => {
+                self.mounted_duis.remove(id);
+                self.hidden_duis.remove(id);
+            }
+            NuiHostCmd::SetDuiUrl { id, url } => {
+                if let Some(dui) = self.mounted_duis.get_mut(id) {
+                    dui.url.clone_from(url);
+                }
+            }
+            NuiHostCmd::PlaceDui { id, matrix } => {
+                if let Some(dui) = self.mounted_duis.get_mut(id) {
+                    dui.matrix.clone_from(matrix);
+                }
+            }
+            NuiHostCmd::SetDuiHidden { id, hidden } => {
+                if *hidden {
+                    self.hidden_duis.insert(*id);
+                } else {
+                    self.hidden_duis.remove(id);
+                }
+            }
+            NuiHostCmd::PostDuiMessage { .. } => {}
+            _ => return false,
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.send(cmd);
+            return true;
+        }
+        true
+    }
+
     /// Enqueues an outbound JSON message scoped to `resource`'s mounted `<iframe>`.
     pub fn send_nui_message_to(
         &mut self,
@@ -969,5 +1138,102 @@ impl NuiManager {
         let reply = handler(payload_json)?;
         validate_nui_json_payload(&reply)?;
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod dui_lifecycle_and_privacy_tests {
+    use super::*;
+    use crate::host::{HOST_SHELL_CSS, HOST_SHELL_JS};
+    use crate::webview2::encode_host_cmd_json;
+
+    #[test]
+    fn p1_6_pre_attach_duis_and_privacy_hidden_state_replay_on_attach() {
+        let mut mgr = NuiManager::new_headless();
+        assert!(mgr.send_dui_cmd(NuiHostCmd::MountDui {
+            id: 1,
+            url: "https://americasm-nui.local/cinema/screen.html".to_owned(),
+            w: 1280,
+            h: 720,
+        }));
+        assert!(mgr.send_dui_cmd(NuiHostCmd::SetDuiUrl {
+            id: 1,
+            url: "https://americasm-nui.local/cinema/player.html".to_owned(),
+        }));
+        let mat = "[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]".to_owned();
+        assert!(mgr.send_dui_cmd(NuiHostCmd::PlaceDui {
+            id: 1,
+            matrix: Some(mat.clone()),
+        }));
+        assert!(mgr.set_dui_hidden(1, true));
+        assert!(mgr.is_dui_hidden(1));
+        // Duplicate set_dui_hidden returns false (no redundant command).
+        assert!(!mgr.set_dui_hidden(1, true));
+
+        // Second visible DUI without placement matrix yet.
+        assert!(mgr.send_dui_cmd(NuiHostCmd::MountDui {
+            id: 2,
+            url: "https://americasm-nui.local/hud/mini.html".to_owned(),
+            w: 320,
+            h: 180,
+        }));
+
+        let replay = mgr.replay_dui_cmds();
+        assert_eq!(
+            replay,
+            vec![
+                NuiHostCmd::MountDui {
+                    id: 1,
+                    url: "https://americasm-nui.local/cinema/player.html".to_owned(),
+                    w: 1280,
+                    h: 720,
+                },
+                NuiHostCmd::SetDuiHidden {
+                    id: 1,
+                    hidden: true,
+                },
+                NuiHostCmd::PlaceDui {
+                    id: 1,
+                    matrix: Some(mat),
+                },
+                NuiHostCmd::MountDui {
+                    id: 2,
+                    url: "https://americasm-nui.local/hud/mini.html".to_owned(),
+                    w: 320,
+                    h: 180,
+                },
+            ]
+        );
+
+        // Unmounting clears both mounted_duis and hidden_duis so it won't replay.
+        assert!(mgr.send_dui_cmd(NuiHostCmd::UnmountDui { id: 1 }));
+        assert!(!mgr.is_dui_hidden(1));
+        assert_eq!(mgr.mounted_duis().len(), 1);
+        assert_eq!(mgr.replay_dui_cmds().len(), 1);
+    }
+
+    #[test]
+    fn p1_6_and_p2_4_host_shell_hides_dui_frames_and_reapplies_transforms_on_resize() {
+        assert!(
+            HOST_SHELL_CSS.contains(r#".dui-frame[data-privacy-hidden="true"]"#),
+            "HOST_SHELL_CSS must hide .dui-frame under F07 Streamer Mode"
+        );
+        assert!(
+            HOST_SHELL_JS.contains(r#"case "__host:setDuiHidden":"#),
+            "HOST_SHELL_JS must handle __host:setDuiHidden"
+        );
+        assert!(
+            HOST_SHELL_JS.contains(r#"window.addEventListener("resize""#),
+            "HOST_SHELL_JS must re-apply DUI transforms on window resize"
+        );
+        let json = encode_host_cmd_json(&NuiHostCmd::SetDuiHidden {
+            id: 42,
+            hidden: true,
+        })
+        .expect("encoded");
+        assert_eq!(
+            json,
+            r#"{"type":"__host:setDuiHidden","id":42,"hidden":true}"#
+        );
     }
 }

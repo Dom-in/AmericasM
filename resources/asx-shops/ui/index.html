@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shop</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-shops/ui/style.css">
+</head>
+<body>
+  <main id="screen" class="screen hidden" aria-labelledby="shop-title">
+    <section class="panel">
+      <header class="head">
+        <div>
+          <div class="eyebrow">Store</div>
+          <h1 id="shop-title" class="title"></h1>
+        </div>
+        <div class="wallet" aria-label="Your money">
+          <div class="balance"><span class="eyebrow">Cash</span><span id="cash" class="amount"></span></div>
+          <div class="balance"><span class="eyebrow">Bank</span><span id="bank" class="amount"></span></div>
+          <button id="close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+      </header>
+
+      <div id="items" class="items" role="list"></div>
+
+      <footer class="foot">
+        <div class="pay" role="radiogroup" aria-label="Pay with">
+          <span class="eyebrow">Pay with</span>
+          <button class="seg active" type="button" role="radio" aria-checked="true" data-account="cash">Cash</button>
+          <button class="seg" type="button" role="radio" aria-checked="false" data-account="bank">Card</button>
+        </div>
+        <span class="hint">Esc closes</span>
+      </footer>
+    </section>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+  <script src="https://americasm-nui.local/asx-shops/ui/app.js"></script>
+</body>
+</html>

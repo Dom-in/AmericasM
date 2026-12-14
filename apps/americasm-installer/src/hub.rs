@@ -12,6 +12,7 @@ pub mod media;
 pub mod news;
 pub mod preflight;
 pub mod refresh;
+pub mod trust;
 
 use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
@@ -59,6 +60,7 @@ pub struct HubServerEntry {
     pub listed: bool,
     pub lan: bool,
     pub saved: bool,
+    pub server_id: String,
     pub gamemode: String,
     pub tags: Vec<String>,
     pub endpoint: String,
@@ -74,6 +76,14 @@ pub struct HubServerEntry {
     pub description: Option<String>,
     pub website: Option<String>,
     pub discord: Option<String>,
+    /// Optional 3.0 masterlist `trust.verified_identity` signal (`None` on 2.0 masterlists).
+    pub trust_verified_identity: Option<bool>,
+    /// Optional 3.0 masterlist `trust.signed_resources` signal (`None` on 2.0 masterlists).
+    pub trust_signed_resources: Option<bool>,
+    /// Optional 3.0 masterlist `trust.anomaly_score` scaled `0..=1000` (`None` on 2.0 masterlists).
+    pub trust_anomaly_score_milli: Option<u16>,
+    /// Optional 3.0 masterlist `trust.delta_manifest_bytes` hint (`None` if omitted).
+    pub delta_manifest_bytes: Option<u64>,
 }
 
 impl HubServerEntry {
@@ -82,6 +92,21 @@ impl HubServerEntry {
             &self.endpoint
         } else {
             self.name.trim()
+        }
+    }
+
+    /// Applies parsed 3.0 `/v1/servers` trust metadata onto this entry.
+    pub fn apply_masterlist_trust(&mut self, trust: crate::hub::trust::MasterlistServerTrust) {
+        self.trust_verified_identity = Some(trust.verified_identity);
+        self.trust_signed_resources = Some(trust.signed_resources);
+        let milli = if trust.anomaly_score.is_finite() {
+            (trust.anomaly_score.clamp(0.0, 1.0) * 1000.0).round() as u16
+        } else {
+            0
+        };
+        self.trust_anomaly_score_milli = Some(milli);
+        if trust.delta_manifest_bytes.is_some() {
+            self.delta_manifest_bytes = trust.delta_manifest_bytes;
         }
     }
 }

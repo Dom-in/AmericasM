@@ -16,6 +16,7 @@ pub mod audit;
 pub mod auth;
 pub mod authz_features_routes;
 pub mod http;
+pub mod map_markers_routes;
 pub mod ops_features_routes;
 pub mod rules_routes;
 pub mod whitelist_routes;
@@ -641,6 +642,14 @@ impl WebPanelServer {
                     &[],
                 );
             }
+            ("GET", "/map_markers.js") => {
+                return build_http_response(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    map_markers_routes::MAP_MARKERS_JS,
+                    &[],
+                );
+            }
             ("GET", "/authz_features.js") => {
                 return authz_features_routes::serve_authz_features_js();
             }
@@ -898,6 +907,23 @@ impl WebPanelServer {
                     method,
                     path,
                     query,
+                    body_str,
+                    &extra,
+                )
+            } {
+                resp
+            } else if let Some(resp) = {
+                let extra: Vec<(&str, &str)> = self
+                    .active_upstream_headers
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
+                map_markers_routes::handle_map_markers_api_with_headers(
+                    &self.config,
+                    &mut self.audit,
+                    &effective_identity,
+                    method,
+                    path,
                     body_str,
                     &extra,
                 )
@@ -2719,6 +2745,9 @@ pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
     if let Some(role) = ops_features_routes::required_role_for_ops_route(method, path) {
         return role;
     }
+    if let Some(role) = map_markers_routes::required_role_for_map_markers_route(method, path) {
+        return role;
+    }
     let cap = required_capability_for_route(method, path);
     CAPABILITIES
         .iter()
@@ -3007,6 +3036,13 @@ fn route_permission_name(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/api/whitelist/applications/review") => Some("whitelist.review"),
         ("POST", "/api/ops/resource-config/apply") => Some("resource.config"),
         ("GET", "/api/ops/webhooks" | "/api/ops/webhooks/detail") => Some("admin.webhooks"),
+        ("GET", "/api/ops/map-markers") => Some("admin.map_markers"),
+        (
+            "POST",
+            "/api/ops/map-markers/add"
+                | "/api/ops/map-markers/update"
+                | "/api/ops/map-markers/remove",
+        ) => Some("command.marker"),
         _ => None,
     }
 }

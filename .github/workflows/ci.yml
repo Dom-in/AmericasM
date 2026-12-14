@@ -42,6 +42,8 @@ jobs:
         run: |
           cargo run --locked -p americasm-cli -- validate resources
           cargo run --locked -p americasm-cli -- conflicts resources
+      - name: Idle performance budget gate (resources/ <= 0.02 ms)
+        run: cargo run --locked --release -p americasm-cli -- test resources --profile --budget-ms 0.02
       - name: Design #2 Flat Industrial CSS lint (zero gradients in resources/)
         shell: pwsh
         run: |

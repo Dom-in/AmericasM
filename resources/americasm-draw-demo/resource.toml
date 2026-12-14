@@ -1,0 +1,10 @@
+[resource]
+api_version = 2
+name = "americasm-draw-demo"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Example of the per-frame drawing natives: /drawdemo draws a HUD line on a box, a right-aligned line, text above the player and a draw-origin label for 10 seconds."
+dependencies = []
+
+[scripts]
+client = ["client/main.lua"]

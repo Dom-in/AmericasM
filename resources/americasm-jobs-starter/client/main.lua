@@ -12,6 +12,8 @@ local clientJobState = {
 
 local activeRouteBlip = nil
 local activeRouteZone = nil
+local jobCenterBlip = nil
+local jobCenterZoneId = nil
 
 local function notifyJobs(msg, kind)
     if type(lib) == "table" and type(lib.notify) == "function" then
@@ -113,10 +115,10 @@ local function registerJobCenter()
         return
     end
     if type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-        lib.blips.add({ x = JOB_CENTER_COORDS.x, y = JOB_CENTER_COORDS.y, z = JOB_CENTER_COORDS.z, label = "Job Center" })
+        jobCenterBlip = lib.blips.add({ x = JOB_CENTER_COORDS.x, y = JOB_CENTER_COORDS.y, z = JOB_CENTER_COORDS.z, label = "Job Center" })
     end
     if type(lib.target) == "table" and type(lib.target.addSphereZone) == "function" then
-        lib.target.addSphereZone({
+        jobCenterZoneId = lib.target.addSphereZone({
             coords = JOB_CENTER_COORDS,
             radius = 2.5,
             distance = 3.5,
@@ -167,5 +169,27 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-jobs-starter" then
         registerJobCenter()
         print("americasm-jobs-starter client v2 tracker ready (Job Center, GPS blips, progressBar)")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-jobs-starter" then
+        clearRouteGuidance()
+        if jobCenterBlip ~= nil and type(jobCenterBlip.remove) == "function" then
+            pcall(function() jobCenterBlip:remove() end)
+            jobCenterBlip = nil
+        end
+        if jobCenterZoneId ~= nil and type(lib) == "table" and type(lib.target) == "table" and type(lib.target.removeZone) == "function" then
+            pcall(lib.target.removeZone, jobCenterZoneId)
+            jobCenterZoneId = nil
+        end
+        if type(lib) == "table" then
+            if type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_job_center" then
+                pcall(lib.hideContext, false)
+            end
+            if type(lib.hideTextUI) == "function" then
+                pcall(lib.hideTextUI)
+            end
+        end
     end
 end)

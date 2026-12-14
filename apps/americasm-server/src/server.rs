@@ -6,7 +6,7 @@ pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -22,25 +22,32 @@ use americasm_browser::masterlist_v2::{
 use americasm_proto::{
     BagTarget, BagValue, BotMode, COOKIE_EPOCH_SECS, CharacterResult, CryptoError,
     DEFAULT_GAME_BUILD_HASH, DEFAULT_RESEND_INTERVAL, DamageAck,
-    DoorState, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EventTarget, ForceTeleport,
-    LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, Lmp2Frame,
-    Lmp3Capabilities, MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER,
-    MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET, MAX_PACKET_SIZE,
-    MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH, MAX_WIRE_PACKET_SIZE,
-    NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION, Packet, PacketHeader,
-    PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity, PlayerIdentityId, PlayerState,
-    RELEASE_VERSION, ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile,
-    ResourceManifestPacket, SenderTimeline, ServerHandshakeContext, ServerInfo, ServerProfile,
-    ServerRespawn, SessionCipher, SignedHeartbeat, SpDisableSwitches, StateBagDelta, StateBagStore,
-    UnreliableMsg, VehicleState, VoiceFrame, WorldEnvState, append_compact_player_state_wire,
+    DoorState, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EVENT_LMP3_BAG_PRUNE,
+    EVENT_LMP3_ENTITY_SPAWN_ACK, EVENT_LMP3_OWNERSHIP_EPOCH, EVENT_LMP3_RECONNECT_TOKEN,
+    EVENT_LMP3_SERVER_RESTARTING, EVENT_LMP3_VEHICLE_EPOCH_UPDATE, EVENT_LMP3_VEHICLE_EXT,
+    EventTarget, ForceTeleport, LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, LMP3_CAP_TLV_LEN,
+    LMP3_CAP_TLV_MAGIC, Lmp2Frame, Lmp3Capabilities, MAX_CLIENT_BAG_VALUE_BYTES,
+    MAX_CLIENT_KEYS_PER_PLAYER, MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET,
+    MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH,
+    MAX_WIRE_PACKET_SIZE, NetEntityId, OwnershipEpochWire, OwnershipTransfer, PACKET_HEADER_SIZE,
+    PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload, PeerInfo, PlayerDied, PlayerId,
+    PlayerIdentity, PlayerIdentityId, PlayerState, RELEASE_VERSION, ReconnectPriorityToken,
+    ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile, ResourceManifestPacket,
+    SenderTimeline, ServerHandshakeContext, ServerInfo, ServerProfile, ServerRespawn,
+    ServerRestarting, SessionCipher, SignedHeartbeat, SpDisableSwitches, StateBagDelta,
+    StateBagStore, UnreliableMsg, VehicleEpochUpdateWire, VehicleExtendedDelta,
+    VehicleExtendedState, VehicleState, VoiceFrame, WorldEnvState,
+    append_compact_player_state_wire, append_compact_player_state_wire_v3,
     append_compact_vehicle_state_wire, begin_compact_state_snapshot,
-    begin_compact_vehicle_snapshot, decode_admin_bot_add, decode_capability_tlv,
-    decode_ed25519_pubkey_hex, decode_packet, encode_ack_only_into, encode_discover_response,
-    encode_handshake_reject, encode_packet_into, encode_reliable_msg_into, encode_voice_frame_into,
-    estimate_state_bag_delta_wire_len, finish_compact_snapshot_packet, generate_random_8,
-    header_flags, negotiate_capabilities, npc_model_for_index, pack_vel_16, parse_lmp2_frame,
-    parse_u64_hex_or_dec, patch_packet_header_in_place, player_flags, relay_age_ms,
-    resample_player_state, resample_vehicle_state, vehicle_flags,
+    begin_compact_state_snapshot_v3, begin_compact_vehicle_snapshot, decode_admin_bot_add,
+    decode_capability_tlv, decode_ed25519_pubkey_hex, decode_entity_spawn_ack_payload,
+    decode_packet, encode_ack_only_into, encode_discover_response, encode_handshake_reject,
+    encode_packet_into, encode_reliable_msg_into, encode_scoped_bag_prune_payloads,
+    encode_voice_frame_into, estimate_state_bag_delta_wire_len, finish_compact_snapshot_packet,
+    generate_random_8, header_flags, negotiate_capabilities, npc_model_for_index, pack_vel_16,
+    parse_client_auth_reconnect_token, parse_lmp2_frame, parse_u64_hex_or_dec,
+    patch_packet_header_in_place, player_flags,
+    relay_age_ms, resample_player_state, resample_vehicle_state, veh_ext_dirty, vehicle_flags,
 };
 // Combat sync: shots relayed to nearby players, clients' own health reports.
 use americasm_proto::WeaponFireEvent;
@@ -53,6 +60,8 @@ use americasm_proto::{
     BuildInfo, DecodedPacket, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
     protocol_version_supported,
 };
+// Drivers' inputs relayed beside the vehicle snapshots.
+use americasm_proto::{VehicleInputs, append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 // Deleted vehicles leave every client at once.
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
@@ -76,22 +85,26 @@ use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
 use crate::config::{
-    OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset, is_setup_toml_string_safe,
-    patch_server_toml_keys, resolve_client_build_hash, write_config_atomically,
+    BlipMode, OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset,
+    is_setup_toml_string_safe, patch_server_toml_keys, resolve_client_build_hash,
+    write_config_atomically,
 };
 use crate::db::{
     PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle, backup_sqlite_database,
 };
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{
-    EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SEAT_INTERACT_DIST_M,
-    MAX_SERVER_PEDS_PER_ZONE, ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed,
-    VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
+    DynamicEntityCaps, EntityAuthority, EpochOwnershipTransfer, MAX_AMBIENT_VEHICLES_PER_ZONE,
+    MAX_SEAT_INTERACT_DIST_M, MAX_SERVER_PEDS_PER_ZONE, ONESYNC_ZONE_RADIUS_M,
+    SERVER_PED_META_BAG_KEY, ServerPed, VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError,
+    WORLD_PROP_META_BAG_KEY, WorldProp,
 };
+use crate::fanout_pool::FanoutWorkerPool;
 use crate::interest::{
-    CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
-    EVENT_ENTITY_LEFT_SCOPE, LodTier, ScopeCaps, ScopeEntry, ScopedEntity, ScopedEntityKind,
-    SpatialHashGrid, ZonePopulationOwner,
+    COMBAT_RELEVANT_WINDOW, CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET,
+    EVENT_ENTITY_ENTERED_SCOPE, EVENT_ENTITY_LEFT_SCOPE, LodTier, ScopeCaps, ScopeDelta,
+    ScopeEntry, ScopedEntity, ScopedEntityKind, SpatialHashGrid, VOICE_ACTIVE_WINDOW,
+    ZonePopulationOwner, scope_refresh_ticks,
 };
 use crate::lag_comp::{FireRateVerdict, LagCompensator, weapon_profile};
 use crate::log_buffer::LogRingBuffer;
@@ -114,8 +127,14 @@ const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum lifetime of an established LMP2 crypto session awaiting encrypted `ReliableMsg::Hello`.
 const PENDING_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum concurrent unjoined pending LMP2 sessions to bound memory under floods.
-const MAX_PENDING_SESSIONS: usize = 256;
+/// Maximum concurrent unjoined pending LMP2 sessions to bound memory under floods (scales to 512p).
+const MAX_PENDING_SESSIONS: usize = 512;
+
+/// Dedicated per-client outbound voice token-bucket rate (bytes/sec), isolated from sync
+/// `egress_budget_bytes` so 5+ simultaneous speakers can never starve movement snapshots.
+const DEFAULT_VOICE_EGRESS_BYTES_PER_SEC: f64 = 48_000.0;
+/// Maximum voice token-bucket burst (250 ms @ 48 KiB/s = 12 KiB).
+const DEFAULT_VOICE_EGRESS_BURST_BYTES: f64 = 12_000.0;
 /// Percent fill at which a capped table is flagged (log warning, webpanel warning).
 const CAPACITY_WARN_PCT: usize = 80;
 /// Minimum gap between slow-tick reports.
@@ -209,7 +228,8 @@ pub const EVENT_SERVER_POLICY: &str = "cta:server_policy";
 pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
 /// Encrypted post-handshake LMP3 capability negotiation reply (`server -> client`).
 pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
-/// Compact LMP3 delta/quantized telemetry event sent to negotiated V3 peers (`server -> client`).
+/// Former LMP3 telemetry event name. The server no longer sends it (no client read it); kept
+/// so code that names the constant still builds.
 pub const EVENT_LMP3_TELEMETRY: &str = "__americasm:lmp3:telemetry";
 /// Compact LMP3 OneSync Infinity scope delta event sent to negotiated V3 peers (`server -> client`).
 pub const EVENT_LMP3_SCOPE: &str = "__americasm:lmp3:scope";
@@ -366,6 +386,10 @@ pub enum ServerCommand {
     Start(String),
     Stop(String),
     Restart(String),
+    GracefulRestart {
+        seconds: u16,
+        reason: String,
+    },
     Ensure(String),
     Refresh,
     Resources,
@@ -575,6 +599,20 @@ impl ServerCommand {
                     return Err("usage: restart <resource>".to_owned());
                 };
                 Ok(Some(Self::Restart(name.to_owned())))
+            }
+            "graceful_restart" | "restart_server" => {
+                let seconds = parts
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(15)
+                    .max(1);
+                let reason_rest: Vec<&str> = parts.collect();
+                let reason = if reason_rest.is_empty() {
+                    "Scheduled server restart".to_owned()
+                } else {
+                    reason_rest.join(" ")
+                };
+                Ok(Some(Self::GracefulRestart { seconds, reason }))
             }
             "ensure" => {
                 let Some(name) = parts.next() else {
@@ -1113,9 +1151,69 @@ impl EconomyBridge for ServerEconomyBridge {
     }
 }
 
+/// Clients with retransmits or acknowledgements to send that keep one worker thread busy.
+const BUSY_CLIENTS_PER_RESEND_WORKER: usize = 32;
 /// Minimum connected client count at which snapshot / vehicle / reliable fanout uses
-/// multi-core `std::thread::scope` parallel AEAD + UDP send workers.
-const PARALLEL_FANOUT_THRESHOLD: usize = 96;
+/// the persistent multi-core parked [`FanoutWorkerPool`] for parallel AEAD + UDP send.
+const PARALLEL_FANOUT_THRESHOLD: usize = 64;
+/// Pending broadcast sends that make one more worker thread worth starting.
+const OUTBOX_SENDS_PER_WORKER: usize = 64;
+/// Broadcast messages sent to one client before the next client gets its turn.
+const OUTBOX_SENDS_PER_TURN: usize = 8;
+/// Queued broadcasts per client the time budget may hold back. Everything above is sent however
+/// long it takes: a late tick is better than a lane that fills up, which ends the session.
+const OUTBOX_MAX_BACKLOG: usize = 64;
+/// How far the first client to be served moves with each flush (prime, so it visits them all).
+const OUTBOX_CURSOR_STRIDE: usize = 97;
+/// Least and most time one step spends sending queued broadcasts.
+const OUTBOX_MIN_BUDGET: Duration = Duration::from_millis(2);
+const OUTBOX_MAX_BUDGET: Duration = Duration::from_millis(10);
+/// Time for the broadcasts still queued when the server stops.
+const OUTBOX_FINAL_BUDGET: Duration = Duration::from_millis(100);
+
+/// High-bit tag distinguishing player/bot scope IDs from networked entity IDs inside `SpatialHashGrid`.
+const PLAYER_SCOPE_TAG: u32 = 0x8000_0000;
+
+/// Duration to defer legacy remote `Player`/`Entity` state bags after `Welcome` so V3 peers
+/// negotiating `V3_SCOPED_STATE_BAGS` via `EVENT_LMP3_HELLO` (even over 150–300 ms WAN RTT)
+/// discard them before a single out-of-scope bag is sent, while 2.0 peers still receive full
+/// fallback bags immediately on hello or after this brief hold.
+const LEGACY_REMOTE_BAGS_HOLD: Duration = Duration::from_millis(350);
+
+/// Packs a list of replicated [`StateBagDelta`]s into MTU-safe `StateBagDelta`/`StateBagBatch` messages.
+fn pack_state_bag_batches(deltas: Vec<StateBagDelta>) -> Vec<ReliableMsg> {
+    if deltas.is_empty() {
+        return Vec::new();
+    }
+    let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
+    let mut out = Vec::new();
+    let mut batch: Vec<StateBagDelta> = Vec::with_capacity(deltas.len().min(MAX_STATE_BAGS_PER_BATCH));
+    let mut batch_bytes = 0usize;
+    for delta in deltas {
+        let item_bytes = estimate_state_bag_delta_wire_len(&delta);
+        if !batch.is_empty()
+            && (batch.len() >= MAX_STATE_BAGS_PER_BATCH || batch_bytes + item_bytes > max_body)
+        {
+            let to_send = std::mem::take(&mut batch);
+            batch_bytes = 0;
+            out.push(if to_send.len() == 1 {
+                ReliableMsg::StateBagDelta(to_send.into_iter().next().unwrap())
+            } else {
+                ReliableMsg::StateBagBatch(to_send)
+            });
+        }
+        batch_bytes += item_bytes;
+        batch.push(delta);
+    }
+    if !batch.is_empty() {
+        out.push(if batch.len() == 1 {
+            ReliableMsg::StateBagDelta(batch.into_iter().next().unwrap())
+        } else {
+            ReliableMsg::StateBagBatch(batch)
+        });
+    }
+    out
+}
 
 /// Global State Bag key carrying the TCP port of this server's asset HTTP endpoint on the
 /// server's own address (`0` = no asset server). Clients use it instead of UDP port + 2.
@@ -1271,6 +1369,11 @@ impl ClientTable {
     }
 
     #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [ClientSlot] {
+        self.slots.as_mut_slice()
+    }
+
+    #[inline(always)]
     fn index_of(&self, id: PlayerId) -> Option<usize> {
         let raw = usize::from(id.raw());
         if raw < self.id_to_idx.len() {
@@ -1344,9 +1447,43 @@ impl ClientTable {
         self.slots.iter_mut()
     }
 
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [ClientSlot] {
-        &mut self.slots
+    /// Splits all `ClientSlot`s into up to `max_chunks` contiguous owned chunks in order
+    /// for 100% safe parallel fanout over [`FanoutWorkerPool`].
+    fn take_chunks(&mut self, max_chunks: usize) -> Vec<Vec<ClientSlot>> {
+        let total = self.slots.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let n_chunks = max_chunks.max(1).min(total);
+        let chunk_size = total.div_ceil(n_chunks);
+        let mut out = Vec::with_capacity(n_chunks);
+        while !self.slots.is_empty() {
+            let take = chunk_size.min(self.slots.len());
+            out.push(self.slots.drain(..take).collect());
+        }
+        out
+    }
+
+    /// Restores chunks previously taken via [`Self::take_chunks`]. If every slot returned in
+    /// order (`restored_len == expected_len`), `id_to_idx` stays valid in O(1); if any worker
+    /// panicked and dropped its chunk, indices are cleanly rebuilt so the table never corrupts.
+    fn restore_chunks(&mut self, expected_len: usize, chunks: Vec<Vec<ClientSlot>>) {
+        self.slots.clear();
+        for mut chunk in chunks {
+            self.slots.append(&mut chunk);
+        }
+        if self.slots.len() != expected_len {
+            self.id_to_idx.fill(u32::MAX);
+            self.overflow.clear();
+            for (idx, slot) in self.slots.iter().enumerate() {
+                let raw = usize::from(slot.player_id.raw());
+                if raw < self.id_to_idx.len() {
+                    self.id_to_idx[raw] = idx as u32;
+                } else {
+                    self.overflow.insert(slot.player_id, idx);
+                }
+            }
+        }
     }
 
     fn keys(&self) -> impl Iterator<Item = PlayerId> + '_ {
@@ -1361,8 +1498,17 @@ const MAX_NAT_REBINDS_PER_WINDOW: u32 = 4;
 /// Minimum cooldown between consecutive NAT rebinds for a single session.
 const NAT_REBIND_COOLDOWN: Duration = Duration::from_millis(50);
 
+/// A broadcast reliable message a client has in its lane but has not been sent yet.
+struct OutboxEntry {
+    lane: ReliableLane,
+    seq: u32,
+    /// The encoded message, shared by all recipients. Only the packet header differs.
+    wire: Arc<[u8]>,
+}
+
 /// Per-worker reusable TX/AEAD scratch buffers for zero-allocation parallel fanout.
 struct WorkerTxScratch {
+    resends: Vec<Packet>,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
@@ -1371,6 +1517,7 @@ struct WorkerTxScratch {
 impl WorkerTxScratch {
     fn new() -> Self {
         Self {
+            resends: Vec::new(),
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             prio_candidates: Vec::with_capacity(128),
@@ -1379,20 +1526,31 @@ impl WorkerTxScratch {
 }
 
 /// Pre-encoded per-tick compact quantized player snapshot tables (encoded ONCE per actor).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CompactActorBuffers {
-    /// `(player_id, pos, is_dirty, routing_bucket, last_changed_tick)`
-    meta: Vec<(PlayerId, [f32; 3], bool, u32, u32)>,
+    /// `(player_id, pos, is_dirty, routing_bucket, last_changed_tick, veh_net_id)`
+    meta: Vec<(PlayerId, [f32; 3], bool, u32, u32, NetEntityId)>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
     far_steady_spans: Vec<(u32, u32)>,
     near_first: Vec<u8>,
     near_first_spans: Vec<(u32, u32)>,
+    /// V3 slim seated records (`V3_SCOPED_STATE_BAGS`, `TAG_COMPACT_STATE_SNAPSHOT_V3`):
+    /// strips 21 redundant bytes (`veh_model`/`veh_pos`/`veh_heading`) from seated players.
+    near_steady_slim: Vec<u8>,
+    near_steady_slim_spans: Vec<(u32, u32)>,
+    far_steady_slim: Vec<u8>,
+    far_steady_slim_spans: Vec<(u32, u32)>,
+    near_first_slim: Vec<u8>,
+    near_first_slim_spans: Vec<(u32, u32)>,
+    /// Length of the shortest record, so a budget in bytes gives the most records that fit.
+    min_record_len: usize,
 }
 
 impl CompactActorBuffers {
     fn clear(&mut self) {
+        self.min_record_len = usize::MAX;
         self.meta.clear();
         self.near_steady.clear();
         self.near_steady_spans.clear();
@@ -1400,6 +1558,12 @@ impl CompactActorBuffers {
         self.far_steady_spans.clear();
         self.near_first.clear();
         self.near_first_spans.clear();
+        self.near_steady_slim.clear();
+        self.near_steady_slim_spans.clear();
+        self.far_steady_slim.clear();
+        self.far_steady_slim_spans.clear();
+        self.near_first_slim.clear();
+        self.near_first_slim_spans.clear();
     }
 
     fn push_actor(
@@ -1433,16 +1597,63 @@ impl CompactActorBuffers {
         }
         let nf_end = self.near_first.len() as u32;
 
+        let nss_start = self.near_steady_slim.len() as u32;
+        if append_compact_player_state_wire_v3(state, true, false, true, &mut self.near_steady_slim)
+            .is_err()
+        {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            self.near_first.truncate(nf_start as usize);
+            self.near_steady_slim.truncate(nss_start as usize);
+            return;
+        }
+        let nss_end = self.near_steady_slim.len() as u32;
+
+        let fss_start = self.far_steady_slim.len() as u32;
+        if append_compact_player_state_wire_v3(state, false, false, true, &mut self.far_steady_slim)
+            .is_err()
+        {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            self.near_first.truncate(nf_start as usize);
+            self.near_steady_slim.truncate(nss_start as usize);
+            self.far_steady_slim.truncate(fss_start as usize);
+            return;
+        }
+        let fss_end = self.far_steady_slim.len() as u32;
+
+        let nfs_start = self.near_first_slim.len() as u32;
+        if append_compact_player_state_wire_v3(state, true, true, true, &mut self.near_first_slim)
+            .is_err()
+        {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            self.near_first.truncate(nf_start as usize);
+            self.near_steady_slim.truncate(nss_start as usize);
+            self.far_steady_slim.truncate(fss_start as usize);
+            self.near_first_slim.truncate(nfs_start as usize);
+            return;
+        }
+        let nfs_end = self.near_first_slim.len() as u32;
+
         self.meta.push((
             state.player_id,
             state.pos,
             dirty,
             routing_bucket,
             last_changed_tick,
+            state.veh_net_id,
         ));
+        self.min_record_len = self
+            .min_record_len
+            .min((ns_end - ns_start).min(fs_end - fs_start) as usize)
+            .min((nss_end - nss_start).min(fss_end - fss_start) as usize);
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
+        self.near_steady_slim_spans.push((nss_start, nss_end));
+        self.far_steady_slim_spans.push((fss_start, fss_end));
+        self.near_first_slim_spans.push((nfs_start, nfs_end));
     }
 }
 
@@ -1455,10 +1666,12 @@ const JOIN_INITIAL_BURST_PACKETS: usize = 48;
 const JOIN_DRAIN_PER_TICK: usize = 24;
 
 /// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CompactVehicleBuffers {
     /// (net_id_raw, pos, delivery, routing_bucket)
     meta: Vec<(u32, [f32; 3], VehicleDelivery, u32)>,
+    /// Driver inputs per vehicle (see [`relayed_inputs`]), index-aligned with `meta`.
+    inputs: Vec<Option<VehicleInputs>>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
@@ -1470,6 +1683,7 @@ struct CompactVehicleBuffers {
 impl CompactVehicleBuffers {
     fn clear(&mut self) {
         self.meta.clear();
+        self.inputs.clear();
         self.near_steady.clear();
         self.near_steady_spans.clear();
         self.far_steady.clear();
@@ -1505,16 +1719,27 @@ impl CompactVehicleBuffers {
 
         self.meta
             .push((veh.net_id.raw(), veh.pos, delivery, routing_bucket));
+        self.inputs.push(relayed_inputs(veh));
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
     }
 }
 
+/// The inputs observers get for `veh`: only while its owner sits in the driver seat, so a car
+/// whose driver got out never keeps the last throttle.
+fn relayed_inputs(veh: &VehicleState) -> Option<VehicleInputs> {
+    veh.inputs
+        .filter(|_| veh.owner.is_valid() && veh.seat_occupants.contains(&(0, veh.owner)))
+}
+
 #[derive(Clone, Copy)]
 enum VehicleDelivery {
     Changed,
     Settling { age: u32, occupied_stop: bool },
+    /// Moving vehicle held at `MAX_RELAY_EXTRAPOLATION_MS`: do not emit fake idle heartbeats
+    /// with zero velocity/displacement while waiting for the driver's next packet.
+    RelayCapped,
     Idle,
 }
 
@@ -1575,6 +1800,8 @@ impl VehicleDelivery {
                         age,
                         occupied_stop: last.occupied_stop,
                     }
+                } else if synthetic_relay_stop {
+                    Self::RelayCapped
                 } else {
                     Self::Idle
                 }
@@ -1599,6 +1826,7 @@ impl VehicleDelivery {
                             age < 2 * divisor && phase.is_multiple_of(divisor)
                         }
                 }
+                Self::RelayCapped => false,
                 Self::Idle => phase.is_multiple_of(IDLE_HEARTBEAT_DIVISOR),
             }
     }
@@ -1609,6 +1837,7 @@ struct LastVehicleBroadcast {
     next_repeat_age: u32,
     occupied_stop: bool,
     controls: (i8, [i16; 3]),
+    inputs: Option<VehicleInputs>,
     pose: ([f32; 3], [f32; 4], [f32; 3], u16),
     owner: PlayerId,
     seats: Vec<(i8, PlayerId)>,
@@ -1620,11 +1849,16 @@ impl LastVehicleBroadcast {
             || self.owner != veh.owner
             || self.seats != veh.seat_occupants
             || self.controls != americasm_proto::codec::quantized_vehicle_controls(veh)
+            || match (self.inputs, relayed_inputs(veh)) {
+                (Some(prev), Some(cur)) => cur.differs_noticeably(prev),
+                (prev, cur) => prev != cur,
+            }
     }
 
     fn record(&mut self, veh: &VehicleState) {
         self.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
         self.controls = americasm_proto::codec::quantized_vehicle_controls(veh);
+        self.inputs = relayed_inputs(veh);
         self.owner = veh.owner;
         // Reuse storage as the car moves with the same passengers.
         self.seats.clone_from(&veh.seat_occupants);
@@ -1745,12 +1979,37 @@ enum PeerDeparture {
     Disconnect,
 }
 
+/// One multiplication instead of SipHash, for tables keyed by ids the server assigns itself.
+/// The snapshot fanout looks up every player pair in them, every tick.
+#[derive(Clone, Debug, Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, id: u32) {
+        self.0 = (self.0 ^ u64::from(id)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+
 /// Compact inline bitset for O(1) zero-hash, zero-allocation first-sync tracking
-/// (covers IDs `0..1024` inline in 128 bytes, with small fallback Vec for IDs `>= 1024`).
+/// (covers IDs `0..1024` inline in 128 bytes, with a hash set for IDs `>= 1024`). Player ids
+/// are not reused until they wrap, so on a server that has seen 1024 joins every id is there.
 #[derive(Default)]
 struct SeenIdBitset {
     inline_bits: [u64; 16],
-    overflow: Vec<u32>,
+    overflow: HashSet<u32, IdBuildHasher>,
 }
 
 impl SeenIdBitset {
@@ -1769,8 +2028,8 @@ impl SeenIdBitset {
         let idx = (raw_id as usize) >> 6;
         if idx < self.inline_bits.len() {
             self.inline_bits[idx] |= 1u64 << (raw_id & 63);
-        } else if !self.overflow.contains(&raw_id) {
-            self.overflow.push(raw_id);
+        } else {
+            self.overflow.insert(raw_id);
         }
     }
 
@@ -1779,8 +2038,8 @@ impl SeenIdBitset {
         let idx = (raw_id as usize) >> 6;
         if idx < self.inline_bits.len() {
             self.inline_bits[idx] &= !(1u64 << (raw_id & 63));
-        } else if let Some(pos) = self.overflow.iter().position(|&v| v == raw_id) {
-            self.overflow.swap_remove(pos);
+        } else {
+            self.overflow.remove(&raw_id);
         }
     }
 
@@ -1838,7 +2097,7 @@ struct PeerDelivery {
 #[derive(Clone, Debug, Default)]
 struct PeerPriorityTable {
     inline: Vec<Option<PeerDelivery>>,
-    overflow: HashMap<u32, PeerDelivery>,
+    overflow: HashMap<u32, PeerDelivery, IdBuildHasher>,
 }
 
 impl PeerPriorityTable {
@@ -2075,6 +2334,8 @@ impl DriverFrame {
 }
 
 struct ClientSlot {
+    /// Broadcasts in `reliable` that [`Server::flush_outboxes`] still has to send.
+    outbox: VecDeque<OutboxEntry>,
     player_id: PlayerId,
     addr: SocketAddr,
     identity_id: PlayerIdentityId,
@@ -2100,6 +2361,10 @@ struct ClientSlot {
     has_acked_snapshot: bool,
     egress_budget_bytes: f64,
     egress_bytes_sent: u64,
+    /// Dedicated voice egress token bucket (isolated from sync `egress_budget_bytes` so
+    /// multi-speaker voice bursts never starve movement/vehicle snapshot budgets).
+    voice_egress_budget_bytes: f64,
+    voice_egress_last_refill: Instant,
     peer_priority: PeerPriorityTable,
     nat_rebind_window_start: Instant,
     nat_rebinds_in_window: u32,
@@ -2122,8 +2387,23 @@ struct ClientSlot {
     /// Recent driver poses, keyed by the car that actually accepted the driver.
     recent_seated_frames: VecDeque<DriverFrame>,
     /// Paced post-join reliable messages (overflow peers / state bags / doors) drained smoothly
-    /// across ticks so large 64-player servers never overflow `ReplayWindow` (256) on join.
+    /// across ticks so large servers never overflow `ReplayWindow` (1024) on join.
     pending_join_msgs: VecDeque<ReliableMsg>,
+    /// Deferred legacy 2.0 remote `Player`/`Entity` state bags held briefly on join so V3 peers
+    /// negotiating `V3_SCOPED_STATE_BAGS` discard them before a single out-of-scope bag is sent.
+    pending_legacy_remote_bags: VecDeque<ReliableMsg>,
+    /// Timestamp after which `pending_legacy_remote_bags` are released for silent legacy V2 peers.
+    legacy_remote_bags_release_at: Instant,
+    /// Last timestamp this player transmitted an accepted voice frame (2 s priority signal).
+    last_voice_active: Option<Instant>,
+    /// Last timestamp this player fired or took a validated combat hit (5 s priority signal).
+    last_combat_active: Option<Instant>,
+    /// Sorted `(raw_player_id, LodTier)` currently inside this client's `SpatialHashGrid` scope.
+    scoped_actors: Vec<(u32, LodTier)>,
+    /// Sorted `(raw_vehicle_net_id, LodTier)` currently inside this client's `SpatialHashGrid` scope.
+    scoped_vehicles: Vec<(u32, LodTier)>,
+    /// Sorted raw `NetEntityId`s (vehicles, peds, props) currently inside this client's scope.
+    scoped_entities_all: Vec<u32>,
     last_self_death_report: Option<Instant>,
     /// Monotonic life generation incremented on every authoritative respawn or revive (B09).
     life_generation: u32,
@@ -2151,12 +2431,29 @@ struct ClientSlot {
     negotiated_lmp3_caps: Lmp3Capabilities,
     /// Single-shot guard for post-handshake `EVENT_LMP3_HELLO` (`M2-LMP3-01`).
     lmp3_hello_received: bool,
+    /// Entities this V3 peer has ACKed spawning locally (`V3_ENTITY_SPAWN_ACK`), gating
+    /// ownership migration strictly to peers that already have the entity materialized.
+    spawned_entities: BTreeSet<NetEntityId>,
+    /// Set once this peer sends its first `EVENT_LMP3_ENTITY_SPAWN_ACK`.
+    spawn_ack_ever_received: bool,
+    /// First instant an entity entered this peer's spatial scope (deadlock grace reference).
+    first_scoped_entity_at: Option<Instant>,
+    /// Remote `BagTarget`s (`Player(other)` / `Entity(_)`) actually transmitted to this peer,
+    /// enabling exact stale-bag pruning on late `EVENT_LMP3_HELLO` or unanchored join transitions.
+    sent_scoped_bag_targets: BTreeSet<BagTarget>,
     /// Build descriptor the client sent after `Welcome`; `None` for clients up to 2.0.0.
     build_info: Option<BuildInfo>,
     /// Set once the handshake build descriptor was taken (it is exempt from the event budget once).
     build_info_seen: bool,
     federated_identities: Vec<String>,
 }
+
+/// Hard per-client cap on tracked `V3_ENTITY_SPAWN_ACK` IDs to bound memory under floods.
+const MAX_CLIENT_SPAWNED_ENTITIES: usize = 2048;
+
+/// Grace window before falling back to scope membership if a peer advertising
+/// `V3_ENTITY_SPAWN_ACK` has never sent a single spawn ACK, preventing permanent migration deadlock.
+const SPAWN_ACK_DEADLOCK_GRACE: Duration = Duration::from_secs(10);
 
 impl ClientSlot {
     /// Returns `true` unless the peer explicitly reported a pre-2.0 (`1.x`) build descriptor
@@ -2168,6 +2465,73 @@ impl ClientSlot {
                 .build_info
                 .as_ref()
                 .is_none_or(|b| !b.release.starts_with("1."))
+    }
+
+    /// Returns `true` when this peer negotiated `V3_SCOPED_STATE_BAGS` scope-driven state bags.
+    #[inline]
+    fn uses_scoped_state_bags(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_SCOPED_STATE_BAGS)
+    }
+
+    /// Returns `true` when this peer negotiated `V3_OWNERSHIP_EPOCH` monotonic epoch fencing.
+    #[inline]
+    fn uses_ownership_epoch(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_OWNERSHIP_EPOCH)
+    }
+
+    /// Returns `true` when this peer negotiated `V3_ENTITY_SPAWN_ACK` migration gating.
+    #[inline]
+    fn uses_entity_spawn_ack(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_ENTITY_SPAWN_ACK)
+    }
+
+    /// Returns `true` when this peer negotiated `V3_VEHICLE_EXTENDED` change-only vehicle relay.
+    #[inline]
+    fn uses_vehicle_extended(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED)
+    }
+
+    /// Returns `true` when this peer negotiated `V3_VEHICLE_TIMESTAMP` sender capture stamps.
+    #[inline]
+    fn uses_vehicle_timestamp(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP)
+    }
+
+    /// Returns `true` when this peer is eligible to receive ownership of `net_id`:
+    /// legacy 2.0 peers without `V3_ENTITY_SPAWN_ACK` stay eligible for crossplay, while
+    /// V3 peers advertising `V3_ENTITY_SPAWN_ACK` must have ACKed spawning `net_id` (with a
+    /// bounded fallback to active scope membership if a peer never emits any spawn ACK).
+    #[inline]
+    fn has_spawned_entity(&self, net_id: NetEntityId, now: Instant) -> bool {
+        if !self.uses_entity_spawn_ack() || self.spawned_entities.contains(&net_id) {
+            return true;
+        }
+        if self.spawn_ack_ever_received {
+            return false;
+        }
+        self.first_scoped_entity_at
+            .is_some_and(|first| now.saturating_duration_since(first) >= SPAWN_ACK_DEADLOCK_GRACE)
+            && self.scoped_entities_all.binary_search(&net_id.raw()).is_ok()
+    }
+
+    /// Returns `true` when `target` is replicated to this V3 scoped-state-bag observer:
+    /// always `Global`, always `Player(self)`, and otherwise only targets in current spatial scope.
+    #[inline]
+    fn is_bag_target_in_scope(&self, target: BagTarget) -> bool {
+        match target {
+            BagTarget::Global => true,
+            BagTarget::Player(pid) if pid == self.player_id => true,
+            BagTarget::Player(pid) => self
+                .scoped_actors
+                .binary_search_by_key(&u32::from(pid.raw()), |&(id, _)| id)
+                .is_ok(),
+            BagTarget::Entity(nid) => self.scoped_entities_all.binary_search(&nid.raw()).is_ok(),
+        }
     }
 }
 
@@ -2576,7 +2940,7 @@ const ENDED_SESSION_MAX_RESENDS: u8 = 40;
 
 pub struct Server {
     config: ServerConfig,
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     resources: Vec<String>,
     server_identity: PlayerIdentity,
@@ -2584,6 +2948,8 @@ pub struct Server {
     allowed_build_hashes: Vec<[u8; 32]>,
     db: Option<ServerDb>,
     bans: BanList,
+    /// Bounds how often `OnSuspiciousAction` fires per player and category.
+    suspicious_hook_gate: crate::security::SuspiciousHookGate,
     whitelist: BTreeSet<String>,
     ip_guard: IpGuard,
     discover_global_bucket: TokenBucket,
@@ -2674,16 +3040,33 @@ pub struct Server {
     vehicles: HashMap<NetEntityId, VehicleRecord>,
     owner_vehicle: HashMap<PlayerId, NetEntityId>,
     ephemeral_vehicles: BTreeSet<NetEntityId>,
+    /// Provisional driver vehicles minted solely from an anonymous `PlayerState` (`veh_net_id=NONE`)
+    /// before any verified `LocalVehicleState` or server spawn backs them (`SEC-CRIT-02` + `SYNC-RB-04`).
+    provisional_unverified_vehicles: BTreeSet<NetEntityId>,
     last_broadcast_vehicles: HashMap<NetEntityId, LastVehicleBroadcast>,
     /// `(owner, owner clock ms)` of the latest accepted update per vehicle, for relaying each
     /// vehicle as of the broadcast instant on its driver's own timeline.
     vehicle_relay_stamps: HashMap<NetEntityId, (PlayerId, u64)>,
     /// Vehicles deleted since the last broadcast; clients that have them are told to drop them.
     pending_vehicle_removals: Vec<NetEntityId>,
+    /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
+    vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
+    /// Optional server allowlist of validated livery archetype hashes (`V3_VEHICLE_EXTENDED`).
+    /// When empty, any non-zero client livery hash from an authorized owner/driver is accepted.
+    allowed_livery_hashes: BTreeSet<u64>,
 
     rx_packets: u64,
     tx_packets: u64,
     rx_dropped_packets: u64,
+    replay_window_drops: u64,
+    /// Cumulative encrypted egress bytes transmitted for world sync (player/vehicle snapshots).
+    sync_egress_bytes_total: u64,
+    /// Cumulative encrypted egress bytes transmitted for voice fanout (isolated from sync budget).
+    voice_egress_bytes_total: u64,
+    /// Verified Ed25519 priority reconnect slots (`identity_id -> expires_unix_secs`).
+    reconnect_priority_slots: HashMap<String, u64>,
+    /// Consumed single-use [`ReconnectPriorityToken`] nonces (`nonce -> expires_unix_secs`).
+    consumed_reconnect_nonces: HashMap<[u8; 16], u64>,
     /// Last time a UDP receive error was logged, and how many were suppressed since (rate limit).
     udp_recv_err_logged_at: Option<Instant>,
     udp_recv_err_suppressed: u64,
@@ -2692,9 +3075,14 @@ pub struct Server {
     plain_rx_buf: Vec<u8>,
 
     // Pre-allocated scratch buffers reused across 30 Hz `Server::step()` ticks (0 steady-state allocs).
-    compact_actors: CompactActorBuffers,
-    compact_vehicles: CompactVehicleBuffers,
+    compact_actors: Arc<CompactActorBuffers>,
+    compact_vehicles: Arc<CompactVehicleBuffers>,
     worker_scratches: Vec<WorkerTxScratch>,
+    /// Player count from which broadcasts wait for [`Self::flush_outboxes`].
+    defer_broadcasts_from: usize,
+    /// Broadcast messages waiting in the clients' outboxes, all clients together.
+    outbox_pending: usize,
+    outbox_cursor: usize,
     scratch_player_positions: Vec<(PlayerId, [f32; 3], u32)>,
     /// Players a script revived while the `playerDied` hook ran (e.g. an instant hospital
     /// respawn); the built-in respawn then stays out of the way.
@@ -2717,11 +3105,17 @@ pub struct Server {
     onesync_scope_leaves_total: u64,
     onesync_epoch_migrations_total: u64,
     onesync_stale_epoch_rejects_total: u64,
+    /// Near, mid and far scope entries counted so far in the current refresh cycle.
+    onesync_scope_counts: [usize; 3],
     onesync_last_near_count: usize,
     onesync_last_mid_count: usize,
     onesync_last_far_count: usize,
     scratch_scoped_entities: Vec<ScopedEntity>,
     scratch_scope_entries: Vec<ScopeEntry>,
+    scratch_scope_delta: ScopeDelta,
+    scratch_untracked_query: Vec<usize>,
+    /// Persistent parked worker pool replacing per-tick `std::thread::scope` OS thread creation.
+    fanout_pool: FanoutWorkerPool,
 
     // V3 Anti-Cheat v2, 3-min QueueGraceTable, BLAKE3 SaltedBanMatcher, and .ampcap recorder.
     anticheat_v2: AntiCheatEngine,
@@ -2932,7 +3326,7 @@ impl Server {
         let audit_log = AdminAuditLog::new(config.admin_audit_path.clone());
         let ip_guard = IpGuard::new(config.rate_limit);
 
-        let mut state_bags = StateBagStore::new();
+        let mut state_bags = StateBagStore::for_max_players(usize::from(config.max_players));
         for (k, v) in &config.replicated_convars {
             state_bags.apply_authoritative(
                 BagTarget::Global,
@@ -3403,7 +3797,7 @@ impl Server {
             ..SpDisableSwitches::default()
         };
 
-        let mut entity_authority = EntityAuthority::new();
+        let mut entity_authority = EntityAuthority::with_max_players(config.max_players);
         let mut max_persisted_vid = 0u32;
         for pv in persisted_vehicles {
             max_persisted_vid = max_persisted_vid.max(pv.net_id);
@@ -3519,7 +3913,7 @@ impl Server {
 
         let mut server = Self {
             config,
-            socket,
+            socket: Arc::new(socket),
             local_addr,
             resources,
             server_identity,
@@ -3527,6 +3921,7 @@ impl Server {
             allowed_build_hashes,
             db,
             bans,
+            suspicious_hook_gate: crate::security::SuspiciousHookGate::default(),
             whitelist,
             ip_guard,
             discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
@@ -3603,20 +3998,31 @@ impl Server {
             vehicles: HashMap::new(),
             owner_vehicle: HashMap::new(),
             ephemeral_vehicles: BTreeSet::new(),
+            provisional_unverified_vehicles: BTreeSet::new(),
             last_broadcast_vehicles: HashMap::new(),
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
+            vehicle_extended: HashMap::new(),
+            allowed_livery_hashes: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
             rx_dropped_packets: 0,
+            replay_window_drops: 0,
+            sync_egress_bytes_total: 0,
+            voice_egress_bytes_total: 0,
+            reconnect_priority_slots: HashMap::new(),
+            consumed_reconnect_nonces: HashMap::new(),
             udp_recv_err_logged_at: None,
             udp_recv_err_suppressed: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
-            compact_actors: CompactActorBuffers::default(),
-            compact_vehicles: CompactVehicleBuffers::default(),
+            compact_actors: Arc::new(CompactActorBuffers::default()),
+            compact_vehicles: Arc::new(CompactVehicleBuffers::default()),
             worker_scratches: (0..8).map(|_| WorkerTxScratch::new()).collect(),
+            defer_broadcasts_from: PARALLEL_FANOUT_THRESHOLD,
+            outbox_pending: 0,
+            outbox_cursor: 0,
             scratch_player_positions: Vec::with_capacity(64),
             script_revived_in_hook: BTreeSet::new(),
             scratch_voice_listeners: Vec::with_capacity(64),
@@ -3635,11 +4041,15 @@ impl Server {
             onesync_scope_leaves_total: 0,
             onesync_epoch_migrations_total: 0,
             onesync_stale_epoch_rejects_total: 0,
+            onesync_scope_counts: [0; 3],
             onesync_last_near_count: 0,
             onesync_last_mid_count: 0,
             onesync_last_far_count: 0,
             scratch_scoped_entities: Vec::with_capacity(128),
             scratch_scope_entries: Vec::with_capacity(128),
+            scratch_scope_delta: ScopeDelta::default(),
+            scratch_untracked_query: Vec::with_capacity(128),
+            fanout_pool: FanoutWorkerPool::new(8),
             anticheat_v2,
             anticheat_findings: VecDeque::with_capacity(64),
             anticheat_last_emit: HashMap::new(),
@@ -3969,6 +4379,9 @@ impl Server {
                 client.routing_bucket = bucket;
                 client.seen_peers.clear();
                 client.seen_vehicles.clear();
+                client.scoped_actors.clear();
+                client.scoped_vehicles.clear();
+                client.scoped_entities_all.clear();
             }
         } else if let Some(bot) = self.bots.get_mut(&player_id) {
             old_bucket = Some(bot.routing_bucket);
@@ -3987,7 +4400,7 @@ impl Server {
             let auth = &self.entity_authority;
             if let Some(client) = self.clients.get_mut(&player_id) {
                 // Strip stale old-bucket peer joins and entity bag deltas/batches queued during join (S10).
-                client.pending_join_msgs.retain_mut(|msg| match msg {
+                let retain_bag_msg = |msg: &mut ReliableMsg| match msg {
                     ReliableMsg::PlayerJoin { .. } => false,
                     ReliableMsg::StateBagDelta(delta) => match delta.target {
                         BagTarget::Entity(net_id) => auth.bucket_of(net_id) == bucket,
@@ -4001,7 +4414,9 @@ impl Server {
                         !deltas.is_empty()
                     }
                     _ => true,
-                });
+                };
+                client.pending_join_msgs.retain_mut(retain_bag_msg);
+                client.pending_legacy_remote_bags.retain_mut(retain_bag_msg);
             }
         }
         let now = Instant::now();
@@ -5254,6 +5669,7 @@ impl Server {
                 }
                 if let Some(mp) = patch.max_players {
                     self.config.max_players = mp.clamp(1, americasm_proto::MAX_ALLOWED_PLAYERS);
+                    self.entity_authority.set_max_players(self.config.max_players);
                     toml_updates.push((
                         "server",
                         &["max_players"][..],
@@ -6201,7 +6617,9 @@ impl Server {
         self.owner_vehicle.retain(|_, id| *id != net_id);
         self.vehicle_relay_stamps.remove(&net_id);
         self.last_broadcast_vehicles.remove(&net_id);
+        self.vehicle_extended.remove(&net_id);
         for client in self.clients.values_mut() {
+            client.spawned_entities.remove(&net_id);
             if client.latest_state.veh_net_id == net_id {
                 Self::clear_player_seat(&mut client.latest_state);
             }
@@ -6996,6 +7414,141 @@ impl Server {
         self.clients.len()
     }
 
+    /// Returns total encrypted packets dropped by `ReplayWindow` across all sessions.
+    pub fn replay_window_drops(&self) -> u64 {
+        self.replay_window_drops
+    }
+
+    /// Returns the server's Ed25519 public verifying key bytes (used to verify
+    /// [`ReconnectPriorityToken`] signatures across server restarts).
+    pub fn server_ed25519_pubkey(&self) -> [u8; 32] {
+        self.server_identity.verifying_key_bytes()
+    }
+
+    /// Returns the active dynamically scaled global entity caps (`vehicles`/`peds`/`props`).
+    pub fn entity_caps(&self) -> DynamicEntityCaps {
+        self.entity_authority.caps()
+    }
+
+    /// Returns cumulative encrypted egress bytes transmitted for `(sync, voice)`.
+    pub fn egress_bytes_totals(&self) -> (u64, u64) {
+        (self.sync_egress_bytes_total, self.voice_egress_bytes_total)
+    }
+
+    /// Returns a connected client's remaining sync egress budget in bytes (for diagnostics/tests).
+    pub fn client_sync_egress_budget(&self, player_id: PlayerId) -> Option<f64> {
+        self.clients.get(&player_id).map(|c| c.egress_budget_bytes)
+    }
+
+    /// Announces a graceful server restart to all connected peers, signing a unique Ed25519
+    /// [`ReconnectPriorityToken`] per player and pre-granting their priority reconnect slot.
+    ///
+    /// 100% 2.0-compatible: transmitted over reliable [`EVENT_LMP3_SERVER_RESTARTING`] so legacy
+    /// 2.0 clients ignore it safely while V3 clients enter the holding screen with their token.
+    pub fn announce_graceful_restart(
+        &mut self,
+        reconnect_after_s: u16,
+        reason: &str,
+        token_ttl_secs: u64,
+        now: Instant,
+    ) -> Vec<(PlayerId, ReconnectPriorityToken)> {
+        let now_unix = BanList::now_unix_secs();
+        let ttl = token_ttl_secs.max(30);
+        let peers: Vec<(PlayerId, String)> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, c.identity_id.as_str().to_owned()))
+            .collect();
+        let mut issued = Vec::with_capacity(peers.len());
+        for (idx, (pid, identity_id)) in peers.into_iter().enumerate() {
+            let mut nonce = [0u8; 16];
+            let r0 = generate_random_8().unwrap_or_else(|_| {
+                now_unix.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()
+            });
+            let r1 = generate_random_8().unwrap_or_else(|_| {
+                (idx as u64 ^ u64::from(pid.raw()))
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    .to_le_bytes()
+            });
+            nonce[..8].copy_from_slice(&r0);
+            nonce[8..].copy_from_slice(&r1);
+            let token = ReconnectPriorityToken::sign(
+                &self.server_identity,
+                identity_id.clone(),
+                now_unix,
+                ttl,
+                nonce,
+            );
+            self.reconnect_priority_slots
+                .insert(identity_id.clone(), token.expires_unix_secs);
+            self.queue_grace.record_disconnect(&identity_id, now);
+            let notice = ServerRestarting {
+                reconnect_after_s,
+                reason: reason.to_owned(),
+                priority_token: token.clone(),
+            };
+            let _ = self.queue_client_reliable(
+                pid,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::NONE,
+                    target: EventTarget::Player(pid),
+                    name: EVENT_LMP3_SERVER_RESTARTING.to_owned(),
+                    payload: notice.encode(),
+                },
+                now,
+            );
+            issued.push((pid, token));
+        }
+        issued
+    }
+
+    /// Verifies an Ed25519-signed [`ReconnectPriorityToken`] for `identity_id` (including
+    /// single-use nonce replay protection) and grants a guaranteed priority reconnect slot.
+    pub fn verify_and_grant_reconnect_token(
+        &mut self,
+        token: &ReconnectPriorityToken,
+        identity_id: &str,
+        now_unix_secs: u64,
+        now: Instant,
+    ) -> bool {
+        self.reconnect_priority_slots
+            .retain(|_, exp| *exp >= now_unix_secs);
+        self.consumed_reconnect_nonces
+            .retain(|_, exp| *exp >= now_unix_secs);
+        let pub_bytes = self.server_identity.verifying_key_bytes();
+        if !token.verify(&pub_bytes, identity_id, now_unix_secs) {
+            return false;
+        }
+        if self.consumed_reconnect_nonces.contains_key(&token.nonce) {
+            return false;
+        }
+        while self.consumed_reconnect_nonces.len() >= 4096 {
+            let Some(oldest) = self
+                .consumed_reconnect_nonces
+                .iter()
+                .min_by_key(|&(_, &exp)| exp)
+                .map(|(&nonce, _)| nonce)
+            else {
+                break;
+            };
+            self.consumed_reconnect_nonces.remove(&oldest);
+        }
+        self.consumed_reconnect_nonces
+            .insert(token.nonce, token.expires_unix_secs);
+        self.reconnect_priority_slots
+            .insert(identity_id.to_owned(), token.expires_unix_secs);
+        self.queue_grace.record_disconnect(identity_id, now);
+        true
+    }
+
+    #[inline]
+    fn has_priority_reconnect_slot(&self, identity_id: &str, now_unix_secs: u64) -> bool {
+        self.reconnect_priority_slots
+            .get(identity_id)
+            .is_some_and(|&exp| exp >= now_unix_secs)
+    }
+
     pub fn bot_count(&self) -> usize {
         self.bots.len()
     }
@@ -7493,6 +8046,18 @@ impl Server {
                 ),
                 Err(err) => (format!("Failed to restart '{name}': {err}"), false),
             },
+            ServerCommand::GracefulRestart { seconds, reason } => {
+                let ttl_secs = u64::from(seconds).saturating_add(300);
+                let issued =
+                    self.announce_graceful_restart(seconds, &reason, ttl_secs, Instant::now());
+                (
+                    format!(
+                        "Announced graceful restart in {seconds}s ({reason}); issued {} priority reconnect token(s).",
+                        issued.len()
+                    ),
+                    false,
+                )
+            }
             ServerCommand::Ensure(name) => match self.ensure_resource(&name) {
                 Ok(started) if started.is_empty() => {
                     (format!("Resource '{name}' already running."), false)
@@ -8091,6 +8656,7 @@ impl Server {
             for net_id in evicted {
                 self.vehicles.remove(&net_id);
                 self.ephemeral_vehicles.remove(&net_id);
+                self.provisional_unverified_vehicles.remove(&net_id);
                 self.last_broadcast_vehicles.remove(&net_id);
                 self.state_bags.remove_entity(net_id);
                 // Clears it from every client's seen set when the removal goes out.
@@ -8143,62 +8709,12 @@ impl Server {
         }
 
         phases[2] = take_lap_us(&mut lap);
+        // Broadcasts queued in this step or left over from the last one. They stop early enough
+        // for the next tick to start on time.
+        let spare = self.next_broadcast_at().saturating_duration_since(lap);
+        self.flush_outboxes(now, lap + spare.clamp(OUTBOX_MIN_BUDGET, OUTBOX_MAX_BUDGET));
         // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
-        {
-            let socket = &self.socket;
-            let tx_buf = &mut self.tx_buf;
-            let wire_tx_buf = &mut self.wire_tx_buf;
-            let tx_packets = &mut self.tx_packets;
-            let scratch_resends = &mut self.scratch_resends;
-            for client in self.clients.values_mut() {
-                if ran_tick {
-                    client.resends_remaining = americasm_proto::MAX_RETRANSMITS_PER_TICK;
-                }
-                client.reliable.prepare_resends_into(
-                    now,
-                    DEFAULT_RESEND_INTERVAL,
-                    scratch_resends,
-                    client.resends_remaining,
-                );
-                client.resends_remaining -= scratch_resends.len();
-                for pkt in scratch_resends.iter() {
-                    if let Err(err) = encode_packet_into(pkt, tx_buf) {
-                        tracing::error!(client_id = %client.player_id, %err, "failed to encode resend packet");
-                        continue;
-                    }
-                    if send_tx_buf_encrypted(
-                        socket,
-                        tx_buf,
-                        wire_tx_buf,
-                        tx_packets,
-                        client.addr,
-                        &mut client.cipher,
-                    ) {
-                        client.reliable.commit_resend(pkt.header, now);
-                        charge_non_motion_egress(client, wire_tx_buf.len());
-                    }
-                }
-                while client.reliable.needs_ack() {
-                    let hdr = client.reliable.prepare_ack_only_header();
-                    if encode_ack_only_into(hdr, tx_buf).is_ok()
-                        && send_tx_buf_encrypted(
-                            socket,
-                            tx_buf,
-                            wire_tx_buf,
-                            tx_packets,
-                            client.addr,
-                            &mut client.cipher,
-                        )
-                    {
-                        client.reliable.commit_ack(hdr);
-                        charge_non_motion_egress(client, wire_tx_buf.len());
-                    } else {
-                        // Leave the ACK dirty for a later poll without spinning here.
-                        break;
-                    }
-                }
-            }
-        }
+        self.send_resends_and_acks(now, ran_tick);
 
         phases[3] = take_lap_us(&mut lap);
         self.poll_written_clips();
@@ -8320,6 +8836,76 @@ impl Server {
         }
     }
 
+    /// Sends every client's due retransmits and pending acknowledgements, on worker threads when
+    /// many clients have some: a burst of broadcasts makes the whole server retransmit at once.
+    fn send_resends_and_acks(&mut self, now: Instant, ran_tick: bool) {
+        let mut busy = 0usize;
+        for client in self.clients.values_mut() {
+            if ran_tick {
+                client.resends_remaining = americasm_proto::MAX_RETRANSMITS_PER_TICK;
+            }
+            busy += usize::from(has_resends_or_acks(client, now));
+        }
+        self.scratch_resends.clear();
+        if busy == 0 || self.clients.is_empty() {
+            return;
+        }
+        let client_count = self.clients.len();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(self.worker_scratches.len())
+            .min(busy / BUSY_CLIENTS_PER_RESEND_WORKER)
+            .min(client_count);
+        let sent = if workers < 2 {
+            send_resends_and_acks_chunk(
+                self.clients.as_mut_slice(),
+                now,
+                &self.socket,
+                &mut self.tx_buf,
+                &mut self.wire_tx_buf,
+                &mut self.scratch_resends,
+            )
+        } else {
+            let client_chunks = self.clients.take_chunks(workers);
+            let active_chunks = client_chunks.len();
+            let taken_scratches: Vec<WorkerTxScratch> =
+                self.worker_scratches.drain(..active_chunks).collect();
+            let items: Vec<(Vec<ClientSlot>, WorkerTxScratch)> =
+                client_chunks.into_iter().zip(taken_scratches).collect();
+            let socket = Arc::clone(&self.socket);
+            let (results, panics) =
+                self.fanout_pool
+                    .dispatch(items, move |(mut client_chunk, mut scratch)| {
+                        let sent = send_resends_and_acks_chunk(
+                            &mut client_chunk,
+                            now,
+                            &socket,
+                            &mut scratch.tx_buf,
+                            &mut scratch.wire_tx_buf,
+                            &mut scratch.resends,
+                        );
+                        (client_chunk, scratch, sent)
+                    });
+            if panics > 0 {
+                tracing::error!(panics, "retransmit worker panicked");
+            }
+            let mut restored_chunks = Vec::with_capacity(active_chunks);
+            let mut sent_total = 0u64;
+            for res in results {
+                if let Some((chunk, scratch, local_sent)) = res {
+                    restored_chunks.push(chunk);
+                    self.worker_scratches.push(scratch);
+                    sent_total = sent_total.saturating_add(local_sent);
+                } else {
+                    self.worker_scratches.push(WorkerTxScratch::new());
+                }
+            }
+            self.clients.restore_chunks(client_count, restored_chunks);
+            sent_total
+        };
+        self.tx_packets = self.tx_packets.saturating_add(sent);
+    }
+
     /// Rate-limit reports for long steps and late publication starts together.
     fn report_slow_tick(&mut self, now: Instant, elapsed_us: u64, phases: &[u64; STEP_PHASES.len()]) {
         if (!self.publication.missed && elapsed_us <= duration_us(self.tick_interval))
@@ -8379,9 +8965,14 @@ impl Server {
         self.tick_deadline_misses
     }
 
-    /// Notifies all connected clients that the server is shutting down cleanly.
+    /// Notifies all connected clients that the server is shutting down cleanly, issuing signed
+    /// [`ReconnectPriorityToken`]s so returning players receive priority admission across restarts.
     pub fn shutdown(&mut self) {
         let now = Instant::now();
+        if !self.clients.is_empty() {
+            let _ = self.announce_graceful_restart(15, "server shutting down", 300, now);
+        }
+        self.flush_outboxes(now, now + OUTBOX_FINAL_BUDGET);
         let ids: Vec<PlayerId> = self.clients.keys().collect();
         for id in ids {
             if let Some(mut client) = self.clients.remove(&id) {
@@ -8394,6 +8985,7 @@ impl Server {
                 self.send_encrypted_raw(client.addr, &mut client.cipher, &pkt);
             }
         }
+        self.outbox_pending = 0;
         self.pending_sessions.clear();
         self.connecting_queue.clear();
         self.connecting_addr_to_token.clear();
@@ -8411,6 +9003,7 @@ impl Server {
         self.vehicles.clear();
         self.owner_vehicle.clear();
         self.ephemeral_vehicles.clear();
+        self.provisional_unverified_vehicles.clear();
         self.entity_authority.clear();
         self.lag_comp.clear();
         self.voice_router.clear();
@@ -8494,6 +9087,9 @@ impl Server {
                         None => return,
                     };
                     if let Err(err) = decrypt_res {
+                        if matches!(err, CryptoError::ReplayDetected(_)) {
+                            self.replay_window_drops = self.replay_window_drops.saturating_add(1);
+                        }
                         // NEVER kick or IP-ban on failed AEAD/replay — could be spoofed off-path UDP!
                         tracing::debug!(
                             security_event = "aead_or_replay_rejected",
@@ -8919,11 +9515,28 @@ impl Server {
                     return;
                 }
 
-                // Check server capacity (unless reconnecting from same socket or holding a crash-grace slot).
+                // Verify optional pre-join LMP3 `ReconnectPriorityToken` trailer BEFORE the
+                // server-full gate so returning players after a full server process restart can
+                // claim guaranteed priority admission even when the server is at `max_players`.
+                if let Ok(Some(reconnect_tok)) = parse_client_auth_reconnect_token(raw) {
+                    let _ = self.verify_and_grant_reconnect_token(
+                        &reconnect_tok,
+                        res.identity_id.as_str(),
+                        now_unix,
+                        now,
+                    );
+                }
+
+                // Check server capacity (unless reconnecting from same socket, holding a crash-grace
+                // slot, or holding a verified graceful-restart priority slot).
                 let is_existing = self.addr_to_id.contains_key(&src);
                 let has_crash_grace = self
                     .queue_grace
-                    .has_active_grace(res.identity_id.as_str(), now);
+                    .has_active_grace(res.identity_id.as_str(), now)
+                    || self.has_priority_reconnect_slot(
+                        res.identity_id.as_str(),
+                        BanList::now_unix_secs(),
+                    );
                 if !is_existing
                     && !has_crash_grace
                     && self.total_player_count() >= usize::from(self.config.max_players)
@@ -9074,7 +9687,11 @@ impl Server {
         // Peek only: `finalize_client_join` consumes the hold and re-checks capacity (grace-01).
         let has_crash_grace = self
             .queue_grace
-            .has_active_grace(pending.identity_id.as_str(), now);
+            .has_active_grace(pending.identity_id.as_str(), now)
+            || self.has_priority_reconnect_slot(
+                pending.identity_id.as_str(),
+                BanList::now_unix_secs(),
+            );
         if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
@@ -9294,6 +9911,13 @@ impl Server {
         if self.resource_mgr.catalog().running().is_empty() {
             return;
         }
+        // Nobody listens: skip the dispatch and the script flush it would cost (a chat flood
+        // reports every message it sends).
+        if !self.resource_mgr.has_server_hook_handler("OnSuspiciousAction")
+            || !self.suspicious_hook_gate.admit(client_id, category, now)
+        {
+            return;
+        }
         let strikes = self
             .clients
             .get(&client_id)
@@ -9378,9 +10002,15 @@ impl Server {
             self.remove_client(old_id, "reconnected", now);
         }
 
+        let now_unix = BanList::now_unix_secs();
+        let has_priority_slot = self
+            .reconnect_priority_slots
+            .remove(pending.identity_id.as_str())
+            .is_some_and(|exp| exp >= now_unix);
         let has_crash_grace = self
             .queue_grace
-            .consume_grace(pending.identity_id.as_str(), now);
+            .consume_grace(pending.identity_id.as_str(), now)
+            || has_priority_slot;
         if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
@@ -9541,12 +10171,14 @@ impl Server {
         for manifest_pkt in self.build_resource_manifest_packets(None) {
             extra_msgs.push(ReliableMsg::ResourceManifest(manifest_pkt));
         }
-        // Full-sync all replicated State Bags in MTU-safe `StateBagBatch` chunks so large servers
-        // never overflow the client's ReplayWindow or MAX_IN_FLIGHT on join (`P1-03`).
+        // Sync `Global` + `Player(self)` replicated State Bags immediately on join; defer remote
+        // `Player(other)` / `Entity` bags briefly so V3 peers negotiating `V3_SCOPED_STATE_BAGS`
+        // drop out-of-scope bags completely (fixing the 512p join-burst cliff) while 2.0 peers
+        // still receive full fallback bags cleanly.
+        let mut pending_legacy_remote_bags = VecDeque::new();
         {
-            let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
-            let mut batch: Vec<StateBagDelta> = Vec::new();
-            let mut batch_bytes = 0usize;
+            let mut immediate_deltas: Vec<StateBagDelta> = Vec::new();
+            let mut remote_deltas: Vec<StateBagDelta> = Vec::new();
             for delta in self.state_bags.replicated_snapshot() {
                 if owner_private_bag_owner(&delta).is_some_and(|owner| owner != player_id) {
                     continue;
@@ -9565,39 +10197,22 @@ impl Server {
                 {
                     continue;
                 }
-                let item_bytes = estimate_state_bag_delta_wire_len(&delta);
-                if !batch.is_empty()
-                    && (batch.len() >= MAX_STATE_BAGS_PER_BATCH
-                        || batch_bytes + item_bytes > max_body)
-                {
-                    let to_send = std::mem::take(&mut batch);
-                    batch_bytes = 0;
-                    let msg = if to_send.len() == 1 {
-                        ReliableMsg::StateBagDelta(to_send.into_iter().next().unwrap())
-                    } else {
-                        ReliableMsg::StateBagBatch(to_send)
-                    };
-                    extra_msgs.push(msg);
+                match delta.target {
+                    BagTarget::Global => immediate_deltas.push(delta),
+                    BagTarget::Player(pid) if pid == player_id => immediate_deltas.push(delta),
+                    BagTarget::Player(_) | BagTarget::Entity(_) => remote_deltas.push(delta),
                 }
-                batch_bytes += item_bytes;
-                batch.push(delta);
             }
-            if !batch.is_empty() {
-                let msg = if batch.len() == 1 {
-                    ReliableMsg::StateBagDelta(batch.into_iter().next().unwrap())
-                } else {
-                    ReliableMsg::StateBagBatch(batch)
-                };
-                extra_msgs.push(msg);
-            }
+            extra_msgs.extend(pack_state_bag_batches(immediate_deltas));
+            pending_legacy_remote_bags.extend(pack_state_bag_batches(remote_deltas));
         }
         for door in self.world_state.doors_in_bucket(initial_bucket) {
             extra_msgs.push(ReliableMsg::DoorState(door));
         }
 
         // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
-        // 64-player servers with hundreds of state bags never overflow `ReplayWindow` (256)
-        // or OS UDP receive buffers; drain the tail smoothly over subsequent ticks.
+        // large servers never overflow `ReplayWindow` (1024) or OS UDP receive buffers;
+        // drain the tail smoothly over subsequent ticks.
         let mut extra_packets =
             Vec::with_capacity(extra_msgs.len().min(JOIN_INITIAL_BURST_PACKETS));
         let mut pending_join_msgs = VecDeque::new();
@@ -9608,6 +10223,7 @@ impl Server {
                 pending_join_msgs.push_back(msg);
             }
         }
+        let legacy_remote_bags_release_at = now + LEGACY_REMOTE_BAGS_HOLD;
 
         let initial_state = PlayerState {
             player_id,
@@ -9654,11 +10270,14 @@ impl Server {
                 awaiting_respawn_until: None,
                 last_broadcast_state: None,
                 last_changed_tick: self.server_tick.max(1),
+                outbox: VecDeque::new(),
                 acked_snapshot_tick: 0,
                 acked_bits: 0,
                 has_acked_snapshot: false,
                 egress_budget_bytes: initial_budget,
                 egress_bytes_sent: 0,
+                voice_egress_budget_bytes: DEFAULT_VOICE_EGRESS_BURST_BYTES,
+                voice_egress_last_refill: now,
                 peer_priority: PeerPriorityTable::new(),
                 nat_rebind_window_start: now,
                 nat_rebinds_in_window: 0,
@@ -9673,6 +10292,13 @@ impl Server {
                 pending_vehicle_stamp: None,
                 recent_seated_frames: VecDeque::new(),
                 pending_join_msgs,
+                pending_legacy_remote_bags,
+                legacy_remote_bags_release_at,
+                last_voice_active: None,
+                last_combat_active: None,
+                scoped_actors: Vec::new(),
+                scoped_vehicles: Vec::new(),
+                scoped_entities_all: Vec::new(),
                 last_self_death_report: None,
                 life_generation: 1,
                 last_death_life_gen: None,
@@ -9693,6 +10319,10 @@ impl Server {
                 rpc_in_flight: 0,
                 negotiated_lmp3_caps: Lmp3Capabilities::NONE,
                 lmp3_hello_received: false,
+                spawned_entities: BTreeSet::new(),
+                spawn_ack_ever_received: false,
+                first_scoped_entity_at: None,
+                sent_scoped_bag_targets: BTreeSet::new(),
                 build_info: None,
                 build_info_seen: false,
                 federated_identities: Vec::new(),
@@ -9938,6 +10568,21 @@ impl Server {
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(state)) => {
                     self.handle_local_vehicle_state(client_id, state, pkt.header.seq, now);
+                    return;
+                }
+                PacketPayload::Unreliable(UnreliableMsg::LocalVehicleStateStamped {
+                    state,
+                    client_time_ms,
+                    owner_epoch,
+                }) => {
+                    self.handle_local_vehicle_state_ext(
+                        client_id,
+                        state,
+                        client_time_ms,
+                        owner_epoch,
+                        pkt.header.seq,
+                        now,
+                    );
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::VoiceFrame(frame)) => {
@@ -10324,7 +10969,9 @@ impl Server {
             // model hash, `seat_idx > 0`, `!veh_net_id.is_valid()`, finite `veh_pos` within 8 m
             // of `pos`, and velocity vector consistent with displacement when exceeding on-foot
             // speed) receives `UntrackedPassenger` (bounded + rolling-window slope/tortuosity).
-            let tracked_seat = authoritative_seat.map(|(vid, _)| vid);
+            let tracked_seat = authoritative_seat
+                .map(|(vid, _)| vid)
+                .filter(|vid| !self.provisional_unverified_vehicles.contains(vid));
             let mut mode = self
                 .anticheat_v2
                 .movement_mode_for_seat(client_id, tracked_seat, now);
@@ -10401,7 +11048,7 @@ impl Server {
                     if in_lethal_rtt_grace {
                         None
                     } else if self.lag_comp.is_dead(client_id) && !is_client_dead {
-                        Some(200)
+                        Some(crate::anticheat::RAGE9_MAX_BASE_HEALTH_HP)
                     } else if is_client_dead {
                         Some(0)
                     } else {
@@ -10456,10 +11103,20 @@ impl Server {
                                 self.owner_vehicle.remove(&transfer.old_owner);
                             }
                             self.owner_vehicle.insert(client_id, transfer.net_id);
-                            self.broadcast_reliable_in_bucket(
+                            let owner_epoch = self
+                                .entity_authority
+                                .owner_epoch(transfer.net_id)
+                                .unwrap_or(1);
+                            let epoch_transfer = EpochOwnershipTransfer {
+                                net_id: transfer.net_id,
+                                old_owner: transfer.old_owner,
+                                new_owner: transfer.new_owner,
+                                owner_epoch,
+                                reason: transfer.reason,
+                            };
+                            self.broadcast_ownership_epoch_transfer(
                                 client_bucket,
-                                ReliableMsg::OwnershipTransfer(transfer),
-                                None,
+                                &epoch_transfer,
                                 now,
                             );
                         } else {
@@ -10501,6 +11158,10 @@ impl Server {
                     state.veh_pos = state.pos;
                     state.veh_heading = state.heading;
                 }
+                let had_tracked_owner_veh = self
+                    .owner_vehicle
+                    .get(&client_id)
+                    .is_some_and(|&v| self.entity_authority.vehicle(v).is_some());
                 let net_id = self.ensure_owner_vehicle_at(
                     client_id,
                     client_bucket,
@@ -10508,6 +11169,10 @@ impl Server {
                     state.veh_pos,
                     state.veh_heading,
                 );
+                if !had_tracked_owner_veh {
+                    self.provisional_unverified_vehicles.insert(net_id);
+                    self.send_initial_owner_epoch(client_id, net_id, now);
+                }
                 state.veh_net_id = net_id;
                 provisional_seq = Some(pkt_seq);
                 // Checked: a seat (and with it the vehicle envelope) only for a vehicle the server
@@ -10665,11 +11330,17 @@ impl Server {
             } else {
                 Vec::new()
             };
-            if let Some(transfer) = self.entity_authority.handoff_on_vehicle_exit_mode(
+            let clients_ref = &self.clients;
+            if let Some(transfer) = self.entity_authority.handoff_on_vehicle_exit_mode_filtered(
                 client_id,
                 prev_veh_id,
                 &candidates,
                 is_infinity,
+                |cand_pid, net_id| {
+                    clients_ref
+                        .get(&cand_pid)
+                        .is_some_and(|c| c.has_spawned_entity(net_id, now))
+                },
             ) {
                 self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
                 Self::apply_owner_vehicle_handoff(
@@ -10681,17 +11352,7 @@ impl Server {
                 self.onesync_epoch_migrations_total =
                     self.onesync_epoch_migrations_total.saturating_add(1);
                 let bucket = self.entity_authority.bucket_of(transfer.net_id);
-                self.broadcast_reliable_in_bucket(
-                    bucket,
-                    ReliableMsg::OwnershipTransfer(OwnershipTransfer {
-                        net_id: transfer.net_id,
-                        old_owner: transfer.old_owner,
-                        new_owner: transfer.new_owner,
-                        reason: transfer.reason,
-                    }),
-                    None,
-                    now,
-                );
+                self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
             } else {
                 self.freeze_outgoing_vehicle_owner(client_id, prev_veh_id);
             }
@@ -10789,7 +11450,19 @@ impl Server {
     fn handle_local_vehicle_state(
         &mut self,
         client_id: PlayerId,
+        state: VehicleState,
+        pkt_seq: u32,
+        now: Instant,
+    ) {
+        self.handle_local_vehicle_state_ext(client_id, state, 0, 0, pkt_seq, now);
+    }
+
+    fn handle_local_vehicle_state_ext(
+        &mut self,
+        client_id: PlayerId,
         mut state: VehicleState,
+        client_time_ms: u32,
+        owner_epoch: u32,
         pkt_seq: u32,
         now: Instant,
     ) {
@@ -10860,6 +11533,29 @@ impl Server {
                 .is_some_and(|&last| seq_is_stale(last, pkt_seq))
         {
             return;
+        }
+        // LMP3 `V3_OWNERSHIP_EPOCH`: fence unreliable vehicle updates carrying an explicit
+        // monotonic `owner_epoch` so stale owners can never clobber a vehicle after a handoff.
+        if owner_epoch != 0
+            && state.net_id.is_valid()
+            && self.entity_authority.vehicle(state.net_id).is_some()
+            && self
+                .clients
+                .get(&client_id)
+                .is_some_and(ClientSlot::uses_ownership_epoch)
+        {
+            match self
+                .entity_authority
+                .validate_owner_epoch(state.net_id, client_id, owner_epoch)
+            {
+                Ok(_) => {}
+                Err(VehicleAuthError::StaleEpoch { .. }) => {
+                    self.onesync_stale_epoch_rejects_total =
+                        self.onesync_stale_epoch_rejects_total.saturating_add(1);
+                    return;
+                }
+                Err(_) => return,
+            }
         }
         // Handle OneSync zone population-owner ambient street vehicle promotion (unowned `PlayerId::NONE`
         // so any player can walk up, enter, and drive it without consuming per-player vehicle quota!).
@@ -11004,6 +11700,35 @@ impl Server {
         };
         let update_model = state.model;
         let (update_pos, update_vel) = (state.pos, state.vel);
+        if self.config.anticheat.enabled {
+            let existing_veh = req_net_id
+                .is_valid()
+                .then(|| self.entity_authority.vehicle(req_net_id))
+                .flatten();
+            let is_owner = existing_veh
+                .is_none_or(|v| v.owner == client_id || !v.owner.is_valid());
+            let vehicle_locked = req_net_id.is_valid()
+                && existing_veh.is_some()
+                && self.vehicle_is_locked(req_net_id);
+            let check_model = if update_model != 0 {
+                update_model
+            } else {
+                existing_veh.map_or(0, |v| v.model)
+            };
+            if let Err(finding) = self.anticheat_v2.validate_vehicle_state_for_model(
+                client_id,
+                req_net_id,
+                check_model,
+                update_pos,
+                update_vel,
+                dt_s,
+                is_owner,
+                vehicle_locked,
+            ) && self.record_anticheat_finding(finding, now)
+            {
+                return;
+            }
+        }
         // With anticheat off only the seated driver keeps the unchecked fast path. Adopting an
         // existing vehicle (or moving one obtained through a distance-migration claim) always
         // gets the proximity, quota and teleport checks.
@@ -11029,6 +11754,7 @@ impl Server {
         };
         match res {
             Ok((net_id, created)) => {
+                self.provisional_unverified_vehicles.remove(&net_id);
                 self.world_vehicles_dirty = true;
                 {
                     let authority = &self.entity_authority;
@@ -11042,59 +11768,81 @@ impl Server {
                                 at: now,
                             });
                         }
-                        // Stamp the car with the `tick_ms` of the LocalState from the same frame
-                        // (matched on position, whichever datagram came first). Until that
-                        // arrives, estimate it from how far the car moved since the driver's
-                        // newest LocalState; the arrival time on the driver's clock is the last
-                        // resort, as it runs late by this packet's share of the uplink jitter.
-                        let exact = c.recent_seated_frames.iter().rev().find(|frame| {
-                            frame.recent(net_id, now) && same_vehicle_frame(frame.pos, update_pos)
-                        });
-                        if let Some(frame) = exact {
+                        // When the sender negotiated `V3_VEHICLE_TIMESTAMP` and supplied a non-zero
+                        // capture timestamp, use it directly so the server never relies on
+                        // `stamp_from_motion` heuristics or uplink arrival jitter. Only seed
+                        // `send_timeline` when empty (otherwise `LocalState` keeps the 64-sample
+                        // window at 1 sample/frame without doubling jitter-envelope churn).
+                        // Legacy peers (or zero stamps) fall back to the existing `LocalState`
+                        // pairing / `stamp_from_motion` / arrival-time path unchanged.
+                        let server_ms =
+                            now.saturating_duration_since(self.started_at).as_millis() as u64;
+                        if c.uses_vehicle_timestamp() && client_time_ms != 0 {
+                            let explicit_ms = u64::from(client_time_ms);
+                            if c.send_timeline.is_empty() {
+                                c.send_timeline.observe(explicit_ms, server_ms);
+                            }
                             self.vehicle_relay_stamps
-                                .insert(net_id, (client_id, frame.client_ms.max(1)));
+                                .insert(net_id, (client_id, explicit_ms));
                             if c.pending_vehicle_stamp
                                 .is_some_and(|(id, _, _)| id == net_id)
                             {
                                 c.pending_vehicle_stamp = None;
                             }
                         } else {
-                            let by_motion = c
-                                .recent_seated_frames
-                                .back()
-                                .filter(|frame| frame.recent(net_id, now))
-                                .and_then(|frame| {
-                                    let prev_speed_sq = frame.vel[0] * frame.vel[0]
-                                        + frame.vel[1] * frame.vel[1]
-                                        + frame.vel[2] * frame.vel[2];
-                                    let motion_vel =
-                                        if prev_speed_sq.is_finite() && prev_speed_sq >= 0.25 {
-                                            [
-                                                0.5 * (frame.vel[0] + update_vel[0]),
-                                                0.5 * (frame.vel[1] + update_vel[1]),
-                                                0.5 * (frame.vel[2] + update_vel[2]),
-                                            ]
-                                        } else {
-                                            update_vel
-                                        };
-                                    stamp_from_motion(
-                                        frame.client_ms,
-                                        frame.pos,
-                                        update_pos,
-                                        motion_vel,
-                                    )
-                                });
-                            let server_ms =
-                                now.saturating_duration_since(self.started_at).as_millis() as u64;
-                            let by_arrival = || {
-                                c.send_timeline
-                                    .receiver_to_sender_ms(server_ms)
-                                    .map(|ms| ms.max(1) as u64)
-                            };
-                            if let Some(client_ms) = by_motion.or_else(by_arrival) {
+                            // Stamp the car with the `tick_ms` of the LocalState from the same frame
+                            // (matched on position, whichever datagram came first). Until that
+                            // arrives, estimate it from how far the car moved since the driver's
+                            // newest LocalState; the arrival time on the driver's clock is the last
+                            // resort, as it runs late by this packet's share of the uplink jitter.
+                            let exact = c.recent_seated_frames.iter().rev().find(|frame| {
+                                frame.recent(net_id, now)
+                                    && same_vehicle_frame(frame.pos, update_pos)
+                            });
+                            if let Some(frame) = exact {
                                 self.vehicle_relay_stamps
-                                    .insert(net_id, (client_id, client_ms.max(1)));
-                                c.pending_vehicle_stamp = Some((net_id, update_pos, now));
+                                    .insert(net_id, (client_id, frame.client_ms.max(1)));
+                                if c.pending_vehicle_stamp
+                                    .is_some_and(|(id, _, _)| id == net_id)
+                                {
+                                    c.pending_vehicle_stamp = None;
+                                }
+                            } else {
+                                let by_motion = c
+                                    .recent_seated_frames
+                                    .back()
+                                    .filter(|frame| frame.recent(net_id, now))
+                                    .and_then(|frame| {
+                                        let prev_speed_sq = frame.vel[0] * frame.vel[0]
+                                            + frame.vel[1] * frame.vel[1]
+                                            + frame.vel[2] * frame.vel[2];
+                                        let motion_vel =
+                                            if prev_speed_sq.is_finite() && prev_speed_sq >= 0.25 {
+                                                [
+                                                    0.5 * (frame.vel[0] + update_vel[0]),
+                                                    0.5 * (frame.vel[1] + update_vel[1]),
+                                                    0.5 * (frame.vel[2] + update_vel[2]),
+                                                ]
+                                            } else {
+                                                update_vel
+                                            };
+                                        stamp_from_motion(
+                                            frame.client_ms,
+                                            frame.pos,
+                                            update_pos,
+                                            motion_vel,
+                                        )
+                                    });
+                                let by_arrival = || {
+                                    c.send_timeline
+                                        .receiver_to_sender_ms(server_ms)
+                                        .map(|ms| ms.max(1) as u64)
+                                };
+                                if let Some(client_ms) = by_motion.or_else(by_arrival) {
+                                    self.vehicle_relay_stamps
+                                        .insert(net_id, (client_id, client_ms.max(1)));
+                                    c.pending_vehicle_stamp = Some((net_id, update_pos, now));
+                                }
                             }
                         }
                         c.last_vehicle_update_at.insert(net_id, now);
@@ -11128,6 +11876,7 @@ impl Server {
                         None,
                         now,
                     );
+                    self.send_initial_owner_epoch(client_id, net_id, now);
                 }
             }
             Err(VehicleAuthError::NotOwner(actual_owner)) => {
@@ -11265,28 +12014,57 @@ impl Server {
             return;
         }
 
-        // Zero-alloc fan-out: borrow `&frame` directly into `tx_buf` without cloning audio `Vec<u8>`.
+        if let Some(speaker) = self.clients.get_mut(&client_id) {
+            speaker.last_voice_active = Some(now);
+        }
+
+        // Zero-alloc fan-out with dedicated per-client `voice_egress_budget_bytes` token bucket
+        // isolated from sync `egress_budget_bytes` so 5+ simultaneous speakers never starve movement.
         let socket = &self.socket;
         let tx_buf = &mut self.tx_buf;
         let wire_tx_buf = &mut self.wire_tx_buf;
         let tx_packets = &mut self.tx_packets;
+        let voice_egress_bytes_total = &mut self.voice_egress_bytes_total;
         for &dest_id in &self.scratch_voice_recipients {
             let Some(client) = self.clients.get_mut(&dest_id) else {
                 continue;
             };
+            let elapsed_s = now
+                .saturating_duration_since(client.voice_egress_last_refill)
+                .as_secs_f64();
+            if elapsed_s > 0.0 {
+                client.voice_egress_budget_bytes = (client.voice_egress_budget_bytes
+                    + DEFAULT_VOICE_EGRESS_BYTES_PER_SEC * elapsed_s)
+                    .min(DEFAULT_VOICE_EGRESS_BURST_BYTES);
+                client.voice_egress_last_refill = now;
+            }
+            // Check voice egress budget BEFORE advancing the unreliable sequence counter so
+            // budget-dropped frames never create artificial sequence gaps on the client.
+            let est_wire_cost =
+                (PACKET_HEADER_SIZE + 18 + frame.data.len() + LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE)
+                    as f64;
+            if client.voice_egress_budget_bytes < est_wire_cost {
+                continue;
+            }
             let hdr = client.reliable.next_unreliable_header();
             if let Err(err) = encode_voice_frame_into(hdr, &frame, tx_buf) {
                 tracing::error!(%dest_id, %err, "failed to encode voice frame");
                 continue;
             }
-            send_tx_buf_encrypted(
+            let wire_cost = (tx_buf.len() + LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
+            if send_tx_buf_encrypted(
                 socket,
                 tx_buf,
                 wire_tx_buf,
                 tx_packets,
                 client.addr,
                 &mut client.cipher,
-            );
+            ) {
+                client.voice_egress_budget_bytes =
+                    (client.voice_egress_budget_bytes - wire_cost).max(0.0);
+                *voice_egress_bytes_total =
+                    voice_egress_bytes_total.saturating_add(wire_tx_buf.len() as u64);
+            }
         }
     }
 
@@ -11439,18 +12217,17 @@ impl Server {
                     americasm_proto::MessageOrigin::Player(client_id),
                     &mut recipients,
                 );
-                for dest_id in recipients {
-                    let _ = self.queue_client_reliable(
-                        dest_id,
-                        ReliableLane::Events,
-                        ReliableMsg::Chat {
-                            sender_id: client_id,
-                            sender_name: sender_name.clone(),
-                            message: message.clone(),
-                        },
-                        now,
-                    );
-                }
+                let everyone = recipients.len() == self.clients.len();
+                recipients.sort_unstable();
+                self.fan_out_reliable(
+                    ReliableMsg::Chat {
+                        sender_id: client_id,
+                        sender_name,
+                        message,
+                    },
+                    now,
+                    |c| everyone || recipients.binary_search(&c.player_id).is_ok(),
+                );
             }
             ReliableMsg::NetEvent {
                 target,
@@ -11699,6 +12476,9 @@ impl Server {
                         }
                     }
                 }
+                if let Some(shooter) = self.clients.get_mut(&client_id) {
+                    shooter.last_combat_active = Some(now);
+                }
                 self.relay_remote_shot(client_id, shooter_bucket, shooter_pos, &ev, now);
                 if let Some(reject_ack) = pvp_reject {
                     let _ = self.queue_client_reliable(
@@ -11777,6 +12557,9 @@ impl Server {
                     .get(&ack.victim_id)
                     .map_or(post_damage_shooter_bucket, |c| c.routing_bucket);
                 if ack.accepted {
+                    if let Some(victim) = self.clients.get_mut(&ack.victim_id) {
+                        victim.last_combat_active = Some(now);
+                    }
                     self.lag_comp.note_damage(ack.victim_id, now_ms);
                     if self.config.anticheat.enabled && ack.damage > 0.0 {
                         self.anticheat_v2.record_expected_damage(
@@ -12499,9 +13282,86 @@ impl Server {
                 .clients
                 .get(&sender_id)
                 .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
+            let mut scoped_initial_targets: Vec<BagTarget> = Vec::new();
+            let mut stale_prune_targets: Vec<BagTarget> = Vec::new();
             if let Some(client) = self.clients.get_mut(&sender_id) {
                 client.lmp3_hello_received = true;
                 client.negotiated_lmp3_caps = negotiation.active_caps;
+                if negotiation
+                    .active_caps
+                    .contains(Lmp3Capabilities::V3_SCOPED_STATE_BAGS)
+                {
+                    // Drop deferred legacy full-world remote bags AND purge any remote bags that
+                    // already drained into `pending_join_msgs` during a slow-WAN (>350 ms) join.
+                    client.pending_legacy_remote_bags.clear();
+                    let has_state = client.has_state;
+                    let pid_self = client.player_id;
+                    let mut filtered_join = VecDeque::with_capacity(client.pending_join_msgs.len());
+                    while let Some(msg) = client.pending_join_msgs.pop_front() {
+                        match msg {
+                            ReliableMsg::StateBagDelta(delta) => {
+                                let keep = matches!(delta.target, BagTarget::Global)
+                                    || delta.target == BagTarget::Player(pid_self)
+                                    || (has_state && client.is_bag_target_in_scope(delta.target));
+                                if keep {
+                                    filtered_join.push_back(ReliableMsg::StateBagDelta(delta));
+                                }
+                            }
+                            ReliableMsg::StateBagBatch(mut deltas) => {
+                                deltas.retain(|d| {
+                                    matches!(d.target, BagTarget::Global)
+                                        || d.target == BagTarget::Player(pid_self)
+                                        || (has_state && client.is_bag_target_in_scope(d.target))
+                                });
+                                if !deltas.is_empty() {
+                                    filtered_join.push_back(ReliableMsg::StateBagBatch(deltas));
+                                }
+                            }
+                            other => filtered_join.push_back(other),
+                        }
+                    }
+                    client.pending_join_msgs = filtered_join;
+
+                    // Prune any remote targets that were already transmitted on the wire prior to
+                    // `EVENT_LMP3_HELLO` and are not in the client's real tracked spatial scope.
+                    for &sent_target in &client.sent_scoped_bag_targets {
+                        if !has_state || !client.is_bag_target_in_scope(sent_target) {
+                            stale_prune_targets.push(sent_target);
+                        }
+                    }
+
+                    // Only emit initial scoped remote bags once `has_state == true` (meaning
+                    // `spatial_grid.compute_observer_scope_into` has populated `observer_visible`);
+                    // otherwise defer until the first `LocalState` enters real scope so `[0,0,0]`
+                    // targets never leak without a matching `delta.left` prune.
+                    if has_state {
+                        for &(raw_pid, _) in &client.scoped_actors {
+                            if let Ok(raw16) = u16::try_from(raw_pid) {
+                                let t = BagTarget::Player(PlayerId(raw16));
+                                if !client.sent_scoped_bag_targets.contains(&t) {
+                                    scoped_initial_targets.push(t);
+                                }
+                            }
+                        }
+                        for &raw_nid in &client.scoped_entities_all {
+                            let t = BagTarget::Entity(NetEntityId(raw_nid));
+                            if !client.sent_scoped_bag_targets.contains(&t) {
+                                scoped_initial_targets.push(t);
+                            }
+                        }
+                    }
+                } else if !client.pending_legacy_remote_bags.is_empty() {
+                    // Legacy 2.0 peer: release full remote state bags immediately.
+                    client
+                        .pending_join_msgs
+                        .extend(client.pending_legacy_remote_bags.drain(..));
+                }
+            }
+            if !stale_prune_targets.is_empty() {
+                self.send_scoped_bag_prune(sender_id, &stale_prune_targets, now);
+            }
+            if !scoped_initial_targets.is_empty() {
+                self.send_scoped_bags_for_targets(sender_id, &scoped_initial_targets, now);
             }
             let ack_payload = encode_lmp3_caps_payload(negotiation.active_caps);
             let _ = self.queue_client_reliable(
@@ -12551,6 +13411,209 @@ impl Server {
                 legacy_fallback = negotiation.legacy_lmp2_fallback,
                 "negotiated post-handshake LMP3 capabilities"
             );
+            return;
+        }
+
+        // LMP3.1 `EVENT_LMP3_RECONNECT_TOKEN`: verify Ed25519-signed priority reconnect token
+        // presented by a returning player (grants priority reconnect grace for future drops).
+        if target == EventTarget::Server && name == EVENT_LMP3_RECONNECT_TOKEN {
+            if let Some(token) = ReconnectPriorityToken::decode(&payload)
+                && let Some(identity_id) = self
+                    .clients
+                    .get(&sender_id)
+                    .map(|c| c.identity_id.as_str().to_owned())
+            {
+                let _ = self.verify_and_grant_reconnect_token(
+                    &token,
+                    &identity_id,
+                    BanList::now_unix_secs(),
+                    now,
+                );
+            }
+            return;
+        }
+
+        // LMP3.1 `V3_ENTITY_SPAWN_ACK`: peer confirms local materialization of `net_id`s
+        // before it may become an ownership migration target (restricted strictly to in-scope or
+        // currently-owned entities so clients cannot pre-stuff out-of-scope/foreign-bucket IDs).
+        if target == EventTarget::Server && name == EVENT_LMP3_ENTITY_SPAWN_ACK {
+            if let Some(ids) = decode_entity_spawn_ack_payload(&payload) {
+                let entity_authority = &self.entity_authority;
+                if let Some(client) = self.clients.get_mut(&sender_id) {
+                    client.spawn_ack_ever_received = true;
+                    for net_id in ids {
+                        if !net_id.is_valid() {
+                            continue;
+                        }
+                        let in_scope = client
+                            .scoped_entities_all
+                            .binary_search(&net_id.raw())
+                            .is_ok()
+                            || entity_authority.owner_of(net_id) == Some(sender_id);
+                        if !in_scope {
+                            continue;
+                        }
+                        if client.spawned_entities.len() >= MAX_CLIENT_SPAWNED_ENTITIES
+                            && !client.spawned_entities.contains(&net_id)
+                        {
+                            break;
+                        }
+                        client.spawned_entities.insert(net_id);
+                    }
+                }
+            }
+            return;
+        }
+
+        // LMP3.1 `V3_OWNERSHIP_EPOCH`: epoch-fenced vehicle transform update (`client -> server`).
+        if target == EventTarget::Server && name == EVENT_LMP3_VEHICLE_EPOCH_UPDATE {
+            if let Some(upd) = VehicleEpochUpdateWire::decode(&payload)
+                && upd.net_id.is_valid()
+                && self
+                    .clients
+                    .get(&sender_id)
+                    .is_some_and(ClientSlot::uses_ownership_epoch)
+                && let Some(mut veh) = self.entity_authority.vehicle(upd.net_id).cloned()
+            {
+                let dt_s = self
+                    .clients
+                    .get(&sender_id)
+                    .and_then(|c| c.last_vehicle_update_at.get(&upd.net_id))
+                    .map_or(1.0, |prev| {
+                        now.saturating_duration_since(*prev).as_secs_f32()
+                    });
+                let check_model = if upd.model != 0 {
+                    upd.model
+                } else {
+                    veh.model
+                };
+                if self.config.anticheat.enabled {
+                    let is_owner = veh.owner == sender_id || !veh.owner.is_valid();
+                    let vehicle_locked = self.vehicle_is_locked(upd.net_id);
+                    if let Err(finding) = self.anticheat_v2.validate_vehicle_state_for_model(
+                        sender_id,
+                        upd.net_id,
+                        check_model,
+                        upd.pos,
+                        upd.vel,
+                        dt_s,
+                        is_owner,
+                        vehicle_locked,
+                    ) && self.record_anticheat_finding(finding, now)
+                    {
+                        return;
+                    }
+                }
+                veh.net_id = upd.net_id;
+                if upd.model != 0 {
+                    veh.model = upd.model;
+                }
+                veh.pos = upd.pos;
+                veh.rot_quat = upd.rot_quat;
+                veh.vel = upd.vel;
+                if let Ok((net_id, _epoch)) =
+                    self.apply_vehicle_update_with_epoch(sender_id, upd.owner_epoch, veh, dt_s)
+                    && let Some(updated) = self.entity_authority.vehicle(net_id)
+                {
+                    self.world_vehicles_dirty = true;
+                    let updated_owner = updated.owner;
+                    let updated_model = updated.model;
+                    self.vehicles.insert(
+                        net_id,
+                        VehicleRecord {
+                            owner: updated_owner,
+                            model: updated_model,
+                        },
+                    );
+                    self.provisional_unverified_vehicles.remove(&net_id);
+                    let server_ms =
+                        now.saturating_duration_since(self.started_at).as_millis() as u64;
+                    if let Some(c) = self.clients.get_mut(&sender_id) {
+                        c.last_vehicle_update_at.insert(net_id, now);
+                        if let Some(client_ms) = c
+                            .send_timeline
+                            .receiver_to_sender_ms(server_ms)
+                            .map(|ms| ms.max(1) as u64)
+                        {
+                            self.vehicle_relay_stamps.insert(net_id, (sender_id, client_ms));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // LMP3.1 `V3_VEHICLE_EXTENDED`: change-only extended vehicle damage/appearance relay.
+        if target == EventTarget::Server && name == EVENT_LMP3_VEHICLE_EXT {
+            if let Ok(mut incoming) = VehicleExtendedDelta::decode(&payload)
+                && incoming.net_id.is_valid()
+                && !incoming.is_empty()
+            {
+                let Some((sender_bucket, is_seated_driver)) =
+                    self.clients.get(&sender_id).map(|c| {
+                        (
+                            c.routing_bucket,
+                            (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
+                                && c.latest_state.veh_net_id == incoming.net_id
+                                && c.latest_state.seat_idx == 0,
+                        )
+                    })
+                else {
+                    return;
+                };
+                let veh_exists = self.entity_authority.vehicle(incoming.net_id).is_some();
+                let is_owner = self.entity_authority.owner_of(incoming.net_id) == Some(sender_id);
+                let veh_bucket = self.entity_authority.bucket_of(incoming.net_id);
+                if !veh_exists || veh_bucket != sender_bucket || (!is_owner && !is_seated_driver) {
+                    return;
+                }
+                if (incoming.dirty_mask & veh_ext_dirty::LOOK_RECIPE) != 0
+                    && incoming.look_recipe.livery_hash != 0
+                    && !self.allowed_livery_hashes.is_empty()
+                    && !self
+                        .allowed_livery_hashes
+                        .contains(&incoming.look_recipe.livery_hash)
+                {
+                    incoming.look_recipe.livery_hash = 0;
+                }
+                let net_id = incoming.net_id;
+                let entry = self
+                    .vehicle_extended
+                    .entry(net_id)
+                    .or_insert_with(|| VehicleExtendedState::new(net_id));
+                let prev = entry.clone();
+                if entry.apply_delta(&incoming)
+                    && let Some(canonical_delta) = prev.diff(entry)
+                {
+                    let encoded = canonical_delta.encode();
+                    let recipients: Vec<PlayerId> = self
+                        .clients
+                        .values()
+                        .filter(|c| {
+                            c.player_id != sender_id
+                                && c.routing_bucket == sender_bucket
+                                && c.uses_vehicle_extended()
+                                && c.scoped_vehicles
+                                    .binary_search_by_key(&net_id.raw(), |&(eid, _)| eid)
+                                    .is_ok()
+                        })
+                        .map(|c| c.player_id)
+                        .collect();
+                    for peer_id in recipients {
+                        let _ = self.queue_client_reliable(
+                            peer_id,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                sender_id: PlayerId::NONE,
+                                target: EventTarget::Player(peer_id),
+                                name: EVENT_LMP3_VEHICLE_EXT.to_owned(),
+                                payload: encoded.clone(),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
             return;
         }
 
@@ -13053,6 +14116,175 @@ impl Server {
         }
     }
 
+    /// Enqueues all replicated state bags belonging to `targets` for a single `V3_SCOPED_STATE_BAGS`
+    /// observer on `ReliableLane::StateBags` (filtering out owner-private keys of other players).
+    fn send_scoped_bags_for_targets(
+        &mut self,
+        observer: PlayerId,
+        targets: &[BagTarget],
+        now: Instant,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut deltas: Vec<StateBagDelta> = Vec::new();
+        for &target in targets {
+            for delta in self.state_bags.replicated_for_target(target) {
+                if owner_private_bag_owner(&delta).is_some_and(|owner| owner != observer) {
+                    continue;
+                }
+                deltas.push(delta);
+            }
+        }
+        if !deltas.is_empty()
+            && let Some(client) = self.clients.get_mut(&observer)
+        {
+            for d in &deltas {
+                if !matches!(d.target, BagTarget::Global)
+                    && d.target != BagTarget::Player(observer)
+                {
+                    client.sent_scoped_bag_targets.insert(d.target);
+                }
+            }
+        }
+        for msg in pack_state_bag_batches(deltas) {
+            let _ = self.queue_client_reliable(observer, ReliableLane::StateBags, msg, now);
+        }
+    }
+
+    /// Emits compact [`EVENT_LMP3_BAG_PRUNE`] eviction events on `ReliableLane::StateBags` so a
+    /// `V3_SCOPED_STATE_BAGS` client prunes cached state bags for targets that left its scope.
+    fn send_scoped_bag_prune(
+        &mut self,
+        observer: PlayerId,
+        targets: &[BagTarget],
+        now: Instant,
+    ) {
+        if let Some(client) = self.clients.get_mut(&observer) {
+            for &t in targets {
+                client.sent_scoped_bag_targets.remove(&t);
+            }
+        }
+        for payload in encode_scoped_bag_prune_payloads(targets) {
+            let _ = self.queue_client_reliable(
+                observer,
+                ReliableLane::StateBags,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::NONE,
+                    target: EventTarget::Player(observer),
+                    name: EVENT_LMP3_BAG_PRUNE.to_owned(),
+                    payload,
+                },
+                now,
+            );
+        }
+    }
+
+    /// Delivers replicated state-bag deltas respecting `V3_SCOPED_STATE_BAGS` for V3 peers
+    /// (sending only `Global`, `Player(self)`, or currently-scoped targets) while keeping full
+    /// 2.0 fallback delivery intact for non-V3 peers.
+    fn deliver_replicated_bag_deltas(
+        &mut self,
+        deltas: Vec<StateBagDelta>,
+        bucket_filter: Option<u32>,
+        now: Instant,
+    ) {
+        if deltas.is_empty() {
+            return;
+        }
+        let any_scoped_peer = self.clients.values().any(ClientSlot::uses_scoped_state_bags);
+        let all_global = deltas.iter().all(|d| matches!(d.target, BagTarget::Global));
+        if !any_scoped_peer || all_global {
+            if !all_global {
+                for c in self.clients.values_mut() {
+                    if !c.lmp3_hello_received
+                        && bucket_filter.is_none_or(|b| c.routing_bucket == b)
+                    {
+                        for d in &deltas {
+                            if !matches!(d.target, BagTarget::Global)
+                                && d.target != BagTarget::Player(c.player_id)
+                            {
+                                c.sent_scoped_bag_targets.insert(d.target);
+                            }
+                        }
+                    }
+                }
+            }
+            for msg in pack_state_bag_batches(deltas) {
+                match bucket_filter {
+                    Some(bucket) => self.broadcast_reliable_in_bucket(bucket, msg, None, now),
+                    None => self.broadcast_reliable(msg, None, now),
+                }
+            }
+            return;
+        }
+
+        // Partition recipients: legacy 2.0 peers get full batches; V3 scoped peers get only in-scope deltas.
+        let legacy_ids: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| {
+                !c.uses_scoped_state_bags()
+                    && bucket_filter.is_none_or(|b| c.routing_bucket == b)
+            })
+            .map(|c| c.player_id)
+            .collect();
+        let scoped_deliveries: Vec<(PlayerId, Vec<StateBagDelta>)> = self
+            .clients
+            .values()
+            .filter(|c| {
+                c.uses_scoped_state_bags()
+                    && bucket_filter.is_none_or(|b| c.routing_bucket == b)
+            })
+            .filter_map(|c| {
+                let filtered: Vec<StateBagDelta> = deltas
+                    .iter()
+                    .filter(|d| c.is_bag_target_in_scope(d.target))
+                    .cloned()
+                    .collect();
+                (!filtered.is_empty()).then_some((c.player_id, filtered))
+            })
+            .collect();
+
+        if !legacy_ids.is_empty() {
+            let legacy_msgs = pack_state_bag_batches(deltas.clone());
+            for pid in legacy_ids {
+                if let Some(c) = self.clients.get_mut(&pid)
+                    && !c.lmp3_hello_received
+                {
+                    for d in &deltas {
+                        if !matches!(d.target, BagTarget::Global)
+                            && d.target != BagTarget::Player(pid)
+                        {
+                            c.sent_scoped_bag_targets.insert(d.target);
+                        }
+                    }
+                }
+                for msg in &legacy_msgs {
+                    let _ = self.queue_client_reliable(
+                        pid,
+                        ReliableLane::StateBags,
+                        msg.clone(),
+                        now,
+                    );
+                }
+            }
+        }
+        for (pid, filtered) in scoped_deliveries {
+            if let Some(c) = self.clients.get_mut(&pid) {
+                for d in &filtered {
+                    if !matches!(d.target, BagTarget::Global) && d.target != BagTarget::Player(pid)
+                    {
+                        c.sent_scoped_bag_targets.insert(d.target);
+                    }
+                }
+            }
+            for msg in pack_state_bag_batches(filtered) {
+                let _ = self.queue_client_reliable(pid, ReliableLane::StateBags, msg, now);
+            }
+        }
+    }
+
     fn flush_pending_state_bags(&mut self, now: Instant) {
         if self.pending_state_bag_deltas.is_empty() {
             return;
@@ -13093,74 +14325,13 @@ impl Server {
             self.send_owner_private_bag(owner, delta, now);
         }
 
-        let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
-        // 1. Broadcast routing-bucket-scoped `WorldProp` state bags strictly to peers in that bucket.
+        // 1. Broadcast routing-bucket-scoped `WorldProp`/`ServerPed` state bags (scope-filtered for V3 peers).
         for (bucket, deltas) in bucket_pending {
-            let mut batch: Vec<StateBagDelta> =
-                Vec::with_capacity(deltas.len().min(MAX_STATE_BAGS_PER_BATCH));
-            let mut batch_bytes = 0usize;
-            for delta in deltas {
-                let item_bytes = estimate_state_bag_delta_wire_len(&delta);
-                if !batch.is_empty()
-                    && (batch.len() >= MAX_STATE_BAGS_PER_BATCH
-                        || batch_bytes + item_bytes > max_body)
-                {
-                    let to_send = std::mem::take(&mut batch);
-                    batch_bytes = 0;
-                    let msg = if to_send.len() == 1 {
-                        ReliableMsg::StateBagDelta(to_send.into_iter().next().unwrap())
-                    } else {
-                        ReliableMsg::StateBagBatch(to_send)
-                    };
-                    self.broadcast_reliable_in_bucket(bucket, msg, None, now);
-                }
-                batch_bytes += item_bytes;
-                batch.push(delta);
-            }
-            if !batch.is_empty() {
-                let msg = if batch.len() == 1 {
-                    ReliableMsg::StateBagDelta(batch.into_iter().next().unwrap())
-                } else {
-                    ReliableMsg::StateBagBatch(batch)
-                };
-                self.broadcast_reliable_in_bucket(bucket, msg, None, now);
-            }
+            self.deliver_replicated_bag_deltas(deltas, Some(bucket), now);
         }
 
-        // 2. Broadcast global/player/vehicle state bags in MTU-safe `StateBagBatch` datagrams.
-        if global_pending.is_empty() {
-            return;
-        }
-        let mut batch: Vec<StateBagDelta> =
-            Vec::with_capacity(global_pending.len().min(MAX_STATE_BAGS_PER_BATCH));
-        let mut batch_bytes = 0usize;
-
-        for delta in global_pending {
-            let item_bytes = estimate_state_bag_delta_wire_len(&delta);
-            if !batch.is_empty()
-                && (batch.len() >= MAX_STATE_BAGS_PER_BATCH || batch_bytes + item_bytes > max_body)
-            {
-                let to_send = std::mem::take(&mut batch);
-                batch_bytes = 0;
-                if to_send.len() == 1 {
-                    if let Some(single) = to_send.into_iter().next() {
-                        self.broadcast_reliable(ReliableMsg::StateBagDelta(single), None, now);
-                    }
-                } else {
-                    self.broadcast_reliable(ReliableMsg::StateBagBatch(to_send), None, now);
-                }
-            }
-            batch_bytes += item_bytes;
-            batch.push(delta);
-        }
-
-        if batch.len() == 1 {
-            if let Some(single) = batch.into_iter().next() {
-                self.broadcast_reliable(ReliableMsg::StateBagDelta(single), None, now);
-            }
-        } else if !batch.is_empty() {
-            self.broadcast_reliable(ReliableMsg::StateBagBatch(batch), None, now);
-        }
+        // 2. Broadcast global/player/vehicle state bags (scope-filtered for V3 peers, full for 2.0 peers).
+        self.deliver_replicated_bag_deltas(global_pending, None, now);
     }
 
     fn update_bots(&mut self, now: Instant) {
@@ -13726,6 +14897,28 @@ impl Server {
 
     /// Returns the wall time for the scheduled script phase, including
     /// the host snapshot and flushing edits. Receive handlers are timed separately.
+    /// Runs the world clock one server tick and, when its minute ticks over, sends it to players.
+    /// The instance environment's global clock follows it: join and bucket-change frames are
+    /// built from that copy, and capable clients take their clock from those frames.
+    fn advance_world_clock(&mut self, now: Instant) {
+        if !self
+            .world_state
+            .advance_clock(self.tick_interval.as_secs_f32())
+        {
+            return;
+        }
+        let env = self.world_state.env();
+        let (hour, minute, second) = (env.hour, env.minute, env.second);
+        let _ = self.instance_env.set_global_time(hour, minute, second);
+        if !self.clients.is_empty() {
+            self.broadcast_reliable(
+                ReliableMsg::WorldEnvState(self.world_state.env().clone()),
+                None,
+                now,
+            );
+        }
+    }
+
     fn step_world_sync(&mut self, now: Instant) -> Duration {
         let now_ms = self.elapsed_ms_u32(now);
         self.scratch_player_positions.clear();
@@ -13747,26 +14940,36 @@ impl Server {
             || self.entity_authority.server_ped_count() > 0
             || self.entity_authority.world_prop_count() > 0
         {
-            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
+            let use_v3_epoch_migration =
+                self.config.onesync_population_mode == OneSyncPopulationMode::Infinity
+                    || self
+                        .clients
+                        .values()
+                        .any(|c| c.uses_ownership_epoch() || c.uses_entity_spawn_ack());
+            if use_v3_epoch_migration {
+                let clients_ref = &self.clients;
                 let epoch_transfers = self
                     .entity_authority
-                    .check_infinity_migrations_with_epoch(&self.scratch_player_positions);
+                    .check_infinity_migrations_with_epoch_filtered(
+                        &self.scratch_player_positions,
+                        |cand_pid, net_id| {
+                            clients_ref
+                                .get(&cand_pid)
+                                .is_some_and(|c| c.has_spawned_entity(net_id, now))
+                        },
+                    );
                 for transfer in epoch_transfers {
                     self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
+                    Self::apply_owner_vehicle_handoff(
+                        &mut self.owner_vehicle,
+                        transfer.net_id,
+                        transfer.old_owner,
+                        transfer.new_owner,
+                    );
                     self.onesync_epoch_migrations_total =
                         self.onesync_epoch_migrations_total.saturating_add(1);
                     let bucket = self.entity_authority.bucket_of(transfer.net_id);
-                    self.broadcast_reliable_in_bucket(
-                        bucket,
-                        ReliableMsg::OwnershipTransfer(OwnershipTransfer {
-                            net_id: transfer.net_id,
-                            old_owner: transfer.old_owner,
-                            new_owner: transfer.new_owner,
-                            reason: transfer.reason,
-                        }),
-                        None,
-                        now,
-                    );
+                    self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
                 }
             } else if !self.entity_authority.is_empty() {
                 self.entity_authority
@@ -13779,12 +14982,18 @@ impl Server {
                     for transfer in migrations.drain(..) {
                         self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
                         let bucket = self.entity_authority.bucket_of(transfer.net_id);
-                        self.broadcast_reliable_in_bucket(
-                            bucket,
-                            ReliableMsg::OwnershipTransfer(transfer),
-                            None,
-                            now,
-                        );
+                        let owner_epoch = self
+                            .entity_authority
+                            .owner_epoch(transfer.net_id)
+                            .unwrap_or(1);
+                        let epoch_transfer = EpochOwnershipTransfer {
+                            net_id: transfer.net_id,
+                            old_owner: transfer.old_owner,
+                            new_owner: transfer.new_owner,
+                            owner_epoch,
+                            reason: transfer.reason,
+                        };
+                        self.broadcast_ownership_epoch_transfer(bucket, &epoch_transfer, now);
                     }
                     self.scratch_migrations = migrations;
                 }
@@ -13794,17 +15003,7 @@ impl Server {
         // V3 OneSync Infinity spatial hash grid + 4-tier LOD + ScopeDelta dispatch.
         self.step_onesync_spatial_scope(now);
 
-        if self
-            .world_state
-            .advance_clock(self.tick_interval.as_secs_f32())
-            && !self.clients.is_empty()
-        {
-            self.broadcast_reliable(
-                ReliableMsg::WorldEnvState(self.world_state.env().clone()),
-                None,
-                now,
-            );
-        }
+        self.advance_world_clock(now);
 
         if self.resource_mgr.catalog().running().is_empty() {
             return Duration::ZERO;
@@ -13854,25 +15053,36 @@ impl Server {
         started.elapsed()
     }
 
-    /// Rebuilds the V3 OneSync Infinity 80 m spatial hash grid, computes per-observer
-    /// capped 4-tier LOD scopes, dispatches `entityEnteredScope`/`entityLeftScope` Lua
-    /// server hooks, and sends optional LMP3 scope/telemetry events to negotiated V3 peers
-    /// without altering legacy V2 snapshots.
+    /// Rebuilds the unified flat sorted-array 80 m spatial hash grid with real voice (2 s),
+    /// combat (5 s), and same-vehicle priority signals, computes per-observer capped 4-tier LOD
+    /// scopes (`320/360 m` hysteresis + `10 s` dwell), caches per-client scoped actors/vehicles
+    /// to gate `broadcast_snapshots_and_vehicles`, dispatches `entityEnteredScope`/`entityLeftScope`,
+    /// and lazily replicates/prunes state bags for `V3_SCOPED_STATE_BAGS` peers.
     fn step_onesync_spatial_scope(&mut self, now: Instant) {
-        const PLAYER_SCOPE_TAG: u32 = 0x8000_0000;
-
         self.scratch_scoped_entities.clear();
         for c in self.clients.values() {
             if !c.has_state {
                 continue;
             }
+            let voice_active = c
+                .last_voice_active
+                .is_some_and(|t| now.saturating_duration_since(t) <= VOICE_ACTIVE_WINDOW);
+            let combat_relevant = c
+                .last_combat_active
+                .is_some_and(|t| now.saturating_duration_since(t) <= COMBAT_RELEVANT_WINDOW);
+            let vehicle_id = if (c.latest_state.flags & player_flags::IN_VEHICLE) != 0 {
+                c.latest_state.veh_net_id.raw()
+            } else {
+                0
+            };
             self.scratch_scoped_entities.push(ScopedEntity {
                 entity_id: u32::from(c.player_id.raw()) | PLAYER_SCOPE_TAG,
                 kind: ScopedEntityKind::Player,
                 pos: c.latest_state.pos,
                 routing_bucket: c.routing_bucket,
-                voice_active: false,
-                combat_relevant: false,
+                voice_active,
+                combat_relevant,
+                vehicle_id,
                 owner_player: Some(c.player_id),
             });
         }
@@ -13880,6 +15090,11 @@ impl Server {
             if !bot.is_ready_for_snapshot() {
                 continue;
             }
+            let vehicle_id = if (bot.latest_state.flags & player_flags::IN_VEHICLE) != 0 {
+                bot.latest_state.veh_net_id.raw()
+            } else {
+                0
+            };
             self.scratch_scoped_entities.push(ScopedEntity {
                 entity_id: u32::from(bot.player_id.raw()) | PLAYER_SCOPE_TAG,
                 kind: ScopedEntityKind::Ped,
@@ -13887,6 +15102,7 @@ impl Server {
                 routing_bucket: bot.routing_bucket,
                 voice_active: false,
                 combat_relevant: false,
+                vehicle_id,
                 owner_player: None,
             });
         }
@@ -13898,6 +15114,7 @@ impl Server {
                 routing_bucket: self.entity_authority.bucket_of(veh.net_id),
                 voice_active: false,
                 combat_relevant: false,
+                vehicle_id: veh.net_id.raw(),
                 owner_player: None,
             });
         }
@@ -13909,6 +15126,7 @@ impl Server {
                 routing_bucket: ped.routing_bucket,
                 voice_active: false,
                 combat_relevant: false,
+                vehicle_id: 0,
                 owner_player: None,
             });
         }
@@ -13920,6 +15138,7 @@ impl Server {
                 routing_bucket: prop.routing_bucket,
                 voice_active: false,
                 combat_relevant: false,
+                vehicle_id: 0,
                 owner_player: None,
             });
         }
@@ -13927,24 +15146,36 @@ impl Server {
         self.spatial_grid.rebuild(&self.scratch_scoped_entities);
 
         let caps = ScopeCaps::default();
-        let observers: Vec<(PlayerId, [f32; 3], [f32; 3], u32, Lmp3Capabilities)> = self
+        // With many players each tick updates the scope of only a share of them.
+        let refresh_ticks = scope_refresh_ticks(self.clients.len());
+        let tick = self.server_tick;
+        let observers: Vec<(PlayerId, [f32; 3], u32, u32, Lmp3Capabilities, bool)> = self
             .clients
             .values()
-            .filter(|c| c.has_state)
+            .filter(|c| {
+                !c.has_state
+                    || tick
+                        .wrapping_add(u32::from(c.player_id.raw()))
+                        .is_multiple_of(refresh_ticks)
+            })
             .map(|c| {
+                let obs_veh_id = if (c.latest_state.flags & player_flags::IN_VEHICLE) != 0 {
+                    c.latest_state.veh_net_id.raw()
+                } else {
+                    0
+                };
                 (
                     c.player_id,
                     c.latest_state.pos,
-                    c.latest_state.vel,
                     c.routing_bucket,
+                    obs_veh_id,
                     c.negotiated_lmp3_caps,
+                    c.has_state,
                 )
             })
             .collect();
 
-        let mut near_total = 0usize;
-        let mut mid_total = 0usize;
-        let mut far_total = 0usize;
+        let [mut near_total, mut mid_total, mut far_total] = self.onesync_scope_counts;
         // Each hook dispatch locks the bridge and every VM; only dispatch scope hooks a resource
         // actually handles (scope-01).
         let has_enter_hook = self
@@ -13954,25 +15185,96 @@ impl Server {
             .resource_mgr
             .has_server_hook_handler(EVENT_ENTITY_LEFT_SCOPE);
         let mut lua_dispatched = false;
+        let mut entered_bag_targets: Vec<BagTarget> = Vec::new();
+        let mut left_bag_targets: Vec<BagTarget> = Vec::new();
 
-        for (observer, obs_pos, obs_vel, obs_bucket, lmp3_caps) in observers {
-            let delta = self.spatial_grid.compute_observer_scope(
+        for (observer, obs_pos, obs_bucket, obs_veh_id, lmp3_caps, has_state) in observers {
+            if !has_state {
+                // Freshly connected client before first pose: compute read-only scope around its
+                // initial anchor without mutating `observer_visible` or firing scope deltas yet.
+                self.spatial_grid.query_untracked_scope(
+                    observer,
+                    obs_pos,
+                    obs_bucket,
+                    caps,
+                    &mut self.scratch_untracked_query,
+                    &mut self.scratch_scope_entries,
+                );
+                if let Some(client) = self.clients.get_mut(&observer) {
+                    client.scoped_actors.clear();
+                    client.scoped_vehicles.clear();
+                    client.scoped_entities_all.clear();
+                    for entry in &self.scratch_scope_entries {
+                        if (entry.entity_id & PLAYER_SCOPE_TAG) != 0 {
+                            client
+                                .scoped_actors
+                                .push((entry.entity_id & !PLAYER_SCOPE_TAG, entry.tier));
+                        } else {
+                            if entry.kind == ScopedEntityKind::Vehicle {
+                                client.scoped_vehicles.push((entry.entity_id, entry.tier));
+                            }
+                            client.scoped_entities_all.push(entry.entity_id);
+                        }
+                    }
+                    client.scoped_actors.sort_unstable_by_key(|&(id, _)| id);
+                    client.scoped_vehicles.sort_unstable_by_key(|&(id, _)| id);
+                    client.scoped_entities_all.sort_unstable();
+                }
+                continue;
+            }
+
+            self.spatial_grid.compute_observer_scope_into(
                 observer,
                 obs_pos,
                 obs_bucket,
+                obs_veh_id,
                 caps,
+                now,
                 &mut self.scratch_scope_entries,
+                &mut self.scratch_scope_delta,
             );
-            for entry in &self.scratch_scope_entries {
-                match entry.tier {
-                    LodTier::Near => near_total += 1,
-                    LodTier::Mid => mid_total += 1,
-                    LodTier::Far => far_total += 1,
-                    LodTier::Culled => {}
+            if let Some(client) = self.clients.get_mut(&observer) {
+                client.scoped_actors.clear();
+                client.scoped_vehicles.clear();
+                client.scoped_entities_all.clear();
+                for entry in &self.scratch_scope_entries {
+                    match entry.tier {
+                        LodTier::Near => near_total += 1,
+                        LodTier::Mid => mid_total += 1,
+                        LodTier::Far => far_total += 1,
+                        LodTier::Culled => {}
+                    }
+                    if (entry.entity_id & PLAYER_SCOPE_TAG) != 0 {
+                        client
+                            .scoped_actors
+                            .push((entry.entity_id & !PLAYER_SCOPE_TAG, entry.tier));
+                    } else {
+                        if entry.kind == ScopedEntityKind::Vehicle {
+                            client.scoped_vehicles.push((entry.entity_id, entry.tier));
+                        }
+                        client.scoped_entities_all.push(entry.entity_id);
+                    }
+                }
+                client.scoped_actors.sort_unstable_by_key(|&(id, _)| id);
+                client.scoped_vehicles.sort_unstable_by_key(|&(id, _)| id);
+                client.scoped_entities_all.sort_unstable();
+                if !client.scoped_entities_all.is_empty() && client.first_scoped_entity_at.is_none()
+                {
+                    client.first_scoped_entity_at = Some(now);
+                }
+            } else {
+                for entry in &self.scratch_scope_entries {
+                    match entry.tier {
+                        LodTier::Near => near_total += 1,
+                        LodTier::Mid => mid_total += 1,
+                        LodTier::Far => far_total += 1,
+                        LodTier::Culled => {}
+                    }
                 }
             }
 
-            if !delta.is_empty() {
+            if !self.scratch_scope_delta.is_empty() {
+                let delta = std::mem::take(&mut self.scratch_scope_delta);
                 self.onesync_scope_enters_total = self
                     .onesync_scope_enters_total
                     .saturating_add(delta.entered.len() as u64);
@@ -14027,40 +15329,89 @@ impl Server {
                         );
                     }
                 }
-            }
 
-            // V3 peers advertising `DELTA_BITPACK` additionally receive compact quantized LMP3 telemetry.
-            if lmp3_caps.contains(Lmp3Capabilities::DELTA_BITPACK)
-                && self.server_tick.is_multiple_of(10)
-            {
-                let [qvx, qvy, qvz] = pack_vel_16(obs_vel).unwrap_or([0, 0, 0]);
-                let payload = format!(
-                    r#"{{"tick":{},"caps":"0x{:x}","scoped":{},"qvel":[{},{},{}]}}"#,
-                    self.server_tick,
-                    lmp3_caps.bits(),
-                    self.scratch_scope_entries.len(),
-                    qvx,
-                    qvy,
-                    qvz,
-                )
-                .into_bytes();
-                let _ = self.queue_client_reliable(
-                    observer,
-                    ReliableLane::Events,
-                    ReliableMsg::NetEvent {
-                        sender_id: PlayerId::NONE,
-                        target: EventTarget::Player(observer),
-                        name: EVENT_LMP3_TELEMETRY.to_owned(),
-                        payload,
-                    },
-                    now,
-                );
+                // V3 peers negotiating `V3_SCOPED_STATE_BAGS`: lazily replicate newly entered
+                // `Player`/`Entity` bags on enter and emit eviction/prune on leave.
+                if lmp3_caps.contains(Lmp3Capabilities::V3_SCOPED_STATE_BAGS) {
+                    entered_bag_targets.clear();
+                    for &ent_id in &delta.entered {
+                        if (ent_id & PLAYER_SCOPE_TAG) != 0 {
+                            if let Ok(raw16) = u16::try_from(ent_id & !PLAYER_SCOPE_TAG) {
+                                entered_bag_targets.push(BagTarget::Player(PlayerId(raw16)));
+                            }
+                        } else {
+                            entered_bag_targets.push(BagTarget::Entity(NetEntityId(ent_id)));
+                        }
+                    }
+                    if !entered_bag_targets.is_empty() {
+                        self.send_scoped_bags_for_targets(observer, &entered_bag_targets, now);
+                    }
+
+                    left_bag_targets.clear();
+                    for &ent_id in &delta.left {
+                        if (ent_id & PLAYER_SCOPE_TAG) != 0 {
+                            if let Ok(raw16) = u16::try_from(ent_id & !PLAYER_SCOPE_TAG) {
+                                left_bag_targets.push(BagTarget::Player(PlayerId(raw16)));
+                            }
+                        } else {
+                            left_bag_targets.push(BagTarget::Entity(NetEntityId(ent_id)));
+                        }
+                    }
+                    if !left_bag_targets.is_empty() {
+                        self.send_scoped_bag_prune(observer, &left_bag_targets, now);
+                    }
+                }
+
+                // Prune out-of-scope entities from `spawned_entities` so a peer that despawns
+                // an entity on scope exit must ACK again before receiving ownership on re-entry.
+                if let Some(client) = self.clients.get_mut(&observer) {
+                    for &ent_id in &delta.left {
+                        if (ent_id & PLAYER_SCOPE_TAG) == 0 {
+                            client.spawned_entities.remove(&NetEntityId(ent_id));
+                        }
+                    }
+                }
+
+                // V3 peers negotiating `V3_VEHICLE_EXTENDED`: lazily send non-default extended
+                // vehicle state on `entityEnteredScope` (zero packets for untouched stock cars).
+                if lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED) {
+                    for &ent_id in &delta.entered {
+                        if (ent_id & PLAYER_SCOPE_TAG) == 0 {
+                            let nid = NetEntityId(ent_id);
+                            if let Some(veh_delta) = self
+                                .vehicle_extended
+                                .get(&nid)
+                                .and_then(VehicleExtendedState::to_non_default_delta)
+                            {
+                                let _ = self.queue_client_reliable(
+                                    observer,
+                                    ReliableLane::Events,
+                                    ReliableMsg::NetEvent {
+                                        sender_id: PlayerId::NONE,
+                                        target: EventTarget::Player(observer),
+                                        name: EVENT_LMP3_VEHICLE_EXT.to_owned(),
+                                        payload: veh_delta.encode(),
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                self.scratch_scope_delta = delta;
             }
         }
 
-        self.onesync_last_near_count = near_total;
-        self.onesync_last_mid_count = mid_total;
-        self.onesync_last_far_count = far_total;
+        // The published totals cover one whole cycle, so every observer counts once.
+        if tick.wrapping_add(1).is_multiple_of(refresh_ticks) {
+            self.onesync_last_near_count = near_total;
+            self.onesync_last_mid_count = mid_total;
+            self.onesync_last_far_count = far_total;
+            self.onesync_scope_counts = [0; 3];
+        } else {
+            self.onesync_scope_counts = [near_total, mid_total, far_total];
+        }
 
         if lua_dispatched {
             self.flush_script_outputs(now);
@@ -14070,6 +15421,109 @@ impl Server {
     /// Returns the negotiated LMP3 capability bitmask for `player_id` (`NONE` for legacy V2 peers).
     pub fn client_lmp3_caps(&self, player_id: PlayerId) -> Option<Lmp3Capabilities> {
         self.clients.get(&player_id).map(|c| c.negotiated_lmp3_caps)
+    }
+
+    /// Returns `true` when `player_id` has confirmed spawning `net_id` via `V3_ENTITY_SPAWN_ACK`.
+    pub fn client_spawned_entity(&self, player_id: PlayerId, net_id: NetEntityId) -> bool {
+        self.clients
+            .get(&player_id)
+            .is_some_and(|c| c.spawned_entities.contains(&net_id))
+    }
+
+    /// Returns the authoritative extended vehicle damage/appearance state for `net_id`.
+    pub fn vehicle_extended_state(&self, net_id: NetEntityId) -> Option<&VehicleExtendedState> {
+        self.vehicle_extended.get(&net_id)
+    }
+
+    /// Returns the latest `(owner, client_ms)` relay stamp recorded for `net_id`.
+    pub fn vehicle_relay_stamp(&self, net_id: NetEntityId) -> Option<(PlayerId, u64)> {
+        self.vehicle_relay_stamps.get(&net_id).copied()
+    }
+
+    /// Sets the server allowlist of valid livery hashes for `V3_VEHICLE_EXTENDED` (empty = unrestricted).
+    pub fn set_allowed_livery_hashes(&mut self, hashes: impl IntoIterator<Item = u64>) {
+        self.allowed_livery_hashes = hashes.into_iter().collect();
+    }
+
+    /// Sends the initial monotonic `owner_epoch` directly to the creating `V3_OWNERSHIP_EPOCH`
+    /// owner so its subsequent vehicle updates are immediately epoch-fenced without broadcasting
+    /// premature migration notices to unspawned observers.
+    fn send_initial_owner_epoch(&mut self, owner: PlayerId, net_id: NetEntityId, now: Instant) {
+        if !self
+            .clients
+            .get(&owner)
+            .is_some_and(ClientSlot::uses_ownership_epoch)
+        {
+            return;
+        }
+        let owner_epoch = self.entity_authority.owner_epoch(net_id).unwrap_or(1);
+        let epoch_payload = OwnershipEpochWire {
+            net_id,
+            old_owner: PlayerId::NONE,
+            new_owner: owner,
+            owner_epoch,
+            reason: "entity_created".to_owned(),
+        }
+        .encode();
+        let _ = self.queue_client_reliable(
+            owner,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::NONE,
+                target: EventTarget::Player(owner),
+                name: EVENT_LMP3_OWNERSHIP_EPOCH.to_owned(),
+                payload: epoch_payload,
+            },
+            now,
+        );
+    }
+
+    /// Broadcasts legacy `OwnershipTransfer` to all in-bucket peers (2.0 crossplay) AND emits
+    /// `EVENT_LMP3_OWNERSHIP_EPOCH` (`OwnershipEpochWire`) to peers negotiating `V3_OWNERSHIP_EPOCH`.
+    fn broadcast_ownership_epoch_transfer(
+        &mut self,
+        bucket: u32,
+        transfer: &EpochOwnershipTransfer,
+        now: Instant,
+    ) {
+        self.broadcast_reliable_in_bucket(
+            bucket,
+            ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                net_id: transfer.net_id,
+                old_owner: transfer.old_owner,
+                new_owner: transfer.new_owner,
+                reason: transfer.reason.clone(),
+            }),
+            None,
+            now,
+        );
+        let epoch_payload = OwnershipEpochWire {
+            net_id: transfer.net_id,
+            old_owner: transfer.old_owner,
+            new_owner: transfer.new_owner,
+            owner_epoch: transfer.owner_epoch,
+            reason: transfer.reason.clone(),
+        }
+        .encode();
+        let v3_peers: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| c.routing_bucket == bucket && c.uses_ownership_epoch())
+            .map(|c| c.player_id)
+            .collect();
+        for peer_id in v3_peers {
+            let _ = self.queue_client_reliable(
+                peer_id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::NONE,
+                    target: EventTarget::Player(peer_id),
+                    name: EVENT_LMP3_OWNERSHIP_EPOCH.to_owned(),
+                    payload: epoch_payload.clone(),
+                },
+                now,
+            );
+        }
     }
 
     /// Build descriptor a connected client sent, or `None` when it predates the exchange.
@@ -14465,10 +15919,19 @@ impl Server {
     }
 
     /// Drains up to [`JOIN_DRAIN_PER_TICK`] queued post-join reliable messages per client per tick
-    /// so 64-player servers with large state-bag tables never overflow `ReplayWindow` (256) on join.
+    /// so large servers with huge state-bag tables never overflow `ReplayWindow` (1024) on join.
     fn drain_pending_join_msgs(&mut self, now: Instant) {
         let mut to_send: Vec<(PlayerId, ReliableMsg)> = Vec::new();
         for c in self.clients.values_mut() {
+            // Release deferred legacy 2.0 remote state bags once the brief LMP3 hello hold elapses
+            // for peers that did not negotiate `V3_SCOPED_STATE_BAGS`.
+            if !c.uses_scoped_state_bags()
+                && !c.pending_legacy_remote_bags.is_empty()
+                && now >= c.legacy_remote_bags_release_at
+            {
+                c.pending_join_msgs
+                    .extend(c.pending_legacy_remote_bags.drain(..));
+            }
             // A join baseline can wait for ACKs. Keep at least half the reliable
             // window free at batch start for gameplay and the next bounded burst.
             // A stalled joiner must not consume another player's capacity.
@@ -14490,6 +15953,27 @@ impl Server {
                         c.routing_bucket,
                         old.door_hash,
                     )),
+                    ReliableMsg::StateBagDelta(delta) => {
+                        if !c.lmp3_hello_received
+                            && !matches!(delta.target, BagTarget::Global)
+                            && delta.target != BagTarget::Player(c.player_id)
+                        {
+                            c.sent_scoped_bag_targets.insert(delta.target);
+                        }
+                        ReliableMsg::StateBagDelta(delta)
+                    }
+                    ReliableMsg::StateBagBatch(deltas) => {
+                        if !c.lmp3_hello_received {
+                            for d in &deltas {
+                                if !matches!(d.target, BagTarget::Global)
+                                    && d.target != BagTarget::Player(c.player_id)
+                                {
+                                    c.sent_scoped_bag_targets.insert(d.target);
+                                }
+                            }
+                        }
+                        ReliableMsg::StateBagBatch(deltas)
+                    }
                     msg => msg,
                 };
                 to_send.push((c.player_id, msg));
@@ -14547,8 +16031,9 @@ impl Server {
 
         // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables,
         //    tracking per-vehicle dirty state so stationary parked cars use idle heartbeat cadence.
-        self.compact_vehicles.clear();
         let relay_ms = self.elapsed_ms_u64(now);
+        let compact_vehicles_mut = Arc::make_mut(&mut self.compact_vehicles);
+        compact_vehicles_mut.clear();
         if !self.entity_authority.is_empty() {
             for stored in self.entity_authority.vehicles_slice() {
                 // Relay as of this instant on the driver's own clock (see `net_timeline`).
@@ -14575,7 +16060,7 @@ impl Server {
                     veh,
                     synthetic_relay_stop,
                 );
-                self.compact_vehicles.push_vehicle(veh, delivery, bucket);
+                compact_vehicles_mut.push_vehicle(veh, delivery, bucket);
             }
             if self.last_broadcast_vehicles.len() > self.entity_authority.len() {
                 let auth = &self.entity_authority;
@@ -14593,7 +16078,8 @@ impl Server {
 
         // 2. Pre-encode every active actor's compact quantized wire representations ONCE per tick
         //    (Near sub-mm 0.488 mm, Mid/Far compact 3.125 cm, and FirstSync with ped_model).
-        self.compact_actors.clear();
+        let compact_actors_mut = Arc::make_mut(&mut self.compact_actors);
+        compact_actors_mut.clear();
         for client in self.clients.values_mut() {
             if !client.has_state {
                 continue;
@@ -14620,7 +16106,7 @@ impl Server {
                 client.last_broadcast_state = Some(relayed.clone());
                 client.last_changed_tick = server_tick.max(1);
             }
-            self.compact_actors.push_actor(
+            compact_actors_mut.push_actor(
                 relayed,
                 dirty,
                 client.routing_bucket,
@@ -14639,7 +16125,7 @@ impl Server {
                 bot.last_broadcast_state = Some(bot.latest_state.clone());
                 bot.last_changed_tick = server_tick.max(1);
             }
-            self.compact_actors.push_actor(
+            compact_actors_mut.push_actor(
                 &bot.latest_state,
                 dirty,
                 bot.routing_bucket,
@@ -14654,12 +16140,11 @@ impl Server {
         }
 
         // 3. Single combined fanout pass (both vehicles + players per client while `ClientSlot`
-        //    & its `SessionCipher` stay hot in L1 cache; 1 parallel scope instead of 2!).
-        let compact_actors = &self.compact_actors;
-        let compact_vehicles = &self.compact_vehicles;
-        let socket = &self.socket;
+        //    & its `SessionCipher` stay hot in L1 cache; 100% safe persistent parked worker pool!).
         let client_count = self.clients.len();
         let max_egress_bps = self.config.max_egress_bytes_per_sec;
+        let blip_mode = self.config.blip_mode;
+        let tick_rate_hz = self.config.tick_rate_hz;
         let dt_secs = self.tick_interval.as_secs_f64();
 
         if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
@@ -14667,72 +16152,95 @@ impl Server {
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
                 .min(self.worker_scratches.len())
-                .min(client_count / 32)
+                .min(client_count / 16)
                 .max(2);
-            let chunk_size = client_count.div_ceil(max_workers);
-            let scratches = &mut self.worker_scratches[..max_workers];
-            let clients_slice = self.clients.as_mut_slice();
-
-            let sent_total: u64 = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(max_workers);
-                for (client_chunk, scratch) in clients_slice
-                    .chunks_mut(chunk_size)
-                    .zip(scratches.iter_mut())
-                {
-                    handles.push(scope.spawn(move || {
-                        let mut local_tx = 0u64;
-                        for client in client_chunk {
-                            refill_client_egress_budget(client, max_egress_bps, dt_secs);
-                            if has_vehicles {
-                                send_compact_vehicles_for_client(
-                                    client,
-                                    compact_vehicles,
-                                    compact_actors,
-                                    server_tick,
-                                    max_egress_bps,
-                                    dt_secs,
-                                    socket,
-                                    &mut scratch.tx_buf,
-                                    &mut scratch.wire_tx_buf,
-                                    &mut local_tx,
-                                );
-                            }
-                            if has_actors {
-                                send_compact_snapshots_for_client(
-                                    client,
-                                    compact_actors,
-                                    server_tick,
-                                    server_time_ms,
-                                    max_egress_bps,
-                                    socket,
-                                    &mut scratch.tx_buf,
-                                    &mut scratch.wire_tx_buf,
-                                    &mut scratch.prio_candidates,
-                                    &mut local_tx,
-                                );
-                            }
+            let client_chunks = self.clients.take_chunks(max_workers);
+            let active_chunks = client_chunks.len();
+            let taken_scratches: Vec<WorkerTxScratch> =
+                self.worker_scratches.drain(..active_chunks).collect();
+            let items: Vec<(Vec<ClientSlot>, WorkerTxScratch)> = client_chunks
+                .into_iter()
+                .zip(taken_scratches)
+                .collect();
+            let socket = Arc::clone(&self.socket);
+            let compact_actors = Arc::clone(&self.compact_actors);
+            let compact_vehicles = Arc::clone(&self.compact_vehicles);
+            let (results, panics) = self.fanout_pool.dispatch(
+                items,
+                move |(mut client_chunk, mut scratch)| {
+                    let mut local_tx = 0u64;
+                    let mut local_sync_bytes = 0u64;
+                    for client in &mut client_chunk {
+                        let before_bytes = client.egress_bytes_sent;
+                        refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                        if has_vehicles {
+                            send_compact_vehicles_for_client(
+                                client,
+                                &compact_vehicles,
+                                &compact_actors,
+                                server_tick,
+                                blip_mode,
+                                max_egress_bps,
+                                dt_secs,
+                                &socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut local_tx,
+                            );
                         }
-                        local_tx
-                    }));
+                        if has_actors {
+                            send_compact_snapshots_for_client(
+                                client,
+                                &compact_actors,
+                                server_tick,
+                                server_time_ms,
+                                tick_rate_hz,
+                                blip_mode,
+                                max_egress_bps,
+                                &socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut scratch.prio_candidates,
+                                &mut local_tx,
+                            );
+                        }
+                        local_sync_bytes = local_sync_bytes
+                            .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
+                    }
+                    (client_chunk, scratch, local_tx, local_sync_bytes)
+                },
+            );
+            if panics > 0 {
+                tracing::error!(panics, "snapshot fanout worker panicked");
+            }
+            let mut restored_chunks = Vec::with_capacity(active_chunks);
+            let mut sent_total = 0u64;
+            let mut sync_bytes_total = 0u64;
+            for res in results {
+                if let Some((chunk, scratch, local_tx, local_sync_bytes)) = res {
+                    restored_chunks.push(chunk);
+                    self.worker_scratches.push(scratch);
+                    sent_total = sent_total.saturating_add(local_tx);
+                    sync_bytes_total = sync_bytes_total.saturating_add(local_sync_bytes);
+                } else {
+                    self.worker_scratches.push(WorkerTxScratch::new());
                 }
-                handles
-                    .into_iter()
-                    .map(|h| match h.join() {
-                        Ok(n) => n,
-                        Err(_) => {
-                            tracing::error!("snapshot fanout worker panicked");
-                            0
-                        }
-                    })
-                    .sum()
-            });
+            }
+            self.clients.restore_chunks(client_count, restored_chunks);
             self.tx_packets = self.tx_packets.saturating_add(sent_total);
+            self.sync_egress_bytes_total =
+                self.sync_egress_bytes_total.saturating_add(sync_bytes_total);
         } else {
+            let compact_actors = &*self.compact_actors;
+            let compact_vehicles = &*self.compact_vehicles;
+            let socket = &*self.socket;
             let tx_buf = &mut self.tx_buf;
             let wire_tx_buf = &mut self.wire_tx_buf;
             let prio_candidates = &mut self.scratch_prio_candidates;
             let tx_packets = &mut self.tx_packets;
+            let sync_egress_bytes_total = &mut self.sync_egress_bytes_total;
             for client in self.clients.values_mut() {
+                let before_bytes = client.egress_bytes_sent;
                 refill_client_egress_budget(client, max_egress_bps, dt_secs);
                 if has_vehicles {
                     send_compact_vehicles_for_client(
@@ -14740,6 +16248,7 @@ impl Server {
                         compact_vehicles,
                         compact_actors,
                         server_tick,
+                        blip_mode,
                         max_egress_bps,
                         dt_secs,
                         socket,
@@ -14754,6 +16263,8 @@ impl Server {
                         compact_actors,
                         server_tick,
                         server_time_ms,
+                        tick_rate_hz,
+                        blip_mode,
                         max_egress_bps,
                         socket,
                         tx_buf,
@@ -14762,6 +16273,8 @@ impl Server {
                         tx_packets,
                     );
                 }
+                *sync_egress_bytes_total = sync_egress_bytes_total
+                    .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
             }
         }
     }
@@ -14992,6 +16505,22 @@ impl Server {
         exclude: Option<PlayerId>,
         now: Instant,
     ) {
+        self.fan_out_reliable(msg, now, |c| {
+            c.routing_bucket == bucket && exclude != Some(c.player_id)
+        });
+    }
+
+    /// Queues `msg` for every client `wants` selects, encoding the body once. A small server
+    /// sends right away. From [`PARALLEL_FANOUT_THRESHOLD`] clients on, the message only takes
+    /// its place in each client's lane here, and [`Self::flush_outboxes`] sends it at the end of
+    /// the step: one datagram per recipient from the main thread stalled the tick for as long as
+    /// the burst lasted.
+    fn fan_out_reliable(
+        &mut self,
+        msg: ReliableMsg,
+        now: Instant,
+        wants: impl Fn(&ClientSlot) -> bool,
+    ) {
         if self.clients.is_empty() {
             return;
         }
@@ -15004,50 +16533,117 @@ impl Server {
             ack_bits: 0,
         };
         if let Err(err) = encode_reliable_msg_into(placeholder, &msg, &mut self.tx_buf) {
-            tracing::error!(%err, "failed to encode bucket broadcast reliable msg");
+            tracing::error!(%err, "failed to encode broadcast reliable msg");
             return;
         }
         let msg = Arc::new(msg);
-        let socket = &self.socket;
-        let tx_buf = &mut self.tx_buf;
-        let wire_tx_buf = &mut self.wire_tx_buf;
-        let tx_packets = &mut self.tx_packets;
-        let mut overflowed = Vec::new();
+        if self.clients.len() >= self.defer_broadcasts_from {
+            let wire: Arc<[u8]> = Arc::from(self.tx_buf.as_slice());
+            for client in self.clients.values_mut() {
+                if !wants(client) {
+                    continue;
+                }
+                if let Some(seq) = client.reliable.queue_deferred(lane, Arc::clone(&msg), now) {
+                    client.outbox.push_back(OutboxEntry {
+                        lane,
+                        seq,
+                        wire: Arc::clone(&wire),
+                    });
+                    self.outbox_pending += 1;
+                }
+            }
+            return;
+        }
         for client in self.clients.values_mut() {
-            if client.routing_bucket != bucket || exclude == Some(client.player_id) {
+            if !wants(client) {
                 continue;
             }
-            match client
+            let hdr = client
                 .reliable
-                .try_queue_reliable_header_on_lane(lane, Arc::clone(&msg), now)
-            {
-                Ok(hdr) => {
-                    patch_packet_header_in_place(tx_buf, hdr);
-                    if send_tx_buf_encrypted(
-                        socket,
-                        tx_buf,
-                        wire_tx_buf,
-                        tx_packets,
-                        client.addr,
-                        &mut client.cipher,
-                    ) {
-                        charge_non_motion_egress(client, wire_tx_buf.len());
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        security_event = "reliable_queue_overflow",
-                        client_id = %client.player_id,
-                        %err,
-                        "disconnecting stalled peer after reliable queue overflow"
-                    );
-                    overflowed.push(client.player_id);
-                }
+                .queue_reliable_header_on_lane(lane, Arc::clone(&msg), now);
+            patch_packet_header_in_place(&mut self.tx_buf, hdr);
+            if send_tx_buf_encrypted(
+                &self.socket,
+                &self.tx_buf,
+                &mut self.wire_tx_buf,
+                &mut self.tx_packets,
+                client.addr,
+                &mut client.cipher,
+            ) {
+                charge_non_motion_egress(client, self.wire_tx_buf.len());
             }
         }
-        for cid in overflowed {
-            self.remove_client(cid, "reliable queue overflow", now);
+    }
+
+    /// Sends what [`Self::fan_out_reliable`] queued, on worker threads when there is a lot, and
+    /// stops at `deadline` once no client has more than [`OUTBOX_MAX_BACKLOG`] left. The rest goes
+    /// out in the next steps, so a burst costs latency on those messages instead of a late tick.
+    fn flush_outboxes(&mut self, now: Instant, deadline: Instant) {
+        if self.outbox_pending == 0 || self.clients.is_empty() {
+            self.outbox_pending = 0;
+            return;
         }
+        // Another client goes first each time, or a cut-off flush would always skip the same ones.
+        self.outbox_cursor = self.outbox_cursor.wrapping_add(OUTBOX_CURSOR_STRIDE);
+        let cursor = self.outbox_cursor;
+        let client_count = self.clients.len();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(self.worker_scratches.len())
+            .min(self.outbox_pending / OUTBOX_SENDS_PER_WORKER)
+            .min(client_count)
+            .max(1);
+        let (sent, left) = if workers == 1 {
+            flush_outbox_chunk(
+                self.clients.as_mut_slice(),
+                cursor,
+                now,
+                deadline,
+                &self.socket,
+                &mut self.worker_scratches[0],
+            )
+        } else {
+            let client_chunks = self.clients.take_chunks(workers);
+            let active_chunks = client_chunks.len();
+            let taken_scratches: Vec<WorkerTxScratch> =
+                self.worker_scratches.drain(..active_chunks).collect();
+            let items: Vec<(Vec<ClientSlot>, WorkerTxScratch)> =
+                client_chunks.into_iter().zip(taken_scratches).collect();
+            let socket = Arc::clone(&self.socket);
+            let (results, panics) =
+                self.fanout_pool
+                    .dispatch(items, move |(mut client_chunk, mut scratch)| {
+                        let (sent, left) = flush_outbox_chunk(
+                            &mut client_chunk,
+                            cursor,
+                            now,
+                            deadline,
+                            &socket,
+                            &mut scratch,
+                        );
+                        (client_chunk, scratch, sent, left)
+                    });
+            if panics > 0 {
+                tracing::error!(panics, "reliable fanout worker panicked");
+            }
+            let mut restored_chunks = Vec::with_capacity(active_chunks);
+            let mut sent_total = 0u64;
+            let mut left_total = 0usize;
+            for res in results {
+                if let Some((chunk, scratch, local_sent, local_left)) = res {
+                    restored_chunks.push(chunk);
+                    self.worker_scratches.push(scratch);
+                    sent_total = sent_total.saturating_add(local_sent);
+                    left_total = left_total.saturating_add(local_left);
+                } else {
+                    self.worker_scratches.push(WorkerTxScratch::new());
+                }
+            }
+            self.clients.restore_chunks(client_count, restored_chunks);
+            (sent_total, left_total)
+        };
+        self.tx_packets = self.tx_packets.saturating_add(sent);
+        self.outbox_pending = left;
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
@@ -15109,6 +16705,7 @@ impl Server {
         let Some(mut client) = self.clients.remove(&client_id) else {
             return;
         };
+        self.outbox_pending = self.outbox_pending.saturating_sub(client.outbox.len());
         self.addr_to_id.remove(&client.addr);
         self.session_to_id.remove(&client.cipher.session_id());
         let _ = self.entity_authority.release_player_seat(client_id);
@@ -15182,9 +16779,18 @@ impl Server {
         {
             self.on_vehicle_deleted(net_id);
         }
+        let clients_ref = &self.clients;
         let ownership_transfers = self
             .entity_authority
-            .migrate_all_on_disconnect_with_epoch(client_id, &remaining_players);
+            .migrate_all_on_disconnect_with_epoch_filtered(
+                client_id,
+                &remaining_players,
+                |cand_pid, net_id| {
+                    clients_ref
+                        .get(&cand_pid)
+                        .is_some_and(|c| c.has_spawned_entity(net_id, now))
+                },
+            );
         for transfer in ownership_transfers {
             self.freeze_outgoing_vehicle_owner(transfer.old_owner, transfer.net_id);
             Self::apply_owner_vehicle_handoff(
@@ -15196,17 +16802,7 @@ impl Server {
             self.onesync_epoch_migrations_total =
                 self.onesync_epoch_migrations_total.saturating_add(1);
             let bucket = self.entity_authority.bucket_of(transfer.net_id);
-            self.broadcast_reliable_in_bucket(
-                bucket,
-                ReliableMsg::OwnershipTransfer(OwnershipTransfer {
-                    net_id: transfer.net_id,
-                    old_owner: transfer.old_owner,
-                    new_owner: transfer.new_owner,
-                    reason: transfer.reason,
-                }),
-                None,
-                now,
-            );
+            self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
         }
         // Every ending the server decides is told to the client: kicks, bans and anticheat
         // kicks used to drop the session silently, so the kicked game kept running (and kept
@@ -15215,6 +16811,9 @@ impl Server {
         // `client_quit` (the client said Disconnect) and `reconnected` (a newer session of the
         // same identity took over) need no notice.
         if !client_quit && reason != "reconnected" {
+            // Discard any unsent broadcast backlog so Disconnect is emitted immediately without
+            // head-of-line delay; the client applies Disconnect ahead of any reorder gap.
+            client.outbox.clear();
             let notice = client.reliable.queue_reliable(
                 ReliableMsg::Disconnect {
                     reason: wire_reason(player_facing_disconnect_reason(reason)),
@@ -15320,105 +16919,7 @@ impl Server {
     }
 
     fn broadcast_reliable(&mut self, msg: ReliableMsg, exclude: Option<PlayerId>, now: Instant) {
-        if self.clients.is_empty() {
-            return;
-        }
-        // Encode the reliable message body ONCE into `tx_buf`, then patch only the 12-byte
-        // per-client `(seq, ack, ack_bits)` header slice for each recipient!
-        let placeholder = PacketHeader {
-            version: PROTOCOL_VERSION,
-            flags: header_flags::RELIABLE,
-            seq: 0,
-            ack: 0,
-            ack_bits: 0,
-        };
-        if let Err(err) = encode_reliable_msg_into(placeholder, &msg, &mut self.tx_buf) {
-            tracing::error!(%err, "failed to encode broadcast reliable msg");
-            return;
-        }
-
-        let msg = Arc::new(msg);
-        let socket = &self.socket;
-        let client_count = self.clients.len();
-        if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
-            let template: &[u8] = &self.tx_buf;
-            let msg_ref = &msg;
-            let max_workers = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
-                .min(self.worker_scratches.len())
-                .min(client_count / 32)
-                .max(2);
-            let chunk_size = client_count.div_ceil(max_workers);
-            let scratches = &mut self.worker_scratches[..max_workers];
-            let clients_slice = self.clients.as_mut_slice();
-
-            let sent_total: u64 = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(max_workers);
-                for (client_chunk, scratch) in clients_slice
-                    .chunks_mut(chunk_size)
-                    .zip(scratches.iter_mut())
-                {
-                    handles.push(scope.spawn(move || {
-                        let mut local_tx = 0u64;
-                        scratch.tx_buf.clear();
-                        scratch.tx_buf.extend_from_slice(template);
-                        for client in client_chunk {
-                            if exclude == Some(client.player_id) {
-                                continue;
-                            }
-                            let hdr = client
-                                .reliable
-                                .queue_reliable_header(Arc::clone(msg_ref), now);
-                            patch_packet_header_in_place(&mut scratch.tx_buf, hdr);
-                            if send_tx_buf_encrypted(
-                                socket,
-                                &scratch.tx_buf,
-                                &mut scratch.wire_tx_buf,
-                                &mut local_tx,
-                                client.addr,
-                                &mut client.cipher,
-                            ) {
-                                charge_non_motion_egress(client, scratch.wire_tx_buf.len());
-                            }
-                        }
-                        local_tx
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| match h.join() {
-                        Ok(n) => n,
-                        Err(_) => {
-                            tracing::error!("reliable fanout worker panicked");
-                            0
-                        }
-                    })
-                    .sum()
-            });
-            self.tx_packets = self.tx_packets.saturating_add(sent_total);
-        } else {
-            let tx_buf = &mut self.tx_buf;
-            let wire_tx_buf = &mut self.wire_tx_buf;
-            let tx_packets = &mut self.tx_packets;
-            for client in self.clients.values_mut() {
-                if exclude == Some(client.player_id) {
-                    continue;
-                }
-                let hdr = client.reliable.queue_reliable_header(Arc::clone(&msg), now);
-                patch_packet_header_in_place(tx_buf, hdr);
-                if send_tx_buf_encrypted(
-                    socket,
-                    tx_buf,
-                    wire_tx_buf,
-                    tx_packets,
-                    client.addr,
-                    &mut client.cipher,
-                ) {
-                    charge_non_motion_egress(client, wire_tx_buf.len());
-                }
-            }
-        }
+        self.fan_out_reliable(msg, now, |c| exclude != Some(c.player_id));
     }
 
     fn send_to_client_id(&mut self, client_id: PlayerId, pkt: &Packet) {
@@ -15674,6 +17175,35 @@ impl Server {
             self.tick_deadline_misses
         );
 
+        // 1b. americasm_tick_duration_ms (OpenMetrics millisecond histogram)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_tick_duration_ms Server simulation tick duration in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE americasm_tick_duration_ms histogram");
+        const MS_BUCKET_LABELS: [&str; 7] = ["1", "5", "10", "20", "35", "50", "100"];
+        for (label, &count) in MS_BUCKET_LABELS.iter().zip(self.tick_hist_buckets.iter()) {
+            let _ = writeln!(
+                out,
+                "americasm_tick_duration_ms_bucket{{le=\"{label}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_ms_bucket{{le=\"+Inf\"}} {}",
+            self.tick_hist_count
+        );
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_ms_sum {:.3}",
+            self.tick_hist_sum_secs * 1000.0
+        );
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_ms_count {}",
+            self.tick_hist_count
+        );
+
         // 2. americasm_players_online (gauge)
         let _ = writeln!(
             out,
@@ -15779,6 +17309,51 @@ impl Server {
         let _ = writeln!(
             out,
             "americasm_anticheat_violations_total {}",
+            self.anticheat_violations_total
+        );
+        let scoped_entities_total = self
+            .onesync_last_near_count
+            .saturating_add(self.onesync_last_mid_count)
+            .saturating_add(self.onesync_last_far_count);
+        let _ = writeln!(
+            out,
+            "# HELP americasm_scoped_entities Total active observer-scoped entity visibility links across LOD tiers."
+        );
+        let _ = writeln!(out, "# TYPE americasm_scoped_entities gauge");
+        let _ = writeln!(out, "americasm_scoped_entities {scoped_entities_total}");
+        let _ = writeln!(
+            out,
+            "# HELP americasm_egress_bytes_total Total encrypted UDP egress bytes transmitted by traffic kind."
+        );
+        let _ = writeln!(out, "# TYPE americasm_egress_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "americasm_egress_bytes_total{{kind=\"sync\"}} {}",
+            self.sync_egress_bytes_total
+        );
+        let _ = writeln!(
+            out,
+            "americasm_egress_bytes_total{{kind=\"voice\"}} {}",
+            self.voice_egress_bytes_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_replay_drops_total Total encrypted UDP packets dropped by ReplayWindow(1024)."
+        );
+        let _ = writeln!(out, "# TYPE americasm_replay_drops_total counter");
+        let _ = writeln!(
+            out,
+            "americasm_replay_drops_total {}",
+            self.replay_window_drops
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_ac_events_total Total Anti-Cheat v3 events recorded."
+        );
+        let _ = writeln!(out, "# TYPE americasm_ac_events_total counter");
+        let _ = writeln!(
+            out,
+            "americasm_ac_events_total {}",
             self.anticheat_violations_total
         );
 
@@ -16301,6 +17876,8 @@ fn send_compact_snapshots_for_client(
     actors: &CompactActorBuffers,
     server_tick: u32,
     server_time_ms: u32,
+    tick_rate_hz: u16,
+    blip_mode: BlipMode,
     max_egress_bps: u32,
     socket: &UdpSocket,
     tx_buf: &mut Vec<u8>,
@@ -16310,14 +17887,14 @@ fn send_compact_snapshots_for_client(
 ) {
     let id = client.player_id;
     let recipient_raw = u32::from(id.raw());
-    let recipient_pos = client.latest_state.pos;
     let ack = client
         .has_acked_snapshot
         .then_some((client.acked_snapshot_tick, client.acked_bits));
     let recipient_bucket = client.routing_bucket;
+    let blip_divisor = u32::from(tick_rate_hz).max(1);
 
     candidates.clear();
-    for (idx, &(sid, spos, is_dirty, actor_bucket, actor_changed_tick)) in
+    for (idx, &(sid, _spos, is_dirty, actor_bucket, actor_changed_tick, _veh_net_id)) in
         actors.meta.iter().enumerate()
     {
         if sid == id || actor_bucket != recipient_bucket {
@@ -16327,18 +17904,33 @@ fn send_compact_snapshots_for_client(
         let first_sync = !client.seen_peers.contains(raw_sid);
         let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
 
-        let dx = recipient_pos[0] - spos[0];
-        let dy = recipient_pos[1] - spos[1];
-        let dist_sq = dx * dx + dy * dy;
-        let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
-        let is_near = tier == crate::interest::InterestTier::Near;
-        let entry = client.peer_priority.get_or_insert_default(raw_sid);
-        let Some(prio) =
-            entry.priority_for_tick(first_sync, is_dirty, actor_changed_tick, ack, tier, phase)
-        else {
-            continue;
-        };
-        candidates.push((idx, raw_sid, prio, first_sync, is_near));
+        // Single unified `SpatialHashGrid` gate: actors inside the observer's active scope
+        // replicate at their LOD tier (`Near`/`Mid`/`Far`); out-of-scope actors are gated out
+        // unless `blip_mode == BlipMode::Global` (1 Hz lightweight distant blip cadence).
+        if let Ok(scope_idx) = client
+            .scoped_actors
+            .binary_search_by_key(&raw_sid, |&(eid, _)| eid)
+        {
+            let lod = client.scoped_actors[scope_idx].1;
+            let tier = lod.to_interest_tier();
+            let is_near = lod == LodTier::Near;
+            let entry = client.peer_priority.get_or_insert_default(raw_sid);
+            let Some(prio) = entry.priority_for_tick(
+                first_sync,
+                is_dirty,
+                actor_changed_tick,
+                ack,
+                tier,
+                phase,
+            ) else {
+                continue;
+            };
+            candidates.push((idx, raw_sid, prio, first_sync, is_near));
+        } else if blip_mode == BlipMode::Global
+            && (first_sync || phase.is_multiple_of(blip_divisor))
+        {
+            candidates.push((idx, raw_sid, if first_sync { 50.0 } else { 1.0 }, first_sync, false));
+        }
     }
 
     if candidates.is_empty() {
@@ -16347,7 +17939,9 @@ fn send_compact_snapshots_for_client(
 
     // Order highest-priority actors first, rotating equal-priority ties from `actor_cursor`.
     if max_egress_bps > 0 && candidates.len() > 1 {
-        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor);
+        let budget = client.egress_budget_bytes.max(0.0) as usize;
+        let sendable = budget / actors.min_record_len.max(1) + 1;
+        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor, sendable);
     }
 
     let mut count_offset = 0usize;
@@ -16372,12 +17966,52 @@ fn send_compact_snapshots_for_client(
         }
     };
 
+    // V3 peers negotiating `V3_SCOPED_STATE_BAGS` receive slim seated `PlayerState` records
+    // (`TAG_COMPACT_STATE_SNAPSHOT_V3`, stripping 21 redundant bytes per seated actor) only when
+    // every seated candidate's vehicle has already been delivered to this observer (and ACKed if
+    // spawn ACKs are active), with periodic full-seated refresh aligned to `PLAYER_MODEL_REFRESH_DIVISOR`.
+    let force_full_seated = candidates.iter().any(|&(idx, raw_sid, _, first_sync, _)| {
+        actors.meta[idx].5.is_valid()
+            && (first_sync
+                || (server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid))
+                    % PLAYER_MODEL_REFRESH_DIVISOR
+                    == 0))
+    });
+    let use_v3_slim_seated = client.uses_scoped_state_bags()
+        && !force_full_seated
+        && candidates.iter().all(|&(idx, ..)| {
+            let vid = actors.meta[idx].5;
+            if !vid.is_valid() {
+                return true;
+            }
+            let in_scope = client
+                .scoped_vehicles
+                .binary_search_by_key(&vid.raw(), |&(eid, _)| eid)
+                .is_ok();
+            let delivered = client.seen_vehicles.contains(vid.raw())
+                && (!client.uses_entity_spawn_ack()
+                    || !client.spawn_ack_ever_received
+                    || client.spawned_entities.contains(&vid));
+            in_scope && delivered
+        });
+
     for &(idx, raw_sid, _prio, first_sync, is_near) in candidates.iter() {
         let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
         // Phase-aligned 3 s model refresh (`90` is a multiple of 1, 2, 5, 15) guarantees recovery
         // of non-zero `ped_model` if the initial unreliable `first_sync` UDP datagram was dropped.
         let send_model = first_sync || (phase % PLAYER_MODEL_REFRESH_DIVISOR == 0);
-        let record: &[u8] = if send_model {
+        let record: &[u8] = if use_v3_slim_seated {
+            if send_model {
+                let (s, e) = actors.near_first_slim_spans[idx];
+                &actors.near_first_slim[s as usize..e as usize]
+            } else if is_near {
+                let (s, e) = actors.near_steady_slim_spans[idx];
+                &actors.near_steady_slim[s as usize..e as usize]
+            } else {
+                let (s, e) = actors.far_steady_slim_spans[idx];
+                &actors.far_steady_slim[s as usize..e as usize]
+            }
+        } else if send_model {
             let (s, e) = actors.near_first_spans[idx];
             &actors.near_first[s as usize..e as usize]
         } else if is_near {
@@ -16426,7 +18060,11 @@ fn send_compact_snapshots_for_client(
                 break;
             }
             let hdr = client.reliable.next_unreliable_header();
-            count_offset = begin_compact_state_snapshot(hdr, server_tick, server_time_ms, tx_buf);
+            count_offset = if use_v3_slim_seated {
+                begin_compact_state_snapshot_v3(hdr, server_tick, server_time_ms, tx_buf)
+            } else {
+                begin_compact_state_snapshot(hdr, server_tick, server_time_ms, tx_buf)
+            };
             pkt_start_idx = idx;
         } else if max_egress_bps > 0
             && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
@@ -16553,22 +18191,34 @@ fn resolve_deferred_door(
 
 /// Orders actor snapshot candidates by descending accrued priority, breaking ties from
 /// `cursor % actor_count` so equal-priority actors share a saturated egress budget fairly.
+/// Only the first `sendable` are put in order. More than the budget admits need no order, and in
+/// a crowd that is most of them.
 fn sort_snapshot_candidates(
     candidates: &mut [(usize, u32, f32, bool, bool)],
     actor_count: usize,
     cursor: usize,
+    sendable: usize,
 ) {
     if candidates.len() <= 1 || actor_count == 0 {
         return;
     }
     let start = cursor % actor_count;
-    candidates.sort_unstable_by(|a, b| {
-        b.2.total_cmp(&a.2).then_with(|| {
-            let ra = (a.0 + actor_count - start) % actor_count;
-            let rb = (b.0 + actor_count - start) % actor_count;
-            ra.cmp(&rb)
-        })
-    });
+    let turn = |idx: usize| {
+        if idx >= start {
+            idx - start
+        } else {
+            idx + actor_count - start
+        }
+    };
+    let order = |a: &(usize, u32, f32, bool, bool), b: &(usize, u32, f32, bool, bool)| {
+        b.2.total_cmp(&a.2).then_with(|| turn(a.0).cmp(&turn(b.0)))
+    };
+    let mut head = candidates;
+    if sendable > 0 && sendable < head.len() {
+        head.select_nth_unstable_by(sendable, order);
+        head = &mut head[..sendable];
+    }
+    head.sort_unstable_by(order);
 }
 
 /// Finishes the open compact snapshot packet in `tx_buf`, encrypts and sends it, and charges its
@@ -16621,6 +18271,7 @@ fn send_compact_vehicles_for_client(
     vehicles: &CompactVehicleBuffers,
     actors: &CompactActorBuffers,
     server_tick: u32,
+    blip_mode: BlipMode,
     max_egress_bps: u32,
     dt_secs: f64,
     socket: &UdpSocket,
@@ -16633,7 +18284,6 @@ fn send_compact_vehicles_for_client(
         return;
     }
     let recipient_raw = u32::from(client.player_id.raw());
-    let recipient_pos = client.latest_state.pos;
     let recipient_bucket = client.routing_bucket;
     let limited = max_egress_bps > 0;
     let actor_reserve = if limited
@@ -16655,21 +18305,36 @@ fn send_compact_vehicles_for_client(
     let mut stopped_at: Option<usize> = None;
     let mut pkt_vehs: [(u32, bool); MAX_COMPACT_VEHICLES_PER_PACKET] =
         [(0, false); MAX_COMPACT_VEHICLES_PER_PACKET];
+    // Driver inputs follow the records of a packet, for clients whose decoder skips what it does
+    // not know. `pkt_inputs` holds the open packet's `(record index, inputs)` pairs.
+    let takes_inputs = client
+        .build_info
+        .as_ref()
+        .is_some_and(BuildInfo::tolerates_unknown);
+    let mut pkt_inputs = [(0u8, VehicleInputs::default()); MAX_COMPACT_VEHICLES_PER_PACKET];
+    let mut inputs_count = 0usize;
     let start = client.vehicle_cursor % total;
 
     for step in 0..total {
         let idx = (start + step) % total;
-        let (raw_vid, vpos, delivery, veh_bucket) = vehicles.meta[idx];
+        let (raw_vid, _vpos, delivery, veh_bucket) = vehicles.meta[idx];
         if veh_bucket != recipient_bucket {
             continue;
         }
+        // Single unified `SpatialHashGrid` gate for vehicles: out-of-scope vehicles are skipped
+        // under `BlipMode::Scoped`/`Off`, or replicated at `Far` LOD under `BlipMode::Global`.
+        let lod = match client
+            .scoped_vehicles
+            .binary_search_by_key(&raw_vid, |&(eid, _)| eid)
+        {
+            Ok(scope_idx) => client.scoped_vehicles[scope_idx].1,
+            Err(_) if blip_mode == BlipMode::Global => LodTier::Far,
+            Err(_) => continue,
+        };
+        let tier = lod.to_interest_tier();
+        let is_near = lod == LodTier::Near;
         let first_sync = !client.seen_vehicles.contains(raw_vid);
         let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_vid & 0xFFFF));
-        let dx = recipient_pos[0] - vpos[0];
-        let dy = recipient_pos[1] - vpos[1];
-        let dist_sq = dx * dx + dy * dy;
-        let tier = crate::interest::InterestTier::from_distance_sq(dist_sq);
-        let is_near = tier == crate::interest::InterestTier::Near;
         if !delivery.due(first_sync, tier, phase) {
             continue;
         }
@@ -16687,11 +18352,17 @@ fn send_compact_vehicles_for_client(
             let (s, e) = vehicles.far_steady_spans[idx];
             &vehicles.far_steady[s as usize..e as usize]
         };
+        // Like the wheel angle, inputs are only worth their bytes near the observer.
+        let inputs = vehicles.inputs[idx].filter(|_| takes_inputs && is_near);
+        let new_inputs = usize::from(inputs.is_some());
 
         if pkt_count > 0
             && (pkt_count >= MAX_COMPACT_VEHICLES_PER_PACKET
-                || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
+                || tx_buf.len() + record.len() + vehicle_inputs_ext_len(inputs_count + new_inputs)
+                    > MAX_PACKET_SIZE)
         {
+            append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
+            inputs_count = 0;
             let wire_cost = tx_buf.len() as f64 + overhead;
             if limited && client.egress_budget_bytes - actor_reserve < wire_cost {
                 stopped_at = Some(pkt_start);
@@ -16722,7 +18393,8 @@ fn send_compact_vehicles_for_client(
         }
 
         if pkt_count == 0 {
-            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len()) as f64 + overhead;
+            let ext_len = vehicle_inputs_ext_len(new_inputs);
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len() + ext_len) as f64 + overhead;
             if limited && client.egress_budget_bytes - actor_reserve < min_pkt_cost {
                 stopped_at = Some(idx);
                 break;
@@ -16732,9 +18404,12 @@ fn send_compact_vehicles_for_client(
             pkt_start = idx;
         } else if limited
             && client.egress_budget_bytes - actor_reserve
-                < (tx_buf.len() + record.len()) as f64 + overhead
+                < (tx_buf.len() + record.len() + vehicle_inputs_ext_len(inputs_count + new_inputs))
+                    as f64
+                    + overhead
         {
             // Flush what already fits within the budget, then stop for this tick.
+            append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
             let sent = flush_compact_packet(
                 client,
                 socket,
@@ -16756,12 +18431,17 @@ fn send_compact_vehicles_for_client(
             pkt_count = 0;
             break;
         }
+        if let Some(inputs) = inputs {
+            pkt_inputs[inputs_count] = (pkt_count as u8, inputs);
+            inputs_count += 1;
+        }
         pkt_vehs[pkt_count] = (raw_vid, first_sync);
         tx_buf.extend_from_slice(record);
         pkt_count += 1;
     }
 
     if pkt_count > 0 {
+        append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
         let wire_cost = tx_buf.len() as f64 + overhead;
         let sent = (!limited || client.egress_budget_bytes - actor_reserve >= wire_cost)
             && flush_compact_packet(
@@ -16820,6 +18500,65 @@ fn send_tx_buf_encrypted(
     }
 }
 
+/// Sends the queued broadcasts of `clients`, [`OUTBOX_SENDS_PER_TURN`] per client and round,
+/// until they are all out, or `deadline` has passed and every backlog is at most
+/// [`OUTBOX_MAX_BACKLOG`]. Returns `(sent, still queued)`.
+fn flush_outbox_chunk(
+    clients: &mut [ClientSlot],
+    cursor: usize,
+    now: Instant,
+    deadline: Instant,
+    socket: &UdpSocket,
+    scratch: &mut WorkerTxScratch,
+) -> (u64, usize) {
+    let mut sent = 0u64;
+    let mut left: usize = clients.iter().map(|c| c.outbox.len()).sum();
+    if clients.is_empty() {
+        return (0, 0);
+    }
+    let start = cursor % clients.len();
+    let mut late = false;
+    while left > 0 {
+        let before = left;
+        let (head, tail) = clients.split_at_mut(start);
+        for client in tail.iter_mut().chain(head) {
+            let turn = if late {
+                client.outbox.len().saturating_sub(OUTBOX_MAX_BACKLOG)
+            } else {
+                OUTBOX_SENDS_PER_TURN
+            };
+            for _ in 0..turn {
+                let Some(entry) = client.outbox.pop_front() else {
+                    break;
+                };
+                left -= 1;
+                let Some(hdr) = client.reliable.release_deferred(entry.lane, entry.seq, now) else {
+                    continue;
+                };
+                scratch.tx_buf.clear();
+                scratch.tx_buf.extend_from_slice(&entry.wire);
+                patch_packet_header_in_place(&mut scratch.tx_buf, hdr);
+                // A datagram the socket refuses is retransmitted like a lost one.
+                if send_tx_buf_encrypted(
+                    socket,
+                    &scratch.tx_buf,
+                    &mut scratch.wire_tx_buf,
+                    &mut sent,
+                    client.addr,
+                    &mut client.cipher,
+                ) {
+                    charge_non_motion_egress(client, scratch.wire_tx_buf.len());
+                }
+            }
+            late = late || Instant::now() >= deadline;
+        }
+        if late && left == before {
+            break;
+        }
+    }
+    (sent, left)
+}
+
 /// Charges a reliable, retransmitted or ack-only datagram against the client's per-tick egress
 /// budget, so those bytes are not spent a second time by the next motion snapshot. The budget
 /// floors at zero: essential reliable traffic is never refused here, it only shrinks what the
@@ -16829,6 +18568,77 @@ fn charge_non_motion_egress(client: &mut ClientSlot, wire_bytes: usize) {
     if client.egress_budget_bytes.is_finite() {
         client.egress_budget_bytes = (client.egress_budget_bytes - wire_bytes as f64).max(0.0);
     }
+}
+
+/// True when `client` has an acknowledgement to send or a retransmit that may be due.
+fn has_resends_or_acks(client: &ClientSlot, now: Instant) -> bool {
+    client.reliable.needs_ack()
+        || (client.resends_remaining > 0
+            && client
+                .reliable
+                .resends_may_be_due(now, DEFAULT_RESEND_INTERVAL))
+}
+
+/// Retransmits the due reliable messages of `clients` and sends their pending acknowledgements.
+/// Returns the number of datagrams sent.
+fn send_resends_and_acks_chunk(
+    clients: &mut [ClientSlot],
+    now: Instant,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    resends: &mut Vec<Packet>,
+) -> u64 {
+    let mut sent = 0u64;
+    for client in clients {
+        if !has_resends_or_acks(client, now) {
+            continue;
+        }
+        client.reliable.prepare_resends_into(
+            now,
+            DEFAULT_RESEND_INTERVAL,
+            resends,
+            client.resends_remaining,
+        );
+        client.resends_remaining -= resends.len();
+        for pkt in resends.iter() {
+            if let Err(err) = encode_packet_into(pkt, tx_buf) {
+                tracing::error!(client_id = %client.player_id, %err, "failed to encode resend packet");
+                continue;
+            }
+            if send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                &mut sent,
+                client.addr,
+                &mut client.cipher,
+            ) {
+                client.reliable.commit_resend(pkt.header, now);
+                charge_non_motion_egress(client, wire_tx_buf.len());
+            }
+        }
+        while client.reliable.needs_ack() {
+            let hdr = client.reliable.prepare_ack_only_header();
+            if encode_ack_only_into(hdr, tx_buf).is_ok()
+                && send_tx_buf_encrypted(
+                    socket,
+                    tx_buf,
+                    wire_tx_buf,
+                    &mut sent,
+                    client.addr,
+                    &mut client.cipher,
+                )
+            {
+                client.reliable.commit_ack(hdr);
+                charge_non_motion_egress(client, wire_tx_buf.len());
+            } else {
+                // Leave the ACK dirty for a later poll without spinning here.
+                break;
+            }
+        }
+    }
+    sent
 }
 
 fn escape_json_str(s: &str) -> String {
@@ -17455,6 +19265,158 @@ mod tests {
         state.pos = spawn;
         server.handle_local_state(pid, state, later + Duration::from_millis(100));
         assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, below);
+    }
+
+    /// On a full server broadcasts wait for the end of the step. A burst that does not fit in
+    /// one flush goes on in the next, and every line still arrives once and in order.
+    #[test]
+    fn queued_broadcasts_arrive_in_order_across_flushes() {
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        server.defer_broadcasts_from = 1;
+        let now = Instant::now();
+        let line = |i: usize| ReliableMsg::Chat {
+            sender_id: PlayerId::SERVER,
+            sender_name: "System".to_owned(),
+            message: format!("line {i}"),
+        };
+        for i in 0..20 {
+            server.broadcast_reliable(line(i), None, now);
+        }
+        server.broadcast_reliable(line(99), Some(pid), now);
+        assert_eq!(server.outbox_pending, 20);
+        // Sent at once, so this one overtakes the queued lines on the wire.
+        assert!(server.queue_client_reliable(pid, ReliableLane::Events, line(20), now));
+        server.flush_outboxes(now, now);
+        assert_eq!(server.outbox_pending, 20 - OUTBOX_SENDS_PER_TURN);
+        server.flush_outboxes(now, now + Duration::from_secs(5));
+        assert_eq!(server.outbox_pending, 0);
+
+        let mut lines = Vec::new();
+        for _ in 0..200 {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let americasm_proto::ClientEvent::Chat { message, .. } = ev
+                    && message.starts_with("line ")
+                {
+                    lines.push(message);
+                }
+            }
+            if lines.len() > 20 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let expected: Vec<String> = (0..=20).map(|i| format!("line {i}")).collect();
+        assert_eq!(lines, expected);
+    }
+
+    /// More broadcasts than the time budget allows must not fill a lane: that would disconnect
+    /// a player whose connection is fine.
+    #[test]
+    fn broadcast_backlog_is_bounded_when_every_flush_is_late() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        server.defer_broadcasts_from = 1;
+        let now = Instant::now();
+        for i in 0..600u32 {
+            server.broadcast_reliable(
+                ReliableMsg::Ping {
+                    nonce: i,
+                    client_time_ms: 0,
+                },
+                None,
+                now,
+            );
+            if i % 100 == 99 {
+                server.flush_outboxes(now, now);
+                let waiting = server.clients.get(&pid).unwrap().outbox.len();
+                assert!(waiting <= OUTBOX_MAX_BACKLOG, "{waiting} still queued");
+                assert_eq!(server.outbox_pending, waiting);
+            }
+        }
+    }
+
+    /// P0-1 + P2-5 regression: mass disconnect with deferred broadcasts queued must decrement
+    /// `outbox_pending`, never panic `flush_outboxes` when `clients.is_empty()`, deliver
+    /// `Disconnect` promptly, and reuse `fanout_pool` when parallel flush runs.
+    #[test]
+    fn mass_disconnect_with_deferred_outbox_never_panics_and_uses_fanout_pool() {
+        let mut server = review_server();
+        let (pid1, mut c1) = review_connect(&mut server);
+        let (pid2, _c2) = review_connect(&mut server);
+        server.defer_broadcasts_from = 1;
+        let now = Instant::now();
+
+        // Queue > 2 * OUTBOX_SENDS_PER_WORKER deferred entries across both clients so multi-worker
+        // flush would have spawned workers before the fix.
+        for i in 0..(OUTBOX_SENDS_PER_WORKER + 16) as u32 {
+            server.broadcast_reliable(
+                ReliableMsg::Ping {
+                    nonce: i,
+                    client_time_ms: 0,
+                },
+                None,
+                now,
+            );
+        }
+        assert!(server.outbox_pending >= 2 * OUTBOX_SENDS_PER_WORKER);
+
+        // Disconnecting all clients must decrement outbox_pending to 0 and emit Disconnect
+        // immediately without blocking on the saturated outbox.
+        server.remove_client(pid1, "kicked", now);
+        assert_eq!(
+            server.outbox_pending,
+            server.clients.get(&pid2).unwrap().outbox.len()
+        );
+        server.remove_client(pid2, "kicked", now);
+        assert!(server.clients.is_empty());
+        assert_eq!(server.outbox_pending, 0);
+
+        // Even if outbox_pending were somehow stale with 0 clients, flush_outboxes must never panic.
+        server.outbox_pending = 4 * OUTBOX_SENDS_PER_WORKER;
+        server.flush_outboxes(now, now + Duration::from_secs(1));
+        assert_eq!(server.outbox_pending, 0);
+
+        // Client 1 must receive Disconnect cleanly despite its saturated outbox at kick time.
+        let mut got_disconnect = false;
+        for _ in 0..100 {
+            for ev in c1.poll().events {
+                if matches!(ev, americasm_proto::ClientEvent::Disconnected { .. }) {
+                    got_disconnect = true;
+                }
+            }
+            if got_disconnect {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            got_disconnect,
+            "kicked client with saturated outbox must still receive Disconnect"
+        );
+
+        // Verify multi-worker flush_outboxes succeeds via the persistent FanoutWorkerPool.
+        let (_p3, _c3) = review_connect(&mut server);
+        let (_p4, _c4) = review_connect(&mut server);
+        for i in 0..(OUTBOX_SENDS_PER_WORKER + 16) as u32 {
+            server.broadcast_reliable(
+                ReliableMsg::Ping {
+                    nonce: 1000 + i,
+                    client_time_ms: 0,
+                },
+                None,
+                now,
+            );
+        }
+        server.flush_outboxes(now, now + Duration::from_secs(5));
+        assert_eq!(server.outbox_pending, 0);
+        assert_eq!(server.clients.len(), 2);
+
+        // Shutdown must also reset outbox_pending even if entries remain.
+        server.outbox_pending = 99;
+        server.shutdown();
+        assert_eq!(server.outbox_pending, 0);
     }
 
     fn test_join_manifest(resource: &str) -> ReliableMsg {
@@ -19211,6 +21173,14 @@ mod tests {
             resample_vehicle_state(stored, MAX_RELAY_EXTRAPOLATION_MS).vel,
             [0.0; 3]
         );
+        // Even on an IDLE_HEARTBEAT_DIVISOR phase (phase % 15 == 0), a moving vehicle frozen at
+        // the relay cap must not emit a duplicate zero-displacement idle heartbeat.
+        let mut history = HashMap::new();
+        let capped = resample_vehicle_state(stored, MAX_RELAY_EXTRAPOLATION_MS);
+        let first_cap = VehicleDelivery::observe_with_relay_cap(&mut history, &capped, true);
+        assert!(first_cap.due(false, crate::interest::InterestTier::Near, 15));
+        let held_cap = VehicleDelivery::observe_with_relay_cap(&mut history, &capped, true);
+        assert!(!held_cap.due(false, crate::interest::InterestTier::Near, 15));
         server.shutdown();
     }
 
@@ -20789,6 +22759,155 @@ mod tests {
         (players, vehicles)
     }
 
+    /// Every vehicle record the peer received, inputs included, and the largest datagram.
+    fn servernet_drain_cars(
+        rx: &UdpSocket,
+        peer: &mut SessionCipher,
+    ) -> (Vec<VehicleState>, usize) {
+        let mut cars = Vec::new();
+        let mut largest = 0;
+        let mut buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
+        let mut plain = Vec::new();
+        while let Ok((len, _)) = rx.recv_from(&mut buf) {
+            peer.decrypt_into(&buf[..len], &mut plain).unwrap();
+            if let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles, .. }) =
+                americasm_proto::decode_packet(&plain).unwrap().payload
+            {
+                largest = largest.max(plain.len());
+                cars.extend(vehicles);
+            }
+        }
+        (cars, largest)
+    }
+
+    #[test]
+    fn servernet_driver_inputs_reach_observers_that_can_skip_them() {
+        let (mut server, observer, rx, mut peer) = servernet_capture_client();
+        server.clients.get_mut(&observer).unwrap().build_info = Some(BuildInfo::local());
+        let (driver, _socket) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [1.0, 0.0, 30.0];
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 1_000,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos,
+                veh_pos: pos,
+                veh_model: 0x1234,
+                ..PlayerState::default()
+            },
+            now,
+        );
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        // A standing car, so nothing but the inputs changes.
+        let mut seq = 0;
+        let mut drive = |server: &mut Server, inputs: VehicleInputs| {
+            seq += 1;
+            let car = VehicleState {
+                net_id: car_id,
+                owner: driver,
+                model: 0x1234,
+                pos,
+                inputs: Some(inputs),
+                ..VehicleState::default()
+            };
+            server.handle_local_vehicle_state(driver, car, seq, now);
+        };
+        // Start right after an idle heartbeat slot and stay before the next one.
+        let mut tick = u32::from(observer.raw()) + car_id.raw();
+        let mut relayed = |server: &mut Server| {
+            tick += 1;
+            server.server_tick = tick;
+            server.step_onesync_spatial_scope(now);
+            server.broadcast_snapshots_and_vehicles(now);
+            let (cars, _) = servernet_drain_cars(&rx, &mut peer);
+            cars.iter().find(|c| c.net_id == car_id).map(|c| c.inputs)
+        };
+
+        let gas = VehicleInputs::from_f32(-0.5, 1.0, 0.0, 0.0);
+        drive(&mut server, gas);
+        assert_eq!(relayed(&mut server), Some(Some(gas)));
+        while relayed(&mut server).is_some() {}
+
+        let brake = VehicleInputs::from_f32(-0.5, 0.0, 1.0, 0.0);
+        drive(&mut server, brake);
+        assert_eq!(
+            relayed(&mut server),
+            Some(Some(brake)),
+            "braking a standing car is sent before the heartbeat"
+        );
+
+        // A client that never told its build may be an old one that rejects appended bytes.
+        server.clients.get_mut(&observer).unwrap().build_info = None;
+        drive(&mut server, gas);
+        assert_eq!(relayed(&mut server), Some(None));
+
+        // The driver got out: the last inputs must not keep the empty car going.
+        server.clients.get_mut(&observer).unwrap().build_info = Some(BuildInfo::local());
+        server.exit_player_vehicle(driver, now);
+        assert_eq!(relayed(&mut server), Some(None));
+        server.shutdown();
+    }
+
+    #[test]
+    fn servernet_inputs_stay_with_their_car_in_full_packets() {
+        let (mut server, pid, rx, mut peer) = servernet_capture_client();
+        let client = server.clients.get_mut(&pid).unwrap();
+        client.build_info = Some(BuildInfo::local());
+        const CARS: u32 = 120;
+        client.scoped_vehicles = (1..=CARS).map(|v| (v, LodTier::Near)).collect();
+        // Every third car has no driver and so no inputs.
+        let inputs_of = |v: u32| {
+            (!v.is_multiple_of(3)).then(|| VehicleInputs::from_bytes([v as u8, 127, v as u8, 255]))
+        };
+        let mut vehicles = CompactVehicleBuffers::default();
+        for v in 1..=CARS {
+            let owner = PlayerId(1_000 + v as u16);
+            let veh = VehicleState {
+                net_id: NetEntityId(v),
+                owner,
+                model: 0x1234,
+                pos: [(v % 12) as f32, (v / 12) as f32, 30.0],
+                vel: [10.0, 0.0, 0.0],
+                seat_occupants: if inputs_of(v).is_some() {
+                    vec![(0, owner)]
+                } else {
+                    Vec::new()
+                },
+                inputs: Some(VehicleInputs::from_bytes([v as u8, 127, v as u8, 255])),
+                ..VehicleState::default()
+            };
+            vehicles.push_vehicle(&veh, super::VehicleDelivery::Changed, 0);
+        }
+        let (mut tx_buf, mut wire, mut sent) = (Vec::new(), Vec::new(), 0u64);
+        send_compact_vehicles_for_client(
+            client,
+            &vehicles,
+            &CompactActorBuffers::default(),
+            1,
+            BlipMode::Scoped,
+            0,
+            0.04,
+            &server.socket,
+            &mut tx_buf,
+            &mut wire,
+            &mut sent,
+        );
+        let (cars, largest) = servernet_drain_cars(&rx, &mut peer);
+        assert!(sent > 1, "several packets");
+        assert!(largest <= MAX_PACKET_SIZE, "{largest} B packet");
+        assert_eq!(cars.len(), CARS as usize);
+        for car in &cars {
+            let id = car.net_id.raw();
+            assert_eq!(car.inputs, inputs_of(id), "car {id}");
+        }
+        server.shutdown();
+    }
+
     #[test]
     fn servernet_a_stationary_vehicle_relays_seat_changes_before_the_idle_heartbeat() {
         let (mut server, pid, rx, mut peer) = servernet_capture_client();
@@ -20806,6 +22925,7 @@ mod tests {
             .unwrap();
         // Keep every sample strictly between idle heartbeat slots.
         let now = Instant::now();
+        server.step_onesync_spatial_scope(now);
         let mut tick = u32::from(pid.raw()) + car.raw();
         let mut sent = |server: &mut Server| {
             tick += 1;
@@ -20855,6 +22975,7 @@ mod tests {
             .try_reserve_seat(pid, car, 1)
             .unwrap();
         let now = Instant::now();
+        server.step_onesync_spatial_scope(now);
         let mut tick = u32::from(pid.raw()) + car.raw();
         let mut deliver = |speed, steer| {
             tick += 1;
@@ -20889,7 +23010,7 @@ mod tests {
 
         // Zero actor_count must not divide by zero.
         let mut empty: Vec<(usize, u32, f32, bool, bool)> = vec![(0, 1, 12.0, false, true)];
-        sort_snapshot_candidates(&mut empty, 0, 5);
+        sort_snapshot_candidates(&mut empty, 0, 5, 1);
         assert_eq!(empty[0].0, 0);
 
         // First-sync priority (1000.0) always outranks rotated ties.
@@ -20899,7 +23020,7 @@ mod tests {
             (0, 100, 1000.0, true, true),
             (1, 101, 12.0, false, true),
         ];
-        sort_snapshot_candidates(&mut mixed, 4, 2);
+        sort_snapshot_candidates(&mut mixed, 4, 2, 4);
         let order: Vec<usize> = mixed.iter().map(|c| c.0).collect();
         assert_eq!(order, vec![0, 2, 3, 1]);
 
@@ -20915,8 +23036,12 @@ mod tests {
                         .unwrap();
                     cands.push((idx, idx as u32 + 1, prio, false, true));
                 }
-                sort_snapshot_candidates(&mut cands, n, cursor);
+                let mut sorted = cands.clone();
+                sort_snapshot_candidates(&mut sorted, n, cursor, n);
+                sort_snapshot_candidates(&mut cands, n, cursor, k + 1);
                 let sent_n = k.min(cands.len());
+                let head = (k + 1).min(n);
+                assert_eq!(cands[..head], sorted[..head], "partial order differs");
                 for &(idx, _, _, _, _) in &cands[..sent_n] {
                     peers[idx].sent(tick);
                     counts[idx] += 1;
@@ -21413,12 +23538,25 @@ mod tests {
                 if late {
                     actors.push_actor(&runner, true, 0, tick);
                 }
+                c.scoped_actors = actors
+                    .meta
+                    .iter()
+                    .map(|m| (u32::from(m.0.raw()), LodTier::Near))
+                    .collect();
+                c.scoped_actors.sort_unstable_by_key(|&(id, _)| id);
+                c.scoped_vehicles = vehicles
+                    .meta
+                    .iter()
+                    .map(|m| (m.0, LodTier::Near))
+                    .collect();
+                c.scoped_vehicles.sort_unstable_by_key(|&(id, _)| id);
                 refill_client_egress_budget(c, cap, dt);
                 send_compact_vehicles_for_client(
                     c,
                     &vehicles,
                     &actors,
                     tick,
+                    BlipMode::Scoped,
                     cap,
                     dt,
                     &server.socket,
@@ -21431,6 +23569,8 @@ mod tests {
                     &actors,
                     tick,
                     tick * 40,
+                    25,
+                    BlipMode::Scoped,
                     cap,
                     &server.socket,
                     &mut tx,
@@ -21534,12 +23674,25 @@ mod tests {
                 actors.push_actor(&st, true, 0, tick);
             }
             let c = server.clients.get_mut(&pid).unwrap();
+            c.scoped_actors = actors
+                .meta
+                .iter()
+                .map(|m| (u32::from(m.0.raw()), LodTier::Near))
+                .collect();
+            c.scoped_actors.sort_unstable_by_key(|&(id, _)| id);
+            c.scoped_vehicles = vehicles
+                .meta
+                .iter()
+                .map(|m| (m.0, LodTier::Near))
+                .collect();
+            c.scoped_vehicles.sort_unstable_by_key(|&(id, _)| id);
             refill_client_egress_budget(c, max_bps, dt);
             send_compact_vehicles_for_client(
                 c,
                 &vehicles,
                 &actors,
                 tick,
+                BlipMode::Scoped,
                 max_bps,
                 dt,
                 &server.socket,
@@ -21552,6 +23705,8 @@ mod tests {
                 &actors,
                 tick,
                 tick * 40,
+                25,
+                BlipMode::Scoped,
                 max_bps,
                 &server.socket,
                 &mut tx_buf,
@@ -21622,12 +23777,15 @@ mod tests {
         let c = server.clients.get_mut(&pid).unwrap();
         c.addr = "[::1]:9".parse().unwrap();
         c.actor_cursor = 7;
+        c.scoped_actors = vec![(600, LodTier::Near)];
+        c.scoped_vehicles = vec![(42, LodTier::Near)];
         refill_client_egress_budget(c, 0, 0.04);
         send_compact_vehicles_for_client(
             c,
             &vehicles,
             &actors,
             1,
+            BlipMode::Scoped,
             0,
             0.04,
             &server.socket,
@@ -21640,6 +23798,8 @@ mod tests {
             &actors,
             1,
             40,
+            25,
+            BlipMode::Scoped,
             0,
             &server.socket,
             &mut tx_buf,
@@ -21657,6 +23817,23 @@ mod tests {
         );
         assert_eq!(c.egress_bytes_sent, 0);
         assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
+    }
+
+    #[test]
+    fn seen_ids_track_ids_past_the_inline_range() {
+        let mut seen = SeenIdBitset::default();
+        for id in (0..4096).step_by(3) {
+            seen.insert(id);
+            seen.insert(id);
+        }
+        for id in 0..4096 {
+            assert_eq!(seen.contains(id), id % 3 == 0, "id {id}");
+        }
+        seen.remove(3);
+        seen.remove(3000);
+        assert!(!seen.contains(3) && !seen.contains(3000) && seen.contains(3003));
+        seen.clear();
+        assert!((0..4096).all(|id| !seen.contains(id)));
     }
 
     #[test]
@@ -22859,5 +25036,269 @@ end)
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v3_scoped_state_bags_join_enter_prune_reenter_and_v2_fallback() {
+        use americasm_proto::{ClientTransport, ConnectionStatus};
+
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            tick_rate_hz: 50,
+            blip_mode: BlipMode::Scoped,
+            ..ServerConfig::default()
+        })
+        .expect("bind");
+        let addr = server.local_addr().to_string();
+
+        // Seed Global bag + remote player Alice far away at [2000, 2000, 30].
+        server.state_bags.apply_authoritative(
+            BagTarget::Global,
+            "v3:global_motd",
+            BagValue::Str("welcome-v3".to_owned()),
+            true,
+        );
+
+        let mut alice = ClientTransport::new();
+        alice.connect(&addr, "Alice", 0x1111).unwrap();
+        let step_all = |srv: &mut Server, cls: &mut [&mut ClientTransport], ticks: usize| {
+            let mut events: Vec<Vec<americasm_proto::ClientEvent>> =
+                vec![Vec::new(); cls.len()];
+            for _ in 0..ticks {
+                srv.step(Instant::now());
+                for (i, c) in cls.iter_mut().enumerate() {
+                    events[i].extend(c.poll().events);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            events
+        };
+        let _ = step_all(&mut server, &mut [&mut alice], 40);
+        assert_eq!(alice.status(), ConnectionStatus::Connected);
+        let alice_id = alice.local_player_id().unwrap();
+        alice
+            .send_local_state(&PlayerState {
+                pos: [2_000.0, 2_000.0, 30.0],
+                seq: 1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        server.state_bags.apply_authoritative(
+            BagTarget::Player(alice_id),
+            "rp:job",
+            BagValue::Str("medic".to_owned()),
+            true,
+        );
+        let _ = step_all(&mut server, &mut [&mut alice], 10);
+
+        // Connect V3 peer (negotiates V3_SCOPED_STATE_BAGS) and legacy 2.0 peer at [0, 0, 30].
+        let mut v3 = ClientTransport::new();
+        let mut v2 = ClientTransport::new();
+        v3.connect(&addr, "V3Peer", 0x2222).unwrap();
+        v2.connect(&addr, "V2Peer", 0x3333).unwrap();
+        let _ = step_all(&mut server, &mut [&mut alice, &mut v3, &mut v2], 20);
+        assert_eq!(v3.status(), ConnectionStatus::Connected);
+        assert_eq!(v2.status(), ConnectionStatus::Connected);
+
+        // V3 peer advertises V3_SCOPED_STATE_BAGS immediately after Welcome; V2 advertises 2.0 (0x1FF).
+        let v3_hello = encode_lmp3_caps_payload(Lmp3Capabilities::IMPLEMENTED);
+        let v2_hello = encode_lmp3_caps_payload(Lmp3Capabilities::from_raw(0x1FF));
+        v3.send_net_event(EVENT_LMP3_HELLO, &v3_hello).unwrap();
+        v2.send_net_event(EVENT_LMP3_HELLO, &v2_hello).unwrap();
+        v3.send_local_state(&PlayerState {
+            pos: [0.0, 0.0, 30.0],
+            seq: 1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+        v2.send_local_state(&PlayerState {
+            pos: [5.0, 0.0, 30.0],
+            seq: 1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+        let evs = step_all(&mut server, &mut [&mut alice, &mut v3, &mut v2], 45);
+
+        // Telemetry JSON spam MUST be completely gone (zero EVENT_LMP3_TELEMETRY across 45 ticks!).
+        assert!(
+            !evs[1].iter().any(|e| matches!(
+                e,
+                americasm_proto::ClientEvent::NetEvent { name, .. } if name == EVENT_LMP3_TELEMETRY
+            )),
+            "EVENT_LMP3_TELEMETRY spam must never be emitted"
+        );
+
+        // Both peers received Global state bag.
+        assert_eq!(
+            v3.state_bags().get(BagTarget::Global, "v3:global_motd"),
+            Some(&BagValue::Str("welcome-v3".to_owned()))
+        );
+        assert_eq!(
+            v2.state_bags().get(BagTarget::Global, "v3:global_motd"),
+            Some(&BagValue::Str("welcome-v3".to_owned()))
+        );
+
+        // Legacy 2.0 peer received out-of-scope Alice's bag (2.0 fallback intact!).
+        assert_eq!(
+            v2.state_bags().get(BagTarget::Player(alice_id), "rp:job"),
+            Some(&BagValue::Str("medic".to_owned())),
+            "2.0 peer must retain full fallback state bag delivery"
+        );
+        // V3 peer MUST NOT have out-of-scope Alice's bag on join!
+        assert_eq!(
+            v3.state_bags().get(BagTarget::Player(alice_id), "rp:job"),
+            None,
+            "V3_SCOPED_STATE_BAGS peer must not receive out-of-scope remote bags on join"
+        );
+
+        // Move Alice into V3's scope ([20, 0, 30]) -> lazy delivery on entityEnteredScope!
+        server.grant_anticheat_teleport_grace(alice_id, [20.0, 0.0, 30.0], Instant::now());
+        alice
+            .send_local_state(&PlayerState {
+                pos: [20.0, 0.0, 30.0],
+                seq: 2,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        let _ = step_all(&mut server, &mut [&mut alice, &mut v3, &mut v2], 25);
+        assert_eq!(
+            v3.state_bags().get(BagTarget::Player(alice_id), "rp:job"),
+            Some(&BagValue::Str("medic".to_owned())),
+            "V3 peer must lazily receive Alice's state bags on entityEnteredScope"
+        );
+
+        // Move Alice back out of scope ([2000, 2000, 30], > 640 m) -> EVENT_LMP3_BAG_PRUNE evicts!
+        server.grant_anticheat_teleport_grace(alice_id, [2_000.0, 2_000.0, 30.0], Instant::now());
+        alice
+            .send_local_state(&PlayerState {
+                pos: [2_000.0, 2_000.0, 30.0],
+                seq: 3,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        let _ = step_all(&mut server, &mut [&mut alice, &mut v3, &mut v2], 25);
+        assert_eq!(
+            v3.state_bags().get(BagTarget::Player(alice_id), "rp:job"),
+            None,
+            "V3 peer must prune Alice's cached state bags on entityLeftScope"
+        );
+
+        // Re-enter scope at the SAME revision -> repopulates cleanly (no tombstone poisoning!).
+        server.grant_anticheat_teleport_grace(alice_id, [25.0, 0.0, 30.0], Instant::now());
+        alice
+            .send_local_state(&PlayerState {
+                pos: [25.0, 0.0, 30.0],
+                seq: 4,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        let _ = step_all(&mut server, &mut [&mut alice, &mut v3, &mut v2], 25);
+        assert_eq!(
+            v3.state_bags().get(BagTarget::Player(alice_id), "rp:job"),
+            Some(&BagValue::Str("medic".to_owned())),
+            "re-entering scope at same revision must repopulate pruned bags cleanly"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn v3_blip_mode_scoped_vs_global_and_priority_signals() {
+        use americasm_proto::{ClientTransport, ConnectionStatus};
+
+        let run_case = |mode: BlipMode| -> bool {
+            let mut server = Server::bind(ServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                tick_rate_hz: 50,
+                blip_mode: mode,
+                ..ServerConfig::default()
+            })
+            .expect("bind");
+            let addr = server.local_addr().to_string();
+            let mut a = ClientTransport::new();
+            let mut b = ClientTransport::new();
+            a.connect(&addr, "Near", 0x1111).unwrap();
+            b.connect(&addr, "Distant", 0x2222).unwrap();
+            for _ in 0..35 {
+                server.step(Instant::now());
+                let _ = a.poll();
+                let _ = b.poll();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert_eq!(a.status(), ConnectionStatus::Connected);
+            assert_eq!(b.status(), ConnectionStatus::Connected);
+            let b_id = b.local_player_id().unwrap();
+            a.send_local_state(&PlayerState {
+                pos: [0.0, 0.0, 30.0],
+                seq: 1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+            b.send_local_state(&PlayerState {
+                pos: [1_500.0, 0.0, 30.0],
+                seq: 1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+            for _ in 0..35 {
+                server.step(Instant::now());
+                let _ = a.poll();
+                let _ = b.poll();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let saw_distant_pos = a
+                .remote_players()
+                .get(&b_id)
+                .and_then(|rp| rp.latest_state())
+                .is_some_and(|st| st.pos[0] > 1_000.0);
+            server.shutdown();
+            saw_distant_pos
+        };
+
+        assert!(
+            !run_case(BlipMode::Scoped),
+            "BlipMode::Scoped must not send out-of-scope player snapshots"
+        );
+        assert!(
+            !run_case(BlipMode::Off),
+            "BlipMode::Off must not send out-of-scope player snapshots"
+        );
+        assert!(
+            run_case(BlipMode::Global),
+            "BlipMode::Global must replicate out-of-scope players at 1 Hz blip cadence"
+        );
+    }
+
+    /// Join and bucket-change frames carry the clock as it is now, not as it was at start-up:
+    /// the instance environment's global clock follows the world clock as it runs.
+    #[test]
+    fn the_instance_clock_follows_the_running_world_clock() {
+        let cfg = ServerConfig::parse_toml("[server]\nbind = \"127.0.0.1:0\"\n");
+        let mut server = Server::bind(cfg).expect("bind server");
+        let start = server.world_state.env().clone();
+        assert!(!start.freeze_clock, "the default clock runs");
+        // Five game minutes: one every two seconds of server ticks.
+        let ticks = (10.0 / server.tick_interval.as_secs_f32()).ceil() as u32 + 1;
+        let now = Instant::now();
+        for _ in 0..ticks {
+            server.advance_world_clock(now);
+        }
+        let world = server.world_state.env().clone();
+        let minutes = |e: &WorldEnvState| u32::from(e.hour) * 60 + u32::from(e.minute);
+        assert_eq!(
+            (minutes(&world) + 24 * 60 - minutes(&start)) % (24 * 60),
+            5,
+            "the world clock ran five minutes"
+        );
+        let b0 = server.instance_env.resolve_env(0);
+        assert_eq!((b0.hour, b0.minute), (world.hour, world.minute));
+        let frame = server
+            .instance_env
+            .on_player_moved_bucket(PlayerId(3), 0, 0, 0)
+            .to_sync_frame();
+        assert_eq!(
+            (frame.env.hour, frame.env.minute),
+            (world.hour, world.minute),
+            "a joining player gets the clock as it is now"
+        );
     }
 }

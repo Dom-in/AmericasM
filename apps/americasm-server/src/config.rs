@@ -314,6 +314,41 @@ impl FromStr for OneSyncPopulationMode {
     }
 }
 
+/// Distant player visibility & map-blip mode declared in `blip_mode = "scoped" | "global" | "off"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlipMode {
+    /// Only replicate players inside the observer's spatial scope (hardcore RP, zero metagaming).
+    #[default]
+    Scoped,
+    /// Replicate scoped players at full LOD plus 1 Hz blip-only records for out-of-scope players (Freeroam/DM).
+    Global,
+    /// Disable distant blips completely (identical server-side egress to `Scoped`).
+    Off,
+}
+
+impl fmt::Display for BlipMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scoped => f.write_str("scoped"),
+            Self::Global => f.write_str("global"),
+            Self::Off => f.write_str("off"),
+        }
+    }
+}
+
+impl FromStr for BlipMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "scoped" | "local" | "scope" => Ok(Self::Scoped),
+            "global" | "all" => Ok(Self::Global),
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            _ => Err("expected 'scoped', 'global', or 'off'"),
+        }
+    }
+}
+
 /// Cleanly commented default `server.toml` generated on first launch (identical to `server.example.toml`).
 pub const DEFAULT_SERVER_TOML: &str = r#"# ==============================================================================
 # AmericasM Dedicated Server Configuration (server.toml)
@@ -1164,6 +1199,736 @@ pub fn write_default_server_toml(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Default server display name written into first-run `server.toml` files (no personal names).
+pub const FIRST_RUN_SERVER_NAME: &str = "AmericasM 3.0 Official Server";
+
+/// Additional bundled resource included in first-run default configs (from T-001 map markers).
+pub const FIRST_RUN_MAP_MARKERS_RESOURCE: &str = "americasm-map-markers";
+
+/// Full list of default resources for a first-run `server.toml` (bundled resources plus map markers).
+pub fn first_run_default_resources() -> Vec<&'static str> {
+    let mut list = Vec::with_capacity(ALL_BUNDLED_RESOURCES.len() + 1);
+    list.extend_from_slice(ALL_BUNDLED_RESOURCES);
+    if !list.contains(&FIRST_RUN_MAP_MARKERS_RESOURCE) {
+        list.push(FIRST_RUN_MAP_MARKERS_RESOURCE);
+    }
+    list
+}
+
+/// Renders a clean, commented first-run `server.toml` with safe defaults, server name
+/// [`FIRST_RUN_SERVER_NAME`], and default resources including `americasm-map-markers`.
+///
+/// When `resources_dir` is `Some(dir)` and `dir` already exists on disk without
+/// `americasm-map-markers`, that entry is emitted as a commented line so first launch still starts
+/// cleanly on older resource bundles while enabling it automatically once installed.
+pub fn render_first_run_server_toml(resources_dir: Option<&Path>) -> String {
+    let markers_present_or_unknown = match resources_dir {
+        Some(dir) if dir.is_dir() => dir.join(FIRST_RUN_MAP_MARKERS_RESOURCE).is_dir(),
+        _ => true,
+    };
+    let mut rendered = DEFAULT_SERVER_TOML.replace(
+        "name = \"AmericasM Dedicated Server\"",
+        &format!("name = \"{FIRST_RUN_SERVER_NAME}\""),
+    );
+    let marker_line = if markers_present_or_unknown {
+        format!("    \"americasm-welcome\",\n    \"{FIRST_RUN_MAP_MARKERS_RESOURCE}\",")
+    } else {
+        format!(
+            "    \"americasm-welcome\",\n    # \"{FIRST_RUN_MAP_MARKERS_RESOURCE}\",  # uncomment once americasm-map-markers is in resources/"
+        )
+    };
+    rendered = rendered.replacen("    \"americasm-welcome\",", &marker_line, 1);
+    rendered
+}
+
+/// Atomically creates a commented first-run `server.toml` at `path` if it does not already exist.
+/// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
+pub fn write_first_run_server_toml(path: &Path, resources_dir: Option<&Path>) -> io::Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            let content = render_first_run_server_toml(resources_dir);
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Plain-English configuration error with exact file, 1-based line/column, offending key, and fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub key: Option<String>,
+    pub message: String,
+    pub fix: String,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line > 0 {
+            write!(
+                f,
+                "Config error in {} (line {}, column {}): {}.",
+                self.file, self.line, self.column, self.message
+            )?;
+        } else {
+            write!(f, "Config error in {}: {}.", self.file, self.message)?;
+        }
+        if !self.fix.is_empty() {
+            write!(f, "\n  Fix: {}", self.fix)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Minimum allowed `[scripting] watchdog_hard_us` value in `server.toml` (2 ms).
+pub const MIN_WATCHDOG_HARD_US: u64 = americasm_script_lua::sandbox::DEFAULT_HARD_BUDGET_US;
+
+/// Maximum allowed `[scripting] watchdog_hard_us` value in `server.toml` (20 ms).
+pub const MAX_WATCHDOG_HARD_US: u64 = 20_000;
+
+const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_groups"];
+
+const KNOWN_SCRIPTING_KEYS: &[&str] = &["watchdog_hard_us"];
+
+const KNOWN_LOADING_SCREEN_KEYS: &[&str] = &[
+    "enabled",
+    "title",
+    "subtitle",
+    "accent_hex",
+    "bg_hex",
+    "discord_url",
+    "website_url",
+    "tips",
+    "rules",
+];
+
+const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
+    "name",
+    "bind",
+    "asset_http_bind",
+    "sv_asset_http_bind",
+    "asset_cdn_url",
+    "sv_asset_cdn_url",
+    "profile",
+    "server_profile",
+    "max_players",
+    "tick_rate_hz",
+    "tick_rate",
+    "client_timeout_ms",
+    "resources_dir",
+    "bot",
+    "bot_mode",
+    "admin_identities",
+    "allow_loopback_admin",
+    "enable_wan_discovery",
+    "db_path",
+    "db_file",
+    "database_url",
+    "sv_database_url",
+    "bans_path",
+    "bans_file",
+    "characters_path",
+    "characters_file",
+    "economy_path",
+    "economy_file",
+    "admin_audit_path",
+    "admin_audit_file",
+    "disable_sp_economy",
+    "isolate_character_creator_bucket",
+    "max_egress_bytes_per_sec",
+    "allowed_client_builds",
+    "webhook_allowed_hosts",
+    "max_connecting_queue",
+    "connecting_timeout_ms",
+    "visibility",
+    "whitelist_enabled",
+    "whitelist_only",
+    "whitelisted",
+    "whitelist_ids",
+    "whitelist",
+    "admin_api_token",
+    "webpanel_delegation_token",
+    "admin_api_bind",
+    "web_panel_bind",
+    "server_key_path",
+    "server_key_file",
+    "enable_anticheat",
+    "anticheat",
+    "rcon_password",
+    "rcon_bind",
+    "rcon_allow_remote",
+    "masterlist_url",
+    "sv_masterlist",
+    "public_endpoint",
+    "sv_endpoint",
+    "tags",
+    "sv_tags",
+    "icon_url",
+    "banner_url",
+    "description",
+    "website",
+    "discord",
+    "preset",
+    "world_preset",
+    "enable_police",
+    "enable_wanted_police",
+    "police_chatter",
+    "enable_npc_encounters",
+    "traffic_density",
+    "ped_density",
+    "onesync_population_mode",
+    "blip_mode",
+    "sv_blip_mode",
+    "enable_pvp",
+    "purge_story_hud",
+    "weather",
+    "time_hour",
+    "time_minute",
+    "freeze_clock",
+    "enable_economy",
+    "enable_voice",
+    "enabled_resources",
+    "disabled_resources",
+    "principals",
+    "rules",
+    "allow_http_resources",
+    "allow_ace_mutate_resources",
+    "allow_csharp_resources",
+    "anticheat_enabled",
+    "ac_enabled",
+    "ac_movement_speed",
+    "movement_speed_action",
+    "ac_movement_acceleration",
+    "movement_acceleration_action",
+    "ac_teleport",
+    "teleport_action",
+    "ac_fire_rate",
+    "fire_rate_action",
+    "ac_weapon_range",
+    "weapon_range_action",
+    "ac_godmode",
+    "godmode_action",
+    "ac_entity_spam",
+    "entity_spam_action",
+    "max_entity_spawns_per_window",
+    "godmode_damage_threshold",
+    "require_signed_resources",
+    "resource_signing_pubkeys",
+    "script_player_ips",
+    "masterlist_v2_enabled",
+    "masterlist_v2",
+    "masterlist_region",
+    "region",
+    "masterlist_language",
+    "language",
+    "masterlist_tags",
+    "pcap_dir",
+    "backup_dir",
+];
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[n][m]
+}
+
+/// Suggests the closest valid `server.toml` key to `unknown`, if one is within edit distance 3.
+pub fn suggest_closest_key(unknown: &str, candidates: &[&'static str]) -> Option<&'static str> {
+    let needle = unknown.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let max_dist = 3usize.min(needle.len().saturating_sub(1).max(1));
+    let mut best: Option<(&'static str, usize)> = None;
+    for &cand in candidates {
+        let dist = damerau_levenshtein(&needle, cand);
+        if dist <= max_dist && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((cand, dist));
+        }
+    }
+    best.map(|(cand, _)| cand)
+}
+
+fn find_unterminated_quote_col(s: &str) -> Option<(usize, char)> {
+    let mut open: Option<(usize, char)> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (open, ch) {
+            (Some((_, '"')), '\\') => escaped = true,
+            (Some((_, q)), c) if c == q => open = None,
+            (None, '"' | '\'') => open = Some((idx, ch)),
+            _ => {}
+        }
+    }
+    open
+}
+
+fn validate_typed_toml_value(
+    file: &str,
+    section: &str,
+    key: &str,
+    val: &str,
+    line_no: usize,
+    val_col: usize,
+) -> Result<(), ConfigError> {
+    let unq = unquote(val);
+    let err = |expected: &str, fix: String| ConfigError {
+        file: file.to_owned(),
+        line: line_no,
+        column: val_col,
+        key: Some(key.to_owned()),
+        message: format!("invalid value for '{key}' (expected {expected})"),
+        fix,
+    };
+
+    if section == "characters" {
+        if key == "game_characters" && parse_bool(unq).is_none() {
+            return Err(err(
+                "true or false",
+                format!("Set '{key} = true' or '{key} = false'."),
+            ));
+        }
+        return Ok(());
+    }
+    if section == "loading_screen" {
+        if key == "enabled" && parse_bool(unq).is_none() {
+            return Err(err(
+                "true or false",
+                "Set 'enabled = true' or 'enabled = false' under [loading_screen].".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    if section == "scripting" {
+        if key == "watchdog_hard_us" {
+            match unq.parse::<u64>() {
+                Ok(v) if (MIN_WATCHDOG_HARD_US..=MAX_WATCHDOG_HARD_US).contains(&v) => {}
+                Ok(v) => {
+                    return Err(ConfigError {
+                        file: file.to_owned(),
+                        line: line_no,
+                        column: val_col,
+                        key: Some(key.to_owned()),
+                        message: format!(
+                            "invalid value '{v}' for '[scripting] watchdog_hard_us' (must be between {MIN_WATCHDOG_HARD_US} and {MAX_WATCHDOG_HARD_US} microseconds)"
+                        ),
+                        fix: format!(
+                            "Set 'watchdog_hard_us' under [scripting] to a whole number between {MIN_WATCHDOG_HARD_US} and {MAX_WATCHDOG_HARD_US} (for example: watchdog_hard_us = {MIN_WATCHDOG_HARD_US})."
+                        ),
+                    });
+                }
+                Err(_) => {
+                    return Err(err(
+                        "a whole number between 2000 and 20000 microseconds",
+                        format!(
+                            "Set 'watchdog_hard_us' under [scripting] to a whole number between {MIN_WATCHDOG_HARD_US} and {MAX_WATCHDOG_HARD_US} (for example: watchdog_hard_us = {MIN_WATCHDOG_HARD_US})."
+                        ),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    match key {
+        "max_players" | "tick_rate" | "tick_rate_hz" => {
+            if unq.parse::<u16>().is_err() {
+                return Err(err(
+                    "a whole number",
+                    format!("Set '{key}' to a whole number (for example: {key} = 64)."),
+                ));
+            }
+        }
+        "client_timeout_ms" | "connecting_timeout_ms" => {
+            if unq.parse::<u64>().is_err() {
+                return Err(err(
+                    "a whole number in milliseconds",
+                    format!("Set '{key}' to a positive number of milliseconds."),
+                ));
+            }
+        }
+        "max_egress_bytes_per_sec" | "godmode_damage_threshold" => {
+            if unq.parse::<u32>().is_err() {
+                return Err(err(
+                    "a non-negative whole number",
+                    format!("Set '{key}' to a non-negative integer."),
+                ));
+            }
+        }
+        "max_connecting_queue" | "max_entity_spawns_per_window" => {
+            if unq.parse::<usize>().is_err() {
+                return Err(err(
+                    "a positive whole number",
+                    format!("Set '{key}' to a positive integer."),
+                ));
+            }
+        }
+        "time_hour" => {
+            if !matches!(unq.parse::<u8>(), Ok(0..=23)) {
+                return Err(err(
+                    "an hour between 0 and 23",
+                    "Set 'time_hour' to an integer from 0 to 23 (for example: time_hour = 12)."
+                        .to_owned(),
+                ));
+            }
+        }
+        "time_minute" => {
+            if !matches!(unq.parse::<u8>(), Ok(0..=59)) {
+                return Err(err(
+                    "a minute between 0 and 59",
+                    "Set 'time_minute' to an integer from 0 to 59 (for example: time_minute = 0)."
+                        .to_owned(),
+                ));
+            }
+        }
+        "traffic_density" | "ped_density" => {
+            if !unq.parse::<f32>().is_ok_and(f32::is_finite) {
+                return Err(err(
+                    "a number between 0.0 and 1.0",
+                    format!("Set '{key}' to a decimal between 0.0 and 1.0 (for example: {key} = 1.0)."),
+                ));
+            }
+        }
+        "allow_loopback_admin"
+        | "enable_wan_discovery"
+        | "disable_sp_economy"
+        | "isolate_character_creator_bucket"
+        | "whitelist_only"
+        | "whitelisted"
+        | "whitelist_enabled"
+        | "enable_anticheat"
+        | "anticheat"
+        | "rcon_allow_remote"
+        | "enable_police"
+        | "enable_wanted_police"
+        | "police_chatter"
+        | "enable_npc_encounters"
+        | "enable_pvp"
+        | "purge_story_hud"
+        | "freeze_clock"
+        | "enable_economy"
+        | "enable_voice"
+        | "anticheat_enabled"
+        | "ac_enabled"
+        | "require_signed_resources"
+        | "script_player_ips"
+        | "masterlist_v2_enabled"
+        | "masterlist_v2" => {
+            if parse_bool(unq).is_none() {
+                return Err(err(
+                    "true or false",
+                    format!("Set '{key} = true' or '{key} = false'."),
+                ));
+            }
+        }
+        "profile" | "server_profile" if !unq.is_empty() => {
+            if unq.parse::<ServerProfile>().is_err() {
+                return Err(err(
+                    "\"standard\" or \"high\"",
+                    format!("Set '{key} = \"high\"' or '{key} = \"standard\"'."),
+                ));
+            }
+        }
+        "visibility" if !unq.is_empty() => {
+            if unq.parse::<ServerVisibility>().is_err() {
+                return Err(err(
+                    "\"private\", \"public\", or \"public-whitelisted\"",
+                    "Set 'visibility' to \"private\", \"public\", or \"public-whitelisted\"."
+                        .to_owned(),
+                ));
+            }
+        }
+        "preset" | "world_preset" if !unq.is_empty() => {
+            if unq.parse::<WorldPreset>().is_err() {
+                return Err(err(
+                    "\"freeroam\", \"rp-starter\", \"blank-sandbox\", or \"custom\"",
+                    "Set 'preset' to \"freeroam\", \"rp-starter\", \"blank-sandbox\", or \"custom\"."
+                        .to_owned(),
+                ));
+            }
+        }
+        "onesync_population_mode" if !unq.is_empty() => {
+            if unq.parse::<OneSyncPopulationMode>().is_err() {
+                return Err(err(
+                    "\"off\", \"vehicles\", \"full\", or \"infinity\"",
+                    "Set 'onesync_population_mode' to \"off\", \"vehicles\", \"full\", or \"infinity\"."
+                        .to_owned(),
+                ));
+            }
+        }
+        "blip_mode" | "sv_blip_mode" if !unq.is_empty() => {
+            if unq.parse::<BlipMode>().is_err() {
+                return Err(err(
+                    "\"scoped\", \"global\", or \"off\"",
+                    "Set 'blip_mode' to \"scoped\", \"global\", or \"off\".".to_owned(),
+                ));
+            }
+        }
+        "weather" if !unq.is_empty() => {
+            let upper = unq.trim().to_ascii_uppercase();
+            if !VALID_WORLD_WEATHERS.contains(&upper.as_str()) {
+                return Err(err(
+                    "a supported weather name",
+                    format!(
+                        "Set 'weather' to one of: {}.",
+                        VALID_WORLD_WEATHERS.join(", ")
+                    ),
+                ));
+            }
+        }
+        "movement_speed_action"
+        | "ac_movement_speed"
+        | "movement_acceleration_action"
+        | "ac_movement_acceleration"
+        | "teleport_action"
+        | "ac_teleport"
+        | "fire_rate_action"
+        | "ac_fire_rate"
+        | "weapon_range_action"
+        | "ac_weapon_range"
+        | "godmode_action"
+        | "ac_godmode"
+        | "entity_spam_action"
+        | "ac_entity_spam" => {
+            if parse_anticheat_action(unq).is_none() {
+                return Err(err(
+                    "\"log\", \"warn\", \"snapback\", \"kick\", or \"ban\"",
+                    format!(
+                        "Set '{key}' to one of: \"log\", \"warn\", \"snapback\", \"kick\", \"ban\"."
+                    ),
+                ));
+            }
+        }
+        "database_url" | "sv_database_url" => {
+            let trimmed = unq.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("off")
+                && !trimmed.eq_ignore_ascii_case("disabled")
+                && let Err(reason) = StorageDsn::parse(trimmed)
+            {
+                return Err(ConfigError {
+                    file: file.to_owned(),
+                    line: line_no,
+                    column: val_col,
+                    key: Some(key.to_owned()),
+                    message: format!("invalid '{key}' ({reason})"),
+                    fix: format!(
+                        "Fix '{key}' (for example: postgres://user:pass@host:5432/db) or remove it to use the local SQLite database."
+                    ),
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validates a `server.toml` document for syntax errors, unknown keys (with closest-key
+/// suggestions), and invalid typed values, returning the parsed [`ServerConfig`] when valid.
+/// Does not alter any existing [`ServerConfig::parse_toml`] key semantics.
+pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig, ConfigError> {
+    let mut current_section = String::new();
+    let mut pending_array: Option<(usize, usize, String)> = None;
+
+    for (idx, raw_line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
+        let line_no = idx + 1;
+        let stripped = strip_comment(raw_line);
+        let leading_ws = stripped.len() - stripped.trim_start().len();
+        let cleaned = stripped.trim();
+
+        if let Some((open_line, open_col, open_key)) = pending_array.take() {
+            if let Some((q_idx, q)) = find_unterminated_quote_col(cleaned) {
+                return Err(ConfigError {
+                    file: file_label.to_owned(),
+                    line: line_no,
+                    column: leading_ws + q_idx + 1,
+                    key: Some(open_key.clone()),
+                    message: format!("unterminated string in '{open_key}' list"),
+                    fix: format!("Close the string on line {line_no} with a matching {q} quote."),
+                });
+            }
+            if !has_unquoted_close_bracket(cleaned) {
+                pending_array = Some((open_line, open_col, open_key));
+            }
+            continue;
+        }
+
+        if cleaned.is_empty() || cleaned.starts_with(';') {
+            continue;
+        }
+
+        if let Some(rest) = cleaned.strip_prefix('[') {
+            if let Some(header) = rest.strip_suffix(']') {
+                let sec = header.trim().to_ascii_lowercase();
+                if sec.is_empty() {
+                    return Err(ConfigError {
+                        file: file_label.to_owned(),
+                        line: line_no,
+                        column: leading_ws + 1,
+                        key: None,
+                        message: "empty section header '[]'".to_owned(),
+                        fix: "Use a valid section name such as [server], [world], or [resources]."
+                            .to_owned(),
+                    });
+                }
+                current_section = sec;
+                continue;
+            }
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: leading_ws + 1,
+                key: None,
+                message: format!("malformed section header '{cleaned}' (missing closing ']')"),
+                fix: format!("Add a closing ']' to the section header on line {line_no}."),
+            });
+        }
+
+        let Some((raw_key, raw_val)) = cleaned.split_once('=') else {
+            let token = cleaned.split_whitespace().next().unwrap_or(cleaned);
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: leading_ws + 1,
+                key: Some(token.to_owned()),
+                message: format!("invalid TOML line near '{token}' (expected 'key = value')"),
+                fix: format!(
+                    "Use 'key = value' syntax on line {line_no}, or prefix comments with '#'."
+                ),
+            });
+        };
+
+        let key_trimmed = raw_key.trim();
+        let key_col = leading_ws + 1;
+        if key_trimmed.is_empty() {
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: key_col,
+                key: None,
+                message: "missing setting name before '='".to_owned(),
+                fix: format!("Add a valid setting name before '=' on line {line_no}."),
+            });
+        }
+
+        let eq_pos = stripped.find('=').unwrap_or(leading_ws);
+        let after_eq = &stripped[eq_pos + 1..];
+        let val_ws = after_eq.len() - after_eq.trim_start().len();
+        let val_col = eq_pos + 2 + val_ws;
+        let val = raw_val.trim();
+
+        if val.is_empty() {
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: val_col,
+                key: Some(key_trimmed.to_owned()),
+                message: format!("missing value for setting '{key_trimmed}'"),
+                fix: format!("Provide a value after '=' for '{key_trimmed}' on line {line_no}."),
+            });
+        }
+
+        if let Some((q_idx, q)) = find_unterminated_quote_col(val) {
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: val_col + q_idx,
+                key: Some(key_trimmed.to_owned()),
+                message: format!("unterminated string for setting '{key_trimmed}'"),
+                fix: format!("Add a closing {q} quote to '{key_trimmed}' on line {line_no}."),
+            });
+        }
+
+        if val.starts_with('[') && !has_unquoted_close_bracket(val) {
+            pending_array = Some((line_no, val_col, key_trimmed.to_owned()));
+        }
+
+        // Free-form sections accept arbitrary keys.
+        if matches!(
+            current_section.as_str(),
+            "convars" | "replicated_convars" | "server_info_convars" | "shop_zones"
+        ) {
+            continue;
+        }
+
+        let key_lc = key_trimmed.to_ascii_lowercase();
+        let valid_keys = match current_section.as_str() {
+            "characters" => KNOWN_CHARACTERS_KEYS,
+            "loading_screen" => KNOWN_LOADING_SCREEN_KEYS,
+            "scripting" => KNOWN_SCRIPTING_KEYS,
+            _ => KNOWN_SERVER_TOML_KEYS,
+        };
+
+        if !valid_keys.contains(&key_lc.as_str()) {
+            let fix = match suggest_closest_key(&key_lc, valid_keys) {
+                Some(suggestion) => format!(
+                    "Did you mean '{suggestion}'? Replace '{key_trimmed}' with '{suggestion}' in {file_label}."
+                ),
+                None => format!(
+                    "Remove unknown setting '{key_trimmed}' from {file_label} or check spelling against server.example.toml."
+                ),
+            };
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: key_col,
+                key: Some(key_trimmed.to_owned()),
+                message: format!("unknown setting '{key_trimmed}'"),
+                fix,
+            });
+        }
+
+        if !val.starts_with('[') || current_section == "scripting" {
+            validate_typed_toml_value(file_label, &current_section, &key_lc, val, line_no, val_col)?;
+        }
+    }
+
+    if let Some((open_line, open_col, open_key)) = pending_array {
+        return Err(ConfigError {
+            file: file_label.to_owned(),
+            line: open_line,
+            column: open_col,
+            key: Some(open_key.clone()),
+            message: format!("unterminated list '[' for setting '{open_key}'"),
+            fix: format!("Add a closing ']' to finish the '{open_key}' list."),
+        });
+    }
+
+    Ok(ServerConfig::parse_toml(text))
+}
+
 /// Default broadcast snapshot tick rate in Hz.
 pub const DEFAULT_TICK_RATE_HZ: u16 = 25;
 
@@ -1223,16 +1988,7 @@ impl Default for AntiCheatConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            policy: AntiCheatPolicy {
-                movement_speed: AntiCheatAction::Warn,
-                movement_acceleration: AntiCheatAction::Log,
-                teleport: AntiCheatAction::Warn,
-                fire_rate: AntiCheatAction::Warn,
-                weapon_range: AntiCheatAction::Log,
-                godmode: AntiCheatAction::Warn,
-                entity_spam: AntiCheatAction::Warn,
-                ..AntiCheatPolicy::default()
-            },
+            policy: AntiCheatPolicy::default(),
         }
     }
 }
@@ -1714,6 +2470,8 @@ pub struct ServerConfig {
     pub ped_density: f32,
     /// OneSync ambient population mode (`"off" | "vehicles" | "full"`, default `"vehicles"`).
     pub onesync_population_mode: OneSyncPopulationMode,
+    /// Distant player visibility & map-blip mode (`"scoped" | "global" | "off"`, default `"scoped"`).
+    pub blip_mode: BlipMode,
     /// Allow player-vs-player damage (`true` by default).
     pub enable_pvp: bool,
     /// Hide single-player story HUD prompts (`true` by default).
@@ -1784,9 +2542,10 @@ pub struct ServerConfig {
     /// `[characters] locked_groups`: character groups that need the permission
     /// `character.group.<name>` (default none).
     pub locked_character_groups: Vec<americasm_proto::ped_catalog::PedGroup>,
-    /// Lua sandbox limits (memory, CPU watchdog) for every server resource. Not a `server.toml`
-    /// key: the defaults are the product's; embedders and behaviour tests on shared CI machines
-    /// may give the watchdog more room.
+    /// Lua sandbox limits (memory, CPU watchdog) for every server resource. `[scripting]
+    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 2000, valid range
+    /// 2000..=20000); embedders and behaviour tests on shared CI machines may still override
+    /// `lua_sandbox` directly.
     pub lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig,
 }
 
@@ -1927,6 +2686,7 @@ impl Default for ServerConfig {
             traffic_density: 1.0,
             ped_density: 1.0,
             onesync_population_mode: OneSyncPopulationMode::Vehicles,
+            blip_mode: BlipMode::Global,
             enable_pvp: true,
             purge_story_hud: true,
             weather: "CLEAR".to_owned(),
@@ -2109,6 +2869,15 @@ impl ServerConfig {
                                 .collect();
                         }
                         _ => {}
+                    }
+                    continue;
+                }
+                "scripting" => {
+                    if key == "watchdog_hard_us"
+                        && let Ok(v) = unquoted.parse::<u64>()
+                    {
+                        cfg.lua_sandbox.hard_budget_us =
+                            v.clamp(MIN_WATCHDOG_HARD_US, MAX_WATCHDOG_HARD_US);
                     }
                     continue;
                 }
@@ -2393,6 +3162,13 @@ impl ServerConfig {
                         cfg.onesync_population_mode = mode;
                         cfg.replicated_convars
                             .insert("onesync_population_mode".to_owned(), mode.to_string());
+                    }
+                }
+                "blip_mode" | "sv_blip_mode" if !unquoted.is_empty() => {
+                    if let Ok(mode) = unquoted.parse::<BlipMode>() {
+                        cfg.blip_mode = mode;
+                        cfg.replicated_convars
+                            .insert("blip_mode".to_owned(), mode.to_string());
                     }
                 }
                 "enable_pvp" => {
@@ -2701,6 +3477,13 @@ impl ServerConfig {
                         .filter(|t| !t.is_empty())
                         .collect();
                 }
+                "sv_blip_mode" | "blip_mode" if tokens.len() >= 2 => {
+                    if let Ok(mode) = tokens[1].parse::<BlipMode>() {
+                        cfg.blip_mode = mode;
+                        cfg.replicated_convars
+                            .insert("blip_mode".to_owned(), mode.to_string());
+                    }
+                }
                 "ensure" | "start" | "restart" if tokens.len() >= 2 => {
                     let res = tokens[1].clone();
                     if !cfg.ensured_resources.contains(&res) {
@@ -2908,6 +3691,35 @@ impl ServerConfig {
         } else {
             Ok(Self::parse_toml(&text))
         }
+    }
+
+    /// Loads and strictly validates a `.toml` (or `.cfg`) config file, returning plain-English
+    /// [`ConfigError`] diagnostics with file, line, column, key, and fix on failure.
+    pub fn load_checked(path: &Path) -> Result<Self, ConfigError> {
+        let label = path.display().to_string();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
+        {
+            return Self::parse_cfg_file(path).map_err(|err| ConfigError {
+                file: label.clone(),
+                line: 0,
+                column: 0,
+                key: None,
+                message: format!("could not read '{label}': {err}"),
+                fix: format!("Check that '{label}' exists and is readable."),
+            });
+        }
+        let text = fs::read_to_string(path).map_err(|err| ConfigError {
+            file: label.clone(),
+            line: 0,
+            column: 0,
+            key: None,
+            message: format!("could not read '{label}': {err}"),
+            fix: format!("Check that '{label}' exists and is readable, or omit --config to auto-generate server.toml."),
+        })?;
+        validate_server_toml(&label, &text)
     }
 
     /// Clamps configurable numeric fields to safe bounds.
@@ -3930,5 +4742,60 @@ discord = "https://discord.com/channels/1/2"
         assert_eq!(bad.description.as_deref(), Some("Safe text only"));
         assert_eq!(bad.website, None);
         assert_eq!(bad.discord, None);
+    }
+
+    #[test]
+    fn first_run_default_toml_round_trips_and_validates() {
+        let toml_text = render_first_run_server_toml(None);
+        let cfg = validate_server_toml("server.toml", &toml_text)
+            .expect("generated first-run server.toml must validate cleanly");
+        assert_eq!(cfg.name, FIRST_RUN_SERVER_NAME);
+        assert_eq!(cfg.bind, "0.0.0.0:30120");
+        assert!(cfg.enable_anticheat);
+        assert!(!cfg.allow_loopback_admin);
+        assert!(
+            cfg.enabled_resources
+                .iter()
+                .any(|r| r == FIRST_RUN_MAP_MARKERS_RESOURCE),
+            "first-run server.toml must include americasm-map-markers"
+        );
+        // Existing shipped templates must also pass strict validation with zero false positives.
+        validate_server_toml("server.example.toml", DEFAULT_SERVER_TOML)
+            .expect("DEFAULT_SERVER_TOML must pass strict validation");
+        validate_server_toml(
+            "templates/asx-rp-starter/server.toml",
+            include_str!("../../../templates/asx-rp-starter/server.toml"),
+        )
+        .expect("asx-rp-starter server.toml must pass strict validation");
+    }
+
+    #[test]
+    fn validate_server_toml_reports_bad_syntax_and_unknown_key_suggestions() {
+        let bad_val = validate_server_toml("server.toml", "[server]\nmax_players = abc\n")
+            .expect_err("non-numeric max_players must fail");
+        assert_eq!(bad_val.line, 2);
+        assert!(bad_val.column >= 15);
+        assert_eq!(bad_val.key.as_deref(), Some("max_players"));
+        assert!(bad_val.to_string().contains("line 2, column"));
+
+        let unclosed = validate_server_toml("server.toml", "[server]\nname = \"oops\n")
+            .expect_err("unterminated string must fail");
+        assert_eq!(unclosed.line, 2);
+        assert_eq!(unclosed.key.as_deref(), Some("name"));
+
+        let typo = validate_server_toml("server.toml", "[server]\nmax_playres = 32\n")
+            .expect_err("unknown key must fail");
+        assert_eq!(typo.line, 2);
+        assert_eq!(typo.key.as_deref(), Some("max_playres"));
+        assert!(
+            typo.fix.contains("max_players"),
+            "expected closest valid key suggestion in: {}",
+            typo.fix
+        );
+
+        let missing_eq = validate_server_toml("server.toml", "[server]\njust_garbage\n")
+            .expect_err("missing '=' must fail");
+        assert_eq!(missing_eq.line, 2);
+        assert_eq!(missing_eq.column, 1);
     }
 }

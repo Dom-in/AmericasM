@@ -1,0 +1,14 @@
+[resource]
+api_version = 2
+name = "asx-livecheck"
+version = "0.1.0"
+author = "AmericasM"
+description = "Development only. Walks one player through every ASX feature in a running game and logs each result to the server console. Does nothing unless the asx_livecheck convar is 1. Never enable on a live server."
+dependencies = ["americasm-lib", "asx-core"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

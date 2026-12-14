@@ -11,7 +11,7 @@
 //! `DisableControlAction` are reported up too, mouse buttons included ([`set_script_blocked`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 /// Set by the runtime tick: UI owns the keyboard (overlay capture or focused NUI).
 static GATED: AtomicBool = AtomicBool::new(false);
@@ -130,7 +130,79 @@ unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
     // SAFETY: `orig` is the import-table target this hook replaced, same signature.
     let f: GetAsyncKeyStateFn = unsafe { std::mem::transmute::<usize, GetAsyncKeyStateFn>(orig) };
     // SAFETY: plain Win32 call.
-    unsafe { f(vk) }
+    let state = unsafe { f(vk) };
+    let alias = VIEW_ALIAS_VK.load(Ordering::Relaxed);
+    if should_apply_view_alias(
+        vk,
+        alias,
+        crate::overlay_d3d12::is_game_paused(),
+        script_blocks(alias),
+    ) {
+        // SAFETY: as above.
+        return state | unsafe { f(alias) };
+    }
+    state
+}
+
+/// Returns `true` when `GetAsyncKeyState(HOST_VIEW_TOGGLE_VK)` should OR in `alias` (e.g. `V` -> `F7`).
+/// Suppressed while the Pause Menu / Map / frontend is open (`game_paused == true`, P2-6 / #82)
+/// or when a script has blocked the alias key.
+#[inline]
+pub fn should_apply_view_alias(
+    vk: i32,
+    alias: i32,
+    game_paused: bool,
+    alias_blocked: bool,
+) -> bool {
+    vk == HOST_VIEW_TOGGLE_VK && alias != 0 && !game_paused && !alias_blocked
+}
+
+/// The key the larp host polls to switch its first-person view on and off.
+pub const HOST_VIEW_TOGGLE_VK: i32 = 0x76; // F7
+/// `V`: the view key players know from other games.
+pub const DEFAULT_VIEW_VK: i32 = 0x56;
+/// Picks the view key: `AMERICASM_VIEW_KEY` (a letter or digit, `F1`..`F24`, or `none`), else `V`.
+pub const VIEW_KEY_ENV: &str = "AMERICASM_VIEW_KEY";
+
+/// The key that also reports as the host's view toggle, `0` for none.
+static VIEW_ALIAS_VK: AtomicI32 = AtomicI32::new(0);
+
+/// Parses [`VIEW_KEY_ENV`]: `None` when unset or not a key, `Some(0)` for `none`, else the
+/// virtual key.
+pub fn parse_view_key(value: Option<&str>) -> Option<i32> {
+    let v = value?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") {
+        return Some(0);
+    }
+    let upper = v.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    if bytes.len() == 1 && (bytes[0].is_ascii_uppercase() || bytes[0].is_ascii_digit()) {
+        return Some(i32::from(bytes[0]));
+    }
+    let n: i32 = upper.strip_prefix('F')?.parse().ok()?;
+    // F7 is the host's own key and needs no alias.
+    ((1..=24).contains(&n) && n != 7).then_some(0x70 + n - 1)
+}
+
+/// Whether the host executable (file stem) is larp, whose `F7` switches first person.
+pub fn host_has_view_toggle(exe_stem: &str) -> bool {
+    exe_stem.eq_ignore_ascii_case("larp")
+}
+
+/// Makes the view key (default `V`) also switch the host's first-person view: when the host
+/// polls `F7`, the filter answers with `F7` or the view key. Only on larp; returns the key, `0`
+/// for none.
+pub fn enable_view_key(exe_stem: &str) -> i32 {
+    let vk = if host_has_view_toggle(exe_stem) {
+        parse_view_key(std::env::var(VIEW_KEY_ENV).ok().as_deref()).unwrap_or(DEFAULT_VIEW_VK)
+    } else {
+        0
+    };
+    VIEW_ALIAS_VK.store(vk, Ordering::Relaxed);
+    vk
 }
 
 /// Points the host executable's `user32!GetAsyncKeyState` import at the filter. Idempotent;
@@ -265,6 +337,25 @@ mod tests {
     }
 
     #[test]
+    fn view_key_parses_letters_function_keys_and_none() {
+        assert_eq!(parse_view_key(None), None);
+        assert_eq!(parse_view_key(Some(" ")), None);
+        assert_eq!(parse_view_key(Some("v")), Some(0x56));
+        assert_eq!(parse_view_key(Some("B")), Some(0x42));
+        assert_eq!(parse_view_key(Some("f6")), Some(0x75));
+        assert_eq!(parse_view_key(Some("F7")), None);
+        assert_eq!(parse_view_key(Some("F25")), None);
+        assert_eq!(parse_view_key(Some("none")), Some(0));
+        assert_eq!(parse_view_key(Some("Ctrl")), None);
+    }
+
+    #[test]
+    fn view_key_is_only_for_larp() {
+        assert!(host_has_view_toggle("larp") && host_has_view_toggle("LARP"));
+        assert!(!host_has_view_toggle("vodka") && !host_has_view_toggle("OceanDrive"));
+    }
+
+    #[test]
     fn mouse_buttons_are_never_gated() {
         for vk in [0x01, 0x02, 0x04, 0x05, 0x06] {
             assert!(is_mouse_vk(vk));
@@ -272,5 +363,37 @@ mod tests {
         for vk in [0x03, 0x1B, 0x20, 0x50, 0x57] {
             assert!(!is_mouse_vk(vk));
         }
+    }
+
+    #[test]
+    fn p2_6_view_alias_suppressed_while_game_paused_or_blocked() {
+        assert!(should_apply_view_alias(
+            HOST_VIEW_TOGGLE_VK,
+            DEFAULT_VIEW_VK,
+            false,
+            false
+        ));
+        assert!(
+            !should_apply_view_alias(HOST_VIEW_TOGGLE_VK, DEFAULT_VIEW_VK, true, false),
+            "V -> F7 alias must not fire while Pause Menu / Map is open"
+        );
+        assert!(!should_apply_view_alias(
+            HOST_VIEW_TOGGLE_VK,
+            DEFAULT_VIEW_VK,
+            false,
+            true
+        ));
+        assert!(!should_apply_view_alias(
+            HOST_VIEW_TOGGLE_VK,
+            0,
+            false,
+            false
+        ));
+        assert!(!should_apply_view_alias(
+            DEFAULT_VIEW_VK,
+            DEFAULT_VIEW_VK,
+            false,
+            false
+        ));
     }
 }

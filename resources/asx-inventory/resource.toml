@@ -1,0 +1,49 @@
+[resource]
+api_version = 2
+name = "asx-inventory"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX slot and weight inventory: pockets, hotbar, stashes, trunks, gloveboxes and ground drops. Every change is one database transaction under container locks."
+dependencies = ["americasm-mysql", "asx-core", "americasm-lib"]
+
+[capabilities]
+db = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/shared/json.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/items.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "GetItems", params = [], returns = "table", description = "Item definitions." },
+    { name = "GetInventory", params = ["invId: string"], returns = "table?", description = "A container's slots, weight and limits." },
+    { name = "GetItemCount", params = ["invId: string", "item: string"], returns = "integer", description = "How many of an item a container holds." },
+    { name = "CanCarry", params = ["invId: string", "item: string", "count: integer"], returns = "boolean", description = "True if the items fit by slots and weight." },
+    { name = "AddItem", params = ["invId: string", "item: string", "count: integer", "metadata?: table"], returns = "table", description = "Result { ok, error }. asx-* and trusted resources only." },
+    { name = "RemoveItem", params = ["invId: string", "item: string", "count: integer"], returns = "table", description = "Result { ok, error }. asx-* and trusted resources only." },
+    { name = "BuyItem", params = ["src: integer", "item: string", "count: integer", "price: integer", "account: string", "reason: string"], returns = "table", description = "Charges the player and adds the items to their pockets in one transaction." },
+    { name = "SellItem", params = ["src: integer", "item: string", "count: integer", "price: integer", "account: string", "reason: string"], returns = "table", description = "Takes the items from the player's pockets and pays them in one transaction." },
+    { name = "RegisterContainer", params = ["invId: string", "kind: string", "label: string", "slots: integer", "weight: integer", "owner?: string"], returns = "table", description = "Creates a stash, trunk, glovebox, society or property container if it does not exist." },
+    { name = "OpenContainer", params = ["src: integer", "invId: string"], returns = "table", description = "Lets the player see and move items in the container until they close it." },
+    { name = "PlayerInventoryId", params = ["src: integer"], returns = "string?", description = "The loaded character's pockets id." },
+]
+client = [
+    { name = "IsOpen", params = [], returns = "boolean", description = "True while the inventory screen is open." },
+]

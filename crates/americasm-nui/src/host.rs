@@ -59,6 +59,20 @@ body,
   pointer-events: auto;
 }
 
+.dui-frame {
+  position: fixed;
+  left: 0;
+  top: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: none;
+  pointer-events: none;
+  transform-origin: 0 0;
+  background: transparent;
+  z-index: 1;
+}
+
 .nui-frame {
   position: fixed;
   inset: 0;
@@ -76,7 +90,8 @@ body,
   pointer-events: auto;
 }
 
-.nui-frame[data-privacy-hidden="true"] {
+.nui-frame[data-privacy-hidden="true"],
+.dui-frame[data-privacy-hidden="true"] {
   display: none !important;
   visibility: hidden !important;
   pointer-events: none !important;
@@ -276,6 +291,159 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     return "";
   }
 
+  // DUIs (`CreateDui`): a page drawn at a fixed size and shown where the game puts it,
+  // through a CSS matrix3d (a 2D sprite rectangle, or a quad in the world projected on screen).
+  const duis = new Map();
+  const hiddenDuis = new Set();
+  const MAX_DUIS = 32;
+
+  function applyDuiTransform(entry) {
+    if (!entry.rawMatrix) {
+      return;
+    }
+    const css =
+      "scale(" +
+      window.innerWidth +
+      "," +
+      window.innerHeight +
+      ") matrix3d(" +
+      entry.rawMatrix.join(",") +
+      ")";
+    if (css !== entry.placed) {
+      entry.iframe.style.transform = css;
+      entry.placed = css;
+    }
+  }
+
+  function setDuiHidden(id, hidden) {
+    id = Number(id);
+    if (!Number.isFinite(id)) {
+      return;
+    }
+    const isHidden = Boolean(hidden);
+    if (isHidden) {
+      hiddenDuis.add(id);
+    } else {
+      hiddenDuis.delete(id);
+    }
+    const entry = duis.get(id);
+    if (!entry) {
+      return;
+    }
+    if (isHidden) {
+      entry.iframe.setAttribute("data-privacy-hidden", "true");
+    } else {
+      entry.iframe.removeAttribute("data-privacy-hidden");
+    }
+  }
+
+  function mountDui(id, url, w, h) {
+    id = Number(id);
+    if (!Number.isFinite(id) || typeof url !== "string" || !url.startsWith(ORIGIN + "/")) {
+      return;
+    }
+    if (duis.has(id) || duis.size >= MAX_DUIS) {
+      return;
+    }
+    const root = getRoot();
+    if (!root) {
+      return;
+    }
+    const iframe = document.createElement("iframe");
+    iframe.className = "dui-frame";
+    iframe.style.width = String(Math.max(1, Math.min(2048, Number(w) || 1280))) + "px";
+    iframe.style.height = String(Math.max(1, Math.min(2048, Number(h) || 720))) + "px";
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.setAttribute("allow", "autoplay");
+    iframe.setAttribute("sandbox", "allow-scripts");
+    if (hiddenDuis.has(id)) {
+      iframe.setAttribute("data-privacy-hidden", "true");
+    }
+    const entry = {
+      iframe: iframe,
+      url: url,
+      loaded: false,
+      queue: [],
+      queueBytes: 0,
+      rawMatrix: null,
+      placed: "",
+      shown: false,
+    };
+    iframe.addEventListener("load", function () {
+      entry.loaded = true;
+      const pending = entry.queue;
+      entry.queue = [];
+      entry.queueBytes = 0;
+      pending.forEach(function (item) {
+        deliverToFrame(entry, item.data);
+      });
+      postToNative({ __nuiDuiStatus: true, id: id, event: "loaded" });
+    });
+    iframe.src = url;
+    root.appendChild(iframe);
+    duis.set(id, entry);
+  }
+
+  function unmountDui(id) {
+    id = Number(id);
+    hiddenDuis.delete(id);
+    const entry = duis.get(id);
+    if (!entry) {
+      return;
+    }
+    if (entry.iframe.parentElement) {
+      entry.iframe.parentElement.removeChild(entry.iframe);
+    }
+    duis.delete(id);
+  }
+
+  function setDuiUrl(id, url) {
+    const entry = duis.get(Number(id));
+    if (!entry || typeof url !== "string" || !url.startsWith(ORIGIN + "/")) {
+      return;
+    }
+    entry.loaded = false;
+    entry.url = url;
+    entry.iframe.src = url;
+  }
+
+  // `m` is a CSS matrix3d (16 numbers, column-major) placing the page in 0..1 screen units, or
+  // null to hide.
+  function placeDui(id, m) {
+    const entry = duis.get(Number(id));
+    if (!entry) {
+      return;
+    }
+    if (!Array.isArray(m) || m.length !== 16 || !m.every(Number.isFinite)) {
+      entry.iframe.style.display = "none";
+      entry.rawMatrix = null;
+      entry.placed = "";
+      return;
+    }
+    // The matrix maps the page into 0..1 screen units; scale to this window.
+    entry.rawMatrix = m.slice();
+    applyDuiTransform(entry);
+    entry.iframe.style.display = "block";
+    if (!entry.shown) {
+      entry.shown = true;
+      postToNative({
+        __nuiDuiStatus: true,
+        id: Number(id),
+        event: "placed",
+        w: Math.round(entry.iframe.getBoundingClientRect().width),
+        h: Math.round(entry.iframe.getBoundingClientRect().height),
+      });
+    }
+  }
+
+  window.addEventListener("resize", function () {
+    duis.forEach(function (entry) {
+      if (entry.rawMatrix) {
+        applyDuiTransform(entry);
+      }
+    });
+  });
+
   // Resource frames are sandboxed (opaque origin), so "*" is the only target origin that reaches
   // them. The recipient is pinned by the mounted iframe's contentWindow, not by origin.
   function deliverToFrame(entry, data) {
@@ -385,6 +553,29 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
       case "__host:setFocus":
         applyFocusState(Boolean(msg.hasFocus), Boolean(msg.hasCursor), msg.focusOwner || "");
         break;
+      case "__host:mountDui":
+        mountDui(msg.id, msg.url, msg.w, msg.h);
+        break;
+      case "__host:unmountDui":
+        unmountDui(msg.id);
+        break;
+      case "__host:duiUrl":
+        setDuiUrl(msg.id, msg.url);
+        break;
+      case "__host:placeDui":
+        placeDui(msg.id, msg.m);
+        break;
+      case "__host:setDuiHidden":
+        setDuiHidden(msg.id, Boolean(msg.hidden));
+        break;
+      case "__host:duiMessage": {
+        const entry = duis.get(Number(msg.id));
+        const parsed = parseDataJson(msg.dataJson);
+        if (entry && parsed.ok) {
+          deliverToFrame(entry, parsed.value);
+        }
+        break;
+      }
       default:
         forwardToFrame(msg.resource || "", msg);
         break;

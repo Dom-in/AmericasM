@@ -281,3 +281,12 @@ AddEventHandler("onResourceStart", function(resName)
     end
     print("americasm-welcome ready (version " .. cardVersion() .. ", " .. (enabled() and "on" or "off") .. ")")
 end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-welcome" then
+        pendingWelcome = {}
+        online = {}
+        throttleBuckets = {}
+        throttleEntries = 0
+    end
+end)

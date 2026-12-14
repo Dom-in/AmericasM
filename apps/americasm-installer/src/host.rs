@@ -695,10 +695,35 @@ pub fn detect_host_in(target_dir: &Path, local_appdata: Option<&Path>) -> Option
         find_by_name(target_dir, &specs, |p| p.is_file())
             .map(|(spec, exe)| profile(spec, exe, source))
     };
+    // Consult Ed25519-verified signed `host-profiles.toml` catalog (when present alongside
+    // `%LOCALAPPDATA%\AmericasM` or `target_dir`) ahead of compiled builtins.
+    let signed_catalog_specs = || -> Option<Vec<HostSpec>> {
+        let pubkey_hex = crate::locator::resolve_release_pubkey(None).ok()?;
+        let pubkey = americasm_proto::decode_ed25519_pubkey_hex(pubkey_hex.trim())?;
+        let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(la) = local_appdata {
+            search_dirs.push(la.join("AmericasM"));
+        }
+        search_dirs.push(target_dir.to_path_buf());
+        for dir in search_dirs {
+            let (catalog, src) =
+                crate::host_profiles::HostProfileCatalog::load_verified_or_fallback(&dir, &pubkey);
+            if matches!(
+                src,
+                crate::host_profiles::CatalogLoadSource::SignedCatalog { .. }
+            ) {
+                return Some(catalog.specs().to_vec());
+            }
+        }
+        None
+    };
     by_name(
         load_profile_specs(target_dir, local_appdata),
         HostSource::ProfileFile,
     )
+    .or_else(|| {
+        signed_catalog_specs().and_then(|specs| by_name(specs, HostSource::ProfileFile))
+    })
     .or_else(|| by_name(builtin_specs(), HostSource::BuiltIn))
     .or_else(|| detect_by_content(target_dir))
     .or_else(|| guess_host(target_dir))

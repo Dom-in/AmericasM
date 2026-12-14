@@ -55,3 +55,9 @@ AddEventHandler("onResourceStart", function(resName)
         print("americasm-vehicles client v2 tracker active")
     end
 end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-vehicles" then
+        knownVehicles = {}
+    end
+end)

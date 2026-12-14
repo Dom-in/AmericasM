@@ -459,7 +459,7 @@ fn taxi_passenger_in_untracked_vehicle_is_not_flagged() {
             pos,
             vel,
             seat_idx: 2,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: pos,
             ..PlayerState::default()

@@ -13,16 +13,24 @@
 #![forbid(unsafe_code)]
 
 mod blip_lua;
+mod hash_literals;
+mod natives_lua;
+pub use natives_lua::{
+    NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32, slots_vector,
+};
 pub mod controls;
 mod controls_lua;
 pub mod convert;
+mod draw_lua;
 pub mod sandbox;
+mod dui_lua;
 mod settings_tab_lua;
 mod world_env_lua;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Poison-tolerant locking: a panic while holding a guard must not make every later call panic.
 /// Only for plain-data state (maps/vecs/counters); not used for the Lua VM mutex.
@@ -49,7 +57,8 @@ use americasm_scripting::{
     DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_NOTIFY, EVENT_RPC_REQUEST,
     EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, HudNotice, InMemoryKvpStore,
     KvpBridge, KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
-    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS,
+    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_SQL_LEN, MAX_MARKERS_PER_RESOURCE,
+    MAX_RPC_TIMEOUT_MS,
     MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind, OutboundEvent, PersistentTaskBridge,
     RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptBlip,
     ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
@@ -65,10 +74,11 @@ use crate::convert::{
     bag_to_lua_value, format_bag_target, lua_to_bag_value, lua_to_script_value, parse_bag_target,
     script_to_lua_value,
 };
-use crate::sandbox::{LuaSandboxConfig, WatchdogState, create_sandboxed_vm};
+use crate::sandbox::{LuaSandboxConfig, WatchdogState, WatchdogStrikeWindow, create_sandboxed_vm};
 
 pub use sandbox::{
     DEFAULT_HARD_BUDGET_US, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_WARN_BUDGET_US,
+    DEFAULT_WATCHDOG_STRIKE_LIMIT, DEFAULT_WATCHDOG_STRIKE_WINDOW_SECS,
     WATCHDOG_INSTRUCTION_INTERVAL,
 };
 
@@ -351,6 +361,9 @@ struct BridgeState {
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
+    native_host: Option<NativeHost>,
+    native_lookup: Option<NativeLookup>,
+    native_count: usize,
     kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
@@ -376,6 +389,8 @@ struct BridgeState {
     hud_notices: Vec<(Arc<str>, HudNotice, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
     world_ops: Vec<(Arc<str>, ServerWorldOp)>,
+    /// Client scripts' DUI changes (`CreateDui` and friends), see [`dui_lua`].
+    dui_ops: Vec<(Arc<str>, americasm_scripting::DuiOp)>,
     deferral_actions: Vec<DeferralAction>,
     ace_ops: Vec<AceOp>,
     server_callback_regs: Vec<(Arc<str>, String)>,
@@ -431,6 +446,9 @@ impl Default for BridgeState {
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             screen_effects: None,
+            native_host: None,
+            native_lookup: None,
+            native_count: 0,
             kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),
@@ -453,6 +471,7 @@ impl Default for BridgeState {
             hud_notices: Vec::new(),
             routing_bucket_ops: Vec::new(),
             world_ops: Vec::new(),
+            dui_ops: Vec::new(),
             deferral_actions: Vec::new(),
             ace_ops: Vec::new(),
             server_callback_regs: Vec::new(),
@@ -714,6 +733,7 @@ impl BridgeState {
             && self.routing_bucket_ops.is_empty()
             && self.instance_env_ops.is_empty()
             && self.instance_var_ops.is_empty()
+            && self.dui_ops.is_empty()
             && self.world_ops.is_empty()
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
@@ -836,6 +856,9 @@ impl BridgeState {
             } else {
                 host.show_notice(&res, &notice)?;
             }
+        }
+        for (res, op) in self.dui_ops.drain(..) {
+            host.dui_op(&res, op);
         }
         for (res, op) in self.routing_bucket_ops.drain(..) {
             match op {
@@ -1116,10 +1139,42 @@ struct ResourceVm {
     last_gc_mem: usize,
     ticks_since_gc: u32,
     consecutive_watchdog_strikes: u32,
+    watchdog_strikes: WatchdogStrikeWindow,
     metrics: ResourceMetrics,
 }
 
 impl ResourceVm {
+    /// Records a single-call hard-watchdog trip in this resource's rolling 60 s strike window.
+    ///
+    /// Always logs a `WARN` with resource name, entry point, elapsed us, budget us, and strike
+    /// count (`k/N`). Returns `Some(strike_history)` when the rolling window reaches the
+    /// quarantine threshold (`DEFAULT_WATCHDOG_STRIKE_LIMIT`), signalling the caller to
+    /// quarantine this resource.
+    fn record_watchdog_strike(
+        &mut self,
+        entry_point: &str,
+        elapsed_us: u64,
+        budget_us: u64,
+        now: Instant,
+    ) -> Option<String> {
+        let outcome = self
+            .watchdog_strikes
+            .record(now, entry_point, elapsed_us, budget_us);
+        tracing::warn!(
+            resource = %self.name,
+            entry_point = %entry_point,
+            elapsed_us,
+            budget_us,
+            strike = outcome.count,
+            strike_limit = outcome.limit,
+            window_secs = outcome.window_secs,
+            "Lua watchdog tripped ({}/{} strikes in {}s)",
+            outcome.count,
+            outcome.limit,
+            outcome.window_secs,
+        );
+        outcome.quarantine_history
+    }
     /// Records one execution timing sample with **zero heap allocations** and zero per-tick sort.
     #[inline]
     fn record_sample(&mut self, elapsed_us: u64, warned: bool, tripped: bool) {
@@ -1248,6 +1303,10 @@ pub struct LuaScriptRuntime {
     typed_events: TypedEventRegistry,
     /// FiveM-style control state behind client `IsControlPressed` and friends.
     controls: controls_lua::SharedControls,
+    /// Client scripts' per-frame drawing (`DrawText`, `DrawRect`, ...), see [`draw_lua`].
+    draw: Arc<Mutex<draw_lua::DrawShared>>,
+    /// Monotonic clock source for the rolling single-call watchdog strike window (injectable in tests).
+    watchdog_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl LuaScriptRuntime {
@@ -1264,7 +1323,34 @@ impl LuaScriptRuntime {
             event_target: None,
             typed_events: TypedEventRegistry::new(),
             controls: Default::default(),
+            draw: Arc::default(),
+            watchdog_clock: Arc::new(Instant::now),
         }
+    }
+
+    /// Overrides the monotonic clock used by the rolling single-call watchdog strike window
+    /// (intended for deterministic tests of strike window expiration without sleeping).
+    pub fn set_watchdog_clock(&mut self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
+        self.watchdog_clock = clock;
+    }
+
+    #[inline]
+    fn watchdog_now(&self) -> Instant {
+        (self.watchdog_clock)()
+    }
+
+    /// Returns the number of active single-call watchdog strikes for `resource` within the
+    /// rolling 60 s window (`0` if the resource is not currently loaded).
+    pub fn watchdog_strike_count(&self, resource: &str) -> usize {
+        let now = self.watchdog_now();
+        self.vms
+            .lock_recover()
+            .get(resource)
+            .map(|arc| {
+                let vm = arc.lock().expect("vm lock");
+                vm.watchdog_strikes.active_count(now)
+            })
+            .unwrap_or(0)
     }
 
     /// Returns the runtime typed network event schema registry (F12).
@@ -1336,6 +1422,15 @@ impl LuaScriptRuntime {
     /// consume tick/event CPU until explicitly reloaded, while deterministically disposing
     /// all of its host handles and ephemeral registrations in the same tick.
     fn quarantine_resource_with_host(&self, name: &str, host: Option<&dyn ScriptHostApi>) {
+        self.quarantine_resource_with_history(name, host, None);
+    }
+
+    fn quarantine_resource_with_history(
+        &self,
+        name: &str,
+        host: Option<&dyn ScriptHostApi>,
+        strike_history: Option<&str>,
+    ) {
         let removed = self.vms.lock_recover().remove(name);
         let final_metrics = removed
             .map(|arc| {
@@ -1400,10 +1495,18 @@ impl LuaScriptRuntime {
         if let Some(h) = host {
             let _ = h.dispose_resource(name);
         }
-        tracing::error!(
-            resource = %name,
-            "quarantined runaway Lua resource after watchdog abort and disposed all handles"
-        );
+        if let Some(history) = strike_history {
+            tracing::error!(
+                resource = %name,
+                strike_history = %history,
+                "quarantined runaway Lua resource after watchdog abort and disposed all handles"
+            );
+        } else {
+            tracing::error!(
+                resource = %name,
+                "quarantined runaway Lua resource after watchdog abort and disposed all handles"
+            );
+        }
     }
 
     /// Unloads a running resource VM and deterministically disposes all owned handles via `host`.
@@ -1861,7 +1964,8 @@ impl LuaScriptRuntime {
 
         let mut handled = false;
         let mut first_err: Option<ScriptError> = None;
-        let mut to_quarantine: Vec<String> = Vec::new();
+        let mut to_quarantine: Vec<(String, String)> = Vec::new();
+        let now = self.watchdog_now();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
             let mut vm = vm_arc.lock().expect("vm lock");
@@ -1912,7 +2016,14 @@ impl LuaScriptRuntime {
                 let name = vm.name.clone();
                 let budget = vm.watchdog.hard_us();
                 let err = if tripped {
-                    to_quarantine.push(name.clone());
+                    if let Some(history) = vm.record_watchdog_strike(
+                        &format!("command:/{cmd_key}"),
+                        elapsed,
+                        budget,
+                        now,
+                    ) {
+                        to_quarantine.push((name.clone(), history));
+                    }
                     ScriptError::WatchdogTimeout {
                         resource: name,
                         elapsed_us: elapsed,
@@ -1927,8 +2038,8 @@ impl LuaScriptRuntime {
             }
         }
         self.scratch_vms.clear();
-        for q in to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        for (q, history) in to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         if let Some(err) = first_err {
@@ -3214,12 +3325,18 @@ impl LuaScriptRuntime {
         //     `RemoveSettingsTab`, `GetSettingsValue`, `SetSettingsValue`.
         if self.side == ScriptSide::Client {
             self.install_settings_tabs(&globals, lua, &res_arc)?;
+            // 8c. DUI pages (client only): `CreateDui`, `SendDuiMessage`, `DrawSprite` of a DUI
+            //     texture, and the world quad extension.
+            self.install_dui(&globals, lua, &res_arc)?;
+            // 8d. Every game native by hash: `InvokeNative` and friends.
+            self.install_natives(&globals, lua)?;
         }
-        // 8c. The world clock and weather (server only): `SetWorldTime`, `SetWorldWeather`,
-        //     `FreezeWorldTime`, `GetWorldTime`, `GetWorldWeather`.
+        // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
+        //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).
         if self.side == ScriptSide::Server {
             self.install_world_env(&globals, lua, &res_arc)?;
         }
+        self.install_world_env_reads(&globals, lua)?;
 
         // 8c. F12 typed network event helpers + server-only F13 persistent scheduled tasks.
         self.install_typed_events_and_scheduler(
@@ -3649,6 +3766,7 @@ impl LuaScriptRuntime {
                     Ok(())
                 })?,
             )?;
+            gs_mt.set("__metatable", "protected")?;
             gs.set_metatable(Some(gs_mt));
             globals.set("GlobalState", gs)?;
         }
@@ -3990,6 +4108,85 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // Vehicles players sit in (the client snapshot's `vehicles`), by network id.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerVehicle",
+                lua.create_function(move |_, pid: Option<i64>| {
+                    let br = bridge.lock_recover();
+                    let Some(local) = br.local_player.as_ref() else {
+                        return Ok((0i64, -1i64));
+                    };
+                    let who = match pid {
+                        Some(raw) => match u16::try_from(raw) {
+                            Ok(id) => PlayerId(id),
+                            Err(_) => return Ok((0, -1)),
+                        },
+                        None => local.player_id,
+                    };
+                    Ok(local
+                        .vehicles
+                        .iter()
+                        .find_map(|v| {
+                            v.occupants
+                                .iter()
+                                .find(|(_, p)| *p == who)
+                                .map(|(seat, _)| (i64::from(v.net_id), i64::from(*seat)))
+                        })
+                        .unwrap_or((0, -1)))
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetVehicleState",
+                lua.create_function(move |lua, net_id: i64| {
+                    let br = bridge.lock_recover();
+                    let Some(v) = br.local_player.as_ref().and_then(|l| {
+                        l.vehicles.iter().find(|v| i64::from(v.net_id) == net_id)
+                    }) else {
+                        return Ok(Value::Nil);
+                    };
+                    let t = lua.create_table_with_capacity(0, 7)?;
+                    // Model keys are 64-bit; the bits pass through as one integer.
+                    t.set("model", v.model as i64)?;
+                    t.set("x", f64::from(v.pos[0]))?;
+                    t.set("y", f64::from(v.pos[1]))?;
+                    t.set("z", f64::from(v.pos[2]))?;
+                    t.set("heading", f64::from(v.heading))?;
+                    t.set("speed", f64::from(v.speed))?;
+                    let seats = lua.create_table()?;
+                    for (seat, p) in &v.occupants {
+                        seats.set(i64::from(*seat), i64::from(p.0))?;
+                    }
+                    t.set("occupants", seats)?;
+                    Ok(Value::Table(t))
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetKnownVehicles",
+                lua.create_function(move |lua, ()| {
+                    let br = bridge.lock_recover();
+                    let ids: Vec<i64> = br
+                        .local_player
+                        .as_ref()
+                        .map(|l| l.vehicles.iter().map(|v| i64::from(v.net_id)).collect())
+                        .unwrap_or_default();
+                    lua.create_sequence_from(ids)
+                })?,
+            )?;
+        }
+        globals.set(
+            "GetModelKey",
+            lua.create_function(|_, raw: Value| {
+                Ok(parse_lua_hash_u64(raw).map_or(0, |key| key as i64))
+            })?,
+        )?;
         {
             let bridge = self.bridge.clone();
             globals.set(
@@ -4107,6 +4304,11 @@ impl LuaScriptRuntime {
         }
         // Map blips: `AddBlipForCoord`, `RemoveBlip` and the FiveM blip setters (`blip_lua`).
         blip_lua::install(lua, &globals, &res_arc, &self.bridge)?;
+        // Per-frame drawing natives (client only, see `draw_lua`). After the blips: its text
+        // components also feed a blip name command that is open.
+        if self.side == ScriptSide::Client {
+            draw_lua::install(&globals, lua, &res_arc, &self.draw)?;
+        }
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
@@ -4546,7 +4748,31 @@ impl LuaScriptRuntime {
                             }
                             r.db_calls_remaining -= 1;
                         }
+                        if sql.len() > MAX_DB_SQL_LEN {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "MySQL: SQL statement length {} exceeds limit {MAX_DB_SQL_LEN}",
+                                sql.len()
+                            )));
+                        }
                         let params = lua_table_to_mysql_params(params)?;
+                        // `ALTER TABLE ... MODIFY / CHANGE`: the bridge rebuilds the table in one
+                        // transaction (every statement validated there).
+                        if let Some(change) = mysql_compat::translate_mysql_column_change(&sql) {
+                            let change = change
+                                .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                            let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "database bridge is not available on this server".to_owned(),
+                                )
+                            })?;
+                            let io_started = std::time::Instant::now();
+                            let outcome = db.change_column(MYSQL_SHARED_RESOURCE, &change);
+                            crate::sandbox::credit_native_io(io_started);
+                            outcome
+                                .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                            wd.check_budget()?;
+                            return mysql_outcome_to_lua(lua, MySqlOutcome::Changed(0));
+                        }
                         let t = mysql_compat::translate_mysql(&sql, &params)
                             .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
                         validate_resource_sql(
@@ -4620,6 +4846,12 @@ impl LuaScriptRuntime {
                                 )));
                             }
                             let sql: String = entry.raw_get(1)?;
+                            if sql.len() > MAX_DB_SQL_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "MySQL: SQL statement length {} exceeds limit {MAX_DB_SQL_LEN}",
+                                    sql.len()
+                                )));
+                            }
                             let params = lua_table_to_mysql_params(entry.raw_get::<Option<Table>>(2)?)?;
                             steps.push((sql, params));
                         }
@@ -6475,10 +6707,12 @@ impl LuaScriptRuntime {
                             })
                         })?,
                     )?;
+                    proxy_mt.set("__metatable", "protected")?;
                     proxy.set_metatable(Some(proxy_mt));
                     Ok(proxy)
                 })?,
             )?;
+            exports_mt.set("__metatable", "protected")?;
             exports_tbl.set_metatable(Some(exports_mt));
             globals.set("exports", exports_tbl)?;
         }
@@ -6619,7 +6853,8 @@ impl LuaScriptRuntime {
             ));
         };
 
-        let mut to_quarantine: Option<String> = None;
+        let mut to_quarantine: Option<(String, String)> = None;
+        let now = self.watchdog_now();
         let outcome: (bool, ScriptValue) = {
             let mut vm = vm_arc.lock().expect("vm lock");
             let func_opt: Option<Function> = {
@@ -6662,7 +6897,15 @@ impl LuaScriptRuntime {
                     Err(e) => (false, ScriptValue::Str(e.to_string())),
                 },
                 Err(_) if tripped => {
-                    to_quarantine = Some(vm.name.clone());
+                    let budget = vm.watchdog.hard_us();
+                    if let Some(history) = vm.record_watchdog_strike(
+                        &format!("server_callback:{name}"),
+                        elapsed,
+                        budget,
+                        now,
+                    ) {
+                        to_quarantine = Some((vm.name.clone(), history));
+                    }
                     (
                         false,
                         ScriptValue::Str("server callback watchdog timeout".to_owned()),
@@ -6672,8 +6915,8 @@ impl LuaScriptRuntime {
             }
         };
 
-        if let Some(q) = to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        if let Some((q, history)) = to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         Ok(outcome)
@@ -6721,7 +6964,8 @@ impl LuaScriptRuntime {
             ));
         };
 
-        let mut to_quarantine: Option<String> = None;
+        let mut to_quarantine: Option<(String, String)> = None;
+        let now = self.watchdog_now();
         let outcome: (bool, String) = {
             let mut vm = vm_arc.lock().expect("vm lock");
             let func_opt: Option<Function> = {
@@ -6801,7 +7045,15 @@ impl LuaScriptRuntime {
                     (true, json)
                 }
                 Err(_) if tripped => {
-                    to_quarantine = Some(vm.name.clone());
+                    let budget = vm.watchdog.hard_us();
+                    if let Some(history) = vm.record_watchdog_strike(
+                        &format!("nui_callback:{name}"),
+                        elapsed,
+                        budget,
+                        now,
+                    ) {
+                        to_quarantine = Some((vm.name.clone(), history));
+                    }
                     (
                         false,
                         r#"{"ok":false,"error":"nui_callback_watchdog_timeout"}"#.to_owned(),
@@ -6814,8 +7066,8 @@ impl LuaScriptRuntime {
             }
         };
 
-        if let Some(q) = to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        if let Some((q, history)) = to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         Ok(outcome)
@@ -6835,7 +7087,8 @@ impl LuaScriptRuntime {
 
         let mut handled = false;
         let mut first_err: Option<ScriptError> = None;
-        let mut to_quarantine: Vec<String> = Vec::new();
+        let mut to_quarantine: Vec<(String, String)> = Vec::new();
+        let now = self.watchdog_now();
 
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
@@ -6862,11 +7115,19 @@ impl LuaScriptRuntime {
                     vm.record_sample(elapsed, warned, tripped);
                     if let Err(e) = res {
                         let err = if tripped {
-                            to_quarantine.push(vm.name.clone());
+                            let budget = vm.watchdog.hard_us();
+                            if let Some(history) = vm.record_watchdog_strike(
+                                &format!("rpc_callback:{req_id}"),
+                                elapsed,
+                                budget,
+                                now,
+                            ) {
+                                to_quarantine.push((vm.name.clone(), history));
+                            }
                             ScriptError::WatchdogTimeout {
                                 resource: vm.name.clone(),
                                 elapsed_us: elapsed,
-                                budget_us: vm.watchdog.hard_us(),
+                                budget_us: budget,
                             }
                         } else {
                             map_lua_error(&vm.name, e)
@@ -6898,12 +7159,20 @@ impl LuaScriptRuntime {
                     vm.record_sample(elapsed, warned, tripped);
                     if tripped {
                         let _ = vm.lua.remove_registry_value(pending.key);
-                        to_quarantine.push(vm.name.clone());
+                        let budget = vm.watchdog.hard_us();
+                        if let Some(history) = vm.record_watchdog_strike(
+                            &format!("rpc_await:{req_id}"),
+                            elapsed,
+                            budget,
+                            now,
+                        ) {
+                            to_quarantine.push((vm.name.clone(), history));
+                        }
                         if first_err.is_none() {
                             first_err = Some(ScriptError::WatchdogTimeout {
                                 resource: vm.name.clone(),
                                 elapsed_us: elapsed,
-                                budget_us: vm.watchdog.hard_us(),
+                                budget_us: budget,
                             });
                         }
                     } else {
@@ -6951,8 +7220,8 @@ impl LuaScriptRuntime {
         }
 
         self.scratch_vms.clear();
-        for q in to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        for (q, history) in to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         if let Some(err) = first_err {
@@ -7008,7 +7277,8 @@ impl LuaScriptRuntime {
         }
         self.collect_vms_into_scratch();
         let mut first_err: Option<ScriptError> = None;
-        let mut to_quarantine: Vec<String> = Vec::new();
+        let mut to_quarantine: Vec<(String, String)> = Vec::new();
+        let now = self.watchdog_now();
 
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
@@ -7041,7 +7311,7 @@ impl LuaScriptRuntime {
                 let lv = bag_to_lua_value(&vm.lua, &val).unwrap_or(Value::Nil);
                 let res = {
                     let _guard = vm.watchdog.arm(None);
-                    func.call::<()>((bag_name, key, lv, 0i64, rep))
+                    func.call::<()>((bag_name.as_str(), key.as_str(), lv, 0i64, rep))
                 };
                 let elapsed = vm.watchdog.last_elapsed_us();
                 let warned = vm.watchdog.warned();
@@ -7049,11 +7319,19 @@ impl LuaScriptRuntime {
                 vm.record_sample(elapsed, warned, tripped);
                 if let Err(e) = res {
                     let err = if tripped {
-                        to_quarantine.push(vm.name.clone());
+                        let budget = vm.watchdog.hard_us();
+                        if let Some(history) = vm.record_watchdog_strike(
+                            &format!("state_bag:{bag_name}:{key}"),
+                            elapsed,
+                            budget,
+                            now,
+                        ) {
+                            to_quarantine.push((vm.name.clone(), history));
+                        }
                         ScriptError::WatchdogTimeout {
                             resource: vm.name.clone(),
                             elapsed_us: elapsed,
-                            budget_us: vm.watchdog.hard_us(),
+                            budget_us: budget,
                         }
                     } else {
                         map_lua_error(&vm.name, e)
@@ -7068,8 +7346,8 @@ impl LuaScriptRuntime {
             }
         }
         self.scratch_vms.clear();
-        for q in to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        for (q, history) in to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         if let Some(err) = first_err {
@@ -7215,7 +7493,8 @@ impl LuaScriptRuntime {
         };
 
         let mut errors: Vec<ScriptError> = Vec::new();
-        let mut to_quarantine: Vec<String> = Vec::new();
+        let mut to_quarantine: Vec<(String, String)> = Vec::new();
+        let now = self.watchdog_now();
         let only = self.event_target.clone();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
@@ -7400,8 +7679,22 @@ impl LuaScriptRuntime {
                 };
             }
             if let Err(err) = dispatch_res {
-                if matches!(err, ScriptError::WatchdogTimeout { .. }) {
-                    to_quarantine.push(vm.name.clone());
+                if let ScriptError::WatchdogTimeout {
+                    elapsed_us,
+                    budget_us,
+                    ..
+                } = &err
+                {
+                    let entry_point = if is_network {
+                        format!("net_event:{}", ev.name)
+                    } else {
+                        format!("event:{}", ev.name)
+                    };
+                    if let Some(history) =
+                        vm.record_watchdog_strike(&entry_point, *elapsed_us, *budget_us, now)
+                    {
+                        to_quarantine.push((vm.name.clone(), history));
+                    }
                 }
                 tracing::warn!(resource = %vm.name, event = %ev.name, %err, "isolated Lua dispatch_event error");
                 errors.push(err);
@@ -7409,8 +7702,8 @@ impl LuaScriptRuntime {
             }
         }
         self.scratch_vms.clear();
-        for q in to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        for (q, history) in to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         let canceled = {
             let mut br = self.bridge.lock_recover();
@@ -7455,13 +7748,30 @@ impl LuaScriptRuntime {
             .get(resource)
             .cloned()
             .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
-        let res = {
+        let now = self.watchdog_now();
+        let (res, quarantine_history) = {
             let mut vm = vm_arc.lock().expect("vm lock");
             vm.regs.lock_recover().db_calls_remaining = MAX_DB_CALLS_PER_TURN;
-            vm.call_registered_export(invoker, export, &args)
+            let res = vm.call_registered_export(invoker, export, &args);
+            let quarantine_history = if let Err(ScriptError::WatchdogTimeout {
+                elapsed_us,
+                budget_us,
+                ..
+            }) = &res
+            {
+                vm.record_watchdog_strike(
+                    &format!("export:{export}"),
+                    *elapsed_us,
+                    *budget_us,
+                    now,
+                )
+            } else {
+                None
+            };
+            (res, quarantine_history)
         };
-        if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
-            self.quarantine_resource_with_host(resource, Some(host));
+        if let Some(history) = quarantine_history {
+            self.quarantine_resource_with_history(resource, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         res
@@ -7473,6 +7783,8 @@ const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
 /// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
 /// more than one tick in `WATCHDOG_STRIKE_WEIGHT + 1` keeps climbing until it is quarantined.
 const WATCHDOG_STRIKE_WEIGHT: u32 = 4;
+/// One step (OnTick or coroutine resume) this long is a runaway whatever its strikes.
+const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
 
 fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
     if overran {
@@ -7558,6 +7870,8 @@ impl ScriptRuntime for LuaScriptRuntime {
             .saturating_mul(LOAD_BUDGET_MULTIPLIER);
 
         for (rel_path, src) in sources {
+            // Many mod scripts write model and weapon hashes as `` `name` `` literals.
+            let src = crate::hash_literals::rewrite_backtick_hashes(&src);
             let exec_res = if let Err(message) = crate::sandbox::reject_to_be_closed_syntax(&src) {
                 Err(mlua::Error::RuntimeError(format!(
                     "{name}/{rel_path}: {message}"
@@ -7566,7 +7880,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 let _guard = watchdog.arm(Some(load_budget));
                 // Force text-only mode (`set_mode(ChunkMode::Text)`) so compiled binary Lua
                 // bytecode can NEVER bypass source inspection or exploit the Lua VM!
-                lua.load(&src)
+                lua.load(&*src)
                     .set_name(format!("@{name}/{rel_path}"))
                     .set_mode(mlua::ChunkMode::Text)
                     .exec()
@@ -7662,6 +7976,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             last_gc_mem: memory_bytes,
             ticks_since_gc: 0,
             consecutive_watchdog_strikes: 0,
+            watchdog_strikes: WatchdogStrikeWindow::default(),
             metrics: ResourceMetrics {
                 memory_bytes,
                 ..ResourceMetrics::default()
@@ -7748,7 +8063,8 @@ impl ScriptRuntime for LuaScriptRuntime {
         }
         self.collect_vms_into_scratch();
 
-        let mut to_quarantine: Vec<String> = Vec::new();
+        let mut to_quarantine: Vec<(String, Option<String>)> = Vec::new();
+        let tick_now = self.watchdog_now();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
             let mut vm = vm_arc.lock().expect("vm lock");
@@ -7798,7 +8114,6 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let elapsed = vm.watchdog.last_elapsed_us();
                     *spent = spent.saturating_add(elapsed);
                     let warned = vm.watchdog.warned();
-                    const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
                     let hook_tripped = vm.watchdog.tripped();
                     let budget_exceeded = *spent >= hard_budget_us;
                     let tripped = hook_tripped || budget_exceeded;
@@ -7865,7 +8180,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 TickFuncs::One(f) => {
                     if let Some(err) = run_one(&mut vm, f, &mut spent_us) {
                         if matches!(err, ScriptError::WatchdogTimeout { .. }) {
-                            to_quarantine.push(vm.name.clone());
+                            to_quarantine.push((vm.name.clone(), None));
                             vm_quarantined = true;
                         }
                         if first_err.is_none() {
@@ -7877,7 +8192,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     for f in list {
                         if let Some(err) = run_one(&mut vm, f, &mut spent_us) {
                             if matches!(err, ScriptError::WatchdogTimeout { .. }) {
-                                to_quarantine.push(vm.name.clone());
+                                to_quarantine.push((vm.name.clone(), None));
                                 vm_quarantined = true;
                             }
                             if first_err.is_none() {
@@ -7888,13 +8203,6 @@ impl ScriptRuntime for LuaScriptRuntime {
                         }
                     }
                 }
-            }
-
-            // Audit lua-03: one decay step per tick, and only when this tick's OnTick handlers
-            // stayed under budget (not once per handler, so extra empty handlers cannot drain it).
-            if !vm_quarantined && spent_us < hard_budget_us {
-                vm.consecutive_watchdog_strikes =
-                    next_watchdog_strike_score(vm.consecutive_watchdog_strikes, false);
             }
 
             // Advance cooperative scheduler clock, expire timed-out RPC waiters, and step due
@@ -7923,7 +8231,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let mut exp_cbs = Vec::with_capacity(exp_cb_ids.len());
                     for id in exp_cb_ids {
                         if let Some(p) = reg.pending_rpc_callbacks.remove(&id) {
-                            exp_cbs.push(p);
+                            exp_cbs.push((id, p));
                         }
                     }
                     let exp_th_ids: Vec<u32> = reg
@@ -7934,7 +8242,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let mut exp_ths = Vec::with_capacity(exp_th_ids.len());
                     for id in exp_th_ids {
                         if let Some(p) = reg.pending_rpc_threads.remove(&id) {
-                            exp_ths.push(p);
+                            exp_ths.push((id, p));
                         }
                     }
                     reg.in_flight_threads = ready.len().saturating_add(exp_ths.len());
@@ -7942,7 +8250,8 @@ impl ScriptRuntime for LuaScriptRuntime {
                 };
 
                 // Expire timed-out callback-style RPC waiters (`TriggerServerCallback`) with zero leak!
-                for pending in expired_cbs {
+                let mut exp_cbs_iter = expired_cbs.into_iter();
+                while let Some((req_id, pending)) = exp_cbs_iter.next() {
                     let func_res = vm.lua.registry_value::<Function>(&pending.key);
                     let _ = vm.lua.remove_registry_value(pending.key);
                     if let Ok(func) = func_res {
@@ -7957,8 +8266,21 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
                         vm.record_sample(elapsed, warned, tripped);
                         if tripped {
-                            to_quarantine.push(vm.name.clone());
-                            vm_quarantined = true;
+                            if let Some(history) = vm.record_watchdog_strike(
+                                &format!("rpc_timeout_callback:{req_id}"),
+                                spent_us,
+                                hard_budget_us,
+                                tick_now,
+                            ) {
+                                to_quarantine.push((vm.name.clone(), Some(history)));
+                                vm_quarantined = true;
+                            } else {
+                                // Re-queue remaining expired callbacks for the next tick without leaking registry keys.
+                                let mut reg = vm.regs.lock_recover();
+                                for (rem_id, rem_cb) in exp_cbs_iter {
+                                    reg.pending_rpc_callbacks.insert(rem_id, rem_cb);
+                                }
+                            }
                             if first_err.is_none() {
                                 first_err = Some(ScriptError::WatchdogTimeout {
                                     resource: vm.name.clone(),
@@ -7977,7 +8299,8 @@ impl ScriptRuntime for LuaScriptRuntime {
 
                 // Expire timed-out coroutine-await RPC waiters (`AwaitServerCallback`) with `(false, "timeout")`!
                 if !vm_quarantined {
-                    for pending in expired_rpc_threads {
+                    let mut exp_ths_iter = expired_rpc_threads.into_iter();
+                    while let Some((req_id, pending)) = exp_ths_iter.next() {
                         if let Ok(thread) = vm.lua.registry_value::<Thread>(&pending.key) {
                             let remaining = hard_budget_us.saturating_sub(spent_us).max(1);
                             let resume_res = {
@@ -7991,9 +8314,24 @@ impl ScriptRuntime for LuaScriptRuntime {
                             vm.record_sample(elapsed, warned, tripped);
                             if tripped {
                                 let _ = vm.lua.remove_registry_value(pending.key);
-                                vm.regs.lock_recover().in_flight_threads = 0;
-                                to_quarantine.push(vm.name.clone());
-                                vm_quarantined = true;
+                                if let Some(history) = vm.record_watchdog_strike(
+                                    &format!("rpc_timeout_await:{req_id}"),
+                                    spent_us,
+                                    hard_budget_us,
+                                    tick_now,
+                                ) {
+                                    vm.regs.lock_recover().in_flight_threads = 0;
+                                    to_quarantine.push((vm.name.clone(), Some(history)));
+                                    vm_quarantined = true;
+                                } else {
+                                    let mut reg = vm.regs.lock_recover();
+                                    reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
+                                    for (rem_id, rem_th) in exp_ths_iter {
+                                        reg.in_flight_threads =
+                                            reg.in_flight_threads.saturating_sub(1);
+                                        reg.pending_rpc_threads.insert(rem_id, rem_th);
+                                    }
+                                }
                                 if first_err.is_none() {
                                     first_err = Some(ScriptError::WatchdogTimeout {
                                         resource: vm.name.clone(),
@@ -8055,22 +8393,24 @@ impl ScriptRuntime for LuaScriptRuntime {
 
                 if !vm_quarantined && !due.is_empty() {
                     due.sort_by_key(|t| (t.wake_at_ms, t.seq));
+                    // A resume that overruns the tick's budget without the hook stopping it
+                    // (a short loop body caught by an OS preemption or a slow host call) counts
+                    // as one strike per tick, like an `OnTick` overrun: a `Wait(0)` drawing loop
+                    // survives a one-off spike, and keeps overrunning resources still quarantined.
+                    let mut struck_this_tick = false;
                     for st in due {
-                        if spent_us >= hard_budget_us {
+                        if vm_quarantined {
                             let _ = vm.lua.remove_registry_value(st.key);
-                            vm.regs.lock_recover().in_flight_threads = 0;
-                            let err = ScriptError::WatchdogTimeout {
-                                resource: vm.name.clone(),
-                                elapsed_us: spent_us,
-                                budget_us: hard_budget_us,
-                            };
-                            tracing::warn!(resource = %vm.name, %err, "isolated Lua cumulative coroutine watchdog abort");
-                            to_quarantine.push(vm.name.clone());
-                            vm_quarantined = true;
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                            break;
+                            continue;
+                        }
+                        if spent_us >= hard_budget_us {
+                            // The tick's budget is used: the thread runs next tick, first in line
+                            // (it keeps its wake time). The overrun itself was counted where it
+                            // happened.
+                            let mut reg = vm.regs.lock_recover();
+                            reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
+                            reg.threads.push(st);
+                            continue;
                         }
 
                         let thread_res = vm.lua.registry_value::<Thread>(&st.key);
@@ -8089,7 +8429,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let elapsed = vm.watchdog.last_elapsed_us();
                         spent_us = spent_us.saturating_add(elapsed);
                         let warned = vm.watchdog.warned();
-                        let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
+                        let hook_tripped = vm.watchdog.tripped();
+                        let over = spent_us >= hard_budget_us;
+                        let tripped = hook_tripped || over;
                         vm.record_sample(elapsed, warned, tripped);
                         if warned {
                             tracing::warn!(
@@ -8100,7 +8442,19 @@ impl ScriptRuntime for LuaScriptRuntime {
                             );
                         }
 
-                        if tripped {
+                        // As for `OnTick` handlers: a thread the watchdog had to interrupt, or one
+                        // step of 15 ms, is a runaway. A step that finished but took the tick over
+                        // budget (a busy game frame, the OS taking the CPU away) is a strike, once
+                        // per tick.
+                        let mut stop = hook_tripped || spent_us >= WATCHDOG_HARD_RUNAWAY_US;
+                        if tripped && !stop && !struck_this_tick {
+                            struck_this_tick = true;
+                            vm.consecutive_watchdog_strikes =
+                                next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
+                            stop = watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
+                        }
+
+                        if stop {
                             let _ = vm.lua.remove_registry_value(st.key);
                             vm.regs.lock_recover().in_flight_threads = 0;
                             let err = ScriptError::WatchdogTimeout {
@@ -8109,12 +8463,21 @@ impl ScriptRuntime for LuaScriptRuntime {
                                 budget_us: hard_budget_us,
                             };
                             tracing::warn!(resource = %vm.name, %err, "isolated Lua coroutine watchdog abort");
-                            to_quarantine.push(vm.name.clone());
+                            to_quarantine.push((vm.name.clone(), None));
                             vm_quarantined = true;
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }
-                            break;
+                            continue;
+                        }
+                        if over {
+                            tracing::warn!(
+                                resource = %vm.name,
+                                elapsed_us = spent_us,
+                                budget_us = hard_budget_us,
+                                strike_score = vm.consecutive_watchdog_strikes,
+                                "Lua coroutine exceeded the tick budget (strike, not stopped)"
+                            );
                         }
 
                         match resume_res {
@@ -8161,6 +8524,14 @@ impl ScriptRuntime for LuaScriptRuntime {
                 }
             }
 
+            // Audit lua-03 & P2-2: one healthy-tick decay step per tick, applied AFTER OnTick,
+            // RPC timeout handlers, and due coroutines all finish under budget, so a resource
+            // without OnTick handlers cannot drain strikes before its coroutine runs.
+            if !vm_quarantined && spent_us < hard_budget_us {
+                vm.consecutive_watchdog_strikes =
+                    next_watchdog_strike_score(vm.consecutive_watchdog_strikes, false);
+            }
+
             // Bounded incremental GC step guarded by the CPU watchdog (`SEC-04`): triggers on
             // >=4 KiB allocation growth or every `GC_MAX_IDLE_TICKS` ticks (skipped if quarantined).
             if !vm_quarantined {
@@ -8174,7 +8545,14 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let _ = vm.lua.gc_step_kbytes(self.config.gc_step_kb);
                     drop(_guard);
                     if vm.watchdog.tripped() {
-                        to_quarantine.push(vm.name.clone());
+                        let elapsed = vm.watchdog.last_elapsed_us();
+                        let warned = vm.watchdog.warned();
+                        vm.record_sample(elapsed, warned, true);
+                        if let Some(history) =
+                            vm.record_watchdog_strike("gc_step", elapsed, gc_budget, tick_now)
+                        {
+                            to_quarantine.push((vm.name.clone(), Some(history)));
+                        }
                     }
                     vm.last_gc_mem = vm.lua.used_memory();
                     vm.ticks_since_gc = 0;
@@ -8183,8 +8561,8 @@ impl ScriptRuntime for LuaScriptRuntime {
         }
 
         self.scratch_vms.clear();
-        for q in to_quarantine {
-            self.quarantine_resource_with_host(&q, Some(host));
+        for (q, history) in to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), history.as_deref());
         }
         self.bridge.lock_recover().flush_to_host(host)?;
         if let Err(err) = self.dispatch_state_bag_changes(host)

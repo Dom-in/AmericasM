@@ -66,6 +66,9 @@ struct PendingReliable {
     first_sent: Instant,
     last_sent: Instant,
     retries: u32,
+    /// Queued by [`ReliableChannel::queue_deferred`] and not handed to the transport yet, so
+    /// there is nothing to retransmit.
+    deferred: bool,
 }
 
 struct LaneState {
@@ -84,6 +87,30 @@ struct LaneState {
     reorder_stall: Option<(u32, Instant)>,
     /// True whenever a reliable packet arrived on this lane since the last outgoing ACK for it.
     ack_dirty: bool,
+    /// Result of the last retransmit scan that found nothing more to send.
+    idle_scan: Option<IdleScan>,
+}
+
+/// Until when a lane's unacked messages need no retransmit scan. Acknowledgements only remove
+/// messages, so they never make it wrong, only early.
+#[derive(Clone, Copy)]
+struct IdleScan {
+    /// Interval the scan ran with. A shorter one needs a new scan.
+    interval: Duration,
+    /// Earliest deadline among the messages the scan saw.
+    due: Instant,
+    /// Send time of the first message queued after the scan.
+    queued_since: Option<Instant>,
+}
+
+impl IdleScan {
+    fn covers(&self, now: Instant, interval: Duration) -> bool {
+        interval >= self.interval
+            && now < self.due
+            && self
+                .queued_since
+                .is_none_or(|t| now.saturating_duration_since(t) < interval)
+    }
 }
 
 impl LaneState {
@@ -97,7 +124,12 @@ impl LaneState {
             reorder_bytes: 0,
             reorder_stall: None,
             ack_dirty: false,
+            idle_scan: None,
         }
+    }
+
+    fn needs_resend_scan(&self, now: Instant, interval: Duration) -> bool {
+        !self.in_flight.is_empty() && !self.idle_scan.is_some_and(|s| s.covers(now, interval))
     }
 
     fn ack_pair(&self) -> (u32, u32) {
@@ -238,8 +270,12 @@ impl ReliableChannel {
                 first_sent: now,
                 last_sent: now,
                 retries: 0,
+                deferred: false,
             },
         );
+        if let Some(scan) = &mut state.idle_scan {
+            scan.queued_since.get_or_insert(now);
+        }
         state.ack_dirty = false;
         let (ack, ack_bits) = state.ack_pair();
 
@@ -326,6 +362,56 @@ impl ReliableChannel {
         let msg: Arc<ReliableMsg> = msg.into();
         let lane = ReliableLane::for_message(&msg);
         self.queue_reliable_header_on_lane(lane, msg, now)
+    }
+
+    /// Gives `msg` its place in `lane` without sending it, for a sender that batches many
+    /// recipients. The caller sends it later with the header [`Self::release_deferred`] returns.
+    /// Messages queued and sent in between arrive first and wait in the receiver's reorder
+    /// buffer, so the lane order is the queue order.
+    ///
+    /// Returns the sequence, or `None` (and sets [`Self::is_overflowed`]) when the lane is full.
+    pub fn queue_deferred(
+        &mut self,
+        lane: ReliableLane,
+        msg: Arc<ReliableMsg>,
+        now: Instant,
+    ) -> Option<u32> {
+        let ack_dirty = self.lanes[lane.as_index()].ack_dirty;
+        let Ok(header) = self.try_queue_reliable_header_on_lane(lane, msg, now) else {
+            self.overflowed = true;
+            return None;
+        };
+        let state = &mut self.lanes[lane.as_index()];
+        // No datagram carries the acknowledgement yet.
+        state.ack_dirty = ack_dirty;
+        if let Some(entry) = state.in_flight.get_mut(&header.seq) {
+            entry.deferred = true;
+        }
+        Some(header.seq)
+    }
+
+    /// Header for the first send of a [`Self::queue_deferred`] message, with the newest
+    /// acknowledgement. The retransmit and round-trip clocks start at `now`.
+    pub fn release_deferred(
+        &mut self,
+        lane: ReliableLane,
+        seq: u32,
+        now: Instant,
+    ) -> Option<PacketHeader> {
+        let state = &mut self.lanes[lane.as_index()];
+        let entry = state.in_flight.get_mut(&seq).filter(|e| e.deferred)?;
+        entry.deferred = false;
+        entry.first_sent = now;
+        entry.last_sent = now;
+        state.ack_dirty = false;
+        let (ack, ack_bits) = state.ack_pair();
+        Some(PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::RELIABLE | lane.to_flag_bits(),
+            seq,
+            ack,
+            ack_bits,
+        })
     }
 
     /// Queues an outgoing reliable message on an explicit [`ReliableLane`] and returns the framed [`Packet`].
@@ -613,10 +699,18 @@ impl ReliableChannel {
         }
     }
 
+    /// True when a retransmit scan could find a due message. The answer comes from the last scan,
+    /// so polling it every step does not walk the unacked messages.
+    pub fn resends_may_be_due(&self, now: Instant, interval: Duration) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.needs_resend_scan(now, interval))
+    }
+
     /// Select due packets without changing retry deadlines or pending acknowledgements.
     /// Call commit_resend for each packet accepted by the transport.
     pub fn prepare_resends_into(
-        &self,
+        &mut self,
         now: Instant,
         interval: Duration,
         out: &mut Vec<Packet>,
@@ -630,18 +724,20 @@ impl ReliableChannel {
         let start = self.resend_rr_cursor % ReliableLane::COUNT;
         for offset in 0..ReliableLane::COUNT {
             let lane = ReliableLane::ALL[(start + offset) % ReliableLane::COUNT];
-            let state = &self.lanes[lane.as_index()];
-            if state.in_flight.is_empty() {
+            let state = &mut self.lanes[lane.as_index()];
+            if !state.needs_resend_scan(now, interval) {
                 continue;
             }
             let (ack, ack_bits) = state.ack_pair();
+            let found = out.len();
+            let mut next_due: Option<Instant> = None;
             for (&seq, entry) in &state.in_flight {
                 if out.len() >= limit {
                     break;
                 }
                 let shift = entry.retries.min(4);
                 let backoff = interval.saturating_mul(1u32 << shift);
-                if now.saturating_duration_since(entry.last_sent) >= backoff {
+                if !entry.deferred && now.saturating_duration_since(entry.last_sent) >= backoff {
                     out.push(Packet {
                         header: PacketHeader {
                             version: PROTOCOL_VERSION,
@@ -652,8 +748,16 @@ impl ReliableChannel {
                         },
                         payload: PacketPayload::Reliable(ReliableMsg::clone(&entry.msg)),
                     });
+                } else if let Some(due) = entry.last_sent.checked_add(backoff) {
+                    next_due = Some(next_due.map_or(due, |d| d.min(due)));
                 }
             }
+            // A found message stays due until the caller commits its resend: scan again then.
+            state.idle_scan = next_due.filter(|_| out.len() == found).map(|due| IdleScan {
+                interval,
+                due,
+                queued_since: None,
+            });
             if out.len() >= limit {
                 break;
             }
@@ -912,6 +1016,55 @@ mod tests {
             .sum()
     }
 
+    /// Remembering the last scan must not change which messages are retransmitted, or when.
+    #[test]
+    fn idle_scan_never_hides_a_due_message() {
+        let lane = ReliableLane::Events;
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut ch = ReliableChannel::new();
+        // Deadlines kept by hand: seq -> (last sent, retries).
+        let mut model: BTreeMap<u32, (Instant, u32)> = BTreeMap::new();
+        let mut scans_skipped = 0;
+        for step in 0..4_000u32 {
+            let now = t0 + ms(u64::from(step));
+            if step % 37 == 0 {
+                let hdr = ch.queue_reliable_header_on_lane(lane, ping(step), now);
+                model.insert(hdr.seq, (now, 0));
+            }
+            if step % 211 == 0
+                && let Some((&seq, _)) = model.iter().nth(1)
+            {
+                ch.process_ack_on_lane(lane, seq, 0, now);
+                model.retain(|&s, _| s > seq);
+            }
+            let interval = if step % 900 < 450 { ms(150) } else { ms(60) };
+            let expected: Vec<u32> = model
+                .iter()
+                .filter(|(_, (sent, retries))| {
+                    now.duration_since(*sent) >= interval * (1 << (*retries).min(4))
+                })
+                .map(|(&seq, _)| seq)
+                .take(MAX_RETRANSMITS_PER_TICK)
+                .collect();
+            if !ch.resends_may_be_due(now, interval) {
+                scans_skipped += 1;
+                assert!(expected.is_empty(), "step {step} hid {expected:?}");
+            }
+            let got: Vec<u32> = ch
+                .collect_resends(now, interval)
+                .iter()
+                .map(|p| p.header.seq)
+                .collect();
+            assert_eq!(got, expected, "step {step}");
+            for seq in got {
+                let entry = model.get_mut(&seq).unwrap();
+                *entry = (now, entry.1 + 1);
+            }
+        }
+        assert!(scans_skipped > 3_000, "only {scans_skipped} scans skipped");
+    }
+
     /// wire-04: a peer that never sends the missing sequence cannot park megabytes of
     /// out-of-order messages in the reorder buffer.
     #[test]
@@ -941,6 +1094,39 @@ mod tests {
         assert_eq!(ok.drain_ordered().len(), 40);
         assert_eq!(reorder_bytes_of(&ok), 0);
         assert_eq!(ok.lanes[0].reorder_bytes, 0);
+    }
+
+    /// A deferred message holds its place in the lane, is not retransmitted before its first
+    /// send, and leaves the pending acknowledgement alone until then.
+    #[test]
+    fn deferred_message_waits_for_its_release() {
+        let t0 = Instant::now();
+        let later = t0 + DEFAULT_RESEND_INTERVAL * 2;
+        let lane = ReliableLane::Events;
+        let mut ch = ReliableChannel::new();
+        ch.on_receive_reliable_on_lane(lane, 1, ping(1));
+        let _ = ch.drain_ordered();
+        let seq = ch.queue_deferred(lane, Arc::new(ping(1)), t0).unwrap();
+        assert!(ch.needs_ack());
+        let next = ch.queue_reliable_on_lane(lane, ping(2), t0);
+        assert_eq!(next.header.seq, seq + 1);
+
+        let due: Vec<u32> = ch
+            .collect_resends(later, DEFAULT_RESEND_INTERVAL)
+            .iter()
+            .map(|p| p.header.seq)
+            .collect();
+        assert_eq!(due, [seq + 1], "only the sent message is retransmitted");
+
+        let hdr = ch.release_deferred(lane, seq, later).unwrap();
+        assert_eq!((hdr.seq, hdr.ack), (seq, 1));
+        assert!(ch.release_deferred(lane, seq, later).is_none());
+        let retry_at = later + DEFAULT_RESEND_INTERVAL;
+        assert!(
+            ch.collect_resends(retry_at, DEFAULT_RESEND_INTERVAL)
+                .iter()
+                .any(|p| p.header.seq == seq)
+        );
     }
 
     /// wire-04: a gap that is never filled is reported after the timeout; progress resets it.

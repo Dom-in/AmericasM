@@ -48,6 +48,9 @@ local function resolvePlayerIdentity(rawPlayerId)
 end
 
 local function initCreatorDb()
+    if dbReady then
+        return true
+    end
     if type(DbExecute) ~= "function" or type(DbQuery) ~= "function" then
         dbReady = false
         return false
@@ -60,6 +63,7 @@ local function initCreatorDb()
     dbReady = ok == true
     return dbReady
 end
+initCreatorDb()
 
 local function loadLockedFromDb(ctaId)
     if not dbReady or type(ctaId) ~= "string" or ctaId == "" then
@@ -199,6 +203,9 @@ local function beginCreator(playerId)
             return false, "player is incapacitated"
         end
     end
+    if activeSessions[pid] == true then
+        return false, "character creator session is already open"
+    end
     if activeSessions[pid] == "closed" then
         TriggerClientEvent("cta:creator:rejected", pid, "Character Creator can only be entered once per session.")
         return false, "creator session already used"
@@ -324,7 +331,25 @@ local function onAuthoritativeCharacter(bagName)
     local first = string.match(appearance, '"first":"([^"]*)"') or ""
     local last = string.match(appearance, '"last":"([^"]*)"') or ""
     local model = string.match(appearance, '"model":"([^"]*)"') or ""
-    finalizeCreation(pid, ctaId, (first .. " " .. last), model)
+    local full = string.gsub(string.gsub(first .. " " .. last, "^%s+", ""), "%s+$", "")
+    finalizeCreation(pid, ctaId, full ~= "" and full or "Character", model)
+end
+
+local function cancelCreator(playerId)
+    local pid = parsePlayerId(playerId)
+    if pid == nil or activeSessions[pid] ~= true then
+        return false
+    end
+    activeSessions[pid] = "closed"
+    if CreatorConfig.isolateRoutingBucket and SetPlayerRoutingBucket then
+        local inCreator = type(GetPlayerRoutingBucket) ~= "function"
+            or GetPlayerRoutingBucket(pid) == CreatorConfig.creatorBucketBase + pid
+        if inCreator then
+            SetPlayerRoutingBucket(pid, 0)
+        end
+    end
+    SetStateBag("player:" .. tostring(pid), "creator:active", false, true)
+    return true
 end
 
 if type(AddStateBagChangeHandler) == "function" then
@@ -344,6 +369,43 @@ RegisterNetEvent("cta:creator:submit", function(firstName, lastName, pedModel)
     local src = source
     if src and src > 0 and lib.throttle("creator", src, 3, 0.5) then
         completeCreator(src, firstName, lastName, pedModel)
+    end
+end)
+
+RegisterNetEvent("cta:creator:cancel", function()
+    local src = source
+    if src and src > 0 and lib.throttle("creator", src, 3, 0.5) then
+        cancelCreator(src)
+    end
+end)
+
+AddEventHandler("playerJoining", function(playerId)
+    local pid, ctaId = resolvePlayerIdentity(playerId or source)
+    if pid == nil or ctaId == nil then
+        return
+    end
+    if not dbReady then
+        initCreatorDb()
+    end
+    if isLocked(pid) then
+        local rec = lockedCharacters[ctaId]
+        SetStateBag("player:" .. tostring(pid), "character:rp_locked", true, true)
+        TriggerClientEvent("cta:creator:locked", pid, {
+            name = (rec and rec.fullName) or "Character",
+            model = (rec and rec.model) or "",
+            restored = true,
+        })
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-character-creator" then
+        for pid, state in pairs(activeSessions) do
+            if state == true then
+                cancelCreator(pid)
+            end
+        end
+        activeSessions = {}
     end
 end)
 
@@ -372,9 +434,18 @@ exports("IsEnabled", function()
 end)
 
 exports("SetEnabled", function(enabled)
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if invoker ~= nil and invoker ~= GetCurrentResourceName() then
+        return CreatorConfig.enabled == true
+    end
     CreatorConfig.enabled = (enabled == true)
     GlobalState.creator_addon_enabled = CreatorConfig.enabled
     return CreatorConfig.enabled
+end)
+
+exports("IsSessionActive", function(src)
+    local pid = parsePlayerId(src)
+    return pid ~= nil and activeSessions[pid] == true
 end)
 
 exports("IsCharacterLocked", function(src)

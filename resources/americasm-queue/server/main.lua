@@ -281,14 +281,45 @@ AddEventHandler("playerDropped", function(playerId)
     admitAvailableSlots()
 end)
 
-OnTick(function(_dtMs)
-    local now = os.time()
-    if now - lastGracePruneAt >= 30 then
-        pruneExpiredGrace(now)
+local queueStopped = false
+
+local function clearQueueOnStop()
+    local drained = #queueEntries
+    for i = 1, #queueEntries do
+        local entry = queueEntries[i]
+        if type(entry.deferrals) == "table" and type(entry.deferrals.done) == "function" then
+            pcall(function()
+                entry.deferrals.done("Server queue restarting, please reconnect.")
+            end)
+        end
     end
-    if now - lastQueueProcessAt >= 2 then
-        lastQueueProcessAt = now
-        admitAvailableSlots()
+    queueEntries = {}
+    activeCtaByPid = {}
+    syncQueueGlobalState()
+    return drained
+end
+
+if type(CreateThread) == "function" and type(Wait) == "function" then
+    CreateThread(function()
+        while not queueStopped do
+            Wait(2000)
+            if queueStopped then
+                break
+            end
+            local now = os.time()
+            if now - lastGracePruneAt >= 30 then
+                pruneExpiredGrace(now)
+            end
+            lastQueueProcessAt = now
+            admitAvailableSlots()
+        end
+    end)
+end
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-queue" then
+        queueStopped = true
+        clearQueueOnStop()
     end
 end)
 
@@ -396,12 +427,19 @@ exports("ProcessQueue", function(availableSlots)
     return processQueue(availableSlots)
 end)
 
+exports("ClearQueueOnStop", function()
+    return clearQueueOnStop()
+end)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-queue" then
         GlobalState.queue_addon_enabled = QueueConfig.enabled
         syncQueueGlobalState()
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:queue:status", function(_src)
+            lib.callback.register("americasm:queue:status", function(src)
+                if src and src > 0 and type(lib.throttle) == "function" and not lib.throttle("queue:status", src, 6, 2) then
+                    return { length = #queueEntries, maxQueue = QueueConfig.maxQueue, maxServerSlots = QueueConfig.maxServerSlots }
+                end
                 return {
                     length = #queueEntries,
                     maxQueue = QueueConfig.maxQueue,

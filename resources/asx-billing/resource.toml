@@ -1,0 +1,37 @@
+[resource]
+api_version = 2
+name = "asx-billing"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX bills: players and on-duty workers send bills, the recipient pays or declines. Company bills pay into the company account in the same transaction that marks them paid."
+dependencies = ["americasm-mysql", "americasm-lib", "asx-core"]
+
+[capabilities]
+db = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "SendBill", params = ["src: integer", "target: integer", "amount: integer", "label: string", "company?: boolean"], returns = "table", description = "Bill a nearby player. With company set, the bill is from the sender's job and pays into its company account. Result { ok, value = bill id, error }. asx-* only." },
+    { name = "GetBills", params = ["citizenid: string"], returns = "table", description = "A character's unpaid and recent bills, newest first: { toPay = {...}, sent = {...} }." },
+]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

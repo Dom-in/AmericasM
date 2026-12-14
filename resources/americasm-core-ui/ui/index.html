@@ -11,17 +11,17 @@
   <section id="view-loading" class="overlay-center hidden" aria-label="Connecting">
     <div class="glass-card loading-card">
       <div class="brand-row">
-        <span class="brand-title">AMERICASM</span>
+        <span class="brand-title">AmericasM</span>
         <span id="loading-profile-badge" class="badge badge-high">HIGH · 64</span>
       </div>
       <h1 id="loading-server-name">Connecting to AmericasM...</h1>
-      <p id="loading-status" class="muted">Establishing LMP2 ChaCha20-Poly1305 session...</p>
+      <p id="loading-status" class="muted">Opening a secure connection...</p>
       <div class="progress-track">
         <div id="loading-progress-bar" class="progress-fill"></div>
       </div>
       <div class="loading-meta">
-        <span id="loading-blake3-label">BLAKE3 assets: 0 / 0</span>
-        <span id="loading-ping-label">RTT: -- ms</span>
+        <span id="loading-blake3-label">Assets 0 / 0</span>
+        <span id="loading-ping-label">Ping -- ms</span>
       </div>
     </div>
   </section>
@@ -32,7 +32,7 @@
       <header class="card-header">
         <div>
           <h2>Server Browser</h2>
-          <p class="muted">Zero invisible players · Ed25519 LMP2 AEAD</p>
+          <p class="muted">Find a server and jump in.</p>
         </div>
         <button id="browser-close-btn" class="btn btn-ghost" type="button">Close (Esc)</button>
       </header>
@@ -56,7 +56,7 @@
       </div>
 
       <div class="direct-connect-bar">
-        <input id="direct-connect-input" class="input" type="text" placeholder="Direct Connect: 127.0.0.1:30120">
+        <input id="direct-connect-input" class="input" type="text" placeholder="Server address, for example 127.0.0.1:30120">
         <button id="direct-connect-btn" class="btn btn-primary" type="button">Direct Connect</button>
       </div>
 
@@ -102,7 +102,7 @@
   <section id="view-creator" class="studio-layout hidden" aria-label="Character Creator">
     <aside class="glass-panel studio-sidebar">
       <header class="sidebar-header">
-        <span class="badge badge-warn">ONE-TIME RP LOCK</span>
+        <span class="badge badge-warn">Saved for good</span>
         <h2>Create Character</h2>
         <p class="muted">Choose your identity, hair, and starter outfit. Your character is permanently locked after saving.</p>
       </header>
@@ -206,7 +206,7 @@
     <div class="glass-card modal-card">
       <h3>Permanently lock your character?</h3>
       <p class="muted">
-        Your character name and base model are permanently locked to your Ed25519 identity after saving.
+        Your name and base model cannot be changed after you save.
         Clothing can only be changed at a Clothing Store and hair/beard at a Barber Shop.
       </p>
       <div class="modal-actions">
@@ -296,5 +296,6 @@
   </section>
 
   <script src="https://americasm-nui.local/americasm-core-ui/ui/app.js"></script>
+  <script src="https://americasm-nui.local/americasm-core-ui/ui/steppers.js"></script>
 </body>
 </html>

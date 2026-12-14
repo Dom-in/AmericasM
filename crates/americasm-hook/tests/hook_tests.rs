@@ -620,3 +620,227 @@ fn after_hook_trampoline_registers_unwind_info_for_call_original_frame() {
     assert_eq!(unsafe { *rf }, 0);
     drop(hook);
 }
+
+#[test]
+fn hook_registry_trips_noncritical_circuit_breaker_at_threshold_and_never_bypasses_critical() {
+    use americasm_hook::{DEFAULT_CIRCUIT_BREAKER_THRESHOLD, HookCriticality, HookRegistry};
+
+    let reg = HookRegistry::new();
+    assert!(reg.is_empty());
+
+    // 1. NonCritical cosmetic hook: trips circuit breaker after 3 caught panics.
+    let cosmetic = reg.register("test::cosmetic_pause", HookCriticality::NonCritical);
+    assert_eq!(cosmetic.circuit_breaker_threshold(), DEFAULT_CIRCUIT_BREAKER_THRESHOLD);
+    // Re-registering the same name returns the existing slot without duplicating.
+    let cosmetic_dup = reg.register("test::cosmetic_pause", HookCriticality::NonCritical);
+    assert_eq!(reg.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&cosmetic, &cosmetic_dup));
+
+    // Healthy call succeeds and increments hits.
+    assert_eq!(cosmetic.execute(0u32, || 42u32), 42);
+    assert_eq!(cosmetic.hits(), 1);
+    assert_eq!(cosmetic.panics(), 0);
+    assert!(!cosmetic.is_bypassed());
+
+    let mut body_runs = 0u32;
+    for i in 1..=DEFAULT_CIRCUIT_BREAKER_THRESHOLD {
+        let out = cosmetic.execute(99u32, || {
+            body_runs += 1;
+            panic!("synthetic cosmetic panic #{i}");
+        });
+        assert_eq!(out, 99);
+    }
+    assert_eq!(body_runs, 3);
+    assert_eq!(cosmetic.panics(), 3);
+    assert!(cosmetic.is_bypassed(), "NonCritical hook must trip after 3 panics");
+    assert_eq!(reg.tripped_count(), 1);
+
+    // Subsequent calls MUST auto-bypass without invoking the body or incrementing hits/panics.
+    let hits_at_trip = cosmetic.hits();
+    for _ in 0..5 {
+        let out = cosmetic.execute(77u32, || {
+            body_runs += 1;
+            1234u32
+        });
+        assert_eq!(out, 77);
+    }
+    assert_eq!(body_runs, 3, "bypassed hook body must not execute");
+    assert_eq!(cosmetic.hits(), hits_at_trip);
+    assert_eq!(cosmetic.panics(), 3);
+
+    // Explicit reset re-arms the hook cleanly.
+    cosmetic.reset_circuit_breaker();
+    assert!(!cosmetic.is_bypassed());
+    assert_eq!(cosmetic.execute(0u32, || 555u32), 555);
+    assert_eq!(reg.tripped_count(), 0);
+
+    // 2. Critical hook: panics are caught & counted, NEVER auto-bypassed.
+    let critical = reg.register("test::critical_tick", HookCriticality::Critical);
+    let mut crit_runs = 0u32;
+    for i in 1..=6 {
+        let out = critical.execute(11u32, || {
+            crit_runs += 1;
+            panic!("synthetic critical panic #{i}");
+        });
+        assert_eq!(out, 11);
+        assert!(
+            !critical.is_bypassed(),
+            "Critical hook must NEVER auto-bypass (after panic #{i})"
+        );
+    }
+    assert_eq!(crit_runs, 6);
+    assert_eq!(critical.panics(), 6);
+    assert_eq!(critical.hits(), 6);
+    // Still runs normally on the 7th call.
+    assert_eq!(critical.execute(0u32, || 888u32), 888);
+    assert_eq!(critical.hits(), 7);
+}
+
+#[test]
+fn hook_registry_tracks_deterministic_max_and_p99_latency_us() {
+    use americasm_hook::{HookCriticality, HookRegistry};
+
+    let reg = HookRegistry::new();
+    let slot = reg.register("test::latency_probe", HookCriticality::NonCritical);
+
+    // Feed 100 deterministic samples: 1, 2, ..., 99, 5000 µs.
+    for us in 1..=99u64 {
+        slot.record_latency_us(us);
+    }
+    slot.record_latency_us(5_000);
+
+    let snap = slot.snapshot();
+    assert_eq!(snap.name, "test::latency_probe");
+    assert_eq!(snap.max_latency_us, 5_000);
+    // Nearest-rank p99 of 100 sorted values [1..=99, 5000] is index 98 => 99 µs.
+    assert_eq!(snap.p99_latency_us, 99);
+
+    let all = reg.snapshots();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0], snap);
+}
+
+#[test]
+fn live_skippable_safe_and_before_after_guarded_circuit_break_cleanly() {
+    use americasm_hook::{HookCriticality, global_registry};
+
+    static CALLEE_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static SKIP_MODE: AtomicUsize = AtomicUsize::new(0); // 0=pass, 1=skip, 2=panic
+
+    extern "C" fn target_add(a: u64, b: u64) -> u64 {
+        CALLEE_RUNS.fetch_add(1, Ordering::Relaxed);
+        a.wrapping_add(b)
+    }
+
+    fn skippable_guarded_cb(regs: &mut HookRegs, _user: usize) {
+        match SKIP_MODE.load(Ordering::Relaxed) {
+            1 => {
+                regs.rax = 0xCAFE;
+                regs.skip_call = 1;
+            }
+            2 => panic!("synthetic skippable panic"),
+            _ => {}
+        }
+    }
+
+    let callee_addr = target_add as *const () as usize;
+    let mut wrapper_code = vec![0x48, 0x83, 0xEC, 0x28]; // sub rsp, 0x28
+    wrapper_code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call rel32
+    wrapper_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 0x28; ret
+    let wrapper_mem = TrampolineMem::allocate_and_seal(callee_addr, &wrapper_code).unwrap();
+    let call_site = wrapper_mem.addr() + 4;
+    let disp = rel32(call_site + 5, callee_addr).unwrap();
+    let mut e8 = [0u8; 5];
+    e8[0] = 0xE8;
+    e8[1..5].copy_from_slice(&disp.to_le_bytes());
+    unsafe { americasm_hook::patch_code(call_site, &e8).unwrap() };
+
+    let call_fn: extern "C" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(wrapper_mem.addr()) };
+
+    // 1. `install_before_skippable_safe` works cleanly for skip and pass-through.
+    {
+        CALLEE_RUNS.store(0, Ordering::Relaxed);
+        SKIP_MODE.store(1, Ordering::Relaxed);
+        let _hook = unsafe {
+            CallSiteHook::install_before_skippable_safe(
+                call_site,
+                "test::live_skippable_safe",
+                skippable_guarded_cb,
+                0,
+            )
+            .expect("install_before_skippable_safe")
+        };
+        assert_eq!(call_fn(3, 4), 0xCAFE);
+        assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 0);
+        SKIP_MODE.store(0, Ordering::Relaxed);
+        assert_eq!(call_fn(3, 4), 7);
+        assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 1);
+    }
+
+    // 2. `install_before_skippable_guarded` (`NonCritical`) trips after 3 panics and auto-bypasses
+    //    so subsequent calls run the original callee cleanly even if `SKIP_MODE` is set to 1!
+    {
+        CALLEE_RUNS.store(0, Ordering::Relaxed);
+        SKIP_MODE.store(2, Ordering::Relaxed);
+        let _hook = unsafe {
+            CallSiteHook::install_before_skippable_guarded(
+                call_site,
+                "test::live_skippable_noncritical_trip",
+                HookCriticality::NonCritical,
+                skippable_guarded_cb,
+                0,
+            )
+            .expect("install_before_skippable_guarded")
+        };
+        for _ in 0..3 {
+            assert_eq!(call_fn(10, 20), 30);
+        }
+        let slot = global_registry()
+            .get("test::live_skippable_noncritical_trip")
+            .expect("registered slot");
+        assert!(slot.is_bypassed());
+        assert_eq!(slot.panics(), 3);
+        let hits_at_trip = slot.hits();
+
+        // Even with SKIP_MODE=1, bypassed callback is never invoked and callee runs normally.
+        SKIP_MODE.store(1, Ordering::Relaxed);
+        assert_eq!(call_fn(100, 23), 123);
+        assert_eq!(slot.hits(), hits_at_trip);
+        assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 4);
+    }
+
+    // 3. `install_before_after_guarded`: independent slots for before & after.
+    static BEFORE_RUNS: AtomicUsize = AtomicUsize::new(0);
+    fn before_ok(_regs: &mut HookRegs, _user: usize) {
+        BEFORE_RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+    fn after_panics(_regs: &mut HookRegs, _user: usize) {
+        panic!("synthetic after panic");
+    }
+    {
+        BEFORE_RUNS.store(0, Ordering::Relaxed);
+        let _hook = unsafe {
+            CallSiteHook::install_before_after_guarded(
+                call_site,
+                "test::pair_before_ok",
+                before_ok,
+                "test::pair_after_trips",
+                after_panics,
+                HookCriticality::NonCritical,
+                0,
+            )
+            .expect("install_before_after_guarded")
+        };
+        for _ in 0..5 {
+            assert_eq!(call_fn(5, 6), 11);
+        }
+        let bslot = global_registry().get("test::pair_before_ok").unwrap();
+        let aslot = global_registry().get("test::pair_after_trips").unwrap();
+        assert_eq!(BEFORE_RUNS.load(Ordering::Relaxed), 5);
+        assert!(!bslot.is_bypassed());
+        assert!(aslot.is_bypassed());
+        assert_eq!(aslot.panics(), 3);
+        assert_eq!(aslot.hits(), 3);
+    }
+}

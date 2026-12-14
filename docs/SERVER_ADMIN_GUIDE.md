@@ -2,36 +2,59 @@
 
 You can host AmericasM on Windows, Linux or macOS. The server runs without a local copy of the game. A startup preset selects the resources to load. A capacity profile sets the initial number of player slots.
 
-## Choose a starter
+## Quick start (3 steps)
 
-Put the bundled `resources` directory next to the executable in a new server folder. On Windows, open PowerShell in that folder and run the following commands.
+Get a working server running in under 2 minutes:
+
+### 1. Put the server files in a new folder
+
+Place `americasm-server.exe` (or `americasm-server` on Linux/macOS) and the bundled `resources/` folder into an empty server directory.
+
+If you want to start from a specific starter template before first launch, run `americasm-cli init`:
 
 ```powershell
-.\americasm-server.exe --init --non-interactive --preset rp-starter
-.\americasm-server.exe --config server.toml
+# Freeroam starter
+.\americasm-cli.exe init --template freeroam .
+
+# Full ASX roleplay starter (copies templates/asx-rp-starter/)
+.\americasm-cli.exe init --template roleplay .
 ```
 
-On Linux or macOS, build the server from the repository root with Rust 1.88 or later. Run the server from the same directory so it can find `resources/`.
+### 2. Start the server
+
+Open PowerShell (or a terminal) in your server folder and run the server:
+
+```powershell
+.\americasm-server.exe
+```
+
+On first launch with no `server.toml`, the server automatically writes a commented default `server.toml` (`AmericasM 3.0 Official Server`, safe defaults, and bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running.
+
+On Linux or macOS, build from the repository root with Rust 1.88 or later and run from the same directory so it finds `resources/`:
 
 ```sh
 cargo build --locked --release -p americasm-server
-./target/release/americasm-server --init --non-interactive --preset rp-starter
-./target/release/americasm-server --config server.toml
+./target/release/americasm-server
 ```
 
-Run `--init` once. The preset creates a new configuration and refuses to replace an existing one. Keep `admin_token.txt` private. On later starts, run only the command with `--config`.
+### 3. Check your setup and connect
 
-Starting without initialization uses the legacy template. To change presets on an existing server, use the panel. Editing the preset name alone leaves the list of scripts unchanged.
+Run `americasm-cli doctor` to verify your UDP port is free, `resources/` is present, every listed resource validates, any configured database is reachable, and your Windows Firewall rule is ready:
 
-- **`rp-starter`** starts the bundled resources except the Freeroam menu. Create a character, select Parcel Delivery at the Job Center and type `/duty`. Check your bank after finishing a checkpoint. At the market try `/buy item_water 2` and `/inv`. At the garage try `/garage buy sultan`, `/garage list`, `/garage spawn PLATE` and `/garage store PLATE`, replacing PLATE with the assigned plate. Reconnect with the same identity and check your balance, inventory, job and stored car. Duty resets on reconnect.
-- **`freeroam`** includes the F2 menu, chat, voice and vehicles. Try `/veh sultan` and `/dv`. These are temporary vehicles. The roleplay jobs, garage, shops, inventory, economy, character creator and death/respawn add-ons stay off.
-- **`blank-sandbox`** starts no resources, even if the directory is populated. The core server still manages identities and account records. There are no scripted payouts or resource menus.
+```powershell
+.\americasm-cli.exe doctor .
+```
 
-### Change modes between sessions
+Then connect to `127.0.0.1:30120` locally (or your server IP and port for remote players). If anything is misconfigured on startup (busy port, bad TOML line, unknown key, missing resource, or unreachable database), the server exits with a plain-English error and the exact fix.
 
-In World & Presets choose **Save for next start** twice. The built-in `/setup` page also has a separate startup selector. Saving updates the bundled resource list, mode and economy settings in `server.toml`. Only the wizard's default discovery tags follow the mode. Back up the database, restart the server, then check running resources with two clients. Saved character, wallet and garage data are shared if you reuse the same database.
+### Starter presets & changing modes
 
-**Apply live controls** changes world settings and a subset of add-ons for connected players. It does not save a startup mode. For a custom list, a disabled resource, a replicated `world_preset` override or `server.cfg`, manage the selection in the file. Keep an explicit empty `enabled_resources = []` for a blank TOML server. Omitting the key loads the bundled defaults.
+- **`freeroam`** (`americasm-cli init --template freeroam` or `americasm-server --init --non-interactive --preset freeroam`) includes the F2 menu, chat, voice, map markers, and temporary vehicles (`/veh sultan`, `/dv`).
+- **`roleplay`** (`americasm-cli init --template roleplay`) copies the ready-made ASX roleplay starter (`templates/asx-rp-starter/`) with characters, inventory, shops, banking, garages, housing, and jobs.
+- **`rp-starter`** (`americasm-server --init --non-interactive --preset rp-starter`) starts the built-in AmericasM roleplay scripts (character creator, Job Center, shops, inventory, garage, economy).
+- **`blank-sandbox`** (`americasm-server --init --non-interactive --preset blank-sandbox`) starts no resources (`enabled_resources = []`) while keeping core networking and identities active.
+
+To change built-in modes later from the panel, open World & Presets and choose **Save for next start** twice (or edit `server.toml` directly and restart). **Apply live controls** updates world settings for connected players without rewriting `server.toml`.
 
 ## 1. Capacity profiles
 
@@ -133,6 +156,8 @@ americasm-cli sign-resource resources\my-script --key resource-signing.key
 
 `GetPlayerIdentifiers(source)` lists a player's `cta:<hex>` identity first, then any verified `discord:`/`steam:`/`github:`/`sso:` tokens. Set `script_player_ips = true` in `server.toml` to add `ip:<address>` as well. It is off by default, so scripts never see player addresses unless you turn it on. `GetPlayerIdentifierByType(source, "discord")`, `GetNumPlayerIdentifiers(source)` and `GetPlayerIdentifier(source, index)` (from 0) read the same list.
 
+Set `[scripting] watchdog_hard_us` in `server.toml` (default `2000`, valid range `2000..=20000` microseconds) to adjust the per-call Lua CPU watchdog hard abort budget; a resource is quarantined only after 3 trips within 60 s.
+
 ## 7. Discord and other webhooks
 
 To use `PerformHttpRequest`, allow the resource in `allow_http_resources` and the destination in `webhook_allowed_hosts`. In `server.cfg`, the matching settings are `sv_allow_http_resources "my-logs"` and `sv_webhook_allowed_hosts "discord.com"`. The server refuses requests to private, loopback and cloud metadata addresses. For HTTPS webhooks, check that `curl` is installed on the host.
@@ -214,3 +239,58 @@ allow_csharp_resources = ["bank"]
 ```
 
 The host needs the .NET 8 runtime, and `americasm-server` needs the `dotnet` folder from the release package next to it. A resource that has C# but is not on the list does not start. The panel upload refuses `.dll` files, so copy C# resources to the server yourself. For writing them, see [CSHARP.md](CSHARP.md).
+
+## 12. Map markers
+
+Enable `americasm-map-markers` to place custom icons on the pause map and minimap without writing a script. Edit `resources/americasm-map-markers/shared/config.lua` and restart the resource to apply changes.
+
+```lua
+MapMarkersConfig = {
+    markers = {
+        {
+            id = "harbor_garage",
+            label = "Harbor Garage",
+            coords = { x = -5284.2, y = 3466.2, z = 65.9 },
+            sprite = 50,
+            colour = 3,
+            scale = 0.9,
+            short_range = true,
+            marker = {
+                type = 1,
+                size = { x = 1.5, y = 1.5, z = 1.0 },
+                colour = { r = 93, g = 182, b = 229, a = 180 },
+                draw_distance = 25.0,
+            },
+        },
+        {
+            id = "alpha_gas_station",
+            label = "Alpha Gas Station",
+            coords = { x = -5285.5, y = 3507.0, z = 65.7 },
+            sprite = 361,
+            colour = 5,
+            scale = 0.9,
+            short_range = true,
+        },
+        {
+            id = "harbor_corner_market",
+            label = "Harbor Corner Market",
+            coords = { x = -5329.7, y = 3437.0, z = 67.0 },
+            sprite = 52,
+            colour = 2,
+            scale = 0.9,
+            short_range = true,
+            radius = 20.0,
+        },
+    },
+}
+```
+
+Each entry takes `id`, `label` (up to 64 characters), `coords` (`{ x, y, z }`), `sprite` (`0..1000`), `colour` (`0..85`), optional `scale` (default `0.9`), `short_range` (default `true`), `radius` (area blip in metres), `marker` (3D ground marker drawn only inside `draw_distance`), and `job` (shown only to players with that job when ASX is running).
+
+Staff with ACE permission `command.marker` can also manage persistent runtime markers (saved in the `americasm_map_markers` table) directly in-game:
+
+- `/marker add <label> [sprite] [colour]` — places a persistent marker at your current position.
+- `/marker remove <id>` — removes a marker by ID.
+- `/marker list` — lists all active config and runtime markers.
+
+Server scripts can manage markers dynamically via `exports["americasm-map-markers"]:addMarker(def)`, `updateMarker(id, partial)`, `removeMarker(id)`, and `getMarkers()`.

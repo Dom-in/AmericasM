@@ -1,0 +1,37 @@
+[resource]
+api_version = 2
+name = "asx-housing"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX homes: buy and sell apartments, private storage and shared keys. Payment and ownership change in one transaction."
+dependencies = ["americasm-mysql", "americasm-lib", "asx-core", "asx-inventory"]
+
+[capabilities]
+db = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetHomes", params = ["citizenid: string"], returns = "table", description = "Homes a character owns or holds a key for." },
+    { name = "HasAccess", params = ["citizenid: string", "home: string"], returns = "boolean", description = "True for the owner and key holders." },
+]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

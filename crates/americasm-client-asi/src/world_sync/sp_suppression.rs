@@ -43,8 +43,40 @@ use super::vehicle_seats::{SeatChangeFence, VEH_SEAT_COUNT, occupied_for_yield, 
 // 1. Remote-Ped AI, Event-Group, Config-Flag & Hit-Reaction Suppression
 // ---------------------------------------------------------------------------
 
-/// Explicit neutral relationship group assigned on remote ped spawn (`REL_NO_RELATIONSHIP`).
+/// Explicit neutral relationship group (`REL_NO_RELATIONSHIP`).
 pub(crate) const REL_GROUP_NO_RELATIONSHIP_HASH: u32 = 0x252f_f97d;
+/// Civilian male relationship group (`REL_GROUP_CIVMALE`) used for PvP-enabled remote player peds
+/// so players can target and damage each other cleanly without SP friendly-fire weapon lowering.
+pub const REL_GROUP_CIVMALE_HASH: u32 = 0x02b8_fa80;
+
+/// Authoritative PvP & ragdoll target state for a remote player ped.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RemotePedPvpPlan {
+    pub relationship_group: u32,
+    pub can_be_damaged: bool,
+    pub invincible: bool,
+    /// `false` while alive to eliminate shooter-only ragdoll desync; `true` only when downed.
+    pub can_ragdoll: bool,
+}
+
+/// Computes the exact PvP state plan for a remote player ped:
+/// - Moves PvP-enabled remote peds into [`REL_GROUP_CIVMALE_HASH`] (`0x02B8FA80`) with
+///   `can_be_damaged = true` and `invincible = false`.
+/// - Disables client-side ragdoll (`can_ragdoll = false`) while alive so bullets/bumps never cause
+///   shooter-only ragdoll desync, re-enabling ragdoll only when server-authoritative `downed = true`.
+#[inline]
+pub const fn plan_remote_ped_pvp(pvp_enabled: bool, downed: bool) -> RemotePedPvpPlan {
+    RemotePedPvpPlan {
+        relationship_group: if pvp_enabled {
+            REL_GROUP_CIVMALE_HASH
+        } else {
+            REL_GROUP_NO_RELATIONSHIP_HASH
+        },
+        can_be_damaged: pvp_enabled && !downed,
+        invincible: !pvp_enabled || downed,
+        can_ragdoll: downed,
+    }
+}
 /// Base offset of the `CPedConfigFlags` bitfield inside `comp40` (`ped_comp_config_flags`).
 pub(crate) const PED_CONFIG_FLAGS_BASE_OFF: usize = 0x10;
 /// Upper bound on `CPedConfigFlags` bit indices touched through `set_ped_config_flag_bit`.
@@ -666,6 +698,215 @@ pub(crate) enum CarProtection {
     Unchecked,
     Refused,
     Applied,
+}
+
+/// Maximum distance from the local player for near-tier active vehicle physics drive (metres).
+pub const NEAR_TIER_PHYSICS_RADIUS_M: f32 = 60.0;
+/// Position error threshold above which a remote car warps directly instead of velocity-driving.
+pub const CAR_DRIVE_WARP_DIST_M: f32 = 20.0;
+/// Target speed threshold below which a remote car is considered parked/standing (m/s).
+pub const CAR_PARKED_SPEED_MPS: f32 = 0.3;
+/// Tight resting position tolerance when parked & closely aligned (metres).
+pub const CAR_PARKED_CLOSE_ERR_M: f32 = 0.5;
+/// Tight resting heading tolerance when parked & closely aligned (radians).
+pub const CAR_PARKED_CLOSE_YAW_RAD: f32 = 0.12;
+/// Wider parked resting position tolerance (metres) preventing standing burnouts/wiggles.
+pub const CAR_PARKED_REST_ERR_M: f32 = 1.5;
+/// Heading tolerance for standing classification (radians).
+pub const CAR_PARKED_REST_YAW_RAD: f32 = 0.3;
+/// Duration a standing car may stay blocked without closing error by >= 0.1 m before resting.
+pub const CAR_PARKED_BLOCKED_HOLD: Duration = Duration::from_millis(1500);
+/// Maximum horizontal creep speed when closing a parked gap (m/s) so cars never shove players.
+pub const CAR_PARKED_CREEP_MAX_MPS: f32 = 2.0;
+/// Proportional position-error closure gain (1/s -> closes gap over ~0.5 s).
+pub const CAR_DRIVE_GAP_GAIN: f32 = 2.0;
+/// Maximum vertical correction velocity (m/s).
+pub const CAR_DRIVE_Z_CLAMP_MPS: f32 = 2.0;
+/// Proportional yaw-error closure gain (1/s).
+pub const CAR_DRIVE_YAW_GAIN: f32 = 4.0;
+/// Maximum angular yaw drive rate (rad/s).
+pub const CAR_DRIVE_YAW_MAX_RAD_S: f32 = 4.0;
+/// Maximum heading error (radians) driven purely by angular velocity before blending heading.
+pub const CAR_DRIVE_ANG_VEL_MAX_ERR_RAD: f32 = 0.6;
+
+/// Wraps an angle difference (radians) into `[-PI, PI]`.
+#[inline]
+pub fn wrap_angle_pi(mut a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+/// Inputs for one tick of [`NearVehicleDriveState::compute`].
+#[derive(Clone, Copy, Debug)]
+pub struct NearVehicleDriveInput {
+    pub cur_pos: [f32; 3],
+    pub target_pos: [f32; 3],
+    pub cur_heading: f32,
+    pub target_heading: f32,
+    pub target_vel: [f32; 3],
+    pub dist_to_local_m: f32,
+    pub now: Instant,
+}
+
+/// Pure output of [`NearVehicleDriveState::compute`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NearVehicleDriveCmd {
+    /// Car is outside the near-tier `60 m` physics bubble: keep pose-only sync.
+    OutOfNearTier,
+    /// Car is parked within rest tolerance or blocked for `>= 1.5 s`: release drive force cleanly
+    /// so parked cars never spin tires, wiggle, or shove players.
+    Rest { blocked: bool },
+    /// Error exceeds `20 m`: warp directly to target pose.
+    Warp { pos: [f32; 3], heading: f32 },
+    /// Active near-tier physics drive: velocity + proportional gap closure + angular-velocity yaw
+    /// steering (preserving forward speed).
+    Drive {
+        /// True once on initial drive start so the engine turns on and handbrake releases.
+        ensure_engine_on_handbrake_off: bool,
+        lin_vel: [f32; 3],
+        /// Smooth angular-velocity Z (rad/s) when `|heading_err| < 0.6 rad`.
+        ang_vel_z: Option<f32>,
+        /// Fallback partial heading step when `|heading_err| >= 0.6 rad`.
+        fallback_heading: Option<f32>,
+    },
+}
+
+/// Per-vehicle near-tier (`<= 60 m`) physics drive state with parked/blocked rest hysteresis.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NearVehicleDriveState {
+    started: bool,
+    last_target_heading: Option<(f32, Instant)>,
+    stuck_since: Option<(f32, Instant)>,
+    rest_ticks: u64,
+    blocked_ticks: u64,
+}
+
+impl NearVehicleDriveState {
+    #[inline]
+    pub const fn rest_ticks(&self) -> u64 {
+        self.rest_ticks
+    }
+
+    #[inline]
+    pub const fn blocked_ticks(&self) -> u64 {
+        self.blocked_ticks
+    }
+
+    #[inline]
+    pub const fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Computes the physics-drive command for one frame on a remote vehicle.
+    pub fn compute(&mut self, input: NearVehicleDriveInput) -> NearVehicleDriveCmd {
+        if !input.dist_to_local_m.is_finite() || input.dist_to_local_m > NEAR_TIER_PHYSICS_RADIUS_M
+        {
+            self.stuck_since = None;
+            return NearVehicleDriveCmd::OutOfNearTier;
+        }
+        let dx = input.target_pos[0] - input.cur_pos[0];
+        let dy = input.target_pos[1] - input.cur_pos[1];
+        let dz = input.target_pos[2] - input.cur_pos[2];
+        let err = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !err.is_finite() {
+            return NearVehicleDriveCmd::Rest { blocked: false };
+        }
+        if err > CAR_DRIVE_WARP_DIST_M {
+            self.stuck_since = None;
+            self.last_target_heading = Some((input.target_heading, input.now));
+            return NearVehicleDriveCmd::Warp {
+                pos: input.target_pos,
+                heading: input.target_heading,
+            };
+        }
+
+        let their_speed = (input.target_vel[0] * input.target_vel[0]
+            + input.target_vel[1] * input.target_vel[1]
+            + input.target_vel[2] * input.target_vel[2])
+            .sqrt();
+        let herr = wrap_angle_pi(input.target_heading - input.cur_heading);
+        let standing =
+            their_speed < CAR_PARKED_SPEED_MPS && herr.abs() < CAR_PARKED_REST_YAW_RAD;
+
+        let blocked = if standing {
+            match self.stuck_since {
+                Some((best_err, since)) => {
+                    if err < best_err - 0.1 {
+                        self.stuck_since = Some((err, input.now));
+                        false
+                    } else {
+                        input.now.saturating_duration_since(since) >= CAR_PARKED_BLOCKED_HOLD
+                    }
+                }
+                None => {
+                    self.stuck_since = Some((err, input.now));
+                    false
+                }
+            }
+        } else {
+            self.stuck_since = None;
+            false
+        };
+
+        if (their_speed < CAR_PARKED_SPEED_MPS
+            && err < CAR_PARKED_CLOSE_ERR_M
+            && herr.abs() < CAR_PARKED_CLOSE_YAW_RAD)
+            || (standing && (err < CAR_PARKED_REST_ERR_M || blocked))
+        {
+            self.rest_ticks = self.rest_ticks.saturating_add(1);
+            if blocked {
+                self.blocked_ticks = self.blocked_ticks.saturating_add(1);
+            }
+            self.last_target_heading = Some((input.target_heading, input.now));
+            return NearVehicleDriveCmd::Rest { blocked };
+        }
+
+        let ensure_engine_on_handbrake_off = !self.started;
+        self.started = true;
+
+        let mut vx = input.target_vel[0] + dx * CAR_DRIVE_GAP_GAIN;
+        let mut vy = input.target_vel[1] + dy * CAR_DRIVE_GAP_GAIN;
+        let vz = input.target_vel[2] + dz.clamp(-CAR_DRIVE_Z_CLAMP_MPS, CAR_DRIVE_Z_CLAMP_MPS);
+
+        // When target stands still, creep gently (<= 2 m/s) so parked cars never shove players.
+        let horiz_speed = (vx * vx + vy * vy).sqrt();
+        if their_speed < CAR_PARKED_SPEED_MPS && horiz_speed > CAR_PARKED_CREEP_MAX_MPS {
+            let scale = CAR_PARKED_CREEP_MAX_MPS / horiz_speed;
+            vx *= scale;
+            vy *= scale;
+        }
+
+        let turn_rate = self
+            .last_target_heading
+            .map_or(0.0, |(prev_h, prev_t)| {
+                let dt = input.now.saturating_duration_since(prev_t).as_secs_f32().max(0.01);
+                wrap_angle_pi(input.target_heading - prev_h) / dt
+            });
+        self.last_target_heading = Some((input.target_heading, input.now));
+        let yaw_rate =
+            (turn_rate + herr * CAR_DRIVE_YAW_GAIN).clamp(-CAR_DRIVE_YAW_MAX_RAD_S, CAR_DRIVE_YAW_MAX_RAD_S);
+
+        let (ang_vel_z, fallback_heading) = if herr.abs() < CAR_DRIVE_ANG_VEL_MAX_ERR_RAD {
+            (Some(yaw_rate), None)
+        } else {
+            (None, Some(input.cur_heading + herr * 0.5))
+        };
+
+        NearVehicleDriveCmd::Drive {
+            ensure_engine_on_handbrake_off,
+            lin_vel: [vx, vy, vz],
+            ang_vel_z,
+            fallback_heading,
+        }
+    }
 }
 
 /// What happened when a remote car was handed its network motion.
@@ -1866,5 +2107,151 @@ mod tests {
                 "expected wake blocked when `{field}` fails"
             );
         }
+    }
+
+    #[test]
+    fn near_vehicle_physics_drive_enforces_parked_and_blocked_hysteresis_and_yaw_steering() {
+        let t0 = Instant::now();
+        let mut drv = NearVehicleDriveState::default();
+
+        // 1. Beyond 60 m near-tier radius -> OutOfNearTier.
+        assert_eq!(
+            drv.compute(NearVehicleDriveInput {
+                cur_pos: [0.0, 0.0, 0.0],
+                target_pos: [1.0, 0.0, 0.0],
+                cur_heading: 0.0,
+                target_heading: 0.0,
+                target_vel: [10.0, 0.0, 0.0],
+                dist_to_local_m: 65.0,
+                now: t0,
+            }),
+            NearVehicleDriveCmd::OutOfNearTier
+        );
+
+        // 2. Active moving drive inside 60 m: first frame requests engine-on + handbrake-off,
+        //    drives velocity + gap closure, and steers purely by angular velocity (`herr < 0.6`).
+        let cmd1 = drv.compute(NearVehicleDriveInput {
+            cur_pos: [0.0, 0.0, 0.0],
+            target_pos: [1.0, 0.0, 0.0],
+            cur_heading: 0.0,
+            target_heading: 0.2,
+            target_vel: [12.0, 0.0, 0.0],
+            dist_to_local_m: 25.0,
+            now: t0,
+        });
+        match cmd1 {
+            NearVehicleDriveCmd::Drive {
+                ensure_engine_on_handbrake_off,
+                lin_vel,
+                ang_vel_z,
+                fallback_heading,
+            } => {
+                assert!(ensure_engine_on_handbrake_off);
+                assert!((lin_vel[0] - 14.0).abs() < 1e-4);
+                assert!(ang_vel_z.is_some_and(|w| w > 0.5 && w <= CAR_DRIVE_YAW_MAX_RAD_S));
+                assert!(fallback_heading.is_none());
+            }
+            other => panic!("expected Drive, got {other:?}"),
+        }
+
+        // Second drive frame does not re-trigger one-shot engine-on/handbrake-off.
+        let cmd2 = drv.compute(NearVehicleDriveInput {
+            cur_pos: [0.5, 0.0, 0.0],
+            target_pos: [1.5, 0.0, 0.0],
+            cur_heading: 0.1,
+            target_heading: 0.2,
+            target_vel: [12.0, 0.0, 0.0],
+            dist_to_local_m: 25.0,
+            now: t0 + Duration::from_millis(50),
+        });
+        assert!(matches!(
+            cmd2,
+            NearVehicleDriveCmd::Drive {
+                ensure_engine_on_handbrake_off: false,
+                ..
+            }
+        ));
+
+        // 3. Parked car within 1.5 m rests cleanly (never spins tires / wiggles).
+        assert_eq!(
+            drv.compute(NearVehicleDriveInput {
+                cur_pos: [0.0, 0.0, 0.0],
+                target_pos: [1.1, 0.0, 0.0],
+                cur_heading: 0.0,
+                target_heading: 0.05,
+                target_vel: [0.0, 0.0, 0.0],
+                dist_to_local_m: 10.0,
+                now: t0 + Duration::from_millis(100),
+            }),
+            NearVehicleDriveCmd::Rest { blocked: false }
+        );
+
+        // 4. Parked car 3.0 m away creeps gently (<= 2 m/s), then rests as `blocked = true`
+        //    after 1.5 s without making >= 0.1 m progress!
+        let t_blk = t0 + Duration::from_millis(200);
+        let creep = drv.compute(NearVehicleDriveInput {
+            cur_pos: [0.0, 0.0, 0.0],
+            target_pos: [3.0, 0.0, 0.0],
+            cur_heading: 0.0,
+            target_heading: 0.0,
+            target_vel: [0.0, 0.0, 0.0],
+            dist_to_local_m: 10.0,
+            now: t_blk,
+        });
+        match creep {
+            NearVehicleDriveCmd::Drive { lin_vel, .. } => {
+                let spd = (lin_vel[0] * lin_vel[0] + lin_vel[1] * lin_vel[1]).sqrt();
+                assert!(spd <= CAR_PARKED_CREEP_MAX_MPS + 1e-4);
+            }
+            other => panic!("expected capped creep Drive before 1.5s, got {other:?}"),
+        }
+        assert_eq!(
+            drv.compute(NearVehicleDriveInput {
+                cur_pos: [0.0, 0.0, 0.0],
+                target_pos: [3.0, 0.0, 0.0],
+                cur_heading: 0.0,
+                target_heading: 0.0,
+                target_vel: [0.0, 0.0, 0.0],
+                dist_to_local_m: 10.0,
+                now: t_blk + CAR_PARKED_BLOCKED_HOLD,
+            }),
+            NearVehicleDriveCmd::Rest { blocked: true }
+        );
+        assert!(drv.blocked_ticks() >= 1);
+
+        // 5. Error > 20 m emits Warp cleanly.
+        assert!(matches!(
+            drv.compute(NearVehicleDriveInput {
+                cur_pos: [0.0, 0.0, 0.0],
+                target_pos: [25.0, 0.0, 0.0],
+                cur_heading: 0.0,
+                target_heading: 1.0,
+                target_vel: [0.0, 0.0, 0.0],
+                dist_to_local_m: 30.0,
+                now: t_blk + Duration::from_secs(2),
+            }),
+            NearVehicleDriveCmd::Warp { .. }
+        ));
+    }
+
+    #[test]
+    fn remote_ped_pvp_plan_uses_civmale_and_disables_ragdoll_while_alive() {
+        let pvp_alive = plan_remote_ped_pvp(true, false);
+        assert_eq!(pvp_alive.relationship_group, REL_GROUP_CIVMALE_HASH);
+        assert!(pvp_alive.can_be_damaged);
+        assert!(!pvp_alive.invincible);
+        assert!(!pvp_alive.can_ragdoll);
+
+        let pvp_downed = plan_remote_ped_pvp(true, true);
+        assert_eq!(pvp_downed.relationship_group, REL_GROUP_CIVMALE_HASH);
+        assert!(!pvp_downed.can_be_damaged);
+        assert!(pvp_downed.invincible);
+        assert!(pvp_downed.can_ragdoll);
+
+        let safe_alive = plan_remote_ped_pvp(false, false);
+        assert_eq!(safe_alive.relationship_group, REL_GROUP_NO_RELATIONSHIP_HASH);
+        assert!(!safe_alive.can_be_damaged);
+        assert!(safe_alive.invincible);
+        assert!(!safe_alive.can_ragdoll);
     }
 }

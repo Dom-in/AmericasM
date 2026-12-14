@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) mod local_state;
@@ -31,24 +31,29 @@ use self::remote_ped::{
     PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step, recent_takeoff,
 };
 pub use self::sp_suppression::{
-    CONTENDED_ENTRY_DEFER_MAX, CarPhysicsMode, ContendedSeatDeferral,
-    HIT_REACTION_YIELD_MAX_DRIFT_SQ, PASSENGER_REDIRECT_COOLDOWN, PASSENGER_REDIRECT_MAX_SEAT,
-    PassengerRedirectState, RECENT_LOCAL_VEHICLES, TASK_TREE_SLOT_COUNT,
+    CAR_DRIVE_ANG_VEL_MAX_ERR_RAD, CAR_DRIVE_GAP_GAIN, CAR_DRIVE_WARP_DIST_M,
+    CAR_DRIVE_YAW_GAIN, CAR_DRIVE_YAW_MAX_RAD_S, CAR_DRIVE_Z_CLAMP_MPS,
+    CAR_PARKED_BLOCKED_HOLD, CAR_PARKED_CLOSE_ERR_M, CAR_PARKED_CLOSE_YAW_RAD,
+    CAR_PARKED_CREEP_MAX_MPS, CAR_PARKED_REST_ERR_M, CAR_PARKED_REST_YAW_RAD,
+    CAR_PARKED_SPEED_MPS, CONTENDED_ENTRY_DEFER_MAX, CarPhysicsMode, ContendedSeatDeferral,
+    HIT_REACTION_YIELD_MAX_DRIFT_SQ, NEAR_TIER_PHYSICS_RADIUS_M, NearVehicleDriveCmd,
+    NearVehicleDriveInput, NearVehicleDriveState, PASSENGER_REDIRECT_COOLDOWN,
+    PASSENGER_REDIRECT_MAX_SEAT, PassengerRedirectState, RECENT_LOCAL_VEHICLES,
+    REL_GROUP_CIVMALE_HASH, RemotePedPvpPlan, TASK_TREE_SLOT_COUNT,
     clear_seated_driver_eject_task, effective_vehicle_visual_flags,
     local_ped_tasks_allow_passenger_redirect, note_recent_local_vehicle,
-    passenger_redirect_world_allows, read_ped_task_tree_vtables, select_passenger_redirect_seat,
-    set_block_ambient_vehicles, set_ped_config_flag_bit, should_block_ambient_vehicle_spawn,
-    should_clear_seated_driver_eject_task, should_sweep_ambient_vehicle,
-    should_yield_for_hit_reaction,
+    passenger_redirect_world_allows, plan_remote_ped_pvp, read_ped_task_tree_vtables,
+    select_passenger_redirect_seat, set_block_ambient_vehicles, set_ped_config_flag_bit,
+    should_block_ambient_vehicle_spawn, should_clear_seated_driver_eject_task,
+    should_sweep_ambient_vehicle, should_yield_for_hit_reaction, wrap_angle_pi,
 };
 use self::sp_suppression::{
     CarFeed, CarProtection, MpVehSpawnGuard, ParkedAngleCore, PassengerRedirectCandidate,
-    PassengerRedirectWorldGate, REL_GROUP_NO_RELATIONSHIP_HASH, WardrobeWakeEligibility,
-    car_physics_mode, collider_velocity, configure_remote_ped_combat_ai,
-    decode_wardrobe_remote_player_id, drive_car_physics_guarded, enable_ped_can_attack_friendly,
-    has_active_hit_reaction_or_ragdoll, is_local_aiming_rmb, is_server_confirmed_remote_driver,
-    parked_angle_eligible, passenger_redirect_entered_vehicle, plan_passenger_redirect,
-    read_car_body, should_wake_ped_after_wardrobe_equip,
+    PassengerRedirectWorldGate, WardrobeWakeEligibility, car_physics_mode, collider_velocity,
+    configure_remote_ped_combat_ai, decode_wardrobe_remote_player_id, drive_car_physics_guarded,
+    enable_ped_can_attack_friendly, has_active_hit_reaction_or_ragdoll, is_local_aiming_rmb,
+    is_server_confirmed_remote_driver, parked_angle_eligible, passenger_redirect_entered_vehicle,
+    plan_passenger_redirect, read_car_body, should_wake_ped_after_wardrobe_equip,
 };
 #[cfg(test)]
 use self::sp_suppression::{
@@ -58,7 +63,7 @@ use self::sp_suppression::{
 pub use self::vehicle_seats::{
     LOCAL_SEAT_YIELD_MAX_SEAT, MAX_VEHICLE_SEAT_IDX, UnseatOutcome, VehicleSeatSnapshot,
     build_vehicle_seat_occupants, local_seat_yield_target, plan_unseat, seat_entry_of_handle,
-    seat_of_handle, seats_all_empty,
+    seat_of_handle, seats_all_empty, select_validated_passenger_seat,
 };
 pub(crate) use self::vehicle_seats::confirmed_yield_occupancy;
 use self::vehicle_seats::{
@@ -341,6 +346,40 @@ pub fn is_idle_server_vehicle(st: &VehicleState) -> bool {
         && st.vel.iter().map(|v| v * v).sum::<f32>() < 0.25
 }
 
+/// Recovery cadence (in script ticks) when a confirmed remote rider is observed outside its
+/// authoritative seat (`confirmed == Some(false)`). At 30–60 FPS, 6 ticks is ~100–200 ms
+/// (10x faster than the legacy 60-tick / 1–2 s cadence) while keeping per-pid staggering.
+pub(crate) const REMOTE_SEAT_LOSS_RECOVERY_TICKS: u64 = 6;
+/// Minimum safe driver-exit grace window (LAN / low RTT default).
+pub(crate) const DRIVER_EXIT_GRACE_MIN_MS: u64 = 250;
+/// Upper cap on RTT-adaptive driver-exit grace so high-ping exits never stall fast handoffs.
+pub(crate) const DRIVER_EXIT_GRACE_MAX_MS: u64 = 800;
+
+/// Returns `true` on the tick when a remote rider confirmed outside its seat should clear
+/// `av.seated_veh` so the seat-warp path re-seats it promptly without single-frame thrash.
+#[inline]
+pub(crate) fn should_recover_remote_seat_loss(
+    confirmed: Option<bool>,
+    tick_counter: u64,
+    pid: PlayerId,
+) -> bool {
+    confirmed == Some(false)
+        && tick_counter
+            .wrapping_add(u64::from(pid.raw()))
+            .is_multiple_of(REMOTE_SEAT_LOSS_RECOVERY_TICKS)
+}
+
+/// Computes the post-exit vehicle pose hold grace window adapted to measured round-trip time.
+///
+/// Keeps a safe `250 ms` floor on LAN / unmeasured links, scales as `2 * rtt + 120 ms` on WAN /
+/// rough links so delayed pre-exit server echoes cannot nudge the parked car backward, and caps
+/// at `800 ms` (with `hold_parked_pose` still ending grace immediately on a confirmed new driver).
+#[inline]
+pub(crate) fn driver_exit_grace_duration(rtt_ms: u32) -> Duration {
+    let adaptive_ms = u64::from(rtt_ms).saturating_mul(2).saturating_add(120);
+    Duration::from_millis(adaptive_ms.clamp(DRIVER_EXIT_GRACE_MIN_MS, DRIVER_EXIT_GRACE_MAX_MS))
+}
+
 // Called inside the short grace window after a local driver leaves.
 fn hold_parked_pose(live_pos: [f32; 3], st: &VehicleState, local_player: Option<PlayerId>) -> bool {
     // A confirmed handoff is new motion, even inside the parking radius.
@@ -551,7 +590,14 @@ pub fn parsed_appearance_to_wardrobe_request(
     // picked glasses next. Repasses keep the category that holds the chosen item. A game
     // character keeps its own accessories until the player picks one.
     if !npc || hashes[7..].iter().any(|&h| h != 0) {
-        remove_categories.extend(crate::metaped_wardrobe::plain_starter_strip_categories());
+        let preserve_overlay_gear = items
+            .iter()
+            .any(|&h| crate::metaped_wardrobe::outfit_apply_flags_for_item(h).keep_existing);
+        remove_categories.extend(
+            crate::metaped_wardrobe::strip_categories_preserving_overlay_gear(
+                preserve_overlay_gear,
+            ),
+        );
     }
     // A game character's own pieces in the region of each chosen piece come off, so a chosen top
     // is not hidden under its hoodie or harness. Peds with no body under their clothes keep them
@@ -1723,6 +1769,8 @@ struct RemoteAvatar {
     /// Power-of-two log counter for cleared Priority-1 forced-exit tasks while seated in seat 0.
     eject_clears: u16,
     downed: bool,
+    /// Last applied `(pvp_enabled, downed)` pair so `engine_apply_remote_ped_pvp` runs change-only.
+    pvp_applied: Option<(bool, bool)>,
 }
 
 impl RemoteAvatar {
@@ -2938,6 +2986,7 @@ struct RemoteVehicle {
     last_flags: u16,
     /// Front wheels seen turned once (logged once per car).
     steer_seen: bool,
+    inputs: crate::vehicle_inputs::RemoteInputs,
     last_plate: String,
     last_color_primary: Option<(u8, u8, u8)>,
     last_color_secondary: Option<(u8, u8, u8)>,
@@ -2957,6 +3006,9 @@ struct RemoteVehicle {
     /// Wake requires owner-only damage. Cache refusal for this binding so
     /// unsupported cars stay on pose updates without a retry every frame.
     damage_proof: CarProtection,
+    /// Near-tier (`<= 60 m`) physics drive state (engine-on/handbrake release, angular-velocity
+    /// yaw steering, and parked/blocked rest hysteresis).
+    near_drive: NearVehicleDriveState,
 }
 
 #[derive(Default)]
@@ -3191,7 +3243,15 @@ pub struct StandaloneWorldSync {
     /// Remote vehicles on the server timeline: render time, per-vehicle snapshot stamps and the
     /// snapshot interval, refreshed every frame by [`set_vehicle_timeline`](Self::set_vehicle_timeline).
     veh_timeline: VehicleTimeline,
+    /// Latest measured transport round-trip time in ms (for RTT-adaptive driver-exit grace).
+    last_rtt_ms: u32,
     feel: WorldSyncFeelStats,
+    /// Newly materialized remote entity IDs awaiting `V3_ENTITY_SPAWN_ACK` transmission.
+    pending_spawn_acks: Vec<NetEntityId>,
+    /// V3.0 per-tick client spawn-rate throttle (`<= 2 peds/tick + <= 2 vehicles/tick`).
+    spawn_budget: crate::spawn_budget::SpawnBudgetScheduler,
+    /// V3.0 30 s MetaPed appearance LRU cache across scope-edge exits/re-entries.
+    metaped_lru: crate::spawn_budget::MetaPedAppearanceLru,
 }
 
 #[derive(Clone, Copy)]
@@ -3298,6 +3358,11 @@ unsafe impl Send for StandaloneWorldSync {}
 impl StandaloneWorldSync {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates the latest measured transport RTT (ms) used to size post-exit vehicle grace.
+    pub(crate) fn set_measured_rtt_ms(&mut self, rtt_ms: u32) {
+        self.last_rtt_ms = rtt_ms;
     }
 
     /// Drain all cars once, even when culled or locally driven. A newly
@@ -3500,6 +3565,167 @@ impl StandaloneWorldSync {
         self.desired_doors.get(&door_hash)
     }
 
+    /// Records a newly materialized remote entity ID for `V3_ENTITY_SPAWN_ACK`.
+    /// Bounded to `1024` entries so legacy 2.0 servers that never send `EVENT_LMP3_ACK` cannot
+    /// grow this buffer unboundedly.
+    pub(crate) fn record_spawn_ack(&mut self, net_id: NetEntityId) {
+        const MAX_PENDING_SPAWN_ACKS: usize = 1024;
+        if net_id.is_valid()
+            && self.pending_spawn_acks.len() < MAX_PENDING_SPAWN_ACKS
+            && !self.pending_spawn_acks.contains(&net_id)
+        {
+            self.pending_spawn_acks.push(net_id);
+        }
+    }
+
+    /// Drains all newly materialized remote entity IDs awaiting `V3_ENTITY_SPAWN_ACK`.
+    pub fn take_pending_spawn_acks(&mut self) -> Vec<NetEntityId> {
+        std::mem::take(&mut self.pending_spawn_acks)
+    }
+
+    /// Number of currently tracked remote player avatars (for server-switch telemetry).
+    pub fn tracked_avatar_count(&self) -> usize {
+        self.avatars.len()
+    }
+
+    /// Number of currently tracked remote vehicles (for server-switch telemetry).
+    pub fn tracked_vehicle_count(&self) -> usize {
+        self.vehicles.len()
+    }
+
+    /// Plans which pending remote ped spawns are authorized on this tick (`<= 2 peds/tick`,
+    /// prioritized by `same_vehicle > combat_relevant > nearest distance`).
+    pub(crate) fn select_ped_spawns_for_tick(
+        &mut self,
+        local_pos: [f32; 3],
+        local_veh_net_id: NetEntityId,
+        remote_players: &[(PlayerId, PlayerState)],
+        now: Instant,
+    ) -> Vec<u32> {
+        for &(pid, ref st) in remote_players {
+            if !is_valid_world_pos(st.pos) || st.ped_model == 0 {
+                continue;
+            }
+            let already_valid = self.avatars.get(&pid).is_some_and(|av| {
+                is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+                    && av.ped_model == st.ped_model
+                    && av.outfit == self.remote_outfits.get(&pid).copied().unwrap_or(0)
+            });
+            if already_valid {
+                self.spawn_budget
+                    .cancel(crate::spawn_budget::SpawnKind::Ped, u32::from(pid.raw()));
+                continue;
+            }
+            if self
+                .ped_spawn_cooldown
+                .get(&pid)
+                .is_some_and(|&until| now < until)
+            {
+                continue;
+            }
+            let dx = st.pos[0] - local_pos[0];
+            let dy = st.pos[1] - local_pos[1];
+            let dz = st.pos[2] - local_pos[2];
+            let distance_m = (dx * dx + dy * dy + dz * dz).sqrt();
+            self.spawn_budget.enqueue(crate::spawn_budget::SpawnRequest {
+                net_id: u32::from(pid.raw()),
+                kind: crate::spawn_budget::SpawnKind::Ped,
+                same_vehicle: local_veh_net_id.is_valid() && st.veh_net_id == local_veh_net_id,
+                combat_relevant: st.weapon_hash != 0
+                    || (st.flags & player_flags::AIMING) != 0,
+                distance_m,
+                enqueued_at: now,
+            });
+        }
+        self.spawn_budget.drain_peds_tick()
+    }
+
+    /// Plans which pending remote vehicle creations are authorized on this tick
+    /// (`<= 2 vehicles/tick`, prioritized by `same_vehicle > occupied > nearest distance`).
+    pub(crate) fn select_veh_spawns_for_tick(
+        &mut self,
+        local_pos: [f32; 3],
+        local_veh_net_id: NetEntityId,
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        now: Instant,
+    ) -> Vec<u32> {
+        for &(vid, ref st) in remote_vehicles {
+            if !is_valid_world_pos(st.pos) || st.model == 0 {
+                continue;
+            }
+            let already_valid = self.vehicles.get(&vid).is_some_and(|rv| {
+                is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
+                    && rv.model_hash == st.model
+            });
+            if already_valid {
+                self.spawn_budget
+                    .cancel(crate::spawn_budget::SpawnKind::Vehicle, vid.raw());
+                continue;
+            }
+            if self
+                .veh_spawn_cooldown
+                .get(&vid)
+                .is_some_and(|&until| now < until)
+            {
+                continue;
+            }
+            let dx = st.pos[0] - local_pos[0];
+            let dy = st.pos[1] - local_pos[1];
+            let dz = st.pos[2] - local_pos[2];
+            let distance_m = (dx * dx + dy * dy + dz * dz).sqrt();
+            self.spawn_budget.enqueue(crate::spawn_budget::SpawnRequest {
+                net_id: vid.raw(),
+                kind: crate::spawn_budget::SpawnKind::Vehicle,
+                same_vehicle: local_veh_net_id.is_valid() && vid == local_veh_net_id,
+                combat_relevant: !st.seat_occupants.is_empty(),
+                distance_m,
+                enqueued_at: now,
+            });
+        }
+        self.spawn_budget.drain_vehicles_tick()
+    }
+
+    /// Resolves a remote peer's `character:appearance` JSON backed by [`MetaPedAppearanceLru`]
+    /// (`30 s` TTL across scope-edge exits/re-entries). Returns `Some((parsed, req, lru_hit))`.
+    pub(crate) fn resolve_remote_appearance_cached(
+        &mut self,
+        pid: PlayerId,
+        json: &str,
+        now: Instant,
+    ) -> Option<(ParsedAppearance, crate::metaped_wardrobe::WardrobeRequest, bool)> {
+        let parsed = parse_appearance_state_bag_json(json)?;
+        let req = parsed_appearance_to_wardrobe_request(&parsed);
+        let cached = crate::spawn_budget::CachedMetaPedAppearance {
+            model_hash: parsed.ped_model,
+            wardrobe_hashes: req.items.clone(),
+            body_kind: crate::metaped_wardrobe::model_gender(parsed.ped_model) as u8,
+            face_sliders: [
+                parsed.body_chest.unwrap_or(0.0),
+                parsed.body_belly.unwrap_or(0.0),
+                parsed.body_muscle.unwrap_or(0.0),
+                parsed.body_hip.unwrap_or(0.0),
+                parsed.body_shoulder.unwrap_or(0.0),
+                0.0,
+                0.0,
+                0.0,
+            ],
+        };
+        let peer_key = u32::from(pid.raw());
+        let lru_hit = self
+            .metaped_lru
+            .get(peer_key, now)
+            .is_some_and(|existing| existing == &cached);
+        if !lru_hit {
+            self.metaped_lru.put(peer_key, cached, now);
+        }
+        Some((parsed, req, lru_hit))
+    }
+
+    /// Diagnostic counters for the active MetaPed appearance LRU cache.
+    pub fn metaped_lru_stats(&self) -> crate::spawn_budget::MetaPedLruStats {
+        self.metaped_lru.stats()
+    }
+
     /// Returns the explicit 2.0.0 client capability mode for replicated `ServerPed` entities (S11).
     pub const fn server_ped_body_support() -> ServerPedBodySupport {
         ServerPedBodySupport::MetadataOnly
@@ -3628,6 +3854,9 @@ impl StandaloneWorldSync {
                 if let Some(prop) = parse_world_prop_meta_json(net_id, json) {
                     next_revs.insert(net_id, revision);
                     if filter_bucket.is_none_or(|b| prop.routing_bucket == b) {
+                        if !self.replicated_props.contains_key(&net_id) {
+                            self.record_spawn_ack(net_id);
+                        }
                         next.insert(net_id, prop);
                     }
                 }
@@ -3689,6 +3918,9 @@ impl StandaloneWorldSync {
                 if let Some(ped) = parse_server_ped_meta_json(net_id, json) {
                     next_revs.insert(net_id, revision);
                     if filter_bucket.is_none_or(|b| ped.routing_bucket == b) {
+                        if !self.replicated_peds.contains_key(&net_id) {
+                            self.record_spawn_ack(net_id);
+                        }
                         next.insert(net_id, ped);
                     }
                 }
@@ -3915,6 +4147,11 @@ impl StandaloneWorldSync {
                 .metaped_wardrobe
                 .has_direct_equip_pipeline()
         {
+            let body_key = crate::metaped_wardrobe::read_ped_clothing_body_key(
+                title.base,
+                &title.world_3d_sync.metaped_wardrobe,
+                local_ped,
+            );
             self.wardrobe_mgr
                 .queue_ped_wardrobe(0, local_ped, local_pos, &req);
             let stats = self
@@ -3923,9 +4160,10 @@ impl StandaloneWorldSync {
             crate::diag_log::log(
                 "metaped_wardrobe_queue",
                 &format!(
-                    "ped=local items={} body={} req={} eq={} body_ok={}",
+                    "ped=local items={} body={} body_kind={:?} req={} eq={} body_ok={}",
                     req.items.len(),
                     req.body_shape.has_any(),
+                    body_key.map(|k| k.body_kind),
                     stats.requested,
                     stats.equipped,
                     stats.body_applied
@@ -4096,17 +4334,16 @@ impl StandaloneWorldSync {
             if mtype != MODEL_TYPE_PED {
                 return false;
             }
-            // Protagonist movement data (sprint) on the MP base record, before the ped exists.
-            let fields = unsafe {
-                crate::loco_archetype::apply_protagonist_movement_fields(
-                    model_info,
-                    swap.model_hash,
-                )
-            };
+            // Full protagonist movement & weapon-handling upgrade (hashes + live verified Story
+            // Lucia/Jason `+0x1C0` & `+0x1D8` metadata pointers) on humanoid MP base / Creator NPC
+            // model records before the ped is instantiated from it (P2-5 guards non-humanoid/animal
+            // `MODEL_TYPE_PED` records and preserves `+0x110` female fallback for unlisted models).
+            let (fields, has_ptrs, is_female, humanoid) =
+                unsafe { upgrade_ped_model_info_for_protagonist(&title, model_info, swap.model_hash) };
             crate::diag_log::log(
                 "local_move_fields",
                 &format!(
-                    "model=0x{:016x} protagonist_fields={fields}/{}",
+                    "model=0x{:016x} humanoid={humanoid} female={is_female} ptrs={has_ptrs} protagonist_fields={fields}/{}",
                     swap.model_hash,
                     crate::loco_archetype::PROTAGONIST_FIELD_COUNT,
                 ),
@@ -4435,6 +4672,10 @@ impl StandaloneWorldSync {
         } else {
             LocalVehicleSnapshot::default()
         };
+        let pvp_enabled = !matches!(
+            state_bags.get(BagTarget::Global, "world:pvp_enabled"),
+            Some(BagValue::Bool(false))
+        );
         unsafe {
             self.sync_remote_peds(
                 title.base,
@@ -4448,6 +4689,7 @@ impl StandaloneWorldSync {
                 local_veh_ptr.map(|veh| (veh, local_seat.index())),
                 local_snap,
                 local_veh_net_id,
+                pvp_enabled,
                 remote_players,
                 player_history,
                 now,
@@ -4514,6 +4756,8 @@ impl StandaloneWorldSync {
                 self.local_appearance_ped_ptr = local_ped;
             }
         }
+        let mut pending_remote_appearances: Vec<(PlayerId, usize, u32, [f32; 3], Instant, String)> =
+            Vec::new();
         for (&pid, av) in &self.avatars {
             if !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
                 continue;
@@ -4525,34 +4769,52 @@ impl StandaloneWorldSync {
                     .applied_appearances
                     .get(&pid)
                     .is_none_or(|prev| prev != json);
-                if json_changed && let Some(parsed) = parse_appearance_state_bag_json(json) {
-                    let req = parsed_appearance_to_wardrobe_request(&parsed);
-                    if !req.is_empty() && w3d.metaped_wardrobe.has_direct_equip_pipeline() {
-                        self.wardrobe_mgr.queue_ped_wardrobe_from(
-                            u64::from(pid.raw()),
-                            av.ped_ptr,
-                            av.last_pos,
-                            &req,
-                            av.spawned_at + crate::metaped_wardrobe::FRESH_PED_DRESS_DELAY,
-                        );
-                        crate::diag_log::log(
-                            "metaped_wardrobe_sync",
-                            &format!(
-                                "ped=remote pid={} items={} body={}",
-                                pid.raw(),
-                                req.items.len(),
-                                req.body_shape.has_any()
-                            ),
-                        );
-                    } else {
-                        let _ = unsafe {
-                            engine_apply_ped_appearance(
-                                title.base, &w3d, av.ped_ptr, av.handle, &parsed,
-                            )
-                        };
-                    }
-                    self.applied_appearances.insert(pid, json.clone());
+                if json_changed {
+                    pending_remote_appearances.push((
+                        pid,
+                        av.ped_ptr,
+                        av.handle,
+                        av.last_pos,
+                        av.spawned_at,
+                        json.clone(),
+                    ));
                 }
+            }
+        }
+        for (pid, ped_ptr, handle, last_pos, spawned_at, json) in pending_remote_appearances {
+            if let Some((parsed, req, lru_hit)) =
+                self.resolve_remote_appearance_cached(pid, &json, now)
+            {
+                if !req.is_empty() && w3d.metaped_wardrobe.has_direct_equip_pipeline() {
+                    let apply_at = if lru_hit {
+                        now
+                    } else {
+                        spawned_at + crate::metaped_wardrobe::FRESH_PED_DRESS_DELAY
+                    };
+                    self.wardrobe_mgr.queue_ped_wardrobe_from(
+                        u64::from(pid.raw()),
+                        ped_ptr,
+                        last_pos,
+                        &req,
+                        apply_at,
+                    );
+                    crate::diag_log::log(
+                        "metaped_wardrobe_sync",
+                        &format!(
+                            "ped=remote pid={} items={} body={} lru_hit={lru_hit}",
+                            pid.raw(),
+                            req.items.len(),
+                            req.body_shape.has_any()
+                        ),
+                    );
+                } else {
+                    let _ = unsafe {
+                        engine_apply_ped_appearance(
+                            title.base, &w3d, ped_ptr, handle, &parsed,
+                        )
+                    };
+                }
+                self.applied_appearances.insert(pid, json);
             }
         }
         self.applied_appearances
@@ -4761,6 +5023,7 @@ impl StandaloneWorldSync {
                     steer_angle: 0.0,
                     flags: VEHICLE_FLAG_AMBIENT_PROMOTE,
                     seat_occupants: Vec::new(),
+                    inputs: None,
                 });
             }
             if !shared.is_empty() {
@@ -4795,7 +5058,7 @@ impl StandaloneWorldSync {
                 ) {
                     continue;
                 }
-                unsafe { engine_destroy_vehicle(title.base, &ws, veh_ptr) };
+                unsafe { engine_destroy_vehicle(title.base, &ws, &title.combat_veh_sync, veh_ptr) };
                 destroyed += 1;
             }
         }
@@ -4856,7 +5119,7 @@ impl StandaloneWorldSync {
                     self.unseat_local_ped(title.base, &ext, &cv, local_ped, rv.veh_ptr, now)
                 })
             {
-                unsafe { self.destroy_vehicle_fenced(title.base, &ws, &rv) };
+                unsafe { self.destroy_vehicle_fenced(title.base, &ws, &cv, &rv) };
             }
         }
         for (_, mut req) in self.pending_ped_models.drain() {
@@ -4903,6 +5166,9 @@ impl StandaloneWorldSync {
         self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
+        self.pending_spawn_acks.clear();
+        self.spawn_budget.clear();
+        self.metaped_lru.clear();
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
         unsafe { self.flush_seat_fence(title.base, &ws, &ext, &cv, local_veh_ptr, now) };
         self.seat_fence.is_idle()
@@ -5289,7 +5555,7 @@ impl StandaloneWorldSync {
             if released {
                 match d.kind {
                     DeferredKind::Ped => unsafe { engine_destroy_ped(base, ws, d.ptr) },
-                    DeferredKind::Vehicle => unsafe { engine_destroy_vehicle(base, ws, d.ptr) },
+                    DeferredKind::Vehicle => unsafe { engine_destroy_vehicle(base, ws, cv, d.ptr) },
                 }
             }
             crate::diag_log::log(
@@ -5315,6 +5581,7 @@ impl StandaloneWorldSync {
         &mut self,
         base: usize,
         ws: &ResolvedWorldSync,
+        cv: &ResolvedCombatVehicleSync,
         rv: &RemoteVehicle,
     ) {
         let parked = self.seat_fence.park_if_held(DeferredDestroy {
@@ -5324,7 +5591,7 @@ impl StandaloneWorldSync {
             vtable: rv.vtable,
         });
         if !parked {
-            unsafe { engine_destroy_vehicle(base, ws, rv.veh_ptr) };
+            unsafe { engine_destroy_vehicle(base, ws, cv, rv.veh_ptr) };
         }
     }
 
@@ -5447,6 +5714,9 @@ impl StandaloneWorldSync {
         self.server_ped_matrix_logged = false;
         self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
+        self.pending_spawn_acks.clear();
+        self.spawn_budget.clear();
+        self.metaped_lru.clear();
         self.env = EnvSyncState::default();
     }
 
@@ -5691,6 +5961,7 @@ impl StandaloneWorldSync {
         local_seat: Option<(usize, i8)>,
         local_snap: LocalVehicleSnapshot,
         local_veh_net_id: NetEntityId,
+        pvp_enabled: bool,
         remote_players: &[(PlayerId, PlayerState)],
         player_history: &BTreeMap<PlayerId, americasm_proto::RemotePlayer>,
         now: Instant,
@@ -5709,6 +5980,8 @@ impl StandaloneWorldSync {
         for i in 0..self.scratch_stale_peds.len() {
             let pid = self.scratch_stale_peds[i];
             self.ped_spawn_cooldown.remove(&pid);
+            self.spawn_budget
+                .cancel(crate::spawn_budget::SpawnKind::Ped, u32::from(pid.raw()));
             self.wardrobe_mgr.cancel_ped(u64::from(pid.raw()));
             self.applied_appearances.remove(&pid);
             if let Some(av) = self.avatars.remove(&pid) {
@@ -5738,6 +6011,11 @@ impl StandaloneWorldSync {
                 unsafe { engine_ped_model_release(base, ws, &mut req.req) };
             }
         }
+
+        // V3.0 anti-hitch spawn throttle: at most 2 remote ped creations per tick, prioritized by
+        // same-vehicle > combat-relevant > nearest distance.
+        let allowed_ped_spawns =
+            self.select_ped_spawns_for_tick(local_pos, local_veh_net_id, remote_players, now);
 
         for &(pid, ref st) in remote_players {
             if !is_valid_world_pos(st.pos) {
@@ -5776,6 +6054,9 @@ impl StandaloneWorldSync {
                     .get(&pid)
                     .is_some_and(|&until| now < until)
                 {
+                    continue;
+                }
+                if !allowed_ped_spawns.contains(&u32::from(pid.raw())) {
                     continue;
                 }
                 if let Some((ped_ptr, handle, vtable)) =
@@ -5826,6 +6107,7 @@ impl StandaloneWorldSync {
                             face_talking: false,
                             face_at: None,
                             downed: false,
+                            pvp_applied: None,
                         },
                     );
                     crate::diag_log::log(
@@ -5891,6 +6173,20 @@ impl StandaloneWorldSync {
             }
             if !av.ai_configured {
                 av.ai_configured = unsafe { configure_remote_ped_combat_ai(base, ext, av.handle) };
+            }
+            // Apply authoritative PvP relationship/damageability plan on spawn or downed transition.
+            let is_dead_now = (st.flags & player_flags::DEAD) != 0;
+            if av.pvp_applied != Some((pvp_enabled, is_dead_now)) {
+                let plan = plan_remote_ped_pvp(pvp_enabled, is_dead_now);
+                let _ = unsafe { engine_apply_remote_ped_pvp(base, cv, av.ped_ptr, plan) };
+                av.pvp_applied = Some((pvp_enabled, is_dead_now));
+            }
+            // Simplified/distant ped task-component guard: skip task mutations if component 0x46
+            // is absent so distant simplified peds never null-deref inside RAGE9 task setters.
+            if !ped_guard_allows_op(unsafe { ped_has_task_component(base, ext, av.ped_ptr) }) {
+                PED_SIMPLIFIED_GUARD_SKIPS.fetch_add(1, Ordering::Relaxed);
+                av.last_update = now;
+                continue;
             }
 
             // Equip remote ped weapon on change (`weapon_hash`).
@@ -6145,11 +6441,9 @@ impl StandaloneWorldSync {
                     {
                         self.rider_positions.insert(pid, pos);
                     }
-                    // A missing read must not change membership. Keep the existing
-                    // staggered recovery cadence for a known change.
-                    if confirmed == Some(false)
-                        && (self.tick_counter.wrapping_add(u64::from(pid.raw()))).is_multiple_of(60)
-                    {
+                    // A missing read must not change membership. Recover confirmed seat loss on
+                    // the staggered 6-tick (~100-200 ms) cadence instead of waiting 60 ticks.
+                    if should_recover_remote_seat_loss(confirmed, self.tick_counter, pid) {
                         av.seated_veh = None;
                         crate::diag_log::log(
                             "remote_ped_seat_lost",
@@ -6181,8 +6475,14 @@ impl StandaloneWorldSync {
                         let warped = !blocked
                             && t.should_place(before, driver, entries.as_ref(), av.handle)
                             && unsafe {
-                                engine_warp_ped_into_vehicle_seat(
-                                    base, cv, av.ped_ptr, veh_ptr, seat_idx,
+                                engine_warp_ped_into_vehicle_seat_validated(
+                                    base,
+                                    cv,
+                                    av.ped_ptr,
+                                    veh_ptr,
+                                    seat_idx,
+                                    driver,
+                                    entries.as_ref(),
                                 )
                             };
                         if warped {
@@ -6853,6 +7153,8 @@ impl StandaloneWorldSync {
         for i in 0..self.scratch_stale_vehs.len() {
             let vid = self.scratch_stale_vehs[i];
             self.veh_spawn_cooldown.remove(&vid);
+            self.spawn_budget
+                .cancel(crate::spawn_budget::SpawnKind::Vehicle, vid.raw());
             if let Some(rv) = self.vehicles.remove(&vid)
                 && is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
             {
@@ -6873,7 +7175,7 @@ impl StandaloneWorldSync {
                 };
                 unsafe {
                     self.unseat_avatars_from(base, ext, cv, vid, rv.veh_ptr, now);
-                    self.destroy_vehicle_fenced(base, ws, &rv);
+                    self.destroy_vehicle_fenced(base, ws, cv, &rv);
                 }
                 let listed = remote_vehicles.iter().any(|&(id, _)| id == vid);
                 log_remote_veh_despawn(
@@ -6888,6 +7190,11 @@ impl StandaloneWorldSync {
 
         self.pending_veh_models
             .retain(|_, started| now.saturating_duration_since(*started) < MODEL_REQ_TIMEOUT);
+
+        // V3.0 anti-hitch spawn throttle: at most 2 remote vehicle creations per tick, prioritized
+        // by same-vehicle > occupied > nearest distance.
+        let allowed_veh_spawns =
+            self.select_veh_spawns_for_tick(local_pos, local_veh_net_id, remote_vehicles, now);
 
         let mut respawn_us = 0u64;
         for &(vid, ref st) in remote_vehicles {
@@ -6951,7 +7258,7 @@ impl StandaloneWorldSync {
                     if was_valid {
                         unsafe {
                             self.unseat_avatars_from(base, ext, cv, vid, old.veh_ptr, now);
-                            self.destroy_vehicle_fenced(base, ws, &old);
+                            self.destroy_vehicle_fenced(base, ws, cv, &old);
                         }
                     } else if now.saturating_duration_since(old.spawned_at) < VEH_EARLY_EVICT_WINDOW
                     {
@@ -6991,7 +7298,7 @@ impl StandaloneWorldSync {
                                     evicted.veh_ptr,
                                     now,
                                 );
-                                self.destroy_vehicle_fenced(base, ws, &evicted);
+                                self.destroy_vehicle_fenced(base, ws, cv, &evicted);
                             }
                         }
                     } else {
@@ -7100,10 +7407,13 @@ impl StandaloneWorldSync {
                         local_veh_ptr,
                     );
                 }
+                if !allowed_veh_spawns.contains(&vid.raw()) {
+                    continue;
+                }
                 let heading = heading_from_quat(st.rot_quat);
-                if let Some((veh_ptr, handle, vtable)) =
-                    unsafe { engine_spawn_vehicle(base, core, ws, fw_model_id, st.pos, heading) }
-                {
+                if let Some((veh_ptr, handle, vtable)) = unsafe {
+                    engine_spawn_vehicle(base, core, ws, cv, fw_model_id, st.pos, heading)
+                } {
                     crate::diag_log::log(
                         "remote_veh_spawn",
                         &format!(
@@ -7150,6 +7460,7 @@ impl StandaloneWorldSync {
                             interp,
                             last_flags: 0,
                             steer_seen: false,
+                            inputs: crate::vehicle_inputs::RemoteInputs::default(),
                             last_plate: String::new(),
                             last_color_primary: None,
                             last_color_secondary: None,
@@ -7164,8 +7475,10 @@ impl StandaloneWorldSync {
                             parked_angle: ParkedAngle::default(),
                             physics_checked: false,
                             damage_proof: CarProtection::Unchecked,
+                            near_drive: NearVehicleDriveState::default(),
                         },
                     );
+                    self.record_spawn_ack(vid);
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
                         let visuals = vehicle_visuals_at(st, st.steer_angle);
                         unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
@@ -7218,6 +7531,7 @@ impl StandaloneWorldSync {
                 rv.last_pos = live_pos;
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
                 rv.was_local_driver = true;
+                rv.inputs.reset();
                 rv.driver_exit_grace_until = None;
                 rv.parked_angle = ParkedAngle::default();
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
@@ -7243,7 +7557,8 @@ impl StandaloneWorldSync {
                     [0.0; 3],
                     st.steer_angle,
                 );
-                rv.driver_exit_grace_until = Some(now + Duration::from_millis(250));
+                rv.driver_exit_grace_until =
+                    Some(now + driver_exit_grace_duration(self.last_rtt_ms));
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
                 let visuals = vehicle_visuals_at(st, st.steer_angle);
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
@@ -7304,6 +7619,18 @@ impl StandaloneWorldSync {
                 .max(rv.interp.take_max_correction());
             let visuals = vehicle_visuals_at(st, sampled.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
+            // The driver's own inputs, on every tick, so the engine can work the wheels and brakes.
+            let tick = stamp.map(|frame| frame.stamp.tick);
+            if let Some(inputs) = rv.inputs.step(st.inputs, tick, moving, now)
+                // SAFETY: live tracked car on the script thread.
+                && unsafe { crate::vehicle_inputs::write_inputs(base, cv, rv.veh_ptr, inputs) }
+                && rv.inputs.first_applied(inputs)
+            {
+                crate::diag_log::log(
+                    "remote_veh_inputs",
+                    &format!("vid={} {inputs:?}", vid.raw()),
+                );
+            }
 
             let orient_delta = quat_angle_between_rad(rv.last_rot_quat, sampled.rot_quat);
             let readback = read_entity_pos(rv.veh_ptr);
@@ -7338,41 +7665,153 @@ impl StandaloneWorldSync {
             };
             let write_started = Instant::now();
             let old_w = read_entity_mat_w_lanes(rv.veh_ptr);
-            if sampled.rot_quat.iter().all(|v| v.is_finite())
-                && quat_norm_sq(sampled.rot_quat) > 0.25
-            {
-                unsafe {
-                    engine_set_veh_matrix(
-                        base,
-                        ws,
-                        rv.veh_ptr,
-                        sampled.pos,
-                        sampled.rot_quat,
-                        old_w,
-                        warp,
-                    );
-                }
+            let valid_quat = sampled.rot_quat.iter().all(|v| v.is_finite())
+                && quat_norm_sq(sampled.rot_quat) > 0.25;
+
+            let drive_cmd = if car_physics == CarPhysicsMode::Wake {
+                let dx = sampled.pos[0] - local_pos[0];
+                let dy = sampled.pos[1] - local_pos[1];
+                let dz = sampled.pos[2] - local_pos[2];
+                let dist_to_local = (dx * dx + dy * dy + dz * dz).sqrt();
+                let cur_pos = readback.unwrap_or(rv.last_pos);
+                let cur_heading = heading_from_quat(rv.last_rot_quat);
+                let target_heading = heading_from_quat(sampled.rot_quat);
+                Some(rv.near_drive.compute(NearVehicleDriveInput {
+                    cur_pos,
+                    target_pos: sampled.pos,
+                    cur_heading,
+                    target_heading,
+                    target_vel: sampled.vel,
+                    dist_to_local_m: dist_to_local,
+                    now,
+                }))
             } else {
-                unsafe { engine_set_veh_pos(base, ws, rv.veh_ptr, sampled.pos, warp) };
+                None
+            };
+
+            let mut need_hard_pose_write = !should_skip_hard_matrix_write(drive_cmd.as_ref(), warp);
+            let mut effective_warp = warp;
+
+            if let Some(cmd) = drive_cmd {
+                match cmd {
+                    NearVehicleDriveCmd::Drive {
+                        ensure_engine_on_handbrake_off,
+                        lin_vel,
+                        ang_vel_z,
+                        fallback_heading,
+                    } => {
+                        if ensure_engine_on_handbrake_off {
+                            // SAFETY: live remote vehicle on script thread with verified optional RVAs.
+                            unsafe {
+                                engine_set_veh_engine_and_handbrake(
+                                    base,
+                                    cv,
+                                    rv.veh_ptr,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                        let ang_vel = [
+                            sampled.ang_vel[0],
+                            sampled.ang_vel[1],
+                            ang_vel_z.unwrap_or(sampled.ang_vel[2]),
+                        ];
+                        // SAFETY: live remote car on the script thread; verified RVAs.
+                        match unsafe {
+                            drive_car_physics(base, cv, vid, rv, lin_vel, ang_vel, now)
+                        } {
+                            CarFeed::Fed => {
+                                self.feel.veh_body_fed = self.feel.veh_body_fed.saturating_add(1);
+                            }
+                            CarFeed::Refused => {
+                                self.feel.veh_body_refused =
+                                    self.feel.veh_body_refused.saturating_add(1);
+                                need_hard_pose_write = true;
+                            }
+                            CarFeed::NoBody => {
+                                need_hard_pose_write = true;
+                                if let Some(veh_guid) =
+                                    unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }
+                                {
+                                    let mut ang_args =
+                                        crate::native_hashes::args_set_entity_angular_velocity(
+                                            veh_guid,
+                                            crate::native_invoker::NativeVec3::new(
+                                                ang_vel[0], ang_vel[1], ang_vel[2],
+                                            ),
+                                        );
+                                    // SAFETY: live remote vehicle on the main script thread.
+                                    let _ = unsafe {
+                                        crate::native_invoker::invoke_sync_optional(
+                                            crate::native_hashes::SET_ENTITY_ANGULAR_VELOCITY,
+                                            &mut ang_args,
+                                        )
+                                    };
+                                }
+                            }
+                        }
+                        if !need_hard_pose_write
+                            && let Some(h) = fallback_heading
+                        {
+                            let applied_via_native =
+                                unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }
+                                    .and_then(|veh_guid| {
+                                        let mut h_args =
+                                            crate::native_hashes::args_set_entity_heading_rad(
+                                                veh_guid, h,
+                                            );
+                                        // SAFETY: live remote vehicle on the main script thread.
+                                        unsafe {
+                                            crate::native_invoker::invoke_sync_optional(
+                                                crate::native_hashes::SET_ENTITY_HEADING,
+                                                &mut h_args,
+                                            )
+                                        }
+                                    })
+                                    .is_some();
+                            if !applied_via_native
+                                && let Some(rva) = cv.veh_set_heading
+                            {
+                                type SetHeadingFn = unsafe extern "C" fn(*mut u8, f32);
+                                let f: SetHeadingFn = unsafe { std::mem::transmute(base + rva) };
+                                unsafe { f(rv.veh_ptr as *mut u8, h) };
+                            }
+                        }
+                    }
+                    NearVehicleDriveCmd::Warp { .. } => {
+                        // Single warp pose write below (no redundant double-write).
+                        need_hard_pose_write = true;
+                        effective_warp = true;
+                    }
+                    NearVehicleDriveCmd::Rest { .. } | NearVehicleDriveCmd::OutOfNearTier => {
+                        // Parked/blocked within hysteresis or outside 60 m near-tier: release
+                        // physics drive force so standing cars never spin tires or shove players.
+                    }
+                }
+            }
+
+            if need_hard_pose_write {
+                if valid_quat {
+                    unsafe {
+                        engine_set_veh_matrix(
+                            base,
+                            ws,
+                            rv.veh_ptr,
+                            sampled.pos,
+                            sampled.rot_quat,
+                            old_w,
+                            effective_warp,
+                        );
+                    }
+                } else {
+                    unsafe { engine_set_veh_pos(base, ws, rv.veh_ptr, sampled.pos, effective_warp) };
+                }
             }
             let write_us = write_started
                 .elapsed()
                 .as_micros()
                 .min(u128::from(u64::MAX)) as u64;
-            if car_physics == CarPhysicsMode::Wake && moving {
-                // SAFETY: live remote car on the script thread; verified RVAs.
-                match unsafe {
-                    drive_car_physics(base, cv, vid, rv, sampled.vel, sampled.ang_vel, now)
-                } {
-                    CarFeed::Fed => {
-                        self.feel.veh_body_fed = self.feel.veh_body_fed.saturating_add(1);
-                    }
-                    CarFeed::Refused => {
-                        self.feel.veh_body_refused = self.feel.veh_body_refused.saturating_add(1);
-                    }
-                    CarFeed::NoBody => {}
-                }
-            }
             self.feel.veh_pose_writes = self.feel.veh_pose_writes.saturating_add(1);
             self.feel.veh_pose_write_us = self.feel.veh_pose_write_us.saturating_add(write_us);
             rv.last_pos = sampled.pos;
@@ -7425,6 +7864,7 @@ impl StandaloneWorldSync {
                 interp,
                 last_flags: 0,
                 steer_seen: false,
+                inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
                 last_color_primary: None,
                 last_color_secondary: None,
@@ -7439,8 +7879,10 @@ impl StandaloneWorldSync {
                 parked_angle: ParkedAngle::default(),
                 physics_checked: false,
                 damage_proof: CarProtection::Unchecked,
+                near_drive: NearVehicleDriveState::default(),
             },
         );
+        self.record_spawn_ack(vid);
         if let Some(rv) = self.vehicles.get_mut(&vid) {
             let visuals = vehicle_visuals_at(st, st.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
@@ -7475,7 +7917,7 @@ impl StandaloneWorldSync {
             if is_valid_vehicle_entity(copy.veh_ptr, copy.handle, copy.vtable) {
                 unsafe {
                     self.unseat_avatars_from(base, ext, cv, vid, copy.veh_ptr, now);
-                    self.destroy_vehicle_fenced(base, ws, &copy);
+                    self.destroy_vehicle_fenced(base, ws, cv, &copy);
                 }
             }
             log_remote_veh_despawn(vid, &copy, "copy_of_own", now, self.vehicles.len());
@@ -7581,7 +8023,7 @@ impl StandaloneWorldSync {
                 continue;
             }
             let handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF).unwrap_or(0);
-            unsafe { engine_destroy_vehicle(base, ws, veh_ptr) };
+            unsafe { engine_destroy_vehicle(base, ws, cv, veh_ptr) };
             crate::diag_log::log(
                 "remote_veh_blocker_removed",
                 &format!(
@@ -7910,7 +8352,7 @@ fn quat_norm_sq(q: [f32; 4]) -> f32 {
 }
 
 #[inline]
-fn heading_from_quat(q: [f32; 4]) -> f32 {
+pub(crate) fn heading_from_quat(q: [f32; 4]) -> f32 {
     let siny_cosp = 2.0 * (q[3] * q[2] + q[0] * q[1]);
     let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
     sanitize_f32(siny_cosp.atan2(cosy_cosp))
@@ -8557,6 +8999,168 @@ fn read_entity_mat_w_lanes(entity: usize) -> [f32; 3] {
     ]
 }
 
+/// Stock human `CPedModelInfo +0x228` archetype markers (`standard_ped`, `player_zero`).
+const HUMANOID_ARCHETYPE_228_STANDARD_PED: u32 = 0xA122_F760;
+const HUMANOID_ARCHETYPE_228_PLAYER_ZERO: u32 = 0x0D71_14C9;
+/// Stock human `CPedModelInfo +0x110` locomotion archetype markers (`gen_male` variants, `gen_female`).
+const HUMANOID_LOCO_110_GEN_MALE: u32 = 0x9007_43E9;
+const HUMANOID_LOCO_110_MALE_SUB: u32 = 0xFDE1_B414;
+const HUMANOID_LOCO_110_GEN_FEMALE: u32 = 0x8543_9F41;
+
+/// Returns `true` when a `MODEL_TYPE_PED` record belongs to a humanoid character (MP base,
+/// Creator catalog ped, Story protagonist, or a model carrying verified human `+0x228`/`+0x110`
+/// markers), rejecting non-human/animal `MODEL_TYPE_PED` records so they are never patched with
+/// human locomotion or human `+0x1C0/+0x1D8` metadata pointers (P2-5).
+pub(crate) fn is_humanoid_ped_model_info(model_hash: u64, field_228: u32, field_110: u32) -> bool {
+    if model_hash == 0 {
+        return false;
+    }
+    if model_hash == crate::loco_archetype::MP_BASE_MALE_MODEL
+        || model_hash == crate::loco_archetype::MP_BASE_FEMALE_MODEL
+        || model_hash == crate::loco_archetype::STORY_LUCIA_MODEL
+        || model_hash == crate::loco_archetype::STORY_JASON_MODEL
+        || crate::metaped_wardrobe::BASE_METAPED_MODELS
+            .iter()
+            .any(|m| m.model_key == model_hash)
+        || americasm_proto::ped_catalog::ped_model_info(model_hash).is_some()
+    {
+        return true;
+    }
+    let known_228 = field_228 == HUMANOID_ARCHETYPE_228_STANDARD_PED
+        || field_228 == HUMANOID_ARCHETYPE_228_PLAYER_ZERO
+        || field_228 == crate::metaped_wardrobe::joaat("cop")
+        || field_228 == crate::metaped_wardrobe::joaat("swat")
+        || field_228 == crate::metaped_wardrobe::joaat("gang")
+        || field_228 == crate::metaped_wardrobe::joaat("civmale")
+        || field_228 == crate::metaped_wardrobe::joaat("civfemale")
+        || field_228 == crate::metaped_wardrobe::joaat("player_one")
+        || field_228 == crate::metaped_wardrobe::joaat("player_two");
+    let known_110 = matches!(
+        field_110,
+        HUMANOID_LOCO_110_GEN_MALE
+            | HUMANOID_LOCO_110_MALE_SUB
+            | HUMANOID_LOCO_110_GEN_FEMALE
+            | crate::loco_archetype::LOCO_GROUP_JASON
+            | crate::loco_archetype::LOCO_GROUP_LUCIA
+    );
+    known_228 || known_110
+}
+
+/// Resolves female locomotion group selection for `model_hash`, using the catalog gender when
+/// known and falling back to the stock `CPedModelInfo +0x110` (`gen_female` / `lucia`) marker
+/// for unlisted NPC models (P2-5).
+pub(crate) fn resolve_ped_is_female(model_hash: u64, field_110: u32) -> bool {
+    match crate::metaped_wardrobe::model_gender(model_hash) {
+        crate::metaped_wardrobe::WardrobeGender::Female => true,
+        crate::metaped_wardrobe::WardrobeGender::Male => false,
+        crate::metaped_wardrobe::WardrobeGender::Any => {
+            model_hash == crate::loco_archetype::MP_BASE_FEMALE_MODEL
+                || field_110 == HUMANOID_LOCO_110_GEN_FEMALE
+                || field_110 == crate::loco_archetype::LOCO_GROUP_LUCIA
+        }
+    }
+}
+
+/// Shared main-script-thread helper that upgrades a humanoid `CPedModelInfo` record with full
+/// protagonist movement/weapon fields (including live Story Lucia/Jason `+0x1C0/+0x1D8` pointers).
+/// Returns `(fields_applied, has_meta_ptrs, is_female, is_humanoid)`.
+///
+/// # Safety
+/// Main script tick thread only; `model_info` must come from `engine_get_model_info_from_hash`.
+pub(crate) unsafe fn upgrade_ped_model_info_for_protagonist(
+    title: &DiscoveredTitle,
+    model_info: usize,
+    model_hash: u64,
+) -> (usize, bool, bool, bool) {
+    let Some(ws) = title.world_sync.as_ref() else {
+        return (0, false, false, false);
+    };
+    let (field_110, field_228) = if is_plausible_user_ptr(model_info)
+        && crate::discovery::is_readable_range(model_info, 0x248)
+    {
+        unsafe {
+            (
+                ((model_info + 0x110) as *const u32).read_unaligned(),
+                ((model_info + 0x228) as *const u32).read_unaligned(),
+            )
+        }
+    } else {
+        return (0, false, false, false);
+    };
+    let is_female = resolve_ped_is_female(model_hash, field_110);
+    if !is_humanoid_ped_model_info(model_hash, field_228, field_110) {
+        return (0, false, is_female, false);
+    }
+    let meta_ptrs = unsafe {
+        let lucia = engine_get_model_info_from_hash(
+            title.base,
+            ws,
+            crate::loco_archetype::STORY_LUCIA_MODEL,
+        )
+        .map(|(info, _, _)| info)
+        .unwrap_or(0);
+        let jason = engine_get_model_info_from_hash(
+            title.base,
+            ws,
+            crate::loco_archetype::STORY_JASON_MODEL,
+        )
+        .map(|(info, _, _)| info)
+        .unwrap_or(0);
+        crate::loco_archetype::read_shared_protagonist_meta_ptrs(lucia, jason)
+    };
+    let fields = unsafe {
+        crate::loco_archetype::apply_protagonist_movement_fields_full(
+            model_info,
+            model_hash,
+            is_female,
+            meta_ptrs,
+        )
+    };
+    (fields, meta_ptrs.is_some(), is_female, true)
+}
+
+/// Upgrades `model_hash`'s `CPedModelInfo` record BEFORE `create_player` instantiates the initial
+/// Save-Free Boot `LOCAL_PLAYER` ped (P1-5), so returning MP-base players whose saved model matches
+/// `DEFAULT_RP_PED_MODEL` never miss the protagonist movement & hip-fire upgrade.
+///
+/// Returns `true` when all protagonist fields (including live Story Lucia/Jason `+0x1C0/+0x1D8`
+/// pointers) were applied, or `false` if model records were not ready yet (so the runtime triggers
+/// a single post-connect re-swap once records are live).
+///
+/// # Safety
+/// Main script tick thread only.
+pub(crate) unsafe fn prepare_boot_ped_model_for_protagonist(
+    title: &DiscoveredTitle,
+    model_hash: u64,
+) -> bool {
+    let Some(ws) = title.world_sync.as_ref() else {
+        return false;
+    };
+    let Some((model_info, _, mtype)) =
+        (unsafe { engine_get_model_info_from_hash(title.base, ws, model_hash) })
+    else {
+        crate::diag_log::log(
+            "boot_move_fields",
+            &format!("model=0x{model_hash:016x} status=model_info_unavailable"),
+        );
+        return false;
+    };
+    if mtype != MODEL_TYPE_PED {
+        return false;
+    }
+    let (fields, has_ptrs, is_female, humanoid) =
+        unsafe { upgrade_ped_model_info_for_protagonist(title, model_info, model_hash) };
+    let ready = humanoid && has_ptrs && fields >= crate::loco_archetype::PROTAGONIST_FIELD_COUNT;
+    crate::diag_log::log(
+        "boot_move_fields",
+        &format!(
+            "model=0x{model_hash:016x} humanoid={humanoid} female={is_female} ptrs={has_ptrs} protagonist_fields={fields}/{} ready={ready}",
+            crate::loco_archetype::PROTAGONIST_FIELD_COUNT,
+        ),
+    );
+    ready
+}
+
 pub(crate) unsafe fn engine_get_model_info_from_hash(
     base: usize,
     ws: &ResolvedWorldSync,
@@ -8863,9 +9467,9 @@ unsafe fn engine_spawn_ped(
     params.write_u8(0x69, 1);
     params.write_u8(0x6d, 1);
     params.write_u8(0x73, 1);
-    // Assign explicit neutral relationship group (`REL_NO_RELATIONSHIP`) so remote peds never
-    // inherit `PLAYER` / `COMPANION` / `COP` and remain punchable in melee.
-    params.write_u32(0xa0, REL_GROUP_NO_RELATIONSHIP_HASH);
+    // Assign `REL_GROUP_CIVMALE` (`0x02B8FA80`) so remote player peds never inherit `PLAYER` /
+    // `COMPANION` / `COP` and support clean PvP aiming & damage without friendly-fire weapon lowering.
+    params.write_u32(0xa0, REL_GROUP_CIVMALE_HASH);
 
     let ped = untag_ptr(unsafe { create(params.0.as_mut_ptr()) });
     if ped < MIN_USER_ADDR {
@@ -9261,6 +9865,7 @@ unsafe fn engine_spawn_vehicle(
     base: usize,
     core: &ResolvedHostCore,
     ws: &ResolvedWorldSync,
+    cv: &ResolvedCombatVehicleSync,
     fw_model_id: u32,
     pos: [f32; 3],
     heading: f32,
@@ -9305,7 +9910,9 @@ unsafe fn engine_spawn_vehicle(
             "remote_veh_spawn_reject",
             &format!("veh=0x{veh:x} ent_type={ent_type:?} expected={ENTITY_TYPE_VEHICLE}"),
         );
-        unsafe { engine_destroy_vehicle(base, ws, veh) };
+        unsafe {
+            engine_destroy_vehicle(base, ws, cv, veh);
+        }
         return None;
     }
     unsafe {
@@ -9313,17 +9920,29 @@ unsafe fn engine_spawn_vehicle(
         queue_add(veh as *mut u8, 0);
     }
     let Some(handle) = read_u32_safe(veh + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
-        unsafe { engine_destroy_vehicle(base, ws, veh) };
+        unsafe {
+            engine_destroy_vehicle(base, ws, cv, veh);
+        }
         return None;
     };
     let Some(vtable) = read_usize_safe(veh).filter(|&v| v >= MIN_USER_ADDR) else {
-        unsafe { engine_destroy_vehicle(base, ws, veh) };
+        unsafe {
+            engine_destroy_vehicle(base, ws, cv, veh);
+        }
         return None;
     };
     Some((veh, handle, vtable))
 }
 
-unsafe fn engine_destroy_vehicle(base: usize, ws: &ResolvedWorldSync, veh: usize) {
+unsafe fn engine_destroy_vehicle(
+    base: usize,
+    ws: &ResolvedWorldSync,
+    cv: &ResolvedCombatVehicleSync,
+    veh: usize,
+) {
+    // Drop `veh` from RAGE9's pending-vehicle creation table before destroying so early-aborted
+    // or newly spawned vehicles never leave dangling handles in `NEW_VEH_TABLE_OFF`.
+    let _ = unsafe { engine_veh_pending_drop(base, cv, veh) };
     type DestroyFn = unsafe extern "C" fn(*mut u8, u8);
     let f: DestroyFn = unsafe { std::mem::transmute(base + ws.veh_destroy) };
     unsafe { f(veh as *mut u8, 0) };
@@ -9781,6 +10400,79 @@ pub struct LocalShotPlan {
     pub camera_aim: bool,
 }
 
+fn interpolated_state_to_player_state(
+    ist: americasm_proto::InterpolatedState,
+    latest_server_time_ms: u64,
+) -> PlayerState {
+    PlayerState {
+        player_id: ist.player_id,
+        tick_ms: latest_server_time_ms as u32,
+        pos: ist.pos,
+        heading: ist.heading,
+        vel: ist.vel,
+        ped_model: ist.ped_model,
+        weapon_hash: ist.weapon_hash,
+        flags: ist.flags,
+        veh_net_id: ist.veh_net_id,
+        veh_model: ist.veh_model,
+        veh_pos: ist.veh_pos,
+        veh_heading: ist.veh_heading,
+        seat_idx: ist.seat_idx,
+        ..PlayerState::default()
+    }
+}
+
+/// Collects remote targets for local shot planning at the shooter's current rendered/interpolated
+/// pose (`sample_at_server_time(render_ms)` or local-arrival `sample(fallback_local_ms)`), rather
+/// than raw `latest_state()`, so hit planning matches what the shooter actually sees.
+pub fn sample_shot_targets_from_peers<'a>(
+    peers: impl IntoIterator<Item = (PlayerId, &'a americasm_proto::interp::RemotePlayer)>,
+    render_ms: Option<u64>,
+    fallback_local_ms: u64,
+) -> Vec<(PlayerId, PlayerState)> {
+    peers
+        .into_iter()
+        .filter_map(|(pid, rp)| {
+            let ist = match render_ms {
+                Some(t) => rp.sample_at_server_time(t),
+                None => rp.sample(fallback_local_ms),
+            }?;
+            if americasm_proto::on_creator_stage(ist.pos) {
+                return None;
+            }
+            Some((
+                pid,
+                interpolated_state_to_player_state(ist, rp.latest_server_time_ms()),
+            ))
+        })
+        .collect()
+}
+
+/// Samples remote targets from `transport` at the current render clock (`render_server_time_ms`)
+/// for local shot planning, returning `(render_ms, rendered_targets)`.
+pub fn build_rendered_shot_targets(
+    transport: &mut americasm_proto::ClientTransport,
+) -> (Option<u64>, Vec<(PlayerId, PlayerState)>) {
+    let render_ms = transport.render_server_time_ms();
+    let mut targets = Vec::with_capacity(transport.remote_players().len());
+    transport.sample_remote_players_at(render_ms, |pid, ist, peer| {
+        if americasm_proto::on_creator_stage(ist.pos) {
+            return;
+        }
+        targets.push((
+            pid,
+            interpolated_state_to_player_state(ist, peer.latest_server_time_ms()),
+        ));
+    });
+    (render_ms, targets)
+}
+
+/// Returns the `WeaponFireEvent::client_time_ms` view timestamp (on the server timeline) for a
+/// local shot: prefers the shooter's actual `render_ms`, falling back to `estimated_server_ms`.
+pub fn shot_view_time_ms(render_ms: Option<u64>, estimated_server_ms: Option<u64>) -> u32 {
+    render_ms.or(estimated_server_ms).unwrap_or(0) as u32
+}
+
 /// Plans a local shot. With a weapon the camera is the aim, up and down included: the shot goes
 /// from the shooter's chest toward what the centre of the camera looks at (the first remote
 /// player along the camera ray, else a point far down it). A punch, or a shot without a usable
@@ -10159,10 +10851,15 @@ struct EquipWeaponRequest {
     _pad: u16,
 }
 
-/// Gives a ped `weapon_hash` and puts it in its hand (`0` = put away what it holds) with the
-/// engine's own `ped_equip_weapon_request`. A weapon the ped does not own is added to its
-/// inventory first and can appear a few frames later while its assets load. Works on remote
-/// avatars too. (The old path wrote a weapon info over a vtable pointer in the weapon manager.)
+/// Returns `true` when holstering to unarmed (`next_weapon == 0`) should also invoke
+/// `_HIDE_PED_WEAPONS` semantics so holstered firearms disappear cleanly on remote peds.
+#[inline]
+pub const fn should_hide_weapons_on_unarmed(prev_weapon: u32, next_weapon: u32) -> bool {
+    next_weapon == 0 && prev_weapon != 0
+}
+
+/// Gives a ped `weapon_hash` and puts it in its hand (`0` = holster & hide drawn weapon) with the
+/// engine's own `ped_equip_weapon_request` plus optional `_HIDE_PED_WEAPONS` semantics when unarmed.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid live `ped`.
@@ -10172,28 +10869,76 @@ pub unsafe fn engine_equip_ped_weapon(
     ped: usize,
     weapon_hash: u32,
 ) -> bool {
-    let Some(rva) = cv.ped_equip_weapon_request else {
-        return false;
-    };
     if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
         return false;
     }
     let norm = normalize_weapon_hash(weapon_hash);
-    let req = EquipWeaponRequest {
-        weapon_hash: norm,
-        variant: 0,
-        flags: if norm == 0 {
-            EQUIP_FLAGS_HOLSTER
-        } else {
-            EQUIP_FLAGS_DRAW
-        },
-        flags2: 0,
-        _pad: 0,
-    };
-    type EquipFn = unsafe extern "C" fn(*mut u8, *const EquipWeaponRequest);
-    let f: EquipFn = unsafe { std::mem::transmute(base + rva) };
-    unsafe { f(ped as *mut u8, &raw const req) };
-    true
+    let mut touched = false;
+    if let Some(rva) = cv.ped_equip_weapon_request {
+        let req = EquipWeaponRequest {
+            weapon_hash: norm,
+            variant: 0,
+            flags: if norm == 0 {
+                EQUIP_FLAGS_HOLSTER
+            } else {
+                EQUIP_FLAGS_DRAW
+            },
+            flags2: 0,
+            _pad: 0,
+        };
+        type EquipFn = unsafe extern "C" fn(*mut u8, *const EquipWeaponRequest);
+        let f: EquipFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(ped as *mut u8, &raw const req) };
+        touched = true;
+    }
+    if norm == 0 {
+        let native_hid = unsafe { entity_ptr_to_native_guid(base, cv, ped) }
+            .and_then(|ped_guid| {
+                let mut args = crate::native_hashes::args_hide_ped_weapons(ped_guid, 2, true);
+                // SAFETY: live ped on the main script thread; graceful no-op if not indexed.
+                unsafe {
+                    crate::native_invoker::invoke_sync_optional(
+                        crate::native_hashes::HIDE_PED_WEAPONS,
+                        &mut args,
+                    )
+                }
+            })
+            .is_some();
+        if native_hid {
+            touched = true;
+        } else if let Some(hide_rva) = cv.ped_hide_weapons {
+            type HideWeaponsFn = unsafe extern "C" fn(*mut u8, u8);
+            let hide_fn: HideWeaponsFn = unsafe { std::mem::transmute(base + hide_rva) };
+            unsafe { hide_fn(ped as *mut u8, 1) };
+            touched = true;
+        } else if let Some(unarmed_rva) = cv.weapon_ensure_unarmed {
+            type UnarmedFn = unsafe extern "C" fn(*mut u8);
+            let f: UnarmedFn = unsafe { std::mem::transmute(base + unarmed_rva) };
+            unsafe { f(ped as *mut u8) };
+            touched = true;
+        }
+    } else {
+        // Symmetric unhide on weapon draw (`HIDE_PED_WEAPONS(ped, 0, false)`), falling back to AOB.
+        let native_shown = unsafe { entity_ptr_to_native_guid(base, cv, ped) }
+            .and_then(|ped_guid| {
+                let mut args = crate::native_hashes::args_hide_ped_weapons(ped_guid, 0, false);
+                unsafe {
+                    crate::native_invoker::invoke_sync_optional(
+                        crate::native_hashes::HIDE_PED_WEAPONS,
+                        &mut args,
+                    )
+                }
+            })
+            .is_some();
+        if native_shown {
+            touched = true;
+        } else if let Some(hide_rva) = cv.ped_hide_weapons {
+            type HideWeaponsFn = unsafe extern "C" fn(*mut u8, u8);
+            let hide_fn: HideWeaponsFn = unsafe { std::mem::transmute(base + hide_rva) };
+            unsafe { hide_fn(ped as *mut u8, 0) };
+        }
+    }
+    touched
 }
 
 /// Reads an entity's live health via AOB-resolved `entity_get_health`.
@@ -11360,6 +12105,13 @@ pub unsafe fn engine_set_ped_health(
     if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
         return false;
     }
+    // Simplified/distant ped guard: skip health mutations if the ped lacks a health component
+    // (`CPed::SetHealth` crashes with a null dereference on simplified peds without one).
+    let has_health = unsafe { ped_has_health_component(base, cv, ped) };
+    if !ped_guard_allows_op(has_health) {
+        PED_SIMPLIFIED_GUARD_SKIPS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     if !downed
         && server_health >= SERVER_HEALTH_FULL
         && let Some(rva) = cv.ped_health_refill
@@ -12168,11 +12920,1666 @@ unsafe fn engine_apply_vehicle_visuals(
     }
 
     if let Some(hp) = bag_as_f32(state_bags.get(target, "veh:body_hp")) {
-        rv.last_body_hp = Some(hp.clamp(0.0, 1000.0));
+        let unit = normalize_vehicle_health_unit(hp);
+        if rv.last_body_hp.is_none_or(|prev| (prev - unit).abs() > 1e-3)
+            && let Some(veh_guid) = unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }
+        {
+            let mut args = crate::native_hashes::args_set_vehicle_health_01(veh_guid, unit);
+            // SAFETY: live remote vehicle on the main script thread; only cache on `Some(_)`.
+            if unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_VEHICLE_BODY_HEALTH,
+                    &mut args,
+                )
+            }
+            .is_some()
+            {
+                rv.last_body_hp = Some(unit);
+            }
+        }
     }
     if let Some(hp) = bag_as_f32(state_bags.get(target, "veh:engine_hp")) {
-        rv.last_engine_hp = Some(hp.clamp(0.0, 1000.0));
+        let unit = normalize_vehicle_health_unit(hp);
+        if rv.last_engine_hp.is_none_or(|prev| (prev - unit).abs() > 1e-3)
+            && let Some(veh_guid) = unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }
+        {
+            let mut args = crate::native_hashes::args_set_vehicle_health_01(veh_guid, unit);
+            // SAFETY: live remote vehicle on the main script thread; only cache on `Some(_)`.
+            if unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_VEHICLE_ENGINE_HEALTH,
+                    &mut args,
+                )
+            }
+            .is_some()
+            {
+                rv.last_engine_hp = Some(unit);
+            }
+        }
     }
+}
+
+/// Normalizes vehicle `BODY_HEALTH` / `ENGINE_HEALTH` onto RAGE9's native `0.0..=1.0` scale,
+/// maintaining backwards compatibility with 2.0 wire / script values sent on the legacy `0..=1000`
+/// scale.
+#[inline]
+pub fn normalize_vehicle_health_unit(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    if raw <= 1.0 {
+        raw
+    } else {
+        (raw / 1000.0).clamp(0.0, 1.0)
+    }
+}
+
+/// Encodes a RAGE9 `0.0..=1.0` vehicle health value onto a compact `0..=250` wire byte.
+#[inline]
+pub fn vehicle_health_unit_to_u8(unit: f32) -> u8 {
+    if !unit.is_finite() || unit <= 0.0 {
+        0
+    } else {
+        (unit.clamp(0.0, 1.0) * 250.0).round() as u8
+    }
+}
+
+/// Decodes a compact `0..=250` wire vehicle health byte back to RAGE9's `0.0..=1.0` unit scale.
+#[inline]
+pub fn vehicle_health_u8_to_unit(encoded: u8) -> f32 {
+    (f32::from(encoded) / 250.0).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// V3.0 Engine Feel: Pending-Vehicle Overflow Drop, Simplified-Ped Guards,
+// Validated Passenger Seats, Vehicle Appearance (0x1E), PvP & World Objects
+// ---------------------------------------------------------------------------
+
+static VEH_PENDING_DROPPED: AtomicU64 = AtomicU64::new(0);
+static PED_SIMPLIFIED_GUARD_SKIPS: AtomicU64 = AtomicU64::new(0);
+static PASSENGER_SEAT_REJECTED: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic count of vehicles cleanly dropped from RAGE9's 100-slot pending creation set.
+#[inline]
+pub fn veh_pending_dropped_count() -> u64 {
+    VEH_PENDING_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Diagnostic count of ped operations skipped by the simplified/distant ped component guard.
+#[inline]
+pub fn ped_simplified_guard_skips_count() -> u64 {
+    PED_SIMPLIFIED_GUARD_SKIPS.load(Ordering::Relaxed)
+}
+
+/// Diagnostic count of invalid/full passenger seat placements cleanly rejected before warp.
+#[inline]
+pub fn passenger_seat_rejected_count() -> u64 {
+    PASSENGER_SEAT_REJECTED.load(Ordering::Relaxed)
+}
+
+/// Pure check whether a fixed 100-slot pending-creation table header (`capacity`, `count`) and
+/// `ids[..count]` currently contain `entity_id`.
+pub fn pending_set_contains_id(capacity: u32, count: u32, ids: &[u32], entity_id: u32) -> bool {
+    if entity_id == 0 || capacity != NEW_VEH_TABLE_CAPACITY || count == 0 || count > capacity {
+        return false;
+    }
+    let n = (count as usize).min(ids.len());
+    ids[..n].contains(&entity_id)
+}
+
+/// Drops `veh` from RAGE9's 100-slot pending-vehicle creation set (`[world_entity_mgr + 0x3290]`,
+/// write lock `[+0x3458]`) via AOB-resolved `veh_pending_drop` before early-abort destruction so
+/// failed spawns can never overflow onto the adjacent object lock word and deadlock the title.
+///
+/// # Safety
+/// Main script thread only with verified `base` and `cv`.
+pub unsafe fn engine_veh_pending_drop(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh: usize,
+) -> bool {
+    let (Some(mgr_rva), Some(drop_rva)) = (cv.world_entity_mgr, cv.veh_pending_drop) else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(veh) {
+        return false;
+    }
+    let Some(mgr) = read_usize_safe(base + mgr_rva).filter(|&p| is_plausible_user_ptr(p)) else {
+        return false;
+    };
+    let Some(ent_id) = read_u32_safe(veh + ENTITY_HANDLE_OFF).filter(|&id| id != 0) else {
+        return false;
+    };
+    let Some(cap) = read_u32_safe(mgr + NEW_VEH_TABLE_OFF) else {
+        return false;
+    };
+    let Some(count) = read_u32_safe(mgr + NEW_VEH_TABLE_OFF + 4) else {
+        return false;
+    };
+    if cap != NEW_VEH_TABLE_CAPACITY || count == 0 || count > cap {
+        return false;
+    }
+    let ids_addr = mgr + NEW_VEH_TABLE_OFF + 8;
+    let byte_len = (count as usize) * 4;
+    if !is_readable_range(ids_addr, byte_len) {
+        return false;
+    }
+    let mut ids = [0u32; NEW_VEH_TABLE_CAPACITY as usize];
+    for (i, slot) in ids.iter_mut().take(count as usize).enumerate() {
+        *slot = read_u32_safe(ids_addr + i * 4).unwrap_or(0);
+    }
+    if !pending_set_contains_id(cap, count, &ids, ent_id) {
+        return false;
+    }
+    americasm_hook::ffi_guard("world_sync::veh_pending_drop", false, || {
+        type DropFn = unsafe extern "C" fn(usize, usize);
+        let f: DropFn = unsafe { std::mem::transmute(base + drop_rva) };
+        unsafe { f(mgr, veh) };
+        VEH_PENDING_DROPPED.fetch_add(1, Ordering::Relaxed);
+        true
+    })
+}
+
+/// Pure simplified-ped component guard policy:
+/// - `Some(true)`: component verified present -> allow operation.
+/// - `Some(false)`: simplified/distant ped lacks component -> BLOCK to prevent null-deref crash.
+/// - `None`: component lookup signature absent on this build -> degrade gracefully (allow).
+#[inline]
+pub const fn ped_guard_allows_op(has_component: Option<bool>) -> bool {
+    !matches!(has_component, Some(false))
+}
+
+/// Checks via AOB-resolved `ped_comp_armor_get` whether `ped` currently owns a live health/armor
+/// component. Returns `None` if the lookup signature is absent (graceful degradation).
+///
+/// # Safety
+/// Main script thread only with validated live `ped`.
+pub unsafe fn ped_has_health_component(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+) -> Option<bool> {
+    let rva = cv.ped_comp_armor_get?;
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return Some(false);
+    }
+    let Some(handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF).filter(|&h| is_valid_ped_handle(h))
+    else {
+        return Some(false);
+    };
+    Some(americasm_hook::ffi_guard(
+        "world_sync::ped_has_health_component",
+        false,
+        || {
+            type LookupFn = unsafe extern "C" fn(u32) -> usize;
+            let f: LookupFn = unsafe { std::mem::transmute(base + rva) };
+            let comp = untag_ptr(unsafe { f(handle) } as u64);
+            is_plausible_user_ptr(comp)
+        },
+    ))
+}
+
+/// Checks via AOB-resolved `ped_comp_intelligence_get` (component `0x46`) whether `ped` currently
+/// owns a live task/intelligence component. Returns `None` if the lookup signature is absent.
+///
+/// # Safety
+/// Main script thread only with validated live `ped`.
+pub unsafe fn ped_has_task_component(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped: usize,
+) -> Option<bool> {
+    let rva = ext.ped_comp_intelligence?;
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return Some(false);
+    }
+    let Some(handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF).filter(|&h| is_valid_ped_handle(h))
+    else {
+        return Some(false);
+    };
+    Some(americasm_hook::ffi_guard(
+        "world_sync::ped_has_task_component",
+        false,
+        || {
+            type LookupFn = unsafe extern "C" fn(u32) -> usize;
+            let f: LookupFn = unsafe { std::mem::transmute(base + rva) };
+            let comp = untag_ptr(unsafe { f(handle) } as u64);
+            is_plausible_user_ptr(comp)
+        },
+    ))
+}
+
+/// Optional engine-on + handbrake-release helper invoked once when starting near-tier physics drive.
+/// Prefers `.pdata`-indexed `SET_VEHICLE_ENGINE_ON` / `SET_VEHICLE_HANDBRAKE` via
+/// [`crate::native_invoker::invoke_sync`] and falls back cleanly to AOB setters when not indexed.
+///
+/// # Safety
+/// Main script thread only with validated live `veh_ptr`.
+unsafe fn engine_set_veh_engine_and_handbrake(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    engine_on: bool,
+    handbrake: bool,
+) {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(veh_ptr) {
+        return;
+    }
+    let veh_guid = unsafe { entity_ptr_to_native_guid(base, cv, veh_ptr) };
+    let engine_via_native = veh_guid
+        .and_then(|g| {
+            let mut args =
+                crate::native_hashes::args_set_vehicle_engine_on(g, engine_on, true, false);
+            unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_VEHICLE_ENGINE_ON,
+                    &mut args,
+                )
+            }
+        })
+        .is_some();
+    if !engine_via_native && let Some(rva) = cv.veh_set_engine_on {
+        type EngineOnFn = unsafe extern "C" fn(*mut u8, u8, u8, u8);
+        let f: EngineOnFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(veh_ptr as *mut u8, u8::from(engine_on), 1, 0) };
+    }
+    let brake_via_native = veh_guid
+        .and_then(|g| {
+            let mut args = crate::native_hashes::args_set_vehicle_handbrake(g, handbrake);
+            unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_VEHICLE_HANDBRAKE,
+                    &mut args,
+                )
+            }
+        })
+        .is_some();
+    if !brake_via_native && let Some(rva) = cv.veh_set_handbrake {
+        type BrakeFn = unsafe extern "C" fn(*mut u8, u8);
+        let f: BrakeFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(veh_ptr as *mut u8, u8::from(handbrake)) };
+    }
+}
+
+/// RAGE9 `PLAYER` relationship group hash (`JOAAT("PLAYER") = 0x6F0783F5`).
+pub const REL_GROUP_PLAYER_HASH: u32 = 0x6F07_83F5;
+
+/// Pure decision helper preventing near-tier physics `Drive` from fighting an unconditional hard
+/// matrix write, and avoiding double-warp writes on `Warp`.
+#[inline]
+pub const fn should_skip_hard_matrix_write(
+    drive_cmd: Option<&NearVehicleDriveCmd>,
+    warp: bool,
+) -> bool {
+    if warp {
+        return false;
+    }
+    matches!(drive_cmd, Some(NearVehicleDriveCmd::Drive { .. }))
+}
+
+/// Applies an authoritative [`RemotePedPvpPlan`] to a live remote player ped using `.pdata`-indexed
+/// RAGE9 natives (`SET_ENTITY_CAN_BE_DAMAGED`, `SET_ENTITY_INVINCIBLE`, `SET_PED_CAN_RAGDOLL`,
+/// `SET_RELATIONSHIP_BETWEEN_GROUPS`) with graceful AOB fallback when a native is not indexed.
+///
+/// # Safety
+/// Main script thread only with validated live `ped_ptr`.
+pub unsafe fn engine_apply_remote_ped_pvp(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_ptr: usize,
+    plan: RemotePedPvpPlan,
+) -> bool {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped_ptr) {
+        return false;
+    }
+    let ped_guid = unsafe { entity_ptr_to_native_guid(base, cv, ped_ptr) };
+    let mut touched = false;
+    if let Some(rva) = cv.ped_set_relationship_group {
+        type SetRelFn = unsafe extern "C" fn(*mut u8, u32);
+        let f: SetRelFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(ped_ptr as *mut u8, plan.relationship_group) };
+        touched = true;
+    }
+    {
+        // Relationship `3` = neutral, `5` = hate (`PLAYER` <-> `CIVMALE` bidirectionally).
+        let rel = if plan.can_be_damaged { 5 } else { 3 };
+        for (g1, g2) in [
+            (REL_GROUP_PLAYER_HASH, plan.relationship_group),
+            (plan.relationship_group, REL_GROUP_PLAYER_HASH),
+        ] {
+            let mut rel_args =
+                crate::native_hashes::args_set_relationship_between_groups(rel, g1, g2);
+            if unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_RELATIONSHIP_BETWEEN_GROUPS,
+                    &mut rel_args,
+                )
+            }
+            .is_some()
+            {
+                touched = true;
+            }
+        }
+    }
+    let dmg_via_native = ped_guid
+        .and_then(|g| {
+            let mut args =
+                crate::native_hashes::args_set_entity_can_be_damaged(g, plan.can_be_damaged);
+            unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_ENTITY_CAN_BE_DAMAGED,
+                    &mut args,
+                )
+            }
+        })
+        .is_some();
+    if dmg_via_native {
+        touched = true;
+    } else if let Some(rva) = cv.entity_set_can_be_damaged {
+        type SetDmgFn = unsafe extern "C" fn(*mut u8, u8);
+        let f: SetDmgFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(ped_ptr as *mut u8, u8::from(plan.can_be_damaged)) };
+        touched = true;
+    }
+    let inv_via_native = ped_guid
+        .and_then(|g| {
+            let mut args = crate::native_hashes::args_set_entity_invincible(g, plan.invincible);
+            unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_ENTITY_INVINCIBLE,
+                    &mut args,
+                )
+            }
+        })
+        .is_some();
+    if inv_via_native || unsafe { engine_set_ped_invincible(base, cv, ped_ptr, plan.invincible) } {
+        touched = true;
+    }
+    let rag_via_native = ped_guid
+        .and_then(|g| {
+            let mut args = crate::native_hashes::args_set_ped_can_ragdoll(g, plan.can_ragdoll);
+            unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_PED_CAN_RAGDOLL,
+                    &mut args,
+                )
+            }
+        })
+        .is_some();
+    if rag_via_native {
+        touched = true;
+    } else if let Some(rva) = cv.ped_set_can_ragdoll {
+        type SetCanRagFn = unsafe extern "C" fn(*mut u8, u8);
+        let f: SetCanRagFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(ped_ptr as *mut u8, u8::from(plan.can_ragdoll)) };
+        touched = true;
+    }
+    touched
+}
+
+/// Warps `ped_ptr` into `veh_ptr` after validating seat bounds (`GET_VEHICLE_MAX_PASSENGERS`) and
+/// free-seat occupancy (`IS_VEHICLE_SEAT_FREE` + [`select_validated_passenger_seat`]) so invalid
+/// seat indices never crash the game. Falls back to `SET_PED_INTO_VEHICLE` via
+/// [`crate::native_invoker::invoke_sync`] when the direct AOB warp setter is unavailable.
+///
+/// # Safety
+/// Main script thread only with valid live `ped_ptr` and `veh_ptr`.
+pub unsafe fn engine_warp_ped_into_vehicle_seat_validated(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_ptr: usize,
+    veh_ptr: usize,
+    requested_seat: i8,
+    observed_driver: Option<i8>,
+    entries: Option<&[u32; VEH_SEAT_COUNT]>,
+) -> bool {
+    if !(0..=MAX_VEHICLE_SEAT_IDX).contains(&requested_seat) {
+        PASSENGER_SEAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let veh_guid = unsafe { entity_ptr_to_native_guid(base, cv, veh_ptr) };
+    let native_max_passengers = veh_guid.and_then(|g| {
+        let mut args = crate::native_hashes::args_get_vehicle_max_passengers(g);
+        let ret = unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::GET_VEHICLE_MAX_PASSENGERS,
+                &mut args,
+            )
+        }?;
+        let n = ret.as_i32();
+        (n >= 0).then_some((n as usize).min(VEH_SEAT_COUNT - 1))
+    });
+    let max_passengers = native_max_passengers.unwrap_or(VEH_SEAT_COUNT - 1);
+
+    let target_seat = if let Some(seat_entries) = entries {
+        let occ = self::vehicle_seats::occupied_for_yield(seat_entries, observed_driver);
+        match select_validated_passenger_seat(requested_seat, max_passengers, &occ) {
+            Some(s) => s,
+            None => {
+                PASSENGER_SEAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+    } else if requested_seat as usize > max_passengers {
+        PASSENGER_SEAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    } else {
+        requested_seat
+    };
+
+    // RAGE9 native seat indices: `-1` = driver, `0..` = passengers (`target_seat - 1`).
+    let native_seat = i32::from(target_seat) - 1;
+    if let Some(g) = veh_guid {
+        let mut free_args = crate::native_hashes::args_is_vehicle_seat_free(g, native_seat);
+        if let Some(ret) = unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::IS_VEHICLE_SEAT_FREE,
+                &mut free_args,
+            )
+        } && !ret.as_bool()
+        {
+            PASSENGER_SEAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+
+    if unsafe { engine_warp_ped_into_vehicle_seat(base, cv, ped_ptr, veh_ptr, target_seat) } {
+        return true;
+    }
+    if let (Some(pg), Some(vg)) = (unsafe { entity_ptr_to_native_guid(base, cv, ped_ptr) }, veh_guid) {
+        let mut warp_args = crate::native_hashes::args_set_ped_into_vehicle(pg, vg, native_seat);
+        return unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::SET_PED_INTO_VEHICLE,
+                &mut warp_args,
+            )
+        }
+        .is_some();
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// V3.0 Synchronous Native Bridge (`world_sync` <-> `native_invoker::invoke_sync`)
+// ---------------------------------------------------------------------------
+
+/// Number of vehicle doors inspected by [`sync_vehicle_condition_read_with`].
+pub const MAX_SYNC_VEHICLE_DOORS: usize = 6;
+/// Number of vehicle tyres inspected by [`sync_vehicle_condition_read_with`].
+pub const MAX_SYNC_VEHICLE_TYRES: usize = 8;
+/// Number of vehicle windows inspected by [`sync_vehicle_condition_read_with`].
+pub const MAX_SYNC_VEHICLE_WINDOWS: usize = 8;
+
+/// Pure, unit-testable `GameRef` resolver wrapper used by [`entity_ptr_to_native_guid`].
+/// Rejects invalid entity pointers and zero/unresolved script references (`lo == 0`).
+#[inline]
+pub fn resolve_entity_script_ref_with<F>(
+    entity_ptr: usize,
+    get_ref: F,
+) -> Option<crate::native_invoker::NativeGuid>
+where
+    F: FnOnce(usize) -> [u64; 2],
+{
+    if !is_plausible_user_ptr(entity_ptr) {
+        return None;
+    }
+    let raw = get_ref(entity_ptr);
+    if raw[0] == 0 {
+        return None;
+    }
+    Some(crate::native_invoker::NativeGuid(raw))
+}
+
+/// Converts a live `CEntity` pointer into its real 16-byte RAGE9 `GameRef`
+/// ([`crate::native_invoker::NativeGuid`]) by invoking AOB-resolved
+/// `entity_get_script_ref(CEntity*, GameRef* out16)`.
+///
+/// Returns `None` whenever `entity_get_script_ref` is unresolved, the pointer is invalid, or the
+/// returned `GameRef` is zero — allowing callers to fall back cleanly to AOB setters.
+///
+/// # Safety
+/// Must run on the main script thread with a valid live `entity_ptr`.
+pub unsafe fn entity_ptr_to_native_guid(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    entity_ptr: usize,
+) -> Option<crate::native_invoker::NativeGuid> {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(entity_ptr) {
+        return None;
+    }
+    let ref_rva = cv.entity_get_script_ref?;
+    americasm_hook::ffi_guard("world_sync::entity_get_script_ref", None, || {
+        type LockFn = unsafe extern "C" fn(*mut u8);
+        type GetRefFn = unsafe extern "C" fn(*mut u8, *mut GameRef);
+        let get_ref: GetRefFn = unsafe { std::mem::transmute(base + ref_rva) };
+        let lock_triple = match (
+            cv.script_lock_object,
+            cv.script_lock_enter,
+            cv.script_lock_leave,
+        ) {
+            (Some(obj_rva), Some(enter_rva), Some(leave_rva)) => Some((
+                (base + obj_rva) as *mut u8,
+                unsafe { std::mem::transmute::<usize, LockFn>(base + enter_rva) },
+                unsafe { std::mem::transmute::<usize, LockFn>(base + leave_rva) },
+            )),
+            _ => None,
+        };
+        resolve_entity_script_ref_with(entity_ptr, |ptr| {
+            let mut script_ref = GameRef([0; 2]);
+            if let Some((lock, enter, leave)) = lock_triple {
+                unsafe { enter(lock) };
+                unsafe { get_ref(ptr as *mut u8, &raw mut script_ref) };
+                unsafe { leave(lock) };
+            } else {
+                unsafe { get_ref(ptr as *mut u8, &raw mut script_ref) };
+            }
+            script_ref.0
+        })
+    })
+}
+
+/// Compact replicated snapshot of RAGE9 vehicle condition (normalized `0.0..=1.0` body/engine
+/// health plus door, tyre, and window bitmasks) backed by the 14 vehicle condition natives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleConditionSnapshot {
+    pub body_health_01: f32,
+    pub engine_health_01: f32,
+    pub door_open_mask: u8,
+    pub door_damaged_mask: u8,
+    pub tyre_burst_mask: u8,
+    pub window_broken_mask: u8,
+}
+
+impl Default for VehicleConditionSnapshot {
+    fn default() -> Self {
+        Self {
+            body_health_01: 1.0,
+            engine_health_01: 1.0,
+            door_open_mask: 0,
+            door_damaged_mask: 0,
+            tyre_burst_mask: 0,
+            window_broken_mask: 0,
+        }
+    }
+}
+
+impl VehicleConditionSnapshot {
+    /// Returns `true` when the vehicle has zero open/damaged doors, zero burst tyres, zero broken
+    /// windows, and full (`>= 0.999`) body and engine health.
+    #[inline]
+    pub fn is_pristine(&self) -> bool {
+        self.door_open_mask == 0
+            && self.door_damaged_mask == 0
+            && self.tyre_burst_mask == 0
+            && self.window_broken_mask == 0
+            && self.body_health_01 >= 0.999
+            && self.engine_health_01 >= 0.999
+    }
+}
+
+/// Pure, unit-testable reader for all 6 vehicle condition query natives
+/// (`GET_VEHICLE_BODY_HEALTH`, `GET_VEHICLE_ENGINE_HEALTH`, `IS_VEHICLE_DOOR_FULLY_OPEN`,
+/// `IS_VEHICLE_DOOR_DAMAGED`, `IS_VEHICLE_TYRE_BURST`, `IS_VEHICLE_WINDOW_INTACT`).
+///
+/// Degrades gracefully: returns `None` when none of the query natives are indexed.
+pub fn sync_vehicle_condition_read_with<F>(
+    index: &crate::native_invoker::NativeIndex,
+    active: bool,
+    expected_tid: u32,
+    current_tid: u32,
+    veh: crate::native_invoker::NativeGuid,
+    mut exec_fn: F,
+) -> Option<VehicleConditionSnapshot>
+where
+    F: FnMut(usize, &mut crate::native_invoker::NativeCallContext),
+{
+    use crate::native_hashes as nh;
+    use crate::native_invoker::invoke_sync_with;
+
+    let mut any_indexed = false;
+    let mut snap = VehicleConditionSnapshot::default();
+
+    let mut body_args = nh::args_get_vehicle_health_01(veh);
+    if let Ok(ret) = invoke_sync_with(
+        nh::GET_VEHICLE_BODY_HEALTH,
+        &mut body_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    ) {
+        snap.body_health_01 = normalize_vehicle_health_unit(ret.as_f32());
+        any_indexed = true;
+    }
+
+    let mut eng_args = nh::args_get_vehicle_health_01(veh);
+    if let Ok(ret) = invoke_sync_with(
+        nh::GET_VEHICLE_ENGINE_HEALTH,
+        &mut eng_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    ) {
+        snap.engine_health_01 = normalize_vehicle_health_unit(ret.as_f32());
+        any_indexed = true;
+    }
+
+    for door in 0..MAX_SYNC_VEHICLE_DOORS {
+        let mut open_args = nh::args_is_vehicle_door_query(veh, door as i32);
+        if let Ok(ret) = invoke_sync_with(
+            nh::IS_VEHICLE_DOOR_FULLY_OPEN,
+            &mut open_args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        ) {
+            if ret.as_bool() {
+                snap.door_open_mask |= 1 << door;
+            }
+            any_indexed = true;
+        }
+        let mut dmg_args = nh::args_is_vehicle_door_query(veh, door as i32);
+        if let Ok(ret) = invoke_sync_with(
+            nh::IS_VEHICLE_DOOR_DAMAGED,
+            &mut dmg_args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        ) {
+            if ret.as_bool() {
+                snap.door_damaged_mask |= 1 << door;
+            }
+            any_indexed = true;
+        }
+    }
+
+    for wheel in 0..MAX_SYNC_VEHICLE_TYRES {
+        let mut tyre_args = nh::args_is_vehicle_tyre_burst(veh, wheel as i32, false);
+        if let Ok(ret) = invoke_sync_with(
+            nh::IS_VEHICLE_TYRE_BURST,
+            &mut tyre_args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        ) {
+            if ret.as_bool() {
+                snap.tyre_burst_mask |= 1 << wheel;
+            }
+            any_indexed = true;
+        }
+    }
+
+    for win in 0..MAX_SYNC_VEHICLE_WINDOWS {
+        let mut win_args = nh::args_is_vehicle_window_intact(veh, win as i32);
+        if let Ok(ret) = invoke_sync_with(
+            nh::IS_VEHICLE_WINDOW_INTACT,
+            &mut win_args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        ) {
+            if !ret.as_bool() {
+                snap.window_broken_mask |= 1 << win;
+            }
+            any_indexed = true;
+        }
+    }
+
+    any_indexed.then_some(snap)
+}
+
+/// Reads live vehicle condition via the global `.pdata`-indexed `invoke_sync` table.
+///
+/// # Safety
+/// Main script thread only with a valid live vehicle GUID.
+pub unsafe fn sync_vehicle_condition_read(
+    veh: crate::native_invoker::NativeGuid,
+) -> Option<VehicleConditionSnapshot> {
+    use crate::native_hashes as nh;
+    use crate::native_invoker::invoke_sync_optional;
+
+    let mut any_indexed = false;
+    let mut snap = VehicleConditionSnapshot::default();
+
+    let mut body_args = nh::args_get_vehicle_health_01(veh);
+    if let Some(ret) = unsafe { invoke_sync_optional(nh::GET_VEHICLE_BODY_HEALTH, &mut body_args) }
+    {
+        snap.body_health_01 = normalize_vehicle_health_unit(ret.as_f32());
+        any_indexed = true;
+    }
+    let mut eng_args = nh::args_get_vehicle_health_01(veh);
+    if let Some(ret) = unsafe { invoke_sync_optional(nh::GET_VEHICLE_ENGINE_HEALTH, &mut eng_args) }
+    {
+        snap.engine_health_01 = normalize_vehicle_health_unit(ret.as_f32());
+        any_indexed = true;
+    }
+    for door in 0..MAX_SYNC_VEHICLE_DOORS {
+        let mut open_args = nh::args_is_vehicle_door_query(veh, door as i32);
+        if let Some(ret) =
+            unsafe { invoke_sync_optional(nh::IS_VEHICLE_DOOR_FULLY_OPEN, &mut open_args) }
+        {
+            if ret.as_bool() {
+                snap.door_open_mask |= 1 << door;
+            }
+            any_indexed = true;
+        }
+        let mut dmg_args = nh::args_is_vehicle_door_query(veh, door as i32);
+        if let Some(ret) =
+            unsafe { invoke_sync_optional(nh::IS_VEHICLE_DOOR_DAMAGED, &mut dmg_args) }
+        {
+            if ret.as_bool() {
+                snap.door_damaged_mask |= 1 << door;
+            }
+            any_indexed = true;
+        }
+    }
+    for wheel in 0..MAX_SYNC_VEHICLE_TYRES {
+        let mut tyre_args = nh::args_is_vehicle_tyre_burst(veh, wheel as i32, false);
+        if let Some(ret) =
+            unsafe { invoke_sync_optional(nh::IS_VEHICLE_TYRE_BURST, &mut tyre_args) }
+        {
+            if ret.as_bool() {
+                snap.tyre_burst_mask |= 1 << wheel;
+            }
+            any_indexed = true;
+        }
+    }
+    for win in 0..MAX_SYNC_VEHICLE_WINDOWS {
+        let mut win_args = nh::args_is_vehicle_window_intact(veh, win as i32);
+        if let Some(ret) =
+            unsafe { invoke_sync_optional(nh::IS_VEHICLE_WINDOW_INTACT, &mut win_args) }
+        {
+            if !ret.as_bool() {
+                snap.window_broken_mask |= 1 << win;
+            }
+            any_indexed = true;
+        }
+    }
+    any_indexed.then_some(snap)
+}
+
+/// Pure, unit-testable applier for all 8 vehicle condition mutator natives
+/// (`SET_VEHICLE_FIXED`, `SET_VEHICLE_BODY_HEALTH`, `SET_VEHICLE_ENGINE_HEALTH`,
+/// `SET_VEHICLE_DOOR_OPEN`, `SET_VEHICLE_DOOR_SHUT`, `SET_VEHICLE_DOOR_BROKEN`,
+/// `SET_VEHICLE_TYRE_BURST`, `SET_VEHICLE_TYRE_FIXED`, `REMOVE_VEHICLE_WINDOW`).
+///
+/// Returns the number of native calls executed (gracefully skipping unindexed hashes).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_vehicle_condition_apply_with<F>(
+    index: &crate::native_invoker::NativeIndex,
+    active: bool,
+    expected_tid: u32,
+    current_tid: u32,
+    veh: crate::native_invoker::NativeGuid,
+    prev: Option<&VehicleConditionSnapshot>,
+    desired: &VehicleConditionSnapshot,
+    mut exec_fn: F,
+) -> usize
+where
+    F: FnMut(usize, &mut crate::native_invoker::NativeCallContext),
+{
+    use crate::native_hashes as nh;
+    use crate::native_invoker::invoke_sync_with;
+
+    let mut calls = 0usize;
+    let body_01 = normalize_vehicle_health_unit(desired.body_health_01);
+    let eng_01 = normalize_vehicle_health_unit(desired.engine_health_01);
+
+    // Full repair transition when going from damaged/broken back to pristine.
+    if desired.is_pristine() && prev.is_some_and(|p| !p.is_pristine()) {
+        let mut fix_args = nh::args_set_vehicle_fixed(veh);
+        if invoke_sync_with(
+            nh::SET_VEHICLE_FIXED,
+            &mut fix_args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+
+    if prev.is_none_or(|p| (p.body_health_01 - body_01).abs() > 1e-3) {
+        let mut args = nh::args_set_vehicle_health_01(veh, body_01);
+        if invoke_sync_with(
+            nh::SET_VEHICLE_BODY_HEALTH,
+            &mut args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+
+    if prev.is_none_or(|p| (p.engine_health_01 - eng_01).abs() > 1e-3) {
+        let mut args = nh::args_set_vehicle_health_01(veh, eng_01);
+        if invoke_sync_with(
+            nh::SET_VEHICLE_ENGINE_HEALTH,
+            &mut args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+
+    let prev_open = prev.map_or(0, |p| p.door_open_mask);
+    let prev_dmg = prev.map_or(0, |p| p.door_damaged_mask);
+    for door in 0..MAX_SYNC_VEHICLE_DOORS {
+        let bit = 1u8 << door;
+        if (desired.door_damaged_mask & bit) != 0 && (prev_dmg & bit) == 0 {
+            let mut args = nh::args_set_vehicle_door_broken(veh, door as i32, false);
+            if invoke_sync_with(
+                nh::SET_VEHICLE_DOOR_BROKEN,
+                &mut args,
+                index,
+                active,
+                expected_tid,
+                current_tid,
+                &mut exec_fn,
+            )
+            .is_ok()
+            {
+                calls += 1;
+            }
+        } else if (desired.door_open_mask & bit) != (prev_open & bit) {
+            if (desired.door_open_mask & bit) != 0 {
+                let mut args = nh::args_set_vehicle_door_open(veh, door as i32, false, false);
+                if invoke_sync_with(
+                    nh::SET_VEHICLE_DOOR_OPEN,
+                    &mut args,
+                    index,
+                    active,
+                    expected_tid,
+                    current_tid,
+                    &mut exec_fn,
+                )
+                .is_ok()
+                {
+                    calls += 1;
+                }
+            } else {
+                let mut args = nh::args_set_vehicle_door_shut(veh, door as i32, false);
+                if invoke_sync_with(
+                    nh::SET_VEHICLE_DOOR_SHUT,
+                    &mut args,
+                    index,
+                    active,
+                    expected_tid,
+                    current_tid,
+                    &mut exec_fn,
+                )
+                .is_ok()
+                {
+                    calls += 1;
+                }
+            }
+        }
+    }
+
+    let prev_tyres = prev.map_or(0, |p| p.tyre_burst_mask);
+    for wheel in 0..MAX_SYNC_VEHICLE_TYRES {
+        let bit = 1u8 << wheel;
+        if (desired.tyre_burst_mask & bit) != (prev_tyres & bit) {
+            if (desired.tyre_burst_mask & bit) != 0 {
+                let mut args = nh::args_set_vehicle_tyre_burst(veh, wheel as i32, true, 1000.0);
+                if invoke_sync_with(
+                    nh::SET_VEHICLE_TYRE_BURST,
+                    &mut args,
+                    index,
+                    active,
+                    expected_tid,
+                    current_tid,
+                    &mut exec_fn,
+                )
+                .is_ok()
+                {
+                    calls += 1;
+                }
+            } else {
+                let mut args = nh::args_set_vehicle_tyre_fixed(veh, wheel as i32);
+                if invoke_sync_with(
+                    nh::SET_VEHICLE_TYRE_FIXED,
+                    &mut args,
+                    index,
+                    active,
+                    expected_tid,
+                    current_tid,
+                    &mut exec_fn,
+                )
+                .is_ok()
+                {
+                    calls += 1;
+                }
+            }
+        }
+    }
+
+    let prev_wins = prev.map_or(0, |p| p.window_broken_mask);
+    for win in 0..MAX_SYNC_VEHICLE_WINDOWS {
+        let bit = 1u8 << win;
+        if (desired.window_broken_mask & bit) != 0 && (prev_wins & bit) == 0 {
+            let mut args = nh::args_remove_vehicle_window(veh, win as i32);
+            if invoke_sync_with(
+                nh::REMOVE_VEHICLE_WINDOW,
+                &mut args,
+                index,
+                active,
+                expected_tid,
+                current_tid,
+                &mut exec_fn,
+            )
+            .is_ok()
+            {
+                calls += 1;
+            }
+        }
+    }
+
+    calls
+}
+
+/// Applies a [`VehicleAppearanceDiff`] via `.pdata`-indexed `APPLY_VEHICLE_PRESET_BY_HASH`,
+/// `ADD_VEHICLE_CUSTOM_ITEM`, and `REMOVE_VEHICLE_CUSTOM_ITEM` natives.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_vehicle_appearance_diff_with<F>(
+    index: &crate::native_invoker::NativeIndex,
+    active: bool,
+    expected_tid: u32,
+    current_tid: u32,
+    veh: crate::native_invoker::NativeGuid,
+    diff: &VehicleAppearanceDiff,
+    mut exec_fn: F,
+) -> usize
+where
+    F: FnMut(usize, &mut crate::native_invoker::NativeCallContext),
+{
+    use crate::native_hashes as nh;
+    use crate::native_invoker::invoke_sync_with;
+
+    let mut calls = 0usize;
+    if let Some(preset) = diff.apply_preset {
+        let mut args = nh::args_vehicle_hash_op(veh, preset);
+        if invoke_sync_with(
+            nh::APPLY_VEHICLE_PRESET_BY_HASH,
+            &mut args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+    for &item in &diff.items_to_remove {
+        let mut args = nh::args_vehicle_hash_op(veh, item);
+        if invoke_sync_with(
+            nh::REMOVE_VEHICLE_CUSTOM_ITEM,
+            &mut args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+    for &item in &diff.items_to_add {
+        let mut args = nh::args_vehicle_hash_op(veh, item);
+        if invoke_sync_with(
+            nh::ADD_VEHICLE_CUSTOM_ITEM,
+            &mut args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+    calls
+}
+
+/// Pure, unit-testable seat-validation & warp chain invoking `GET_VEHICLE_MAX_PASSENGERS`,
+/// `IS_VEHICLE_SEAT_FREE`, and `SET_PED_INTO_VEHICLE` via [`crate::native_invoker::invoke_sync_with`].
+///
+/// `requested_seat_zero_based`: `0` = driver (native `-1`), `1..` = passengers (native `0..`).
+/// Returns `Some(native_seat)` if placed, `None` if rejected or unindexed.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_validated_ped_into_vehicle_with<F>(
+    index: &crate::native_invoker::NativeIndex,
+    active: bool,
+    expected_tid: u32,
+    current_tid: u32,
+    ped: crate::native_invoker::NativeGuid,
+    veh: crate::native_invoker::NativeGuid,
+    requested_seat_zero_based: i8,
+    mut exec_fn: F,
+) -> Option<i32>
+where
+    F: FnMut(usize, &mut crate::native_invoker::NativeCallContext),
+{
+    use crate::native_hashes as nh;
+    use crate::native_invoker::invoke_sync_with;
+
+    if !(0..=MAX_VEHICLE_SEAT_IDX).contains(&requested_seat_zero_based) {
+        return None;
+    }
+    let mut max_args = nh::args_get_vehicle_max_passengers(veh);
+    let max_passengers = invoke_sync_with(
+        nh::GET_VEHICLE_MAX_PASSENGERS,
+        &mut max_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    )
+    .ok()
+    .map(|r| r.as_i32())
+    .filter(|&n| n >= 0)
+    .map_or(VEH_SEAT_COUNT - 1, |n| (n as usize).min(VEH_SEAT_COUNT - 1));
+
+    if requested_seat_zero_based as usize > max_passengers {
+        return None;
+    }
+
+    let native_seat = i32::from(requested_seat_zero_based) - 1;
+    let mut free_args = nh::args_is_vehicle_seat_free(veh, native_seat);
+    if let Ok(ret) = invoke_sync_with(
+        nh::IS_VEHICLE_SEAT_FREE,
+        &mut free_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    ) && !ret.as_bool()
+    {
+        return None;
+    }
+
+    let mut warp_args = nh::args_set_ped_into_vehicle(ped, veh, native_seat);
+    invoke_sync_with(
+        nh::SET_PED_INTO_VEHICLE,
+        &mut warp_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    )
+    .ok()?;
+    Some(native_seat)
+}
+
+/// Pure, unit-testable synchronous native applier for [`RemotePedPvpPlan`] (`REL_GROUP_CIVMALE`,
+/// `SET_ENTITY_CAN_BE_DAMAGED`, `SET_ENTITY_INVINCIBLE`, `SET_PED_CAN_RAGDOLL`).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_apply_remote_ped_pvp_with<F>(
+    index: &crate::native_invoker::NativeIndex,
+    active: bool,
+    expected_tid: u32,
+    current_tid: u32,
+    ped: crate::native_invoker::NativeGuid,
+    plan: RemotePedPvpPlan,
+    mut exec_fn: F,
+) -> usize
+where
+    F: FnMut(usize, &mut crate::native_invoker::NativeCallContext),
+{
+    use crate::native_hashes as nh;
+    use crate::native_invoker::invoke_sync_with;
+
+    let mut calls = 0usize;
+    let rel = if plan.can_be_damaged { 5 } else { 3 };
+    for (g1, g2) in [
+        (REL_GROUP_PLAYER_HASH, plan.relationship_group),
+        (plan.relationship_group, REL_GROUP_PLAYER_HASH),
+    ] {
+        let mut rel_args = nh::args_set_relationship_between_groups(rel, g1, g2);
+        if invoke_sync_with(
+            nh::SET_RELATIONSHIP_BETWEEN_GROUPS,
+            &mut rel_args,
+            index,
+            active,
+            expected_tid,
+            current_tid,
+            &mut exec_fn,
+        )
+        .is_ok()
+        {
+            calls += 1;
+        }
+    }
+    let mut dmg_args = nh::args_set_entity_can_be_damaged(ped, plan.can_be_damaged);
+    if invoke_sync_with(
+        nh::SET_ENTITY_CAN_BE_DAMAGED,
+        &mut dmg_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    )
+    .is_ok()
+    {
+        calls += 1;
+    }
+    let mut inv_args = nh::args_set_entity_invincible(ped, plan.invincible);
+    if invoke_sync_with(
+        nh::SET_ENTITY_INVINCIBLE,
+        &mut inv_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    )
+    .is_ok()
+    {
+        calls += 1;
+    }
+    let mut rag_args = nh::args_set_ped_can_ragdoll(ped, plan.can_ragdoll);
+    if invoke_sync_with(
+        nh::SET_PED_CAN_RAGDOLL,
+        &mut rag_args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    )
+    .is_ok()
+    {
+        calls += 1;
+    }
+    calls
+}
+
+/// Pure, unit-testable synchronous native wrapper for `HIDE_PED_WEAPONS` (mode `2`, instant `true`
+/// when holstering to unarmed).
+pub fn sync_hide_ped_weapons_with<F>(
+    index: &crate::native_invoker::NativeIndex,
+    active: bool,
+    expected_tid: u32,
+    current_tid: u32,
+    ped: crate::native_invoker::NativeGuid,
+    hide: bool,
+    mut exec_fn: F,
+) -> bool
+where
+    F: FnMut(usize, &mut crate::native_invoker::NativeCallContext),
+{
+    let mut args =
+        crate::native_hashes::args_hide_ped_weapons(ped, if hide { 2 } else { 0 }, hide);
+    crate::native_invoker::invoke_sync_with(
+        crate::native_hashes::HIDE_PED_WEAPONS,
+        &mut args,
+        index,
+        active,
+        expected_tid,
+        current_tid,
+        &mut exec_fn,
+    )
+    .is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle Appearance Component (0x1E): Preset Hash & Fitted Item Hashes
+// ---------------------------------------------------------------------------
+
+/// Vehicle ECS slot for the Appearance component (`0x1E`).
+pub const VEH_COMP_APPEARANCE_SLOT: usize = 0x1E;
+/// Offset of the applied vehicle preset hash (`u32`) inside Appearance component `0x1E`.
+pub const VEH_APPEARANCE_PRESET_OFF: usize = 0x2E4;
+/// Offset of the fitted item count (`u32`) inside Appearance component `0x1E`.
+pub const VEH_APPEARANCE_ITEMS_COUNT_OFF: usize = 0x304;
+/// Offset of the fitted item pointer array (`*const *const Item`, each hash at `+0x20`).
+pub const VEH_APPEARANCE_ITEMS_PTR_OFF: usize = 0x308;
+/// Offset of an appearance item's `u32` hash inside an item entry.
+pub const VEH_APPEARANCE_ITEM_HASH_OFF: usize = 0x20;
+/// Maximum fitted appearance items read/synced per vehicle.
+pub const MAX_VEHICLE_APPEARANCE_ITEMS: usize = 64;
+/// Maximum retry attempts per target appearance fingerprint so unsupported presets never spin.
+pub const MAX_VEHICLE_APPEARANCE_ATTEMPTS: u8 = 4;
+
+/// Canonical read-only snapshot of a vehicle's Appearance component (`0x1E`):
+/// variant/paint preset hash plus sorted, deduplicated fitted part/recipe item hashes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VehicleAppearanceState {
+    pub preset_hash: u32,
+    pub fitted_items: Vec<u32>,
+}
+
+impl VehicleAppearanceState {
+    /// Constructs a canonical (sorted, deduplicated, bounded) appearance snapshot.
+    pub fn canonical(preset_hash: u32, mut fitted_items: Vec<u32>) -> Self {
+        fitted_items.retain(|&h| h != 0);
+        fitted_items.sort_unstable();
+        fitted_items.dedup();
+        fitted_items.truncate(MAX_VEHICLE_APPEARANCE_ITEMS);
+        Self {
+            preset_hash,
+            fitted_items,
+        }
+    }
+
+    /// Order-independent 32-bit fingerprint of preset + fitted items.
+    pub fn fingerprint(&self) -> u32 {
+        self.fitted_items
+            .iter()
+            .fold(self.preset_hash ^ (self.fitted_items.len() as u32), |acc, &h| {
+                acc.rotate_left(5) ^ h
+            })
+    }
+
+    /// Computes minimal delta actions required to transform `self` (current) into `desired`.
+    /// Never touches derived shader parameter blocks.
+    pub fn diff_to(&self, desired: &Self) -> VehicleAppearanceDiff {
+        if !desired.fitted_items.is_empty() {
+            let items_to_remove: Vec<u32> = self
+                .fitted_items
+                .iter()
+                .copied()
+                .filter(|h| desired.fitted_items.binary_search(h).is_err())
+                .collect();
+            let items_to_add: Vec<u32> = desired
+                .fitted_items
+                .iter()
+                .copied()
+                .filter(|h| self.fitted_items.binary_search(h).is_err())
+                .collect();
+            VehicleAppearanceDiff {
+                apply_preset: None,
+                items_to_add,
+                items_to_remove,
+            }
+        } else if desired.preset_hash != 0 && desired.preset_hash != self.preset_hash {
+            VehicleAppearanceDiff {
+                apply_preset: Some(desired.preset_hash),
+                items_to_add: Vec::new(),
+                items_to_remove: Vec::new(),
+            }
+        } else {
+            VehicleAppearanceDiff::default()
+        }
+    }
+}
+
+/// Minimal apply plan produced by [`VehicleAppearanceState::diff_to`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VehicleAppearanceDiff {
+    pub apply_preset: Option<u32>,
+    pub items_to_add: Vec<u32>,
+    pub items_to_remove: Vec<u32>,
+}
+
+impl VehicleAppearanceDiff {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.apply_preset.is_none() && self.items_to_add.is_empty() && self.items_to_remove.is_empty()
+    }
+}
+
+/// Rate-limited retry tracker preventing unsupported vehicle presets/items from looping forever.
+#[derive(Clone, Debug, Default)]
+pub struct VehicleAppearanceSyncTracker {
+    attempts: HashMap<usize, (u32, Instant, u8)>,
+    pub gave_up_count: u64,
+}
+
+impl VehicleAppearanceSyncTracker {
+    /// Returns `Some(diff)` if `veh_ptr` needs an appearance update and is eligible for another
+    /// attempt (`>= 2 s` since last attempt, `< MAX_VEHICLE_APPEARANCE_ATTEMPTS`).
+    pub fn plan_sync(
+        &mut self,
+        veh_ptr: usize,
+        current: &VehicleAppearanceState,
+        desired: &VehicleAppearanceState,
+        now: Instant,
+    ) -> Option<VehicleAppearanceDiff> {
+        let diff = current.diff_to(desired);
+        if diff.is_empty() {
+            self.attempts.remove(&veh_ptr);
+            return None;
+        }
+        let fp = desired.fingerprint();
+        let entry = self
+            .attempts
+            .entry(veh_ptr)
+            .or_insert((fp, now - Duration::from_secs(10), 0));
+        if entry.0 != fp {
+            *entry = (fp, now - Duration::from_secs(10), 0);
+        }
+        if entry.2 >= MAX_VEHICLE_APPEARANCE_ATTEMPTS
+            || now.saturating_duration_since(entry.1) < Duration::from_secs(2)
+        {
+            return None;
+        }
+        entry.1 = now;
+        entry.2 = entry.2.saturating_add(1);
+        if entry.2 >= MAX_VEHICLE_APPEARANCE_ATTEMPTS {
+            self.gave_up_count = self.gave_up_count.saturating_add(1);
+        }
+        Some(diff)
+    }
+
+    pub fn forget(&mut self, veh_ptr: usize) {
+        self.attempts.remove(&veh_ptr);
+    }
+}
+
+/// Resolves a vehicle's Appearance component (`0x1E`) via AOB-resolved `veh_comp_appearance_get`
+/// (falling back to direct ECS slot lookup via `veh_comp_stride`/`veh_comp_map`/`veh_comp_pools`).
+///
+/// # Safety
+/// Main script thread only with validated live `veh_ptr`.
+pub unsafe fn read_vehicle_appearance_comp(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<usize> {
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_VEHICLE)
+    {
+        return None;
+    }
+    let handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)?;
+    if (handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
+    if let Some(rva) = cv.veh_comp_appearance_get {
+        let comp = americasm_hook::ffi_guard("world_sync::veh_comp_appearance_get", 0usize, || {
+            type GetCompFn = unsafe extern "C" fn(u32) -> usize;
+            let f: GetCompFn = unsafe { std::mem::transmute(base + rva) };
+            untag_ptr(unsafe { f(handle) } as u64)
+        });
+        if is_plausible_user_ptr(comp) {
+            return Some(comp);
+        }
+    }
+    // Fallback: direct read-only ECS slot lookup (`veh_comp_stride` / `veh_comp_map` / `veh_comp_pools`).
+    let stride = read_u32_safe(base + cv.veh_comp_stride?)? as usize;
+    let map = read_usize_safe(base + cv.veh_comp_map?)?;
+    let pools = read_usize_safe(base + cv.veh_comp_pools?)?;
+    let ent_idx = (handle & HANDLE_INDEX_MASK) as usize;
+    if ent_idx == HANDLE_INDEX_MASK as usize
+        || !(1..=512).contains(&stride)
+        || VEH_COMP_APPEARANCE_SLOT >= stride
+        || !is_plausible_user_ptr(map)
+        || !is_plausible_user_ptr(pools)
+    {
+        return None;
+    }
+    let slot = read_u16_safe(map + 2 * (ent_idx * stride + VEH_COMP_APPEARANCE_SLOT))?;
+    if slot == 0xFFFF {
+        return None;
+    }
+    let pool_base = read_usize_safe(pools + VEH_COMP_APPEARANCE_SLOT * 16)?;
+    let elem_size = read_usize_safe(pools + VEH_COMP_APPEARANCE_SLOT * 16 + 8)?;
+    if !is_plausible_user_ptr(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
+        return None;
+    }
+    let comp = pool_base.checked_add((slot as usize).checked_mul(elem_size)?)?;
+    is_plausible_user_ptr(comp).then_some(comp)
+}
+
+/// Reads a vehicle's Appearance component (`0x1E`) preset hash & fitted item hashes cleanly.
+///
+/// # Safety
+/// Main script thread only with validated live `veh_ptr`.
+pub unsafe fn read_vehicle_appearance_state(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<VehicleAppearanceState> {
+    let comp = unsafe { read_vehicle_appearance_comp(base, cv, veh_ptr)? };
+    let preset_hash = read_u32_safe(comp + VEH_APPEARANCE_PRESET_OFF).unwrap_or(0);
+    let count = (read_u32_safe(comp + VEH_APPEARANCE_ITEMS_COUNT_OFF).unwrap_or(0) as usize)
+        .min(MAX_VEHICLE_APPEARANCE_ITEMS);
+    let mut items = Vec::with_capacity(count);
+    if count > 0
+        && let Some(list_ptr) =
+            read_usize_safe(comp + VEH_APPEARANCE_ITEMS_PTR_OFF).filter(|&p| is_plausible_user_ptr(p))
+    {
+        for i in 0..count {
+            if let Some(entry_ptr) =
+                read_usize_safe(list_ptr + i * 8).filter(|&p| is_plausible_user_ptr(p))
+                && let Some(hash) = read_u32_safe(entry_ptr + VEH_APPEARANCE_ITEM_HASH_OFF)
+                && hash != 0
+            {
+                items.push(hash);
+            }
+        }
+    }
+    Some(VehicleAppearanceState::canonical(preset_hash, items))
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only World Object State Model (`broken` / `looted` without handle spam)
+// ---------------------------------------------------------------------------
+
+/// Offset of the `broken` bitfield (`u32`, bit 1 = `0x02`) on a RAGE9 world object entity.
+pub const WORLD_OBJ_BROKEN_OFF: usize = 0xB0;
+/// Offset of the `fully_looted` byte (`u8`, bit 0 = `0x01`) on a RAGE9 world object entity.
+pub const WORLD_OBJ_LOOTED_OFF: usize = 0xEE;
+/// Wire state bit: world object has been broken.
+pub const WORLD_OBJ_FLAG_BROKEN: u8 = 1 << 0;
+/// Wire state bit: world object has been fully looted.
+pub const WORLD_OBJ_FLAG_LOOTED: u8 = 1 << 1;
+/// Matching radius (metres) for identifying the same static world object across clients.
+pub const WORLD_OBJ_SAME_PLACE_M: f32 = 0.12;
+/// Hard bound on queued remote world-object reports waiting for streaming load.
+pub const MAX_PENDING_WORLD_OBJECTS: usize = 2048;
+
+/// Pure bit decoder mapping raw entity memory (`+0xB0` dword, `+0xEE` byte) to normalized
+/// `[WORLD_OBJ_FLAG_BROKEN | WORLD_OBJ_FLAG_LOOTED]` without touching the script-handle pool.
+#[inline]
+pub const fn decode_world_object_state_bits(dword_b0: u32, byte_ee: u8) -> u8 {
+    let broken = if (dword_b0 & 0x02) != 0 {
+        WORLD_OBJ_FLAG_BROKEN
+    } else {
+        0
+    };
+    let looted = if (byte_ee & 0x01) != 0 {
+        WORLD_OBJ_FLAG_LOOTED
+    } else {
+        0
+    };
+    broken | looted
+}
+
+/// Reads an object's `broken`/`looted` state bits directly from its entity fields (`+0xB0`, `+0xEE`)
+/// with **zero script-handle pool allocations** (preventing script-handle pool exhaustion during
+/// walking/driving movement scans).
+///
+/// # Safety
+/// `obj_ptr` must be a live world object entity pointer validated on the main thread.
+pub unsafe fn read_world_object_state_readonly(obj_ptr: usize) -> Option<u8> {
+    if !is_plausible_user_ptr(obj_ptr) {
+        return None;
+    }
+    let b0 = read_u32_safe(obj_ptr + WORLD_OBJ_BROKEN_OFF)?;
+    let ee = read_u8_safe(obj_ptr + WORLD_OBJ_LOOTED_OFF)?;
+    Some(decode_world_object_state_bits(b0, ee))
+}
+
+/// Read-only observed sample of one nearby world object during a scan pass.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WorldObjectSample {
+    pub ptr: usize,
+    pub generation: u32,
+    pub model_hash: u32,
+    pub pos: [f32; 3],
+    pub state_bits: u8,
+}
+
+/// Outbound local state change detected without allocating any script handle.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WorldObjectDeltaOut {
+    pub model_hash: u32,
+    pub origin_pos: [f32; 3],
+    pub new_bits: u8,
+}
+
+/// Rare action requiring a script handle ONLY for an object that actually has unapplied remote bits.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WorldObjectApplyTodo {
+    pub ptr: usize,
+    pub generation: u32,
+    pub todo_bits: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct PendingRemoteWorldObject {
+    model_hash: u32,
+    pos: [f32; 3],
+    bits: u8,
+    received_at: Instant,
+}
+
+/// Pure sans-I/O read-only world object state tracker:
+/// - Records each object's initial resting `origin` position so fallen/knocked-over lootable
+///   objects still match remote reports accurately.
+/// - Emits outbound deltas strictly on local transitions (`0 -> broken/looted`) without echoing
+///   remote-applied bits or allocating script handles during read-only scans.
+/// - Emits [`WorldObjectApplyTodo`] ONLY when a loaded object has unapplied remote bits.
+#[derive(Default)]
+pub struct WorldObjectStateTracker {
+    seen: HashMap<(usize, u32), u8>,
+    origin: HashMap<(usize, u32), [f32; 3]>,
+    remote_applied: HashMap<(usize, u32), u8>,
+    pending_remote: Vec<PendingRemoteWorldObject>,
+}
+
+impl WorldObjectStateTracker {
+    /// Queues a remote `broken`/`looted` report (bounded to [`MAX_PENDING_WORLD_OBJECTS`]).
+    pub fn queue_remote(&mut self, model_hash: u32, pos: [f32; 3], bits: u8, now: Instant) {
+        if bits == 0 {
+            return;
+        }
+        if let Some(existing) = self.pending_remote.iter_mut().find(|p| {
+            p.model_hash == model_hash
+                && dist_sq_3(p.pos, pos) <= WORLD_OBJ_SAME_PLACE_M * WORLD_OBJ_SAME_PLACE_M
+        }) {
+            existing.bits |= bits;
+            existing.received_at = now;
+            return;
+        }
+        if self.pending_remote.len() >= MAX_PENDING_WORLD_OBJECTS {
+            self.pending_remote.remove(0);
+        }
+        self.pending_remote.push(PendingRemoteWorldObject {
+            model_hash,
+            pos,
+            bits,
+            received_at: now,
+        });
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending_remote.len()
+    }
+
+    /// Processes one read-only scan pass of nearby world objects, returning
+    /// `(outbound_local_deltas, remote_apply_todos)`.
+    pub fn scan_readonly(
+        &mut self,
+        samples: &[WorldObjectSample],
+        now: Instant,
+    ) -> (Vec<WorldObjectDeltaOut>, Vec<WorldObjectApplyTodo>) {
+        self.pending_remote
+            .retain(|p| now.saturating_duration_since(p.received_at) < Duration::from_secs(1800));
+        let mut next_seen = HashMap::with_capacity(samples.len());
+        let mut out = Vec::new();
+        let mut apply_todos = Vec::new();
+
+        for s in samples {
+            let key = (s.ptr, s.generation);
+            let origin_pos = *self.origin.entry(key).or_insert(s.pos);
+
+            if let Some(idx) = self.pending_remote.iter().position(|p| {
+                p.model_hash == s.model_hash
+                    && dist_sq_3(p.pos, origin_pos)
+                        <= WORLD_OBJ_SAME_PLACE_M * WORLD_OBJ_SAME_PLACE_M
+            }) {
+                let want_bits = self.pending_remote[idx].bits;
+                let todo = want_bits & !s.state_bits;
+                *self.remote_applied.entry(key).or_insert(0) |= want_bits;
+                if todo == 0 {
+                    self.pending_remote.swap_remove(idx);
+                } else {
+                    apply_todos.push(WorldObjectApplyTodo {
+                        ptr: s.ptr,
+                        generation: s.generation,
+                        todo_bits: todo,
+                    });
+                }
+            }
+
+            if let Some(&prev_bits) = self.seen.get(&key) {
+                let remote_mask = self.remote_applied.get(&key).copied().unwrap_or(0);
+                let newly_set = s.state_bits & !prev_bits & !remote_mask;
+                if newly_set != 0 {
+                    out.push(WorldObjectDeltaOut {
+                        model_hash: s.model_hash,
+                        origin_pos,
+                        new_bits: newly_set,
+                    });
+                }
+            }
+            next_seen.insert(key, s.state_bits);
+        }
+
+        self.origin.retain(|k, _| next_seen.contains_key(k));
+        self.remote_applied.retain(|k, _| next_seen.contains_key(k));
+        self.seen = next_seen;
+        (out, apply_todos)
+    }
+}
+
+#[inline]
+fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
 }
 
 /// Applies an authoritative world [`DoorState`] update via AOB-resolved `door_system_find_by_hash`
@@ -12679,11 +15086,12 @@ const VEH_MAX_STEER_RAD: f32 = 0.9;
 /// Wheels turned at least this far are logged once per remote car.
 const VEH_STEER_LOG_RAD: f32 = 0.05;
 
-/// Address of a vehicle's front-wheel angle, or `None` when the component is missing.
+/// A vehicle's control component (`veh_comp_siren_get`): its driver inputs by key and the
+/// front-wheel angle. `None` when it is missing.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid live `veh_ptr`.
-unsafe fn vehicle_steer_angle_addr(
+pub(crate) unsafe fn vehicle_control_store(
     base: usize,
     cv: &ResolvedCombatVehicleSync,
     veh_ptr: usize,
@@ -12703,9 +15111,20 @@ unsafe fn vehicle_steer_angle_addr(
     type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
     let get_comp: GetCompFn = unsafe { std::mem::transmute(base + rva) };
     let comp_ptr = untag_ptr(unsafe { get_comp(entity_id) } as u64);
-    (is_plausible_user_ptr(comp_ptr)
-        && crate::discovery::is_writable_range(comp_ptr + VEH_STEER_ANGLE_OFF, 4))
-    .then_some(comp_ptr + VEH_STEER_ANGLE_OFF)
+    is_plausible_user_ptr(comp_ptr).then_some(comp_ptr)
+}
+
+/// Address of a vehicle's front-wheel angle, or `None` when the component is missing.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+unsafe fn vehicle_steer_angle_addr(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<usize> {
+    let addr = unsafe { vehicle_control_store(base, cv, veh_ptr) }? + VEH_STEER_ANGLE_OFF;
+    crate::discovery::is_writable_range(addr, 4).then_some(addr)
 }
 
 /// The front-wheel angle of a car the game drives (the local player's), for sending.
@@ -13080,6 +15499,79 @@ mod layout_tests {
         let broken = Some(([0.0, -3.0, 1.7], [0.0, 0.0, 0.0]));
         let plan = plan_local_shot([0.0, 0.0, 0.0], 0.0, pistol, broken, 250.0, &remote);
         assert!(!plan.camera_aim && plan.dir[1] > 0.99);
+    }
+
+    #[test]
+    fn t007_shot_at_moving_target_lands_on_rendered_body_under_render_delay() {
+        use americasm_proto::interp::RemotePlayer;
+
+        let pistol = 0x1b06_d571;
+        let bob = PlayerId(2);
+        for speed_mps in [5.5_f32, 20.0_f32] {
+            for render_delay_ms in [100u64, 190u64] {
+                let mut rp = RemotePlayer::new(bob, "Bob", 1);
+                // Feed 25 Hz server snapshots from t=1000..=2000 ms.
+                for t in (1000..=2000u64).step_by(40) {
+                    let x = speed_mps * (t as f32 / 1000.0);
+                    rp.push_snapshot_with_server_time(
+                        PlayerState {
+                            player_id: bob,
+                            seq: (t / 40) as u32,
+                            pos: [x, 20.0, 1.0],
+                            vel: [speed_mps, 0.0, 0.0],
+                            ..PlayerState::default()
+                        },
+                        t,
+                        t,
+                    );
+                }
+                let render_ms = 2000 - render_delay_ms;
+                let rendered = rp
+                    .sample_at_server_time(render_ms)
+                    .expect("rendered target sample");
+                let targets = sample_shot_targets_from_peers([(bob, &rp)], Some(render_ms), 2000);
+                let target_state = targets
+                    .iter()
+                    .find(|(pid, _)| *pid == bob)
+                    .map(|(_, st)| st)
+                    .expect("target present");
+                let snap_err = dist_sq_3d(target_state.pos, rendered.pos).sqrt();
+                assert!(
+                    snap_err < 0.25,
+                    "speed={speed_mps} m/s delay={render_delay_ms} ms: target snapshot error {snap_err:.3} m >= 0.25 m"
+                );
+
+                // Shooter aims camera straight through the rendered target body from behind.
+                let shooter_pos = [rendered.pos[0], 0.0, 0.4];
+                let cam_pos = [rendered.pos[0], -3.0, 1.0];
+                let cam_fwd = [0.0, 1.0, 0.0];
+                let plan = plan_local_shot(
+                    shooter_pos,
+                    0.0,
+                    pistol,
+                    Some((cam_pos, cam_fwd)),
+                    250.0,
+                    &targets,
+                );
+                let (hit_pid, hit_pos, _) = plan.hit.unwrap_or_else(|| {
+                    panic!(
+                        "speed={speed_mps} m/s delay={render_delay_ms} ms: shot aimed directly at rendered body missed"
+                    )
+                });
+                assert_eq!(hit_pid, bob);
+                let hit_err = dist_sq_3d(hit_pos, rendered.pos).sqrt();
+                assert!(
+                    hit_err < 0.25,
+                    "speed={speed_mps} m/s delay={render_delay_ms} ms: hit_pos error {hit_err:.3} m >= 0.25 m"
+                );
+                // View timestamp sent with the shot must match the shooter's render time.
+                assert_eq!(
+                    shot_view_time_ms(Some(render_ms), Some(2000)),
+                    render_ms as u32,
+                    "shot_view_time_ms must transmit render_ms when available"
+                );
+            }
+        }
     }
 
     #[test]
@@ -13865,6 +16357,7 @@ mod layout_tests {
             face_talking: false,
             face_at: None,
             downed: false,
+            pvp_applied: None,
         }
     }
 
@@ -13997,6 +16490,7 @@ mod layout_tests {
                 interp: VehicleInterpBuffer::new(rot),
                 last_flags: 0,
                 steer_seen: false,
+                inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
                 last_color_primary: None,
                 last_color_secondary: None,
@@ -14011,6 +16505,7 @@ mod layout_tests {
                 parked_angle: ParkedAngle::default(),
                 physics_checked: false,
                 damage_proof: CarProtection::Unchecked,
+                near_drive: NearVehicleDriveState::default(),
             },
         );
     }
@@ -14413,6 +16908,7 @@ mod layout_tests {
             interp: VehicleInterpBuffer::default(),
             last_flags: 0,
             steer_seen: false,
+            inputs: crate::vehicle_inputs::RemoteInputs::default(),
             last_plate: String::new(),
             last_color_primary: None,
             last_color_secondary: None,
@@ -14427,6 +16923,7 @@ mod layout_tests {
             parked_angle: ParkedAngle::default(),
             physics_checked: false,
             damage_proof: CarProtection::Unchecked,
+            near_drive: NearVehicleDriveState::default(),
         };
         // Car 1: parked at 100 m; Car 2: parked at 400 m; Car 3: occupied at 600 m.
         vehicles.insert(NetEntityId(1), mk_rv(0x10000, [100.0, 0.0, 0.0]));
@@ -15809,7 +18306,7 @@ mod layout_tests {
         // SAFETY: valid test objects, unresolved components and only a stub destructor.
         unsafe {
             world.unseat_avatars_from(base, &ext, &cv, id, car.veh_ptr, now);
-            world.destroy_vehicle_fenced(base, &ws, &car);
+            world.destroy_vehicle_fenced(base, &ws, &cv, &car);
             world.tick_counter = SEAT_CHANGE_FENCE_TICKS;
             world.flush_seat_fence(base, &ws, &ext, &cv, None, now + SEAT_CHANGE_FENCE);
         }
@@ -16567,7 +19064,7 @@ mod layout_tests {
             let car = world.vehicles.remove(&id).unwrap();
             world.seat_fence.record(0x200000, car.veh_ptr, 0, now);
             // SAFETY: the stub and the fake car and seat list live for the test.
-            unsafe { world.destroy_vehicle_fenced(base, &ws, &car) };
+            unsafe { world.destroy_vehicle_fenced(base, &ws, &cv, &car) };
             assert_eq!(DELETED.load(Ordering::Relaxed), 0);
             slots[VEH_SEAT_OCCUPANTS_OFF / 4 + 2] = if occupied {
                 0x004_0012
@@ -16681,7 +19178,7 @@ mod layout_tests {
                 bind_test_vehicle(&mut world, id, car_body, 0x0044_002c);
                 let vehicle = world.vehicles.remove(&id).unwrap();
                 // SAFETY: local test car and counting stub only.
-                unsafe { world.destroy_vehicle_fenced(base, &ws, &vehicle) };
+                unsafe { world.destroy_vehicle_fenced(base, &ws, &cv, &vehicle) };
                 slots[VEH_SEAT_OCCUPANTS_OFF / 4 + 1] = entry;
             }
             world.tick_counter = SEAT_CHANGE_FENCE_TICKS;
@@ -18424,5 +20921,569 @@ mod layout_tests {
             "task,clothing,clear_tasks,health,config,task_part"
         );
         assert!(PED_GUARD_SLOTS.len() <= 8, "the mask is a u8");
+    }
+
+    #[test]
+    fn vehicle_health_normalizes_rage9_unit_and_legacy_1000_wire_scales() {
+        // Native RAGE9 0.0..=1.0 scale preserved verbatim.
+        assert_eq!(normalize_vehicle_health_unit(0.0), 0.0);
+        assert!((normalize_vehicle_health_unit(0.65) - 0.65).abs() < 1e-6);
+        assert_eq!(normalize_vehicle_health_unit(1.0), 1.0);
+
+        // Legacy 2.0 0..=1000 wire values normalized cleanly onto 0.0..=1.0.
+        assert!((normalize_vehicle_health_unit(750.0) - 0.75).abs() < 1e-6);
+        assert_eq!(normalize_vehicle_health_unit(1000.0), 1.0);
+        assert_eq!(normalize_vehicle_health_unit(1500.0), 1.0);
+
+        // Non-finite & negative values clamp safely to 0.0.
+        assert_eq!(normalize_vehicle_health_unit(-50.0), 0.0);
+        assert_eq!(normalize_vehicle_health_unit(f32::NAN), 0.0);
+        assert_eq!(normalize_vehicle_health_unit(f32::INFINITY), 0.0);
+
+        // Compact 0..=250 wire codec round-trip.
+        assert_eq!(vehicle_health_unit_to_u8(1.0), 250);
+        assert_eq!(vehicle_health_unit_to_u8(0.5), 125);
+        assert!((vehicle_health_u8_to_unit(125) - 0.5).abs() < 1e-6);
+        assert_eq!(vehicle_health_u8_to_unit(255), 1.0);
+    }
+
+    #[test]
+    fn pending_vehicle_set_guard_and_simplified_ped_guard_and_signatures_are_valid() {
+        // 100-slot pending vehicle set lookup.
+        let ids = [0x40001u32, 0x40002, 0x40003, 0];
+        assert!(pending_set_contains_id(100, 3, &ids, 0x40002));
+        assert!(!pending_set_contains_id(100, 3, &ids, 0x40099));
+        assert!(!pending_set_contains_id(100, 0, &ids, 0x40001));
+        assert!(!pending_set_contains_id(99, 3, &ids, 0x40001));
+        assert!(!pending_set_contains_id(100, 101, &ids, 0x40001));
+        assert!(!pending_set_contains_id(100, 3, &ids, 0));
+
+        // Simplified ped guard blocks ONLY confirmed missing component (`Some(false)`).
+        assert!(ped_guard_allows_op(Some(true)));
+        assert!(!ped_guard_allows_op(Some(false)));
+        assert!(ped_guard_allows_op(None));
+
+        // Unarmed weapon holster hides weapons cleanly on armed -> unarmed transitions.
+        assert!(should_hide_weapons_on_unarmed(0x1B06_D571, 0));
+        assert!(!should_hide_weapons_on_unarmed(0, 0));
+        assert!(!should_hide_weapons_on_unarmed(0, 0x1B06_D571));
+
+        // New V3.0 signatures are present in `americasm-signatures.toml`.
+        let toml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../americasm-signatures.toml");
+        let toml = std::fs::read_to_string(toml_path).expect("americasm-signatures.toml");
+        assert!(toml.contains("name = \"veh_pending_drop\""));
+        assert!(toml.contains("name = \"veh_comp_appearance_get\""));
+    }
+
+    #[test]
+    fn vehicle_appearance_state_diffs_presets_and_items_with_retry_cap() {
+        let cur = VehicleAppearanceState::canonical(0x1111, vec![0x30, 0x10, 0x10, 0]);
+        assert_eq!(cur.fitted_items, vec![0x10, 0x30]);
+
+        let desired_items = VehicleAppearanceState::canonical(0x2222, vec![0x20, 0x30]);
+        let diff = cur.diff_to(&desired_items);
+        assert_eq!(diff.apply_preset, None);
+        assert_eq!(diff.items_to_add, vec![0x20]);
+        assert_eq!(diff.items_to_remove, vec![0x10]);
+
+        let desired_preset = VehicleAppearanceState::canonical(0xAAAA, vec![]);
+        let diff_p = cur.diff_to(&desired_preset);
+        assert_eq!(diff_p.apply_preset, Some(0xAAAA));
+        assert!(diff_p.items_to_add.is_empty());
+
+        let mut tracker = VehicleAppearanceSyncTracker::default();
+        let t0 = Instant::now();
+        let veh = 0x5000_0000usize;
+        // Up to MAX_VEHICLE_APPEARANCE_ATTEMPTS (4), spaced >= 2 s apart, then gives up.
+        for attempt in 0..MAX_VEHICLE_APPEARANCE_ATTEMPTS {
+            let at = t0 + Duration::from_secs(u64::from(attempt) * 3);
+            assert!(tracker.plan_sync(veh, &cur, &desired_preset, at).is_some());
+            // Throttled within 2 s window.
+            assert!(
+                tracker
+                    .plan_sync(veh, &cur, &desired_preset, at + Duration::from_millis(500))
+                    .is_none()
+            );
+        }
+        assert_eq!(tracker.gave_up_count, 1);
+        assert!(
+            tracker
+                .plan_sync(veh, &cur, &desired_preset, t0 + Duration::from_secs(60))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn world_object_state_tracker_reads_bits_without_handles_and_tracks_origins() {
+        assert_eq!(decode_world_object_state_bits(0, 0), 0);
+        assert_eq!(decode_world_object_state_bits(0x02, 0), WORLD_OBJ_FLAG_BROKEN);
+        assert_eq!(decode_world_object_state_bits(0, 0x01), WORLD_OBJ_FLAG_LOOTED);
+        assert_eq!(
+            decode_world_object_state_bits(0xFF, 0xFF),
+            WORLD_OBJ_FLAG_BROKEN | WORLD_OBJ_FLAG_LOOTED
+        );
+
+        let mut tracker = WorldObjectStateTracker::default();
+        let t0 = Instant::now();
+
+        // First scan registers origin at (10.0, 20.0, 3.0) with intact state 0 -> no outbound delta.
+        let s0 = WorldObjectSample {
+            ptr: 0x6000_0000,
+            generation: 7,
+            model_hash: 0xDEAD_BEEF,
+            pos: [10.0, 20.0, 3.0],
+            state_bits: 0,
+        };
+        let (out0, todos0) = tracker.scan_readonly(&[s0], t0);
+        assert!(out0.is_empty());
+        assert!(todos0.is_empty());
+
+        // Local player smashes & loots the stand; it falls over (pos shifts by 0.8 m!),
+        // yet outbound delta still reports original resting coordinate `(10.0, 20.0, 3.0)`.
+        let s1 = WorldObjectSample {
+            pos: [10.8, 20.0, 2.7],
+            state_bits: WORLD_OBJ_FLAG_BROKEN | WORLD_OBJ_FLAG_LOOTED,
+            ..s0
+        };
+        let (out1, todos1) = tracker.scan_readonly(&[s1], t0 + Duration::from_millis(400));
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].origin_pos, [10.0, 20.0, 3.0]);
+        assert_eq!(out1[0].new_bits, WORLD_OBJ_FLAG_BROKEN | WORLD_OBJ_FLAG_LOOTED);
+        assert!(todos1.is_empty());
+
+        // Remote report for another intact object emits an apply todo ONLY for that object,
+        // and once applied locally does NOT echo back out!
+        tracker.queue_remote(0xCAFE_BABE, [50.0, 60.0, 4.0], WORLD_OBJ_FLAG_BROKEN, t0);
+        let obj_b = WorldObjectSample {
+            ptr: 0x6000_1000,
+            generation: 2,
+            model_hash: 0xCAFE_BABE,
+            pos: [50.05, 60.0, 4.0],
+            state_bits: 0,
+        };
+        let (out2, todos2) = tracker.scan_readonly(&[obj_b], t0 + Duration::from_millis(800));
+        assert!(out2.is_empty());
+        assert_eq!(
+            todos2,
+            vec![WorldObjectApplyTodo {
+                ptr: 0x6000_1000,
+                generation: 2,
+                todo_bits: WORLD_OBJ_FLAG_BROKEN,
+            }]
+        );
+
+        let obj_b_broken = WorldObjectSample {
+            state_bits: WORLD_OBJ_FLAG_BROKEN,
+            ..obj_b
+        };
+        let (out3, todos3) =
+            tracker.scan_readonly(&[obj_b_broken], t0 + Duration::from_millis(1200));
+        assert!(out3.is_empty(), "remote-applied bit must never echo back");
+        assert!(todos3.is_empty());
+        assert_eq!(tracker.pending_count(), 0);
+    }
+
+    #[test]
+    fn v3_world_sync_native_bridge_dispatches_all_condition_seating_pvp_and_holster_natives() {
+        use crate::native_hashes as nh;
+        use crate::native_invoker::{NativeGuid, NativeIndex};
+
+        let mut map = HashMap::new();
+        let all_hashes = [
+            nh::GET_VEHICLE_BODY_HEALTH,
+            nh::GET_VEHICLE_ENGINE_HEALTH,
+            nh::IS_VEHICLE_DOOR_FULLY_OPEN,
+            nh::IS_VEHICLE_DOOR_DAMAGED,
+            nh::IS_VEHICLE_TYRE_BURST,
+            nh::IS_VEHICLE_WINDOW_INTACT,
+            nh::SET_VEHICLE_FIXED,
+            nh::SET_VEHICLE_BODY_HEALTH,
+            nh::SET_VEHICLE_ENGINE_HEALTH,
+            nh::SET_VEHICLE_DOOR_OPEN,
+            nh::SET_VEHICLE_DOOR_SHUT,
+            nh::SET_VEHICLE_DOOR_BROKEN,
+            nh::SET_VEHICLE_TYRE_BURST,
+            nh::SET_VEHICLE_TYRE_FIXED,
+            nh::REMOVE_VEHICLE_WINDOW,
+            nh::APPLY_VEHICLE_PRESET_BY_HASH,
+            nh::ADD_VEHICLE_CUSTOM_ITEM,
+            nh::REMOVE_VEHICLE_CUSTOM_ITEM,
+            nh::GET_VEHICLE_MAX_PASSENGERS,
+            nh::IS_VEHICLE_SEAT_FREE,
+            nh::SET_PED_INTO_VEHICLE,
+            nh::SET_RELATIONSHIP_BETWEEN_GROUPS,
+            nh::SET_ENTITY_CAN_BE_DAMAGED,
+            nh::SET_ENTITY_INVINCIBLE,
+            nh::SET_PED_CAN_RAGDOLL,
+            nh::HIDE_PED_WEAPONS,
+        ];
+        let mut addr_to_hash = HashMap::new();
+        for (i, &h) in all_hashes.iter().enumerate() {
+            let addr = 0x0000_7FF7_1000_0000usize + (i + 1) * 0x100;
+            map.insert(h, addr);
+            addr_to_hash.insert(addr, h);
+        }
+        let index = NativeIndex::from_map(0x0000_7FF7_1000_0000, map);
+        let empty_index = NativeIndex::from_map(0x0000_7FF7_1000_0000, HashMap::new());
+        let veh = NativeGuid::from_entity_handle(0x1122);
+        let ped = NativeGuid::from_entity_handle(0x3344);
+
+        // 1. Read vehicle condition via all 6 query natives.
+        let snap = sync_vehicle_condition_read_with(&index, true, 77, 77, veh, |addr, ctx| {
+            let hash = addr_to_hash[&addr];
+            let args = unsafe { std::slice::from_raw_parts(ctx.args, ctx.arg_count as usize) };
+            let ret = unsafe { &mut *ctx.return_value };
+            match hash {
+                nh::GET_VEHICLE_BODY_HEALTH => *ret = u64::from(0.75f32.to_bits()),
+                nh::GET_VEHICLE_ENGINE_HEALTH => *ret = u64::from(0.50f32.to_bits()),
+                nh::IS_VEHICLE_DOOR_FULLY_OPEN => *ret = u64::from(args[2] == 1),
+                nh::IS_VEHICLE_DOOR_DAMAGED => *ret = u64::from(args[2] == 2),
+                nh::IS_VEHICLE_TYRE_BURST => *ret = u64::from(args[2] == 3),
+                nh::IS_VEHICLE_WINDOW_INTACT => *ret = u64::from(args[2] != 0),
+                _ => {}
+            }
+        })
+        .expect("indexed query natives must produce a VehicleConditionSnapshot");
+        assert!((snap.body_health_01 - 0.75).abs() < 1e-6);
+        assert!((snap.engine_health_01 - 0.50).abs() < 1e-6);
+        assert_eq!(snap.door_open_mask, 1 << 1);
+        assert_eq!(snap.door_damaged_mask, 1 << 2);
+        assert_eq!(snap.tyre_burst_mask, 1 << 3);
+        assert_eq!(snap.window_broken_mask, 1 << 0);
+
+        // 2. Apply damaged delta, then apply pristine repair transition.
+        let mut called_hashes = Vec::new();
+        let n_dmg = sync_vehicle_condition_apply_with(
+            &index,
+            true,
+            77,
+            77,
+            veh,
+            None,
+            &snap,
+            |addr, _| called_hashes.push(addr_to_hash[&addr]),
+        );
+        assert!(n_dmg >= 6);
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_BODY_HEALTH));
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_ENGINE_HEALTH));
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_DOOR_OPEN));
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_DOOR_BROKEN));
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_TYRE_BURST));
+        assert!(called_hashes.contains(&nh::REMOVE_VEHICLE_WINDOW));
+
+        called_hashes.clear();
+        let n_fix = sync_vehicle_condition_apply_with(
+            &index,
+            true,
+            77,
+            77,
+            veh,
+            Some(&snap),
+            &VehicleConditionSnapshot::default(),
+            |addr, _| called_hashes.push(addr_to_hash[&addr]),
+        );
+        assert!(n_fix >= 5);
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_FIXED));
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_DOOR_SHUT));
+        assert!(called_hashes.contains(&nh::SET_VEHICLE_TYRE_FIXED));
+
+        // 3. Vehicle appearance diff (preset + add/remove items).
+        let diff = VehicleAppearanceDiff {
+            apply_preset: Some(0x1111_2222),
+            items_to_add: vec![0x3333_4444],
+            items_to_remove: vec![0x5555_6666],
+        };
+        called_hashes.clear();
+        assert_eq!(
+            sync_vehicle_appearance_diff_with(&index, true, 77, 77, veh, &diff, |addr, _| {
+                called_hashes.push(addr_to_hash[&addr]);
+            }),
+            3
+        );
+        assert_eq!(
+            called_hashes,
+            vec![
+                nh::APPLY_VEHICLE_PRESET_BY_HASH,
+                nh::REMOVE_VEHICLE_CUSTOM_ITEM,
+                nh::ADD_VEHICLE_CUSTOM_ITEM
+            ]
+        );
+
+        // 4. Validated passenger seating: 2-seater (`max_passengers = 1`), seat 1 free, seat 2 rejected.
+        let placed = sync_validated_ped_into_vehicle_with(
+            &index,
+            true,
+            77,
+            77,
+            ped,
+            veh,
+            1,
+            |addr, ctx| {
+                let hash = addr_to_hash[&addr];
+                let ret = unsafe { &mut *ctx.return_value };
+                match hash {
+                    nh::GET_VEHICLE_MAX_PASSENGERS => *ret = 1,
+                    nh::IS_VEHICLE_SEAT_FREE => *ret = 1,
+                    _ => {}
+                }
+            },
+        );
+        assert_eq!(placed, Some(0), "zero-based passenger seat 1 maps to native seat 0");
+        assert_eq!(
+            sync_validated_ped_into_vehicle_with(&index, true, 77, 77, ped, veh, 2, |addr, ctx| {
+                if addr_to_hash[&addr] == nh::GET_VEHICLE_MAX_PASSENGERS {
+                    unsafe { *ctx.return_value = 1 };
+                }
+            }),
+            None,
+            "seat 2 exceeds max_passengers = 1 and must be rejected"
+        );
+
+        // 5. Remote ped PvP (bidirectional PLAYER <-> CIVMALE) + unarmed holster + graceful no-op.
+        let plan = plan_remote_ped_pvp(true, false);
+        let mut rel_pairs = Vec::new();
+        assert_eq!(
+            sync_apply_remote_ped_pvp_with(&index, true, 77, 77, ped, plan, |addr, ctx| {
+                if addr_to_hash[&addr] == nh::SET_RELATIONSHIP_BETWEEN_GROUPS {
+                    let args = unsafe { std::slice::from_raw_parts(ctx.args, ctx.arg_count as usize) };
+                    rel_pairs.push((args[0] as i32, args[1] as u32, args[2] as u32));
+                }
+            }),
+            5
+        );
+        assert_eq!(
+            rel_pairs,
+            vec![
+                (5, REL_GROUP_PLAYER_HASH, REL_GROUP_CIVMALE_HASH),
+                (5, REL_GROUP_CIVMALE_HASH, REL_GROUP_PLAYER_HASH),
+            ]
+        );
+        assert!(sync_hide_ped_weapons_with(&index, true, 77, 77, ped, true, |_, _| {}));
+        assert!(sync_hide_ped_weapons_with(&index, true, 77, 77, ped, false, |_, _| {}));
+
+        // 6. Real GameRef resolution rejects unresolved/zero refs and preserves 16-byte GameRef.
+        assert_eq!(resolve_entity_script_ref_with(0, |_| [1, 2]), None);
+        assert_eq!(resolve_entity_script_ref_with(0x0000_7FF7_2000_0000, |_| [0, 0]), None);
+        assert_eq!(
+            resolve_entity_script_ref_with(0x0000_7FF7_2000_0000, |_| [0x1234_5678, 0x9ABC_DEF0]),
+            Some(NativeGuid::new(0x1234_5678, 0x9ABC_DEF0))
+        );
+        assert_eq!(
+            unsafe {
+                entity_ptr_to_native_guid(
+                    0x0000_7FF7_1000_0000,
+                    &ResolvedCombatVehicleSync::default(),
+                    0x0000_7FF7_2000_0000,
+                )
+            },
+            None,
+            "unresolved entity_get_script_ref must return None so AOB fallbacks run"
+        );
+
+        // 7. Near-tier Drive skips hard matrix write while Warp / Rest / OutOfNearTier do not.
+        let drive = NearVehicleDriveCmd::Drive {
+            ensure_engine_on_handbrake_off: true,
+            lin_vel: [5.0, 0.0, 0.0],
+            ang_vel_z: None,
+            fallback_heading: None,
+        };
+        assert!(should_skip_hard_matrix_write(Some(&drive), false));
+        assert!(!should_skip_hard_matrix_write(Some(&drive), true));
+        assert!(!should_skip_hard_matrix_write(
+            Some(&NearVehicleDriveCmd::OutOfNearTier),
+            false
+        ));
+        assert!(!should_skip_hard_matrix_write(
+            Some(&NearVehicleDriveCmd::Warp {
+                pos: [0.0; 3],
+                heading: 0.0
+            }),
+            false
+        ));
+
+        // 8. Spawn ACK queue collects newly materialized replicated props/peds and drains cleanly.
+        let mut world = StandaloneWorldSync::new();
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative_if_changed(
+            BagTarget::Entity(NetEntityId(501)),
+            WORLD_PROP_META_BAG_KEY,
+            BagValue::Str(r#"{"model":12345,"pos":[1.0,2.0,3.0]}"#.to_owned()),
+            true,
+        );
+        world.sync_replicated_props(&bags);
+        assert_eq!(world.take_pending_spawn_acks(), vec![NetEntityId(501)]);
+        assert!(world.take_pending_spawn_acks().is_empty());
+
+        // Empty index & wrong thread gracefully degrade to no-op (zero panics!).
+        assert!(sync_vehicle_condition_read_with(&empty_index, true, 77, 77, veh, |_, _| {}).is_none());
+        assert_eq!(
+            sync_vehicle_condition_apply_with(
+                &empty_index,
+                true,
+                77,
+                77,
+                veh,
+                None,
+                &snap,
+                |_, _| {}
+            ),
+            0
+        );
+        assert_eq!(
+            sync_apply_remote_ped_pvp_with(&index, true, 77, 999, ped, plan, |_, _| {}),
+            0,
+            "wrong worker thread must be refused cleanly"
+        );
+        assert!(!sync_hide_ped_weapons_with(&empty_index, true, 77, 77, ped, true, |_, _| {}));
+    }
+
+    #[test]
+    fn r2_p1_2_world_sync_wires_spawn_budget_and_metaped_lru() {
+        let mut world = StandaloneWorldSync::new();
+        let t0 = Instant::now();
+
+        // 1. Spawn budget throttles 5 pending remote peds down to 2/tick in priority order
+        // (same_vehicle > combat_relevant > nearest).
+        let mk_ped = |pos: [f32; 3], veh: u32, weapon: u32| PlayerState {
+            pos,
+            ped_model: 0x1234,
+            veh_net_id: NetEntityId(veh),
+            weapon_hash: weapon,
+            ..PlayerState::default()
+        };
+        let remote_peds = vec![
+            (PlayerId(1), mk_ped([100.0, 0.0, 0.0], 0, 0)),      // far civilian
+            (PlayerId(2), mk_ped([10.0, 0.0, 0.0], 0, 0)),       // near civilian
+            (PlayerId(3), mk_ped([60.0, 0.0, 0.0], 0, 0xABCD)),  // combat relevant
+            (PlayerId(4), mk_ped([80.0, 0.0, 0.0], 77, 0)),      // same vehicle
+            (PlayerId(5), mk_ped([20.0, 0.0, 0.0], 0, 0)),       // mid civilian
+        ];
+        let tick1_peds =
+            world.select_ped_spawns_for_tick([0.0, 0.0, 0.0], NetEntityId(77), &remote_peds, t0);
+        assert_eq!(tick1_peds, vec![4, 3], "same_vehicle & combat_relevant first (max 2/tick)");
+        let tick2_peds =
+            world.select_ped_spawns_for_tick([0.0, 0.0, 0.0], NetEntityId(77), &remote_peds[..2], t0);
+        assert_eq!(tick2_peds.len(), 2);
+
+        // 2. Vehicle spawn budget throttles 4 pending remote vehicles to 2/tick.
+        let mk_veh = |pos: [f32; 3], occupied: bool| VehicleState {
+            pos,
+            model: 0x5678,
+            seat_occupants: if occupied { vec![(0, PlayerId(9))] } else { vec![] },
+            ..VehicleState::default()
+        };
+        let remote_vehs = vec![
+            (NetEntityId(10), mk_veh([90.0, 0.0, 0.0], false)),
+            (NetEntityId(11), mk_veh([15.0, 0.0, 0.0], false)),
+            (NetEntityId(12), mk_veh([50.0, 0.0, 0.0], true)),
+            (NetEntityId(13), mk_veh([70.0, 0.0, 0.0], false)),
+        ];
+        let tick1_vehs =
+            world.select_veh_spawns_for_tick([0.0, 0.0, 0.0], NetEntityId(13), &remote_vehs, t0);
+        assert_eq!(tick1_vehs, vec![13, 12], "same_vehicle & occupied first (max 2/tick)");
+
+        // 3. MetaPed appearance LRU caches remote appearance lookups across scope exits within 30 s.
+        let json = r#"{"model":"0x123456","hair":[2,1],"beard":3}"#;
+        let (_, _, hit1) = world
+            .resolve_remote_appearance_cached(PlayerId(42), json, t0)
+            .expect("parse appearance");
+        assert!(!hit1, "first lookup is an LRU miss");
+        // Re-entry 10 s later hits the 30 s LRU cache!
+        let (_, _, hit2) = world
+            .resolve_remote_appearance_cached(PlayerId(42), json, t0 + Duration::from_secs(10))
+            .expect("parse appearance");
+        assert!(hit2, "scope re-entry within 30 s must hit MetaPedAppearanceLru");
+        assert_eq!(world.metaped_lru_stats().hits, 1);
+
+        // Clearing tracking on disconnect/switch wipes the LRU cleanly.
+        world.clear_tracking();
+        assert_eq!(world.metaped_lru_stats().entries, 0);
+    }
+
+    #[test]
+    fn p2_5_humanoid_guard_skips_animals_and_preserves_unlisted_female_fallback() {
+        // Known MP base and Story protagonists are always humanoid.
+        assert!(is_humanoid_ped_model_info(
+            crate::loco_archetype::MP_BASE_MALE_MODEL,
+            0,
+            0
+        ));
+        assert!(is_humanoid_ped_model_info(
+            crate::loco_archetype::MP_BASE_FEMALE_MODEL,
+            0,
+            0
+        ));
+
+        // Unlisted human ped with `standard_ped` (+0x228) or `gen_female` (+0x110) is humanoid.
+        let unlisted_female = 0x1234_5678_9ABC_DEF0u64;
+        assert!(is_humanoid_ped_model_info(
+            unlisted_female,
+            HUMANOID_ARCHETYPE_228_STANDARD_PED,
+            HUMANOID_LOCO_110_GEN_FEMALE
+        ));
+        assert!(
+            resolve_ped_is_female(unlisted_female, HUMANOID_LOCO_110_GEN_FEMALE),
+            "unlisted ped with STOCK_LOCO_GEN_FEMALE at +0x110 must select Lucia female loco"
+        );
+        assert!(
+            !resolve_ped_is_female(unlisted_female, HUMANOID_LOCO_110_GEN_MALE),
+            "unlisted ped with male loco at +0x110 must select Jason male loco"
+        );
+
+        // Animal / non-humanoid `MODEL_TYPE_PED` with unknown animal hashes must be skipped!
+        let animal_model = 0xBEEF_CAFE_0000_0001u64;
+        assert!(
+            !is_humanoid_ped_model_info(animal_model, 0xCAFE_0001, 0xCAFE_0002),
+            "non-humanoid/animal MODEL_TYPE_PED record must not be patched with human loco/ptrs"
+        );
+    }
+
+    #[test]
+    fn t008_remote_seat_loss_recovers_faster_than_60_ticks() {
+        const {
+            assert!(
+                REMOTE_SEAT_LOSS_RECOVERY_TICKS < 60,
+                "recovery cadence must be strictly faster than legacy 60 ticks"
+            );
+        }
+        for raw_pid in [1u16, 2, 5, 17, 63] {
+            let pid = PlayerId(raw_pid);
+            let mut first_fire = None;
+            for tick in 0..60u64 {
+                assert!(!should_recover_remote_seat_loss(Some(true), tick, pid));
+                assert!(!should_recover_remote_seat_loss(None, tick, pid));
+                if should_recover_remote_seat_loss(Some(false), tick, pid) && first_fire.is_none() {
+                    first_fire = Some(tick);
+                }
+            }
+            let fired = first_fire.expect("confirmed seat loss must recover within one cadence");
+            assert!(
+                fired < REMOTE_SEAT_LOSS_RECOVERY_TICKS,
+                "pid={raw_pid} took {fired} ticks (expected < {REMOTE_SEAT_LOSS_RECOVERY_TICKS})"
+            );
+        }
+        // Per-pid staggering: adjacent player IDs do not all trigger on the exact same tick.
+        let p1_tick0 = should_recover_remote_seat_loss(Some(false), 0, PlayerId(1));
+        let p2_tick0 = should_recover_remote_seat_loss(Some(false), 0, PlayerId(2));
+        assert!(!(p1_tick0 && p2_tick0));
+    }
+
+    #[test]
+    fn t008_driver_exit_grace_adapts_to_measured_rtt() {
+        // LAN / unmeasured RTT keeps the safe 250 ms floor.
+        assert_eq!(driver_exit_grace_duration(0), Duration::from_millis(250));
+        assert_eq!(driver_exit_grace_duration(20), Duration::from_millis(250));
+        assert_eq!(driver_exit_grace_duration(60), Duration::from_millis(250));
+        // Elevated / rough WAN expands grace above 250 ms so 1-RTT + jitter echoes cannot snap back.
+        assert_eq!(driver_exit_grace_duration(120), Duration::from_millis(360));
+        assert_eq!(driver_exit_grace_duration(150), Duration::from_millis(420));
+        assert_eq!(driver_exit_grace_duration(200), Duration::from_millis(520));
+        // Extreme RTT caps cleanly at 800 ms.
+        assert_eq!(driver_exit_grace_duration(500), Duration::from_millis(800));
+        assert_eq!(
+            driver_exit_grace_duration(u32::MAX),
+            Duration::from_millis(800)
+        );
     }
 }

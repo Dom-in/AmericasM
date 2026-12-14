@@ -16,7 +16,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
+use americasm_hook::{CallSiteHook, EntryDetour, HookCriticality, HookRegs};
 use americasm_proto::SpDisableSwitches;
 
 use crate::discovery::{
@@ -125,55 +125,127 @@ impl StoryPurgeHooks {
         let mut count = 0usize;
 
         let crim_on_action = ext.crim_profile_on_action_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_crim_profile_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_crim_profile_on_action",
+                    HookCriticality::NonCritical,
+                    on_crim_profile_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let crim_add_delta = ext.crim_profile_add_delta_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_crim_profile_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_crim_profile_add_delta",
+                    HookCriticality::NonCritical,
+                    on_crim_profile_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let hud_vm_protag = ext.hud_vm_get_protag_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_after(title_base + rva, on_hud_vm_protag_after, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_after_guarded(
+                    title_base + rva,
+                    "asi::on_hud_vm_protag_after",
+                    HookCriticality::NonCritical,
+                    on_hud_vm_protag_after,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let hud_vm_trust = ext.hud_vm_map_trust_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_hud_vm_trust_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_hud_vm_trust_before",
+                    HookCriticality::NonCritical,
+                    on_hud_vm_trust_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let player_switch = ext.player_switch_start_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_player_switch_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_player_switch_before",
+                    HookCriticality::NonCritical,
+                    on_player_switch_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let ui_feed = ext.ui_feed_process_queue_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_ui_feed_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_ui_feed_before",
+                    HookCriticality::NonCritical,
+                    on_ui_feed_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let anim_scene = ext.anim_scene_script_start_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_anim_scene_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_anim_scene_before",
+                    HookCriticality::NonCritical,
+                    on_anim_scene_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
         let set_prop_binding = if pause_ui.is_some()
             && ext.vtable_currency_converter_1.is_some()
             && let Some(rva) = ext.fwui_set_prop_from_binding
         {
-            unsafe { EntryDetour::install(title_base + rva, on_set_prop_from_binding, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                EntryDetour::install_guarded(
+                    title_base + rva,
+                    "asi::on_set_prop_from_binding",
+                    HookCriticality::NonCritical,
+                    on_set_prop_from_binding,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         } else {
             None
         };
 
         let account_picker = ext.account_picker_refresh_site.and_then(|rva| {
-            unsafe { CallSiteHook::install_before(title_base + rva, on_account_picker_before, 0) }
-                .ok()
-                .inspect(|_| count += 1)
+            unsafe {
+                CallSiteHook::install_before_guarded(
+                    title_base + rva,
+                    "asi::on_account_picker_before",
+                    HookCriticality::Critical,
+                    on_account_picker_before,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| count += 1)
         });
 
         Self {
@@ -281,266 +353,233 @@ fn assert_player_switch_disabled() {
     }
 }
 
-extern "C" fn on_crim_profile_before(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_crim_profile_before", (), || {
-        if !PURGE_ACTIVE.load(Ordering::Relaxed)
-            || !DISABLE_CRIM_PROFILE.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
-            return;
-        }
-        // `protag_hash = 0` -> native early exit.
-        unsafe { (*regs).rcx = 0 };
-    });
+fn on_crim_profile_before(regs: &mut HookRegs, _user: usize) {
+    if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_CRIM_PROFILE.load(Ordering::Relaxed) {
+        return;
+    }
+    // `protag_hash = 0` -> native early exit.
+    regs.rcx = 0;
 }
 
-extern "C" fn on_hud_vm_protag_after(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_hud_vm_protag_after", (), || {
-        if !PURGE_ACTIVE.load(Ordering::Relaxed)
-            || !DISABLE_CRIM_PROFILE.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
-            return;
-        }
-        // Returning NULL makes caller jump directly to native `NONE/HIDDEN` (`mov eax, 4`) branch.
-        unsafe { (*regs).rax = 0 };
-    });
+fn on_hud_vm_protag_after(regs: &mut HookRegs, _user: usize) {
+    if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_CRIM_PROFILE.load(Ordering::Relaxed) {
+        return;
+    }
+    // Returning NULL makes caller jump directly to native `NONE/HIDDEN` (`mov eax, 4`) branch.
+    regs.rax = 0;
 }
 
-extern "C" fn on_hud_vm_trust_before(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_hud_vm_trust_before", (), || {
-        if !PURGE_ACTIVE.load(Ordering::Relaxed)
-            || !DISABLE_CRIM_PROFILE.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
-            return;
-        }
-        // Pin trust tier to neutral default (`1`).
-        unsafe { (*regs).rcx = 1 };
-    });
+fn on_hud_vm_trust_before(regs: &mut HookRegs, _user: usize) {
+    if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_CRIM_PROFILE.load(Ordering::Relaxed) {
+        return;
+    }
+    // Pin trust tier to neutral default (`1`).
+    regs.rcx = 1;
 }
 
-extern "C" fn on_player_switch_before(_regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_player_switch_before", (), || {
-        if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_STORY_HUD.load(Ordering::Relaxed) {
-            return;
-        }
-        assert_player_switch_disabled();
-    });
+fn on_player_switch_before(_regs: &mut HookRegs, _user: usize) {
+    if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_STORY_HUD.load(Ordering::Relaxed) {
+        return;
+    }
+    assert_player_switch_disabled();
 }
 
 /// Auto-confirms the boot `ACCOUNT PICKER / PLAYER` screen on standalone upstream forks so players
 /// proceed directly into the live world without hanging on hidden `PRESS A / ACCOUNT PICKER` UI.
-extern "C" fn on_account_picker_before(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_account_picker_before", (), || {
-        if regs.is_null() || ACCOUNT_PICKER_CONFIRMED.load(Ordering::Acquire) {
-            return;
-        }
-        let base = TITLE_BASE.load(Ordering::Acquire);
-        if base < MIN_USER_ADDR {
-            return;
-        }
-        let this_ptr = unsafe { (*regs).rcx } as usize;
-        if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&this_ptr)
-            || !is_readable_range(this_ptr, 0x84)
-            || !is_writable_range(this_ptr + 0x18, 4)
-        {
-            return;
-        }
-        let user_handle = unsafe { std::ptr::read_unaligned((this_ptr + 0x78) as *const u64) };
-        if user_handle == 0 {
-            return;
-        }
-        let busy1 = unsafe { std::ptr::read_unaligned((this_ptr + 0x81) as *const u8) };
-        let busy2 = unsafe { std::ptr::read_unaligned((this_ptr + 0x82) as *const u8) };
-        if busy1 != 0 || busy2 != 0 {
-            return;
-        }
-        let cur_state = unsafe { std::ptr::read_unaligned((this_ptr + 0x58) as *const u32) };
-        if cur_state == ACCOUNT_PICKER_BUSY_STATE_HASH {
-            return;
-        }
-        if ACCOUNT_PICKER_CONFIRMED.swap(true, Ordering::AcqRel) {
-            return;
-        }
+fn on_account_picker_before(regs: &mut HookRegs, _user: usize) {
+    if ACCOUNT_PICKER_CONFIRMED.load(Ordering::Acquire) {
+        return;
+    }
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    if base < MIN_USER_ADDR {
+        return;
+    }
+    let this_ptr = regs.rcx as usize;
+    if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&this_ptr)
+        || !is_readable_range(this_ptr, 0x84)
+        || !is_writable_range(this_ptr + 0x18, 4)
+    {
+        return;
+    }
+    let user_handle = unsafe { std::ptr::read_unaligned((this_ptr + 0x78) as *const u64) };
+    if user_handle == 0 {
+        return;
+    }
+    let busy1 = unsafe { std::ptr::read_unaligned((this_ptr + 0x81) as *const u8) };
+    let busy2 = unsafe { std::ptr::read_unaligned((this_ptr + 0x82) as *const u8) };
+    if busy1 != 0 || busy2 != 0 {
+        return;
+    }
+    let cur_state = unsafe { std::ptr::read_unaligned((this_ptr + 0x58) as *const u32) };
+    if cur_state == ACCOUNT_PICKER_BUSY_STATE_HASH {
+        return;
+    }
+    if ACCOUNT_PICKER_CONFIRMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
 
-        let get_active_rva = GET_ACTIVE_USER_RVA.load(Ordering::Acquire);
-        let user_mgr_rva = USER_MGR_RVA.load(Ordering::Acquire);
-        let get_pad_rva = GET_DEFAULT_PAD_RVA.load(Ordering::Acquire);
-        if get_active_rva != 0 && user_mgr_rva != 0 && get_pad_rva != 0 {
-            type GetActiveUserFn = unsafe extern "C" fn() -> u64;
-            type GetDefaultPadFn = unsafe extern "C" fn() -> i32;
-            type FindUserFn = unsafe extern "C" fn(*mut u8, u64, *mut u64, *mut u64) -> u8;
-            type SetActiveUserFn = unsafe extern "C" fn(*mut u8, i32, u64, u8);
+    let get_active_rva = GET_ACTIVE_USER_RVA.load(Ordering::Acquire);
+    let user_mgr_rva = USER_MGR_RVA.load(Ordering::Acquire);
+    let get_pad_rva = GET_DEFAULT_PAD_RVA.load(Ordering::Acquire);
+    if get_active_rva != 0 && user_mgr_rva != 0 && get_pad_rva != 0 {
+        type GetActiveUserFn = unsafe extern "C" fn() -> u64;
+        type GetDefaultPadFn = unsafe extern "C" fn() -> i32;
+        type FindUserFn = unsafe extern "C" fn(*mut u8, u64, *mut u64, *mut u64) -> u8;
+        type SetActiveUserFn = unsafe extern "C" fn(*mut u8, i32, u64, u8);
 
-            let get_active: GetActiveUserFn = unsafe { std::mem::transmute(base + get_active_rva) };
-            if unsafe { get_active() } == 0 {
-                let user_mgr = base + user_mgr_rva;
-                if is_readable_range(user_mgr, 8) {
-                    let vt = unsafe { std::ptr::read_unaligned(user_mgr as *const usize) };
-                    if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&vt)
-                        && is_readable_range(vt + 0x30, 16)
-                    {
-                        let find_fn_addr =
-                            unsafe { std::ptr::read_unaligned((vt + 0x30) as *const usize) };
-                        let set_fn_addr =
-                            unsafe { std::ptr::read_unaligned((vt + 0x38) as *const usize) };
-                        if find_fn_addr >= MIN_USER_ADDR && set_fn_addr >= MIN_USER_ADDR {
-                            let find_user: FindUserFn =
-                                unsafe { std::mem::transmute(find_fn_addr) };
-                            let set_active: SetActiveUserFn =
-                                unsafe { std::mem::transmute(set_fn_addr) };
-                            let get_pad: GetDefaultPadFn =
-                                unsafe { std::mem::transmute(base + get_pad_rva) };
-                            let mut out_user = 0u64;
-                            let mut tmp = 0u64;
-                            let _ = unsafe {
-                                find_user(user_mgr as *mut u8, user_handle, &mut out_user, &mut tmp)
-                            };
-                            let pad_idx = unsafe { get_pad() };
-                            let target_user = if out_user != 0 { out_user } else { user_handle };
-                            unsafe { set_active(user_mgr as *mut u8, pad_idx, target_user, 1) };
-                        }
+        let get_active: GetActiveUserFn = unsafe { std::mem::transmute(base + get_active_rva) };
+        if unsafe { get_active() } == 0 {
+            let user_mgr = base + user_mgr_rva;
+            if is_readable_range(user_mgr, 8) {
+                let vt = unsafe { std::ptr::read_unaligned(user_mgr as *const usize) };
+                if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&vt) && is_readable_range(vt + 0x30, 16)
+                {
+                    let find_fn_addr =
+                        unsafe { std::ptr::read_unaligned((vt + 0x30) as *const usize) };
+                    let set_fn_addr =
+                        unsafe { std::ptr::read_unaligned((vt + 0x38) as *const usize) };
+                    if find_fn_addr >= MIN_USER_ADDR && set_fn_addr >= MIN_USER_ADDR {
+                        let find_user: FindUserFn = unsafe { std::mem::transmute(find_fn_addr) };
+                        let set_active: SetActiveUserFn =
+                            unsafe { std::mem::transmute(set_fn_addr) };
+                        let get_pad: GetDefaultPadFn =
+                            unsafe { std::mem::transmute(base + get_pad_rva) };
+                        let mut out_user = 0u64;
+                        let mut tmp = 0u64;
+                        let _ = unsafe {
+                            find_user(user_mgr as *mut u8, user_handle, &mut out_user, &mut tmp)
+                        };
+                        let pad_idx = unsafe { get_pad() };
+                        let target_user = if out_user != 0 { out_user } else { user_handle };
+                        unsafe { set_active(user_mgr as *mut u8, pad_idx, target_user, 1) };
                     }
                 }
             }
         }
-        // Equivalent to `FN_UI_TRANSITION_TO_STATE(this, ACCOUNT_CONFIRMED_STATE_HASH)` (`mov [rcx+0x18], edx; ret`).
+    }
+    // Equivalent to `FN_UI_TRANSITION_TO_STATE(this, ACCOUNT_CONFIRMED_STATE_HASH)` (`mov [rcx+0x18], edx; ret`).
+    unsafe {
+        std::ptr::write_unaligned((this_ptr + 0x18) as *mut u32, ACCOUNT_CONFIRMED_STATE_HASH)
+    };
+    crate::diag_log::log(
+        "account_picker_confirmed",
+        &format!("user_handle=0x{user_handle:x}"),
+    );
+}
+
+fn on_anim_scene_before(regs: &mut HookRegs, _user: usize) {
+    if !PURGE_ACTIVE.load(Ordering::Relaxed)
+        || !ANIM_SCENE_PURGE_ARMED.load(Ordering::Relaxed)
+        || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let rcx = regs.rcx as usize;
+    if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&rcx) && is_writable_range(rcx + 8, 4) {
+        // Zero AnimScene handle -> native null-handle early exit.
+        unsafe { std::ptr::write_unaligned((rcx + 8) as *mut u32, 0) };
+    }
+}
+
+fn on_set_prop_from_binding(regs: &mut HookRegs, _user: usize) {
+    // Only capture while a hide pass can consume the pointer soon; never keep it otherwise.
+    if !wallet_hide_armed_now() {
+        return;
+    }
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    let vt1 = CURRENCY_CONV_VT1_RVA.load(Ordering::Acquire);
+    let vt2 = CURRENCY_CONV_VT2_RVA.load(Ordering::Acquire);
+    if base < MIN_USER_ADDR || (vt1 == 0 && vt2 == 0) {
+        return;
+    }
+    let obj = regs.rcx as usize;
+    let entry_rsp = (regs as *mut HookRegs as usize).wrapping_add(HOOK_REGS_TO_ENTRY_RSP);
+    let arg7_addr = entry_rsp.wrapping_add(BINDING_CONVERTER_ARG7_RSP_OFF);
+    if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&obj) || !is_readable_range(arg7_addr, 8) {
+        return;
+    }
+    let converter = unsafe { std::ptr::read_unaligned(arg7_addr as *const usize) };
+    if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&converter) || !is_readable_range(converter, 8) {
+        return;
+    }
+    let conv_vt_rva =
+        unsafe { std::ptr::read_unaligned(converter as *const usize) }.wrapping_sub(base);
+    if conv_vt_rva != vt1 && (vt2 == 0 || conv_vt_rva != vt2) {
+        return;
+    }
+    if let Ok(mut list) = CAPTURED_CURRENCY_OBJS.try_lock() {
+        if !list.contains(&obj) && list.len() < MAX_CAPTURED_CURRENCY_OBJS {
+            list.push(obj);
+            CURRENCY_CAPTURED.fetch_add(1, Ordering::Relaxed);
+        }
+        CAPTURED_CURRENCY_DIRTY.store(true, Ordering::Release);
+    }
+}
+
+fn on_ui_feed_before(regs: &mut HookRegs, _user: usize) {
+    // Hide any captured SP currency wallet widgets directly on the UI thread!
+    if wallet_hide_armed_now() && CAPTURED_CURRENCY_DIRTY.swap(false, Ordering::AcqRel) {
+        unsafe { hide_captured_currency_widgets() };
+    }
+    let feed_mgr = regs.rcx as usize;
+    if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&feed_mgr) {
+        return;
+    }
+    let count_addr = feed_mgr + UI_FEED_MSG_COUNT_OFF;
+    let list_addr = feed_mgr + UI_FEED_PENDING_LIST_OFF;
+    let mask_addr = feed_mgr + UI_FEED_ENABLED_MASK_OFF;
+    let purging = PURGE_ACTIVE.load(Ordering::Relaxed) && DISABLE_STORY_HUD.load(Ordering::Relaxed);
+    if crate::native_notify::trace_wanted() {
+        // SAFETY: the feed manager's fields, on the feed's thread.
         unsafe {
-            std::ptr::write_unaligned((this_ptr + 0x18) as *mut u32, ACCOUNT_CONFIRMED_STATE_HASH)
+            crate::native_notify::trace_feed_frame(
+                "before", count_addr, list_addr, mask_addr, !purging,
+            )
         };
-        crate::diag_log::log(
-            "account_picker_confirmed",
-            &format!("user_handle=0x{user_handle:x}"),
-        );
-    });
-}
-
-extern "C" fn on_anim_scene_before(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_anim_scene_before", (), || {
-        if !PURGE_ACTIVE.load(Ordering::Relaxed)
-            || !ANIM_SCENE_PURGE_ARMED.load(Ordering::Relaxed)
-            || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
-            return;
-        }
-        let rcx = unsafe { (*regs).rcx } as usize;
-        if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&rcx) && is_writable_range(rcx + 8, 4) {
-            // Zero AnimScene handle -> native null-handle early exit.
-            unsafe { std::ptr::write_unaligned((rcx + 8) as *mut u32, 0) };
-        }
-    });
-}
-
-extern "C" fn on_set_prop_from_binding(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_set_prop_from_binding", (), || {
-        // Only capture while a hide pass can consume the pointer soon; never keep it otherwise.
-        if !wallet_hide_armed_now() || regs.is_null() {
-            return;
-        }
-        let base = TITLE_BASE.load(Ordering::Acquire);
-        let vt1 = CURRENCY_CONV_VT1_RVA.load(Ordering::Acquire);
-        let vt2 = CURRENCY_CONV_VT2_RVA.load(Ordering::Acquire);
-        if base < MIN_USER_ADDR || (vt1 == 0 && vt2 == 0) {
-            return;
-        }
-        let obj = unsafe { (*regs).rcx } as usize;
-        let entry_rsp = (regs as usize).wrapping_add(HOOK_REGS_TO_ENTRY_RSP);
-        let arg7_addr = entry_rsp.wrapping_add(BINDING_CONVERTER_ARG7_RSP_OFF);
-        if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&obj) || !is_readable_range(arg7_addr, 8) {
-            return;
-        }
-        let converter = unsafe { std::ptr::read_unaligned(arg7_addr as *const usize) };
-        if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&converter) || !is_readable_range(converter, 8)
-        {
-            return;
-        }
-        let conv_vt_rva =
-            unsafe { std::ptr::read_unaligned(converter as *const usize) }.wrapping_sub(base);
-        if conv_vt_rva != vt1 && (vt2 == 0 || conv_vt_rva != vt2) {
-            return;
-        }
-        if let Ok(mut list) = CAPTURED_CURRENCY_OBJS.try_lock() {
-            if !list.contains(&obj) && list.len() < MAX_CAPTURED_CURRENCY_OBJS {
-                list.push(obj);
-                CURRENCY_CAPTURED.fetch_add(1, Ordering::Relaxed);
-            }
-            CAPTURED_CURRENCY_DIRTY.store(true, Ordering::Release);
-        }
-    });
-}
-
-extern "C" fn on_ui_feed_before(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_ui_feed_before", (), || {
-        if regs.is_null() {
-            return;
-        }
-        // Hide any captured SP currency wallet widgets directly on the UI thread!
-        if wallet_hide_armed_now() && CAPTURED_CURRENCY_DIRTY.swap(false, Ordering::AcqRel) {
-            unsafe { hide_captured_currency_widgets() };
-        }
-        let feed_mgr = unsafe { (*regs).rcx } as usize;
-        if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&feed_mgr) {
-            return;
-        }
-        let count_addr = feed_mgr + UI_FEED_MSG_COUNT_OFF;
-        let list_addr = feed_mgr + UI_FEED_PENDING_LIST_OFF;
-        let mask_addr = feed_mgr + UI_FEED_ENABLED_MASK_OFF;
-        let purging =
-            PURGE_ACTIVE.load(Ordering::Relaxed) && DISABLE_STORY_HUD.load(Ordering::Relaxed);
-        if crate::native_notify::trace_wanted() {
-            // SAFETY: the feed manager's fields, on the feed's thread.
-            unsafe {
-                crate::native_notify::trace_feed_frame(
-                    "before", count_addr, list_addr, mask_addr, !purging,
-                )
-            };
-        }
-        if !purging {
-            return;
-        }
-        // The game's type mask, remembered before it is first zeroed below.
-        if let Some(mask) = read_u32(mask_addr)
-            && mask != 0
-        {
-            SAVED_FEED_MASK.store(mask, Ordering::Relaxed);
-        }
-        // Our own notifications (native_notify.rs) stay: the pending list keeps only them, and
-        // the type mask is the game's with their types on (`ProcessQueue` skips a message whose
-        // type bit is clear, and the mask is 0 from the frames before).
-        let mut kept = 0;
-        if crate::native_notify::has_own_ids() {
-            // SAFETY: the feed manager's pending count and list, on the feed's thread.
-            kept = unsafe { crate::native_notify::keep_own_pending(count_addr, list_addr) };
-        }
-        let (count, mask) = if kept > 0 {
-            let saved = SAVED_FEED_MASK.load(Ordering::Relaxed);
-            (None, crate::native_notify::own_feed_mask(saved))
-        } else {
-            (Some(0), 0)
+    }
+    if !purging {
+        return;
+    }
+    // The game's type mask, remembered before it is first zeroed below.
+    if let Some(mask) = read_u32(mask_addr)
+        && mask != 0
+    {
+        SAVED_FEED_MASK.store(mask, Ordering::Relaxed);
+    }
+    // Our own notifications (native_notify.rs) stay: the pending list keeps only them, and
+    // the type mask is the game's with their types on (`ProcessQueue` skips a message whose
+    // type bit is clear, and the mask is 0 from the frames before).
+    let mut kept = 0;
+    if crate::native_notify::has_own_ids() {
+        // SAFETY: the feed manager's pending count and list, on the feed's thread.
+        kept = unsafe { crate::native_notify::keep_own_pending(count_addr, list_addr) };
+    }
+    let (count, mask) = if kept > 0 {
+        let saved = SAVED_FEED_MASK.load(Ordering::Relaxed);
+        (None, crate::native_notify::own_feed_mask(saved))
+    } else {
+        (Some(0), 0)
+    };
+    if let Some(count) = count
+        && is_writable_range(count_addr, 4)
+    {
+        unsafe { std::ptr::write_unaligned(count_addr as *mut u32, count) };
+    }
+    if is_writable_range(mask_addr, 4) {
+        unsafe { std::ptr::write_unaligned(mask_addr as *mut u32, mask) };
+    }
+    if crate::native_notify::trace_wanted() {
+        // SAFETY: as above.
+        unsafe {
+            crate::native_notify::trace_feed_frame(
+                "after_purge",
+                count_addr,
+                list_addr,
+                mask_addr,
+                true,
+            )
         };
-        if let Some(count) = count
-            && is_writable_range(count_addr, 4)
-        {
-            unsafe { std::ptr::write_unaligned(count_addr as *mut u32, count) };
-        }
-        if is_writable_range(mask_addr, 4) {
-            unsafe { std::ptr::write_unaligned(mask_addr as *mut u32, mask) };
-        }
-        if crate::native_notify::trace_wanted() {
-            // SAFETY: as above.
-            unsafe {
-                crate::native_notify::trace_feed_frame(
-                    "after_purge",
-                    count_addr,
-                    list_addr,
-                    mask_addr,
-                    true,
-                )
-            };
-        }
-    });
+    }
 }
 
 fn read_u32(addr: usize) -> Option<u32> {

@@ -614,6 +614,12 @@ pub trait BootEngineOps {
     ) -> bool;
     fn load_all_requested_objects(&mut self) -> bool;
     fn has_collision_loaded_around(&self, pos: [f32; 3], radius: f32) -> Option<bool>;
+    /// Upgrades `model_hash`'s `CPedModelInfo` record with live protagonist movement & weapon
+    /// fields (`+0x1C0/+0x1D8` + hashes) BEFORE `create_local_player` instantiates the ped (P1-5).
+    /// Returns `true` if all protagonist fields (including Story Lucia/Jason pointers) were ready.
+    fn prepare_local_player_model(&mut self, _model_hash: u64) -> bool {
+        false
+    }
     fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize;
     fn find_ground_z(&self, x: f32, y: f32) -> Option<f32>;
     fn teleport_ped(&mut self, ped: usize, pos: [f32; 3]) -> bool;
@@ -659,6 +665,9 @@ pub struct SaveFreeBootMachine {
     last_stream_pump_at: Option<Instant>,
     dismiss_ticks: u32,
     dismiss_forced: bool,
+    /// True when `prepare_local_player_model` succeeded with full live Story Lucia/Jason
+    /// `+0x1C0/+0x1D8` metadata pointers BEFORE `create_local_player` ran (P1-5).
+    local_ped_created_with_protagonist_fields: bool,
 }
 
 impl SaveFreeBootMachine {
@@ -686,7 +695,15 @@ impl SaveFreeBootMachine {
             last_stream_pump_at: None,
             dismiss_ticks: 0,
             dismiss_forced: false,
+            local_ped_created_with_protagonist_fields: false,
         }
+    }
+
+    /// Returns `true` when the boot-spawned `LOCAL_PLAYER` ped was instantiated from a
+    /// `CPedModelInfo` record that already carried full live protagonist movement & hip-fire
+    /// fields (`+0x1C0/+0x1D8`).
+    pub fn local_ped_created_with_protagonist_fields(&self) -> bool {
+        self.local_ped_created_with_protagonist_fields
     }
 
     pub fn phase(&self) -> BootPhase {
@@ -874,6 +891,11 @@ impl SaveFreeBootMachine {
                 let _ = self.try_enable_world_streaming(ops, now);
                 let mut local_ped = ops.read_local_player();
                 let created = if local_ped == 0 {
+                    // P1-5: Upgrade `self.ped_model`'s `CPedModelInfo` (with live Story Lucia/Jason
+                    // `+0x1C0/+0x1D8` metadata pointers) BEFORE creating the initial local player
+                    // ped so returning MP-base players never get stuck with NPC hip-fire/locomotion.
+                    self.local_ped_created_with_protagonist_fields =
+                        ops.prepare_local_player_model(self.ped_model);
                     local_ped = ops.create_local_player(self.spawn_pos, self.ped_model);
                     true
                 } else {
@@ -1130,7 +1152,15 @@ impl BootEngineOps for EngineBootOps<'_> {
         Some(unsafe { f(&v, &r) != 0 })
     }
 
+    fn prepare_local_player_model(&mut self, model_hash: u64) -> bool {
+        // SAFETY: main script tick thread; upgrades humanoid `CPedModelInfo` before ped creation.
+        unsafe { crate::world_sync::prepare_boot_ped_model_for_protagonist(self.title, model_hash) }
+    }
+
     fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize {
+        // Defense-in-depth (idempotent): guarantee protagonist movement/weapon fields are applied
+        // even if `create_local_player` is called directly outside `SaveFreeBootMachine::step`.
+        let _ = self.prepare_local_player_model(model_hash);
         type CreatePlayerFn = unsafe extern "C" fn(*const AlignedVec4, u64) -> u64;
         let f: CreatePlayerFn = unsafe {
             std::mem::transmute(
@@ -1687,5 +1717,109 @@ mod u04_session_settle_tests {
         assert_eq!(bm.step(&mut ops, t_end), BootPhase::EnsureLocalPlayer);
         assert!(ops.streaming_enabled_calls.is_empty());
         assert!(bm.first_stream_enabled_at().is_none());
+    }
+
+    #[test]
+    fn p1_5_boot_prepares_protagonist_model_fields_strictly_before_creating_local_player() {
+        #[derive(Default)]
+        struct OrderingOps {
+            events: Vec<(&'static str, u64)>,
+            prepare_ok: bool,
+            local_player: usize,
+        }
+        impl BootEngineOps for OrderingOps {
+            fn write_default_spawn_pos(&mut self, _pos: [f32; 3]) -> bool {
+                true
+            }
+            fn is_session_started(&self) -> bool {
+                true
+            }
+            fn read_local_player(&self) -> usize {
+                self.local_player
+            }
+            fn set_focus_pos_and_vel(&mut self, _pos: [f32; 3], _vel: [f32; 3]) -> bool {
+                true
+            }
+            fn request_collision_at_coord(
+                &mut self,
+                _pos: [f32; 3],
+                _radius: f32,
+                _req_type: u32,
+                _immediate: bool,
+            ) -> bool {
+                true
+            }
+            fn load_all_requested_objects(&mut self) -> bool {
+                true
+            }
+            fn has_collision_loaded_around(&self, _pos: [f32; 3], _radius: f32) -> Option<bool> {
+                Some(true)
+            }
+            fn prepare_local_player_model(&mut self, model_hash: u64) -> bool {
+                self.events.push(("prepare", model_hash));
+                self.prepare_ok
+            }
+            fn create_local_player(&mut self, _pos: [f32; 3], model_hash: u64) -> usize {
+                self.events.push(("create", model_hash));
+                self.local_player = 0x2000_2000;
+                self.local_player
+            }
+            fn find_ground_z(&self, _x: f32, _y: f32) -> Option<f32> {
+                None
+            }
+            fn teleport_ped(&mut self, _ped: usize, _pos: [f32; 3]) -> bool {
+                true
+            }
+            fn unfreeze_physics(&mut self, _ped: usize) -> bool {
+                true
+            }
+            fn clear_focus(&mut self) -> bool {
+                true
+            }
+            fn loading_screen_context(&self) -> u32 {
+                0
+            }
+            fn loading_screen_shutdown_native(&mut self) -> bool {
+                true
+            }
+            fn loading_screen_shutdown_force(&mut self, _mode: u32) -> bool {
+                true
+            }
+            fn cam_fade_in_layer0(&mut self, _duration_ms: u32) -> bool {
+                true
+            }
+            fn cam_fade_in_layer2(&mut self, _duration_ms: u32, _argb_color: u32) -> bool {
+                true
+            }
+            fn clear_stuck_pause_flags(&mut self) -> u32 {
+                0
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0, t0);
+        let mut ops = OrderingOps {
+            prepare_ok: true,
+            ..OrderingOps::default()
+        };
+        assert_eq!(bm.step(&mut ops, t0), BootPhase::StreamWorld);
+        assert_eq!(bm.step(&mut ops, t0 + Duration::from_millis(10)), BootPhase::StreamWorld);
+        assert_eq!(
+            bm.step(&mut ops, t0 + STREAM_ENABLE_SETTLE + Duration::from_millis(20)),
+            BootPhase::EnsureLocalPlayer
+        );
+        assert_eq!(
+            bm.step(&mut ops, t0 + STREAM_ENABLE_SETTLE + Duration::from_millis(40)),
+            BootPhase::DismissLoadingScreen
+        );
+        assert_eq!(
+            ops.events,
+            vec![
+                ("prepare", DEFAULT_RP_PED_MODEL),
+                ("create", DEFAULT_RP_PED_MODEL),
+            ],
+            "prepare_local_player_model MUST run strictly before create_local_player on DEFAULT_RP_PED_MODEL"
+        );
+        assert!(bm.local_ped_created_with_protagonist_fields());
     }
 }

@@ -18,7 +18,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::discovery::{ResolvedCombatVehicleSync, is_readable_range};
 
@@ -240,6 +240,42 @@ fn current_mult() -> [f32; 2] {
     }
 }
 
+/// Mouse movement since [`take_script_mouse`] last ran, in raw counts before any scaling.
+static SCRIPT_MOUSE_X: AtomicI32 = AtomicI32::new(0);
+static SCRIPT_MOUSE_Y: AtomicI32 = AtomicI32::new(0);
+
+/// The mouse movement client scripts read on their look axes since the last call (counts,
+/// right and down positive). Nothing is counted while the pause menu, map or settings are open.
+pub fn take_script_mouse() -> [i32; 2] {
+    [
+        SCRIPT_MOUSE_X.swap(0, Ordering::Relaxed),
+        SCRIPT_MOUSE_Y.swap(0, Ordering::Relaxed),
+    ]
+}
+
+/// Adds a relative mouse report's movement to the scripts' count.
+fn count_for_scripts(data: *mut c_void, ret: u32) {
+    if data.is_null() || ret == u32::MAX || (ret as usize) < RAWINPUT_MOUSE_LEN {
+        return;
+    }
+    if crate::overlay_d3d12::is_game_paused() {
+        return;
+    }
+    let p = data as *const u8;
+    // SAFETY: `GetRawInputData` just wrote `ret` (>= 48) bytes of a RAWINPUT at `data`.
+    unsafe {
+        if std::ptr::read_unaligned(p as *const u32) != RIM_TYPEMOUSE
+            || std::ptr::read_unaligned(p.add(OFF_USFLAGS) as *const u16) & MOUSE_MOVE_ABSOLUTE != 0
+        {
+            return;
+        }
+        let dx = std::ptr::read_unaligned(p.add(OFF_LAST_X) as *const i32);
+        let dy = std::ptr::read_unaligned(p.add(OFF_LAST_Y) as *const i32);
+        SCRIPT_MOUSE_X.fetch_add(dx, Ordering::Relaxed);
+        SCRIPT_MOUSE_Y.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
 unsafe extern "system" fn get_raw_input_data_hook(
     raw: *mut c_void,
     command: u32,
@@ -262,6 +298,7 @@ unsafe extern "system" fn get_raw_input_data_hook(
     {
         return ret;
     }
+    count_for_scripts(data, ret);
     // In MP the game keeps running under the pause menu, map and settings, so its camera would
     // still turn with the mouse: hand it no movement while any of them is open.
     let paused = crate::overlay_d3d12::is_game_paused();

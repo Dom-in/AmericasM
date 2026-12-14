@@ -1,0 +1,35 @@
+[resource]
+api_version = 2
+name = "asx-multichar"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX character selection: slot cards, play, delete with typed confirmation, and /logout back to selection in a private routing bucket."
+dependencies = ["asx-core", "americasm-lib"]
+
+[capabilities]
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "IsSelecting", params = ["src: integer"], returns = "boolean", description = "True while the player is on the character selection screen." },
+    { name = "CharacterCount", params = ["src: integer"], returns = "integer?", description = "Characters listed on the player's selection screen, nil when not selecting." },
+    { name = "EndSelection", params = ["src: integer"], returns = "boolean", description = "Ends selection state (asx-identity calls it once a new character spawned)." },
+]

@@ -1077,19 +1077,19 @@ impl ClientBlockManager {
             .collect()
     }
 
-    /// Synchronizes a single online peer's voice-block state into [`LiveAudioEngine`].
+    /// Synchronizes a single online peer's hard `F06` voice-block state into [`LiveAudioEngine`].
     #[inline]
     pub fn sync_voice_engine_peer(&self, voice: &mut LiveAudioEngine, player_id: PlayerId) {
         if player_id.is_valid() {
-            voice.set_player_muted(player_id, self.should_block_voice(player_id));
+            voice.set_player_blocked(player_id, self.should_block_voice(player_id));
         }
     }
 
-    /// Synchronizes all currently known online peers' voice-block states into [`LiveAudioEngine`].
+    /// Synchronizes all currently known online peers' hard `F06` voice-block states into [`LiveAudioEngine`].
     pub fn sync_voice_engine_all(&self, voice: &mut LiveAudioEngine) {
         for &pid in self.pid_to_peer.keys() {
             if pid != self.local_player_id {
-                voice.set_player_muted(pid, self.should_block_voice(pid));
+                voice.set_player_blocked(pid, self.should_block_voice(pid));
             }
         }
     }

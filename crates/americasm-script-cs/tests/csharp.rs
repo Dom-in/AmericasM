@@ -22,7 +22,9 @@ use americasm_scripting::{
 };
 
 fn target() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
 }
 
 fn make_resource(dir: &Path, name: &str, server: &[&str], lua: &str) -> ResourceBundle {

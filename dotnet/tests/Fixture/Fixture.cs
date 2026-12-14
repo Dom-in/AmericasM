@@ -47,6 +47,13 @@ public class Fixture : BaseScript
             }
         }));
         EventHandlers["cs:throw"] += new Action(() => throw new InvalidOperationException("boom"));
+        EventHandlers["cs:varargs"] += new Action(() =>
+        {
+            ServerNatives.TriggerEvent("cs:varargs_zero");
+            ServerNatives.TriggerEvent("cs:varargs_two", 1, "a");
+            ServerNatives.TriggerClientEvent("cs:client_zero", -1);
+            ServerNatives.TriggerClientEvent("cs:client_two", 7, 42, "ok");
+        });
         RegisterCommand("cscmd", (src, args, raw) =>
             Debug.WriteLine($"cmd {src} {args.Count} {raw}"));
         Debug.WriteLine(FixtureLib.Greeting.Of("cs"));

@@ -202,10 +202,62 @@ pub struct EpochOwnershipTransfer {
 
 /// Server-authoritative registry of networked vehicles, their owners, and exclusive seat locks.
 ///
-/// Stored as a contiguous `Vec<VehicleState>` sorted by `NetEntityId` (capped at 256 entries)
-/// so snapshot broadcasts borrow `&[VehicleState]` directly with zero allocations or clones.
+/// Dynamically scaled global entity caps for 64p–512p servers:
+/// - `max_vehicles = clamp(max_players * 4, 256, 2048)`
+/// - `max_peds = clamp(max_players * 2, 128, 1024)`
+/// - `max_props = clamp(max_players * 8, 512, 4096)`
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DynamicEntityCaps {
+    pub max_vehicles: usize,
+    pub max_peds: usize,
+    pub max_props: usize,
+}
+
+impl DynamicEntityCaps {
+    #[inline]
+    pub const fn for_max_players(max_players: u16) -> Self {
+        let mp = max_players as usize;
+        let max_vehicles = clamp_usize(mp.saturating_mul(4), MAX_AUTHORITATIVE_VEHICLES, 2048);
+        let max_peds = clamp_usize(mp.saturating_mul(2), MAX_SERVER_PEDS, 1024);
+        let max_props = clamp_usize(mp.saturating_mul(8), MAX_WORLD_PROPS, 4096);
+        Self {
+            max_vehicles,
+            max_peds,
+            max_props,
+        }
+    }
+
+    #[inline]
+    pub const fn max_ambient_promote_table_fill(self) -> usize {
+        self.max_vehicles * 3 / 4
+    }
+}
+
+#[inline]
+const fn clamp_usize(v: usize, lo: usize, hi: usize) -> usize {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+impl Default for DynamicEntityCaps {
+    fn default() -> Self {
+        Self::for_max_players(64)
+    }
+}
+
+/// Server-authoritative vehicle, server-ped, and world-prop registry & ownership manager.
+///
+/// Stored as a contiguous `Vec<VehicleState>` sorted by `NetEntityId` (dynamically capped via
+/// [`DynamicEntityCaps`], `256..=2048`) so snapshot broadcasts borrow `&[VehicleState]` directly
+/// with zero allocations or clones.
 #[derive(Default)]
 pub struct EntityAuthority {
+    caps: DynamicEntityCaps,
     vehicles: Vec<VehicleState>,
     retired_vehicles: VecDeque<NetEntityId>,
     /// Server-authoritative replicated `WorldProp`s capped at [`MAX_WORLD_PROPS`] (512) and
@@ -238,6 +290,25 @@ pub struct EntityAuthority {
 impl EntityAuthority {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an [`EntityAuthority`] with global caps dynamically scaled to `max_players`.
+    pub fn with_max_players(max_players: u16) -> Self {
+        Self {
+            caps: DynamicEntityCaps::for_max_players(max_players),
+            ..Self::default()
+        }
+    }
+
+    /// Updates the dynamic global entity caps when `max_players` is changed at runtime.
+    pub fn set_max_players(&mut self, max_players: u16) {
+        self.caps = DynamicEntityCaps::for_max_players(max_players);
+    }
+
+    /// Returns the active dynamically scaled global entity caps.
+    #[inline]
+    pub const fn caps(&self) -> DynamicEntityCaps {
+        self.caps
     }
 
     #[inline]
@@ -451,7 +522,7 @@ impl EntityAuthority {
         if !net_id.is_valid()
             || model == 0
             || !pos.iter().all(|c| c.is_finite())
-            || self.props.len() >= MAX_WORLD_PROPS
+            || self.props.len() >= self.caps.max_props
             || self.props.contains_key(&net_id)
             || self.peds.contains_key(&net_id)
             || self.find_idx(net_id).is_ok()
@@ -498,7 +569,7 @@ impl EntityAuthority {
         if model == 0
             || !pos.iter().all(|c| c.is_finite())
             || !heading.is_finite()
-            || self.props.len() >= MAX_WORLD_PROPS
+            || self.props.len() >= self.caps.max_props
         {
             return None;
         }
@@ -506,16 +577,18 @@ impl EntityAuthority {
             return None;
         }
         let net_id = if requested_id.is_valid()
+            && (requested_id.raw() & ENTITY_SCOPE_RESERVED_BIT) == 0
             && !self.props.contains_key(&requested_id)
             && !self.peds.contains_key(&requested_id)
             && self.find_idx(requested_id).is_err()
         {
-            *next_entity_id = (*next_entity_id).max(requested_id.raw().wrapping_add(1).max(1));
+            *next_entity_id = advance_entity_id((*next_entity_id).max(requested_id.raw()));
             requested_id
         } else {
             loop {
-                let id = NetEntityId((*next_entity_id).max(1));
-                *next_entity_id = id.raw().wrapping_add(1).max(1);
+                let raw = (*next_entity_id & !ENTITY_SCOPE_RESERVED_BIT).max(1);
+                let id = NetEntityId(raw);
+                *next_entity_id = advance_entity_id(raw);
                 if !self.props.contains_key(&id)
                     && !self.peds.contains_key(&id)
                     && self.find_idx(id).is_err()
@@ -599,7 +672,7 @@ impl EntityAuthority {
         if model == 0
             || !pos.iter().all(|c| c.is_finite())
             || !heading.is_finite()
-            || self.peds.len() >= MAX_SERVER_PEDS
+            || self.peds.len() >= self.caps.max_peds
         {
             return None;
         }
@@ -607,16 +680,18 @@ impl EntityAuthority {
             return None;
         }
         let net_id = if requested_id.is_valid()
+            && (requested_id.raw() & ENTITY_SCOPE_RESERVED_BIT) == 0
             && !self.peds.contains_key(&requested_id)
             && !self.props.contains_key(&requested_id)
             && self.find_idx(requested_id).is_err()
         {
-            *next_entity_id = (*next_entity_id).max(requested_id.raw().wrapping_add(1).max(1));
+            *next_entity_id = advance_entity_id((*next_entity_id).max(requested_id.raw()));
             requested_id
         } else {
             loop {
-                let id = NetEntityId((*next_entity_id).max(1));
-                *next_entity_id = id.raw().wrapping_add(1).max(1);
+                let raw = (*next_entity_id & !ENTITY_SCOPE_RESERVED_BIT).max(1);
+                let id = NetEntityId(raw);
+                *next_entity_id = advance_entity_id(raw);
                 if !self.peds.contains_key(&id)
                     && !self.props.contains_key(&id)
                     && self.find_idx(id).is_err()
@@ -685,7 +760,7 @@ impl EntityAuthority {
     ) {
         if !net_id.is_valid()
             || model == 0
-            || self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES
+            || self.vehicles.len() >= self.caps.max_vehicles
             || self.find_idx(net_id).is_ok()
         {
             return;
@@ -702,6 +777,7 @@ impl EntityAuthority {
             steer_angle: 0.0,
             flags,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
@@ -728,12 +804,15 @@ impl EntityAuthority {
         if model == 0
             || !pos.iter().all(|c| c.is_finite())
             || !heading.is_finite()
-            || self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES
+            || self.vehicles.len() >= self.caps.max_vehicles
         {
             return None;
         }
-        let net_id = if requested_id.is_valid() && self.find_idx(requested_id).is_err() {
-            *next_vehicle_id = (*next_vehicle_id).max(requested_id.raw().wrapping_add(1).max(1));
+        let net_id = if requested_id.is_valid()
+            && (requested_id.raw() & ENTITY_SCOPE_RESERVED_BIT) == 0
+            && self.find_idx(requested_id).is_err()
+        {
+            *next_vehicle_id = advance_entity_id((*next_vehicle_id).max(requested_id.raw()));
             requested_id
         } else {
             alloc_id(next_vehicle_id, &self.vehicles)
@@ -750,6 +829,7 @@ impl EntityAuthority {
             steer_angle: 0.0,
             flags,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
@@ -765,7 +845,7 @@ impl EntityAuthority {
     // the car. Remember one full table of deletions, without keeping the cars.
     fn retire_vehicle_at(&mut self, idx: usize) {
         let net_id = self.vehicles.remove(idx).net_id;
-        if self.retired_vehicles.len() == MAX_AUTHORITATIVE_VEHICLES {
+        while self.retired_vehicles.len() >= self.caps.max_vehicles {
             self.retired_vehicles.pop_front();
         }
         self.retired_vehicles.push_back(net_id);
@@ -820,7 +900,7 @@ impl EntityAuthority {
     ) -> Option<NetEntityId> {
         if state.model == 0
             || !state.pos.iter().all(|c| c.is_finite())
-            || self.vehicles.len() >= MAX_AMBIENT_PROMOTE_TABLE_FILL
+            || self.vehicles.len() >= self.caps.max_ambient_promote_table_fill()
         {
             return None;
         }
@@ -1256,6 +1336,7 @@ impl EntityAuthority {
         v.vel = vel;
         v.ang_vel = ang_vel;
         v.steer_angle = steer_angle;
+        v.inputs = None;
         self.last_active_tick.insert(net_id, self.current_tick);
         self.server_driven.insert(net_id, self.current_tick);
         true
@@ -1384,7 +1465,7 @@ impl EntityAuthority {
         next_vehicle_id: &mut u32,
     ) -> Result<(NetEntityId, bool), VehicleAuthError> {
         if !state.net_id.is_valid() {
-            if self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
+            if self.vehicles.len() >= self.caps.max_vehicles {
                 return Err(VehicleAuthError::CapacityReached);
             }
             if !self.make_room_for_owner(sender) {
@@ -1453,7 +1534,7 @@ impl EntityAuthority {
             Err(_) => {
                 // Unknown client-chosen `net_id`: allocate strictly server-side so a malicious client
                 // can NEVER bump `next_vehicle_id` to `u32::MAX` or spoof arbitrary IDs!
-                if self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
+                if self.vehicles.len() >= self.caps.max_vehicles {
                     return Err(VehicleAuthError::CapacityReached);
                 }
                 if !self.make_room_for_owner(sender) {
@@ -1497,6 +1578,19 @@ impl EntityAuthority {
         disconnected: PlayerId,
         candidates: &[(PlayerId, [f32; 3], u32)],
     ) -> Vec<OwnershipTransfer> {
+        self.migrate_on_disconnect_in_bucket_filtered(disconnected, candidates, |_, _| true)
+    }
+
+    /// Like [`Self::migrate_on_disconnect_in_bucket`], gating candidates through `can_own(pid, net_id)`.
+    pub fn migrate_on_disconnect_in_bucket_filtered<F>(
+        &mut self,
+        disconnected: PlayerId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+        can_own: F,
+    ) -> Vec<OwnershipTransfer>
+    where
+        F: Fn(PlayerId, NetEntityId) -> bool,
+    {
         let _ = self.release_player_seat(disconnected);
         let _ = self.prune_orphaned_on_disconnect(disconnected);
         let mut owned_counts: HashMap<PlayerId, usize> = HashMap::new();
@@ -1521,6 +1615,7 @@ impl EntityAuthority {
             let passenger_candidate = veh.seat_occupants.iter().find_map(|&(_, pid)| {
                 (pid != disconnected
                     && pid.is_valid()
+                    && can_own(pid, veh.net_id)
                     && candidates
                         .iter()
                         .any(|&(id, _, b)| id == pid && b == veh_bucket))
@@ -1529,12 +1624,13 @@ impl EntityAuthority {
             let new_owner = if let Some(p) = passenger_candidate {
                 *owned_counts.entry(p).or_insert(0) += 1;
                 p
-            } else if let Some((best_id, _)) = nearest_eligible_player_in_bucket(
+            } else if let Some((best_id, _)) = nearest_eligible_player_in_bucket_filtered(
                 veh.pos,
                 veh_bucket,
                 disconnected,
                 candidates,
                 &owned_counts,
+                |pid| can_own(pid, veh.net_id),
             ) {
                 *owned_counts.entry(best_id).or_insert(0) += 1;
                 best_id
@@ -1742,7 +1838,7 @@ impl EntityAuthority {
     ) -> Result<(NetEntityId, u32), VehicleAuthError> {
         if state.net_id.is_valid()
             && let Some(lease) = self.leases.get(&state.net_id).copied()
-            && epoch < lease.owner_epoch
+            && epoch != lease.owner_epoch
         {
             return Err(VehicleAuthError::StaleEpoch {
                 provided: epoch,
@@ -1829,6 +1925,29 @@ impl EntityAuthority {
         candidates: &[(PlayerId, [f32; 3], u32)],
         allow_nearby_observer: bool,
     ) -> Option<EpochOwnershipTransfer> {
+        self.handoff_on_vehicle_exit_mode_filtered(
+            exiting_player,
+            net_id,
+            candidates,
+            allow_nearby_observer,
+            |_, _| true,
+        )
+    }
+
+    /// Like [`Self::handoff_on_vehicle_exit_mode`], gating every candidate through
+    /// `can_own(candidate_pid, net_id)` so `V3_ENTITY_SPAWN_ACK` peers only inherit entities
+    /// they have materialized locally.
+    pub fn handoff_on_vehicle_exit_mode_filtered<F>(
+        &mut self,
+        exiting_player: PlayerId,
+        net_id: NetEntityId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+        allow_nearby_observer: bool,
+        can_own: F,
+    ) -> Option<EpochOwnershipTransfer>
+    where
+        F: Fn(PlayerId, NetEntityId) -> bool,
+    {
         let _ = self.release_player_seat(exiting_player);
         let idx = self.find_idx(net_id).ok()?;
         let old_owner = self.vehicles[idx].owner;
@@ -1843,13 +1962,17 @@ impl EntityAuthority {
         let passenger_candidate = self.vehicles[idx]
             .seat_occupants
             .iter()
-            .find_map(|&(_, pid)| (pid != exiting_player && pid.is_valid()).then_some(pid));
+            .find_map(|&(_, pid)| {
+                (pid != exiting_player && pid.is_valid() && can_own(pid, net_id)).then_some(pid)
+            });
 
         let new_owner = if let Some(p) = passenger_candidate {
             p
         } else if allow_nearby_observer
             && let Some((best_id, best_dist_sq)) =
-                nearest_player_in_bucket(veh_pos, veh_bucket, exiting_player, candidates)
+                nearest_player_in_bucket_filtered(veh_pos, veh_bucket, exiting_player, candidates, |pid| {
+                    can_own(pid, net_id)
+                })
             && best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ
         {
             best_id
@@ -1876,8 +1999,24 @@ impl EntityAuthority {
         disconnected: PlayerId,
         candidates: &[(PlayerId, [f32; 3], u32)],
     ) -> Vec<EpochOwnershipTransfer> {
+        self.migrate_all_on_disconnect_with_epoch_filtered(disconnected, candidates, |_, _| true)
+    }
+
+    /// Like [`Self::migrate_all_on_disconnect_with_epoch`], gating every candidate through
+    /// `can_own(candidate_pid, net_id)` so `V3_ENTITY_SPAWN_ACK` peers only inherit entities
+    /// they have materialized locally.
+    pub fn migrate_all_on_disconnect_with_epoch_filtered<F>(
+        &mut self,
+        disconnected: PlayerId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+        can_own: F,
+    ) -> Vec<EpochOwnershipTransfer>
+    where
+        F: Fn(PlayerId, NetEntityId) -> bool,
+    {
         let mut out = Vec::new();
-        let veh_transfers = self.migrate_on_disconnect_in_bucket(disconnected, candidates);
+        let veh_transfers =
+            self.migrate_on_disconnect_in_bucket_filtered(disconnected, candidates, &can_own);
         for t in veh_transfers {
             let owner_epoch = self.owner_epoch(t.net_id).unwrap_or(1);
             out.push(EpochOwnershipTransfer {
@@ -1900,8 +2039,14 @@ impl EntityAuthority {
             .map(|p| (p.net_id, p.pos, p.routing_bucket))
             .collect();
         for (net_id, pos, bucket) in ped_ids {
-            let new_owner = nearest_player_in_bucket(pos, bucket, disconnected, candidates)
-                .map_or(PlayerId::NONE, |(id, _)| id);
+            let new_owner = nearest_player_in_bucket_filtered(
+                pos,
+                bucket,
+                disconnected,
+                candidates,
+                |pid| can_own(pid, net_id),
+            )
+            .map_or(PlayerId::NONE, |(id, _)| id);
             let owner_epoch = self.bump_lease(net_id, new_owner);
             out.push(EpochOwnershipTransfer {
                 net_id,
@@ -1925,8 +2070,14 @@ impl EntityAuthority {
             .map(|p| (p.net_id, p.pos, p.routing_bucket))
             .collect();
         for (net_id, pos, bucket) in prop_ids {
-            let new_owner = nearest_player_in_bucket(pos, bucket, disconnected, candidates)
-                .map_or(PlayerId::NONE, |(id, _)| id);
+            let new_owner = nearest_player_in_bucket_filtered(
+                pos,
+                bucket,
+                disconnected,
+                candidates,
+                |pid| can_own(pid, net_id),
+            )
+            .map_or(PlayerId::NONE, |(id, _)| id);
             let owner_epoch = self.bump_lease(net_id, new_owner);
             out.push(EpochOwnershipTransfer {
                 net_id,
@@ -1947,9 +2098,24 @@ impl EntityAuthority {
         &mut self,
         players: &[(PlayerId, [f32; 3], u32)],
     ) -> Vec<EpochOwnershipTransfer> {
+        self.check_infinity_migrations_with_epoch_filtered(players, |_, _| true)
+    }
+
+    /// Like [`Self::check_infinity_migrations_with_epoch`], but gates every migration candidate
+    /// through `can_own(candidate_pid, net_id)` so `V3_ENTITY_SPAWN_ACK` peers only inherit
+    /// entities they have explicitly ACKed spawning locally (`220 m` radius, `15 m` hysteresis,
+    /// never ripping from a seated driver).
+    pub fn check_infinity_migrations_with_epoch_filtered<F>(
+        &mut self,
+        players: &[(PlayerId, [f32; 3], u32)],
+        can_own: F,
+    ) -> Vec<EpochOwnershipTransfer>
+    where
+        F: Fn(PlayerId, NetEntityId) -> bool,
+    {
         let mut out = Vec::new();
 
-        // 1. Vehicles (respect seated-driver lock and per-player vehicle quota on unowned claims).
+        // 1. Vehicles (respect seated-driver lock, spawn-ack gate, and per-player vehicle quota).
         let mut owned_counts: HashMap<PlayerId, usize> = HashMap::new();
         if self.vehicles.iter().any(|v| !v.owner.is_valid()) {
             for v in &self.vehicles {
@@ -1967,12 +2133,13 @@ impl EntityAuthority {
             let old_owner = self.vehicles[i].owner;
             let bucket = self.bucket_of(net_id);
             if !old_owner.is_valid() {
-                if let Some((best_id, best_dist_sq)) = nearest_eligible_player_in_bucket(
+                if let Some((best_id, best_dist_sq)) = nearest_eligible_player_in_bucket_filtered(
                     pos,
                     bucket,
                     PlayerId::NONE,
                     players,
                     &owned_counts,
+                    |pid| can_own(pid, net_id),
                 ) && best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ
                 {
                     *owned_counts.entry(best_id).or_insert(0) += 1;
@@ -1998,7 +2165,10 @@ impl EntityAuthority {
             {
                 continue;
             }
-            if let Some((new_owner, reason)) = pick_infinity_owner(pos, bucket, old_owner, players)
+            if let Some((new_owner, reason)) =
+                pick_infinity_owner_filtered(pos, bucket, old_owner, players, |pid| {
+                    can_own(pid, net_id)
+                })
             {
                 self.vehicles[i].owner = new_owner;
                 if new_owner.is_valid() {
@@ -2028,7 +2198,10 @@ impl EntityAuthority {
             })
             .collect();
         for (net_id, pos, bucket, old_owner) in ped_snapshots {
-            if let Some((new_owner, reason)) = pick_infinity_owner(pos, bucket, old_owner, players)
+            if let Some((new_owner, reason)) =
+                pick_infinity_owner_filtered(pos, bucket, old_owner, players, |pid| {
+                    can_own(pid, net_id)
+                })
             {
                 let owner_epoch = self.bump_lease(net_id, new_owner);
                 out.push(EpochOwnershipTransfer {
@@ -2055,7 +2228,10 @@ impl EntityAuthority {
             })
             .collect();
         for (net_id, pos, bucket, old_owner) in prop_snapshots {
-            if let Some((new_owner, reason)) = pick_infinity_owner(pos, bucket, old_owner, players)
+            if let Some((new_owner, reason)) =
+                pick_infinity_owner_filtered(pos, bucket, old_owner, players, |pid| {
+                    can_own(pid, net_id)
+                })
             {
                 let owner_epoch = self.bump_lease(net_id, new_owner);
                 out.push(EpochOwnershipTransfer {
@@ -2072,15 +2248,19 @@ impl EntityAuthority {
     }
 }
 
-fn pick_infinity_owner(
+fn pick_infinity_owner_filtered<F>(
     pos: [f32; 3],
     bucket: u32,
     old_owner: PlayerId,
     players: &[(PlayerId, [f32; 3], u32)],
-) -> Option<(PlayerId, &'static str)> {
+    can_own: F,
+) -> Option<(PlayerId, &'static str)>
+where
+    F: Fn(PlayerId) -> bool,
+{
     if !old_owner.is_valid() {
         let (best_id, best_dist_sq) =
-            nearest_player_in_bucket(pos, bucket, PlayerId::NONE, players)?;
+            nearest_player_in_bucket_filtered(pos, bucket, PlayerId::NONE, players, &can_own)?;
         if best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ {
             return Some((best_id, "claimed_unowned"));
         }
@@ -2097,7 +2277,8 @@ fn pick_infinity_owner(
     }
 
     let owner_dist = owner_dist_sq.sqrt();
-    if let Some((best_id, best_dist_sq)) = nearest_player_in_bucket(pos, bucket, old_owner, players)
+    if let Some((best_id, best_dist_sq)) =
+        nearest_player_in_bucket_filtered(pos, bucket, old_owner, players, &can_own)
         && best_dist_sq.sqrt() + MIGRATION_HYSTERESIS_M < owner_dist
     {
         let reason = if owner_in_bucket.is_none() {
@@ -2114,10 +2295,83 @@ fn pick_infinity_owner(
     None
 }
 
+fn nearest_player_in_bucket_filtered<F>(
+    origin: [f32; 3],
+    bucket: u32,
+    exclude: PlayerId,
+    players: &[(PlayerId, [f32; 3], u32)],
+    can_own: F,
+) -> Option<(PlayerId, f32)>
+where
+    F: Fn(PlayerId) -> bool,
+{
+    let mut best: Option<(PlayerId, f32)> = None;
+    for &(id, pos, p_bucket) in players {
+        if id == exclude || !id.is_valid() || p_bucket != bucket || !can_own(id) {
+            continue;
+        }
+        let d_sq = dist_3d_sq(pos, origin);
+        if !d_sq.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, best_d_sq)| d_sq < best_d_sq) {
+            best = Some((id, d_sq));
+        }
+    }
+    best
+}
+
+fn nearest_eligible_player_in_bucket_filtered<F>(
+    origin: [f32; 3],
+    bucket: u32,
+    exclude: PlayerId,
+    players: &[(PlayerId, [f32; 3], u32)],
+    owned_counts: &HashMap<PlayerId, usize>,
+    can_own: F,
+) -> Option<(PlayerId, f32)>
+where
+    F: Fn(PlayerId) -> bool,
+{
+    let mut best: Option<(PlayerId, f32)> = None;
+    for &(id, pos, p_bucket) in players {
+        if id == exclude
+            || !id.is_valid()
+            || p_bucket != bucket
+            || !can_own(id)
+            || owned_counts.get(&id).copied().unwrap_or(0) >= MAX_VEHICLES_PER_PLAYER
+        {
+            continue;
+        }
+        let d_sq = dist_3d_sq(pos, origin);
+        if !d_sq.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, best_d_sq)| d_sq < best_d_sq) {
+            best = Some((id, d_sq));
+        }
+    }
+    best
+}
+
+/// Bit 31 is reserved by the spatial scope grid (`PLAYER_SCOPE_TAG = 0x8000_0000`) to
+/// distinguish players from non-player entities; entity IDs must stay strictly in `1..=0x7FFF_FFFF`.
+const ENTITY_SCOPE_RESERVED_BIT: u32 = 0x8000_0000;
+
+#[inline]
+fn advance_entity_id(cur: u32) -> u32 {
+    let next = (cur & !ENTITY_SCOPE_RESERVED_BIT).wrapping_add(1);
+    if next == 0 || (next & ENTITY_SCOPE_RESERVED_BIT) != 0 {
+        1
+    } else {
+        next
+    }
+}
+
 fn alloc_id(next_id: &mut u32, existing: &[VehicleState]) -> NetEntityId {
     loop {
-        let candidate = NetEntityId((*next_id).max(1));
-        *next_id = candidate.0.wrapping_add(1).max(1);
+        let raw = (*next_id & !ENTITY_SCOPE_RESERVED_BIT).max(1);
+        let candidate = NetEntityId(raw);
+        *next_id = advance_entity_id(raw);
         if existing
             .binary_search_by_key(&candidate, |v| v.net_id)
             .is_err()
@@ -3270,6 +3524,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
 
         let (v_default, _) = auth
@@ -3557,5 +3812,112 @@ mod tests {
             "Infinity unowned claim must not push Player 1 over MAX_VEHICLES_PER_PLAYER"
         );
         assert_eq!(auth.owner_of(unowned), Some(PlayerId::NONE));
+    }
+
+    #[test]
+    fn dynamic_entity_caps_scale_from_64p_to_512p_and_allow_over_256_vehicles() {
+        assert_eq!(
+            DynamicEntityCaps::for_max_players(32),
+            DynamicEntityCaps {
+                max_vehicles: 256,
+                max_peds: 128,
+                max_props: 512,
+            }
+        );
+        assert_eq!(
+            DynamicEntityCaps::for_max_players(256),
+            DynamicEntityCaps {
+                max_vehicles: 1024,
+                max_peds: 512,
+                max_props: 2048,
+            }
+        );
+        assert_eq!(
+            DynamicEntityCaps::for_max_players(512),
+            DynamicEntityCaps {
+                max_vehicles: 2048,
+                max_peds: 1024,
+                max_props: 4096,
+            }
+        );
+        assert_eq!(
+            DynamicEntityCaps::for_max_players(1024),
+            DynamicEntityCaps {
+                max_vehicles: 2048,
+                max_peds: 1024,
+                max_props: 4096,
+            }
+        );
+
+        let mut auth = EntityAuthority::with_max_players(256);
+        let mut next_id = 1u32;
+        for i in 0..300u32 {
+            let spawned = auth.spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x1111,
+                [i as f32 * 5.0, 0.0, 10.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            );
+            assert!(
+                spawned.is_some(),
+                "256p dynamic cap (1024 vehicles) must allow vehicle #{i}"
+            );
+        }
+        assert_eq!(auth.len(), 300);
+    }
+
+    #[test]
+    fn p0_1_p1_3_p1_7_filtered_disconnect_exit_exact_epoch_and_bit31_id_guard() {
+        let mut auth = EntityAuthority::new();
+        // Bit 31 (PLAYER_SCOPE_TAG) must NEVER be allocated even if next_id approaches 0x8000_0000.
+        let mut next_id = 0x7FFF_FFFFu32;
+        let v1 = auth
+            .spawn_server_vehicle(NetEntityId::NONE, 0x1111, [0.0, 0.0, 0.0], 0.0, 0, 0, &mut next_id)
+            .unwrap();
+        let v2 = auth
+            .spawn_server_vehicle(NetEntityId::NONE, 0x1111, [10.0, 0.0, 0.0], 0.0, 0, 0, &mut next_id)
+            .unwrap();
+        assert_eq!(v1.raw() & 0x8000_0000, 0);
+        assert_eq!(v2.raw() & 0x8000_0000, 0);
+        assert_eq!(v2.raw(), 1);
+
+        // Assign v1 to PlayerId(1), verify exact epoch enforcement rejects future epochs too!
+        let mut st = auth.vehicle(v1).unwrap().clone();
+        st.owner = PlayerId(1);
+        let (_, ep) = auth
+            .apply_vehicle_update_with_epoch(PlayerId(1), 0, Some([0.0, 0.0, 0.0]), 1, st.clone(), 0.1, &mut next_id)
+            .unwrap();
+        let future_err = auth
+            .apply_vehicle_update_with_epoch(PlayerId(1), 0, Some([0.0, 0.0, 0.0]), ep + 5, st, 0.1, &mut next_id)
+            .expect_err("future epoch must be rejected");
+        assert!(matches!(future_err, VehicleAuthError::StaleEpoch { .. }));
+
+        // Filtered exit handoff skips un-spawned peer PlayerId(2) and picks ACKed peer PlayerId(3).
+        let candidates = vec![
+            (PlayerId(2), [1.0, 0.0, 0.0], 0),
+            (PlayerId(3), [25.0, 0.0, 0.0], 0),
+        ];
+        let transfer = auth
+            .handoff_on_vehicle_exit_mode_filtered(
+                PlayerId(1),
+                v1,
+                &candidates,
+                true,
+                |pid, _| pid == PlayerId(3),
+            )
+            .expect("exit handoff should pick ACKed peer 3");
+        assert_eq!(transfer.new_owner, PlayerId(3));
+
+        // Filtered disconnect migration also respects can_own predicate.
+        let disc = auth.migrate_all_on_disconnect_with_epoch_filtered(
+            PlayerId(3),
+            &[(PlayerId(2), [2.0, 0.0, 0.0], 0)],
+            |_, _| false,
+        );
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].new_owner, PlayerId::NONE);
     }
 }

@@ -190,8 +190,33 @@ exports("GetLocalInventory", function()
     return localInventory
 end)
 
+exports("GetActiveDropTargetCount", function()
+    local n = 0
+    for _ in pairs(dropTargets) do
+        n = n + 1
+    end
+    return n
+end)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-inventory" then
         print("americasm-inventory client v2 ready ([I] Flat Industrial panel + 3D WorldProp pickups)")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-inventory" then
+        for dropId, zid in pairs(dropTargets) do
+            if zid ~= nil and type(lib) == "table" and type(lib.target) == "table" and type(lib.target.removeZone) == "function" then
+                pcall(lib.target.removeZone, zid)
+            end
+            dropTargets[dropId] = nil
+        end
+        if type(lib) == "table" and type(lib.getOpenContextMenu) == "function" then
+            local openMenu = lib.getOpenContextMenu()
+            if openMenu == "americasm_inventory_grid" or openMenu == "americasm_inventory_item_actions" then
+                pcall(lib.hideContext, false)
+            end
+        end
     end
 end)

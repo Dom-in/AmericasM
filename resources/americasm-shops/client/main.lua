@@ -1,6 +1,8 @@
 -- Client-side V2 shop blips, 3D markers, lib.target prompts, Flat Industrial NUI catalog & SubmitShopAppearance bridge.
 
 local activeShopZone = nil
+local shopBlips = {}
+local shopZoneIds = {}
 
 local APPEARANCE_PATCHES = {
     outfit_street = { top_drawable = 4, top_texture = 0 },
@@ -76,10 +78,10 @@ local function registerShopWorldMarkers()
         local zz = tonumber(z.z) or 0.0
         local name = tostring(z.name or z.id or "Shop")
         if type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-            lib.blips.add({ x = x, y = y, z = zz, label = name })
+            shopBlips[#shopBlips + 1] = lib.blips.add({ x = x, y = y, z = zz, label = name })
         end
         if type(lib.target) == "table" and type(lib.target.addSphereZone) == "function" then
-            lib.target.addSphereZone({
+            local zid = lib.target.addSphereZone({
                 coords = { x = x, y = y, z = zz },
                 radius = math.min(tonumber(z.radius) or 4.0, 4.0),
                 distance = 4.5,
@@ -98,6 +100,9 @@ local function registerShopWorldMarkers()
                     },
                 },
             })
+            if zid ~= nil then
+                shopZoneIds[#shopZoneIds + 1] = zid
+            end
         end
     end
 end
@@ -159,5 +164,26 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-shops" then
         registerShopWorldMarkers()
         print("americasm-shops client v2 bridge active (blips, 3D markers, lib.target, SubmitShopAppearance)")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-shops" then
+        activeShopZone = nil
+        for i = 1, #shopBlips do
+            if shopBlips[i] and type(shopBlips[i].remove) == "function" then
+                pcall(function() shopBlips[i]:remove() end)
+            end
+        end
+        shopBlips = {}
+        if type(lib) == "table" and type(lib.target) == "table" and type(lib.target.removeZone) == "function" then
+            for i = 1, #shopZoneIds do
+                pcall(lib.target.removeZone, shopZoneIds[i])
+            end
+        end
+        shopZoneIds = {}
+        if type(lib) == "table" and type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_shop_catalog" then
+            pcall(lib.hideContext, false)
+        end
     end
 end)

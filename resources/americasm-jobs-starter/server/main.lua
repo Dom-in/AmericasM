@@ -509,17 +509,47 @@ RegisterNetEvent("cta:jobs:requestVehicle", function()
     end
 end)
 
-OnTick(function(_dtMs)
-    if not JobsConfig.enabled then
-        return
+local jobsStopped = false
+
+if type(CreateThread) == "function" and type(Wait) == "function" then
+    CreateThread(function()
+        while not jobsStopped do
+            Wait(2000)
+            if jobsStopped or not JobsConfig.enabled then
+                -- idle while disabled or stopping
+            elseif GlobalState.economy_addon_enabled ~= true then
+                local now = os.time()
+                if now - lastPaycheckUnix >= JobsConfig.paycheckIntervalSecs then
+                    payJobPaychecks()
+                end
+            end
+        end
+    end)
+end
+
+AddEventHandler("playerJoining", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        syncJobState(pid)
     end
-    -- Avoid double paychecks when americasm-economy's paycheck loop is active.
-    if GlobalState.economy_addon_enabled == true then
-        return
-    end
-    local now = os.time()
-    if now - lastPaycheckUnix >= JobsConfig.paycheckIntervalSecs then
-        payJobPaychecks()
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-jobs-starter" then
+        jobsStopped = true
+        if type(DeleteServerVehicle) == "function" then
+            for pid, netId in pairs(activeJobVehNetIds) do
+                if type(netId) == "number" and netId > 0 then
+                    pcall(DeleteServerVehicle, netId)
+                end
+                activeJobVehNetIds[pid] = nil
+            end
+        else
+            activeJobVehNetIds = {}
+        end
+        playerJobs = {}
+        lastJobVehSpawnAt = {}
+        lastDutyToggleAt = {}
     end
 end)
 

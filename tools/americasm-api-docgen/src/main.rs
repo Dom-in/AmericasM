@@ -55,7 +55,7 @@ fn main() -> io::Result<()> {
     if let Some(out_dir) = emit_out_dir {
         let report = generate_docs(&out_dir, resources_dir.as_deref())?;
         println!(
-            "Generated AMERICASM_LUA_API.md, americasm_natives.lua, americasm.d.ts (+ legacy CTA aliases): {} bindings, {} resources ({} exports) in {}",
+            "Generated AMERICASM_LUA_API.md, americasm_natives.lua, americasm.d.ts, API.g.cs (+ legacy CTA aliases): {} bindings, {} resources ({} exports) in {}",
             report.binding_count,
             report.resource_count,
             report.export_count,

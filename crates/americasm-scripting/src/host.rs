@@ -172,6 +172,27 @@ pub struct WorldEnvPatch {
     pub frozen: Option<bool>,
 }
 
+/// A client script's DUI change (`CreateDui` and friends), queued for the client mod.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DuiOp {
+    /// A new DUI `id` showing `url` (already mapped to the NUI host) at `w` x `h`.
+    Create { id: u32, url: String, w: u32, h: u32 },
+    Destroy { id: u32 },
+    SetUrl { id: u32, url: String },
+    /// A JSON message to the page (`SendDuiMessage`).
+    Message { id: u32, json: String },
+    /// Show the DUI this tick as a 2D sprite: centre `x, y`, size `w, h` (0..1 of the screen,
+    /// the `DrawSprite` convention) turned by `heading` degrees.
+    Sprite {
+        id: u32,
+        rect: [f32; 4],
+        heading: f32,
+    },
+    /// Show the DUI on a world quad: top-left, top-right, bottom-right, bottom-left corners.
+    World { id: u32, corners: [[f32; 3]; 4] },
+    ClearWorld { id: u32 },
+}
+
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalPlayerSnapshot {
@@ -185,6 +206,26 @@ pub struct LocalPlayerSnapshot {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the local ped's hands (0 = empty hands).
     pub held_weapon: u32,
+    /// Vehicles players sit in, the local player's included, by network id.
+    pub vehicles: Vec<ScriptVehicle>,
+    /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
+    pub game_paused: bool,
+}
+
+/// A vehicle client scripts can see: one a player sits in, as the players' own reports say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptVehicle {
+    /// The vehicle's network id (never 0).
+    pub net_id: u32,
+    /// The game's model hash.
+    pub model: u64,
+    pub pos: [f32; 3],
+    /// Radians, as `LocalPlayerSnapshot::heading`.
+    pub heading: f32,
+    /// Metres per second.
+    pub speed: f32,
+    /// `(seat, player)`: seat 0 is the driver, 1 and up the passengers.
+    pub occupants: Vec<(i8, PlayerId)>,
 }
 
 /// One entry of [`LocalPlayerSnapshot::weapons`].
@@ -715,6 +756,7 @@ struct HostState {
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
     world_env: Option<WorldEnvView>,
+    dui_ops: Vec<(String, DuiOp)>,
     blips: BTreeMap<u32, ScriptBlip>,
     next_blip_id: u32,
     world_markers: BTreeMap<u32, ScriptWorldMarker>,
@@ -793,6 +835,7 @@ impl InMemoryHostApi {
                 deferral_actions: Vec::new(),
                 local_player: None,
                 world_env: None,
+                dui_ops: Vec::new(),
                 blips: BTreeMap::new(),
                 next_blip_id: 1,
                 world_markers: BTreeMap::new(),
@@ -1123,6 +1166,17 @@ impl InMemoryHostApi {
     /// Replaces the world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
     pub fn set_world_env_snapshot(&self, env: WorldEnvView) {
         self.inner.lock().expect("host lock").world_env = Some(env);
+    }
+
+    /// Clears the world clock and weather snapshot on disconnect or when the server does not
+    /// control time/weather so stale values never leak across server switches (P2-2 / #103).
+    pub fn clear_world_env_snapshot(&self) {
+        self.inner.lock().expect("host lock").world_env = None;
+    }
+
+    /// Takes the DUI changes client scripts made since the last call, with their resource.
+    pub fn drain_dui_ops(&self) -> Vec<(String, DuiOp)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").dui_ops)
     }
 
     /// Replaces the connected `PlayerId -> cta:<hex>` identity map exposed to server Lua `GetPlayerIdentifier`.
@@ -1573,6 +1627,13 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn dui_op(&self, resource: &str, op: DuiOp) {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.dui_ops.len() < 4096 {
+            st.dui_ops.push((resource.to_owned(), op));
+        }
     }
 
     fn player_heading(&self, player_id: PlayerId) -> Option<f32> {

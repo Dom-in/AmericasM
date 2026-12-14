@@ -388,7 +388,52 @@ pub enum NuiHostCmd {
         width: u32,
         height: u32,
     },
+    /// Creates DUI `id` (`CreateDui`): `url` drawn at `w` x `h` CSS pixels, hidden until
+    /// placed.
+    MountDui {
+        id: u32,
+        url: String,
+        w: u32,
+        h: u32,
+    },
+    UnmountDui {
+        id: u32,
+    },
+    SetDuiUrl {
+        id: u32,
+        url: String,
+    },
+    /// A resource's JSON message to DUI `id` (`SendDuiMessage`).
+    PostDuiMessage {
+        id: u32,
+        json: String,
+    },
+    /// Where DUI `id` is shown: the 16 numbers of a CSS `matrix3d` from [`css_matrix3d`], or
+    /// `None` to hide it.
+    PlaceDui {
+        id: u32,
+        matrix: Option<String>,
+    },
+    /// Hides or reveals DUI `id` under F07 Streamer Privacy Mode (`data-privacy-hidden="true"`).
+    SetDuiHidden {
+        id: u32,
+        hidden: bool,
+    },
+    /// Mutes or unmutes every page's sound (NUI frames and DUIs), e.g. for streamer mode. The
+    /// game's own sound and voice chat are not affected.
+    SetAudioMuted {
+        muted: bool,
+    },
     Shutdown,
+}
+
+/// The JSON array of a CSS `matrix3d` (column-major), or `None` if a number is not finite.
+pub fn css_matrix3d(m: &[f32; 16]) -> Option<String> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let parts: Vec<String> = m.iter().map(|v| format!("{v:.6}")).collect();
+    Some(format!("[{}]", parts.join(",")))
 }
 
 /// Inbound NUI callback request sent from sandboxed JavaScript (`WebMessageReceived`) to Rust/Lua.
@@ -481,7 +526,30 @@ pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             if *has_cursor { "true" } else { "false" },
             json_quote(focus_owner.as_deref().unwrap_or(""))
         )),
-        NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => None,
+        NuiHostCmd::MountDui { id, url, w, h } => Some(format!(
+            r#"{{"type":"__host:mountDui","id":{id},"url":{},"w":{w},"h":{h}}}"#,
+            json_quote(url)
+        )),
+        NuiHostCmd::UnmountDui { id } => {
+            Some(format!(r#"{{"type":"__host:unmountDui","id":{id}}}"#))
+        }
+        NuiHostCmd::SetDuiUrl { id, url } => Some(format!(
+            r#"{{"type":"__host:duiUrl","id":{id},"url":{}}}"#,
+            json_quote(url)
+        )),
+        NuiHostCmd::PostDuiMessage { id, json } => Some(format!(
+            r#"{{"type":"__host:duiMessage","id":{id},"dataJson":{}}}"#,
+            json_quote(json)
+        )),
+        NuiHostCmd::PlaceDui { id, matrix } => Some(format!(
+            r#"{{"type":"__host:placeDui","id":{id},"m":{}}}"#,
+            matrix.as_deref().unwrap_or("null")
+        )),
+        NuiHostCmd::SetDuiHidden { id, hidden } => Some(format!(
+            r#"{{"type":"__host:setDuiHidden","id":{id},"hidden":{}}}"#,
+            if *hidden { "true" } else { "false" }
+        )),
+        NuiHostCmd::Resize { .. } | NuiHostCmd::SetAudioMuted { .. } | NuiHostCmd::Shutdown => None,
     }
 }
 
@@ -1541,6 +1609,32 @@ mod win_impl {
         remove_download_starting: *const c_void,
     }
 
+    /// `ICoreWebView2_8` `{e9632730-6e1e-43ab-b7b8-7b2c9e62e094}` (sound mute).
+    const IID_ICOREWEBVIEW2_8: Guid = Guid {
+        data1: 0xE963_2730,
+        data2: 0x6E1E,
+        data3: 0x43AB,
+        data4: [0xB7, 0xB8, 0x7B, 0x2C, 0x9E, 0x62, 0xE0, 0x94],
+    };
+
+    /// `ICoreWebView2_8` = `ICoreWebView2_4` + `_5` + `_6` + `_7` + `_8` slots (WebView2.h order).
+    #[repr(C)]
+    struct ICoreWebView2_8Vtbl {
+        base: ICoreWebView2_4Vtbl,
+        // ICoreWebView2_5
+        add_client_certificate_requested: *const c_void,
+        remove_client_certificate_requested: *const c_void,
+        // ICoreWebView2_6
+        open_task_manager_window: *const c_void,
+        // ICoreWebView2_7
+        print_to_pdf: *const c_void,
+        // ICoreWebView2_8
+        add_is_muted_changed: *const c_void,
+        remove_is_muted_changed: *const c_void,
+        get_is_muted: *const c_void,
+        put_is_muted: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
+    }
+
     #[repr(C)]
     struct ICoreWebView2DownloadStartingEventArgsVtbl {
         base: IUnknownVtbl,
@@ -1875,6 +1969,8 @@ mod win_impl {
         shown: bool,
         /// Last screen rect the undocked host was placed at: `[x, y, w, h]`.
         last_place: Option<[i32; 4]>,
+        /// Page sound muted (`SetAudioMuted`); applied again when the webview is created.
+        audio_muted: bool,
     }
 
     impl Drop for StaRuntime {
@@ -2101,6 +2197,26 @@ mod win_impl {
             }
         }
 
+        /// Sets the webview's sound mute to `audio_muted` (`ICoreWebView2_8::put_IsMuted`). A
+        /// runtime without `ICoreWebView2_8` (before WebView2 1.0.1072) keeps its sound.
+        fn apply_audio_muted(&mut self) {
+            if self.webview.is_null() {
+                return;
+            }
+            unsafe {
+                let wv_vtbl = *(self.webview as *const *const ICoreWebView2Vtbl);
+                let mut wv8: *mut c_void = ptr::null_mut();
+                if ((*wv_vtbl).base.query_interface)(self.webview, &IID_ICOREWEBVIEW2_8, &mut wv8)
+                    == S_OK
+                    && !wv8.is_null()
+                {
+                    let wv8_vtbl = *(wv8 as *const *const ICoreWebView2_8Vtbl);
+                    let _ = ((*wv8_vtbl).put_is_muted)(wv8, BOOL::from(self.audio_muted));
+                    com_release(wv8);
+                }
+            }
+        }
+
         fn apply_resize(&mut self, width: u32, height: u32) {
             if self.toplevel && !self.docked {
                 // The undocked host always covers the game window's client area.
@@ -2260,6 +2376,11 @@ mod win_impl {
                 }
                 NuiHostCmd::Resize { width, height } => {
                     self.apply_resize(*width, *height);
+                    return true;
+                }
+                NuiHostCmd::SetAudioMuted { muted } => {
+                    self.audio_muted = *muted;
+                    self.apply_audio_muted();
                     return true;
                 }
                 NuiHostCmd::SetFocus { has_focus, .. } => {
@@ -2475,6 +2596,7 @@ mod win_impl {
                 rt.controller = controller;
                 rt.webview = webview;
                 rt.apply_resize(0, 0);
+                rt.apply_audio_muted();
                 (rt.allow_devtools, Arc::clone(&rt.resolver), rt.cb_tx.clone())
             };
 
@@ -2694,6 +2816,10 @@ mod win_impl {
                 } else {
                     String::new()
                 };
+                if let Ok(status) = super::parse_dui_status_message(origin_only, &raw) {
+                    super::push_dui_status(status);
+                    return S_OK;
+                }
                 if let Ok(ack) = parse_shell_ready_message(origin_only, &raw) {
                     TLS_STA.with(|cell| {
                         if let Some(rt) = cell.borrow().as_ref()
@@ -2997,6 +3123,7 @@ mod win_impl {
                     docked: !toplevel,
                     shown: true,
                     last_place: None,
+                    audio_muted: false,
                 }));
                 TLS_STA.with(|cell| {
                     *cell.borrow_mut() = Some(Rc::clone(&rt_rc));
@@ -3272,6 +3399,51 @@ pub fn parse_shell_ready_message(origin: &str, raw_json: &str) -> Result<ShellRe
     })
 }
 
+/// A DUI page report from the host shell: `loaded` once the page has loaded, `placed` the first
+/// time it is shown (with its on-screen size in CSS pixels).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DuiStatus {
+    pub id: u32,
+    pub event: String,
+    pub size: Option<(u32, u32)>,
+}
+
+static DUI_STATUS: std::sync::Mutex<Vec<DuiStatus>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn push_dui_status(status: DuiStatus) {
+    if let Ok(mut q) = DUI_STATUS.lock()
+        && q.len() < 64
+    {
+        q.push(status);
+    }
+}
+
+/// Takes the DUI page reports (`loaded`, `placed`) received since the last call, for the log.
+pub fn drain_dui_status() -> Vec<DuiStatus> {
+    DUI_STATUS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
+
+/// Parses a `{"__nuiDuiStatus":true,...}` report from the host shell (queued for the client log).
+pub fn parse_dui_status_message(origin: &str, raw_json: &str) -> Result<DuiStatus, NuiError> {
+    validate_nui_origin(origin)?;
+    validate_nui_json_payload(raw_json)?;
+    if !raw_json.trim_start().starts_with(r#"{"__nuiDuiStatus":true,"#) {
+        return Err(NuiError::InvalidPayload(
+            "message is not a DUI status report".to_owned(),
+        ));
+    }
+    let id = extract_json_u64_field(raw_json, "id")
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| NuiError::InvalidPayload("missing DUI status 'id'".to_owned()))?;
+    let event = extract_json_string_field(raw_json, "event")
+        .filter(|e| matches!(e.as_str(), "loaded" | "placed"))
+        .ok_or_else(|| NuiError::InvalidPayload("bad DUI status 'event'".to_owned()))?;
+    let dim = |field| extract_json_u64_field(raw_json, field).and_then(|v| u32::try_from(v).ok());
+    let size = dim("w").zip(dim("h"));
+    Ok(DuiStatus { id, event, size })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShellFailureReason {
     NavigationFailed,
@@ -3422,12 +3594,22 @@ fn estimate_host_cmd_bytes(cmd: &NuiHostCmd) -> usize {
         NuiHostCmd::SetFocus { focus_owner, .. } => {
             40 + focus_owner.as_deref().map_or(0, str::len)
         }
-        NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => 16,
+        NuiHostCmd::MountDui { url, .. } | NuiHostCmd::SetDuiUrl { url, .. } => 48 + url.len(),
+        NuiHostCmd::UnmountDui { .. } | NuiHostCmd::SetDuiHidden { .. } => 24,
+        NuiHostCmd::PostDuiMessage { json, .. } => 40 + json.len(),
+        NuiHostCmd::PlaceDui { matrix, .. } => 32 + matrix.as_deref().map_or(0, str::len),
+        NuiHostCmd::Resize { .. } | NuiHostCmd::SetAudioMuted { .. } | NuiHostCmd::Shutdown => 16,
     }
 }
 
 fn is_replaceable_visual_cmd(cmd: &NuiHostCmd) -> bool {
-    matches!(cmd, NuiHostCmd::PostResourceMessage { .. })
+    matches!(
+        cmd,
+        NuiHostCmd::PostResourceMessage { .. }
+            | NuiHostCmd::PostDuiMessage { .. }
+            | NuiHostCmd::PlaceDui { .. }
+            | NuiHostCmd::SetDuiUrl { .. }
+    )
 }
 
 fn visual_message_coalesce_key(cmd: &NuiHostCmd) -> Option<(&str, String)> {
@@ -3515,6 +3697,16 @@ impl BoundedNuiCommandQueue {
 
     pub fn push(&mut self, cmd: NuiHostCmd) {
         match &cmd {
+            NuiHostCmd::SetAudioMuted { .. } => {
+                if let Some(idx) = self
+                    .items
+                    .iter()
+                    .rposition(|c| matches!(c, NuiHostCmd::SetAudioMuted { .. }))
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
             NuiHostCmd::Resize { .. } => {
                 if let Some(idx) = self
                     .items
@@ -3574,6 +3766,68 @@ impl BoundedNuiCommandQueue {
                 {
                     self.remove_at(idx);
                     self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::SetDuiUrl { id, .. } => {
+                let target_id = *id;
+                if let Some(idx) = self
+                    .items
+                    .iter()
+                    .rposition(|c| matches!(c, NuiHostCmd::SetDuiUrl { id: cid, .. } if *cid == target_id))
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::PlaceDui { id, .. } => {
+                let target_id = *id;
+                if let Some(idx) = self
+                    .items
+                    .iter()
+                    .rposition(|c| matches!(c, NuiHostCmd::PlaceDui { id: cid, .. } if *cid == target_id))
+                {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::SetDuiHidden { id, .. } => {
+                let target_id = *id;
+                if let Some(idx) = self.items.iter().rposition(
+                    |c| matches!(c, NuiHostCmd::SetDuiHidden { id: cid, .. } if *cid == target_id),
+                ) {
+                    self.remove_at(idx);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                }
+            }
+            NuiHostCmd::UnmountDui { id } => {
+                let target_id = *id;
+                let mut purged_mount = false;
+                let mut i = 0;
+                while i < self.items.len() {
+                    let drop_item = match &self.items[i] {
+                        NuiHostCmd::MountDui { id: cid, .. } if *cid == target_id => {
+                            purged_mount = true;
+                            true
+                        }
+                        NuiHostCmd::SetDuiUrl { id: cid, .. }
+                        | NuiHostCmd::PostDuiMessage { id: cid, .. }
+                        | NuiHostCmd::PlaceDui { id: cid, .. }
+                        | NuiHostCmd::SetDuiHidden { id: cid, .. } => *cid == target_id,
+                        _ => false,
+                    };
+                    if drop_item {
+                        self.remove_at(i);
+                        self.coalesced_count = self.coalesced_count.saturating_add(1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                // If MountDui for this monotonically allocated DUI id was still queued and never
+                // delivered to WebView2, canceling the pair needs no trailing UnmountDui command.
+                // This prevents CreateDui+DestroyDui churn loops from bypassing queue caps (P1-R2-1).
+                if purged_mount {
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                    return;
                 }
             }
             _ => {}
@@ -3667,6 +3921,47 @@ mod u10_u11_tests {
                 version: NUI_SHELL_PROTOCOL_VERSION,
                 generation: 2,
             }
+        );
+    }
+
+    #[test]
+    fn dui_status_reports_parse_and_reject_others() {
+        use super::{DuiStatus, parse_dui_status_message};
+        assert!(HOST_SHELL_JS.contains("__nuiDuiStatus"));
+        assert_eq!(
+            parse_dui_status_message(
+                VIRTUAL_HOST_ORIGIN,
+                r#"{"__nuiDuiStatus":true,"id":3,"event":"placed","w":640,"h":360}"#,
+            )
+            .expect("valid report"),
+            DuiStatus { id: 3, event: "placed".to_owned(), size: Some((640, 360)) }
+        );
+        assert_eq!(
+            parse_dui_status_message(
+                VIRTUAL_HOST_ORIGIN,
+                r#"{"__nuiDuiStatus":true,"id":1,"event":"loaded"}"#
+            )
+            .expect("valid report")
+            .size,
+            None
+        );
+        assert!(
+            parse_dui_status_message(
+                VIRTUAL_HOST_ORIGIN,
+                r#"{"__nuiDuiStatus":true,"id":1,"event":"other"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_dui_status_message(
+                "https://example.com",
+                r#"{"__nuiDuiStatus":true,"id":1,"event":"loaded"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_dui_status_message(VIRTUAL_HOST_ORIGIN, r#"{"__nuiCallback":true,"id":1}"#)
+                .is_err()
         );
     }
 
@@ -3900,5 +4195,129 @@ mod u10_u11_tests {
             !rem_cbs.iter().any(|c| c.resource == "menu"),
             "unregister_resource must drop/cancel pending inbound callbacks for stopped resource"
         );
+    }
+
+    #[test]
+    fn p1_1_dui_messages_and_placements_respect_bounded_queue_and_coalesce() {
+        let mut q = BoundedNuiCommandQueue::new();
+        // 1. PlaceDui coalesces by id.
+        for i in 0..50 {
+            q.push(NuiHostCmd::PlaceDui {
+                id: 7,
+                matrix: Some(format!("[{i},0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]")),
+            });
+        }
+        assert_eq!(q.len(), 1, "PlaceDui for same id must coalesce to latest");
+        assert!(q.coalesced_count() >= 49);
+
+        // 2. Flood of 64 KiB PostDuiMessage payloads must never exceed MAX_PENDING_NUI_BYTES
+        // or MAX_PENDING_NUI_CMDS.
+        let big_payload = format!(r#"{{"blob":"{}"}}"#, "x".repeat(60 * 1024));
+        for _ in 0..200 {
+            q.push(NuiHostCmd::PostDuiMessage {
+                id: 7,
+                json: big_payload.clone(),
+            });
+            assert!(q.len() <= MAX_PENDING_NUI_CMDS);
+            assert!(
+                q.queued_bytes() <= MAX_PENDING_NUI_BYTES,
+                "queued_bytes={} exceeded cap {}",
+                q.queued_bytes(),
+                MAX_PENDING_NUI_BYTES
+            );
+        }
+        assert!(
+            q.dropped_overload_count() > 0,
+            "excess PostDuiMessage flood must be evicted/dropped"
+        );
+
+        // 3. UnmountDui purges stale queued commands for that DUI id while keeping others.
+        q.push(NuiHostCmd::MountDui {
+            id: 9,
+            url: "https://americasm-nui.local/tv/index.html".to_owned(),
+            w: 640,
+            h: 360,
+        });
+        q.push(NuiHostCmd::SetDuiHidden {
+            id: 7,
+            hidden: true,
+        });
+        q.push(NuiHostCmd::UnmountDui { id: 7 });
+        let drained = q.drain_slice(MAX_PENDING_NUI_CMDS, MAX_PENDING_NUI_BYTES);
+        assert!(
+            !drained.iter().any(|c| matches!(
+                c,
+                NuiHostCmd::MountDui { id: 7, .. }
+                    | NuiHostCmd::PostDuiMessage { id: 7, .. }
+                    | NuiHostCmd::PlaceDui { id: 7, .. }
+                    | NuiHostCmd::SetDuiHidden { id: 7, .. }
+            )),
+            "UnmountDui must purge prior queued commands for the unmounted DUI"
+        );
+        assert!(drained
+            .iter()
+            .any(|c| matches!(c, NuiHostCmd::UnmountDui { id: 7 })));
+        assert!(drained
+            .iter()
+            .any(|c| matches!(c, NuiHostCmd::MountDui { id: 9, .. })));
+    }
+
+    #[test]
+    fn p1_r2_1_set_dui_url_and_create_destroy_churn_stay_strictly_bounded() {
+        let mut q = BoundedNuiCommandQueue::new();
+
+        // 1. SetDuiUrl coalesces per id (latest wins) and is replaceable under overload.
+        for i in 0..512u32 {
+            q.push(NuiHostCmd::SetDuiUrl {
+                id: 1,
+                url: format!("https://americasm-nui.local/tv/{i}/{}", "a".repeat(2048)),
+            });
+            assert!(q.len() <= MAX_PENDING_NUI_CMDS);
+            assert!(q.queued_bytes() <= MAX_PENDING_NUI_BYTES);
+        }
+        assert_eq!(q.len(), 1, "SetDuiUrl for same id must coalesce to latest");
+
+        // Flood SetDuiUrl across distinct ids to verify byte/count caps evict replaceable URLs.
+        for id in 2..2_000u32 {
+            q.push(NuiHostCmd::SetDuiUrl {
+                id,
+                url: format!("https://americasm-nui.local/tv/{id}/{}", "b".repeat(2048)),
+            });
+            assert!(q.len() <= MAX_PENDING_NUI_CMDS);
+            assert!(q.queued_bytes() <= MAX_PENDING_NUI_BYTES);
+        }
+        assert!(q.dropped_overload_count() > 0);
+        let _ = q.drain_slice(MAX_PENDING_NUI_CMDS, MAX_PENDING_NUI_BYTES);
+        assert!(q.is_empty());
+
+        // 2. Hostile CreateDui + SetDuiUrl + PostDuiMessage + PlaceDui + DestroyDui churn loop
+        //    must cancel cleanly with zero residual UnmountDui accumulation.
+        for id in 10_000..12_048u32 {
+            q.push(NuiHostCmd::MountDui {
+                id,
+                url: "https://americasm-nui.local/tv/index.html".to_owned(),
+                w: 512,
+                h: 256,
+            });
+            q.push(NuiHostCmd::SetDuiUrl {
+                id,
+                url: "https://americasm-nui.local/tv/next.html".to_owned(),
+            });
+            q.push(NuiHostCmd::PostDuiMessage {
+                id,
+                json: r#"{"k":"v"}"#.to_owned(),
+            });
+            q.push(NuiHostCmd::PlaceDui {
+                id,
+                matrix: Some("[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]".to_owned()),
+            });
+            q.push(NuiHostCmd::UnmountDui { id });
+        }
+        assert!(
+            q.is_empty(),
+            "UnmountDui cancelling an unsent MountDui must leave 0 queued commands, got {}",
+            q.len()
+        );
+        assert_eq!(q.queued_bytes(), 0);
     }
 }

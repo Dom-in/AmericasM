@@ -17,13 +17,39 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::discovery::DiscoveredTitle;
 
 /// Folder under `<data-mp>` holding one sub-folder per resource.
 pub const STREAM_CACHE_DIR: &str = "stream-cache";
+
+/// Drive-independent V3.0 virtual stream mount prefix routed through [`HostReadOnlyFiDevice`].
+///
+/// Unlike `fiDeviceRelative`, paths under `v3_stream:/` are served directly from the host
+/// filesystem inside `<data-mp>/stream-cache/` without ever consulting RAGE9's drive-letter mount
+/// table, permanently eliminating `G:/T:/R:/Y:` collisions.
+pub const V3_STREAM_PREFIX: &str = "v3_stream:/";
+
+/// Sentinel handle returned by `fiDevice::Open` / `FindFileBegin` on failure.
+pub const FI_INVALID_HANDLE: u64 = u64::MAX;
+
+/// Sentinel attribute value returned by `fiDevice::GetAttributes` when a path does not exist.
+pub const FI_INVALID_ATTR: u32 = u32::MAX;
+
+/// Win32/RAGE9 `FILE_ATTRIBUTE_READONLY`.
+pub const FI_ATTR_READONLY: u32 = 0x01;
+/// Win32/RAGE9 `FILE_ATTRIBUTE_DIRECTORY`.
+pub const FI_ATTR_DIRECTORY: u32 = 0x10;
+/// Win32/RAGE9 `FILE_ATTRIBUTE_NORMAL`.
+pub const FI_ATTR_NORMAL: u32 = 0x80;
+
+/// Maximum simultaneous open read-only file handles per [`HostReadOnlyFiDevice`].
+pub const MAX_FI_OPEN_HANDLES: usize = 256;
+
+/// Maximum simultaneous directory enumeration handles per [`HostReadOnlyFiDevice`].
+pub const MAX_FI_FIND_HANDLES: usize = 64;
 
 /// Folder name used by the F8 `streamproof` check (`<data-mp>\stream-cache\proof\`).
 pub const PROOF_FOLDER: &str = "proof";
@@ -754,6 +780,447 @@ unsafe fn mount_table_count(title: &DiscoveredTitle) -> Option<u32> {
     Some(unsafe { std::ptr::read_unaligned(addr as *const u32) })
 }
 
+// ---------------------------------------------------------------------------
+// V3.0 Clean-Room Read-Only `fiDevice` & Drive-Independent Virtual Router
+// ---------------------------------------------------------------------------
+
+/// Verified RAGE9 `fiDevice` virtual table byte offsets for read-only custom devices.
+pub struct FiDeviceVtableSlots;
+
+impl FiDeviceVtableSlots {
+    pub const OPEN: usize = 40;
+    pub const READ: usize = 88;
+    pub const READ_BULK: usize = 96;
+    pub const CLOSE: usize = 136;
+    pub const GET_FILE_SIZE: usize = 248;
+    pub const SEEK64: usize = 264;
+    pub const GET_ATTRIBUTES: usize = 360;
+    pub const FIND_FIRST: usize = 464;
+}
+
+/// Seek origin matching RAGE9 `fiSeekWhence` (`SEEK_SET` / `SEEK_CUR` / `SEEK_END`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum FiSeekOrigin {
+    Start = 0,
+    Current = 1,
+    End = 2,
+}
+
+/// Single directory entry returned by [`FiDeviceReadOnly::find_first`] / `find_next`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FiFindData {
+    pub name: String,
+    pub size: u64,
+    pub attributes: u32,
+}
+
+/// Builds a drive-independent virtual path (`v3_stream:/<sanitized_resource>/<file_name>`).
+pub fn v3_virtual_path(resource: &str, file_name: &str) -> Option<String> {
+    if !is_valid_stream_file_name(file_name) {
+        return None;
+    }
+    let res = sanitize_resource_component(resource);
+    let path = format!("{V3_STREAM_PREFIX}{res}/{file_name}");
+    (path.len() <= MAX_ENGINE_PATH_LEN).then_some(path)
+}
+
+/// Drive-independent virtual path router confining every `v3_stream:/...` and `amres_<res>:/...`
+/// lookup strictly inside `<data-mp>/stream-cache/`.
+///
+/// Works identically regardless of whether `<data-mp>` resides on `C:`, `G:`, `T:`, `R:`, `Y:`,
+/// `K:`, or any other drive letter.
+#[derive(Clone, Debug)]
+pub struct VirtualStreamRouter {
+    /// Canonicalized `<data-mp>/stream-cache` root directory.
+    stream_cache_root: PathBuf,
+    /// Optional explicit prefix -> sanitized resource folder map.
+    custom_prefixes: BTreeMap<String, String>,
+}
+
+/// Returns `true` if `meta` (from `fs::symlink_metadata`) represents a symlink or Windows NTFS
+/// reparse point (junction / mount point / symlink).
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    meta.file_type().is_symlink() || reparse
+}
+
+impl VirtualStreamRouter {
+    /// Creates a router confined strictly to `<data_mp>/stream-cache/`.
+    ///
+    /// Enforces `sp_isolation::guard_mp_write_path_io` and pre-create symlink/reparse checks
+    /// before creating `<data_mp>/stream-cache/`.
+    pub fn new(data_mp: &Path) -> io::Result<Self> {
+        if let Ok(meta) = fs::symlink_metadata(data_mp)
+            && is_symlink_or_reparse_point(&meta)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refused symlinked data-mp root",
+            ));
+        }
+        let raw_root = data_mp.join(STREAM_CACHE_DIR);
+        let guarded_root = crate::sp_isolation::guard_mp_write_path_io(&raw_root)?;
+        if let Ok(meta) = fs::symlink_metadata(&guarded_root)
+            && is_symlink_or_reparse_point(&meta)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refused symlinked stream-cache root",
+            ));
+        }
+        fs::create_dir_all(&guarded_root)?;
+        let canon_data_mp = fs::canonicalize(data_mp)?;
+        let stream_cache_root = fs::canonicalize(&guarded_root)?;
+        if !stream_cache_root.starts_with(&canon_data_mp) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "stream-cache root escaped data-mp",
+            ));
+        }
+        Ok(Self {
+            stream_cache_root,
+            custom_prefixes: BTreeMap::new(),
+        })
+    }
+
+    /// Registers an additional virtual mount prefix (e.g. `amres_cars:/`) pointing at a sanitized
+    /// resource sub-folder inside `<data-mp>/stream-cache/`.
+    pub fn register_resource_prefix(&mut self, resource: &str) -> String {
+        let res = sanitize_resource_component(resource);
+        let prefix = format!("amres_{res}:/");
+        self.custom_prefixes.insert(prefix.clone(), res);
+        prefix
+    }
+
+    /// Returns the canonicalized `<data-mp>/stream-cache/` root path.
+    pub fn root(&self) -> &Path {
+        &self.stream_cache_root
+    }
+
+    /// Parses a virtual path (`v3_stream:/<resource>/<file>` or registered `amres_<res>:/<file>`)
+    /// into `(resource_dir, optional_file_name)` while rejecting traversal, drive-letter injection,
+    /// non-ASCII, and NUL bytes.
+    pub fn parse_virtual_path(&self, vpath: &str) -> Option<(String, Option<String>)> {
+        if vpath.is_empty()
+            || vpath.len() > MAX_ENGINE_PATH_LEN
+            || !vpath.is_ascii()
+            || vpath.contains('\0')
+            || vpath.contains('\\')
+            || vpath.contains("..")
+        {
+            return None;
+        }
+        let lower = vpath.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(V3_STREAM_PREFIX) {
+            let trimmed = rest.trim_matches('/');
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut parts = trimmed.split('/');
+            let res_raw = parts.next()?;
+            let file_raw = parts.next();
+            if parts.next().is_some() {
+                // Strictly one level `<resource>/<file>` inside stream-cache.
+                return None;
+            }
+            if !is_safe_resource_segment(res_raw) {
+                return None;
+            }
+            if let Some(fname) = file_raw
+                && !is_valid_stream_file_name(fname)
+            {
+                return None;
+            }
+            return Some((res_raw.to_owned(), file_raw.map(str::to_owned)));
+        }
+
+        // Check registered `amres_<resource>:/` prefixes (case-insensitive prefix match).
+        for (prefix, res_folder) in &self.custom_prefixes {
+            if let Some(rest) = lower.strip_prefix(prefix.as_str()) {
+                let trimmed = rest.trim_matches('/');
+                if trimmed.is_empty() {
+                    return Some((res_folder.clone(), None));
+                }
+                if trimmed.contains('/') || !is_valid_stream_file_name(trimmed) {
+                    return None;
+                }
+                return Some((res_folder.clone(), Some(trimmed.to_owned())));
+            }
+        }
+        None
+    }
+
+    /// Resolves a virtual path to an existing canonical host path guaranteed to sit strictly
+    /// inside `<data-mp>/stream-cache/` (blocking symlinks/junctions escaping the cache root).
+    pub fn resolve_existing_confined(&self, vpath: &str) -> Option<PathBuf> {
+        let (resource, file_opt) = self.parse_virtual_path(vpath)?;
+        let res_dir = self.stream_cache_root.join(&resource);
+        if let Ok(meta) = fs::symlink_metadata(&res_dir)
+            && is_symlink_or_reparse_point(&meta)
+        {
+            return None;
+        }
+        let candidate = match file_opt {
+            Some(file) => res_dir.join(file),
+            None => res_dir,
+        };
+        let meta = fs::symlink_metadata(&candidate).ok()?;
+        if is_symlink_or_reparse_point(&meta) {
+            return None;
+        }
+        let canonical = fs::canonicalize(&candidate).ok()?;
+        if !canonical.starts_with(&self.stream_cache_root) {
+            return None;
+        }
+        Some(canonical)
+    }
+
+    /// Resolves a virtual path for a loose file strictly inside `<data-mp>/stream-cache/`,
+    /// verifying that it is a regular file (not a directory or symlink escape).
+    pub fn resolve_existing_file(&self, vpath: &str) -> Option<PathBuf> {
+        let (_, file_opt) = self.parse_virtual_path(vpath)?;
+        file_opt.as_ref()?;
+        let path = self.resolve_existing_confined(vpath)?;
+        path.is_file().then_some(path)
+    }
+}
+
+fn is_safe_resource_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= MAX_PREFIX_NAME_LEN
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Clean-room read-only `fiDevice` abstraction mirroring RAGE9's streaming read methods.
+pub trait FiDeviceReadOnly {
+    fn open(&mut self, vpath: &str) -> u64;
+    fn read(&mut self, handle: u64, dst: &mut [u8]) -> Option<usize>;
+    fn read_bulk(&mut self, handle: u64, offset: u64, dst: &mut [u8]) -> Option<usize>;
+    fn seek64(&mut self, handle: u64, offset: i64, origin: FiSeekOrigin) -> Option<u64>;
+    fn close(&mut self, handle: u64) -> bool;
+    fn get_file_size(&self, vpath: &str) -> Option<u64>;
+    fn get_attributes(&self, vpath: &str) -> u32;
+    fn find_first(&mut self, vdir: &str) -> Option<(u64, FiFindData)>;
+    fn find_next(&mut self, find_handle: u64) -> Option<FiFindData>;
+    fn find_close(&mut self, find_handle: u64) -> bool;
+}
+
+struct OpenFiFile {
+    file: fs::File,
+    size: u64,
+}
+
+struct OpenFiFind {
+    entries: Vec<FiFindData>,
+    cursor: usize,
+}
+
+/// Host-filesystem-backed read-only `fiDevice` implementation confined to `<data-mp>/stream-cache/`.
+///
+/// Serves loose `.z*` custom content from any host drive letter (including `G:`, `T:`, `R:`, `Y:`)
+/// without delegating to `fiDeviceRelative`.
+pub struct HostReadOnlyFiDevice {
+    router: VirtualStreamRouter,
+    next_handle: u64,
+    open_files: BTreeMap<u64, OpenFiFile>,
+    open_finds: BTreeMap<u64, OpenFiFind>,
+}
+
+impl HostReadOnlyFiDevice {
+    /// Creates a new read-only host device rooted at `<data_mp>/stream-cache/`.
+    pub fn new(data_mp: &Path) -> io::Result<Self> {
+        Ok(Self {
+            router: VirtualStreamRouter::new(data_mp)?,
+            next_handle: 1,
+            open_files: BTreeMap::new(),
+            open_finds: BTreeMap::new(),
+        })
+    }
+
+    /// Mutable access to the underlying [`VirtualStreamRouter`] for registering `amres_<res>:/`
+    /// prefixes.
+    pub fn router_mut(&mut self) -> &mut VirtualStreamRouter {
+        &mut self.router
+    }
+
+    /// Number of currently open file handles.
+    pub fn open_file_count(&self) -> usize {
+        self.open_files.len()
+    }
+
+    /// Number of currently open directory find handles.
+    pub fn open_find_count(&self) -> usize {
+        self.open_finds.len()
+    }
+
+    fn alloc_handle(&mut self) -> u64 {
+        let mut h = self.next_handle;
+        if h == 0 || h == FI_INVALID_HANDLE {
+            h = 1;
+        }
+        self.next_handle = h.wrapping_add(1);
+        if self.next_handle == 0 || self.next_handle == FI_INVALID_HANDLE {
+            self.next_handle = 1;
+        }
+        h
+    }
+}
+
+impl FiDeviceReadOnly for HostReadOnlyFiDevice {
+    fn open(&mut self, vpath: &str) -> u64 {
+        if self.open_files.len() >= MAX_FI_OPEN_HANDLES {
+            return FI_INVALID_HANDLE;
+        }
+        let Some(host_path) = self.router.resolve_existing_file(vpath) else {
+            return FI_INVALID_HANDLE;
+        };
+        let Ok(file) = fs::File::open(&host_path) else {
+            return FI_INVALID_HANDLE;
+        };
+        let Ok(meta) = file.metadata() else {
+            return FI_INVALID_HANDLE;
+        };
+        if !meta.is_file() {
+            return FI_INVALID_HANDLE;
+        }
+        let handle = self.alloc_handle();
+        self.open_files.insert(
+            handle,
+            OpenFiFile {
+                file,
+                size: meta.len(),
+            },
+        );
+        handle
+    }
+
+    fn read(&mut self, handle: u64, dst: &mut [u8]) -> Option<usize> {
+        let entry = self.open_files.get_mut(&handle)?;
+        entry.file.read(dst).ok()
+    }
+
+    fn read_bulk(&mut self, handle: u64, offset: u64, dst: &mut [u8]) -> Option<usize> {
+        let entry = self.open_files.get_mut(&handle)?;
+        if offset > entry.size {
+            return Some(0);
+        }
+        let saved_pos = entry.file.stream_position().ok()?;
+        entry.file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut total = 0usize;
+        while total < dst.len() {
+            match entry.file.read(&mut dst[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => {
+                    let _ = entry.file.seek(SeekFrom::Start(saved_pos));
+                    return None;
+                }
+            }
+        }
+        let _ = entry.file.seek(SeekFrom::Start(saved_pos));
+        Some(total)
+    }
+
+    fn seek64(&mut self, handle: u64, offset: i64, origin: FiSeekOrigin) -> Option<u64> {
+        let entry = self.open_files.get_mut(&handle)?;
+        let seek_from = match origin {
+            FiSeekOrigin::Start => SeekFrom::Start(u64::try_from(offset).ok()?),
+            FiSeekOrigin::Current => SeekFrom::Current(offset),
+            FiSeekOrigin::End => SeekFrom::End(offset),
+        };
+        entry.file.seek(seek_from).ok()
+    }
+
+    fn close(&mut self, handle: u64) -> bool {
+        self.open_files.remove(&handle).is_some()
+    }
+
+    fn get_file_size(&self, vpath: &str) -> Option<u64> {
+        let host_path = self.router.resolve_existing_file(vpath)?;
+        fs::metadata(host_path).ok().map(|m| m.len())
+    }
+
+    fn get_attributes(&self, vpath: &str) -> u32 {
+        let Some(host_path) = self.router.resolve_existing_confined(vpath) else {
+            return FI_INVALID_ATTR;
+        };
+        let Ok(meta) = fs::metadata(&host_path) else {
+            return FI_INVALID_ATTR;
+        };
+        if meta.is_dir() {
+            FI_ATTR_DIRECTORY | FI_ATTR_READONLY
+        } else if meta.is_file() {
+            FI_ATTR_NORMAL | FI_ATTR_READONLY
+        } else {
+            FI_INVALID_ATTR
+        }
+    }
+
+    fn find_first(&mut self, vdir: &str) -> Option<(u64, FiFindData)> {
+        if self.open_finds.len() >= MAX_FI_FIND_HANDLES {
+            return None;
+        }
+        let host_dir = self.router.resolve_existing_confined(vdir)?;
+        if !host_dir.is_dir() {
+            return None;
+        }
+        let rd = fs::read_dir(&host_dir).ok()?;
+        let mut entries = Vec::new();
+        for item in rd.flatten() {
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if !is_valid_stream_file_name(&name) {
+                continue;
+            }
+            let item_path = item.path();
+            let Ok(meta) = fs::symlink_metadata(&item_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&item_path) else {
+                continue;
+            };
+            if !canon.starts_with(&self.router.stream_cache_root) {
+                continue;
+            }
+            entries.push(FiFindData {
+                name,
+                size: meta.len(),
+                attributes: FI_ATTR_NORMAL | FI_ATTR_READONLY,
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let first = entries.first()?.clone();
+        let handle = self.alloc_handle();
+        self.open_finds.insert(handle, OpenFiFind { entries, cursor: 1 });
+        Some((handle, first))
+    }
+
+    fn find_next(&mut self, find_handle: u64) -> Option<FiFindData> {
+        let state = self.open_finds.get_mut(&find_handle)?;
+        let next = state.entries.get(state.cursor)?.clone();
+        state.cursor += 1;
+        Some(next)
+    }
+
+    fn find_close(&mut self, find_handle: u64) -> bool {
+        self.open_finds.remove(&find_handle).is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,5 +1359,98 @@ mod tests {
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].files.len(), 2);
         assert!(!st.has_pending());
+    }
+
+    #[test]
+    fn v3_virtual_router_eliminates_drive_collisions_and_enforces_sp_confinement() {
+        let data_mp = temp_dir("v3_router");
+        let cars_dir = data_mp.join(STREAM_CACHE_DIR).join("car_pack");
+        fs::create_dir_all(&cars_dir).unwrap();
+        let asset = cars_dir.join("am_car.zft");
+        fs::write(&asset, b"RAGE9-ZFT-PAYLOAD-1234567890").unwrap();
+        // Sibling file outside `stream-cache/` must NEVER be reachable.
+        let secret = data_mp.join("sp_save.dat");
+        fs::write(&secret, b"PRIVATE-SP-SAVE").unwrap();
+
+        let mut dev = HostReadOnlyFiDevice::new(&data_mp).expect("create read-only fiDevice");
+        let legacy_prefix = dev.router_mut().register_resource_prefix("Car Pack");
+        assert_eq!(legacy_prefix, "amres_car_pack:/");
+
+        let vpath = v3_virtual_path("Car Pack", "am_car.zft").expect("v3 path");
+        assert_eq!(vpath, "v3_stream:/car_pack/am_car.zft");
+
+        // Drive-independent lookup succeeds regardless of host drive letter.
+        assert_eq!(dev.get_file_size(&vpath), Some(28));
+        assert_eq!(
+            dev.get_file_size("amres_car_pack:/am_car.zft"),
+            Some(28)
+        );
+        assert_eq!(
+            dev.get_attributes(&vpath),
+            FI_ATTR_NORMAL | FI_ATTR_READONLY
+        );
+        assert_eq!(
+            dev.get_attributes("v3_stream:/car_pack"),
+            FI_ATTR_DIRECTORY | FI_ATTR_READONLY
+        );
+
+        // Open, read, seek64, read_bulk, and close behave cleanly.
+        let h = dev.open(&vpath);
+        assert_ne!(h, FI_INVALID_HANDLE);
+        let mut head = [0u8; 5];
+        assert_eq!(dev.read(h, &mut head), Some(5));
+        assert_eq!(&head, b"RAGE9");
+        let mut bulk = [0u8; 4];
+        assert_eq!(dev.read_bulk(h, 6, &mut bulk), Some(4));
+        assert_eq!(&bulk, b"ZFT-");
+        // read_bulk must preserve sequential cursor at offset 5.
+        let mut next = [0u8; 1];
+        assert_eq!(dev.read(h, &mut next), Some(1));
+        assert_eq!(&next, b"-");
+        assert_eq!(dev.seek64(h, -4, FiSeekOrigin::End), Some(24));
+        let mut tail = [0u8; 4];
+        assert_eq!(dev.read(h, &mut tail), Some(4));
+        assert_eq!(&tail, b"7890");
+        assert!(dev.close(h));
+        assert_eq!(dev.open_file_count(), 0);
+
+        // Directory enumeration lists staged assets deterministically.
+        fs::write(cars_dir.join("am_car.ztd"), b"ZTD").unwrap();
+        let (fh, first) = dev.find_first("v3_stream:/car_pack").expect("find_first");
+        assert_eq!(first.name, "am_car.zft");
+        let second = dev.find_next(fh).expect("find_next");
+        assert_eq!(second.name, "am_car.ztd");
+        assert!(dev.find_next(fh).is_none());
+        assert!(dev.find_close(fh));
+        assert_eq!(dev.open_find_count(), 0);
+
+        // Strict SP-isolation confinement rejects traversal & drive-letter escape attempts!
+        for bad in [
+            "v3_stream:/../sp_save.dat",
+            "v3_stream:/car_pack/../../sp_save.dat",
+            "v3_stream:/car_pack/..\\sp_save.dat",
+            "G:/data-mp/stream-cache/car_pack/am_car.zft",
+            "T:/sp_save.dat",
+            "C:/Windows/System32/cmd.exe",
+            "unknown:/car_pack/am_car.zft",
+        ] {
+            assert_eq!(dev.open(bad), FI_INVALID_HANDLE, "must reject '{bad}'");
+            assert_eq!(dev.get_file_size(bad), None, "must reject size '{bad}'");
+            assert_eq!(
+                dev.get_attributes(bad),
+                FI_INVALID_ATTR,
+                "must reject attr '{bad}'"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&data_mp);
+    }
+
+    #[test]
+    fn virtual_stream_router_enforces_sp_isolation_guard_on_data_segment() {
+        let forbidden_sp = temp_dir("sp_guard").join("data");
+        let err = VirtualStreamRouter::new(&forbidden_sp).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let _ = fs::remove_dir_all(forbidden_sp.parent().unwrap());
     }
 }

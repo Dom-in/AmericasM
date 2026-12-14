@@ -347,24 +347,35 @@ end, false)
 AddEventHandler("playerJoining", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
-        local grp = loadPersistedGroup(pid) or PermissionsConfig.defaultGroup
+        local grp = loadPersistedGroup(pid) or playerGroups[pid] or PermissionsConfig.defaultGroup
         syncNativePlayerGroup(pid, nil, grp)
         SetStateBag("player:" .. tostring(pid), "perms:group", grp, true)
+        TriggerClientEvent("cta:perms:groupUpdated", pid, grp)
     end
 end)
 
 AddEventHandler("playerDropped", function(playerId)
     local pid = math.floor(tonumber(playerId) or tonumber(source) or 0)
     if pid > 0 then
+        local cid = nil
         local bound = activeNativePrincipal[pid]
-        if bound ~= nil and type(RemovePrincipal) == "function" then
-            pcall(RemovePrincipal, "identifier." .. bound.cid, "group." .. bound.grp)
+        if bound ~= nil then
+            cid = bound.cid
+            if type(RemovePrincipal) == "function" then
+                pcall(RemovePrincipal, "identifier." .. bound.cid, "group." .. bound.grp)
+            end
         else
+            cid = resolveIdentifier(pid)
             local prevGrp = playerGroups[pid]
-            if prevGrp ~= nil and type(RemovePrincipal) == "function" then
-                local cid = resolveIdentifier(pid)
-                if cid ~= nil then
-                    pcall(RemovePrincipal, "identifier." .. cid, "group." .. prevGrp)
+            if prevGrp ~= nil and cid ~= nil and type(RemovePrincipal) == "function" then
+                pcall(RemovePrincipal, "identifier." .. cid, "group." .. prevGrp)
+            end
+        end
+        if cid ~= nil and playerPrincipals[pid] ~= nil and type(RemovePrincipal) == "function" then
+            for principal, enabled in pairs(playerPrincipals[pid]) do
+                if enabled then
+                    local target = string.find(principal, ".", 1, true) and principal or ("group." .. principal)
+                    pcall(RemovePrincipal, "identifier." .. cid, target)
                 end
             end
         end

@@ -30,6 +30,7 @@ pub mod reliability;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
+pub mod vehicle_ext;
 
 pub use action_sync::{
     ActionSyncError, ENTITY_ATTACHMENT_EDGE_WIRE_SIZE, EntityAttachmentEdge, HitReaction,
@@ -61,7 +62,8 @@ pub use client::{
 pub use codec::{
     CodecError, DecodedPacket, MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET,
     MAX_STATE_BAGS_PER_BATCH, SkippedPacket, append_compact_player_state_wire,
-    append_compact_vehicle_state_wire, append_player_state_wire, begin_compact_state_snapshot,
+    append_compact_player_state_wire_v3, append_compact_vehicle_state_wire,
+    append_player_state_wire, begin_compact_state_snapshot, begin_compact_state_snapshot_v3,
     begin_compact_vehicle_snapshot, decode_packet, decode_packet_compat, encode_ack_only_into,
     encode_packet, encode_packet_into, encode_reliable_msg_into, encode_state_snapshot_into,
     encode_state_snapshot_preencoded_into, encode_vehicle_snapshot_indexed_into,
@@ -70,6 +72,7 @@ pub use codec::{
     patch_packet_header_in_place, reliable_tag_known, unpack_pos_compact_7b, unpack_pos_submm_10b,
     unpack_quat35_5b, unreliable_tag_known,
 };
+pub use codec::{append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 pub use compat::{
     BUILD_INFO_MAGIC, BuildInfo, CompatReport, EVENT_COMPAT_BUILD, FORK_ID, HOST_ENV,
     MAX_BUILD_INFO_LEN, MAX_BUILD_INFO_STR_LEN, WIRE_SCHEMA_REV, WIRE_SCHEMA_REV_TOLERANT,
@@ -81,11 +84,12 @@ pub use crypto::{
     LMP2_DATA_HEADER_SIZE, LMP2_MAGIC, LMP2_TAG_SIZE, LMP2_VERSION, Lmp2Frame,
     MAX_WIRE_PACKET_SIZE, MIN_DISCOVER_FRAME_BYTES, RELEASE_VERSION, ReplayWindow,
     ServerHandshakeContext, ServerHandshakeResult, SessionCipher, TofuError, TofuOutcome,
-    client_finish_handshake, decode_ed25519_pubkey_hex, encode_client_auth, encode_client_hello,
+    client_finish_handshake, decode_ed25519_pubkey_hex, encode_client_auth,
+    encode_client_auth_with_reconnect_token, encode_client_hello,
     encode_discover_request, encode_discover_response, encode_ed25519_pubkey_hex,
     encode_handshake_reject, encode_server_challenge, encode_server_hello, generate_random_8,
     generate_x25519_keypair, handshake_transcript_hash, handshake_transcript_hash_with_context,
-    parse_lmp2_frame, server_hello_digest,
+    parse_client_auth_reconnect_token, parse_lmp2_frame, server_hello_digest,
 };
 pub use identity::{
     IDENTITY_PREFIX, IdentityError, PlayerIdentity, PlayerIdentityId, verify_ed25519_strict,
@@ -98,8 +102,20 @@ pub use interp::{
     RemotePlayer, lerp_angle,
 };
 pub use lmp3::{
-    LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_VERSION, Lmp3Capabilities, ProtocolNegotiation,
-    decode_capability_tlv, encode_capability_tlv, negotiate_capabilities, negotiate_protocol,
+    EVENT_LMP3_BAG_PRUNE, EVENT_LMP3_ENTITY_SPAWN_ACK, EVENT_LMP3_OWNERSHIP_EPOCH,
+    EVENT_LMP3_RECONNECT_TOKEN, EVENT_LMP3_SERVER_RESTARTING, EVENT_LMP3_VEHICLE_EPOCH_UPDATE,
+    LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_RECONNECT_TOKEN_TRAILER_MAGIC, LMP3_VERSION,
+    Lmp3Capabilities,
+    MAX_BAG_PRUNE_TARGETS_PER_EVENT, MAX_ENTITY_SPAWN_ACKS_PER_EVENT,
+    MAX_RECONNECT_TOKEN_IDENTITY_LEN, MAX_SERVER_RESTART_REASON_LEN, OwnershipEpochWire,
+    ProtocolNegotiation, RECONNECT_TOKEN_DOMAIN, ReconnectPriorityToken, ServerRestarting,
+    VehicleEpochUpdateWire, decode_capability_tlv, decode_entity_spawn_ack_payload,
+    decode_scoped_bag_prune_payload, encode_capability_tlv, encode_entity_spawn_ack_payloads,
+    encode_scoped_bag_prune_payloads, negotiate_capabilities, negotiate_protocol,
+};
+pub use vehicle_ext::{
+    EVENT_LMP3_VEHICLE_EXT, MAX_VEHICLE_PLATE_LEN, VehicleExtendedDelta, VehicleExtendedState,
+    VehicleLookRecipe, normalize_rage9_vehicle_health, sanitize_vehicle_plate, veh_ext_dirty,
 };
 pub use net_timeline::{
     MAX_RELAY_EXTRAPOLATION_MS, RENDER_DELAY_MAX_MS, RENDER_DELAY_MIN_MS, RenderClock,
@@ -148,7 +164,8 @@ pub use sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
     OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, ShopZone,
-    VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState, vehicle_flags,
+    VehicleInputs, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
+    vehicle_flags,
 };
 pub use types::{
     BotMode, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR,

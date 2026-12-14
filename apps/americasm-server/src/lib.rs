@@ -13,6 +13,7 @@ pub mod config;
 pub mod db;
 pub mod economy;
 pub mod entity_authority;
+pub mod fanout_pool;
 pub mod instance_env;
 pub mod instance_state;
 pub mod interest;
@@ -46,8 +47,13 @@ pub use admin_http::{
 };
 pub use anticheat::{
     AntiCheatAction, AntiCheatEngine, AntiCheatFinding, AntiCheatPolicy, AntiCheatRule,
-    DEFAULT_QUEUE_GRACE_DURATION, DEFAULT_RAGDOLL_GRACE, DEFAULT_TELEPORT_GRACE, MovementMode,
-    PhysicsEnvelope, QueueGraceTable, SaltedBanMatcher, SaltedBanRecord,
+    DEFAULT_QUEUE_GRACE_DURATION, DEFAULT_RAGDOLL_GRACE, DEFAULT_TELEPORT_GRACE,
+    LEGACY_NATURAL_REGEN_CAP_HP, MAX_TELEPORT_TOKENS_PER_PLAYER, MovementMode,
+    NATURAL_REGEN_CAP_HP, PhysicsEnvelope, QueueGraceTable, RAGE9_MAX_BASE_HEALTH_HP,
+    RAGE9_TRANSIT_BUS_KEY, RAGE9_TRANSIT_TAXI_KEY, SEAT_ENVELOPE_GRACE, SaltedBanMatcher,
+    SaltedBanRecord, TELEPORT_TOKEN_ACCEPT_RADIUS_M, TeleportToken, VEHICLE_SPEED_ENVELOPE_TABLE,
+    VehicleSpeedClass, VehicleSpeedEnvelopeEntry, is_ambient_transit_vehicle_model,
+    rage9_archetype_hash, vehicle_speed_class, vehicle_speed_envelope,
 };
 pub use asset_http::{
     AssetCdnUrlError, AssetHttpServer, ByteRange, DEFAULT_ASSET_HTTP_BIND,
@@ -58,7 +64,7 @@ pub use asset_http::{
 pub use bans::{BanEntry, BanList};
 pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones};
 pub use config::{
-    AntiCheatConfig, DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS,
+    AntiCheatConfig, BlipMode, DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS,
     DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_SERVER_TOML, DEFAULT_TICK_RATE_HZ,
     DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS, OneSyncPopulationMode, ServerConfig,
     ServerVisibility, SetupWizardConfig, WorldPreset, derive_asset_http_bind,
@@ -77,7 +83,7 @@ pub use economy::{
     EconomyError, EconomyStore, InventoryItem, MAX_BALANCE, MAX_ITEM_STACK, PlayerAccount,
 };
 pub use entity_authority::{
-    DRIVER_SEAT_IDX, EntityAuthority, EntityOrphanMode, EntityOwnershipLease,
+    DRIVER_SEAT_IDX, DynamicEntityCaps, EntityAuthority, EntityOrphanMode, EntityOwnershipLease,
     EpochOwnershipTransfer, INFINITY_MIGRATION_DISTANCE_M, MAX_AUTHORITATIVE_VEHICLES,
     MAX_SERVER_PEDS, MAX_SERVER_PEDS_PER_ZONE, MAX_VEHICLE_SEAT_IDX, MAX_VEHICLES_PER_PLAYER,
     MAX_WORLD_PROPS, MAX_WORLD_PROPS_PER_ZONE, MIGRATION_HYSTERESIS_M,
@@ -86,12 +92,13 @@ pub use entity_authority::{
 };
 pub use instance_state::Lmp3HelloGuard;
 pub use interest::{
-    CREATOR_ROUTING_BUCKET_BASE, DEFAULT_MAX_SCOPED_PEDS, DEFAULT_MAX_SCOPED_PROPS,
-    DEFAULT_MAX_SCOPED_VEHICLES, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
-    EVENT_ENTITY_LEFT_SCOPE, GridCell, INFINITY_CELL_SIZE_M, INTEREST_CELL_SIZE_M, InterestGrid,
-    InterestTier, LOD_FAR_RADIUS_M, LOD_MID_RADIUS_M, LOD_NEAR_RADIUS_M, LodTier, MID_RADIUS_M,
-    NEAR_RADIUS_M, POPULATION_ZONE_SIZE_M, ScopeCaps, ScopeDelta, ScopeEntry, ScopedEntity,
-    ScopedEntityKind, SpatialHashGrid, ZonePopulationOwner,
+    COMBAT_RELEVANT_WINDOW, CREATOR_ROUTING_BUCKET_BASE, DEFAULT_MAX_SCOPED_PEDS,
+    DEFAULT_MAX_SCOPED_PROPS, DEFAULT_MAX_SCOPED_VEHICLES, DEFAULT_ROUTING_BUCKET,
+    EVENT_ENTITY_ENTERED_SCOPE, EVENT_ENTITY_LEFT_SCOPE, INFINITY_CELL_SIZE_M, InterestTier,
+    LOD_EXIT_RADIUS_M, LOD_FAR_RADIUS_M, LOD_MID_RADIUS_M, LOD_NEAR_RADIUS_M, LodTier,
+    MID_RADIUS_M, NEAR_RADIUS_M, POPULATION_ZONE_SIZE_M, SCOPE_HARD_EVICT_RADIUS_M,
+    SCOPE_MIN_DWELL, ScopeCaps, ScopeDelta, ScopeEntry, ScopedEntity, ScopedEntityKind,
+    SpatialHashGrid, VOICE_ACTIVE_WINDOW, ZonePopulationOwner,
 };
 pub use lag_comp::{
     BASE_SHOT_DAMAGE, DEFAULT_INTERP_DELAY_MS, DEFAULT_MAX_HEALTH, DEFAULT_MIN_FIRE_INTERVAL_MS,

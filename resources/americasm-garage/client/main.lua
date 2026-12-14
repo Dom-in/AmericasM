@@ -1,6 +1,9 @@
 -- Client-side V2 garage blips, 3D markers, [E] lib.target Flat Industrial NUI garage menu & notifications.
 
 local cachedVehicles = {}
+local garageBlips = {}
+local garageZoneIds = {}
+local pendingActions = {}
 
 local function notifyGarage(msg, kind)
     if type(lib) == "table" and type(lib.notify) == "function" then
@@ -23,10 +26,22 @@ local function openGarageMenu(garageId, garageLabel)
             title = string.format("%s [%s] — %s", tostring(v.model), tostring(v.plate), status),
             description = string.format("Garage: %s | %s", tostring(v.garageId), lockStr),
             onSelect = function()
+                if pendingActions[v.plate] then
+                    return
+                end
+                pendingActions[v.plate] = true
                 if v.stored then
                     TriggerServerEvent("cta:garage:spawn", v.plate, garageId)
                 else
                     TriggerServerEvent("cta:garage:store", v.plate, garageId)
+                end
+                if type(SetTimeout) == "function" then
+                    local p = v.plate
+                    pcall(SetTimeout, 1500, function()
+                        pendingActions[p] = nil
+                    end)
+                else
+                    pendingActions[v.plate] = nil
                 end
             end,
         }
@@ -53,10 +68,10 @@ local function registerGarageZones()
     for garageId, spot in pairs(GarageConfig.garages) do
         local label = tostring(spot.label or garageId)
         if type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-            lib.blips.add({ x = spot.x, y = spot.y, z = spot.z, label = label })
+            garageBlips[#garageBlips + 1] = lib.blips.add({ x = spot.x, y = spot.y, z = spot.z, label = label })
         end
         if type(lib.target) == "table" and type(lib.target.addSphereZone) == "function" then
-            lib.target.addSphereZone({
+            local zid = lib.target.addSphereZone({
                 coords = { x = spot.x, y = spot.y, z = spot.z },
                 radius = 3.5,
                 distance = 4.5,
@@ -73,6 +88,9 @@ local function registerGarageZones()
                     },
                 },
             })
+            if zid ~= nil then
+                garageZoneIds[#garageZoneIds + 1] = zid
+            end
         end
     end
 end
@@ -80,17 +98,20 @@ end
 RegisterNetEvent("cta:garage:listUpdated", function(list)
     if type(list) == "table" then
         cachedVehicles = list
+        pendingActions = {}
     end
 end)
 
 RegisterNetEvent("cta:garage:spawned", function(info)
     if type(info) == "table" then
+        if info.plate then pendingActions[info.plate] = nil end
         notifyGarage("Spawned " .. tostring(info.model or "vehicle") .. " [" .. tostring(info.plate or "") .. "]", "success")
     end
 end)
 
 RegisterNetEvent("cta:garage:stored", function(info)
     if type(info) == "table" then
+        if info.plate then pendingActions[info.plate] = nil end
         notifyGarage("Stored vehicle [" .. tostring(info.plate or "") .. "]", "info")
     end
 end)
@@ -110,5 +131,26 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-garage" then
         registerGarageZones()
         print("americasm-garage client v2 controller ready (blips, 3D markers, lib.target NUI)")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-garage" then
+        pendingActions = {}
+        for i = 1, #garageBlips do
+            if garageBlips[i] and type(garageBlips[i].remove) == "function" then
+                pcall(function() garageBlips[i]:remove() end)
+            end
+        end
+        garageBlips = {}
+        if type(lib) == "table" and type(lib.target) == "table" and type(lib.target.removeZone) == "function" then
+            for i = 1, #garageZoneIds do
+                pcall(lib.target.removeZone, garageZoneIds[i])
+            end
+        end
+        garageZoneIds = {}
+        if type(lib) == "table" and type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_garage_menu" then
+            pcall(lib.hideContext, false)
+        end
     end
 end)

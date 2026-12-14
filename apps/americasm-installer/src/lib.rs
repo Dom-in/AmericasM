@@ -14,11 +14,14 @@ pub mod deeplink;
 pub mod delta_patch;
 pub mod game_dir;
 pub mod host;
+pub mod host_profiles;
 pub mod host_settings;
 pub mod hub;
 pub mod launch_watch;
 pub mod locator;
+pub mod nat_probe;
 pub mod player_id;
+pub mod prefetch;
 pub mod program;
 pub mod updater;
 pub mod winhttp;
@@ -50,6 +53,11 @@ pub use delta_patch::{
     AMDPATCH_HEADER_LEN, AMDPATCH_MAGIC, AMDPATCH_SIG_LEN, AMDPATCH_VERSION, DeltaPatchError,
     DeltaPatchReport, apply_verified_delta_patch_file, create_delta_patch,
     verify_and_apply_delta_patch, write_release_delta_patch,
+};
+pub use host_profiles::{
+    CatalogLoadSource, HOST_PROFILES_DOMAIN, HOST_PROFILES_FILENAME, HOST_PROFILES_SIG_FILENAME,
+    HostProfileCatalog, HostProfileCatalogError, MAX_HOST_PROFILES_BYTES,
+    host_profiles_transcript, sign_host_profiles_toml, verify_host_profiles_toml,
 };
 pub use hub::{
     AMERICASM_SERIES_S_ENV, HubPingResult, HubServerEntry, HubTab, KNOWN_SERVERS_FILENAME,

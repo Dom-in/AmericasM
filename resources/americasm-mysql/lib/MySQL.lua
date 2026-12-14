@@ -6,7 +6,7 @@
 -- the way FiveM resources share one MySQL database. Needs [capabilities] db = true; the FiveM
 -- converter sets it and imports this file for resources that use MySQL.
 --
--- Differences from a MySQL server: one statement per call, no ALTER TABLE, and callback forms
+-- Differences from a MySQL server: one statement per call, one change per ALTER TABLE, and callback forms
 -- answer on a later tick. Transactionality: `MySQL.transaction` (and Async/Sync/oxmysql/ghmattimysql
 -- transaction forms) are atomic via `MySqlTransaction` (all statements commit or none); `.sql`
 -- schema migrations execute statement-by-statement and halt on the first failure, transitioning
@@ -221,12 +221,18 @@ local function transactionSteps(queries, params)
 end
 
 --- Runs the statements as one database transaction: every statement applies, or (at the first
---- failure) none does. Returns true, or false after logging the error.
+--- failure) none does. Returns true, or false after logging the error. A malformed list also
+--- gives false, so the callback forms always answer.
 local function runTransaction(queries, params)
     if type(queries) ~= "table" then
-        error("MySQL.transaction: pass a list of queries", 0)
+        logError("transaction refused: pass a list of queries (nothing was applied)")
+        return false
     end
-    local steps = transactionSteps(queries, params)
+    local stepsOk, steps = pcall(transactionSteps, queries, params)
+    if not stepsOk then
+        logError("transaction refused: " .. tostring(steps) .. " (nothing was applied)")
+        return false
+    end
     if type(MySqlTransaction) ~= "function" then
         -- Running the statements one by one could keep a debit without its credit: refuse
         -- before the first write instead.

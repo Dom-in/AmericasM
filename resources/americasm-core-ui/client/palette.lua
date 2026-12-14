@@ -143,6 +143,10 @@ end
 
 -- Automatic cleanup & generation advancement when resources stop or hot-reload.
 if type(AddEventHandler) == "function" then
+    AddEventHandler("onResourceStop", function(resource_name)
+        UnregisterResourceCommandMetadata(resource_name)
+    end)
+
     AddEventHandler("cta:resource_stopped", function(resource_name)
         UnregisterResourceCommandMetadata(resource_name)
     end)

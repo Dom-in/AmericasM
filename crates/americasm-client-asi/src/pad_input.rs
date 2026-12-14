@@ -1319,6 +1319,8 @@ fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3], u32)> {
 static SCRIPT_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static SCRIPT_LT: AtomicU32 = AtomicU32::new(0);
 static SCRIPT_RT: AtomicU32 = AtomicU32::new(0);
+/// Sticks for scripts: left X, left Y, right X, right Y (`f32` bits, up positive).
+static SCRIPT_STICKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static SCRIPT_READ_AT: AtomicU64 = AtomicU64::new(0);
 /// Buttons and triggers client scripts disable, hidden from the game until `BLOCK_UNTIL`.
 static BLOCK_BUTTONS: AtomicU32 = AtomicU32::new(0);
@@ -1336,6 +1338,9 @@ fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
     SCRIPT_BUTTONS.store(state.buttons, Ordering::Relaxed);
     SCRIPT_LT.store(state.axes[AXIS_LT].to_bits(), Ordering::Relaxed);
     SCRIPT_RT.store(state.axes[AXIS_RT].to_bits(), Ordering::Relaxed);
+    for (slot, v) in SCRIPT_STICKS.iter().zip(&state.axes[AXIS_LX..]) {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
     SCRIPT_READ_AT.store(now.max(1), Ordering::Relaxed);
     if apply_blocks && now < BLOCK_UNTIL.load(Ordering::Acquire) {
         apply_script_block(
@@ -1371,6 +1376,16 @@ pub fn script_pad() -> (u32, [f32; 2]) {
             f32::from_bits(SCRIPT_RT.load(Ordering::Relaxed)),
         ],
     )
+}
+
+/// The player's pad sticks for scripts (left X, left Y, right X, right Y; up positive), zero
+/// without a recent reading.
+pub fn script_sticks() -> [f32; 4] {
+    let at = SCRIPT_READ_AT.load(Ordering::Relaxed);
+    if at == 0 || now_ms().saturating_sub(at) > SCRIPT_READING_MAX_AGE_MS {
+        return [0.0; 4];
+    }
+    std::array::from_fn(|i| f32::from_bits(SCRIPT_STICKS[i].load(Ordering::Relaxed)))
 }
 
 /// Runtime tick: the pad buttons and triggers scripts disabled, hidden from the game for

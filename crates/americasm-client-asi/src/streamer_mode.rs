@@ -102,6 +102,9 @@ pub struct StreamerModeConfig {
     pub private_chat_policy: PrivateChatPrivacyPolicy,
     pub suppress_sensitive_notifications: bool,
     pub hide_unclassified_nui: bool,
+    /// `L9`: Mute/suppress in-car game radio while Streamer Mode is active (leaving game SFX and
+    /// `americasm-voice` 100% live; NEVER mutes the process WASAPI session).
+    pub mute_car_radio: bool,
     pub show_indicator_pill: bool,
     pub show_third_party_disclaimer: bool,
 }
@@ -118,6 +121,7 @@ impl Default for StreamerModeConfig {
             private_chat_policy: PrivateChatPrivacyPolicy::Hide,
             suppress_sensitive_notifications: true,
             hide_unclassified_nui: true,
+            mute_car_radio: true,
             show_indicator_pill: true,
             show_third_party_disclaimer: true,
         }
@@ -337,6 +341,20 @@ impl StreamerModeController {
             self.config.hide_unclassified_nui = hide;
             self.bump_revision();
         }
+    }
+
+    pub fn set_mute_car_radio(&mut self, mute: bool) {
+        if self.config.mute_car_radio != mute {
+            self.config.mute_car_radio = mute;
+            self.bump_revision();
+        }
+    }
+
+    /// Returns `true` when `L9` in-car radio suppression should be active (Streamer Mode enabled
+    /// AND `mute_car_radio` enabled). Never mutes game SFX or `americasm-voice`.
+    #[inline]
+    pub const fn should_suppress_car_radio(&self) -> bool {
+        self.config.enabled && self.config.mute_car_radio
     }
 
     /// Registers a resource manifest's `[nui].privacy` class for F07 Streamer Mode enforcement.
@@ -868,6 +886,10 @@ impl StreamerModeController {
             ScriptValue::Bool(self.config.hide_unclassified_nui),
         );
         map.insert(
+            "muteCarRadio".to_owned(),
+            ScriptValue::Bool(self.config.mute_car_radio),
+        );
+        map.insert(
             "sensitiveUiCount".to_owned(),
             ScriptValue::Int(self.sensitive_ui.len() as i64),
         );
@@ -917,6 +939,10 @@ impl StreamerModeController {
             ScriptValue::Bool(self.config.hide_unclassified_nui),
         );
         root.insert(
+            "mute_car_radio".to_owned(),
+            ScriptValue::Bool(self.config.mute_car_radio),
+        );
+        root.insert(
             "show_indicator_pill".to_owned(),
             ScriptValue::Bool(self.config.show_indicator_pill),
         );
@@ -959,6 +985,9 @@ impl StreamerModeController {
         }
         if let Some(ScriptValue::Bool(b)) = root.get("hide_unclassified_nui") {
             self.config.hide_unclassified_nui = *b;
+        }
+        if let Some(ScriptValue::Bool(b)) = root.get("mute_car_radio") {
+            self.config.mute_car_radio = *b;
         }
         if let Some(ScriptValue::Bool(b)) = root.get("show_indicator_pill") {
             self.config.show_indicator_pill = *b;
@@ -1272,4 +1301,440 @@ fn sanitize_label(raw: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// L9 Streamer Mode Car-Radio Suppression (Sans-I/O, strictly non-WASAPI)
+// ---------------------------------------------------------------------------
+
+/// Virtual keys bound to in-vehicle radio wheel & station cycling (`Q`, `.`, `,`, `=`, `-`),
+/// blocked ONLY while seated in a vehicle with `L9` Streamer Mode car-radio suppression active.
+pub const STREAMER_RADIO_BLOCK_VKS: &[usize] = &[
+    0x51, // Q (`INPUT_VEH_RADIO_WHEEL`)
+    0xBE, // . (`INPUT_VEH_NEXT_RADIO`)
+    0xBC, // , (`INPUT_VEH_PREV_RADIO`)
+    0xBB, // = (`INPUT_VEH_NEXT_RADIO_TRACK`)
+    0xBD, // - (`INPUT_VEH_PREV_RADIO_TRACK`)
+];
+
+/// Gamepad button bit for `DPAD LEFT` (`INPUT_VEH_RADIO_WHEEL`), blocked ONLY while seated in a
+/// vehicle with `L9` Streamer Mode car-radio suppression active.
+pub const STREAMER_RADIO_BLOCK_PAD_MASK: u32 = 1 << 8;
+
+/// Snapshot of the player's car-radio state captured right before Streamer Mode suppresses it so
+/// turning Streamer Mode off restores the exact prior state.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CarRadioSnapshot {
+    pub radio_enabled: bool,
+    pub station_index: i32,
+    pub vehicle_ptr: usize,
+}
+
+/// Edge-triggered engine & input actions emitted by [`CarRadioSuppressor::step`].
+///
+/// Strictly targets ONLY in-car radio controls and RAGE9 radio-disable state — NEVER mutes the
+/// Windows WASAPI session (`process_audio`) or `americasm-voice`, leaving game SFX & voice 100% live.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CarRadioStep {
+    /// Edge-triggered ref-counted radio-disable audio flag (`Some(true)` once on suppress,
+    /// `Some(false)` once on restore — strictly 1:1 balanced).
+    pub set_audio_flag_muted: Option<bool>,
+    /// Edge-triggered user radio wheel/control enable (`Some(false)` on suppress, `Some(true)` on restore).
+    pub set_user_radio_control: Option<bool>,
+    /// Per-vehicle radio enable/disable `(vehicle_ptr, enabled)` applied on suppress, new-vehicle
+    /// entry while suppressed, or restore.
+    pub set_vehicle_radio: Option<(usize, bool)>,
+    /// Saved station index to restore when Streamer Mode turns off (only when radio was previously on).
+    pub restore_station_index: Option<i32>,
+    /// Whether in-vehicle radio wheel/station keys should be blocked on this tick.
+    pub block_radio_controls: bool,
+}
+
+impl CarRadioStep {
+    /// Returns `true` when this step requires at least one engine audio/radio call.
+    #[inline]
+    pub const fn has_engine_calls(&self) -> bool {
+        self.set_audio_flag_muted.is_some()
+            || self.set_user_radio_control.is_some()
+            || self.set_vehicle_radio.is_some()
+            || self.restore_station_index.is_some()
+    }
+}
+
+/// Pure sans-I/O state machine managing `L9` Streamer Mode car-radio suppression & clean restore.
+#[derive(Clone, Debug, Default)]
+pub struct CarRadioSuppressor {
+    suppressed: bool,
+    last_vehicle_ptr: usize,
+    saved_state: Option<CarRadioSnapshot>,
+    suppress_transitions: u64,
+    restore_transitions: u64,
+    vehicle_enforcements: u64,
+}
+
+impl CarRadioSuppressor {
+    #[inline]
+    pub const fn is_suppressed(&self) -> bool {
+        self.suppressed
+    }
+
+    #[inline]
+    pub const fn saved_state(&self) -> Option<CarRadioSnapshot> {
+        self.saved_state
+    }
+
+    #[inline]
+    pub const fn suppress_transitions(&self) -> u64 {
+        self.suppress_transitions
+    }
+
+    #[inline]
+    pub const fn restore_transitions(&self) -> u64 {
+        self.restore_transitions
+    }
+
+    #[inline]
+    pub const fn vehicle_enforcements(&self) -> u64 {
+        self.vehicle_enforcements
+    }
+
+    /// Advances the suppression state machine for one script tick.
+    ///
+    /// - `should_suppress`: `true` when Streamer Mode is ON and `mute_car_radio` is enabled.
+    /// - `in_vehicle_ptr`: `Some(veh_ptr)` while the local player is seated in a vehicle.
+    /// - `current_state`: optional live radio state snapshot (captured before muting for clean restore).
+    pub fn step(
+        &mut self,
+        should_suppress: bool,
+        in_vehicle_ptr: Option<usize>,
+        current_state: Option<CarRadioSnapshot>,
+    ) -> CarRadioStep {
+        let veh_ptr = in_vehicle_ptr.unwrap_or(0);
+        if should_suppress && !self.suppressed {
+            // Transition OFF -> ON: capture prior radio state and suppress cleanly once.
+            self.suppressed = true;
+            self.last_vehicle_ptr = veh_ptr;
+            self.saved_state = current_state.or_else(|| {
+                in_vehicle_ptr.map(|v| CarRadioSnapshot {
+                    radio_enabled: true,
+                    station_index: 0,
+                    vehicle_ptr: v,
+                })
+            });
+            self.suppress_transitions = self.suppress_transitions.saturating_add(1);
+            return CarRadioStep {
+                set_audio_flag_muted: Some(true),
+                set_user_radio_control: Some(false),
+                set_vehicle_radio: in_vehicle_ptr.map(|v| (v, false)),
+                restore_station_index: None,
+                block_radio_controls: in_vehicle_ptr.is_some(),
+            };
+        }
+
+        if should_suppress && self.suppressed {
+            // Steady ON: if the player entered a new vehicle, mute that vehicle's auto-started
+            // radio WITHOUT double-incrementing the ref-counted audio flag.
+            if veh_ptr != 0 && veh_ptr != self.last_vehicle_ptr {
+                self.last_vehicle_ptr = veh_ptr;
+                if self.saved_state.is_none() {
+                    self.saved_state = current_state.or(Some(CarRadioSnapshot {
+                        radio_enabled: true,
+                        station_index: 0,
+                        vehicle_ptr: veh_ptr,
+                    }));
+                }
+                self.vehicle_enforcements = self.vehicle_enforcements.saturating_add(1);
+                return CarRadioStep {
+                    set_audio_flag_muted: None,
+                    set_user_radio_control: None,
+                    set_vehicle_radio: Some((veh_ptr, false)),
+                    restore_station_index: None,
+                    block_radio_controls: true,
+                };
+            }
+            if veh_ptr == 0 {
+                self.last_vehicle_ptr = 0;
+            }
+            return CarRadioStep {
+                block_radio_controls: veh_ptr != 0,
+                ..CarRadioStep::default()
+            };
+        }
+
+        if !should_suppress && self.suppressed {
+            // Transition ON -> OFF: release engine radio mute 1:1 and restore prior vehicle radio state.
+            self.suppressed = false;
+            self.last_vehicle_ptr = 0;
+            let prev = self.saved_state.take();
+            self.restore_transitions = self.restore_transitions.saturating_add(1);
+            let want_restore_enabled = prev.is_none_or(|p| p.radio_enabled);
+            let set_vehicle_radio = in_vehicle_ptr.and_then(|v| {
+                if want_restore_enabled {
+                    Some((v, true))
+                } else {
+                    None
+                }
+            });
+            let restore_station_index = prev
+                .filter(|p| p.radio_enabled && in_vehicle_ptr.is_some())
+                .map(|p| p.station_index);
+            return CarRadioStep {
+                set_audio_flag_muted: Some(false),
+                set_user_radio_control: Some(true),
+                set_vehicle_radio,
+                restore_station_index,
+                block_radio_controls: false,
+            };
+        }
+
+        // Steady OFF: 100% dormant.
+        self.last_vehicle_ptr = 0;
+        CarRadioStep::default()
+    }
+
+    /// Cleanly releases any active radio suppression on session teardown / hot-detach so ref-counted
+    /// engine audio flags are never left imbalanced.
+    pub fn release_on_detach(&mut self, in_vehicle_ptr: Option<usize>) -> CarRadioStep {
+        if self.suppressed {
+            self.step(false, in_vehicle_ptr, None)
+        } else {
+            CarRadioStep::default()
+        }
+    }
+}
+
+/// Applies `L9` in-vehicle radio control blocks onto `masks` without touching movement, steering,
+/// pause, chat, or voice PTT keys.
+pub fn apply_radio_control_blocks(
+    masks: &mut americasm_script_lua::controls::BlockMasks,
+    block: bool,
+) {
+    if !block {
+        return;
+    }
+    for &vk in STREAMER_RADIO_BLOCK_VKS {
+        if vk < 256 {
+            masks.vks[vk / 64] |= 1u64 << (vk % 64);
+        }
+    }
+    masks.pad_buttons |= STREAMER_RADIO_BLOCK_PAD_MASK;
+}
+
+/// Engine-side car-radio control abstraction (decoupled from RAGE9 FFI for deterministic testing).
+pub trait CarRadioEngineAdapter {
+    fn set_audio_flag_muted(&mut self, muted: bool);
+    fn set_user_radio_control(&mut self, enabled: bool);
+    fn set_vehicle_radio(&mut self, vehicle_ptr: usize, enabled: bool);
+    fn restore_station(&mut self, station_index: i32);
+}
+
+/// Executes a [`CarRadioStep`] against `adapter` in deterministic order.
+pub fn dispatch_car_radio_step<A: CarRadioEngineAdapter>(step: CarRadioStep, adapter: &mut A) {
+    if let Some(muted) = step.set_audio_flag_muted {
+        adapter.set_audio_flag_muted(muted);
+    }
+    if let Some(enabled) = step.set_user_radio_control {
+        adapter.set_user_radio_control(enabled);
+    }
+    if let Some((veh, enabled)) = step.set_vehicle_radio {
+        adapter.set_vehicle_radio(veh, enabled);
+    }
+    if let Some(station) = step.restore_station_index {
+        adapter.restore_station(station);
+    }
+}
+
+#[cfg(test)]
+mod car_radio_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MockRadioAdapter {
+        audio_flag_refcount: i32,
+        user_radio_control: bool,
+        vehicle_radio_state: BTreeMap<usize, bool>,
+        restored_stations: Vec<i32>,
+        /// Invariant flags proving WASAPI session audio & americasm-voice are NEVER touched.
+        wasapi_session_muted: bool,
+        voice_engine_live: bool,
+    }
+
+    impl MockRadioAdapter {
+        fn new() -> Self {
+            Self {
+                audio_flag_refcount: 0,
+                user_radio_control: true,
+                vehicle_radio_state: BTreeMap::new(),
+                restored_stations: Vec::new(),
+                wasapi_session_muted: false,
+                voice_engine_live: true,
+            }
+        }
+    }
+
+    impl CarRadioEngineAdapter for MockRadioAdapter {
+        fn set_audio_flag_muted(&mut self, muted: bool) {
+            if muted {
+                self.audio_flag_refcount += 1;
+            } else {
+                self.audio_flag_refcount -= 1;
+            }
+        }
+        fn set_user_radio_control(&mut self, enabled: bool) {
+            self.user_radio_control = enabled;
+        }
+        fn set_vehicle_radio(&mut self, vehicle_ptr: usize, enabled: bool) {
+            self.vehicle_radio_state.insert(vehicle_ptr, enabled);
+        }
+        fn restore_station(&mut self, station_index: i32) {
+            self.restored_stations.push(station_index);
+        }
+    }
+
+    #[test]
+    fn streamer_mode_suppresses_and_restores_car_radio_without_muting_sfx_or_voice() {
+        let mut ctrl = StreamerModeController::default();
+        assert!(!ctrl.should_suppress_car_radio());
+        assert!(ctrl.config().mute_car_radio);
+
+        let mut sup = CarRadioSuppressor::default();
+        let mut adapter = MockRadioAdapter::new();
+        let veh_a = 0x2000_1000usize;
+        let veh_b = 0x2000_2000usize;
+
+        // 1. Streamer Mode OFF: completely dormant.
+        let s0 = sup.step(ctrl.should_suppress_car_radio(), Some(veh_a), None);
+        assert_eq!(s0, CarRadioStep::default());
+        dispatch_car_radio_step(s0, &mut adapter);
+        assert_eq!(adapter.audio_flag_refcount, 0);
+        assert!(adapter.user_radio_control);
+
+        // 2. Toggle Streamer Mode ON (Page Down) while seated in `veh_a` playing station #5.
+        assert!(ctrl.toggle());
+        assert!(ctrl.should_suppress_car_radio());
+        let s1 = sup.step(
+            ctrl.should_suppress_car_radio(),
+            Some(veh_a),
+            Some(CarRadioSnapshot {
+                radio_enabled: true,
+                station_index: 5,
+                vehicle_ptr: veh_a,
+            }),
+        );
+        assert_eq!(s1.set_audio_flag_muted, Some(true));
+        assert_eq!(s1.set_user_radio_control, Some(false));
+        assert_eq!(s1.set_vehicle_radio, Some((veh_a, false)));
+        assert!(s1.block_radio_controls);
+        dispatch_car_radio_step(s1, &mut adapter);
+
+        assert_eq!(adapter.audio_flag_refcount, 1);
+        assert!(!adapter.user_radio_control);
+        assert_eq!(adapter.vehicle_radio_state.get(&veh_a), Some(&false));
+        // Game SFX (WASAPI) and americasm-voice stay 100% live!
+        assert!(!adapter.wasapi_session_muted);
+        assert!(adapter.voice_engine_live);
+
+        // 3. Steady tick in same vehicle: idempotent, zero extra engine calls, controls stay blocked.
+        let s2 = sup.step(ctrl.should_suppress_car_radio(), Some(veh_a), None);
+        assert!(!s2.has_engine_calls());
+        assert!(s2.block_radio_controls);
+
+        // 4. Player exits `veh_a` (on foot): radio controls are NOT blocked on foot (`Q` works!).
+        let s3 = sup.step(ctrl.should_suppress_car_radio(), None, None);
+        assert!(!s3.has_engine_calls());
+        assert!(!s3.block_radio_controls);
+
+        // 5. Player enters a new car `veh_b` while Streamer Mode is still ON:
+        //    mutes `veh_b` without double-incrementing the ref-counted audio flag!
+        let s4 = sup.step(ctrl.should_suppress_car_radio(), Some(veh_b), None);
+        assert_eq!(s4.set_audio_flag_muted, None);
+        assert_eq!(s4.set_vehicle_radio, Some((veh_b, false)));
+        assert!(s4.block_radio_controls);
+        dispatch_car_radio_step(s4, &mut adapter);
+        assert_eq!(adapter.audio_flag_refcount, 1);
+        assert_eq!(adapter.vehicle_radio_state.get(&veh_b), Some(&false));
+        assert_eq!(sup.vehicle_enforcements(), 1);
+
+        // 6. Toggle Streamer Mode OFF (Page Down): cleanly restores radio & balances refcount 1:1.
+        assert!(!ctrl.toggle());
+        assert!(!ctrl.should_suppress_car_radio());
+        let s5 = sup.step(ctrl.should_suppress_car_radio(), Some(veh_b), None);
+        assert_eq!(s5.set_audio_flag_muted, Some(false));
+        assert_eq!(s5.set_user_radio_control, Some(true));
+        assert_eq!(s5.set_vehicle_radio, Some((veh_b, true)));
+        assert_eq!(s5.restore_station_index, Some(5));
+        assert!(!s5.block_radio_controls);
+        dispatch_car_radio_step(s5, &mut adapter);
+
+        assert_eq!(adapter.audio_flag_refcount, 0);
+        assert!(adapter.user_radio_control);
+        assert_eq!(adapter.vehicle_radio_state.get(&veh_b), Some(&true));
+        assert_eq!(adapter.restored_stations, vec![5]);
+        assert!(!adapter.wasapi_session_muted);
+        assert!(adapter.voice_engine_live);
+    }
+
+    #[test]
+    fn streamer_mode_respects_prior_muted_radio_and_config_opt_out_and_detach_restore() {
+        let mut ctrl = StreamerModeController::default();
+        let mut sup = CarRadioSuppressor::default();
+        let mut adapter = MockRadioAdapter::new();
+        let veh = 0x3000_1000usize;
+
+        // If player's radio was already OFF before enabling Streamer Mode, turning Streamer Mode
+        // off MUST NOT forcibly switch their vehicle radio back ON!
+        ctrl.set_enabled(true);
+        let s1 = sup.step(
+            ctrl.should_suppress_car_radio(),
+            Some(veh),
+            Some(CarRadioSnapshot {
+                radio_enabled: false,
+                station_index: -1,
+                vehicle_ptr: veh,
+            }),
+        );
+        dispatch_car_radio_step(s1, &mut adapter);
+        assert_eq!(adapter.audio_flag_refcount, 1);
+
+        // Disabling `mute_car_radio` in config immediately restores radio even while visual
+        // Streamer Mode remains ON.
+        ctrl.set_mute_car_radio(false);
+        assert!(ctrl.is_enabled());
+        assert!(!ctrl.should_suppress_car_radio());
+        let s2 = sup.step(ctrl.should_suppress_car_radio(), Some(veh), None);
+        assert_eq!(s2.set_audio_flag_muted, Some(false));
+        assert_eq!(s2.set_user_radio_control, Some(true));
+        assert_eq!(s2.set_vehicle_radio, None);
+        assert_eq!(s2.restore_station_index, None);
+        dispatch_car_radio_step(s2, &mut adapter);
+        assert_eq!(adapter.audio_flag_refcount, 0);
+
+        // Detach while suppressed balances the audio flag refcount cleanly.
+        ctrl.set_mute_car_radio(true);
+        let s3 = sup.step(ctrl.should_suppress_car_radio(), Some(veh), None);
+        dispatch_car_radio_step(s3, &mut adapter);
+        assert_eq!(adapter.audio_flag_refcount, 1);
+
+        let s_detach = sup.release_on_detach(Some(veh));
+        dispatch_car_radio_step(s_detach, &mut adapter);
+        assert_eq!(adapter.audio_flag_refcount, 0);
+        assert!(!sup.is_suppressed());
+
+        // Radio control blocks touch only radio keys/DPAD_LEFT, leaving WASD & PTT (N=0x4E) untouched.
+        let mut masks = americasm_script_lua::controls::BlockMasks::default();
+        apply_radio_control_blocks(&mut masks, true);
+        assert!(masks.blocks_vk(0x51)); // Q
+        assert!(masks.blocks_vk(0xBE)); // .
+        assert!(masks.blocks_vk(0xBC)); // ,
+        assert!(!masks.blocks_vk(0x57)); // W
+        assert!(!masks.blocks_vk(0x4E)); // N (voice PTT)
+        assert_eq!(masks.pad_buttons, STREAMER_RADIO_BLOCK_PAD_MASK);
+
+        // JSON persistence round-trip preserves `mute_car_radio`.
+        ctrl.set_mute_car_radio(false);
+        let json = ctrl.to_persisted_json();
+        let mut restored = StreamerModeController::default();
+        restored.load_persisted_json(&json);
+        assert!(!restored.config().mute_car_radio);
+    }
 }

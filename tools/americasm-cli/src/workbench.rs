@@ -912,6 +912,22 @@ fn write_http_response(
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+    finish_response(stream);
+}
+
+/// Ends the response without a reset: closing a socket that still has unread bytes makes the OS
+/// drop what the client has not read yet. Says "done", then reads the rest until the client closes,
+/// for a bounded time and size.
+fn finish_response(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut rest = [0u8; 4096];
+    for _ in 0..16 {
+        match stream.read(&mut rest) {
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+    }
 }
 
 fn percent_decode(s: &str) -> String {

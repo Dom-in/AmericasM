@@ -1,0 +1,24 @@
+[resource]
+api_version = 2
+name = "asx-jobs"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX jobs: on-duty permissions (EMS may /revive) and a paid delivery route."
+dependencies = ["americasm-lib", "asx-core"]
+
+[capabilities]
+ace_mutate = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "Can", params = ["src: integer", "permission: string"], returns = "boolean", description = "True when the player holds a permission, duty permissions included." },
+    { name = "GetDelivery", params = ["src: integer"], returns = "table?", description = "The player's current delivery shift: next stop, drops done, earned." },
+]

@@ -13,6 +13,7 @@ pub mod convar;
 pub mod convars;
 pub mod db;
 pub mod docs;
+pub mod draw;
 pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
@@ -46,8 +47,8 @@ pub use convars::{
     validate_convar_key, validate_convar_value,
 };
 pub use db::{
-    DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
-    resource_db_table_prefix, validate_resource_sql,
+    ColumnChange, DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS,
+    MAX_DB_SQL_LEN, TableSchema, resource_db_table_prefix, run_column_change, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
@@ -57,8 +58,9 @@ pub use host::{
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    ScriptVehicle,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, WorldEnvPatch, WorldEnvView, normalize_control_name,
+    SpawnWorldPropOpts, DuiOp, WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -316,6 +318,9 @@ pub trait ScriptHostApi: Send + Sync {
     fn set_world_env(&self, _resource: &str, _patch: WorldEnvPatch) -> Result<bool, ScriptError> {
         Ok(false)
     }
+
+    /// Queues a client script's DUI change for the client mod (client-side runtime).
+    fn dui_op(&self, _resource: &str, _op: DuiOp) {}
 
     /// Returns a player's heading in radians, if known.
     fn player_heading(&self, _player_id: PlayerId) -> Option<f32> {

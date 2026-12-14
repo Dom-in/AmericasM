@@ -707,8 +707,17 @@ end, false)
 
 RegisterNetEvent("cta:shops:confirmStyling", function(orderId, appliedSlot)
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and (type(lib) ~= "table" or type(lib.throttle) ~= "function" or lib.throttle("shops:confirmStyling", pid, 4, 1)) then
         confirmStylingOrder(pid, orderId, appliedSlot)
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-shops" then
+        for pid, order in pairs(pendingStyling) do
+            finishStylingOrder(pid, order, false, "shops resource restarting", false)
+        end
+        pendingStyling = {}
     end
 end)
 
@@ -783,7 +792,10 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-shops" then
         GlobalState.shops_enabled = true
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:shops:listZones", function(_src)
+            lib.callback.register("americasm:shops:listZones", function(src)
+                if src and src > 0 and type(lib.throttle) == "function" and not lib.throttle("shops:list", src, 6, 2) then
+                    return {}
+                end
                 return getAllZones()
             end)
             lib.callback.register("americasm:shops:buy", function(src, itemId, qty)

@@ -573,6 +573,39 @@ impl VehicleSeatSnapshot {
     }
 }
 
+/// Selects a bounds-checked, unoccupied seat before calling `ped_warp_into_vehicle_seat`,
+/// preventing out-of-range seat crashes on 1/2-seat vehicles (`max_passengers` = passenger slots
+/// beyond the driver seat `0`).
+///
+/// - `requested_seat == 0` (driver): returns `Some(0)` iff driver seat `0` is free.
+/// - `requested_seat > 0` (passenger): returns `Some(requested_seat)` if within
+///   `1..=max_passengers` and unoccupied; otherwise falls back to the first unoccupied passenger
+///   seat in `1..=max_passengers`. Never places a passenger in driver seat `0`, and never returns
+///   an index outside `0..total_seats` (`total_seats = (max_passengers + 1).min(VEH_SEAT_COUNT)`).
+pub fn select_validated_passenger_seat(
+    requested_seat: i8,
+    max_passengers: usize,
+    occupied: &[bool; VEH_SEAT_COUNT],
+) -> Option<i8> {
+    if requested_seat < 0 {
+        return None;
+    }
+    let total_seats = max_passengers.saturating_add(1).min(VEH_SEAT_COUNT);
+    if requested_seat == 0 {
+        return (!occupied[0]).then_some(0);
+    }
+    if max_passengers == 0 {
+        return None;
+    }
+    let req = usize::from(requested_seat as u8);
+    if req < total_seats && !occupied[req] {
+        return Some(requested_seat);
+    }
+    (1..total_seats)
+        .find(|&s| !occupied[s])
+        .map(|s| s as i8)
+}
+
 /// How a car's seat entries list the ped with entity handle `ped_handle`.
 pub fn seat_entry_of_handle(ped_handle: u32) -> u32 {
     ((ped_handle >> HANDLE_GENERATION_SHIFT) << HANDLE_INDEX_MASK.count_ones())
@@ -836,5 +869,39 @@ mod tests {
 
         y.mark_gave_up();
         assert!(!y.is_due(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn validated_passenger_seat_enforces_max_passengers_and_free_occupancy() {
+        // 2-seater (driver + 1 passenger: max_passengers = 1 -> valid seats 0, 1).
+        let mut occ = [false; VEH_SEAT_COUNT];
+        assert_eq!(select_validated_passenger_seat(0, 1, &occ), Some(0));
+        assert_eq!(select_validated_passenger_seat(1, 1, &occ), Some(1));
+        // Out-of-bounds passenger seat 3 falls back to free seat 1.
+        assert_eq!(select_validated_passenger_seat(3, 1, &occ), Some(1));
+        // Negative seat rejected.
+        assert_eq!(select_validated_passenger_seat(-1, 1, &occ), None);
+
+        // Occupy passenger seat 1 -> no free passenger seat left (never steals driver seat 0!).
+        occ[1] = true;
+        assert_eq!(select_validated_passenger_seat(1, 1, &occ), None);
+        assert_eq!(select_validated_passenger_seat(3, 1, &occ), None);
+        assert_eq!(select_validated_passenger_seat(0, 1, &occ), Some(0));
+
+        // 1-seater (`max_passengers = 0`): driver allowed if free, passengers always rejected.
+        let empty = [false; VEH_SEAT_COUNT];
+        assert_eq!(select_validated_passenger_seat(0, 0, &empty), Some(0));
+        assert_eq!(select_validated_passenger_seat(1, 0, &empty), None);
+
+        // 4-seater (`max_passengers = 3`): requested seat 2 taken -> falls back to free seat 1.
+        let mut occ4 = [false; VEH_SEAT_COUNT];
+        occ4[0] = true;
+        occ4[2] = true;
+        assert_eq!(select_validated_passenger_seat(2, 3, &occ4), Some(1));
+        assert_eq!(select_validated_passenger_seat(0, 3, &occ4), None);
+        // Occupy all passenger seats 1..=3 -> None.
+        occ4[1] = true;
+        occ4[3] = true;
+        assert_eq!(select_validated_passenger_seat(1, 3, &occ4), None);
     }
 }

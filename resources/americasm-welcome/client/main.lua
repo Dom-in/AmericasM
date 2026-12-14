@@ -1,6 +1,20 @@
 -- Welcome card NUI bridge: the server decides when to show it; closing it marks it seen.
 
 local open = false
+local focusOwned = false
+
+local function otherNuiOwnsFocus()
+    if focusOwned then
+        return false
+    end
+    if type(IsNuiFocused) == "function" then
+        local ok, focused = pcall(IsNuiFocused)
+        if ok and focused == true then
+            return true
+        end
+    end
+    return false
+end
 
 local function resourceRunning(name)
     if name == nil then
@@ -15,14 +29,32 @@ local function resourceRunning(name)
     return true
 end
 
-local function setOpen(value, payload)
-    open = value == true
+local function setOpen(value, payload, forceRelease)
+    local wantOpen = value == true
+    if wantOpen and otherNuiOwnsFocus() then
+        return false
+    end
+    open = wantOpen
     if type(SendNUIMessage) == "function" then
         pcall(SendNUIMessage, { action = open and "open" or "close", content = payload })
     end
     if type(SetNuiFocus) == "function" then
-        pcall(SetNuiFocus, open, open)
+        if open then
+            local okF, focused = pcall(SetNuiFocus, true, true)
+            if not okF or focused == false then
+                open = false
+                focusOwned = false
+                return false
+            end
+            focusOwned = true
+        elseif focusOwned or forceRelease == true then
+            focusOwned = false
+            pcall(SetNuiFocus, false, false)
+        end
+    else
+        focusOwned = open
     end
+    return open
 end
 
 RegisterNetEvent("americasm:welcome:show", function(content)
@@ -66,6 +98,12 @@ if type(RegisterNUICallback) == "function" then
         end
     end)
 end
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-welcome" then
+        setOpen(false, nil, true)
+    end
+end)
 
 exports("IsOpen", function()
     return open

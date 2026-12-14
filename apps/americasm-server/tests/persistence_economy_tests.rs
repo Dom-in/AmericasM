@@ -973,3 +973,129 @@ fn d03_garage_failed_read_never_caches_empty_over_persisted_vehicles() {
     db.shutdown().expect("shutdown");
     cleanup_db(&path);
 }
+
+/// `ALTER TABLE ... MODIFY / CHANGE` from MySQL-style scripts on the server's Lua connection: the
+/// table is rebuilt in one transaction, keeps its rows, keys and indexes (and the rows other tables
+/// point at), and a failing change leaves it as it was.
+#[test]
+fn mysql_modify_and_change_column_rebuild_the_table_or_change_nothing() {
+    use americasm_scripting::mysql_compat::{
+        MYSQL_SHARED_RESOURCE, MySqlParams, translate_mysql, translate_mysql_column_change,
+    };
+    let path = temp_db_path("mysql_modify");
+    cleanup_db(&path);
+    let (mut db, _) = ServerDb::open(&path, None, None, None).expect("open db");
+    let handle = db.handle();
+    let run = |sql: &str| {
+        let t = translate_mysql(sql, &MySqlParams::None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        if t.verb.is_query() {
+            handle.query(MYSQL_SHARED_RESOURCE, &t.sql, &[]).map(|_| 0)
+        } else {
+            handle.execute(MYSQL_SHARED_RESOURCE, &t.sql, &[])
+        }
+    };
+    let change = |sql: &str| {
+        let c = translate_mysql_column_change(sql)
+            .expect("a column change")
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        handle.change_column(MYSQL_SHARED_RESOURCE, &c)
+    };
+    let scalar = |sql: &str| {
+        let t = translate_mysql(sql, &MySqlParams::None).expect(sql);
+        let rows = handle.query(MYSQL_SHARED_RESOURCE, &t.sql, &[]).expect(sql);
+        rows[0][0].1.clone()
+    };
+
+    for sql in [
+        "CREATE TABLE users (id int(11) NOT NULL AUTO_INCREMENT, identifier varchar(60) NOT NULL, money int(11) DEFAULT 0, note varchar(10), PRIMARY KEY (id), UNIQUE KEY identifier (identifier))",
+        "CREATE INDEX idx_money ON users (money)",
+        "CREATE TABLE vehicles (plate varchar(8) NOT NULL, owner int(11) NOT NULL, FOREIGN KEY (owner) REFERENCES users (id))",
+        "INSERT INTO users (identifier, money, note) VALUES ('a', 100, 'hi')",
+        "INSERT INTO users (identifier, money) VALUES ('b', NULL)",
+        "INSERT INTO vehicles (plate, owner) VALUES ('AB123', 1)",
+    ] {
+        run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    // 'b' has no money, so NOT NULL fails: nothing changes.
+    let err = change("ALTER TABLE users MODIFY money BIGINT NOT NULL DEFAULT 5").unwrap_err();
+    assert!(err.contains("nothing changed"), "{err}");
+    run("INSERT INTO users (identifier) VALUES ('c')").expect("old default still applies");
+    assert_eq!(
+        scalar("SELECT money FROM users WHERE identifier = 'c'"),
+        DbValue::Int(0)
+    );
+
+    run("UPDATE users SET money = 0 WHERE money IS NULL").expect("fill");
+    change("ALTER TABLE users MODIFY money BIGINT NOT NULL DEFAULT 5").expect("modify");
+    run("INSERT INTO users (identifier) VALUES ('d')").expect("insert after modify");
+    assert_eq!(
+        scalar("SELECT money FROM users WHERE identifier = 'd'"),
+        DbValue::Int(5)
+    );
+    assert_eq!(
+        scalar("SELECT id FROM users WHERE identifier = 'd'"),
+        DbValue::Int(4)
+    );
+    assert!(run("INSERT INTO users (identifier, money) VALUES ('e', NULL)").is_err());
+    assert!(
+        run("INSERT INTO users (identifier) VALUES ('a')").is_err(),
+        "UNIQUE kept"
+    );
+
+    change("ALTER TABLE users CHANGE note memo TEXT NOT NULL DEFAULT ''").unwrap_err();
+    run("UPDATE users SET note = '' WHERE note IS NULL").expect("fill notes");
+    change("ALTER TABLE users CHANGE `note` `memo` TEXT NOT NULL DEFAULT '' AFTER id")
+        .expect("change");
+    assert_eq!(
+        scalar("SELECT memo FROM users WHERE identifier = 'a'"),
+        DbValue::Text("hi".to_owned())
+    );
+    assert!(run("SELECT note FROM users").is_err());
+    change("ALTER TABLE users MODIFY id INT(11) NOT NULL AUTO_INCREMENT").expect("modify id");
+    run("INSERT INTO users (identifier) VALUES ('f')").expect("insert numbered");
+    assert_eq!(
+        scalar("SELECT id FROM users WHERE identifier = 'f'"),
+        DbValue::Int(5)
+    );
+    assert_eq!(
+        scalar("SELECT COUNT(*) FROM vehicles WHERE owner = 1"),
+        DbValue::Int(1)
+    );
+    assert!(
+        run("INSERT INTO vehicles (plate, owner) VALUES ('ZZ999', 999)").is_err(),
+        "foreign keys are enforced again after a change"
+    );
+
+    assert!(change("ALTER TABLE users MODIFY nope INT").is_err());
+    assert!(change("ALTER TABLE missing MODIFY a INT").is_err());
+
+    // The index and the vehicle's reference survive the rebuilds.
+    let conn = rusqlite::Connection::open(&path).expect("read db");
+    let index: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'res_mysql__idx_money'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("index kept");
+    assert!(index.contains("res_mysql__users"), "{index}");
+    let leftover: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%amrebuild%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(leftover, 0);
+    let broken: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .expect("fk check");
+    assert_eq!(broken, 0);
+    drop(conn);
+
+    db.shutdown().expect("shutdown");
+    cleanup_db(&path);
+}

@@ -24,6 +24,9 @@ RegisterNetEvent("cta:creator:open", function(info)
         }, function(values)
             if type(values) == "table" and values[1] and values[2] then
                 TriggerServerEvent("cta:creator:submit", tostring(values[1]), tostring(values[2]), tostring(values[3] or "human_default"))
+            else
+                creatorOpen = false
+                TriggerServerEvent("cta:creator:cancel")
             end
         end)
     end
@@ -33,6 +36,9 @@ RegisterNetEvent("cta:creator:locked", function(info)
     creatorOpen = false
     characterLocked = true
     local name = (type(info) == "table" and info.name) or "Character"
+    if type(info) == "table" and info.restored == true then
+        return
+    end
     print("[Creator] Character locked: " .. tostring(name))
     notify("Character locked: " .. tostring(name) .. ". Visit Clothing Stores or Barber Shops for style updates.", "success")
 end)
@@ -54,5 +60,16 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-character-creator" then
         print("americasm-character-creator client v2 ready")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-character-creator" then
+        if creatorOpen then
+            creatorOpen = false
+            if type(lib) == "table" and type(lib.closeInputDialog) == "function" then
+                pcall(lib.closeInputDialog)
+            end
+        end
     end
 end)

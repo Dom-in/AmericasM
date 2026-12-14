@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bank</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-banking/ui/style.css">
+</head>
+<body>
+  <main id="screen" class="screen hidden">
+    <div class="app" role="dialog" aria-labelledby="place">
+      <nav class="side" aria-label="Banking">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <div id="place" class="place"></div>
+            <div id="kind" class="kind"></div>
+          </div>
+        </div>
+        <button class="tab active" type="button" data-view="overview">Overview</button>
+        <button class="tab" type="button" data-view="transfer">Transfer</button>
+        <button class="tab" type="button" data-view="history">History</button>
+        <button id="tab-company" class="tab hidden" type="button" data-view="company">Company</button>
+        <div class="side-foot">
+          <div class="holder-label">Account holder</div>
+          <div id="holder" class="holder"></div>
+          <div id="account-no" class="account-no"></div>
+        </div>
+      </nav>
+
+      <section class="main">
+        <header class="main-head">
+          <h1 id="view-title" class="view-title">Overview</h1>
+          <button id="close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </header>
+
+        <div id="view-overview" class="view">
+          <div class="cards">
+            <div class="card primary">
+              <div class="label">Bank balance</div>
+              <div id="bank" class="big"></div>
+            </div>
+            <div class="card">
+              <div class="label">Cash on hand</div>
+              <div id="cash" class="big muted-big"></div>
+            </div>
+          </div>
+          <div class="panel">
+            <label class="field">
+              <span class="label">Amount</span>
+              <input id="amount" class="input money-input" type="number" min="1" step="1" inputmode="numeric" placeholder="0">
+            </label>
+            <div id="quick" class="quick"></div>
+            <div class="actions">
+              <button id="deposit" class="btn" type="button">Deposit cash</button>
+              <button id="withdraw" class="btn ghost-btn" type="button">Withdraw</button>
+            </div>
+            <p id="atm-note" class="note hidden">Deposits need a bank branch.</p>
+          </div>
+          <div class="panel">
+            <div class="panel-title">Recent activity</div>
+            <ul id="recent" class="tx-list"></ul>
+          </div>
+        </div>
+
+        <div id="view-transfer" class="view hidden">
+          <div class="panel narrow">
+            <label class="field">
+              <span class="label">Recipient</span>
+              <input id="t-target" class="input" type="text" maxlength="12" autocomplete="off" spellcheck="false" placeholder="Account number or player ID">
+            </label>
+            <label class="field">
+              <span class="label">Amount</span>
+              <input id="t-amount" class="input money-input" type="number" min="1" step="1" inputmode="numeric" placeholder="0">
+            </label>
+            <label class="field">
+              <span class="label">Reference <span class="opt">optional</span></span>
+              <input id="t-note" class="input" type="text" maxlength="64" autocomplete="off" placeholder="Rent, invoice, gift…">
+            </label>
+            <button id="t-send" class="btn wide" type="button">Send money</button>
+          </div>
+        </div>
+
+        <div id="view-history" class="view hidden">
+          <div class="panel">
+            <ul id="history" class="tx-list"></ul>
+            <button id="more" class="btn ghost-btn wide hidden" type="button">Show older</button>
+          </div>
+        </div>
+
+        <div id="view-company" class="view hidden">
+          <div class="cards">
+            <div class="card primary">
+              <div id="company-label" class="label"></div>
+              <div id="company-balance" class="big"></div>
+            </div>
+          </div>
+          <div class="panel">
+            <label class="field">
+              <span class="label">Amount</span>
+              <input id="c-amount" class="input money-input" type="number" min="1" step="1" inputmode="numeric" placeholder="0">
+            </label>
+            <div class="actions">
+              <button id="c-deposit" class="btn" type="button">Deposit from my account</button>
+              <button id="c-withdraw" class="btn ghost-btn" type="button">Withdraw to my account</button>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-title">Company activity</div>
+            <ul id="company-history" class="tx-list"></ul>
+          </div>
+        </div>
+      </section>
+    </div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+  <script src="https://americasm-nui.local/asx-banking/ui/app.js"></script>
+</body>
+</html>

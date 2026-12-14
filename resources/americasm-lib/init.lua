@@ -703,6 +703,155 @@ function lib.closeInputDialog()
     return true
 end
 
+-- `lib.alertDialog({ header, content, cancel?, labels? = { confirm, cancel } }, cb?)`: a modal
+-- message with Confirm (and Cancel when `cancel = true`); `cb("confirm" | "cancel")`.
+local activeAlert = nil
+
+function lib.alertDialog(data, cb)
+    data = type(data) == "table" and data or {}
+    if activeAlert then
+        lib.closeAlertDialog()
+    end
+    local id = nextUiOpId
+    nextUiOpId = nextUiOpId + 1
+    activeAlert = { id = id, cb = cb or data.onResult }
+    setLibNuiFocus(true, true, false)
+    local labels = type(data.labels) == "table" and data.labels or {}
+    sendLibNui("openAlert", {
+        id = id,
+        caller = lib.resource,
+        header = tostring(data.header or "Alert"),
+        content = tostring(data.content or ""),
+        cancel = data.cancel == true,
+        labels = {
+            confirm = labels.confirm and tostring(labels.confirm) or nil,
+            cancel = labels.cancel and tostring(labels.cancel) or nil,
+        },
+    })
+    return id
+end
+
+-- Closes the open alert dialog; its callback gets "cancel".
+function lib.closeAlertDialog()
+    if not activeAlert then
+        return false
+    end
+    local prev = activeAlert
+    activeAlert = nil
+    setLibNuiFocus(false, false, false)
+    sendLibNui("closeAlert", { id = prev.id })
+    if type(prev.cb) == "function" then
+        pcall(prev.cb, "cancel")
+    end
+    return true
+end
+
+-- Radial menus: `lib.registerRadial({ id, items = { { label, onSelect?, menu?, event?,
+-- serverEvent?, args? }, ... } })`, then `lib.showRadial(id)`. An item with `menu` opens that
+-- radial (with Back); at most 12 items are shown.
+local registeredRadials = {}
+local openRadialId = nil
+local radialHistory = {}
+
+function lib.registerRadial(data)
+    if type(data) ~= "table" or type(data.id) ~= "string" or data.id == "" then
+        return false
+    end
+    registeredRadials[data.id] = {
+        id = data.id,
+        items = type(data.items) == "table" and data.items or {},
+        onClose = data.onClose,
+    }
+    return true
+end
+
+local function radialPayload(menu, back)
+    local items = {}
+    for i, item in ipairs(menu.items) do
+        if i > 12 then
+            break
+        end
+        items[i] = { label = tostring(item.label or ("Option " .. i)), menu = item.menu ~= nil }
+    end
+    return { id = menu.id, caller = lib.resource, items = items, back = back }
+end
+
+function lib.showRadial(id, fromMenu)
+    local menu = registeredRadials[tostring(id or "")]
+    if not menu then
+        return false
+    end
+    if fromMenu then
+        radialHistory[#radialHistory + 1] = fromMenu
+    else
+        radialHistory = {}
+    end
+    openRadialId = menu.id
+    setLibNuiFocus(true, true, false)
+    sendLibNui("showRadial", radialPayload(menu, #radialHistory > 0))
+    return true
+end
+
+function lib.hideRadial()
+    if not openRadialId then
+        return false
+    end
+    local menu = registeredRadials[openRadialId]
+    openRadialId = nil
+    radialHistory = {}
+    setLibNuiFocus(false, false, false)
+    sendLibNui("hideRadial", {})
+    if menu and type(menu.onClose) == "function" then
+        pcall(menu.onClose)
+    end
+    return true
+end
+
+function lib.getOpenRadial()
+    return openRadialId
+end
+
+-- Applies a radial reply (`radialSelect` / `radialClose`) from the NUI page.
+local function handleRadialReply(kind, payload)
+    local menu = registeredRadials[tostring(payload.id or "")]
+    if not menu or openRadialId ~= menu.id then
+        return
+    end
+    if kind == "radialClose" then
+        local back = table.remove(radialHistory)
+        if back and registeredRadials[back] then
+            openRadialId = back
+            setLibNuiFocus(true, true, false)
+            sendLibNui("showRadial", radialPayload(registeredRadials[back], #radialHistory > 0))
+            return
+        end
+        openRadialId = nil
+        radialHistory = {}
+        if type(menu.onClose) == "function" then
+            pcall(menu.onClose)
+        end
+        return
+    end
+    local item = menu.items[tonumber(payload.index) or 0]
+    if not item then
+        return
+    end
+    if item.menu and registeredRadials[item.menu] then
+        lib.showRadial(item.menu, menu.id)
+        return
+    end
+    openRadialId = nil
+    radialHistory = {}
+    if type(item.onSelect) == "function" then
+        pcall(item.onSelect, item.args)
+    elseif type(item.event) == "string" and item.event ~= "" and type(TriggerEvent) == "function" then
+        TriggerEvent(item.event, item.args)
+    elseif type(item.serverEvent) == "string" and item.serverEvent ~= "" and type(TriggerServerEvent) == "function" then
+        TriggerServerEvent(item.serverEvent, item.args)
+    end
+end
+lib._handleRadialReply = handleRadialReply
+
 if isClientSide and type(AddEventHandler) == "function" then
     AddEventHandler("americasm:lib:nui:reply", function(kind, payload)
         if type(payload) ~= "table" or payload.caller ~= lib.resource then
@@ -770,6 +919,16 @@ if isClientSide and type(AddEventHandler) == "function" then
                     pcall(prev.cb, nil)
                 end
             end
+        elseif kind == "alertResult" then
+            if activeAlert and activeAlert.id == tonumber(payload.id) then
+                local prev = activeAlert
+                activeAlert = nil
+                if type(prev.cb) == "function" then
+                    pcall(prev.cb, payload.result == "confirm" and "confirm" or "cancel")
+                end
+            end
+        elseif kind == "radialSelect" or kind == "radialClose" then
+            handleRadialReply(kind, payload)
         elseif kind == "targetSelect" then
             if type(lib.target) == "table" and type(lib.target._handleNuiSelect) == "function" then
                 lib.target._handleNuiSelect(payload)
@@ -1405,34 +1564,45 @@ function lib.target._handleNuiClose()
     closeTargetUi()
 end
 
+local TARGET_IDLE_POLL_MS = 50
+local TARGET_ACTIVE_MARGIN = 4.0
+local targetPollAccumMs = TARGET_IDLE_POLL_MS
+local targetNearAny = false
+
 local function findNearestTarget(px, py, pz)
     local bestZone = nil
     local bestDist = 1e9
     local bestOpts = nil
+    local nearAny = false
     for _, zone in pairs(targetZones) do
-        local dist = lib.math.dist3d(px, py, pz, zone.x, zone.y, zone.z)
-        if dist <= zone.distance and dist < bestDist then
-            local opts = filterTargetOptions(zone, dist)
-            if #opts > 0 then
-                bestZone = zone
-                bestDist = dist
-                bestOpts = opts
+        local dx = px - zone.x
+        local dy = py - zone.y
+        local dz = pz - zone.z
+        local dSq = dx * dx + dy * dy + dz * dz
+        local nearLimit = zone.distance + TARGET_ACTIVE_MARGIN
+        if dSq <= nearLimit * nearLimit then
+            nearAny = true
+            if dSq <= zone.distance * zone.distance then
+                local dist = sqrt(dSq)
+                if dist < bestDist then
+                    local opts = filterTargetOptions(zone, dist)
+                    if #opts > 0 then
+                        bestZone = zone
+                        bestDist = dist
+                        bestOpts = opts
+                    end
+                end
             end
         end
     end
-    return bestZone, bestDist, bestOpts
+    return bestZone, bestDist, bestOpts, nearAny
 end
 
-function lib.target.step(px, py, pz)
-    if type(px) == "table" then
-        px, py, pz = extractXYZ(px)
-    elseif px == nil and type(GetPlayerCoords) == "function" then
-        px, py, pz = GetPlayerCoords()
+local function stepTargetAt(px, py, pz)
+    local zone, dist, opts, nearAny = findNearestTarget(px, py, pz)
+    if not targetEyeOpen and not zone then
+        return nil, dist, nil, nearAny
     end
-    if type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
-        return nil
-    end
-    local zone, dist, opts = findNearestTarget(px, py, pz)
     local altPressed = type(IsControlJustPressed) == "function" and IsControlJustPressed("Alt")
     local ePressed = type(IsControlJustPressed) == "function" and IsControlJustPressed("E")
 
@@ -1464,22 +1634,20 @@ function lib.target.step(px, py, pz)
         closeTargetUi()
     end
 
-    return zone, dist, opts
+    return zone, dist, opts, nearAny
 end
 
-local TARGET_IDLE_POLL_MS = 50
-local TARGET_ACTIVE_MARGIN = 4.0
-local targetPollAccumMs = TARGET_IDLE_POLL_MS
-local targetNearAny = false
-
-local function hasNearbyTarget(px, py, pz)
-    for _, zone in pairs(targetZones) do
-        local dist = lib.math.dist3d(px, py, pz, zone.x, zone.y, zone.z)
-        if dist <= (zone.distance + TARGET_ACTIVE_MARGIN) then
-            return true
-        end
+function lib.target.step(px, py, pz)
+    if type(px) == "table" then
+        px, py, pz = extractXYZ(px)
+    elseif px == nil and type(GetPlayerCoords) == "function" then
+        px, py, pz = GetPlayerCoords()
     end
-    return false
+    if type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
+        return nil
+    end
+    local zone, dist, opts = stepTargetAt(px, py, pz)
+    return zone, dist, opts
 end
 
 local function ensureTargetTick()
@@ -1495,9 +1663,7 @@ local function ensureTargetTick()
             end
             return
         end
-        local keyPressed = type(IsControlJustPressed) == "function"
-            and (IsControlJustPressed("E") or IsControlJustPressed("Alt"))
-        if not targetEyeOpen and not targetNearAny and not keyPressed then
+        if not targetEyeOpen and not targetNearAny then
             local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or TARGET_IDLE_POLL_MS
             targetPollAccumMs = targetPollAccumMs + stepMs
             if targetPollAccumMs < TARGET_IDLE_POLL_MS then
@@ -1515,8 +1681,8 @@ local function ensureTargetTick()
             targetNearAny = false
             return
         end
-        local zone = lib.target.step(px, py, pz)
-        targetNearAny = (zone ~= nil) or hasNearbyTarget(px, py, pz)
+        local zone, _, _, nearAny = stepTargetAt(px, py, pz)
+        targetNearAny = (zone ~= nil) or nearAny
     end)
 end
 
@@ -1667,5 +1833,387 @@ if type(Entity) ~= "function" then
         }
     end
 end
+
+-- ============================================================================
+-- lib.points: proximity points (`onEnter`, `onExit`, `nearby` while inside)
+-- ============================================================================
+lib.points = {}
+
+local MAX_POINTS = 4096
+local POINT_IDLE_POLL_MS = 100
+local points = {}
+local pointCount = 0
+local nextPointId = 1
+local pointsInside = {}
+local closestPoint = nil
+local pointTickInstalled = false
+local pointPollAccumMs = POINT_IDLE_POLL_MS
+
+local function pointCall(fn, p)
+    if type(fn) == "function" then
+        local ok, err = pcall(fn, p)
+        if not ok and type(print) == "function" then
+            print(("[lib.points] callback error on point %s: %s"):format(tostring(p.id), tostring(err)))
+        end
+    end
+end
+
+-- Updates every point for the player at `px, py, pz`: `currentDistance`, `isClosest`,
+-- `onEnter`/`onExit` when crossing `distance`, `nearby` each step while inside.
+function lib.points.step(px, py, pz)
+    if type(px) == "table" then
+        px, py, pz = extractXYZ(px)
+    elseif px == nil and type(GetPlayerCoords) == "function" then
+        px, py, pz = GetPlayerCoords()
+    end
+    if type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
+        return nil
+    end
+    local best, bestDist = nil, math.huge
+    for id, p in pairs(points) do
+        local dx, dy, dz = p.coords.x - px, p.coords.y - py, p.coords.z - pz
+        local d = sqrt(dx * dx + dy * dy + dz * dz)
+        p.currentDistance = d
+        p.isClosest = false
+        if d <= p.distance then
+            if d < bestDist then
+                best, bestDist = p, d
+            end
+            if not pointsInside[id] then
+                pointsInside[id] = p
+                pointCall(p.onEnter, p)
+            end
+        elseif pointsInside[id] then
+            pointsInside[id] = nil
+            pointCall(p.onExit, p)
+        end
+    end
+    closestPoint = best
+    if best then
+        best.isClosest = true
+    end
+    for id, p in pairs(pointsInside) do
+        if points[id] then
+            pointCall(p.nearby, p)
+        end
+    end
+    return best
+end
+
+local function ensurePointTick()
+    if pointTickInstalled or type(OnTick) ~= "function" or type(GetPlayerCoords) ~= "function" then
+        return
+    end
+    pointTickInstalled = true
+    OnTick(function(dtMs)
+        if pointCount == 0 then
+            return
+        end
+        -- Every tick while inside a point (for `nearby`), else every 100 ms.
+        if next(pointsInside) == nil then
+            local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or POINT_IDLE_POLL_MS
+            pointPollAccumMs = pointPollAccumMs + stepMs
+            if pointPollAccumMs < POINT_IDLE_POLL_MS then
+                return
+            end
+            pointPollAccumMs = 0
+        end
+        lib.points.step()
+    end)
+end
+
+-- `lib.points.new({ coords = vec3, distance = number, onEnter?, onExit?, nearby?, ... })`:
+-- the other fields stay on the point. Returns the point (`point:remove()`), or nil.
+function lib.points.new(data)
+    if type(data) ~= "table" or pointCount >= MAX_POINTS then
+        return nil
+    end
+    local x, y, z = extractXYZ(data.coords)
+    local distance = tonumber(data.distance)
+    if not distance or distance ~= distance or distance <= 0 or distance > 5000 then
+        return nil
+    end
+    local p = {}
+    for k, v in pairs(data) do
+        p[k] = v
+    end
+    p.id = nextPointId
+    p.coords = { x = x, y = y, z = z }
+    p.distance = distance
+    p.currentDistance = nil
+    p.isClosest = false
+    p.remove = function(self)
+        return lib.points.remove(self)
+    end
+    nextPointId = nextPointId + 1
+    points[p.id] = p
+    pointCount = pointCount + 1
+    ensurePointTick()
+    return p
+end
+
+-- Removes a point (or point id); calls its `onExit` when the player was inside.
+function lib.points.remove(point)
+    local id = type(point) == "table" and point.id or point
+    local p = points[id]
+    if not p then
+        return false
+    end
+    points[id] = nil
+    pointCount = pointCount - 1
+    if pointsInside[id] then
+        pointsInside[id] = nil
+        pointCall(p.onExit, p)
+    end
+    if closestPoint == p then
+        closestPoint = nil
+    end
+    return true
+end
+
+function lib.points.getAllPoints()
+    return points
+end
+
+-- The points the player is inside, as a list.
+function lib.points.getNearbyPoints()
+    local out = {}
+    for _, p in pairs(pointsInside) do
+        out[#out + 1] = p
+    end
+    return out
+end
+
+function lib.points.getClosestPoint()
+    return closestPoint
+end
+
+function lib.points.count()
+    return pointCount
+end
+
+function lib.points.clear()
+    for id in pairs(points) do
+        lib.points.remove(id)
+    end
+    nextPointId = 1
+end
+
+-- ============================================================================
+-- lib.timer: a countdown with pause, play, restart and an end callback
+-- ============================================================================
+local timers = {}
+local timerTickInstalled = false
+
+local function nowMs()
+    return (type(GetGameTimer) == "function" and GetGameTimer()) or floor(os.clock() * 1000)
+end
+
+-- Ends due timers at `now` (ms, default GetGameTimer()); returns how many ended.
+local function stepTimers(now)
+    now = tonumber(now) or nowMs()
+    local ended = 0
+    for t in pairs(timers) do
+        if not t.paused and now >= t.endsAt then
+            timers[t] = nil
+            t.ended = true
+            ended = ended + 1
+            if type(t.onEnd) == "function" then
+                local ok, err = pcall(t.onEnd)
+                if not ok and type(print) == "function" then
+                    print("[lib.timer] onEnd error: " .. tostring(err))
+                end
+            end
+        end
+    end
+    return ended
+end
+
+local function ensureTimerTick()
+    if timerTickInstalled or type(OnTick) ~= "function" then
+        return
+    end
+    timerTickInstalled = true
+    OnTick(function()
+        if next(timers) ~= nil then
+            stepTimers()
+        end
+    end)
+end
+
+local Timer = {}
+Timer.__index = Timer
+
+-- `lib.timer(ms, onEnd?, autoStart?)`: starts at once unless `autoStart` is false.
+function lib.timer(ms, onEnd, autoStart)
+    local length = tonumber(ms)
+    if not length or length ~= length or length < 0 then
+        return nil
+    end
+    local t = setmetatable({
+        length = length,
+        onEnd = onEnd,
+        paused = true,
+        left = length,
+        endsAt = 0,
+        ended = false,
+    }, Timer)
+    if autoStart ~= false then
+        t:play()
+    end
+    return t
+end
+
+function Timer:play(now)
+    if self.ended or not self.paused then
+        return self
+    end
+    self.paused = false
+    self.endsAt = (tonumber(now) or nowMs()) + self.left
+    timers[self] = true
+    ensureTimerTick()
+    return self
+end
+
+function Timer:pause(now)
+    if self.ended or self.paused then
+        return self
+    end
+    self.left = max(0, self.endsAt - (tonumber(now) or nowMs()))
+    self.paused = true
+    timers[self] = nil
+    return self
+end
+
+function Timer:restart(now)
+    self.ended = false
+    self.paused = true
+    self.left = self.length
+    return self:play(now)
+end
+
+-- Ends it now; `triggerOnEnd` (default true) runs `onEnd`.
+function Timer:forceEnd(triggerOnEnd)
+    if self.ended then
+        return self
+    end
+    timers[self] = nil
+    self.ended = true
+    self.paused = true
+    self.left = 0
+    if triggerOnEnd ~= false and type(self.onEnd) == "function" then
+        pcall(self.onEnd)
+    end
+    return self
+end
+
+function Timer:isPaused()
+    return self.paused
+end
+
+function Timer:hasEnded()
+    return self.ended
+end
+
+-- Time left in ms, or with `format`: "s" seconds, "m" minutes, "h" hours (2 decimals).
+function Timer:getTimeLeft(format, now)
+    local left = self.ended and 0 or (self.paused and self.left or max(0, self.endsAt - (tonumber(now) or nowMs())))
+    if format == "s" then
+        return lib.math.round(left / 1000, 2)
+    elseif format == "m" then
+        return lib.math.round(left / 60000, 2)
+    elseif format == "h" then
+        return lib.math.round(left / 3600000, 2)
+    end
+    return left
+end
+
+lib.timers = { step = stepTimers }
+
+-- ============================================================================
+-- lib.addKeybind: a rebindable key with press and release handlers (client)
+-- ============================================================================
+local keybinds = {}
+local Keybind = {}
+Keybind.__index = Keybind
+
+function Keybind:disable(state)
+    self.disabled = state ~= false
+    if self.disabled and self.isPressed then
+        self:_release()
+    end
+    return self
+end
+
+function Keybind:isDisabled()
+    return self.disabled
+end
+
+function Keybind:_press()
+    if self.disabled or self.isPressed then
+        return
+    end
+    self.isPressed = true
+    if type(self.onPressed) == "function" then
+        local ok, err = pcall(self.onPressed, self)
+        if not ok and type(print) == "function" then
+            print(("[lib.addKeybind] %s onPressed error: %s"):format(self.name, tostring(err)))
+        end
+    end
+end
+
+function Keybind:_release()
+    if not self.isPressed then
+        return
+    end
+    self.isPressed = false
+    if type(self.onReleased) == "function" then
+        local ok, err = pcall(self.onReleased, self)
+        if not ok and type(print) == "function" then
+            print(("[lib.addKeybind] %s onReleased error: %s"):format(self.name, tostring(err)))
+        end
+    end
+end
+
+-- `lib.addKeybind({ name, description, defaultKey, defaultMapper?, onPressed?, onReleased?,
+-- disabled? })`: registers `+name` / `-name` and a key mapping players can rebind; returns the
+-- keybind (`isPressed`, `disable(state)`, `isDisabled()`), or nil (server side, bad name, or a
+-- name already used by this resource).
+function lib.addKeybind(data)
+    if not isClientSide or type(data) ~= "table" or type(RegisterCommand) ~= "function" then
+        return nil
+    end
+    local name = data.name
+    if type(name) ~= "string" or not name:match("^[%w_%.:]+$") or #name > 64 or keybinds[name] then
+        return nil
+    end
+    local kb = setmetatable({
+        name = name,
+        description = tostring(data.description or name),
+        defaultKey = tostring(data.defaultKey or ""),
+        defaultMapper = tostring(data.defaultMapper or "keyboard"),
+        onPressed = data.onPressed,
+        onReleased = data.onReleased,
+        disabled = data.disabled == true,
+        isPressed = false,
+    }, Keybind)
+    keybinds[name] = kb
+    RegisterCommand("+" .. name, function()
+        kb:_press()
+    end)
+    RegisterCommand("-" .. name, function()
+        kb:_release()
+    end)
+    if type(RegisterKeyMapping) == "function" then
+        RegisterKeyMapping("+" .. name, kb.description, kb.defaultMapper, kb.defaultKey)
+    end
+    return kb
+end
+
+function lib.getKeybind(name)
+    return keybinds[name]
+end
+
+
 
 return lib

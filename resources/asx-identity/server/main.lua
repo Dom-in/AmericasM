@@ -1,0 +1,93 @@
+-- New-character registration and first spawn. The interface sends what the player typed; asx-core
+-- validates it. Spawn points come from americasm-spawnmanager by id, never as client coordinates.
+
+local pending = {} -- [src] = { citizenid, first } created this session and not spawned yet
+
+local function core(name, ...)
+    return ASX.core(name, ...)
+end
+
+local function selecting(src)
+    local ok, res = pcall(function()
+        return exports["asx-multichar"]:IsSelecting(src)
+    end)
+    return ok and res == true
+end
+
+local function spawnPoints()
+    local ok, list = pcall(function()
+        return exports["americasm-spawnmanager"]:getSpawnPoints()
+    end)
+    if not ok or type(list) ~= "table" then
+        return {}
+    end
+    return list
+end
+
+lib.callback.register("asx:identity:create", function(src, data)
+    if not lib.throttle("asx:identity", src, 6, 1) then
+        return { ok = false, error = "slow down" }
+    end
+    if not selecting(src) or core("IsPlayerLoaded", src) then
+        return { ok = false, error = "open character selection first" }
+    end
+    if pending[src] then
+        return { ok = false, error = "finish placing your new character first" }
+    end
+    local ok, res = core("CreateCharacter", src, data)
+    if not ok then
+        return { ok = false, error = res }
+    end
+    local okCount, count = pcall(function()
+        return exports["asx-multichar"]:CharacterCount(src)
+    end)
+    pending[src] = { citizenid = res, first = okCount and count == 0 }
+    local spawns = {}
+    for i, sp in ipairs(spawnPoints()) do
+        spawns[i] = { id = sp.id, label = sp.label, region = sp.region }
+    end
+    return { ok = true, citizenid = res, spawns = spawns }
+end)
+
+lib.callback.register("asx:identity:spawn", function(src, spawnId)
+    if not lib.throttle("asx:identity", src, 6, 1) then
+        return { ok = false, error = "slow down" }
+    end
+    local new = pending[src]
+    if new == nil then
+        return { ok = false, error = "no new character to place" }
+    end
+    local point
+    for _, sp in ipairs(spawnPoints()) do
+        if sp.id == spawnId then
+            point = { x = sp.x, y = sp.y, z = sp.z, heading = math.deg(tonumber(sp.heading) or 0) }
+        end
+    end
+    local ok, err = core("LoadCharacter", src, new.citizenid, point)
+    if not ok then
+        return { ok = false, error = err }
+    end
+    pending[src] = nil
+    pcall(function()
+        exports["asx-multichar"]:EndSelection(src)
+    end)
+    -- The platform look editor runs once per identity, for its first character.
+    if new.first then
+        pcall(function()
+            local creator = exports["americasm-character-creator"]
+            if creator:IsEnabled() and not creator:IsCharacterLocked(src) then
+                creator:BeginCreator(src)
+            end
+        end)
+    end
+    return { ok = true }
+end)
+
+lib.callback.register("asx:identity:cancel", function(src)
+    pending[src] = nil
+    return { ok = true }
+end)
+
+AddEventHandler("playerDropped", function(playerId)
+    pending[tonumber(playerId) or tonumber(source) or 0] = nil
+end)

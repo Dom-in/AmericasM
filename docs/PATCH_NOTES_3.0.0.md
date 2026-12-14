@@ -20,6 +20,17 @@
 - **Character Creator** has its own private world, and world markers no longer draw over it or over the pause menu.
 - **Shops.** Buying works again. It used to fail with "payment inventory permission refused".
 - **Stability.** Crash reports are saved locally. A crash loop on start is detected and the mod stays off for the next start. The F8 console works in every menu.
+- **Redesigned in-game screens.** The HUD, chat, server browser, connecting card, scoreboard, Character Creator, shops, loading screen, welcome card, and radial wheels now share a dark obsidian look in the AmericasM palette with the bundled Inter font, scaling cleanly from 1080p to 4K and ultrawide screens with `-` and `+` steppers on creator and shop number fields.
+- **ASX roleplay characters and inventory.** Roleplay servers running the new ASX framework offer multiple character slots with `/logout`, a slot-and-weight inventory (`I`) with a 5-slot hotbar (`1`–`5`) for usable food and drinks, and unlocked car trunks (`K`) that close automatically if the car is locked or you walk away.
+- **ASX shops, banking, vehicles, housing, and jobs.** Buy and lock owned cars (`L`), store or reclaim impounded vehicles at garages, buy apartments with private storage and shared keys, bank at ATMs, send or pay bills (`F7`), manage company staff and funds in the boss menu (`F6`), clock on duty (`/duty`), and run paid delivery routes (`/deliveries`).
+- **Custom map markers.** Servers can now show custom icons, area rings, and nearby 3D ground markers on your pause map and minimap, including job-only markers on ASX servers.
+- **Weapon wheel.** The weapon wheel closes automatically when you go down and ignores delayed clicks after closing.
+- **Car radio and Streamer Mode.** Turning on Streamer Mode now mutes the in-car radio and closes the radio wheel automatically, restoring your previous station when turned off.
+- **Emote cancellation.** Active emotes from the emote wheel or `/e` now stop automatically when you move, enter a vehicle, draw a weapon, take damage, ragdoll, or go down, and the emote wheel no longer steals focus from other open menus.
+- **Downed respawn countdown.** The on-screen respawn timer stays synced with the server so the countdown remains accurate until you can respawn.
+- **Garage reliability.** Rapid clicks can no longer spawn duplicate copies of the same vehicle, denied garage actions explain why in chat, and your garage list syncs cleanly on join.
+- **Character Creator recovery.** Canceling the Character Creator cleanly returns you to the main world, duplicate sessions are blocked, and locked characters restore reliably when you rejoin.
+- **Cleaner chat and menu focus.** Opening or closing chat and the rules prompt no longer steals focus from other open menus or leaves the cursor stuck if a script restarts.
 
 ## Server owners
 
@@ -30,6 +41,23 @@
 - **Web panel** pages for players, resources and branding were polished.
 - **Admin console** has `bot add|clear` for load tests. Resource commands also work from the web console and RCON.
 - **MySQL.** Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run on the built-in database through `americasm-mysql`. Limits are listed in FIVEM_READINESS.md.
+- **Three-step first-run setup.** Starting `americasm-server` without a `server.toml` automatically writes a commented default configuration and private `admin_token.txt`, prints the join address and listening port, and stays running.
+- **Starter templates and `doctor` check.** Scaffold a server folder with `americasm-cli init --template freeroam` or `americasm-cli init --template roleplay`, and run `americasm-cli doctor` to verify port availability, bundled resources, database reachability, and Windows Firewall readiness.
+- **Plain-English startup errors.** Configuration mistakes such as a busy port, bad TOML syntax, unknown keys, missing resources, or an unreachable database now print a clear explanation and the exact fix on exit.
+- **Turnkey ASX roleplay starter.** Enable the bundled ASX starter (`templates/asx-rp-starter/server.toml` or `americasm-cli init --template roleplay`) for automatic first-run database setup, admin chat commands (`/setjob`, `/givemoney`, `/removemoney`), and atomic money and inventory updates. See [ASX_QUICKSTART.md](ASX_QUICKSTART.md).
+- **Custom map markers.** Enable `americasm-map-markers` to place pause-map icons, area rings, nearby 3D ground markers, and ASX job-filtered markers from `shared/config.lua`, or add, list, and remove persistent markers in-game with `/marker`.
+- **Rolling script watchdog and budget tuning.** A slow Lua script is now quarantined only after 3 watchdog trips within 60 seconds instead of on a single spike, and you can tune the per-call hard CPU limit with `[scripting] watchdog_hard_us` in `server.toml` (`2000`–`20000` microseconds, default `2000`).
+- **Clean resource restarts and smooth paydays.** Stopping or restarting bundled resources now cleans up blips, menus, zones, queue entries, and spawned vehicles without leaks, and economy paydays pay players one batch per tick so large servers never miss a payout.
+
+## Script authors
+
+- **ASX roleplay API.** Build roleplay add-ons on `asx-core` with character lifecycle hooks, server callbacks, typed commands, usable items, and atomic money-and-item transactions, and test them headlessly with `americasm-cli test`. See [ASX_API.md](ASX_API.md) and [ASX_ARCHITECTURE.md](ASX_ARCHITECTURE.md).
+- **Framework compatibility layer.** Enable `asx-compat-esx` to run existing `xPlayer`-style scripts (money, accounts, jobs, metadata, items, callbacks, and commands) on top of `asx-core` and `asx-inventory`.
+- **Idle performance budget gate.** Profile a resource or an entire `resources/` folder with `americasm-cli test <path> --profile --budget-ms <ms>` (with optional `--json` output and per-resource `[profile] idle_budget_ms` overrides in `resource.toml`) to fail builds when idle tick cost exceeds your budget.
+- **Lower idle overhead in `americasm-lib`.** `lib.target` now skips per-frame key checks when the player is far from any registered zone, keeping idle client script cost under 0.02 ms.
+- **Runtime map marker exports.** Create, update, list, and remove custom map markers from server scripts with `exports["americasm-map-markers"]:addMarker`, `updateMarker`, `removeMarker`, and `getMarkers`, with automatic chunking for large marker lists.
+- **Inline SVG namespaces in NUI validation.** `americasm-cli validate` now allows standard W3C XML namespace declarations (`xmlns="http://www.w3.org/2000/svg"`) inside local SVG assets without triggering external-URL rejections.
+- **Watchdog strike window.** One-off Lua CPU spikes no longer quarantine a resource immediately; only 3 hard-budget trips within a rolling 60-second window quarantine the script and release its active state.
 
 ## Installer and updates
 

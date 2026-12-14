@@ -424,7 +424,12 @@ impl StabilityHooks {
         let pause_menu_live_hook = stab.pause_menu_freeze_check_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
             unsafe {
-                CallSiteHook::install_before_skippable(site, on_before_pause_menu_freeze_check, 0)
+                CallSiteHook::install_before_skippable_safe(
+                    site,
+                    "asi::on_before_pause_menu_freeze_check",
+                    on_before_pause_menu_freeze_check,
+                    0,
+                )
             }
             .ok()
             .inspect(|_| installed += 1)
@@ -432,31 +437,54 @@ impl StabilityHooks {
 
         let sys_pause_bit1_hook = stab.fwtimer_sys_pause_bit1_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
-            unsafe { CallSiteHook::install_before_skippable(site, on_before_skip_mp_pause, 0) }
-                .ok()
-                .inspect(|_| installed += 1)
+            unsafe {
+                CallSiteHook::install_before_skippable_safe(
+                    site,
+                    "asi::on_before_skip_mp_pause_sys",
+                    on_before_skip_mp_pause,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| installed += 1)
         });
 
         let focus_loss_pause_hook = stab.focus_loss_pause_call_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
-            unsafe { CallSiteHook::install_before_skippable(site, on_before_skip_mp_pause, 0) }
-                .ok()
-                .inspect(|_| installed += 1)
+            unsafe {
+                CallSiteHook::install_before_skippable_safe(
+                    site,
+                    "asi::on_before_skip_mp_pause_focus",
+                    on_before_skip_mp_pause,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| installed += 1)
         });
 
         let script_user_pause_hook = stab.script_user_pause_start_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
-            unsafe { CallSiteHook::install_before_skippable(site, on_before_skip_mp_pause, 0) }
-                .ok()
-                .inspect(|_| installed += 1)
+            unsafe {
+                CallSiteHook::install_before_skippable_safe(
+                    site,
+                    "asi::on_before_skip_mp_pause_script",
+                    on_before_skip_mp_pause,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| installed += 1)
         });
 
         let controller_disconnected_hook =
             stab.controller_disconnected_check_site.and_then(|rva| {
                 let site = title_base.wrapping_add(rva);
                 unsafe {
-                    CallSiteHook::install_before_skippable(
+                    CallSiteHook::install_before_skippable_guarded(
                         site,
+                        "asi::on_before_controller_disconnected_check",
+                        americasm_hook::HookCriticality::NonCritical,
                         on_before_controller_disconnected_check,
                         0,
                     )
@@ -594,29 +622,21 @@ extern "C" fn on_before_fwtimer_update_lock(_regs: *mut HookRegs, _user: usize) 
 /// returning `rax = 1` + `skip_call = 1` keeps Pause Menu / Map UI 100% interactive and keeps
 /// gameplay controls blocked (`0x008788b9..e5`), while preventing `menu_pause` from freezing
 /// `fwTimer`, world physics, remote players, vehicles, world audio, or the server clock.
-extern "C" fn on_before_pause_menu_freeze_check(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_before_pause_menu_freeze_check", (), || {
-        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
-            return;
-        }
-        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
-        let r = unsafe { &mut *regs };
-        r.rax = 1;
-        r.skip_call = 1;
-    });
+fn on_before_pause_menu_freeze_check(regs: &mut HookRegs, _user: usize) {
+    if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    regs.rax = 1;
+    regs.skip_call = 1;
 }
 
 /// Skippable call-site callback suppressing Alt-Tab `sys_pause |= 1`, focus-loss pause, and
 /// stock script `SET_GAME_PAUSED` in MP mode so `fwTimer` & UDP heartbeats never freeze.
-extern "C" fn on_before_skip_mp_pause(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_before_skip_mp_pause", (), || {
-        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
-            return;
-        }
-        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
-        let r = unsafe { &mut *regs };
-        r.skip_call = 1;
-    });
+fn on_before_skip_mp_pause(regs: &mut HookRegs, _user: usize) {
+    if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    regs.skip_call = 1;
 }
 
 /// Skippable call-site callback for `controller_disconnected_check_site` inside
@@ -626,16 +646,12 @@ extern "C" fn on_before_skip_mp_pause(regs: *mut HookRegs, _user: usize) {
 /// active — auto-dismissing any existing Xbox Scarlett "Controller Disconnected" popup and
 /// preventing keyboard/mouse players in MP mode from ever being interrupted, while leaving
 /// Pause Menu and real KBM/gamepad input 100% intact.
-extern "C" fn on_before_controller_disconnected_check(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_before_controller_disconnected_check", (), || {
-        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
-            return;
-        }
-        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
-        let r = unsafe { &mut *regs };
-        r.rax = 0;
-        r.skip_call = 1;
-    });
+fn on_before_controller_disconnected_check(regs: &mut HookRegs, _user: usize) {
+    if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    regs.rax = 0;
+    regs.skip_call = 1;
 }
 
 #[cfg(test)]
@@ -664,13 +680,13 @@ mod controller_popup_tests {
 
         // SP dormant (`STABILITY_MP_ACTIVE == false`): must leave regs untouched.
         STABILITY_MP_ACTIVE.store(false, Ordering::SeqCst);
-        on_before_controller_disconnected_check(&raw mut regs, 0);
+        on_before_controller_disconnected_check(&mut regs, 0);
         assert_eq!(regs.rax, 1);
         assert_eq!(regs.skip_call, 0);
 
         // MP active (`STABILITY_MP_ACTIVE == true`): must return rax = 0 & skip_call = 1.
         STABILITY_MP_ACTIVE.store(true, Ordering::SeqCst);
-        on_before_controller_disconnected_check(&raw mut regs, 0);
+        on_before_controller_disconnected_check(&mut regs, 0);
         assert_eq!(regs.rax, 0);
         assert_eq!(regs.skip_call, 1);
 

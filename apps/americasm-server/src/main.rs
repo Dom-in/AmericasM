@@ -3,17 +3,20 @@
 mod supervisor;
 
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use americasm_proto::{BotMode, ServerProfile};
+use americasm_resources::ResourceCatalog;
 use americasm_server::{
     DEFAULT_ADMIN_TOKEN_FILE, LogRingLayer, OneSyncPopulationMode, Server, ServerCommand,
-    ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset, derive_asset_http_bind,
-    ensure_admin_token_file, format_port_forwarding_hint,
+    ServerConfig, ServerVisibility, SetupWizardConfig, StorageDsn, WorldPreset,
+    derive_asset_http_bind, ensure_admin_token_file, format_port_forwarding_hint,
     format_startup_summary_card_with_asset_port, global_log_buffer, parse_bind_port,
     render_server_toml, resolve_default_db_path,
 };
@@ -128,27 +131,53 @@ struct Cli {
     dev_loopback_admin: bool,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     init_logging();
     install_ctrlc_handler();
 
+    match run_server() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "{msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_server() -> std::result::Result<(), String> {
     let cli = Cli::parse();
     if cli.supervise && cli.worker_crash_count.is_none() {
-        return supervisor::run(&cli.config);
+        return supervisor::run(&cli.config).map_err(|e| format!("Supervisor error: {e}"));
     }
 
     if cli.init {
-        run_init_setup(&cli)?;
-        return Ok(());
+        return run_init_setup(&cli).map_err(|e| format!("Setup error: {e}"));
     }
 
+    let mut is_cfg_file = false;
+    let config_label: String;
     let mut cfg = if cli.config.exists() {
-        ServerConfig::load(&cli.config)
-            .with_context(|| format!("failed to load {}", cli.config.display()))?
+        is_cfg_file = cli
+            .config
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+        config_label = cli.config.display().to_string();
+        ServerConfig::load_checked(&cli.config).map_err(|e| e.to_string())?
     } else if cli.config == Path::new("server.toml") && Path::new("server.cfg").exists() {
-        ServerConfig::load(Path::new("server.cfg")).context("failed to load server.cfg")?
+        is_cfg_file = true;
+        config_label = "server.cfg".to_owned();
+        ServerConfig::load_checked(Path::new("server.cfg")).map_err(|e| e.to_string())?
     } else if cli.config == Path::new("server.toml") {
-        match americasm_server::config::write_default_server_toml(&cli.config) {
+        config_label = cli.config.display().to_string();
+        let res_dir_hint = cli
+            .resources_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("resources"));
+        match americasm_server::config::write_first_run_server_toml(
+            &cli.config,
+            Some(res_dir_hint),
+        ) {
             Ok(true) => {
                 let abs = std::env::current_dir()
                     .map(|d| d.join(&cli.config))
@@ -168,13 +197,15 @@ fn main() -> Result<()> {
             }
         }
         if cli.config.exists() {
-            ServerConfig::load(&cli.config)
-                .with_context(|| format!("failed to load {}", cli.config.display()))?
+            ServerConfig::load_checked(&cli.config).map_err(|e| e.to_string())?
         } else {
             ServerConfig::default()
         }
     } else {
-        ServerConfig::default()
+        return Err(format!(
+            "Startup error: config file '{}' was not found.\n  Fix: Check the --config path, or run without --config to generate a default server.toml.",
+            cli.config.display()
+        ));
     };
 
     if let Some(bind) = cli.bind {
@@ -210,10 +241,12 @@ fn main() -> Result<()> {
         cfg.initial_bot_mode = Some(bot);
     }
     if let Some(ref path) = cli.rcon_password_file {
-        cfg.rcon_password =
-            Some(read_secret_file(path).with_context(|| {
-                format!("failed to read --rcon-password-file {}", path.display())
-            })?);
+        cfg.rcon_password = Some(read_secret_file(path).map_err(|err| {
+            format!(
+                "Startup error: could not read --rcon-password-file '{}': {err}.\n  Fix: Check that the file exists, is readable UTF-8, and is not empty.",
+                path.display()
+            )
+        })?);
     } else if let Some(pw) = cli.rcon_password {
         tracing::warn!(
             "passing --rcon-password on the CLI exposes secrets in process listings; prefer --rcon-password-file, server.cfg, or LARP_RCON_PASSWORD"
@@ -241,8 +274,11 @@ fn main() -> Result<()> {
         }
     }
     if let Some(ref path) = cli.admin_api_token_file {
-        cfg.admin_api_token = Some(read_secret_file(path).with_context(|| {
-            format!("failed to read --admin-api-token-file {}", path.display())
+        cfg.admin_api_token = Some(read_secret_file(path).map_err(|err| {
+            format!(
+                "Startup error: could not read --admin-api-token-file '{}': {err}.\n  Fix: Check that the file exists, is readable UTF-8, and is not empty.",
+                path.display()
+            )
         })?);
     } else if let Some(tok) = cli.admin_api_token {
         tracing::warn!(
@@ -341,24 +377,38 @@ fn main() -> Result<()> {
         && cfg.database_url.is_none()
     {
         // sanitize() drops an unparsable URL; never fall back to SQLite silently.
-        let reason = americasm_server::storage_pg::StorageDsn::parse(raw)
+        let reason = StorageDsn::parse(raw)
             .err()
             .map_or_else(|| "invalid".to_owned(), |e| e.to_string());
-        anyhow::bail!("database_url is not valid ({reason}); fix it or remove it to use SQLite");
+        return Err(format!(
+            "Startup error: database_url is not valid ({reason}).\n  Fix: Check 'database_url' under [server] in {config_label} (or the AMERICASM_DATABASE_URL environment variable), or remove it to use the local SQLite database."
+        ));
     }
 
-    let mut server = Server::bind(cfg).context("americasm-server failed to start")?;
+    validate_startup_resources(&cfg, &config_label, is_cfg_file)?;
+
+    let bind_snapshot = StartupBindSnapshot::from_config(&cfg);
+    let mut server = Server::bind(cfg)
+        .map_err(|err| format_bind_startup_error(&err, &bind_snapshot, &config_label))?;
     server.attach_log_buffer(global_log_buffer());
     let supervised = cli.worker_crash_count.is_some();
     if let Some(count) = cli.worker_crash_count {
-        server.supervise(&cli.config, count, cli.worker_last_crash)?;
+        server
+            .supervise(&cli.config, count, cli.worker_last_crash)
+            .map_err(|err| format!("Startup error: supervisor setup failed ({err})."))?;
     }
 
     let panel_url = server.web_panel_addr().map(|addr| format!("http://{addr}"));
     let asset_port = server.asset_http_addr().map(|a| a.port());
+    let local_addr = server.local_addr();
+    let join_hint = if local_addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", local_addr.port())
+    } else {
+        local_addr.to_string()
+    };
     let summary_card = format_startup_summary_card_with_asset_port(
         &server.config().name,
-        &server.local_addr().to_string(),
+        &local_addr.to_string(),
         asset_port,
         panel_url.as_deref(),
         token_file_used.as_deref(),
@@ -369,6 +419,13 @@ fn main() -> Result<()> {
         server.config().onesync_population_mode,
     );
     let _ = writeln!(io::stdout(), "\n{summary_card}\n");
+    let _ = writeln!(
+        io::stdout(),
+        "Server listening on UDP {} (port {}) -- join locally at {}\n",
+        local_addr,
+        local_addr.port(),
+        join_hint,
+    );
 
     tracing::info!(
         name = %server.config().name,
@@ -405,7 +462,7 @@ fn main() -> Result<()> {
                 SHUTDOWN.store(true, Ordering::Relaxed);
             }
         })
-        .context("failed to spawn stdin console thread")?;
+        .map_err(|err| format!("Startup error: could not start console input reader ({err})."))?;
 
     // Hybrid coarse-sleep + fine yield/spin pacer: sleep in 1 ms steps, spin only for the last
     // stretch before a tick so 25–30 Hz broadcast ticks keep sub-millisecond cadence.
@@ -474,6 +531,218 @@ fn main() -> Result<()> {
         std::process::exit(americasm_server::server::maintenance::RESTART_EXIT);
     }
     Ok(())
+}
+
+struct StartupBindSnapshot {
+    bind: String,
+    asset_http_bind: Option<String>,
+    admin_api_bind: String,
+    has_admin_token: bool,
+    web_panel_bind: Option<String>,
+    rcon_bind: String,
+    has_rcon_password: bool,
+    database_url: Option<String>,
+    db_path: Option<PathBuf>,
+}
+
+impl StartupBindSnapshot {
+    fn from_config(cfg: &ServerConfig) -> Self {
+        Self {
+            bind: cfg.bind.clone(),
+            asset_http_bind: cfg.asset_http_bind.clone(),
+            admin_api_bind: cfg.admin_api_bind.clone(),
+            has_admin_token: cfg
+                .admin_api_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            web_panel_bind: cfg.web_panel_bind.clone(),
+            rcon_bind: cfg.rcon_bind.clone(),
+            has_rcon_password: cfg
+                .rcon_password
+                .as_deref()
+                .is_some_and(|p| !p.is_empty()),
+            database_url: cfg.database_url.clone(),
+            db_path: cfg.db_path.clone(),
+        }
+    }
+}
+
+fn validate_startup_resources(
+    cfg: &ServerConfig,
+    config_label: &str,
+    is_cfg_file: bool,
+) -> std::result::Result<(), String> {
+    if cfg.enabled_resources_explicit && cfg.enabled_resources.is_empty() {
+        return Ok(());
+    }
+    if !cfg.resources_dir.is_dir() {
+        return Err(format!(
+            "Startup error: resources folder '{}' was not found.\n  Fix: Copy the bundled 'resources/' folder next to americasm-server.exe, or set 'resources_dir' under [resources] in {config_label}.",
+            cfg.resources_dir.display()
+        ));
+    }
+    if !cfg.enabled_resources_explicit && !is_cfg_file {
+        return Ok(());
+    }
+    let mut catalog = ResourceCatalog::new(&cfg.resources_dir);
+    catalog.set_import_fxmanifest(false);
+    let (_count, discover_errs) = catalog.refresh();
+    for res_name in &cfg.ensured_resources {
+        if cfg.disabled_resources.contains(res_name) {
+            continue;
+        }
+        if catalog.discovered().contains_key(res_name) {
+            continue;
+        }
+        if let Some((dir, err)) = discover_errs.iter().find(|(d, _)| {
+            Path::new(d)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == res_name)
+        }) {
+            return Err(format!(
+                "Startup error: resource '{res_name}' in '{}' failed to load ({err}).\n  Fix: Fix the manifest in '{}/{}' or remove \"{res_name}\" from 'enabled_resources' in {config_label}.",
+                cfg.resources_dir.display(),
+                cfg.resources_dir.display(),
+                dir
+            ));
+        }
+        return Err(format!(
+            "Startup error: resource '{res_name}' listed in {config_label} was not found in '{}'.\n  Fix: Copy the '{res_name}' folder into '{}', or remove \"{res_name}\" from 'enabled_resources' in {config_label}.",
+            cfg.resources_dir.display(),
+            cfg.resources_dir.display(),
+        ));
+    }
+    Ok(())
+}
+
+fn detect_busy_socket(snap: &StartupBindSnapshot) -> (&'static str, String, u16, &'static str, &'static str) {
+    if UdpSocket::bind(&snap.bind)
+        .err()
+        .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+    {
+        let port = parse_bind_port(&snap.bind, americasm_proto::DEFAULT_PORT);
+        return ("UDP", snap.bind.clone(), port, "bind", "[server]");
+    }
+    if let Some(asset_bind) = snap
+        .asset_http_bind
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+        && TcpListener::bind(asset_bind)
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+    {
+        let port = parse_bind_port(asset_bind, 30122);
+        return (
+            "TCP",
+            asset_bind.to_owned(),
+            port,
+            "asset_http_bind",
+            "[server]",
+        );
+    }
+    if snap.has_admin_token
+        && TcpListener::bind(&snap.admin_api_bind)
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+    {
+        let port = parse_bind_port(&snap.admin_api_bind, 30123);
+        return (
+            "TCP",
+            snap.admin_api_bind.clone(),
+            port,
+            "admin_api_bind",
+            "[admin]",
+        );
+    }
+    if snap.has_admin_token
+        && let Some(panel_bind) = snap
+            .web_panel_bind
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+        && TcpListener::bind(panel_bind)
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+    {
+        let port = parse_bind_port(panel_bind, 40120);
+        return (
+            "TCP",
+            panel_bind.to_owned(),
+            port,
+            "web_panel_bind",
+            "[admin]",
+        );
+    }
+    if snap.has_rcon_password
+        && TcpListener::bind(&snap.rcon_bind)
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+    {
+        let port = parse_bind_port(&snap.rcon_bind, 30121);
+        return (
+            "TCP",
+            snap.rcon_bind.clone(),
+            port,
+            "rcon_bind",
+            "[admin]",
+        );
+    }
+    let port = parse_bind_port(&snap.bind, americasm_proto::DEFAULT_PORT);
+    ("UDP", snap.bind.clone(), port, "bind", "[server]")
+}
+
+fn format_bind_startup_error(
+    err: &io::Error,
+    snap: &StartupBindSnapshot,
+    config_label: &str,
+) -> String {
+    if err.kind() == io::ErrorKind::AddrInUse {
+        let (proto, addr, port, setting, section) = detect_busy_socket(snap);
+        let alt_port = if port < 65000 { port + 10 } else { port - 10 };
+        let host = addr.rsplit_once(':').map_or("0.0.0.0", |(h, _)| h);
+        return format!(
+            "Startup error: {proto} port {port} ({addr}) is already in use by another program.\n  Fix: Stop the other program using {proto} port {port}, or change '{setting}' under {section} in {config_label} (for example: {setting} = \"{host}:{alt_port}\")."
+        );
+    }
+    if matches!(
+        err.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::PermissionDenied
+    ) {
+        let port = parse_bind_port(&snap.bind, americasm_proto::DEFAULT_PORT);
+        return format!(
+            "Startup error: cannot bind UDP address '{}' (port {port}): {err}.\n  Fix: Check 'bind' under [server] in {config_label} (use \"0.0.0.0:{port}\" to listen on all interfaces).",
+            snap.bind
+        );
+    }
+    let msg = err.to_string();
+    let msg_lc = msg.to_ascii_lowercase();
+    if let Some(raw_url) = snap.database_url.as_deref()
+        && (msg_lc.contains("postgres")
+            || msg_lc.contains("database")
+            || msg_lc.contains("connect")
+            || msg_lc.contains("refused")
+            || msg_lc.contains("timed out"))
+    {
+        let target = StorageDsn::parse(raw_url)
+            .map(|dsn| dsn.redacted_url())
+            .unwrap_or_else(|_| "<configured database_url>".to_owned());
+        return format!(
+            "Startup error: cannot reach the configured database ({target}).\n  Detail: {msg}\n  Fix: Make sure PostgreSQL is running and reachable, check 'database_url' under [server] in {config_label} (or the AMERICASM_DATABASE_URL environment variable), or remove 'database_url' to use the local SQLite database."
+        );
+    }
+    if msg_lc.contains("sqlite") || msg_lc.contains("unable to open database") {
+        let db_display = snap
+            .db_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "americasm.db".to_owned());
+        return format!(
+            "Startup error: could not open the local database '{db_display}' ({msg}).\n  Fix: Check folder write permissions and the 'db_path' setting in {config_label}."
+        );
+    }
+    format!(
+        "Startup error: {msg}.\n  Fix: Check {config_label} or run 'americasm-cli doctor .' to inspect your server folder."
+    )
 }
 
 /// How long before a tick the main loop stops sleeping and spins. With the high-resolution

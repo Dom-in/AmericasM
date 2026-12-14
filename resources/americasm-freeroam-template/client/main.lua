@@ -38,7 +38,7 @@ AddEventHandler("onResourceStart", function(resName)
                         description = "Play synced wave animation",
                         onSelect = function()
                             if type(PlayEmote) == "function" then
-                                pcall(PlayEmote, "friends@frj@ig_1", "wave_a", 1)
+                                pcall(PlayEmote, "0xD90B970A", "0xC6E5A1DB", 0x208000)
                             end
                         end,
                     },
@@ -46,5 +46,13 @@ AddEventHandler("onResourceStart", function(resName)
             })
         end
         TriggerServerEvent("freeroam:requestWelcome", "LocalPlayer")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-freeroam-template" then
+        if type(lib) == "table" and type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_freeroam_menu" then
+            pcall(lib.hideContext, false)
+        end
     end
 end)

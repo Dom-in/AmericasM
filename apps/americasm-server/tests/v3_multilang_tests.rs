@@ -458,3 +458,164 @@ fn js_caller_of_lua_export_is_not_seen_as_host() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn csharp_server_natives_trigger_event_flattens_varargs_for_zero_and_multiple_args() {
+    use std::sync::Arc;
+    use americasm_proto::{EventTarget, PlayerId};
+    use americasm_resources::ResourceBundle;
+    use americasm_script_cs::CsLoader;
+    use americasm_script_lua::LuaScriptRuntime;
+    use americasm_scripting::{
+        InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime, ScriptSide,
+    };
+
+    let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let runtime = target_root.join("dotnet");
+    let fixture = target_root.join("dotnet-fixture").join("Fixture.dll");
+    if !fixture.is_file()
+        || !runtime
+            .join(americasm_script_cs::RUNTIME_ASSEMBLY)
+            .is_file()
+    {
+        assert!(
+            std::env::var_os("AMERICASM_CS_TESTS").is_none(),
+            "C# builds missing in {}",
+            target_root.display()
+        );
+        eprintln!(
+            "skipped: build dotnet/AmericasM.Runtime -> {}/dotnet and dotnet/tests/Fixture -> {}/dotnet-fixture",
+            target_root.display(),
+            target_root.display()
+        );
+        return;
+    }
+
+    let root = temp_resources_root("cs_varargs");
+    let cs_dir = root.join("cs");
+    fs::create_dir_all(cs_dir.join("server")).unwrap();
+    fs::create_dir_all(cs_dir.join("bin")).unwrap();
+    fs::copy(&fixture, cs_dir.join("bin/Fixture.dll")).unwrap();
+    fs::copy(
+        fixture.with_file_name("FixtureLib.dll"),
+        cs_dir.join("bin/FixtureLib.dll"),
+    )
+    .unwrap();
+    fs::write(
+        cs_dir.join("resource.toml"),
+        "[resource]\nname = \"cs\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\", \"bin/Fixture.dll\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        cs_dir.join("server/main.lua"),
+        r##"
+local seen = {}
+AddEventHandler("cs:varargs_zero", function(...)
+    seen.zero_n = select("#", ...)
+end)
+AddEventHandler("cs:varargs_two", function(...)
+    seen.two_n = select("#", ...)
+    local a, b = ...
+    seen.two_a = a
+    seen.two_b = b
+end)
+exports("getSeen", function() return seen end)
+"##,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let cfg = LuaSandboxConfig {
+        hard_budget_us: 200_000,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, cfg);
+    rt.set_assembly_loader(Some(Arc::new(CsLoader { dir: runtime })));
+    rt.load_resource(&ResourceBundle::load_from_dir(&cs_dir).unwrap(), &host)
+        .unwrap();
+
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "cs:varargs".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+
+    let events = host.drain_outbound_events();
+    let find_local = |want: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                OutboundEvent::Local { name, args, .. } if name == want => Some(args.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing local event {want} in {events:?}"))
+    };
+    let find_net = |want: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                OutboundEvent::Client {
+                    name, target, args, ..
+                } if name == want => Some((*target, args.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing client event {want} in {events:?}"))
+    };
+
+    // Zero trailing args must emit an empty arg list (zero spurious `[]`).
+    let zero_args = find_local("cs:varargs_zero");
+    assert!(
+        zero_args.is_empty(),
+        "expected 0 args for TriggerEvent(\"cs:varargs_zero\"), got {zero_args:?}"
+    );
+    // Multiple args must be flattened (not wrapped in a nested array).
+    let two_args = find_local("cs:varargs_two");
+    assert_eq!(
+        two_args,
+        vec![ScriptValue::Int(1), ScriptValue::Str("a".to_owned())]
+    );
+
+    let (t0, c0) = find_net("cs:client_zero");
+    assert_eq!(t0, EventTarget::Broadcast);
+    assert!(
+        c0.is_empty(),
+        "expected 0 args for TriggerClientEvent(\"cs:client_zero\", -1), got {c0:?}"
+    );
+    let (t2, c2) = find_net("cs:client_two");
+    assert_eq!(t2, EventTarget::Player(PlayerId(7)));
+    assert_eq!(
+        c2,
+        vec![ScriptValue::Int(42), ScriptValue::Str("ok".to_owned())]
+    );
+
+    // Also dispatch those local events back into Lua handlers to verify Lua receives exact arity.
+    for (name, args) in [("cs:varargs_zero", zero_args), ("cs:varargs_two", two_args)] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: None,
+                args,
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    let ScriptValue::Map(seen) = rt.call_export("cs", "getSeen", vec![], &host).unwrap() else {
+        panic!("expected seen table");
+    };
+    assert_eq!(seen.get("zero_n"), Some(&ScriptValue::Int(0)));
+    assert_eq!(seen.get("two_n"), Some(&ScriptValue::Int(2)));
+    assert_eq!(seen.get("two_a"), Some(&ScriptValue::Int(1)));
+    assert_eq!(
+        seen.get("two_b"),
+        Some(&ScriptValue::Str("a".to_owned()))
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

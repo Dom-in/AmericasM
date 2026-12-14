@@ -15,9 +15,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_proto::CharacterAppearance;
 use americasm_scripting::{
-    DbBridge, DbRow, DbValue, KvpBridge, KvpValue, MAX_DB_CELL_BYTES, MAX_DB_QUERY_ROWS,
-    MAX_SERVER_KVP_KEYS_PER_RESOURCE, ScriptError, validate_kvp_key, validate_kvp_prefix,
-    validate_kvp_resource, validate_kvp_value, validate_resource_sql,
+    ColumnChange, DbBridge, DbRow, DbValue, KvpBridge, KvpValue, MAX_DB_CELL_BYTES,
+    MAX_DB_QUERY_ROWS, MAX_SERVER_KVP_KEYS_PER_RESOURCE, ScriptError, TableSchema,
+    run_column_change, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
+    validate_kvp_value, validate_resource_sql,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, InterruptHandle, TransactionBehavior, params, params_from_iter};
@@ -288,6 +289,13 @@ enum LuaDbCommand {
         resource: String,
         steps: Vec<LuaTxStep>,
         reply: mpsc::SyncSender<Result<Vec<(u64, i64)>, String>>,
+        deadline: Instant,
+    },
+    /// A column change, as one transaction (see [`ServerDbHandle::lua_change_column`]).
+    ChangeColumn {
+        resource: String,
+        change: ColumnChange,
+        reply: mpsc::SyncSender<Result<(), String>>,
         deadline: Instant,
     },
     KvpGet {
@@ -591,6 +599,10 @@ impl DbBridge for ServerDbHandle {
                 .collect(),
         )
     }
+
+    fn change_column(&self, resource: &str, change: &ColumnChange) -> Result<(), String> {
+        self.lua_change_column(resource, change.clone())
+    }
 }
 
 /// One statement of [`ServerDbHandle::lua_transaction`].
@@ -603,6 +615,48 @@ pub struct LuaTxStep {
 }
 
 impl ServerDbHandle {
+    /// Changes one column's definition on the Lua connection by rebuilding its table
+    /// ([`run_column_change`]) in one SQLite transaction: on any failure, a timeout or an
+    /// interrupt nothing changes. Like [`Self::lua_transaction`], a timed-out change is
+    /// interrupted and its real outcome awaited.
+    pub fn lua_change_column(&self, resource: &str, change: ColumnChange) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            guard
+                .try_send(LuaDbCommand::ChangeColumn {
+                    resource: resource.to_owned(),
+                    change,
+                    reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_WRITE_TIMEOUT,
+                })
+                .map_err(|e| match e {
+                    mpsc::TrySendError::Full(_) => {
+                        "column change rejected: Lua SQLite worker queue is full".to_owned()
+                    }
+                    mpsc::TrySendError::Disconnected(_) => {
+                        "Lua SQLite WAL worker disconnected".to_owned()
+                    }
+                })?;
+        }
+        match reply_rx.recv_timeout(LUA_DB_WRITE_TIMEOUT) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.lua_interrupt.interrupt();
+                match reply_rx.recv_timeout(FLUSH_DB_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(_) => Err(
+                        "column change outcome unknown: the Lua SQLite worker did not answer"
+                            .to_owned(),
+                    ),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("column change failed: Lua SQLite WAL worker disconnected".to_owned())
+            }
+        }
+    }
+
     /// Runs `steps` on the Lua connection as one SQLite transaction: either every statement
     /// commits, or (on the first failure, a timeout or an interrupt) none does. Every statement is
     /// validated before anything runs. Returns each statement's affected row count and insert
@@ -1897,6 +1951,21 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                 }
                 let _ = reply.send(exec_lua_transaction(&conn, &resource, &steps));
             }
+            LuaDbCommand::ChangeColumn {
+                resource,
+                change,
+                reply,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(
+                        "column change expired in queue and was skipped (nothing changed)"
+                            .to_owned(),
+                    ));
+                    continue;
+                }
+                let _ = reply.send(exec_lua_change_column(&conn, &resource, &change));
+            }
             LuaDbCommand::KvpGet {
                 resource,
                 key,
@@ -2754,6 +2823,131 @@ fn exec_lua_transaction(
     tx.commit()
         .map_err(|e| format!("transaction COMMIT failed, nothing was applied: {e}"))?;
     Ok(out)
+}
+
+/// Runs a column change ([`run_column_change`]) in one transaction, the way SQLite documents
+/// table rebuilds: foreign key enforcement is off around the transaction (dropping a table that
+/// other rows point at would otherwise count as breaking them, even though the same rows come
+/// back), and the references to and from the table are checked before the commit instead.
+fn exec_lua_change_column(
+    conn: &Connection,
+    resource: &str,
+    change: &ColumnChange,
+) -> Result<(), String> {
+    conn.execute_batch("PRAGMA foreign_keys = OFF")
+        .map_err(|e| format!("column change failed, nothing changed: {e}"))?;
+    let outcome = rebuild_in_transaction(conn, resource, change);
+    let restored = conn
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .or_else(|_| conn.execute_batch("PRAGMA foreign_keys = ON"));
+    match (outcome, restored) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(re)) => {
+            tracing::error!(
+                resource,
+                table = %change.table,
+                error = %re,
+                "failed to re-enable PRAGMA foreign_keys after column change"
+            );
+            Err(format!(
+                "column changed, but foreign keys could not be turned back on: {re}"
+            ))
+        }
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(re)) => {
+            tracing::error!(
+                resource,
+                table = %change.table,
+                rebuild_error = %e,
+                restore_error = %re,
+                "failed to re-enable PRAGMA foreign_keys after aborted column change"
+            );
+            Err(format!(
+                "{e}; additionally failed to re-enable foreign_keys: {re}"
+            ))
+        }
+    }
+}
+
+fn rebuild_in_transaction(
+    conn: &Connection,
+    resource: &str,
+    change: &ColumnChange,
+) -> Result<(), String> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("column change BEGIN failed: {e}"))?;
+    let table = change.table.to_ascii_lowercase();
+    let broken_before = foreign_key_violations(&tx, &table)?;
+    run_column_change(
+        resource,
+        change,
+        &mut |table| read_table_schema(&tx, table),
+        &mut |sql| exec_lua_execute(&tx, resource, sql, &[]).map(|_| ()),
+    )
+    .map_err(|e| format!("column change failed, nothing changed: {e}"))?;
+    let broken = foreign_key_violations(&tx, &table)?;
+    if broken > broken_before {
+        return Err(format!(
+            "column change failed, nothing changed: it would break {} foreign key reference(s)",
+            broken - broken_before
+        ));
+    }
+    tx.commit()
+        .map_err(|e| format!("column change COMMIT failed, nothing changed: {e}"))
+}
+
+/// Rows whose foreign keys point from or to `table` and find no match.
+fn foreign_key_violations(conn: &Connection, table: &str) -> Result<i64, String> {
+    let fail = |e: rusqlite::Error| format!("column change failed, nothing changed: {e}");
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND (name = ?1 OR (sql LIKE '%REFERENCES%' AND sql LIKE '%' || ?1 || '%'))",
+        )
+        .map_err(fail)?;
+    let names = stmt
+        .query_map([table], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(fail)?;
+    let mut total = 0;
+    for name in names {
+        total += conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check(?1) WHERE \"table\" = ?2 OR parent = ?2",
+                [name.as_str(), table],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(fail)?;
+    }
+    Ok(total)
+}
+
+/// `CREATE TABLE` and named `CREATE INDEX` statements of `table` (`None`: no such table).
+fn read_table_schema(conn: &Connection, table: &str) -> Result<Option<TableSchema>, String> {
+    use rusqlite::OptionalExtension;
+    let create_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("reading the table failed: {e}"))?;
+    let Some(create_sql) = create_sql else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL ORDER BY rowid",
+        )
+        .map_err(|e| format!("reading the table's indexes failed: {e}"))?;
+    let index_sqls = stmt
+        .query_map([table], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("reading the table's indexes failed: {e}"))?;
+    Ok(Some(TableSchema {
+        create_sql,
+        index_sqls,
+    }))
 }
 
 fn exec_lua_execute(
@@ -3618,5 +3812,78 @@ mod tests {
         drop(verify_conn);
         let _ = db.shutdown();
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn exec_lua_change_column_enforces_multichar_check_and_restores_foreign_keys() {
+        use americasm_scripting::mysql_compat::{
+            MYSQL_SHARED_RESOURCE, translate_mysql_column_change,
+        };
+
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;\
+             CREATE TABLE res_mysql__qc_chk (id INT PRIMARY KEY, bal INT, code TEXT);\
+             INSERT INTO res_mysql__qc_chk (id, bal, code) VALUES (1, 50, 'ok');",
+        )
+        .expect("seed table");
+
+        let change = translate_mysql_column_change(
+            "ALTER TABLE qc_chk MODIFY bal INT NOT NULL DEFAULT 0 CHECK (bal >= 0 AND bal <= 100 AND code != 'x')",
+        )
+        .expect("column change")
+        .expect("valid column change");
+
+        exec_lua_change_column(&conn, MYSQL_SHARED_RESOURCE, &change)
+            .expect("rebuild with >=, <=, != check constraint must succeed");
+
+        // PRAGMA foreign_keys must be restored to ON.
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("query foreign_keys");
+        assert_eq!(fk, 1);
+
+        // CHECK constraint must actually be active in SQLite.
+        assert!(
+            conn.execute(
+                "INSERT INTO res_mysql__qc_chk (id, bal, code) VALUES (2, 10, 'ok')",
+                []
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO res_mysql__qc_chk (id, bal, code) VALUES (3, -1, 'ok')",
+                []
+            )
+            .is_err(),
+            "bal < 0 must violate CHECK (bal >= 0)"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO res_mysql__qc_chk (id, bal, code) VALUES (4, 101, 'ok')",
+                []
+            )
+            .is_err(),
+            "bal > 100 must violate CHECK (bal <= 100)"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO res_mysql__qc_chk (id, bal, code) VALUES (5, 50, 'x')",
+                []
+            )
+            .is_err(),
+            "code = 'x' must violate CHECK (code != 'x')"
+        );
+
+        // Even when a column change fails (missing column), PRAGMA foreign_keys stays ON.
+        let bad_change = translate_mysql_column_change("ALTER TABLE qc_chk MODIFY missing INT")
+            .expect("column change")
+            .expect("valid syntax");
+        assert!(exec_lua_change_column(&conn, MYSQL_SHARED_RESOURCE, &bad_change).is_err());
+        let fk_after_err: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("query foreign_keys after error");
+        assert_eq!(fk_after_err, 1);
     }
 }

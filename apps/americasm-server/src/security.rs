@@ -1076,3 +1076,74 @@ mod tests {
         );
     }
 }
+
+/// How often one player may fire `OnSuspiciousAction` for one category. A flood (chat spam,
+/// spoofed writes) is reported, not once per offending packet: each report runs every resource's
+/// handlers and a script flush on the main thread.
+pub const SUSPICIOUS_HOOK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Player and category pairs remembered before old ones are forgotten.
+const SUSPICIOUS_HOOK_MAX_TRACKED: usize = 4096;
+
+/// Lets an `OnSuspiciousAction` report through at most once per [`SUSPICIOUS_HOOK_INTERVAL`] per
+/// player and category, and counts the ones held back.
+#[derive(Debug, Default)]
+pub struct SuspiciousHookGate {
+    last: std::collections::HashMap<(americasm_proto::PlayerId, String), std::time::Instant>,
+    /// Reports held back since start (diagnostics).
+    pub held_back: u64,
+}
+
+impl SuspiciousHookGate {
+    pub fn admit(
+        &mut self,
+        player: americasm_proto::PlayerId,
+        category: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let key = (player, category.to_owned());
+        if let Some(at) = self.last.get(&key)
+            && now.saturating_duration_since(*at) < SUSPICIOUS_HOOK_INTERVAL
+        {
+            self.held_back = self.held_back.saturating_add(1);
+            return false;
+        }
+        if self.last.len() >= SUSPICIOUS_HOOK_MAX_TRACKED {
+            self.last
+                .retain(|_, at| now.saturating_duration_since(*at) < SUSPICIOUS_HOOK_INTERVAL);
+        }
+        self.last.insert(key, now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod suspicious_hook_gate_tests {
+    use super::*;
+    use americasm_proto::PlayerId;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn one_report_per_player_and_category_per_interval() {
+        let mut g = SuspiciousHookGate::default();
+        let t0 = Instant::now();
+        assert!(g.admit(PlayerId(1), "flood", t0));
+        for ms in [1, 50, 249] {
+            assert!(!g.admit(PlayerId(1), "flood", t0 + Duration::from_millis(ms)));
+        }
+        // Another category, another player: their own interval.
+        assert!(g.admit(PlayerId(1), "movement", t0));
+        assert!(g.admit(PlayerId(2), "flood", t0));
+        assert!(g.admit(PlayerId(1), "flood", t0 + SUSPICIOUS_HOOK_INTERVAL));
+        assert_eq!(g.held_back, 3);
+    }
+
+    #[test]
+    fn the_table_stays_bounded() {
+        let mut g = SuspiciousHookGate::default();
+        let t0 = Instant::now();
+        for id in 0..10_000u16 {
+            assert!(g.admit(PlayerId(id), "flood", t0 + Duration::from_secs(u64::from(id))));
+        }
+        assert!(g.last.len() <= SUSPICIOUS_HOOK_MAX_TRACKED);
+    }
+}

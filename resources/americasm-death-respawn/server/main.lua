@@ -232,6 +232,11 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
         end
         if now < entry.canRespawnAt then
             local waitSecs = entry.canRespawnAt - now
+            TriggerClientEvent("cta:death:timerSync", pid, {
+                respawnSecsLeft = waitSecs,
+                bleedoutSecsLeft = math.max(0, (entry.bleedoutAt or now) - now),
+                generation = entry.generation,
+            })
             return false, "respawn available in " .. tostring(waitSecs) .. "s"
         end
     end
@@ -311,6 +316,9 @@ local function markPlayerDowned(playerId, x, y, z)
     TriggerClientEvent("cta:death:downed", pid, {
         respawnTimerSecs = DeathRespawnConfig.respawnTimerSecs,
         bleedoutTimerSecs = DeathRespawnConfig.bleedoutTimerSecs,
+        canRespawnAt = entry.canRespawnAt,
+        bleedoutAt = entry.bleedoutAt,
+        serverNow = now,
         hospitalLabel = hospital.label,
         generation = gen,
     })
@@ -539,6 +547,20 @@ end)
 exports("GetRecoveryGeneration", function(src)
     local pid = parsePlayerId(src)
     return (pid ~= nil and recoveryGenerations[pid]) or 0
+end)
+
+exports("GetDownedTimers", function(src)
+    local pid = parsePlayerId(src)
+    local entry = pid ~= nil and downedPlayers[pid] or nil
+    if entry == nil or entry.downedAt == nil then
+        return nil
+    end
+    local now = os.time()
+    return {
+        respawnSecsLeft = math.max(0, (entry.canRespawnAt or now) - now),
+        bleedoutSecsLeft = math.max(0, (entry.bleedoutAt or now) - now),
+        generation = entry.generation or 0,
+    }
 end)
 
 -- Mutating exports refuse calls from untrusted third-party resources unless operator-listed

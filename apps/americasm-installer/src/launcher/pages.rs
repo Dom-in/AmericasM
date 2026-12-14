@@ -13,6 +13,9 @@ use americasm_installer::hub::media::{
 };
 use americasm_installer::hub::preflight::{PreflightKind, PreflightTone};
 use americasm_installer::hub::sanitize_direct_connect_addr;
+use americasm_installer::hub::trust::{
+    ServerTrustBadges, TrustBadgeKind, is_internal_trust_or_size_tag,
+};
 
 use super::gfx::{C, Gfx, R, T, Weight};
 use super::ui::{
@@ -20,8 +23,8 @@ use super::ui::{
     GREEN, GREEN_LIGHT, Icon, Id, OK, STAR, TEXT, TEXT_2, TEXT_3, WARN, ease_out, icon, left, ts,
 };
 use super::{
-    Cursor, FILTERS, HEADER_H, Hit, Page, State, ToastKind, WhitelistAnswer, WhitelistPhase,
-    server_supports_in_launcher_apply,
+    Cursor, FILTERS, HEADER_H, Hit, Page, PrefetchUiState, State, ToastKind, WhitelistAnswer,
+    WhitelistPhase, server_supports_in_launcher_apply,
 };
 
 const PAD: f32 = 40.0;
@@ -186,7 +189,7 @@ fn server_subtitle(st: &State, e: &HubServerEntry) -> String {
             !matches!(
                 t.to_ascii_lowercase().as_str(),
                 "lan" | "whitelisted" | "whitelist" | "whitelist-apps" | "apply"
-            )
+            ) && !is_internal_trust_or_size_tag(t)
         })
         .take(4)
         .map(|t| title_case(t))
@@ -1707,8 +1710,36 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         Some(fav_icon),
         BtnKind::Secondary,
     );
+    let delta_preview = st.delta_preview_for(&e);
+    let prefetch_state = st.prefetch_state_for(&e.endpoint);
+    let pre_left = if st.has_prefetch_specs(&e.endpoint) {
+        let (pre_label, pre_icon) = match &prefetch_state {
+            PrefetchUiState::Downloading { .. } => (
+                format!("Downloading {}%", prefetch_state.percent()),
+                Icon::Download,
+            ),
+            PrefetchUiState::Cached { .. } => ("Cached".to_owned(), Icon::Check),
+            _ if delta_preview.as_ref().is_some_and(|p| p.is_instant()) => {
+                ("Cached".to_owned(), Icon::Check)
+            }
+            _ => ("Pre-download".to_owned(), Icon::Download),
+        };
+        button_rtl(
+            st,
+            g,
+            Id::PreDownload,
+            fav_left - 10.0,
+            y + 4.0,
+            50.0,
+            &pre_label,
+            Some(pre_icon),
+            BtnKind::Secondary,
+        )
+    } else {
+        fav_left
+    };
     let tx = ic.right() + 26.0;
-    let tw = fav_left - tx - 20.0;
+    let tw = (pre_left - tx - 20.0).max(0.0);
     g.text(
         e.display_name(),
         R::new(tx, y, tw, 38.0),
@@ -1742,7 +1773,7 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let kind = if e.lan { "LAN" } else { "Internet" };
     g.text(
         &format!("{mode} · {kind}"),
-        R::new(mx, my, (fav_left - mx - 10.0).max(0.0), 20.0),
+        R::new(mx, my, (pre_left - mx - 10.0).max(0.0), 20.0),
         left(ts::BODY),
         TEXT_2,
     );
@@ -1766,7 +1797,7 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             !matches!(
                 t.to_ascii_lowercase().as_str(),
                 "lan" | "whitelisted" | "whitelist" | "whitelist-apps" | "apply"
-            )
+            ) && !is_internal_trust_or_size_tag(t)
         })
         .map(|t| title_case(t))
         .collect();
@@ -1811,15 +1842,42 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     };
     let website = sc.website.as_deref().and_then(validate_website_url);
     let discord = sc.discord.as_deref().and_then(validate_discord_invite_url);
+    let trust = ServerTrustBadges::from_entry(&e);
+    let trust_badges = trust.badges();
     let mut info_rows: Vec<(&str, String, bool)> = vec![
         ("Address", endpoint.clone(), true),
         ("Mode", mode.clone(), false),
         ("Players", players_text(&e), false),
         ("Ping", pt.clone(), false),
     ];
+    match &prefetch_state {
+        PrefetchUiState::Downloading {
+            bytes_done,
+            bytes_total,
+            files_done,
+            files_total,
+        } => {
+            let done_mb = *bytes_done as f64 / (1024.0 * 1024.0);
+            let total_mb = (*bytes_total as f64 / (1024.0 * 1024.0)).max(0.1);
+            info_rows.push((
+                "Download",
+                format!("{done_mb:.1} / {total_mb:.1} MB ({files_done}/{files_total})"),
+                false,
+            ));
+        }
+        PrefetchUiState::Cached { .. } => {
+            info_rows.push(("Download", "Instant join (cached)".to_owned(), false));
+        }
+        _ => {
+            if let Some(ref preview) = delta_preview {
+                info_rows.push(("Download", preview.label(), false));
+            }
+        }
+    }
     if is_whitelisted(&e) {
         info_rows.push(("Access", "Whitelist".to_owned(), false));
     }
+    let trust_section_h = if trust_badges.is_empty() { 0.0 } else { 34.0 };
     let supports_f02 = server_supports_in_launcher_apply(&e);
     let wl_section_h = if supports_f02 {
         98.0
@@ -1831,6 +1889,7 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let links = usize::from(website.is_some()) + usize::from(discord.is_some());
     let info_h = pad
         + 30.0
+        + trust_section_h
         + info_rows.len() as f32 * 34.0
         + if links > 0 {
             16.0 + links as f32 * 52.0
@@ -1849,6 +1908,17 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         TEXT,
     );
     let mut ry = ir.y + pad + 34.0;
+    if !trust_badges.is_empty() {
+        let mut bx = ir.x + pad;
+        for badge in &trust_badges {
+            let (ic, fg, bg) = match badge.kind {
+                TrustBadgeKind::VerifiedIdentity => (Icon::Shield, OK, OK.a(0.14)),
+                TrustBadgeKind::SignedResources => (Icon::Check, ui::BLUE, ui::BLUE.a(0.14)),
+            };
+            bx += ui::icon_chip(g, ic, badge.label, bx, ry - 4.0, fg, bg) + 8.0;
+        }
+        ry += trust_section_h;
+    }
     for (label, value, mono) in &info_rows {
         g.text(
             label,
@@ -1861,7 +1931,13 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         } else {
             ts::SMALL_M.right()
         };
-        let c = if *label == "Ping" { pc } else { TEXT };
+        let c = if *label == "Ping" {
+            pc
+        } else if *label == "Download" && delta_preview.as_ref().is_some_and(|d| d.is_instant()) {
+            OK
+        } else {
+            TEXT
+        };
         g.text(
             value,
             R::new(ir.x + pad + 80.0, ry, info_w - pad * 2.0 - 80.0, 24.0),

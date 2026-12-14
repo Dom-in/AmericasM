@@ -12,7 +12,7 @@ use americasm_cli::{
     DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, StressConfig,
     TemplateKind, WorkbenchConfig, check_assets, evaluate_conflicts_exit_code,
     format_extraction_json, generate_docs, import_fivem, run_conflicts_check, run_dev_watch,
-    run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests, run_stress_test,
+    run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests_profiled, run_stress_test,
     run_workbench, scaffold_resource, validate_path, verify_signatures,
 };
 use americasm_nui::workbench::{DEFAULT_TIMEOUT_MS, LatencyConfig, ViewportConfig, ViewportPreset};
@@ -69,9 +69,26 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         include_shared_events: bool,
     },
-    /// Offline health checks for a server directory (limits, symlinks, duplicates, dependency graph, globs).
+    /// Initialize a server directory with a starter template (`freeroam` or `roleplay`).
+    Init {
+        /// Server starter template (`freeroam` or `roleplay`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = americasm_cli::scaffold::ServerTemplateKind::Freeroam
+        )]
+        template: americasm_cli::scaffold::ServerTemplateKind,
+        /// Target server directory to initialize (defaults to current directory).
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Overwrite an existing server.toml in the target directory.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Server setup and resource health checks (UDP port, resources, database, firewall hint).
     Doctor {
-        /// Server directory (uses `<dir>/resources` when present) or a resources directory.
+        /// Server directory (defaults to current directory).
+        #[arg(default_value = ".")]
         server_dir: PathBuf,
     },
     /// Convert FiveM-style fxmanifest.lua / __resource.lua resources into resource.toml.
@@ -84,6 +101,14 @@ enum Commands {
         /// Print the generated resource.toml files instead of writing them.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Also report, per resource, the share of called natives this runtime offers and the
+        /// missing ones (client and server Lua VMs probed with the compat layer loaded).
+        #[arg(long, default_value_t = false)]
+        report: bool,
+        /// The compat layer resource folder for --report (found next to <path> or in
+        /// ./resources when omitted).
+        #[arg(long)]
+        compat: Option<PathBuf>,
     },
     /// Sign a resource folder for servers with `require_signed_resources = true`
     /// (writes resource.toml.sig.json covering every file in the folder).
@@ -99,11 +124,26 @@ enum Commands {
     },
     /// Run headless Server + Client Lua resource tests checking budgets and zero handle leaks.
     Test {
-        /// Path to the target resource directory.
+        /// Path to a target resource directory (or a resources folder with --profile / --budget-ms).
         path: PathBuf,
         /// Optional resources directory containing dependencies (e.g. americasm-lib).
         #[arg(long)]
         resources_dir: Option<PathBuf>,
+        /// Profile idle tick cost over N ticks (defaults to 600 when passed without a value).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "600",
+            value_name = "TICKS"
+        )]
+        profile: Option<u32>,
+        /// Fail with non-zero exit code if any resource's idle mean tick cost exceeds this budget in ms
+        /// (per-resource override via `[profile] idle_budget_ms` in resource.toml).
+        #[arg(long)]
+        budget_ms: Option<f64>,
+        /// Emit machine-readable JSON output for idle profile / budget gate runs.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Generate AMERICASM_LUA_API.md and americasm_natives.lua (+ legacy CTA aliases) from bindings & [exports].
     Docgen {
@@ -295,15 +335,37 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Doctor { server_dir } => {
-            let findings = americasm_cli::run_doctor(&server_dir);
-            for f in &findings {
-                println!("{f}");
+        Commands::Init {
+            template,
+            dir,
+            force,
+        } => match americasm_cli::scaffold::init_server_dir(&dir, template, force) {
+            Ok(report) => {
+                println!(
+                    "Initialized {} server in {} ({} file(s) written)",
+                    report.template.as_str(),
+                    report.target_dir.display(),
+                    report.created_files.len()
+                );
+                for f in &report.created_files {
+                    println!("  wrote {}", f.display());
+                }
+                println!("Next: copy 'resources/' next to server.toml and run americasm-server.");
+                ExitCode::SUCCESS
             }
-            if americasm_cli::has_errors(&findings) {
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Doctor { server_dir } => {
+            let checks = americasm_cli::doctor::run_server_doctor(&server_dir);
+            for c in &checks {
+                println!("{c}");
+            }
+            if americasm_cli::doctor::checks_have_failures(&checks) {
                 ExitCode::FAILURE
             } else {
-                println!("OK: no errors found");
                 ExitCode::SUCCESS
             }
         }
@@ -373,8 +435,13 @@ fn main() -> ExitCode {
             path,
             force,
             dry_run,
+            report: want_report,
+            compat,
         } => match import_fivem(&path, force, dry_run) {
             Ok(report) => {
+                if want_report {
+                    print_compat_report(&report, &path, compat.as_deref());
+                }
                 for res in &report.resources {
                     match &res.outcome {
                         ImportOutcome::Converted { notes } => {
@@ -424,22 +491,76 @@ fn main() -> ExitCode {
         Commands::Test {
             path,
             resources_dir,
-        } => match run_resource_tests(&path, resources_dir.as_deref()) {
-            Ok(report) => {
-                println!(
-                    "PASS: '{}' ({} test file(s), {} ticks, loaded=[{}], leaks=0/0)",
-                    report.target_resource,
-                    report.test_files_executed,
-                    report.ticks_executed,
-                    report.loaded_resources.join(", ")
-                );
-                ExitCode::SUCCESS
+            profile,
+            budget_ms,
+            json,
+        } => {
+            let is_budget_or_folder_profile = budget_ms.is_some()
+                || (profile.is_some() && (json || !path.join("resource.toml").is_file()));
+            if is_budget_or_folder_profile {
+                let cfg = americasm_cli::harness::profile_budget::ProfileBudgetConfig {
+                    idle_ticks: profile.unwrap_or(
+                        americasm_cli::harness::profile_budget::DEFAULT_IDLE_TICKS,
+                    ),
+                    default_budget_ms: budget_ms,
+                    ..Default::default()
+                };
+                match americasm_cli::harness::profile_budget::run_idle_profile_budget(
+                    &path,
+                    resources_dir.as_deref(),
+                    &cfg,
+                ) {
+                    Ok(report) => {
+                        if json {
+                            println!("{}", report.to_json());
+                        } else {
+                            print!("{}", report.format_table());
+                        }
+                        if report.passed() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("FAIL: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                match run_resource_tests_profiled(
+                    &path,
+                    resources_dir.as_deref(),
+                    profile.unwrap_or(0),
+                ) {
+                    Ok(report) => {
+                        for p in &report.profile {
+                            println!(
+                                "PROFILE {:<6} {:<34} idle avg={:>8.1}us max={:>6}us warnings={} mem={}KiB",
+                                p.side,
+                                p.resource,
+                                p.idle_avg_us,
+                                p.idle_max_us,
+                                p.warnings,
+                                p.memory_bytes / 1024
+                            );
+                        }
+                        println!(
+                            "PASS: '{}' ({} test file(s), {} ticks, loaded=[{}], leaks=0/0)",
+                            report.target_resource,
+                            report.test_files_executed,
+                            report.ticks_executed,
+                            report.loaded_resources.join(", ")
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("FAIL: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
             }
-            Err(err) => {
-                eprintln!("FAIL: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Commands::Docgen {
             out_dir,
             resources_dir,
@@ -789,4 +910,52 @@ fn sign_resource(
         out.display(),
         americasm_proto::encode_ed25519_pubkey_hex(&signer.verifying_key_bytes())
     ))
+}
+
+/// Prints `--report` for every resource the import looked at.
+fn print_compat_report(
+    report: &americasm_cli::ImportFivemReport,
+    path: &std::path::Path,
+    compat: Option<&std::path::Path>,
+) {
+    let compat_dir = americasm_cli::find_compat_dir(compat, path);
+    let known = match americasm_cli::probe_known_globals(compat_dir.as_deref()) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("report: could not probe the Lua runtime: {err}");
+            return;
+        }
+    };
+    match &compat_dir {
+        Some(d) => println!(
+            "REPORT natives checked against the Lua runtime + {}",
+            d.display()
+        ),
+        None => println!(
+            "REPORT natives checked against the Lua runtime only (compat layer folder not found; pass --compat <dir>)"
+        ),
+    }
+    for res in &report.resources {
+        let r = americasm_cli::analyse_resource(&res.dir, &known);
+        if let Some(err) = &r.error {
+            println!("  {}: not analysed ({err})", r.name);
+            continue;
+        }
+        println!(
+            "  {}: {}% ({} of {} called natives available)",
+            r.name,
+            r.score(),
+            r.known,
+            r.called
+        );
+        for m in r.missing.iter().take(25) {
+            println!("    missing {} [{}] x{}", m.name, m.side, m.calls);
+        }
+        if r.missing.len() > 25 {
+            println!("    ... and {} more", r.missing.len() - 25);
+        }
+        for f in &r.unreadable {
+            println!("    unreadable script {f}");
+        }
+    }
 }

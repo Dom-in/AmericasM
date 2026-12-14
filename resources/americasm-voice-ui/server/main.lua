@@ -276,19 +276,35 @@ exports("SetPlayerRadio", function(src, freq)
     return { ok = ok, message = msg }
 end)
 
+local radioCallbackRegistered = false
+local function registerRadioCallbacks()
+    if radioCallbackRegistered then
+        return
+    end
+    if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+        radioCallbackRegistered = true
+        lib.callback.register("americasm:voice:setRadio", function(src, freq)
+            local pid = parsePlayerId(src)
+            if pid ~= nil and not lib.throttle("voice:radio", pid, 6, 2) then
+                return { ok = false, message = "Slow down — wait before changing radio channel." }
+            end
+            local ok, msg = setPlayerRadio(src, freq, true)
+            return { ok = ok, message = msg }
+        end)
+    end
+end
+registerRadioCallbacks()
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-voice-ui" then
         GlobalState.voice_ui_enabled = VoiceUiConfig.enabled
-        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:voice:setRadio", function(src, freq)
-                local pid = parsePlayerId(src)
-                if pid ~= nil and not lib.throttle("voice:radio", pid, 6, 2) then
-                    return { ok = false, message = "Slow down — wait before changing radio channel." }
-                end
-                local ok, msg = setPlayerRadio(src, freq, true)
-                return { ok = ok, message = msg }
-            end)
-        end
+        registerRadioCallbacks()
         print("americasm-voice-ui v2 ready (Whisper/Normal/Shout + /radio channel HUD)")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-voice-ui" then
+        playerVoiceState = {}
     end
 end)

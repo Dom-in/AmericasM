@@ -1022,3 +1022,55 @@ fn sec_crit_01_sql_alias_comma_join_and_core_tables_are_rejected() {
         .is_ok()
     );
 }
+
+#[test]
+fn resource_sql_allows_indexes_and_column_changes_inside_the_namespace() {
+    use americasm_scripting::{MAX_DB_SQL_LEN, validate_resource_sql};
+    let ok = [
+        "CREATE INDEX res_shop__idx ON res_shop__items (name)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS res_shop__u ON res_shop__items (a, b)",
+        "DROP INDEX res_shop__idx",
+        "DROP INDEX IF EXISTS res_shop__idx",
+        "ALTER TABLE res_shop__items DROP COLUMN legacy",
+        "ALTER TABLE res_shop__items DROP legacy",
+        "ALTER TABLE res_shop__items RENAME COLUMN a TO b",
+        "ALTER TABLE res_shop__items RENAME a TO b",
+        "ALTER TABLE res_shop__items RENAME TO res_shop__items_v2",
+        "ALTER TABLE res_shop__items ADD COLUMN note TEXT",
+    ];
+    for sql in ok {
+        assert!(
+            validate_resource_sql("shop", sql, 0, false).is_ok(),
+            "{sql}: {:?}",
+            validate_resource_sql("shop", sql, 0, false)
+        );
+    }
+    let refused = [
+        "CREATE INDEX idx ON res_shop__items (name)",
+        "CREATE INDEX res_shop__i ON characters (id)",
+        "CREATE INDEX res_shop__i ON res_bank__accounts (id)",
+        "CREATE INDEX res_shop__i ON res_shop__items (a) WHERE a IN (SELECT id FROM characters)",
+        "DROP INDEX res_bank__idx",
+        "DROP INDEX sqlite_autoindex_res_shop__items_1",
+        "DROP INDEX res_shop__a, res_shop__b",
+        "ALTER TABLE res_shop__items RENAME TO characters",
+        "ALTER TABLE res_shop__items RENAME TO res_bank__items",
+        "ALTER TABLE res_shop__items DROP COLUMN a, DROP COLUMN b",
+        "ALTER TABLE characters DROP COLUMN money",
+        "ALTER TABLE res_shop__items RENAME COLUMN a TO b, RENAME TO x",
+        "CREATE TRIGGER res_shop__t AFTER INSERT ON res_shop__items BEGIN SELECT 1; END",
+    ];
+    for sql in refused {
+        assert!(
+            validate_resource_sql("shop", sql, 0, false).is_err(),
+            "{sql}"
+        );
+    }
+    let long = format!(
+        "INSERT INTO res_shop__items (name) VALUES ('{}')",
+        "x".repeat(MAX_DB_SQL_LEN - 60)
+    );
+    assert!(long.len() <= MAX_DB_SQL_LEN && validate_resource_sql("shop", &long, 0, false).is_ok());
+    let too_long = long.clone() + &"y".repeat(100);
+    assert!(validate_resource_sql("shop", &too_long, 0, false).is_err());
+}

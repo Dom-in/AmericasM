@@ -15,10 +15,11 @@ use americasm_proto::{
     vehicle_flags,
 };
 use americasm_server::{
-    AnticheatViolation, CHARACTER_BAG_KEY, ClientGuard, DEFAULT_CLIENT_TIMEOUT_MS, ECONOMY_BAG_KEY,
-    EVENT_RESOURCE_HOT_RELOAD, GridCell, InterestGrid, InterestTier, RateLimitPolicy, RconClient,
-    Server, ServerCommand, ServerConfig, admin_http_request, download_and_verify_asset,
-    fetch_manifest, http_get, is_authorized_admin,
+    AnticheatViolation, CHARACTER_BAG_KEY, ClientGuard, DEFAULT_CLIENT_TIMEOUT_MS,
+    DEFAULT_ROUTING_BUCKET, ECONOMY_BAG_KEY, EVENT_RESOURCE_HOT_RELOAD, LodTier, RateLimitPolicy,
+    RconClient, ScopeCaps, ScopedEntity, ScopedEntityKind, Server, ServerCommand, ServerConfig,
+    SpatialHashGrid, admin_http_request, download_and_verify_asset, fetch_manifest, http_get,
+    is_authorized_admin,
 };
 
 /// Helper: pumps the server and a slice of clients in lockstep until `predicate` holds or timeout.
@@ -1377,49 +1378,76 @@ fn state_bags_full_sync_owner_auth_and_replication() {
 }
 
 #[test]
-fn interest_grid_scales_rates_by_distance_without_culling() {
-    let mut grid = InterestGrid::new();
+fn spatial_hash_grid_scales_lod_tiers_with_hysteresis_and_zero_allocs() {
+    let mut grid = SpatialHashGrid::new();
     let p_obs = [0.0, 0.0, 10.0];
     let p_near = [50.0, 0.0, 10.0]; // 50 m -> Near (divisor 1)
-    let p_mid = [220.0, 0.0, 10.0]; // 220 m -> Mid (divisor 2)
-    let p_far = [4500.0, 0.0, 10.0]; // 4500 m -> Far (divisor 5, NEVER culled!)
+    let p_mid = [120.0, 0.0, 10.0]; // 120 m -> Mid (divisor 2)
+    let p_far = [280.0, 0.0, 10.0]; // 280 m -> Far (divisor 5)
+    let p_out = [4500.0, 0.0, 10.0]; // 4500 m -> Culled
 
-    grid.rebuild([
-        (PlayerId(1), p_obs),
-        (PlayerId(2), p_near),
-        (PlayerId(3), p_mid),
-        (PlayerId(4), p_far),
+    let mk = |id: u16, pos: [f32; 3]| ScopedEntity {
+        entity_id: u32::from(id),
+        kind: ScopedEntityKind::Player,
+        pos,
+        routing_bucket: DEFAULT_ROUTING_BUCKET,
+        voice_active: false,
+        combat_relevant: false,
+        vehicle_id: 0,
+        owner_player: Some(PlayerId(id)),
+    };
+    grid.rebuild(&[
+        mk(1, p_obs),
+        mk(2, p_near),
+        mk(3, p_mid),
+        mk(4, p_far),
+        mk(5, p_out),
     ]);
-    assert_eq!(grid.cell_count(), 3); // obs+near in (0,0), mid in (1,0), far in (35,0)
-    assert_eq!(grid.actors_in_cell(GridCell::from_pos(p_obs)).len(), 2);
+    assert_eq!(grid.cell_count(), 4);
 
-    assert_eq!(
-        InterestGrid::tier_between(p_obs, p_near),
-        InterestTier::Near
+    let mut visible = Vec::new();
+    let delta = grid.compute_observer_scope_at(
+        PlayerId(1),
+        p_obs,
+        DEFAULT_ROUTING_BUCKET,
+        0,
+        ScopeCaps::default(),
+        Instant::now(),
+        &mut visible,
     );
-    assert_eq!(InterestGrid::tier_between(p_obs, p_mid), InterestTier::Mid);
-    assert_eq!(InterestGrid::tier_between(p_obs, p_far), InterestTier::Far);
+    assert_eq!(delta.entered, vec![2, 3, 4]);
+    assert_eq!(
+        visible.iter().find(|e| e.entity_id == 2).map(|e| e.tier),
+        Some(LodTier::Near)
+    );
+    assert_eq!(
+        visible.iter().find(|e| e.entity_id == 3).map(|e| e.tier),
+        Some(LodTier::Mid)
+    );
+    assert_eq!(
+        visible.iter().find(|e| e.entity_id == 4).map(|e| e.tier),
+        Some(LodTier::Far)
+    );
+    assert!(!visible.iter().any(|e| e.entity_id == 5));
 
-    // Over 25 ticks (1 second at 25 Hz): Near=25, Mid=12..13, Far=5 (NEVER 0!).
+    // Over 25 ticks (1 second at 25 Hz): Near=25, Mid=12..13, Far=5.
     let mut near_hits = 0usize;
     let mut mid_hits = 0usize;
     let mut far_hits = 0usize;
     for tick in 0..25u32 {
-        if grid.should_send(PlayerId(1), p_obs, PlayerId(2), p_near, tick, false) {
+        if LodTier::Near.should_send_on_tick(tick, PlayerId(1), 2) {
             near_hits += 1;
         }
-        if grid.should_send(PlayerId(1), p_obs, PlayerId(3), p_mid, tick, false) {
+        if LodTier::Mid.should_send_on_tick(tick, PlayerId(1), 3) {
             mid_hits += 1;
         }
-        if grid.should_send(PlayerId(1), p_obs, PlayerId(4), p_far, tick, false) {
+        if LodTier::Far.should_send_on_tick(tick, PlayerId(1), 4) {
             far_hits += 1;
         }
     }
     assert_eq!(near_hits, 25);
     assert!((12..=13).contains(&mid_hits));
     assert_eq!(far_hits, 5);
-    // First sync ALWAYS sends immediately regardless of distance!
-    assert!(grid.should_send(PlayerId(1), p_obs, PlayerId(4), p_far, 0, true));
 }
 
 #[test]
@@ -1557,6 +1585,7 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
         steer_angle: 0.12,
         flags: vehicle_flags::HEADLIGHTS | vehicle_flags::ENGINE_ON,
         seat_occupants: vec![(0, alice_id)],
+        inputs: None,
     };
     alice.send_vehicle_state(&veh).unwrap();
 

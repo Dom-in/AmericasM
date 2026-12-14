@@ -6,6 +6,7 @@
 
 local MAX_CHAT_BYTES = 256
 local nuiChatOpen = false
+local chatFocusOwned = false
 
 local function getChatOwner()
     if type(GlobalState) == "table" and GlobalState.chat_ui_owner == "nui" then
@@ -28,8 +29,8 @@ local function normalizeChatText(raw)
     s = string.gsub(s, "%s+$", "")
     if #s > MAX_CHAT_BYTES then
         if type(utf8) == "table" and type(utf8.offset) == "function" then
-            local firstExcluded = utf8.offset(s, 0, MAX_CHAT_BYTES + 1)
-            if firstExcluded and firstExcluded > 1 then
+            local okOff, firstExcluded = pcall(utf8.offset, s, 0, MAX_CHAT_BYTES + 1)
+            if okOff and type(firstExcluded) == "number" and firstExcluded > 1 then
                 s = string.sub(s, 1, firstExcluded - 1)
             else
                 s = string.sub(s, 1, MAX_CHAT_BYTES)
@@ -41,17 +42,32 @@ local function normalizeChatText(raw)
     return s
 end
 
-local function releaseFocus()
+local function otherNuiOwnsFocus()
+    if chatFocusOwned then
+        return false
+    end
+    if type(IsNuiFocused) == "function" then
+        local ok, focused = pcall(IsNuiFocused)
+        if ok and focused == true then
+            return true
+        end
+    end
+    return false
+end
+
+local function releaseFocus(force)
+    local hadFocus = chatFocusOwned or nuiChatOpen
     nuiChatOpen = false
-    if type(SetNuiFocus) == "function" then
+    chatFocusOwned = false
+    if type(SetNuiFocus) == "function" and (hadFocus or force == true) then
         pcall(SetNuiFocus, false, false)
     end
 end
 
 local function syncChatModeToNui()
     local owner = getChatOwner()
-    if owner ~= "nui" and nuiChatOpen then
-        releaseFocus()
+    if owner ~= "nui" and (nuiChatOpen or chatFocusOwned) then
+        releaseFocus(true)
     end
     if type(SendNUIMessage) == "function" then
         pcall(SendNUIMessage, {
@@ -66,15 +82,30 @@ if type(RegisterCommand) == "function" then
         if not isNuiChatOwner() then
             return
         end
+        if nuiChatOpen then
+            releaseFocus(true)
+            if type(SendNUIMessage) == "function" then
+                pcall(SendNUIMessage, { type = "chat:close", owner = "nui" })
+            end
+            return
+        end
+        if otherNuiOwnsFocus() then
+            return
+        end
+        if type(SetNuiFocus) == "function" then
+            local okF, focused = pcall(SetNuiFocus, true, true)
+            if not okF or focused == false then
+                releaseFocus(true)
+                return
+            end
+        end
         nuiChatOpen = true
+        chatFocusOwned = true
         if type(SendNUIMessage) == "function" then
             pcall(SendNUIMessage, {
                 type = "chat:open",
                 owner = "nui",
             })
-        end
-        if type(SetNuiFocus) == "function" then
-            pcall(SetNuiFocus, true, true)
         end
     end, false)
 end
@@ -83,14 +114,28 @@ end
 
 if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("ui:close", function(_data, cb)
-        releaseFocus()
+        releaseFocus(true)
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+
+    RegisterNUICallback("chat:close", function(_data, cb)
+        releaseFocus(true)
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+
+    RegisterNUICallback("chat:blur", function(_data, cb)
+        releaseFocus(false)
         if type(cb) == "function" then
             cb({ ok = true })
         end
     end)
 
     RegisterNUICallback("chat:send", function(data, cb)
-        releaseFocus()
+        releaseFocus(isNuiChatOwner())
         if not isNuiChatOwner() then
             if type(cb) == "function" then
                 cb({ ok = false, reason = "inactive_chat_owner" })
@@ -145,12 +190,14 @@ if type(AddEventHandler) == "function" then
     end)
     AddEventHandler("onResourceStop", function(resName)
         if resName == "americasm-core-ui" then
-            releaseFocus()
+            releaseFocus(true)
         end
     end)
 end
 
-if type(exports) == "function" then
+if type(exports) == "function" or type(exports) == "table" then
     exports("GetChatOwner", getChatOwner)
     exports("IsNuiChatActive", isNuiChatOwner)
+    exports("IsChatOpen", function() return nuiChatOpen end)
+    exports("IsChatFocused", function() return chatFocusOwned end)
 end

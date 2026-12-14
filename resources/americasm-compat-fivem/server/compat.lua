@@ -711,8 +711,8 @@ if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "a
         end
         Compat.HandleClientAppearance(pid, patch)
     end)
-    AddEventHandler("playerDropped", function()
-        local pid = toPlayerId(source)
+    AddEventHandler("playerDropped", function(playerId)
+        local pid = toPlayerId(playerId) or toPlayerId(source)
         if pid ~= nil then
             refusedLookWarned[pid] = nil
             lastAppearanceAt[pid] = nil

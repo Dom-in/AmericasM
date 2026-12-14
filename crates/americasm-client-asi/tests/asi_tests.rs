@@ -1954,18 +1954,18 @@ fn v1_1_1_dpi_hitbox_scaling_and_antialiased_ttf_fonts_preserve_mixed_case() {
     assert!(res.consumed);
     assert_eq!(res.command, Some(OverlayCommand::RefreshDirectory));
 
-    // 3. Embedded Outfit.ttf + Segoe UI + Consolas anti-aliased mixed-case rendering on Windows.
+    // 3. Embedded Inter faces + Segoe UI + Consolas anti-aliased mixed-case rendering on Windows.
     #[cfg(windows)]
     {
         assert!(
             is_embedded_outfit_loaded(),
-            "embedded Outfit.ttf must register via AddFontMemResourceEx"
+            "embedded Inter faces must register via AddFontMemResourceEx"
         );
         let outfit_face =
-            active_font_face_name(OverlayFont::Outfit, 16, 600).expect("Outfit GDI face");
+            active_font_face_name(OverlayFont::Outfit, 16, 600).expect("Inter GDI face");
         assert!(
-            outfit_face.to_ascii_lowercase().contains("outfit"),
-            "expected Outfit GDI face, got {outfit_face:?}"
+            outfit_face.to_ascii_lowercase().contains("inter"),
+            "expected Inter GDI face, got {outfit_face:?}"
         );
         let segoe_face =
             active_font_face_name(OverlayFont::SegoeUi, 15, 500).expect("Segoe UI GDI face");
@@ -2941,6 +2941,9 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
     assert!(resolved.ped_warp_into_vehicle_seat.is_some());
     assert!(resolved.veh_set_custom_rgb_color.is_some());
     assert!(resolved.weapon_fire_event_site.is_some());
+    // Driver input sync (optional, outside the count).
+    assert!(resolved.veh_control_read.is_some());
+    assert!(resolved.veh_control_write.is_some());
     // v10.3 weapon and health calls (optional, outside the count).
     assert!(resolved.ped_equip_weapon_request.is_some());
     assert!(resolved.ped_weapon_manager_get.is_some());

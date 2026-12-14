@@ -100,3 +100,14 @@ AddEventHandler("onResourceStart", function(resName)
         print("americasm-resmon client v2 overlay ready")
     end
 end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-resmon" then
+        if overlayVisible then
+            overlayVisible = false
+            if type(lib) == "table" and type(lib.hideTextUI) == "function" then
+                pcall(lib.hideTextUI)
+            end
+        end
+    end
+end)

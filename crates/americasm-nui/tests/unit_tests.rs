@@ -47,6 +47,21 @@ fn strict_virtual_host_url_origin_and_csp_validation() {
 }
 
 #[test]
+fn xml_namespace_identifiers_are_not_network_urls() {
+    // SVG files and CSS data-URI SVGs must declare this namespace; it is never fetched.
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><path d=\"M0 0\"/></svg>";
+    assert!(audit_nui_asset_csp("ui/assets/logo.svg", svg).is_ok());
+    let css = ".x{background:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>\")}";
+    assert!(audit_nui_asset_csp("ui/style.css", css).is_ok());
+    let css_encoded = ".x{background:url(\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E\")}";
+    assert!(audit_nui_asset_csp("ui/style.css", css_encoded).is_ok());
+    // Anything that only starts like a namespace is still a real URL.
+    assert!(audit_nui_asset_csp("ui/app.js", "fetch('http://www.w3.org/2000/svg/../x')").is_err());
+    assert!(audit_nui_asset_csp("ui/app.js", "fetch('http://www.w3.org/2000/svg.evil.tld')").is_err());
+    assert!(audit_nui_asset_csp("ui/app.js", "fetch('http://www.w3.org/')").is_err());
+}
+
+#[test]
 fn fivem_style_callback_urls_pass_the_audit_but_other_hosts_do_not() {
     let res = Some("my-hud");
     // The usual FiveM page patterns: the host is the page's own resource.
@@ -1439,4 +1454,29 @@ fn f07_set_frame_hidden_encodes_coalesces_releases_focus_and_blocks_hidden_focus
     nui.set_nui_focus_for("bank-ui", true, true);
     assert!(nui.focus().has_focus);
     assert_eq!(nui.focus_owner(), Some("bank-ui"));
+}
+
+#[test]
+fn audio_mute_is_native_only_coalesces_and_is_idempotent() {
+    use americasm_nui::webview2::{BoundedNuiCommandQueue, encode_host_cmd_json};
+    use americasm_nui::NuiHostCmd;
+
+    // Applied by the native webview (`put_IsMuted`), never sent to the page as JSON.
+    assert_eq!(encode_host_cmd_json(&NuiHostCmd::SetAudioMuted { muted: true }), None);
+
+    // Only the last of several queued mute changes is kept.
+    let mut q = BoundedNuiCommandQueue::new();
+    q.push(NuiHostCmd::SetAudioMuted { muted: true });
+    q.push(NuiHostCmd::SetAudioMuted { muted: false });
+    q.push(NuiHostCmd::SetAudioMuted { muted: true });
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.coalesced_count(), 2);
+
+    let mut nui = NuiManager::new_headless();
+    assert!(!nui.is_audio_muted());
+    assert!(nui.set_audio_muted(true));
+    assert!(!nui.set_audio_muted(true), "idempotent mute");
+    assert!(nui.is_audio_muted());
+    assert!(nui.set_audio_muted(false));
+    assert!(!nui.is_audio_muted());
 }
