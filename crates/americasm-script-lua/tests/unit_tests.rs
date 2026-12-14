@@ -882,6 +882,99 @@ end)
 }
 
 #[test]
+fn mysql_modify_and_change_column_reach_the_bridge_as_column_changes() {
+    use americasm_scripting::{ColumnChange, DbBridge, DbRow, DbValue};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct ColDb {
+        changes: Mutex<Vec<(String, ColumnChange)>>,
+        other_calls: Mutex<usize>,
+    }
+
+    impl DbBridge for ColDb {
+        fn query(&self, _: &str, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, String> {
+            *self.other_calls.lock().unwrap() += 1;
+            Ok(Vec::new())
+        }
+
+        fn execute(&self, _: &str, _: &str, _: &[DbValue]) -> Result<u64, String> {
+            *self.other_calls.lock().unwrap() += 1;
+            Ok(1)
+        }
+
+        fn change_column(&self, resource: &str, change: &ColumnChange) -> Result<(), String> {
+            self.changes
+                .lock()
+                .unwrap()
+                .push((resource.to_owned(), change.clone()));
+            if change.column == "broken" {
+                return Err("NOT NULL constraint failed, nothing changed".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    let db = Arc::new(ColDb::default());
+    let (dir, bundle) = make_resource(
+        "lua_mysql_modify_test",
+        "garage-mod",
+        r#"
+RegisterNetEvent("col:run", function()
+    local res = MySqlExecute("ALTER TABLE `users` CHANGE `note` `memo` TEXT NOT NULL DEFAULT ''")
+    GlobalState.col_changed = type(res) == "table" and res.affectedRows == 0
+    local ok_fail = pcall(MySqlExecute, "ALTER TABLE users MODIFY broken INT NOT NULL")
+    GlobalState.col_fail_raised = not ok_fail
+    -- Inside a transaction the change is refused before anything runs.
+    local ok_tx = pcall(MySqlTransaction, { { "ALTER TABLE users MODIFY money BIGINT", nil } })
+    GlobalState.col_tx_refused = not ok_tx
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(db.clone()));
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            hard_budget_us: 200_000,
+            ..LuaSandboxConfig::default()
+        },
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "col:run".to_owned(),
+            source: Some(PlayerId(1)),
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    for key in ["col_changed", "col_fail_raised", "col_tx_refused"] {
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, key),
+            Some(BagValue::Bool(true)),
+            "{key}"
+        );
+    }
+    let changes = db.changes.lock().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].0, "mysql");
+    assert_eq!(
+        changes[0].1,
+        ColumnChange {
+            table: "res_mysql__users".to_owned(),
+            column: "note".to_owned(),
+            new_name: "memo".to_owned(),
+            column_type: "TEXT".to_owned(),
+            constraints: "NOT NULL DEFAULT ''".to_owned(),
+        }
+    );
+    assert_eq!(*db.other_calls.lock().unwrap(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn server_lua_db_query_and_execute_parameterized_and_client_gated() {
     use americasm_scripting::{DbBridge, DbRow, DbValue};
     use std::sync::{Arc, Mutex};

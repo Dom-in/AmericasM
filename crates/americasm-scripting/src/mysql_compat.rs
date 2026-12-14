@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::{DbValue, resource_db_table_prefix};
+use crate::db::{ColumnChange, DbValue, resource_db_table_prefix};
 
 /// Resource name whose table namespace (`res_mysql__*`) all MySQL-style calls share.
 pub const MYSQL_SHARED_RESOURCE: &str = "mysql";
@@ -610,8 +610,16 @@ fn normalize_verb(toks: &mut Vec<Tok>) -> Result<MySqlVerb, String> {
         "DROP" if is_kw_at(toks, 1, "INDEX") => Ok(MySqlVerb::DropIndex),
         "ALTER" if is_add_column_statement(toks) => Ok(MySqlVerb::AddColumn),
         "ALTER" if is_alter_change_statement(toks) => Ok(MySqlVerb::AlterTable),
+        "ALTER" if is_column_change_statement(toks) => Err(
+            "ALTER TABLE ... MODIFY / CHANGE runs as a statement of its own (MySQL.query, MySQL.update, ...), not inside a transaction"
+                .to_owned(),
+        ),
+        "ALTER" if is_kw_at(toks, alter_action_at(toks), "ALTER") => Err(
+            "ALTER TABLE ... ALTER [COLUMN] (SET / DROP DEFAULT) is not available; use MODIFY [COLUMN] c <full definition>"
+                .to_owned(),
+        ),
         "ALTER" => Err(
-            "ALTER TABLE is available as ADD [COLUMN] <definition>, DROP [COLUMN] c, RENAME COLUMN a TO b or RENAME TO t; put keys in the CREATE TABLE statement or use CREATE INDEX"
+            "ALTER TABLE is available as ADD [COLUMN] <definition>, DROP [COLUMN] c, RENAME COLUMN a TO b, RENAME TO t, MODIFY [COLUMN] c <definition> or CHANGE [COLUMN] a b <definition>, one change per statement; put keys in the CREATE TABLE statement or use CREATE INDEX"
                 .to_owned(),
         ),
         "" => Err("SQL must start with a statement keyword".to_owned()),
@@ -723,6 +731,77 @@ fn rewrite_alter_change(toks: &mut Vec<Tok>, prefix: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `ALTER TABLE t MODIFY [COLUMN] c <definition>` or `CHANGE [COLUMN] old new <definition>`
+/// (one column, `FIRST` / `AFTER x` ignored), as a [`ColumnChange`] for
+/// [`crate::db::DbBridge::change_column`]. `None` when `sql` is not such a statement.
+pub fn translate_mysql_column_change(sql: &str) -> Option<Result<ColumnChange, String>> {
+    let toks = lex(sql).ok()?;
+    is_column_change_statement(&toks).then(|| column_change(toks))
+}
+
+/// Index of the action word after `ALTER TABLE [db.]t`.
+fn alter_action_at(toks: &[Tok]) -> usize {
+    if is_sym_at(toks, 3, ".") { 5 } else { 3 }
+}
+
+fn is_column_change_statement(toks: &[Tok]) -> bool {
+    let at = alter_action_at(toks);
+    is_kw_at(toks, 0, "ALTER")
+        && is_kw_at(toks, 1, "TABLE")
+        && (is_kw_at(toks, at, "MODIFY") || is_kw_at(toks, at, "CHANGE"))
+}
+
+fn column_change(mut toks: Vec<Tok>) -> Result<ColumnChange, String> {
+    let prefix = shared_table_prefix();
+    rewrite_functions(&mut toks)?;
+    prefix_name_at(&mut toks, 2, &prefix)?;
+    let table = toks[2].name().unwrap_or_default().to_ascii_lowercase();
+    let change = is_kw_at(&toks, 3, "CHANGE");
+    let mut at = 4;
+    if is_kw_at(&toks, at, "COLUMN") {
+        at += 1;
+    }
+    let old = toks
+        .get(at)
+        .filter(|t| t.name().is_some())
+        .cloned()
+        .ok_or_else(|| "MODIFY / CHANGE needs a column name".to_owned())?;
+    if change {
+        at += 1;
+    }
+    let mut def = toks[at..].to_vec();
+    if split_top_level(&def).len() > 1 {
+        return Err("change one column per ALTER TABLE statement".to_owned());
+    }
+    if def.last().is_some_and(|t| t.is_kw("FIRST")) {
+        def.pop();
+    } else if def.len() >= 2 && def[def.len() - 2].is_kw("AFTER") {
+        def.truncate(def.len() - 2);
+    }
+    if def.len() < 2 || def[0].name().is_none() {
+        return Err("MODIFY / CHANGE needs a column name and type".to_owned());
+    }
+    let mut col = rewrite_column_def(&def)?;
+    rewrite_tables(&mut col, &prefix);
+    let type_end = if is_sym_at(&col, 2, "(") {
+        matching_paren(&col, 2)? + 1
+    } else {
+        2
+    };
+    let name_of = |t: &Tok| emit(std::slice::from_ref(t), &MySqlParams::None).map(|(s, _)| s);
+    let piece = |toks: &[Tok]| {
+        emit(toks, &MySqlParams::None)
+            .map(|(s, _)| s)
+            .map_err(|e| format!("MODIFY / CHANGE takes no parameters: {e}"))
+    };
+    Ok(ColumnChange {
+        table,
+        column: name_of(&old)?,
+        new_name: name_of(&col[0])?,
+        column_type: piece(&col[1..type_end])?,
+        constraints: piece(&col[type_end..])?,
+    })
+}
 /// `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] col def [FIRST | AFTER x]` in the form SQLite
 /// accepts: one column, a constant default, `NOT NULL` only with a default.
 fn rewrite_add_column(toks: &mut Vec<Tok>) -> Result<(), String> {
@@ -2092,5 +2171,212 @@ COMMIT;
             validate_resource_sql(MYSQL_SHARED_RESOURCE, "SELECT * FROM characters", 0, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn modify_and_change_column_become_column_changes() {
+        let cc = |sql: &str| {
+            translate_mysql_column_change(sql)
+                .unwrap_or_else(|| panic!("not a column change: {sql}"))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        };
+        let c = cc(
+            "ALTER TABLE `users` MODIFY COLUMN `money` BIGINT(20) UNSIGNED NOT NULL DEFAULT 0 AFTER `id`",
+        );
+        assert_eq!(c.table, "res_mysql__users");
+        assert_eq!((c.column.as_str(), c.new_name.as_str()), ("money", "money"));
+        assert_eq!(c.column_type, "BIGINT ( 20 )");
+        assert_eq!(c.constraints, "NOT NULL DEFAULT 0");
+        let c =
+            cc("ALTER TABLE db.users CHANGE `group` `grade` varchar(50) NOT NULL DEFAULT 'user'");
+        assert_eq!(c.table, "res_mysql__users");
+        assert_eq!(
+            (c.column.as_str(), c.new_name.as_str()),
+            ("group_amkw", "grade")
+        );
+        assert_eq!(c.column_type, "varchar ( 50 )");
+        assert_eq!(c.constraints, "NOT NULL DEFAULT 'user'");
+        let c = cc("ALTER TABLE users MODIFY id int(11) NOT NULL AUTO_INCREMENT FIRST");
+        assert_eq!(
+            (c.column_type.as_str(), c.constraints.as_str()),
+            ("INTEGER", "NOT NULL")
+        );
+        let c = cc("ALTER TABLE users MODIFY status ENUM('a','b') COLLATE utf8mb4_bin");
+        assert_eq!(
+            (c.column_type.as_str(), c.constraints.as_str()),
+            ("TEXT", "")
+        );
+        let c = cc("ALTER TABLE users MODIFY price DECIMAL(10,2) NULL");
+        assert_eq!(
+            (c.column_type.as_str(), c.constraints.as_str()),
+            ("DECIMAL ( 10 , 2 )", "NULL")
+        );
+
+        for (sql, needle) in [
+            ("ALTER TABLE users MODIFY a INT, MODIFY b INT", "one column"),
+            ("ALTER TABLE users MODIFY a", "name and type"),
+            ("ALTER TABLE users MODIFY a INT DEFAULT ?", "no parameters"),
+            ("ALTER TABLE users CHANGE a", "name and type"),
+        ] {
+            let err = translate_mysql_column_change(sql)
+                .expect(sql)
+                .expect_err(sql);
+            assert!(err.contains(needle), "{sql}: {err}");
+        }
+        for sql in [
+            "ALTER TABLE users ADD x INT",
+            "ALTER TABLE users DROP COLUMN x",
+            "SELECT modify FROM t",
+        ] {
+            assert!(translate_mysql_column_change(sql).is_none(), "{sql}");
+        }
+        // Inside a transaction (translate_mysql) the change is refused with a reason.
+        let err =
+            translate_mysql("ALTER TABLE users MODIFY x INT", &MySqlParams::None).unwrap_err();
+        assert!(err.contains("not inside a transaction"), "{err}");
+        let err = translate_mysql(
+            "ALTER TABLE users ALTER COLUMN x SET DEFAULT 1",
+            &MySqlParams::None,
+        )
+        .unwrap_err();
+        assert!(err.contains("use MODIFY"), "{err}");
+    }
+
+    /// Runs a column change against a fake database that records the statements.
+    fn plan(create: &str, indexes: &[&str], sql: &str) -> Result<Vec<String>, String> {
+        use crate::db::{TableSchema, run_column_change};
+        let change = translate_mysql_column_change(sql).expect("column change")?;
+        let mut schema = TableSchema {
+            create_sql: tr(create, MySqlParams::None).sql,
+            index_sqls: indexes.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let ran = std::cell::RefCell::new(Vec::new());
+        let renamed = std::cell::RefCell::new(None::<(String, String)>);
+        run_column_change(
+            MYSQL_SHARED_RESOURCE,
+            &change,
+            &mut |table| {
+                if table != "res_mysql__users" {
+                    return Ok(None);
+                }
+                if let Some((from, to)) = renamed.borrow().as_ref() {
+                    schema.create_sql = schema
+                        .create_sql
+                        .replace(&format!(" {from} "), &format!(" {to} "));
+                }
+                Ok(Some(schema.clone()))
+            },
+            &mut |sql| {
+                let words: Vec<&str> = sql.split_whitespace().collect();
+                if words.get(3) == Some(&"RENAME") && words.get(4) == Some(&"COLUMN") {
+                    *renamed.borrow_mut() = Some((words[5].to_owned(), words[7].to_owned()));
+                }
+                ran.borrow_mut().push(sql.to_owned());
+                Ok(())
+            },
+        )?;
+        Ok(ran.into_inner())
+    }
+
+    #[test]
+    fn column_change_rebuilds_the_table_and_keeps_its_keys() {
+        let users = "CREATE TABLE users (id int(11) NOT NULL AUTO_INCREMENT, identifier varchar(60) NOT NULL, money int(11) DEFAULT 0, note varchar(10), PRIMARY KEY (id), UNIQUE KEY identifier (identifier))";
+        let idx = "CREATE INDEX res_mysql__idx_money ON res_mysql__users ( money )";
+        let steps = plan(
+            users,
+            &[idx],
+            "ALTER TABLE users MODIFY money BIGINT NOT NULL DEFAULT 5",
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                "CREATE TABLE res_mysql__users_amrebuild (id INTEGER NOT NULL, identifier varchar ( 60 ) NOT NULL, money BIGINT NOT NULL DEFAULT 5, note varchar ( 10 ), PRIMARY KEY ( id ), UNIQUE ( identifier ))",
+                "INSERT INTO res_mysql__users_amrebuild (id, identifier, money, note) SELECT id, identifier, money, note FROM res_mysql__users",
+                "DROP TABLE res_mysql__users",
+                "ALTER TABLE res_mysql__users_amrebuild RENAME TO res_mysql__users",
+                idx,
+            ]
+        );
+        // CHANGE renames first (SQLite updates indexes and keys), then rebuilds.
+        let steps = plan(
+            users,
+            &[],
+            "ALTER TABLE users CHANGE note memo TEXT NOT NULL DEFAULT ''",
+        )
+        .unwrap();
+        assert_eq!(
+            steps[0],
+            "ALTER TABLE res_mysql__users RENAME COLUMN note TO memo"
+        );
+        assert!(
+            steps[1].contains(", memo TEXT NOT NULL DEFAULT '',"),
+            "{}",
+            steps[1]
+        );
+        assert!(
+            steps[2].contains("SELECT id, identifier, money, memo FROM"),
+            "{}",
+            steps[2]
+        );
+        // The table-level primary key stays the only one, and the id stays SQLite's row number.
+        let steps = plan(
+            users,
+            &[],
+            "ALTER TABLE users MODIFY id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY",
+        )
+        .unwrap();
+        assert!(
+            steps[0].contains("(id INTEGER NOT NULL, identifier"),
+            "{}",
+            steps[0]
+        );
+        // An inline key stays when the new definition leaves it out.
+        let inline = "CREATE TABLE users (id INTEGER PRIMARY KEY, code varchar(5) UNIQUE)";
+        let steps = plan(inline, &[], "ALTER TABLE users MODIFY id INT(11) NOT NULL").unwrap();
+        assert!(
+            steps[0].contains("(id INTEGER NOT NULL PRIMARY KEY, code"),
+            "{}",
+            steps[0]
+        );
+        let steps = plan(inline, &[], "ALTER TABLE users MODIFY code varchar(10)").unwrap();
+        assert!(
+            steps[0].contains("code varchar ( 10 ) UNIQUE)"),
+            "{}",
+            steps[0]
+        );
+
+        for (sql, needle) in [
+            ("ALTER TABLE users MODIFY nope INT", "no column 'nope'"),
+            ("ALTER TABLE others MODIFY money INT", "does not exist"),
+            (
+                "ALTER TABLE users CHANGE note money INT",
+                "already has a column 'money'",
+            ),
+        ] {
+            let err = plan(users, &[], sql).expect_err(sql);
+            assert!(err.contains(needle), "{sql}: {err}");
+        }
+        // Outside the namespace nothing runs.
+        let change = ColumnChange {
+            table: "characters".to_owned(),
+            column: "money".to_owned(),
+            new_name: "money".to_owned(),
+            column_type: "INT".to_owned(),
+            constraints: String::new(),
+        };
+        let mut ran = 0;
+        let err = crate::db::run_column_change(
+            MYSQL_SHARED_RESOURCE,
+            &change,
+            &mut |_| Ok(None),
+            &mut |_| {
+                ran += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("outside resource namespace"), "{err}");
+        assert_eq!(ran, 0);
     }
 }

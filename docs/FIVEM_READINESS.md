@@ -28,7 +28,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
 | Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; other `data_file` types are not loaded yet. |
-| MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No `ALTER TABLE` beyond adding columns; transactions do not roll back. See [MySQL](#mysql). |
+| MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No stored procedures, triggers or views; transactions do not roll back. See [MySQL](#mysql). |
 
 ---
 
@@ -114,7 +114,9 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 - Exports: `exports.oxmysql:query(...)` and the rest of its names (including `execute`, `fetchSync`, `scalar_async`), `exports['mysql-async']:mysql_fetch_all(...)`, `exports.ghmattimysql:execute(...)`.
 - Parameters: `?` with a list, or `@name` / `:name` with a table (keys with or without the `@`).
 
-**SQL that works:** MySQL syntax as scripts write it. Backtick names, `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE` with `VALUES(col)`, `NOW()`, `UNIX_TIMESTAMP()`, `CURDATE()`, `LAST_INSERT_ID()`, `IF()`, `TRUNCATE`, `SELECT ... FOR UPDATE`. `CREATE TABLE` accepts `AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, keys, character sets, comments and table options. `ALTER TABLE` with `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN a TO b` and `RENAME TO`, plus `CREATE [UNIQUE] INDEX` and `DROP INDEX` (index names are namespaced like tables).
+**SQL that works:** MySQL syntax as scripts write it. Backtick names, `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE` with `VALUES(col)`, `NOW()`, `UNIX_TIMESTAMP()`, `CURDATE()`, `LAST_INSERT_ID()`, `IF()`, `TRUNCATE`, `SELECT ... FOR UPDATE`. `CREATE TABLE` accepts `AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, keys, character sets, comments and table options. `ALTER TABLE` with `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN a TO b`, `RENAME TO`, `MODIFY [COLUMN] c <definition>` and `CHANGE [COLUMN] a b <definition>`, plus `CREATE [UNIQUE] INDEX` and `DROP INDEX` (index names are namespaced like tables).
+
+**`MODIFY` and `CHANGE`:** SQLite cannot change a column in place, so the table is rebuilt in one transaction: a new table with the new definition, the rows copied over, the old table replaced, its indexes made again. The column keeps its keys as in MySQL (a primary key or `UNIQUE` stays unless the new definition states it), and an `AUTO_INCREMENT` id keeps numbering rows. If anything fails, nothing changes: for example `NOT NULL` on a column that still holds `NULL`s, a value that breaks a `UNIQUE` key or a foreign key, or a copy that takes longer than the database write limit (a quarter of a second). `FIRST` / `AFTER` are accepted but the column keeps its place. A `MODIFY` or `CHANGE` runs as its own call, not inside `MySQL.transaction`.
 
 **Tables:** every MySQL-style resource shares one set of tables, the way FiveM resources share one MySQL database. They live in the server's SQLite file (`res_mysql__<table>`), next to the server's own data, which they cannot reach.
 
@@ -123,7 +125,7 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 **Limits:**
 
 - One statement per call, at most 16384 characters after conversion; long `INSERT`s in `.sql` files are split for you.
-- One change per `ALTER TABLE` (no `MODIFY`/`CHANGE`). Stored procedures, triggers and views are not available. In imported `.sql` files, unique indexes are folded into their `CREATE TABLE` and other indexes are left out (they only change speed); scripts can create them with `CREATE INDEX`.
+- One change per `ALTER TABLE`; `ALTER [COLUMN] c SET DEFAULT` / `DROP DEFAULT` is not available (use `MODIFY` with the full definition). Stored procedures, triggers and views are not available. In imported `.sql` files, unique indexes are folded into their `CREATE TABLE` and other indexes are left out (they only change speed); scripts can create them with `CREATE INDEX`.
 - `MySQL.transaction` runs its statements in order and stops at the first failure, but earlier statements stay applied.
 - Values come back as SQLite stores them: `TINYINT(1)` is a number (not `true` / `false`), dates are text.
 - At most 8 statements run per server tick per resource; calls from `CreateThread` and callbacks wait for the next tick automatically.
@@ -219,7 +221,7 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 
 ## Not yet available
 
-- MySQL features beyond the [limits](#mysql) above: `ALTER TABLE` changes other than adding columns, stored procedures, rollback.
+- MySQL features beyond the [limits](#mysql) above: stored procedures, rollback.
 - `data_file` game data other than vehicle names (handling, carcols, carvariations, layouts, audio, weapons, map data).
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.
