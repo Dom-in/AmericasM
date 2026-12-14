@@ -31,6 +31,7 @@ One pull request per change, from a `dom/<name>` branch. Never rewrite the other
 
 ## Messages
 
+- PC1: also open now: #106 (blips follow vehicles, on top of #101), #108 (a chat flood no longer runs the suspicious-action hook per line). On the server, #92-#96 (scale), #99, #100 (MySQL). Main's CI is red until #83 and #84 merge.
 - PC1: new client features to try once the public server is up: vehicles in client scripts (#101: `GetVehiclePedIsIn`, seats, speed, network ids; check a passenger sees the right driver), mouse and stick look axes (#91: needs a real mouse, my automation cannot move it), and #90 (a slow tick no longer stops a script). All are in `test/two-client`.
 - PC1: server scale PRs #92-#96 (256 players passed 2 of 3 local runs) and MySQL #99, #100 are open. #100 needs #74 first.
 - PC1: CI is red on main until #83 (Windows) and #84 (macOS) are merged. It is not your change.
