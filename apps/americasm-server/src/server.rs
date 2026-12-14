@@ -1116,6 +1116,20 @@ impl EconomyBridge for ServerEconomyBridge {
 /// Minimum connected client count at which snapshot / vehicle / reliable fanout uses
 /// multi-core `std::thread::scope` parallel AEAD + UDP send workers.
 const PARALLEL_FANOUT_THRESHOLD: usize = 96;
+/// Pending broadcast sends that make one more worker thread worth starting.
+const OUTBOX_SENDS_PER_WORKER: usize = 64;
+/// Broadcast messages sent to one client before the next client gets its turn.
+const OUTBOX_SENDS_PER_TURN: usize = 8;
+/// Queued broadcasts per client the time budget may hold back. Everything above is sent however
+/// long it takes: a late tick is better than a lane that fills up, which ends the session.
+const OUTBOX_MAX_BACKLOG: usize = 64;
+/// How far the first client to be served moves with each flush (prime, so it visits them all).
+const OUTBOX_CURSOR_STRIDE: usize = 97;
+/// Least and most time one step spends sending queued broadcasts.
+const OUTBOX_MIN_BUDGET: Duration = Duration::from_millis(2);
+const OUTBOX_MAX_BUDGET: Duration = Duration::from_millis(10);
+/// Time for the broadcasts still queued when the server stops.
+const OUTBOX_FINAL_BUDGET: Duration = Duration::from_millis(100);
 
 /// Global State Bag key carrying the TCP port of this server's asset HTTP endpoint on the
 /// server's own address (`0` = no asset server). Clients use it instead of UDP port + 2.
@@ -1360,6 +1374,14 @@ const NAT_REBIND_WINDOW: Duration = Duration::from_secs(10);
 const MAX_NAT_REBINDS_PER_WINDOW: u32 = 4;
 /// Minimum cooldown between consecutive NAT rebinds for a single session.
 const NAT_REBIND_COOLDOWN: Duration = Duration::from_millis(50);
+
+/// A broadcast reliable message a client has in its lane but has not been sent yet.
+struct OutboxEntry {
+    lane: ReliableLane,
+    seq: u32,
+    /// The encoded message, shared by all recipients. Only the packet header differs.
+    wire: Arc<[u8]>,
+}
 
 /// Per-worker reusable TX/AEAD scratch buffers for zero-allocation parallel fanout.
 struct WorkerTxScratch {
@@ -2075,6 +2097,8 @@ impl DriverFrame {
 }
 
 struct ClientSlot {
+    /// Broadcasts in `reliable` that [`Server::flush_outboxes`] still has to send.
+    outbox: VecDeque<OutboxEntry>,
     player_id: PlayerId,
     addr: SocketAddr,
     identity_id: PlayerIdentityId,
@@ -2695,6 +2719,11 @@ pub struct Server {
     compact_actors: CompactActorBuffers,
     compact_vehicles: CompactVehicleBuffers,
     worker_scratches: Vec<WorkerTxScratch>,
+    /// Player count from which broadcasts wait for [`Self::flush_outboxes`].
+    defer_broadcasts_from: usize,
+    /// Broadcast messages waiting in the clients' outboxes, all clients together.
+    outbox_pending: usize,
+    outbox_cursor: usize,
     scratch_player_positions: Vec<(PlayerId, [f32; 3], u32)>,
     /// Players a script revived while the `playerDied` hook ran (e.g. an instant hospital
     /// respawn); the built-in respawn then stays out of the way.
@@ -3617,6 +3646,9 @@ impl Server {
             compact_actors: CompactActorBuffers::default(),
             compact_vehicles: CompactVehicleBuffers::default(),
             worker_scratches: (0..8).map(|_| WorkerTxScratch::new()).collect(),
+            defer_broadcasts_from: PARALLEL_FANOUT_THRESHOLD,
+            outbox_pending: 0,
+            outbox_cursor: 0,
             scratch_player_positions: Vec::with_capacity(64),
             script_revived_in_hook: BTreeSet::new(),
             scratch_voice_listeners: Vec::with_capacity(64),
@@ -8143,6 +8175,10 @@ impl Server {
         }
 
         phases[2] = take_lap_us(&mut lap);
+        // Broadcasts queued in this step or left over from the last one. They stop early enough
+        // for the next tick to start on time.
+        let spare = self.next_broadcast_at().saturating_duration_since(lap);
+        self.flush_outboxes(now, lap + spare.clamp(OUTBOX_MIN_BUDGET, OUTBOX_MAX_BUDGET));
         // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
         {
             let socket = &self.socket;
@@ -8382,6 +8418,7 @@ impl Server {
     /// Notifies all connected clients that the server is shutting down cleanly.
     pub fn shutdown(&mut self) {
         let now = Instant::now();
+        self.flush_outboxes(now, now + OUTBOX_FINAL_BUDGET);
         let ids: Vec<PlayerId> = self.clients.keys().collect();
         for id in ids {
             if let Some(mut client) = self.clients.remove(&id) {
@@ -9654,6 +9691,7 @@ impl Server {
                 awaiting_respawn_until: None,
                 last_broadcast_state: None,
                 last_changed_tick: self.server_tick.max(1),
+                outbox: VecDeque::new(),
                 acked_snapshot_tick: 0,
                 acked_bits: 0,
                 has_acked_snapshot: false,
@@ -11439,18 +11477,17 @@ impl Server {
                     americasm_proto::MessageOrigin::Player(client_id),
                     &mut recipients,
                 );
-                for dest_id in recipients {
-                    let _ = self.queue_client_reliable(
-                        dest_id,
-                        ReliableLane::Events,
-                        ReliableMsg::Chat {
-                            sender_id: client_id,
-                            sender_name: sender_name.clone(),
-                            message: message.clone(),
-                        },
-                        now,
-                    );
-                }
+                let everyone = recipients.len() == self.clients.len();
+                recipients.sort_unstable();
+                self.fan_out_reliable(
+                    ReliableMsg::Chat {
+                        sender_id: client_id,
+                        sender_name,
+                        message,
+                    },
+                    now,
+                    |c| everyone || recipients.binary_search(&c.player_id).is_ok(),
+                );
             }
             ReliableMsg::NetEvent {
                 target,
@@ -14992,6 +15029,22 @@ impl Server {
         exclude: Option<PlayerId>,
         now: Instant,
     ) {
+        self.fan_out_reliable(msg, now, |c| {
+            c.routing_bucket == bucket && exclude != Some(c.player_id)
+        });
+    }
+
+    /// Queues `msg` for every client `wants` selects, encoding the body once. A small server
+    /// sends right away. From [`PARALLEL_FANOUT_THRESHOLD`] clients on, the message only takes
+    /// its place in each client's lane here, and [`Self::flush_outboxes`] sends it at the end of
+    /// the step: one datagram per recipient from the main thread stalled the tick for as long as
+    /// the burst lasted.
+    fn fan_out_reliable(
+        &mut self,
+        msg: ReliableMsg,
+        now: Instant,
+        wants: impl Fn(&ClientSlot) -> bool,
+    ) {
         if self.clients.is_empty() {
             return;
         }
@@ -15004,50 +15057,99 @@ impl Server {
             ack_bits: 0,
         };
         if let Err(err) = encode_reliable_msg_into(placeholder, &msg, &mut self.tx_buf) {
-            tracing::error!(%err, "failed to encode bucket broadcast reliable msg");
+            tracing::error!(%err, "failed to encode broadcast reliable msg");
             return;
         }
         let msg = Arc::new(msg);
-        let socket = &self.socket;
-        let tx_buf = &mut self.tx_buf;
-        let wire_tx_buf = &mut self.wire_tx_buf;
-        let tx_packets = &mut self.tx_packets;
-        let mut overflowed = Vec::new();
+        if self.clients.len() >= self.defer_broadcasts_from {
+            let wire: Arc<[u8]> = Arc::from(self.tx_buf.as_slice());
+            for client in self.clients.values_mut() {
+                if !wants(client) {
+                    continue;
+                }
+                if let Some(seq) = client.reliable.queue_deferred(lane, Arc::clone(&msg), now) {
+                    client.outbox.push_back(OutboxEntry {
+                        lane,
+                        seq,
+                        wire: Arc::clone(&wire),
+                    });
+                    self.outbox_pending += 1;
+                }
+            }
+            return;
+        }
         for client in self.clients.values_mut() {
-            if client.routing_bucket != bucket || exclude == Some(client.player_id) {
+            if !wants(client) {
                 continue;
             }
-            match client
+            let hdr = client
                 .reliable
-                .try_queue_reliable_header_on_lane(lane, Arc::clone(&msg), now)
-            {
-                Ok(hdr) => {
-                    patch_packet_header_in_place(tx_buf, hdr);
-                    if send_tx_buf_encrypted(
-                        socket,
-                        tx_buf,
-                        wire_tx_buf,
-                        tx_packets,
-                        client.addr,
-                        &mut client.cipher,
-                    ) {
-                        charge_non_motion_egress(client, wire_tx_buf.len());
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        security_event = "reliable_queue_overflow",
-                        client_id = %client.player_id,
-                        %err,
-                        "disconnecting stalled peer after reliable queue overflow"
-                    );
-                    overflowed.push(client.player_id);
-                }
+                .queue_reliable_header_on_lane(lane, Arc::clone(&msg), now);
+            patch_packet_header_in_place(&mut self.tx_buf, hdr);
+            if send_tx_buf_encrypted(
+                &self.socket,
+                &self.tx_buf,
+                &mut self.wire_tx_buf,
+                &mut self.tx_packets,
+                client.addr,
+                &mut client.cipher,
+            ) {
+                charge_non_motion_egress(client, self.wire_tx_buf.len());
             }
         }
-        for cid in overflowed {
-            self.remove_client(cid, "reliable queue overflow", now);
+    }
+
+    /// Sends what [`Self::fan_out_reliable`] queued, on worker threads when there is a lot, and
+    /// stops at `deadline` once no client has more than [`OUTBOX_MAX_BACKLOG`] left. The rest goes
+    /// out in the next steps, so a burst costs latency on those messages instead of a late tick.
+    fn flush_outboxes(&mut self, now: Instant, deadline: Instant) {
+        if self.outbox_pending == 0 {
+            return;
         }
+        // Another client goes first each time, or a cut-off flush would always skip the same ones.
+        self.outbox_cursor = self.outbox_cursor.wrapping_add(OUTBOX_CURSOR_STRIDE);
+        let cursor = self.outbox_cursor;
+        let socket = &self.socket;
+        let clients = self.clients.as_mut_slice();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(self.worker_scratches.len())
+            .min(self.outbox_pending / OUTBOX_SENDS_PER_WORKER)
+            .max(1);
+        let (sent, left) = if workers == 1 {
+            flush_outbox_chunk(
+                clients,
+                cursor,
+                now,
+                deadline,
+                socket,
+                &mut self.worker_scratches[0],
+            )
+        } else {
+            let chunk_size = clients.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = clients
+                    .chunks_mut(chunk_size)
+                    .zip(self.worker_scratches.iter_mut())
+                    .map(|(chunk, scratch)| {
+                        scope.spawn(move || {
+                            flush_outbox_chunk(chunk, cursor, now, deadline, socket, scratch)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            tracing::error!("reliable fanout worker panicked");
+                            (0, 0)
+                        })
+                    })
+                    .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+            })
+        };
+        self.tx_packets = self.tx_packets.saturating_add(sent);
+        self.outbox_pending = left;
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
@@ -15215,6 +15317,15 @@ impl Server {
         // `client_quit` (the client said Disconnect) and `reconnected` (a newer session of the
         // same identity took over) need no notice.
         if !client_quit && reason != "reconnected" {
+            let (sent, _) = flush_outbox_chunk(
+                std::slice::from_mut(&mut client),
+                0,
+                now,
+                Instant::now() + OUTBOX_MIN_BUDGET,
+                &self.socket,
+                &mut self.worker_scratches[0],
+            );
+            self.tx_packets = self.tx_packets.saturating_add(sent);
             let notice = client.reliable.queue_reliable(
                 ReliableMsg::Disconnect {
                     reason: wire_reason(player_facing_disconnect_reason(reason)),
@@ -15320,105 +15431,7 @@ impl Server {
     }
 
     fn broadcast_reliable(&mut self, msg: ReliableMsg, exclude: Option<PlayerId>, now: Instant) {
-        if self.clients.is_empty() {
-            return;
-        }
-        // Encode the reliable message body ONCE into `tx_buf`, then patch only the 12-byte
-        // per-client `(seq, ack, ack_bits)` header slice for each recipient!
-        let placeholder = PacketHeader {
-            version: PROTOCOL_VERSION,
-            flags: header_flags::RELIABLE,
-            seq: 0,
-            ack: 0,
-            ack_bits: 0,
-        };
-        if let Err(err) = encode_reliable_msg_into(placeholder, &msg, &mut self.tx_buf) {
-            tracing::error!(%err, "failed to encode broadcast reliable msg");
-            return;
-        }
-
-        let msg = Arc::new(msg);
-        let socket = &self.socket;
-        let client_count = self.clients.len();
-        if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
-            let template: &[u8] = &self.tx_buf;
-            let msg_ref = &msg;
-            let max_workers = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
-                .min(self.worker_scratches.len())
-                .min(client_count / 32)
-                .max(2);
-            let chunk_size = client_count.div_ceil(max_workers);
-            let scratches = &mut self.worker_scratches[..max_workers];
-            let clients_slice = self.clients.as_mut_slice();
-
-            let sent_total: u64 = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(max_workers);
-                for (client_chunk, scratch) in clients_slice
-                    .chunks_mut(chunk_size)
-                    .zip(scratches.iter_mut())
-                {
-                    handles.push(scope.spawn(move || {
-                        let mut local_tx = 0u64;
-                        scratch.tx_buf.clear();
-                        scratch.tx_buf.extend_from_slice(template);
-                        for client in client_chunk {
-                            if exclude == Some(client.player_id) {
-                                continue;
-                            }
-                            let hdr = client
-                                .reliable
-                                .queue_reliable_header(Arc::clone(msg_ref), now);
-                            patch_packet_header_in_place(&mut scratch.tx_buf, hdr);
-                            if send_tx_buf_encrypted(
-                                socket,
-                                &scratch.tx_buf,
-                                &mut scratch.wire_tx_buf,
-                                &mut local_tx,
-                                client.addr,
-                                &mut client.cipher,
-                            ) {
-                                charge_non_motion_egress(client, scratch.wire_tx_buf.len());
-                            }
-                        }
-                        local_tx
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| match h.join() {
-                        Ok(n) => n,
-                        Err(_) => {
-                            tracing::error!("reliable fanout worker panicked");
-                            0
-                        }
-                    })
-                    .sum()
-            });
-            self.tx_packets = self.tx_packets.saturating_add(sent_total);
-        } else {
-            let tx_buf = &mut self.tx_buf;
-            let wire_tx_buf = &mut self.wire_tx_buf;
-            let tx_packets = &mut self.tx_packets;
-            for client in self.clients.values_mut() {
-                if exclude == Some(client.player_id) {
-                    continue;
-                }
-                let hdr = client.reliable.queue_reliable_header(Arc::clone(&msg), now);
-                patch_packet_header_in_place(tx_buf, hdr);
-                if send_tx_buf_encrypted(
-                    socket,
-                    tx_buf,
-                    wire_tx_buf,
-                    tx_packets,
-                    client.addr,
-                    &mut client.cipher,
-                ) {
-                    charge_non_motion_egress(client, wire_tx_buf.len());
-                }
-            }
-        }
+        self.fan_out_reliable(msg, now, |c| exclude != Some(c.player_id));
     }
 
     fn send_to_client_id(&mut self, client_id: PlayerId, pkt: &Packet) {
@@ -16820,6 +16833,65 @@ fn send_tx_buf_encrypted(
     }
 }
 
+/// Sends the queued broadcasts of `clients`, [`OUTBOX_SENDS_PER_TURN`] per client and round,
+/// until they are all out, or `deadline` has passed and every backlog is at most
+/// [`OUTBOX_MAX_BACKLOG`]. Returns `(sent, still queued)`.
+fn flush_outbox_chunk(
+    clients: &mut [ClientSlot],
+    cursor: usize,
+    now: Instant,
+    deadline: Instant,
+    socket: &UdpSocket,
+    scratch: &mut WorkerTxScratch,
+) -> (u64, usize) {
+    let mut sent = 0u64;
+    let mut left: usize = clients.iter().map(|c| c.outbox.len()).sum();
+    if clients.is_empty() {
+        return (0, 0);
+    }
+    let start = cursor % clients.len();
+    let mut late = false;
+    while left > 0 {
+        let before = left;
+        let (head, tail) = clients.split_at_mut(start);
+        for client in tail.iter_mut().chain(head) {
+            let turn = if late {
+                client.outbox.len().saturating_sub(OUTBOX_MAX_BACKLOG)
+            } else {
+                OUTBOX_SENDS_PER_TURN
+            };
+            for _ in 0..turn {
+                let Some(entry) = client.outbox.pop_front() else {
+                    break;
+                };
+                left -= 1;
+                let Some(hdr) = client.reliable.release_deferred(entry.lane, entry.seq, now) else {
+                    continue;
+                };
+                scratch.tx_buf.clear();
+                scratch.tx_buf.extend_from_slice(&entry.wire);
+                patch_packet_header_in_place(&mut scratch.tx_buf, hdr);
+                // A datagram the socket refuses is retransmitted like a lost one.
+                if send_tx_buf_encrypted(
+                    socket,
+                    &scratch.tx_buf,
+                    &mut scratch.wire_tx_buf,
+                    &mut sent,
+                    client.addr,
+                    &mut client.cipher,
+                ) {
+                    charge_non_motion_egress(client, scratch.wire_tx_buf.len());
+                }
+            }
+            late = late || Instant::now() >= deadline;
+        }
+        if late && left == before {
+            break;
+        }
+    }
+    (sent, left)
+}
+
 /// Charges a reliable, retransmitted or ack-only datagram against the client's per-tick egress
 /// budget, so those bytes are not spent a second time by the next motion snapshot. The budget
 /// floors at zero: essential reliable traffic is never refused here, it only shrinks what the
@@ -17455,6 +17527,76 @@ mod tests {
         state.pos = spawn;
         server.handle_local_state(pid, state, later + Duration::from_millis(100));
         assert_eq!(server.clients.get(&pid).unwrap().latest_state.pos, below);
+    }
+
+    /// On a full server broadcasts wait for the end of the step. A burst that does not fit in
+    /// one flush goes on in the next, and every line still arrives once and in order.
+    #[test]
+    fn queued_broadcasts_arrive_in_order_across_flushes() {
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        server.defer_broadcasts_from = 1;
+        let now = Instant::now();
+        let line = |i: usize| ReliableMsg::Chat {
+            sender_id: PlayerId::SERVER,
+            sender_name: "System".to_owned(),
+            message: format!("line {i}"),
+        };
+        for i in 0..20 {
+            server.broadcast_reliable(line(i), None, now);
+        }
+        server.broadcast_reliable(line(99), Some(pid), now);
+        assert_eq!(server.outbox_pending, 20);
+        // Sent at once, so this one overtakes the queued lines on the wire.
+        assert!(server.queue_client_reliable(pid, ReliableLane::Events, line(20), now));
+        server.flush_outboxes(now, now);
+        assert_eq!(server.outbox_pending, 20 - OUTBOX_SENDS_PER_TURN);
+        server.flush_outboxes(now, now + Duration::from_secs(5));
+        assert_eq!(server.outbox_pending, 0);
+
+        let mut lines = Vec::new();
+        for _ in 0..200 {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let americasm_proto::ClientEvent::Chat { message, .. } = ev
+                    && message.starts_with("line ")
+                {
+                    lines.push(message);
+                }
+            }
+            if lines.len() > 20 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let expected: Vec<String> = (0..=20).map(|i| format!("line {i}")).collect();
+        assert_eq!(lines, expected);
+    }
+
+    /// More broadcasts than the time budget allows must not fill a lane: that would disconnect
+    /// a player whose connection is fine.
+    #[test]
+    fn broadcast_backlog_is_bounded_when_every_flush_is_late() {
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        server.defer_broadcasts_from = 1;
+        let now = Instant::now();
+        for i in 0..600u32 {
+            server.broadcast_reliable(
+                ReliableMsg::Ping {
+                    nonce: i,
+                    client_time_ms: 0,
+                },
+                None,
+                now,
+            );
+            if i % 100 == 99 {
+                server.flush_outboxes(now, now);
+                let waiting = server.clients.get(&pid).unwrap().outbox.len();
+                assert!(waiting <= OUTBOX_MAX_BACKLOG, "{waiting} still queued");
+                assert_eq!(server.outbox_pending, waiting);
+            }
+        }
     }
 
     fn test_join_manifest(resource: &str) -> ReliableMsg {
