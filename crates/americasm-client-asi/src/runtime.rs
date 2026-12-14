@@ -8806,6 +8806,14 @@ fn run_script_tick_inner(paused: bool) {
                 current_shop: None,
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
+                vehicles: crate::client_resources::script_vehicles(
+                    rt_ref
+                        .transport
+                        .local_player_id()
+                        .map(|lid| (lid, lp))
+                        .into_iter()
+                        .chain(rt_ref.scratch_remote_peds.iter().map(|(pid, st)| (*pid, st))),
+                ),
             };
             // `GetGroundZAt` (FiveM `GetGroundZFor_3dCoord`): the engine's ground probe, called
             // by the VM on this thread.

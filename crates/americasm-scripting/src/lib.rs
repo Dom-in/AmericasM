@@ -57,6 +57,7 @@ pub use host::{
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    ScriptVehicle,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
     SpawnWorldPropOpts, WorldEnvPatch, WorldEnvView, normalize_control_name,
 };

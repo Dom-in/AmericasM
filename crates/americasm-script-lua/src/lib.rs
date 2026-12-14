@@ -3990,6 +3990,79 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // Vehicles players sit in (the client snapshot's `vehicles`), by network id.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerVehicle",
+                lua.create_function(move |_, pid: Option<i64>| {
+                    let br = bridge.lock_recover();
+                    let Some(local) = br.local_player.as_ref() else {
+                        return Ok((0i64, -1i64));
+                    };
+                    let who = match pid {
+                        Some(raw) => match u16::try_from(raw) {
+                            Ok(id) => PlayerId(id),
+                            Err(_) => return Ok((0, -1)),
+                        },
+                        None => local.player_id,
+                    };
+                    Ok(local
+                        .vehicles
+                        .iter()
+                        .find_map(|v| {
+                            v.occupants
+                                .iter()
+                                .find(|(_, p)| *p == who)
+                                .map(|(seat, _)| (i64::from(v.net_id), i64::from(*seat)))
+                        })
+                        .unwrap_or((0, -1)))
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetVehicleState",
+                lua.create_function(move |lua, net_id: i64| {
+                    let br = bridge.lock_recover();
+                    let Some(v) = br.local_player.as_ref().and_then(|l| {
+                        l.vehicles.iter().find(|v| i64::from(v.net_id) == net_id)
+                    }) else {
+                        return Ok(Value::Nil);
+                    };
+                    let t = lua.create_table_with_capacity(0, 7)?;
+                    // Model keys are 64-bit; the bits pass through as one integer.
+                    t.set("model", v.model as i64)?;
+                    t.set("x", f64::from(v.pos[0]))?;
+                    t.set("y", f64::from(v.pos[1]))?;
+                    t.set("z", f64::from(v.pos[2]))?;
+                    t.set("heading", f64::from(v.heading))?;
+                    t.set("speed", f64::from(v.speed))?;
+                    let seats = lua.create_table()?;
+                    for (seat, p) in &v.occupants {
+                        seats.set(i64::from(*seat), i64::from(p.0))?;
+                    }
+                    t.set("occupants", seats)?;
+                    Ok(Value::Table(t))
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetKnownVehicles",
+                lua.create_function(move |lua, ()| {
+                    let br = bridge.lock_recover();
+                    let ids: Vec<i64> = br
+                        .local_player
+                        .as_ref()
+                        .map(|l| l.vehicles.iter().map(|v| i64::from(v.net_id)).collect())
+                        .unwrap_or_default();
+                    lua.create_sequence_from(ids)
+                })?,
+            )?;
+        }
         {
             let bridge = self.bridge.clone();
             globals.set(

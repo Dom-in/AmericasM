@@ -24,7 +24,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | NUI | Works | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, `SetNuiFocusKeepInput`. FiveM-style pages (`fetch("https://<resource>/cb")`, `GetParentResourceName()`) work through one script include. Any visual style is allowed in your own pages. |
 | Key bindings | Works | `RegisterKeyMapping` (`+cmd` / `-cmd`), saved per player, rebindable in F8. |
 | Controls (`IsControlPressed`) | Partial | `IsControlPressed` / `JustPressed` / `JustReleased` / `Released` with FiveM control ids, the `IsDisabledControl*` reads, `GetControlNormal`, `DisableControlAction`, `EnableControlAction`, `DisableAllControlActions`, `IsUsingKeyboard`, `IsInputDisabled`, `GetFrameTime`, `GetFrameCount`, plus `GetDistanceBetweenCoords`, `Vdist`, `Vdist2`, `GetHeadingFromVector_2d`. Mouse look and stick axes read 0. See [Controls](#controls). |
-| Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor`, `DrawMarker` and the blip setters (sprite, colour, scale, name, entity and radius blips). See [Player looks](#player-looks), [Blips](#blips) and [Markers](#markers) for what they map to. |
+| Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor`, `DrawMarker` and the blip setters (sprite, colour, scale, name, entity and radius blips). See [Player looks](#player-looks), [Blips](#blips), [Vehicles in client scripts](#vehicles-in-client-scripts) and [Markers](#markers) for what they map to. |
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
 | Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; other `data_file` types are not loaded yet. |
@@ -98,6 +98,17 @@ Client scripts make blips the FiveM way, and they show on the pause map and the 
 - **Display:** modes 0 and 1 hide the blip; the other modes show it on both the pause map and the minimap.
 - **Short range:** shown within 400 m.
 - **Kept only:** `SetBlipRoute`, `SetBlipRouteColour` (no GPS route yet) and `SetBlipCategory`.
+
+## Vehicles in client scripts
+
+Client scripts see the vehicles players sit in, their own included. A vehicle handle is the vehicle's network id plus `0x100000`, so it never equals a ped handle (a player server id).
+
+- `GetVehiclePedIsIn(ped, last)` (`last` keeps the local player's last vehicle after getting out), `GetVehiclePedIsUsing`, `IsPedInVehicle`, `GetPedInVehicleSeat` (-1 is the driver), `IsVehicleSeatFree`.
+- `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed` (metres per second; a ped in a vehicle reads the vehicle's speed, on foot 0), `GetEntityModel`, `DoesEntityExist`, `IsEntityAVehicle`, `IsEntityAPed`.
+- `NetworkGetNetworkIdFromEntity`, `NetworkGetEntityFromNetworkId`, `NetworkDoesNetworkIdExist`, `VehToNet`, `NetToVeh`, and `GetGamePool("CVehicle")`.
+- Under them: `GetPlayerVehicle([player])` (network id and seat, driver 0), `GetVehicleState(netId)` (model, position, heading in radians, speed, occupants by seat) and `GetKnownVehicles()`.
+
+What a vehicle reports comes from its players: its driver if it has one. A vehicle nobody sits in is not seen yet, and the vehicle setters (engine, doors, colours, ...) are not covered.
 
 ## Markers
 

@@ -407,14 +407,142 @@ function Compat.GetPlayerNameClient(player)
     return "Player " .. pid
 end
 
---- `GetEntityCoords(ped)` as a vector3 (player peds only).
+-- Vehicles. A vehicle handle is its network id plus `Compat.VEHICLE_HANDLE_BASE`, so it never
+-- equals a ped handle (a player server id). The client sees the vehicles players sit in.
+Compat.VEHICLE_HANDLE_BASE = 0x100000
+
+--- The network id behind a vehicle handle, or nil.
+function Compat.VehicleNetId(entity)
+    local h = math.tointeger(tonumber(entity))
+    if h and h > Compat.VEHICLE_HANDLE_BASE then
+        return h - Compat.VEHICLE_HANDLE_BASE
+    end
+    return nil
+end
+
+--- The host's view of a vehicle handle (`GetVehicleState`), or nil.
+function Compat.VehicleState(entity)
+    local net = Compat.VehicleNetId(entity)
+    if not net or type(GetVehicleState) ~= "function" then
+        return nil
+    end
+    return GetVehicleState(net)
+end
+
+local function pedPlayer(ped)
+    local pid = math.tointeger(tonumber(ped))
+    if pid == nil or pid == -1 then
+        return Compat.LocalServerId()
+    end
+    return pid
+end
+
+local lastLocalVehicle = nil
+
+function Compat.GetVehiclePedIsIn(ped, lastVehicle)
+    if type(GetPlayerVehicle) ~= "function" then
+        return 0
+    end
+    local pid = pedPlayer(ped)
+    local net = math.tointeger(GetPlayerVehicle(pid)) or 0
+    local isLocal = pid == Compat.LocalServerId()
+    if net > 0 then
+        if isLocal then
+            lastLocalVehicle = net
+        end
+        return Compat.VEHICLE_HANDLE_BASE + net
+    end
+    if lastVehicle and isLocal and lastLocalVehicle then
+        return Compat.VEHICLE_HANDLE_BASE + lastLocalVehicle
+    end
+    return 0
+end
+
+function Compat.IsPedInVehicle(ped, vehicle, _atGetIn)
+    local v = math.tointeger(tonumber(vehicle))
+    return v ~= nil and v ~= 0 and Compat.GetVehiclePedIsIn(ped, false) == v
+end
+
+--- Seat -1 is the driver, 0 and up the passengers (the host counts the driver as 0).
+function Compat.GetPedInVehicleSeat(vehicle, seat)
+    local st = Compat.VehicleState(vehicle)
+    local s = math.tointeger(tonumber(seat))
+    if not st or s == nil or type(st.occupants) ~= "table" then
+        return 0
+    end
+    return math.tointeger(st.occupants[s + 1]) or 0
+end
+
+function Compat.IsVehicleSeatFree(vehicle, seat)
+    return Compat.VehicleState(vehicle) ~= nil and Compat.GetPedInVehicleSeat(vehicle, seat) == 0
+end
+
+--- Metres per second. A ped reads its vehicle's speed; on foot it reads 0.
+function Compat.GetEntitySpeed(entity)
+    local st = Compat.VehicleState(entity)
+    if not st then
+        local veh = Compat.GetVehiclePedIsIn(entity, false)
+        st = veh ~= 0 and Compat.VehicleState(veh) or nil
+    end
+    return st and (tonumber(st.speed) or 0.0) or 0.0
+end
+
+function Compat.GetEntityModel(entity)
+    local st = Compat.VehicleState(entity)
+    return st and (math.tointeger(st.model) or 0) or 0
+end
+
+function Compat.IsEntityAVehicle(entity)
+    return Compat.VehicleState(entity) ~= nil
+end
+
+function Compat.IsEntityAPed(entity)
+    return Compat.VehicleNetId(entity) == nil and Compat.DoesEntityExist(entity)
+end
+
+function Compat.NetworkGetNetworkIdFromEntity(entity)
+    return Compat.VehicleNetId(entity) or 0
+end
+
+function Compat.NetworkGetEntityFromNetworkId(netId)
+    local net = math.tointeger(tonumber(netId))
+    if not net or net <= 0 or type(GetVehicleState) ~= "function" or GetVehicleState(net) == nil then
+        return 0
+    end
+    return Compat.VEHICLE_HANDLE_BASE + net
+end
+
+function Compat.NetworkDoesNetworkIdExist(netId)
+    return Compat.NetworkGetEntityFromNetworkId(netId) ~= 0
+end
+
+--- `GetGamePool("CVehicle")`: the vehicles players sit in. Other pools are empty.
+function Compat.GetGamePool(pool)
+    local out = {}
+    if pool == "CVehicle" and type(GetKnownVehicles) == "function" then
+        for _, net in ipairs(GetKnownVehicles()) do
+            out[#out + 1] = Compat.VEHICLE_HANDLE_BASE + net
+        end
+    end
+    return out
+end
+
+--- `GetEntityCoords(entity)` as a vector3: player peds and the vehicles players sit in.
 function Compat.GetEntityCoordsVec(entity)
+    local st = Compat.VehicleState(entity)
+    if st then
+        return Compat.vector3(st.x or 0.0, st.y or 0.0, st.z or 0.0)
+    end
     local x, y, z = Compat.GetEntityCoords(entity == Compat.LocalServerId() and -1 or entity)
     return Compat.vector3(x, y, z)
 end
 
 --- Heading in degrees (0..360), FiveM convention.
 function Compat.GetEntityHeading(entity)
+    local st = Compat.VehicleState(entity)
+    if st then
+        return math.deg(tonumber(st.heading) or 0.0) % 360.0
+    end
     if type(GetPlayerHeading) ~= "function" then
         return 0.0
     end
@@ -457,6 +585,9 @@ function Compat.IsPedInAnyVehicle(ped, _atGetIn)
 end
 
 function Compat.DoesEntityExist(entity)
+    if Compat.VehicleNetId(entity) then
+        return Compat.VehicleState(entity) ~= nil
+    end
     local pid = math.tointeger(tonumber(entity))
     return pid ~= nil and pid > 0 and knownPlayer(pid)
 end
@@ -575,6 +706,22 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntityMaxHealth", function() return 200 end },
         { "GetGroundZFor_3dCoord", Compat.GetGroundZFor_3dCoord },
         { "IsPedInAnyVehicle", Compat.IsPedInAnyVehicle },
+        { "GetVehiclePedIsIn", Compat.GetVehiclePedIsIn },
+        { "GetVehiclePedIsUsing", function(ped) return Compat.GetVehiclePedIsIn(ped, false) end },
+        { "IsPedInVehicle", Compat.IsPedInVehicle },
+        { "GetPedInVehicleSeat", Compat.GetPedInVehicleSeat },
+        { "IsVehicleSeatFree", Compat.IsVehicleSeatFree },
+        { "GetEntitySpeed", Compat.GetEntitySpeed },
+        { "GetEntityModel", Compat.GetEntityModel },
+        { "IsEntityAVehicle", Compat.IsEntityAVehicle },
+        { "IsEntityAPed", Compat.IsEntityAPed },
+        { "NetworkGetNetworkIdFromEntity", Compat.NetworkGetNetworkIdFromEntity },
+        { "NetworkGetEntityFromNetworkId", Compat.NetworkGetEntityFromNetworkId },
+        { "NetworkDoesNetworkIdExist", Compat.NetworkDoesNetworkIdExist },
+        { "NetworkDoesEntityExistWithNetworkId", Compat.NetworkDoesNetworkIdExist },
+        { "VehToNet", Compat.NetworkGetNetworkIdFromEntity },
+        { "NetToVeh", Compat.NetworkGetEntityFromNetworkId },
+        { "GetGamePool", Compat.GetGamePool },
         { "IsPedAPlayer", Compat.DoesEntityExist },
         { "DoesEntityExist", Compat.DoesEntityExist },
         { "NetworkGetPlayerIndexFromPed", function(ped) return math.tointeger(tonumber(ped)) or -1 end },
