@@ -9981,14 +9981,16 @@ pub fn watermark_text() -> String {
     )
 }
 
-/// The small see-through product and build line in the top-left corner, drawn on every frame the
-/// overlay draws: every screen, the game's own menus and photo mode included.
+/// The small see-through product and build line in the bottom-left corner (under the minimap),
+/// drawn on every frame the overlay draws: every screen, the game's own menus and photo mode
+/// included.
 fn render_watermark(canvas: &mut OverlayCanvas) {
     // About 45% opaque: readable on any background without standing out.
     const WATERMARK: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x73];
+    let y = (canvas.height as i32 - 18).max(0);
     canvas.draw_text_styled(
         10,
-        6,
+        y,
         &watermark_text(),
         OverlayFont::SegoeUi,
         11,
