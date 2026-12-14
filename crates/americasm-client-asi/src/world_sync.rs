@@ -3173,6 +3173,9 @@ pub struct StandaloneWorldSync {
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
     condition_epoch: Option<Instant>,
+    /// Car look sync: when each car's look is next checked, and the copy it was planned for.
+    look_next_check: HashMap<NetEntityId, (u64, u32)>,
+    look_tracker: VehicleAppearanceSyncTracker,
     /// Explosions seen here lately (ours reported, others' shown).
     explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
     /// Explosions other players saw, to show next frame.
@@ -3642,6 +3645,151 @@ impl StandaloneWorldSync {
                 }
             }
             copy.applied(want, &ops);
+        }
+    }
+
+    /// Car look sync (issue #112): the car we drive, or own parked nearby, publishes its variant
+    /// preset and fitted parts once as the `entity:look` state bag; every copy is brought to it.
+    ///
+    /// # Safety
+    /// Main script thread only, while `title` is valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sync_vehicle_looks(
+        &mut self,
+        title: DiscoveredTitle,
+        local_player_id: Option<PlayerId>,
+        local_pos: [f32; 3],
+        local_veh_ptr: Option<usize>,
+        local_drives: bool,
+        local_veh_net_id: NetEntityId,
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use crate::vehicle_look as look;
+
+        let now_ms = self.sync_ms(now);
+        let base = title.base;
+        let cv = &title.combat_veh_sync;
+        self.look_next_check
+            .retain(|id, _| self.vehicles.contains_key(id) || *id == local_veh_net_id);
+
+        // Ours to describe: the car we drive, and parked cars the server gave us nearby.
+        let mut ours: Vec<(NetEntityId, usize)> = Vec::new();
+        if local_drives
+            && local_veh_net_id.is_valid()
+            && let Some(ptr) = local_veh_ptr
+        {
+            ours.push((local_veh_net_id, ptr));
+        }
+        for (id, st) in remote_vehicles {
+            if local_player_id.is_some_and(|pid| st.owner == pid)
+                && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
+                && dist_sq_3d(st.pos, local_pos)
+                    <= crate::vehicle_condition::OWNED_READ_RADIUS_M
+                        * crate::vehicle_condition::OWNED_READ_RADIUS_M
+                && !ours.iter().any(|&(oid, _)| oid == *id)
+                && let Some(rv) = self.vehicles.get(id)
+            {
+                ours.push((*id, rv.veh_ptr));
+            }
+        }
+
+        for (id, ptr) in ours.iter().copied() {
+            let Some(handle) = read_u32_safe(ptr + ENTITY_HANDLE_OFF) else {
+                continue;
+            };
+            if self
+                .look_next_check
+                .get(&id)
+                .is_some_and(|&(at, h)| h == handle && now_ms < at)
+            {
+                continue;
+            }
+            self.look_next_check
+                .insert(id, (now_ms + look::LOOK_CHECK_INTERVAL_MS, handle));
+            let existing = match transport.get_state_bag(BagTarget::Entity(id), look::LOOK_BAG_KEY)
+            {
+                Some(BagValue::Bytes(b)) => Some(b.as_slice()),
+                _ => None,
+            };
+            if look::decode_look(existing.unwrap_or_default()).is_some() {
+                // Already described: our car is a copy like any other below.
+                continue;
+            }
+            let Some(read) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
+                continue;
+            };
+            if look::should_publish(existing, &read) {
+                let bytes = look::encode_look(&read);
+                if transport
+                    .set_state_bag(
+                        BagTarget::Entity(id),
+                        look::LOOK_BAG_KEY,
+                        BagValue::Bytes(bytes),
+                        true,
+                    )
+                    .is_ok()
+                {
+                    crate::diag_log::log(
+                        "veh_look_publish",
+                        &format!(
+                            "vid={} preset=0x{:08x} items={}",
+                            id.raw(),
+                            read.preset_hash,
+                            read.fitted_items.len()
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Every copy with a published look: put that look on it.
+        let ids: Vec<NetEntityId> = self.vehicles.keys().copied().collect();
+        for id in ids {
+            let Some(BagValue::Bytes(bytes)) =
+                transport.get_state_bag(BagTarget::Entity(id), look::LOOK_BAG_KEY)
+            else {
+                continue;
+            };
+            let Some(want) = look::decode_look(bytes) else {
+                continue;
+            };
+            let Some(rv) = self.vehicles.get(&id) else {
+                continue;
+            };
+            let (ptr, handle) = (rv.veh_ptr, rv.handle);
+            if !is_valid_vehicle_entity(ptr, handle, rv.vtable) {
+                continue;
+            }
+            match self.look_next_check.get(&id) {
+                Some(&(at, h)) if h == handle && now_ms < at => continue,
+                Some(&(_, h)) if h != handle => self.look_tracker.forget(ptr),
+                None => self.look_tracker.forget(ptr),
+                _ => {}
+            }
+            self.look_next_check
+                .insert(id, (now_ms + look::LOOK_CHECK_INTERVAL_MS, handle));
+            let Some(have) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
+                continue;
+            };
+            let Some(diff) = self.look_tracker.plan_sync(ptr, &have, &want, now) else {
+                continue;
+            };
+            let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
+                continue;
+            };
+            let calls = unsafe { look::apply_diff(guid, &diff) };
+            crate::diag_log::log(
+                "veh_look_apply",
+                &format!(
+                    "vid={} preset={:?} add={} remove={} calls={calls}",
+                    id.raw(),
+                    diff.apply_preset.map(|p| format!("0x{p:08x}")),
+                    diff.items_to_add.len(),
+                    diff.items_to_remove.len()
+                ),
+            );
         }
     }
 

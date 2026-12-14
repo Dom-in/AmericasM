@@ -18945,6 +18945,7 @@ pub fn is_client_writable_player_bag_key(key: &str) -> bool {
 pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
     key == "entity:anim"
         || key == "entity:lights"
+        || key == "entity:look"
         || key
             .strip_prefix("entity:custom:")
             .is_some_and(|s| !s.is_empty())

@@ -9894,6 +9894,17 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                rt_ref.world_sync.sync_vehicle_looks(
+                    title,
+                    local_pid,
+                    lp.pos,
+                    local_veh_ptr,
+                    local_drives,
+                    lp.veh_net_id,
+                    &rt_ref.scratch_remote_vehs,
+                    &mut rt_ref.transport,
+                    now,
+                );
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);
