@@ -6198,3 +6198,29 @@ end)
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fivem_backtick_hash_literals_load_as_their_hash() {
+    let (dir, bundle) = make_resource(
+        "lua_backtick_hash",
+        "cfx-hash",
+        r#"
+local adder = `adder`
+assert(adder == -1216765807, "`adder` is GetHashKey('adder'), got " .. tostring(adder))
+assert(math.type(`WEAPON_PISTOL`) == "integer", "a hash literal is an integer")
+assert(10-`adder` == 10 + 1216765807, "a negative literal stays one operand")
+assert('`adder`' == "`" .. "adder" .. "`", "backticks inside strings are text")
+-- `adder` in a comment is not touched
+print("hashes ok")
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host)
+        .expect("a script with backtick hashes loads");
+    assert_eq!(
+        host.drain_logs(),
+        vec![("cfx-hash".to_owned(), "hashes ok".to_owned())]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
