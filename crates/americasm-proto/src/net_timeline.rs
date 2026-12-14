@@ -224,6 +224,9 @@ pub fn resample_vehicle_state(state: &VehicleState, age_ms: u64) -> VehicleState
     if age_ms >= MAX_RELAY_EXTRAPOLATION_MS {
         out.vel = [0.0; 3];
         out.ang_vel = [0.0; 3];
+        if let Some(inputs) = &mut out.inputs {
+            inputs.throttle = 0;
+        }
     }
     out
 }
@@ -563,6 +566,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let out = resample_vehicle_state(&veh, 100);
         assert!((out.pos[0] - 1.0).abs() < 1e-4);

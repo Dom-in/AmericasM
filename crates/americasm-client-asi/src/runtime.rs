@@ -2591,6 +2591,7 @@ impl AsiRuntime {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         })
     }
 
@@ -8272,6 +8273,16 @@ fn run_script_tick_inner(paused: bool) {
                         unsafe { read_vehicle_steer_angle(title.base, &title.combat_veh_sync, p) }
                     })
                     .unwrap_or(0.0);
+                let inputs = local_veh_ptr.and_then(|p| {
+                    // SAFETY: as above.
+                    unsafe {
+                        crate::vehicle_inputs::read_driver_inputs(
+                            title.base,
+                            &title.combat_veh_sync,
+                            p,
+                        )
+                    }
+                });
                 let veh_state = VehicleState {
                     net_id: veh_net_id,
                     owner: local_pid,
@@ -8283,6 +8294,7 @@ fn run_script_tick_inner(paused: bool) {
                     steer_angle,
                     flags: vflags,
                     seat_occupants,
+                    inputs,
                 };
                 let _ = rt.transport.send_vehicle_state(&veh_state);
             }

@@ -467,6 +467,7 @@ fn run_server_scenario(
                     steer_angle: 0.1,
                     flags: 0,
                     seat_occupants: vec![(0, c.player_id)],
+                    inputs: None,
                 });
             }
 
@@ -922,6 +923,7 @@ fn run_megascale_scenario(
                         steer_angle: 0.1,
                         flags: 0,
                         seat_occupants: vec![(0, c.player_id)],
+                        inputs: None,
                     });
                 }
                 if i % bag_stride == 0 {
