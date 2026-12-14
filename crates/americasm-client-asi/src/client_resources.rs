@@ -4854,12 +4854,27 @@ mod prefetch_tests {
         let (hex, body) = served.iter().next().unwrap();
         cache.put_verified(hex, body).unwrap();
         assert_eq!(missing_assets(&auth, &cache).len(), 7);
-        // Nothing listens on port 1: the first refusal ends the prefetch.
-        let started = Instant::now();
-        let stored = prefetch_missing_assets("127.0.0.1:1".parse().unwrap(), &auth, &mut cache);
-        let took = started.elapsed();
+        // A server that hangs up on every connection: each worker's first failure ends the
+        // prefetch, so the 7 missing files cost at most one attempt per worker. Counting
+        // attempts instead of timing a refused connection keeps this independent of how long
+        // the OS takes to refuse one (about 2 s on Windows).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let seen = attempts.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+            }
+        });
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored, 0);
-        assert!(took < Duration::from_secs(1), "took {took:?}");
+        let attempts = attempts.load(Ordering::Relaxed);
+        assert!(
+            attempts <= PREFETCH_WORKERS as u64,
+            "{attempts} attempts after the server failed"
+        );
     }
 }
