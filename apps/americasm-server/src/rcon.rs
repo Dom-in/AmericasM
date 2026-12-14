@@ -774,7 +774,14 @@ mod tests {
         let mut s = TcpStream::connect(addr).expect("connect");
         s.set_nonblocking(true).unwrap();
 
-        server.poll(t0, |_| (String::new(), false));
+        // The connection can reach the listener a moment after `connect` returns (macOS).
+        for _ in 0..200 {
+            server.poll(t0, |_| (String::new(), false));
+            if !server.conns.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(server.conns.len(), 1);
 
         // Sending empty newlines MUST NOT extend PRE_AUTH_TIMEOUT!
