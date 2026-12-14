@@ -12500,7 +12500,7 @@ impl Server {
                         // Cancellable server anti-cheat hook:
                         // `OnWeaponDamage(attacker, victim, weaponHash, damage, hitBone)`.
                         let canceled = if !self.resource_mgr.catalog().running().is_empty() {
-                            let c = self
+                            let mut c = self
                                 .resource_mgr
                                 .dispatch_server_hook(
                                     "OnWeaponDamage",
@@ -12514,6 +12514,20 @@ impl Server {
                                     ],
                                 )
                                 .unwrap_or(false);
+                            // The same hit for FiveM resources: `weaponDamageEvent(sender, data)`.
+                            if !c {
+                                c = self
+                                    .resource_mgr
+                                    .dispatch_server_hook(
+                                        "weaponDamageEvent",
+                                        None,
+                                        vec![
+                                            ScriptValue::Int(i64::from(hit.shooter_id.raw())),
+                                            fivem_weapon_damage_data(&hit),
+                                        ],
+                                    )
+                                    .unwrap_or(false);
+                            }
                             self.flush_script_outputs(now);
                             c
                         } else {
@@ -25399,4 +25413,31 @@ end)
             "a joining player gets the clock as it is now"
         );
     }
+}
+
+/// The `data` table FiveM resources get with `weaponDamageEvent(sender, data)`. The hit is on a
+/// player, so `hitGlobalId` is the victim's server id.
+fn fivem_weapon_damage_data(hit: &crate::lag_comp::ValidatedShotHit) -> ScriptValue {
+    let mut data = std::collections::BTreeMap::new();
+    let victim = i64::from(hit.victim_id.raw());
+    data.insert("hitGlobalId".to_owned(), ScriptValue::Int(victim));
+    data.insert(
+        "hitGlobalIds".to_owned(),
+        ScriptValue::Array(vec![ScriptValue::Int(victim)]),
+    );
+    data.insert(
+        "weaponType".to_owned(),
+        ScriptValue::Int(i64::from(hit.weapon_hash)),
+    );
+    data.insert(
+        "weaponDamage".to_owned(),
+        ScriptValue::Float(f64::from(hit.damage)),
+    );
+    data.insert(
+        "hitComponent".to_owned(),
+        ScriptValue::Int(i64::from(hit.hit_bone)),
+    );
+    data.insert("damageType".to_owned(), ScriptValue::Int(3));
+    data.insert("willKill".to_owned(), ScriptValue::Bool(false));
+    ScriptValue::Map(data)
 }

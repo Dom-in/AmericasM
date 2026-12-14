@@ -4199,6 +4199,11 @@ AddEventHandler("OnWeaponDamage", function(attacker, victim, weaponHash, damage,
     end
 end)
 
+AddEventHandler("weaponDamageEvent", function(sender, data)
+    GlobalState.fivem_dmg_weapon = data.weaponType
+    GlobalState.fivem_dmg_victim = data.hitGlobalId
+end)
+
 AddEventHandler("OnSuspiciousAction", function(src, category, details, strikes)
     suspicious_count = suspicious_count + 1
     GlobalState.suspicious_count = suspicious_count
@@ -4364,6 +4369,19 @@ end)
         Duration::from_secs(2),
         |srv, _, _| srv.lag_comp().health(bob_id) < americasm_server::DEFAULT_MAX_HEALTH,
     ));
+    // The same hit reached FiveM-style `weaponDamageEvent` handlers.
+    assert_eq!(
+        server
+            .state_bags()
+            .get(BagTarget::Global, "fivem_dmg_weapon"),
+        Some(&BagValue::Int(0x1000_0003))
+    );
+    assert_eq!(
+        server
+            .state_bags()
+            .get(BagTarget::Global, "fivem_dmg_victim"),
+        Some(&BagValue::Int(i64::from(bob_id.raw())))
+    );
 
     // 3. OnSuspiciousAction: spoofed Global State Bag write fires hook with category + strikes!
     alice
