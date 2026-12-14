@@ -2157,7 +2157,7 @@ fn sec04_shared_tick_budget_caps_64_threads_and_handler_registration_caps() {
 for i = 1, 32 do
     CreateThread(function()
         local acc = 0
-        for j = 1, 80000 do
+        for j = 1, 2000000 do
             acc = acc + j
         end
         GlobalState["t_" .. tostring(i)] = acc
