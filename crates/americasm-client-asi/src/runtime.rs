@@ -9865,15 +9865,14 @@ fn run_script_tick_inner(paused: bool) {
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.
             let _ = flush_pending_spawn_acks_if_ready(rt_ref);
             // Opt-in Discord Rich Presence IPC (strictly rate-limited & Streamer-Mode redacted).
-            if let Ok(app_id) = std::env::var("AMERICASM_DISCORD_APP_ID")
-                && !app_id.trim().is_empty()
+            if let Some(app_id) = discord_app_id()
                 && rt_ref
                     .discord_last_update
                     .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
             {
                 rt_ref.discord_last_update = Some(now);
                 if rt_ref.discord_ipc.is_none()
-                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(app_id.trim())
+                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(app_id)
                 {
                     rt_ref.discord_ipc = Some(client);
                 }
@@ -10664,6 +10663,19 @@ fn poll_local_combat_input() -> (bool, bool) {
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 fn poll_local_combat_input() -> (bool, bool) {
     (false, false)
+}
+
+/// `AMERICASM_DISCORD_APP_ID`, read once: the script tick asks every frame, and an environment
+/// lookup takes the process environment lock and allocates.
+fn discord_app_id() -> Option<&'static str> {
+    static ID: OnceLock<Option<String>> = OnceLock::new();
+    ID.get_or_init(|| {
+        std::env::var("AMERICASM_DISCORD_APP_ID")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+    .as_deref()
 }
 
 /// Off Windows (unit tests) there is no game window to lose focus to.
