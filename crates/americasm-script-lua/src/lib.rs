@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod blip_lua;
-mod cfx_hash;
+mod hash_literals;
 pub mod controls;
 mod controls_lua;
 pub mod convert;
@@ -7559,8 +7559,8 @@ impl ScriptRuntime for LuaScriptRuntime {
             .saturating_mul(LOAD_BUDGET_MULTIPLIER);
 
         for (rel_path, src) in sources {
-            // FiveM scripts write model and weapon hashes as `` `name` `` (CfxLua).
-            let src = crate::cfx_hash::rewrite_backtick_hashes(&src);
+            // Many mod scripts write model and weapon hashes as `` `name` `` literals.
+            let src = crate::hash_literals::rewrite_backtick_hashes(&src);
             let exec_res = if let Err(message) = crate::sandbox::reject_to_be_closed_syntax(&src) {
                 Err(mlua::Error::RuntimeError(format!(
                     "{name}/{rel_path}: {message}"
