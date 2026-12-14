@@ -2171,6 +2171,9 @@ pub struct AsiRuntime {
     active_speakers: HashMap<PlayerId, SpeakerActivity>,
     /// Players last reported to scripts as talking (`__americasm:voice:talking`), sorted.
     last_talking: Vec<PlayerId>,
+    /// Server script events that arrived off the game's script tick (background transport
+    /// poll), held for the next active tick so their handlers may call game natives.
+    deferred_script_net_events: std::collections::VecDeque<(PlayerId, String, Vec<u8>)>,
     script_to_native_blips: HashMap<u32, u32>,
     /// Native blips of an ended session, removed by the next script tick.
     native_blips_to_release: Vec<u32>,
@@ -2876,6 +2879,7 @@ impl AsiRuntime {
         release_native_blips_on_game_thread(self);
         self.active_speakers.clear();
         self.last_talking.clear();
+        self.deferred_script_net_events.clear();
         crate::voice_listen::clear();
         self.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
         self.lmp3_negotiated = false;
@@ -3134,6 +3138,7 @@ impl AsiRuntime {
             scratch_speaker_cabins: HashMap::new(),
             active_speakers: HashMap::new(),
             last_talking: Vec::new(),
+            deferred_script_net_events: std::collections::VecDeque::new(),
             script_to_native_blips: HashMap::new(),
             native_blips_to_release: Vec::new(),
             script_blip_sync: crate::script_blips::ScriptBlipSync::default(),
@@ -6090,6 +6095,17 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         crate::overlay_d3d12::push_incoming_chat(format!("[{who}] {body}"));
                     }
                 }
+                // Handlers may call game natives, which run only on the script tick: an event
+                // polled elsewhere waits for the next tick (in arrival order).
+                if !crate::native_table::in_script_tick()
+                    || !rt.deferred_script_net_events.is_empty()
+                {
+                    if rt.deferred_script_net_events.len() < MAX_DEFERRED_SCRIPT_NET_EVENTS {
+                        rt.deferred_script_net_events
+                            .push_back((sender_id, name, payload));
+                    }
+                    continue;
+                }
                 let flush = rt
                     .resources
                     .dispatch_server_net_event(sender_id, &name, &payload);
@@ -6663,6 +6679,19 @@ fn release_pending_native_blips(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
     }
 }
 
+/// Most server script events held for the next script tick (a long pause drops the rest).
+const MAX_DEFERRED_SCRIPT_NET_EVENTS: usize = 4096;
+
+/// Runs the server script events held since the last active script tick, in arrival order.
+fn drain_deferred_script_net_events(rt: &mut AsiRuntime) {
+    while let Some((sender_id, name, payload)) = rt.deferred_script_net_events.pop_front() {
+        let flush = rt
+            .resources
+            .dispatch_server_net_event(sender_id, &name, &payload);
+        apply_client_script_flush(rt, flush);
+    }
+}
+
 fn run_script_tick_inner(paused: bool) {
     if DETACHING.load(Ordering::Relaxed) {
         return;
@@ -6681,7 +6710,13 @@ fn run_script_tick_inner(paused: bool) {
     };
     release_pending_native_blips(&mut rt, &title);
 
+    if !paused {
+        drain_deferred_script_net_events(&mut rt);
+    }
     poll_transport_and_events(&mut rt);
+    if !paused {
+        drain_deferred_script_net_events(&mut rt);
+    }
     // A disconnect seen by this poll is released on this same game-thread tick.
     release_pending_native_blips(&mut rt, &title);
     sync_voice_channel_from_bags(&mut rt);
