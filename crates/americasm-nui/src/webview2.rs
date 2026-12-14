@@ -3341,6 +3341,7 @@ pub struct DuiStatus {
 
 static DUI_STATUS: std::sync::Mutex<Vec<DuiStatus>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(windows)]
 fn push_dui_status(status: DuiStatus) {
     if let Ok(mut q) = DUI_STATUS.lock()
         && q.len() < 64
