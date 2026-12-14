@@ -13,6 +13,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | Area | Status | How it works here |
 |---|---|---|
 | `fxmanifest.lua` / `__resource.lua` | Works | Read statically (never executed) and converted to `resource.toml` on server start. See [Manifests](#manifests). |
+| Hash literals (`` `adder` ``) | Works | Compile-time hashes are turned into the same integer `GetHashKey` returns before a script is compiled. Backticks inside strings and comments are left as text. |
 | `exports` | Works | `exports["res"]:fn(...)`, `exports.res.fn(...)`, `exports("name", fn)`. Plain values cross resources (no functions or userdata). |
 | Events | Works | `RegisterNetEvent`, `AddEventHandler`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent` (`-1` broadcasts), `CancelEvent`, `WasEventCanceled`. Latent variants send at once. |
 | Callbacks | Works | `lib.callback` (ox_lib style) via `americasm-lib`, or native `RegisterServerCallback` / `TriggerServerCallback`. |
