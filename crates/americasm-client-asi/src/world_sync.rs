@@ -3170,6 +3170,10 @@ pub struct StandaloneWorldSync {
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
     condition_epoch: Option<Instant>,
+    /// The car the local player drove last: `(net id, pointer, handle, read until ms)`. It is
+    /// still read for a few seconds after leaving the wheel, so a car that blows up as its
+    /// driver dies or jumps out is told.
+    condition_last_driven: Option<(NetEntityId, usize, u32, u64)>,
     pending_ped_models: HashMap<(u64, u32), PendingPedModel>,
     /// The model the local player became last and the outfit it wears.
     local_outfit: (u64, u32),
@@ -3502,25 +3506,40 @@ impl StandaloneWorldSync {
         let base = title.base;
         let cv = &title.combat_veh_sync;
 
-        // The car we drive: read it and send what changed.
-        let driving = local_veh_ptr
-            .filter(|_| local_drives && local_veh_net_id.is_valid());
-        self.condition_sent
-            .retain(|id, _| driving.is_some() && *id == local_veh_net_id);
+        // The car we drive (or drove a moment ago): read it and send what changed.
+        let driving = local_veh_ptr.filter(|_| local_drives && local_veh_net_id.is_valid());
         if let Some(ptr) = driving
+            && let Some(handle) = read_u32_safe(ptr + ENTITY_HANDLE_OFF)
+        {
+            self.condition_last_driven = Some((
+                local_veh_net_id,
+                ptr,
+                handle,
+                now_ms + vc::AFTER_EXIT_READ_MS,
+            ));
+        }
+        let reading = self
+            .condition_last_driven
+            .filter(|&(_, ptr, handle, until)| {
+                now_ms < until && read_u32_safe(ptr + ENTITY_HANDLE_OFF) == Some(handle)
+            })
+            .map(|(id, ptr, _, _)| (id, ptr));
+        if reading.is_none() {
+            self.condition_last_driven = None;
+        }
+        self.condition_sent
+            .retain(|id, _| reading.is_some_and(|(rid, _)| rid == *id));
+        if let Some((read_id, ptr)) = reading
             && self.condition_clock.due(now_ms)
             && let Some(guid) = unsafe { entity_ptr_to_native_guid(base, cv, ptr) }
             && let Some(sample) = unsafe { vc::read_sample(guid) }
         {
-            let known = self
-                .condition_sent
-                .entry(local_veh_net_id)
-                .or_insert_with(|| {
-                    transport
-                        .vehicle_extended(local_veh_net_id)
-                        .cloned()
-                        .unwrap_or_else(|| VehicleExtendedState::new(local_veh_net_id))
-                });
+            let known = self.condition_sent.entry(read_id).or_insert_with(|| {
+                transport
+                    .vehicle_extended(read_id)
+                    .cloned()
+                    .unwrap_or_else(|| VehicleExtendedState::new(read_id))
+            });
             if let Some(delta) = vc::observe(known, &sample)
                 && transport.send_vehicle_extended_delta(&delta).is_ok()
             {
@@ -3532,7 +3551,7 @@ impl StandaloneWorldSync {
         self.condition_copies
             .retain(|id, _| self.vehicles.contains_key(id));
         for (id, st) in remote_vehicles {
-            if driving.is_some() && *id == local_veh_net_id {
+            if reading.is_some_and(|(rid, _)| rid == *id) {
                 continue;
             }
             let Some(rv) = self.vehicles.get(id) else {
@@ -3555,7 +3574,8 @@ impl StandaloneWorldSync {
             };
             let ops = vc::plan(&have, want, copy.doors_held(now_ms), copy.dirt_applied);
             if !ops.is_empty() {
-                unsafe { vc::apply_ops(guid, &ops) };
+                let first_sight = copy.applied.is_none();
+                unsafe { vc::apply_ops(guid, &ops, first_sight) };
             }
             copy.applied(want, &ops);
         }

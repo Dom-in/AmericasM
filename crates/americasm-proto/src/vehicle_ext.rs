@@ -27,8 +27,20 @@ pub mod veh_ext_dirty {
     pub const INDICATORS: u16 = 1 << 9;
     pub const PLATE: u16 = 1 << 10;
     pub const LOOK_RECIPE: u16 = 1 << 11;
+    /// One [`super::veh_status`] byte: burnout, wrecked.
+    pub const STATUS: u16 = 1 << 12;
 
-    pub const ALL_KNOWN: u16 = (1 << 12) - 1;
+    pub const ALL_KNOWN: u16 = (1 << 13) - 1;
+}
+
+/// Bits of [`VehicleExtendedState::status`].
+pub mod veh_status {
+    /// The driver is doing a burnout (wheels spinning on the spot).
+    pub const BURNOUT: u8 = 1 << 0;
+    /// The car blew up in its driver's game; its copies blow up too.
+    pub const WRECKED: u8 = 1 << 1;
+
+    pub const ALL_KNOWN: u8 = BURNOUT | WRECKED;
 }
 
 /// Normalizes a vehicle health value onto RAGE9's `0.0..=1.0` scale.
@@ -85,6 +97,8 @@ pub struct VehicleExtendedState {
     pub indicators: u8,
     pub plate: String,
     pub look_recipe: VehicleLookRecipe,
+    /// [`veh_status`] bits.
+    pub status: u8,
 }
 
 impl Default for VehicleExtendedState {
@@ -103,6 +117,7 @@ impl Default for VehicleExtendedState {
             indicators: 0,
             plate: String::new(),
             look_recipe: VehicleLookRecipe::default(),
+            status: 0,
         }
     }
 }
@@ -213,6 +228,10 @@ impl VehicleExtendedState {
         if self.look_recipe != next.look_recipe {
             mask |= veh_ext_dirty::LOOK_RECIPE;
         }
+        let next_status = next.status & veh_status::ALL_KNOWN;
+        if (self.status & veh_status::ALL_KNOWN) != next_status {
+            mask |= veh_ext_dirty::STATUS;
+        }
         if mask == 0 {
             return None;
         }
@@ -231,6 +250,7 @@ impl VehicleExtendedState {
             indicators: next_ind,
             plate: next_plate,
             look_recipe: next.look_recipe,
+            status: next_status,
         })
     }
 
@@ -284,6 +304,9 @@ impl VehicleExtendedState {
         if (m & veh_ext_dirty::LOOK_RECIPE) != 0 {
             next.look_recipe = delta.look_recipe;
         }
+        if (m & veh_ext_dirty::STATUS) != 0 {
+            next.status = delta.status & veh_status::ALL_KNOWN;
+        }
         let changed = self.diff(&next).is_some();
         *self = next;
         changed
@@ -307,6 +330,7 @@ pub struct VehicleExtendedDelta {
     pub indicators: u8,
     pub plate: String,
     pub look_recipe: VehicleLookRecipe,
+    pub status: u8,
 }
 
 impl VehicleExtendedDelta {
@@ -371,6 +395,9 @@ impl VehicleExtendedDelta {
             out.extend_from_slice(&self.look_recipe.paint3_colour.to_le_bytes());
             out.push(self.look_recipe.paint1_type);
             out.extend_from_slice(&self.look_recipe.livery_hash.to_le_bytes());
+        }
+        if (mask & veh_ext_dirty::STATUS) != 0 {
+            out.push(self.status & veh_status::ALL_KNOWN);
         }
         debug_assert!(out.len() <= MAX_EVENT_PAYLOAD_LEN);
         out
@@ -479,6 +506,9 @@ impl VehicleExtendedDelta {
                 ]),
             };
         }
+        if (dirty_mask & veh_ext_dirty::STATUS) != 0 {
+            delta.status = take(&mut pos, 1)?[0] & veh_status::ALL_KNOWN;
+        }
         if pos != bytes.len() {
             return Err(CodecError::TrailingBytes(bytes.len() - pos));
         }
@@ -489,6 +519,22 @@ impl VehicleExtendedDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_byte_round_trips_and_drops_unknown_bits() {
+        let base = VehicleExtendedState::new(NetEntityId(9));
+        let mut next = base.clone();
+        next.status = veh_status::WRECKED | 0x80;
+        let delta = base.diff(&next).expect("status change is sent");
+        assert_eq!(delta.dirty_mask, veh_ext_dirty::STATUS);
+        let wire = delta.encode();
+        assert_eq!(wire.len(), 7);
+        let back = VehicleExtendedDelta::decode(&wire).unwrap();
+        assert_eq!(back.status, veh_status::WRECKED);
+        let mut copy = base.clone();
+        assert!(copy.apply_delta(&back));
+        assert_eq!(copy.status, veh_status::WRECKED);
+    }
 
     #[test]
     fn change_only_diff_zero_idle_cost_and_roundtrip() {

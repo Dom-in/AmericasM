@@ -54,6 +54,10 @@ pub const IS_VEHICLE_ALARM_ACTIVATED: u64 = 0xBADB_A0A6_2170_658B;
 pub const GET_VEHICLE_PETROL_TANK_HEALTH: u64 = 0x92AF_6741_E1A5_64CA;
 pub const SET_VEHICLE_PETROL_TANK_HEALTH: u64 = 0x1C41_36B3_954D_6E71;
 pub const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
+pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+pub const IS_VEHICLE_IN_BURNOUT: u64 = 0x03F9_F3B7_C0AF_D657;
+pub const SET_VEHICLE_BURNOUT: u64 = 0x59D3_075D_3CDA_5945;
+pub const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
 
 // =============================================================================
 // 3. Vehicle Control, Seating & Appearance Customization
@@ -236,9 +240,19 @@ pub const KNOWN_NATIVE_CATALOG: &[(&str, u64)] = &[
     ("SMASH_VEHICLE_WINDOW", SMASH_VEHICLE_WINDOW),
     ("SET_VEHICLE_DOORS_LOCKED", SET_VEHICLE_DOORS_LOCKED),
     ("IS_VEHICLE_ALARM_ACTIVATED", IS_VEHICLE_ALARM_ACTIVATED),
-    ("GET_VEHICLE_PETROL_TANK_HEALTH", GET_VEHICLE_PETROL_TANK_HEALTH),
-    ("SET_VEHICLE_PETROL_TANK_HEALTH", SET_VEHICLE_PETROL_TANK_HEALTH),
+    (
+        "GET_VEHICLE_PETROL_TANK_HEALTH",
+        GET_VEHICLE_PETROL_TANK_HEALTH,
+    ),
+    (
+        "SET_VEHICLE_PETROL_TANK_HEALTH",
+        SET_VEHICLE_PETROL_TANK_HEALTH,
+    ),
     ("SET_VEHICLE_DIRT_LEVEL", SET_VEHICLE_DIRT_LEVEL),
+    ("IS_ENTITY_DEAD", IS_ENTITY_DEAD),
+    ("IS_VEHICLE_IN_BURNOUT", IS_VEHICLE_IN_BURNOUT),
+    ("SET_VEHICLE_BURNOUT", SET_VEHICLE_BURNOUT),
+    ("EXPLODE_VEHICLE", EXPLODE_VEHICLE),
     // Vehicle Control, Seating & Customization (14)
     ("APPLY_VEHICLE_PRESET_BY_HASH", APPLY_VEHICLE_PRESET_BY_HASH),
     ("ADD_VEHICLE_CUSTOM_ITEM", ADD_VEHICLE_CUSTOM_ITEM),
@@ -628,9 +642,37 @@ pub fn args_set_vehicle_tyre_burst(
 
 /// Builds args for `SET_VEHICLE_DIRT_LEVEL(veh, level)` (`level` in the native's own scale).
 pub fn args_set_vehicle_dirt_level(veh: NativeGuid, level: f32) -> NativeCallArgs {
-    let l = if level.is_finite() { level.max(0.0) } else { 0.0 };
+    let l = if level.is_finite() {
+        level.max(0.0)
+    } else {
+        0.0
+    };
     let mut a = NativeCallArgs::new();
     a.push_guid(veh).push_f32(l);
+    a
+}
+
+/// Builds args for a one-entity query such as `IS_ENTITY_DEAD` or `IS_VEHICLE_IN_BURNOUT` (`-> bool`).
+pub fn args_entity_query(entity: NativeGuid) -> NativeCallArgs {
+    let mut a = NativeCallArgs::with_returns(1);
+    a.push_guid(entity);
+    a
+}
+
+/// Builds args for `SET_VEHICLE_BURNOUT(veh, on)`.
+pub fn args_set_vehicle_burnout(veh: NativeGuid, on: bool) -> NativeCallArgs {
+    let mut a = NativeCallArgs::new();
+    a.push_guid(veh).push_bool(on);
+    a
+}
+
+/// Builds args for `EXPLODE_VEHICLE(veh, audible, invisible, culprit)` with no culprit.
+pub fn args_explode_vehicle(veh: NativeGuid, audible: bool, invisible: bool) -> NativeCallArgs {
+    let mut a = NativeCallArgs::new();
+    a.push_guid(veh)
+        .push_bool(audible)
+        .push_bool(invisible)
+        .push_guid(NativeGuid::NULL);
     a
 }
 

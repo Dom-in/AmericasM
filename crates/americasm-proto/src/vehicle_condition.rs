@@ -12,13 +12,17 @@
 //! travels only when a script sets it on the server, and a copy gets it with
 //! `SET_VEHICLE_DIRT_LEVEL`.
 
-use crate::vehicle_ext::{VehicleExtendedDelta, VehicleExtendedState};
+use crate::vehicle_ext::{VehicleExtendedDelta, VehicleExtendedState, veh_status};
 
 /// Doors, wheels and windows read and set, by index (bit `i` of each mask is index `i`).
 pub const PART_SLOTS: i32 = 6;
 
 /// How often the driver's game reads its own car.
 pub const READ_INTERVAL_MS: u64 = 250;
+
+/// The car the local player drove is still read this long after leaving the wheel, so a car
+/// that blows up as its driver dies or bails out is told.
+pub const AFTER_EXIT_READ_MS: u64 = 5_000;
 
 /// How often a copy is compared with the wanted state when nothing new came in. Covers a copy
 /// that was recreated, streamed back in, or changed by the local game on its own.
@@ -50,6 +54,10 @@ pub struct ConditionSample {
     pub engine_health: f32,
     /// `None` when the native is not indexed in this build.
     pub petrol_health: Option<f32>,
+    /// `None` when it can't be read.
+    pub burnout: Option<bool>,
+    /// Blown up (the game counts the car as dead).
+    pub wrecked: bool,
 }
 
 impl Default for ConditionSample {
@@ -62,6 +70,8 @@ impl Default for ConditionSample {
             body_health: 1.0,
             engine_health: 1.0,
             petrol_health: Some(1.0),
+            burnout: Some(false),
+            wrecked: false,
         }
     }
 }
@@ -94,7 +104,15 @@ pub fn observe(
     if let Some(petrol) = sample.petrol_health {
         next.petrol_health = banded(known.petrol_health, petrol);
     }
+    if let Some(burnout) = sample.burnout {
+        next.status = set_bit(next.status, veh_status::BURNOUT, burnout);
+    }
+    next.status = set_bit(next.status, veh_status::WRECKED, sample.wrecked);
     known.diff(&next)
+}
+
+fn set_bit(v: u8, bit: u8, on: bool) -> u8 {
+    if on { v | bit } else { v & !bit }
 }
 
 /// One native call to put on a copy.
@@ -112,6 +130,10 @@ pub enum ConditionOp {
     RemoveWindow(i32),
     /// Wire scale `0..=1`.
     Dirt(f32),
+    Burnout(bool),
+    /// Blow the copy up, as its driver's car did. Loud when seen happen, quiet for a copy that
+    /// was first seen as a wreck (the glue decides which).
+    Explode,
 }
 
 /// True when the copy has damage the wanted state doesn't: only the game's repair takes damage
@@ -144,6 +166,14 @@ pub fn plan(
     dirt_applied: Option<f32>,
 ) -> Vec<ConditionOp> {
     let mut ops = Vec::new();
+    // A wreck is final: blow the copy up once and leave it.
+    if have.wrecked {
+        return ops;
+    }
+    if want.status & veh_status::WRECKED != 0 {
+        ops.push(ConditionOp::Explode);
+        return ops;
+    }
     let mut have = *have;
     if needs_repair(&have, want) {
         ops.push(ConditionOp::Fix);
@@ -187,6 +217,10 @@ pub fn plan(
     });
     if dirt_differs || ops.first() == Some(&ConditionOp::Fix) && want.dirt_level > 0.0 {
         ops.push(ConditionOp::Dirt(want.dirt_level));
+    }
+    let want_burnout = want.status & veh_status::BURNOUT != 0;
+    if have.burnout.is_some_and(|b| b != want_burnout) {
+        ops.push(ConditionOp::Burnout(want_burnout));
     }
     ops
 }
@@ -302,9 +336,11 @@ mod tests {
 
     #[test]
     fn health_wobble_inside_the_dead_band_is_not_sent() {
-        let mut s = ConditionSample::default();
-        s.body_health = 0.985;
-        s.engine_health = 0.98;
+        let s = ConditionSample {
+            body_health: 0.985,
+            engine_health: 0.98,
+            ..ConditionSample::default()
+        };
         assert!(observe(&whole(), &s).is_none());
     }
 
@@ -318,6 +354,8 @@ mod tests {
             body_health: 0.6,
             engine_health: 0.9,
             petrol_health: Some(1.0),
+            burnout: Some(false),
+            wrecked: false,
         };
         let d = observe(&whole(), &s).expect("damage is sent");
         assert_eq!(d.net_id, net());
@@ -340,8 +378,10 @@ mod tests {
         let mut known = whole();
         known.dirt_level = 0.8;
         known.plate = "ABC 123".to_owned();
-        let mut s = ConditionSample::default();
-        s.tyre_burst_mask = 1;
+        let s = ConditionSample {
+            tyre_burst_mask: 1,
+            ..ConditionSample::default()
+        };
         let d = observe(&known, &s).expect("tyre is sent");
         assert_eq!(d.dirty_mask, veh_ext_dirty::TYRE_BURST_MASK);
     }
@@ -548,13 +588,71 @@ mod tests {
     }
 
     #[test]
+    fn a_wreck_and_a_burnout_are_sent() {
+        let s = ConditionSample {
+            burnout: Some(true),
+            ..ConditionSample::default()
+        };
+        let d = observe(&whole(), &s).unwrap();
+        assert_eq!(d.dirty_mask, veh_ext_dirty::STATUS);
+        assert_eq!(d.status, veh_status::BURNOUT);
+        let s = ConditionSample {
+            wrecked: true,
+            burnout: None,
+            ..ConditionSample::default()
+        };
+        let mut known = whole();
+        known.status = veh_status::BURNOUT;
+        let d = observe(&known, &s).unwrap();
+        assert_eq!(d.status, veh_status::BURNOUT | veh_status::WRECKED);
+    }
+
+    #[test]
+    fn a_wrecked_car_blows_up_its_copies_once() {
+        let mut want = whole();
+        want.status = veh_status::WRECKED;
+        want.tyre_burst_mask = 0b1111;
+        assert_eq!(
+            plan(&ConditionSample::default(), &want, false, Some(0.0)),
+            vec![ConditionOp::Explode]
+        );
+        let gone = ConditionSample {
+            wrecked: true,
+            body_health: 0.0,
+            ..ConditionSample::default()
+        };
+        assert!(plan(&gone, &want, false, Some(0.0)).is_empty());
+        assert!(plan(&gone, &whole(), false, Some(0.0)).is_empty());
+    }
+
+    #[test]
+    fn a_copy_does_the_burnout_its_driver_does() {
+        let mut want = whole();
+        want.status = veh_status::BURNOUT;
+        assert_eq!(
+            plan(&ConditionSample::default(), &want, false, Some(0.0)),
+            vec![ConditionOp::Burnout(true)]
+        );
+        let spinning = ConditionSample {
+            burnout: Some(true),
+            ..ConditionSample::default()
+        };
+        assert_eq!(
+            plan(&spinning, &whole(), false, Some(0.0)),
+            vec![ConditionOp::Burnout(false)]
+        );
+        let unknown = ConditionSample {
+            burnout: None,
+            ..ConditionSample::default()
+        };
+        assert!(plan(&unknown, &want, false, Some(0.0)).is_empty());
+    }
+
+    #[test]
     fn someone_getting_in_holds_the_doors_for_three_seconds() {
         let mut c = CopyCondition::default();
         let alone = occupants_signature(&[(0, crate::PlayerId(1))]);
-        let two = occupants_signature(&[
-            (0, crate::PlayerId(1)),
-            (1, crate::PlayerId(2)),
-        ]);
+        let two = occupants_signature(&[(0, crate::PlayerId(1)), (1, crate::PlayerId(2))]);
         c.note_occupants(alone, 0);
         c.note_occupants(alone, 5_000);
         assert!(!c.doors_held(5_000));
