@@ -81,7 +81,7 @@ Test.assert(math.abs(math.sqrt(fwd.x * fwd.x + fwd.y * fwd.y) - 1.0) < 1e-3 and 
 local ahead = Test.callClientExport("americasm-compat-fivem", "GetOffsetFromEntityInWorldCoords", -1, 0.0, 3.0, 0.0)
 Test.assert(math.abs(ahead.x - (10.0 + fwd.x * 3.0)) < 1e-3 and math.abs(ahead.y - (20.0 + fwd.y * 3.0)) < 1e-3, "offset y is along the forward vector")
 
--- Weapons: the game's own hash matches exactly; FiveM WEAPON_* names match an owned weapon of
+-- Weapons: the game's own hash matches exactly; legacy WEAPON_* names match an owned weapon of
 -- the same kind; unknown or missing kinds match nothing.
 local owned = {
     { hash = 0xDEAD0001, group = "pistol", label = "", held = false },
@@ -94,8 +94,8 @@ local function find(hash)
 end
 Test.assertEq(find(0xDEAD0002), 0xDEAD0002, "the game's own hash finds its weapon")
 Test.assertEq(find("WEAPON_PISTOL"), 0xDEAD0001, "WEAPON_PISTOL finds the owned pistol")
-Test.assertEq(find("weapon_carbinerifle"), 0xDEAD0002, "FiveM names are case-insensitive and match by kind")
-Test.assertEq(find(GetHashKey and GetHashKey("WEAPON_ASSAULTRIFLE") or "WEAPON_ASSAULTRIFLE"), 0xDEAD0002, "a FiveM hash (signed) matches like its name")
+Test.assertEq(find("weapon_carbinerifle"), 0xDEAD0002, "legacy names are case-insensitive and match by kind")
+Test.assertEq(find(GetHashKey and GetHashKey("WEAPON_ASSAULTRIFLE") or "WEAPON_ASSAULTRIFLE"), 0xDEAD0002, "a legacy hash (signed) matches like its name")
 Test.assertEq(find("WEAPON_PUMPSHOTGUN"), nil, "a kind the player does not own matches nothing")
 Test.assertEq(find("WEAPON_DOES_NOT_EXIST"), nil, "an unknown name matches nothing")
 Test.assertEq(find(0), nil, "hash 0 matches nothing")
