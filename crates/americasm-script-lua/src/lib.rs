@@ -322,6 +322,9 @@ struct BridgeState {
     player_headings: HashMap<PlayerId, f32>,
     player_healths: HashMap<PlayerId, f32>,
     player_in_vehicle: HashSet<PlayerId>,
+    /// Server side: the cars the server knows, with the players' seats (`GetVehicleState`,
+    /// `GetPlayerVehicle`, `GetKnownVehicles`). Clients read their snapshot's list instead.
+    world_vehicles: Vec<americasm_scripting::ScriptVehicle>,
     player_buckets: HashMap<PlayerId, u32>,
     /// Current owner of each server-tracked entity (net ID -> player), for `NetworkGetEntityOwner`.
     entity_owners: HashMap<u32, PlayerId>,
@@ -414,6 +417,7 @@ impl Default for BridgeState {
             player_headings: HashMap::new(),
             player_healths: HashMap::new(),
             player_in_vehicle: HashSet::new(),
+            world_vehicles: Vec::new(),
             player_buckets: HashMap::new(),
             entity_owners: HashMap::new(),
             spawned_vehicles: HashMap::new(),
@@ -489,6 +493,14 @@ impl Default for BridgeState {
 }
 
 impl BridgeState {
+    /// The cars scripts see: the client snapshot's on a client, the server's own on the server.
+    fn script_vehicles(&self) -> &[americasm_scripting::ScriptVehicle] {
+        match &self.local_player {
+            Some(local) => &local.vehicles,
+            None => &self.world_vehicles,
+        }
+    }
+
     fn check_capability(&self, resource: &str, cap: ResourceCapability) -> mlua::Result<()> {
         let Some(&(api_version, caps)) = self.resource_caps.get(resource) else {
             return Ok(());
@@ -1810,6 +1822,19 @@ impl LuaScriptRuntime {
             }
         }
         br.player_buckets = buckets;
+    }
+
+    /// Server side: the cars the server knows and who sits in them (see
+    /// [`americasm_scripting::script_vehicles`]), behind `IsPlayerInVehicle(id)`,
+    /// `GetPlayerVehicle(id)`, `GetVehicleState` and `GetKnownVehicles`.
+    pub fn sync_world_vehicles(&self, vehicles: Vec<americasm_scripting::ScriptVehicle>) {
+        let mut br = self.bridge.lock_recover();
+        br.player_in_vehicle.clear();
+        for v in &vehicles {
+            br.player_in_vehicle
+                .extend(v.occupants.iter().map(|&(_, p)| p));
+        }
+        br.world_vehicles = vehicles;
     }
 
     /// Register only after the authority accepts a script spawn at its requested ID.
@@ -4118,18 +4143,18 @@ impl LuaScriptRuntime {
                 "GetPlayerVehicle",
                 lua.create_function(move |_, pid: Option<i64>| {
                     let br = bridge.lock_recover();
-                    let Some(local) = br.local_player.as_ref() else {
-                        return Ok((0i64, -1i64));
-                    };
                     let who = match pid {
                         Some(raw) => match u16::try_from(raw) {
                             Ok(id) => PlayerId(id),
                             Err(_) => return Ok((0, -1)),
                         },
-                        None => local.player_id,
+                        None => match br.local_player.as_ref() {
+                            Some(local) => local.player_id,
+                            None => return Ok((0i64, -1i64)),
+                        },
                     };
-                    Ok(local
-                        .vehicles
+                    Ok(br
+                        .script_vehicles()
                         .iter()
                         .find_map(|v| {
                             v.occupants
@@ -4147,9 +4172,11 @@ impl LuaScriptRuntime {
                 "GetVehicleState",
                 lua.create_function(move |lua, net_id: i64| {
                     let br = bridge.lock_recover();
-                    let Some(v) = br.local_player.as_ref().and_then(|l| {
-                        l.vehicles.iter().find(|v| i64::from(v.net_id) == net_id)
-                    }) else {
+                    let Some(v) = br
+                        .script_vehicles()
+                        .iter()
+                        .find(|v| i64::from(v.net_id) == net_id)
+                    else {
                         return Ok(Value::Nil);
                     };
                     let t = lua.create_table_with_capacity(0, 7)?;
@@ -4176,10 +4203,10 @@ impl LuaScriptRuntime {
                 lua.create_function(move |lua, ()| {
                     let br = bridge.lock_recover();
                     let ids: Vec<i64> = br
-                        .local_player
-                        .as_ref()
-                        .map(|l| l.vehicles.iter().map(|v| i64::from(v.net_id)).collect())
-                        .unwrap_or_default();
+                        .script_vehicles()
+                        .iter()
+                        .map(|v| i64::from(v.net_id))
+                        .collect();
                     lua.create_sequence_from(ids)
                 })?,
             )?;

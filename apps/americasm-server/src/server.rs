@@ -6110,6 +6110,13 @@ impl Server {
             .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
             .collect();
         self.resource_mgr.sync_player_healths(healths);
+        // Server scripts see the same cars and seats clients do: the server's cars, then each
+        // player's own report of the seat they sit in (a seat taken a moment ago included).
+        self.resource_mgr
+            .sync_world_vehicles(americasm_scripting::script_vehicles(
+                self.entity_authority.vehicles().map(|v| (v.net_id, v)),
+                self.clients.values().map(|c| (c.player_id, &c.latest_state)),
+            ));
         self.resource_mgr
             .sync_spawned_vehicles(&self.entity_authority);
         let env = self.world_state.env();

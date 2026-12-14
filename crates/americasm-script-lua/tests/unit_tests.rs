@@ -7170,11 +7170,13 @@ end)
         args_of(SMASH_VEHICLE_WINDOW),
         vec![vec![NativeArg::Handle([0x55, 0x66]), NativeArg::Int(2)]]
     );
-    // The relative heading setter keeps the current pitch.
-    assert_eq!(
-        args_of(CUT_GAMEPLAY_CAM_TO_RELATIVE),
-        vec![vec![NativeArg::Float(30.0), NativeArg::Float(-5.0)]]
-    );
+    // The relative heading setter keeps the current pitch; the game takes radians.
+    let cut = args_of(CUT_GAMEPLAY_CAM_TO_RELATIVE);
+    let [NativeArg::Float(heading), NativeArg::Float(pitch)] = cut[0][..] else {
+        panic!("cut args: {cut:?}");
+    };
+    assert!((heading - 30f32.to_radians()).abs() < 1e-5);
+    assert!((pitch - (-5f32).to_radians()).abs() < 1e-5);
     // The local player's car number becomes the game's handle for it; a stranger's number is
     // passed as no entity.
     let tyre = args_of(IS_VEHICLE_TYRE_BURST);
@@ -7385,4 +7387,69 @@ end)
     assert!(!flag("twelveTalking"));
     assert_eq!(m.get("game"), Some(&ScriptValue::Str("gta6".into())));
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn server_scripts_see_who_sits_in_which_car() {
+    use americasm_scripting::ScriptVehicle;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_server_seats_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("server")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"seats\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+exports("probe", function()
+    local car, seat = GetPlayerVehicle(3)
+    local walkerCar = GetPlayerVehicle(5)
+    local st = GetVehicleState(7)
+    return {
+        driving = IsPlayerInVehicle(3), walking = IsPlayerInVehicle(5),
+        car = car, seat = seat, walkerCar = walkerCar,
+        driver = st and st.occupants[0], known = #GetKnownVehicles(),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_world_vehicles(vec![
+        ScriptVehicle {
+            net_id: 7,
+            model: 0x1234,
+            occupants: vec![(0, PlayerId(3))],
+            ..ScriptVehicle::default()
+        },
+        ScriptVehicle {
+            net_id: 8,
+            ..ScriptVehicle::default()
+        },
+    ]);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let m = match rt.call_export("seats", "probe", vec![], &host).unwrap() {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let get = |k: &str| m.get(k).cloned().unwrap_or(ScriptValue::Null);
+    assert_eq!(get("driving"), ScriptValue::Bool(true));
+    assert_eq!(get("walking"), ScriptValue::Bool(false));
+    assert_eq!((get("car"), get("seat")), (ScriptValue::Int(7), ScriptValue::Int(0)));
+    assert_eq!(get("walkerCar"), ScriptValue::Int(0));
+    assert_eq!(get("driver"), ScriptValue::Int(3));
+    assert_eq!(get("known"), ScriptValue::Int(2));
+    let _ = fs::remove_dir_all(&dir);
 }
