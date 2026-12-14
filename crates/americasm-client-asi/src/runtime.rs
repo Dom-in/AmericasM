@@ -8815,6 +8815,18 @@ fn run_script_tick_inner(paused: bool) {
                         .chain(rt_ref.scratch_remote_peds.iter().map(|(pid, st)| (*pid, st))),
                 ),
             };
+            // A seated ped reports no speed of its own: the local vehicle's comes from its motion.
+            let mut native_snap = native_snap;
+            if let Some(m) = rt_ref.local_veh_motion.as_ref()
+                && lp.veh_net_id.0 != 0
+                && let Some(v) = native_snap
+                    .vehicles
+                    .iter_mut()
+                    .find(|v| v.net_id == lp.veh_net_id.0)
+            {
+                let speed = m.vel.iter().map(|c| c * c).sum::<f32>().sqrt();
+                v.speed = if speed.is_finite() { speed } else { 0.0 };
+            }
             // `GetGroundZAt` (FiveM `GetGroundZFor_3dCoord`): the engine's ground probe, called
             // by the VM on this thread.
             if let Some(rva) = title.save_free_boot.world_find_ground_z {
