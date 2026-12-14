@@ -1,5 +1,5 @@
 //! LMP2 authenticated UDP handshake, stateless anti-amplification cookies,
-//! ChaCha20-Poly1305 AEAD framing, and 256-packet sliding anti-replay window.
+//! ChaCha20-Poly1305 AEAD framing, and 1024-packet sliding anti-replay window.
 //!
 //! Protocol overview (all post-handshake traffic is 100% encrypted):
 //! 1. `ClientHello` (118 B padded): ephemeral X25519 pub + Ed25519 pub + random nonce
@@ -514,21 +514,25 @@ pub fn generate_random_8() -> Result<[u8; 8], CryptoError> {
 #[derive(Clone, Debug, Default)]
 pub struct ReplayWindow {
     highest: u64,
-    bitmap: [u64; 4],
+    bitmap: [u64; ReplayWindow::WORDS],
 }
 
 impl ReplayWindow {
-    /// Total sliding window width in packets (`4 * 64 = 256`).
-    pub const WINDOW_SIZE: u64 = 256;
+    /// 64-bit words of the bitmap.
+    const WORDS: usize = 16;
+    /// Total sliding window width in packets (`16 * 64 = 1024`). Wide enough that a client
+    /// receiving a few hundred packets a second (snapshots, events and voice together) keeps
+    /// packets that a jitter burst delivered late; 128 bytes per session.
+    pub const WINDOW_SIZE: u64 = Self::WORDS as u64 * 64;
 
     pub fn new() -> Self {
         Self {
             highest: 0,
-            bitmap: [0; 4],
+            bitmap: [0; Self::WORDS],
         }
     }
 
-    /// Returns `Ok(())` if `nonce` is fresh and within the 256-packet sliding window.
+    /// Returns `Ok(())` if `nonce` is fresh and within the sliding window.
     /// Does NOT mutate state (call [`Self::commit`] only after AEAD verification succeeds).
     #[inline]
     pub fn check(&self, nonce: u64) -> Result<(), CryptoError> {
@@ -559,12 +563,13 @@ impl ReplayWindow {
         if nonce > self.highest {
             let shift = nonce - self.highest;
             if shift >= Self::WINDOW_SIZE {
-                self.bitmap = [1, 0, 0, 0];
+                self.bitmap = [0; Self::WORDS];
+                self.bitmap[0] = 1;
             } else {
                 let word_shift = (shift >> 6) as usize;
                 let bit_shift = (shift & 63) as u32;
-                let mut next = [0u64; 4];
-                for i in (word_shift..4).rev() {
+                let mut next = [0u64; Self::WORDS];
+                for i in (word_shift..Self::WORDS).rev() {
                     let lo = self.bitmap[i - word_shift] << bit_shift;
                     let hi = if bit_shift != 0 && i > word_shift {
                         self.bitmap[i - word_shift - 1] >> (64 - bit_shift)
@@ -592,7 +597,7 @@ impl ReplayWindow {
     }
 }
 
-/// Per-session directional ChaCha20-Poly1305 AEAD cipher + 256-packet anti-replay window.
+/// Per-session directional ChaCha20-Poly1305 AEAD cipher + 1024-packet anti-replay window.
 pub struct SessionCipher {
     session_id: u64,
     tx_cipher: ChaCha20Poly1305,
