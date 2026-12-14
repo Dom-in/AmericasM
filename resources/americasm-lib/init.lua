@@ -703,6 +703,155 @@ function lib.closeInputDialog()
     return true
 end
 
+-- `lib.alertDialog({ header, content, cancel?, labels? = { confirm, cancel } }, cb?)`: a modal
+-- message with Confirm (and Cancel when `cancel = true`); `cb("confirm" | "cancel")`.
+local activeAlert = nil
+
+function lib.alertDialog(data, cb)
+    data = type(data) == "table" and data or {}
+    if activeAlert then
+        lib.closeAlertDialog()
+    end
+    local id = nextUiOpId
+    nextUiOpId = nextUiOpId + 1
+    activeAlert = { id = id, cb = cb or data.onResult }
+    setLibNuiFocus(true, true, false)
+    local labels = type(data.labels) == "table" and data.labels or {}
+    sendLibNui("openAlert", {
+        id = id,
+        caller = lib.resource,
+        header = tostring(data.header or "Alert"),
+        content = tostring(data.content or ""),
+        cancel = data.cancel == true,
+        labels = {
+            confirm = labels.confirm and tostring(labels.confirm) or nil,
+            cancel = labels.cancel and tostring(labels.cancel) or nil,
+        },
+    })
+    return id
+end
+
+-- Closes the open alert dialog; its callback gets "cancel".
+function lib.closeAlertDialog()
+    if not activeAlert then
+        return false
+    end
+    local prev = activeAlert
+    activeAlert = nil
+    setLibNuiFocus(false, false, false)
+    sendLibNui("closeAlert", { id = prev.id })
+    if type(prev.cb) == "function" then
+        pcall(prev.cb, "cancel")
+    end
+    return true
+end
+
+-- Radial menus: `lib.registerRadial({ id, items = { { label, onSelect?, menu?, event?,
+-- serverEvent?, args? }, ... } })`, then `lib.showRadial(id)`. An item with `menu` opens that
+-- radial (with Back); at most 12 items are shown.
+local registeredRadials = {}
+local openRadialId = nil
+local radialHistory = {}
+
+function lib.registerRadial(data)
+    if type(data) ~= "table" or type(data.id) ~= "string" or data.id == "" then
+        return false
+    end
+    registeredRadials[data.id] = {
+        id = data.id,
+        items = type(data.items) == "table" and data.items or {},
+        onClose = data.onClose,
+    }
+    return true
+end
+
+local function radialPayload(menu, back)
+    local items = {}
+    for i, item in ipairs(menu.items) do
+        if i > 12 then
+            break
+        end
+        items[i] = { label = tostring(item.label or ("Option " .. i)), menu = item.menu ~= nil }
+    end
+    return { id = menu.id, caller = lib.resource, items = items, back = back }
+end
+
+function lib.showRadial(id, fromMenu)
+    local menu = registeredRadials[tostring(id or "")]
+    if not menu then
+        return false
+    end
+    if fromMenu then
+        radialHistory[#radialHistory + 1] = fromMenu
+    else
+        radialHistory = {}
+    end
+    openRadialId = menu.id
+    setLibNuiFocus(true, true, false)
+    sendLibNui("showRadial", radialPayload(menu, #radialHistory > 0))
+    return true
+end
+
+function lib.hideRadial()
+    if not openRadialId then
+        return false
+    end
+    local menu = registeredRadials[openRadialId]
+    openRadialId = nil
+    radialHistory = {}
+    setLibNuiFocus(false, false, false)
+    sendLibNui("hideRadial", {})
+    if menu and type(menu.onClose) == "function" then
+        pcall(menu.onClose)
+    end
+    return true
+end
+
+function lib.getOpenRadial()
+    return openRadialId
+end
+
+-- Applies a radial reply (`radialSelect` / `radialClose`) from the NUI page.
+local function handleRadialReply(kind, payload)
+    local menu = registeredRadials[tostring(payload.id or "")]
+    if not menu or openRadialId ~= menu.id then
+        return
+    end
+    if kind == "radialClose" then
+        local back = table.remove(radialHistory)
+        if back and registeredRadials[back] then
+            openRadialId = back
+            setLibNuiFocus(true, true, false)
+            sendLibNui("showRadial", radialPayload(registeredRadials[back], #radialHistory > 0))
+            return
+        end
+        openRadialId = nil
+        radialHistory = {}
+        if type(menu.onClose) == "function" then
+            pcall(menu.onClose)
+        end
+        return
+    end
+    local item = menu.items[tonumber(payload.index) or 0]
+    if not item then
+        return
+    end
+    if item.menu and registeredRadials[item.menu] then
+        lib.showRadial(item.menu, menu.id)
+        return
+    end
+    openRadialId = nil
+    radialHistory = {}
+    if type(item.onSelect) == "function" then
+        pcall(item.onSelect, item.args)
+    elseif type(item.event) == "string" and item.event ~= "" and type(TriggerEvent) == "function" then
+        TriggerEvent(item.event, item.args)
+    elseif type(item.serverEvent) == "string" and item.serverEvent ~= "" and type(TriggerServerEvent) == "function" then
+        TriggerServerEvent(item.serverEvent, item.args)
+    end
+end
+lib._handleRadialReply = handleRadialReply
+
 if isClientSide and type(AddEventHandler) == "function" then
     AddEventHandler("americasm:lib:nui:reply", function(kind, payload)
         if type(payload) ~= "table" or payload.caller ~= lib.resource then
@@ -770,6 +919,16 @@ if isClientSide and type(AddEventHandler) == "function" then
                     pcall(prev.cb, nil)
                 end
             end
+        elseif kind == "alertResult" then
+            if activeAlert and activeAlert.id == tonumber(payload.id) then
+                local prev = activeAlert
+                activeAlert = nil
+                if type(prev.cb) == "function" then
+                    pcall(prev.cb, payload.result == "confirm" and "confirm" or "cancel")
+                end
+            end
+        elseif kind == "radialSelect" or kind == "radialClose" then
+            handleRadialReply(kind, payload)
         elseif kind == "targetSelect" then
             if type(lib.target) == "table" and type(lib.target._handleNuiSelect) == "function" then
                 lib.target._handleNuiSelect(payload)

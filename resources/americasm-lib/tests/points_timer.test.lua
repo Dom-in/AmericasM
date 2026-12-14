@@ -4,4 +4,4 @@ Test.assert(type(result) == "table", "SelfTest returned a table")
 if not result.ok then
     error("lib SelfTest failed: " .. table.concat(result.failures or {}, "; "))
 end
-Test.assert((result.checks or 0) >= 25, "SelfTest ran its checks")
+Test.assert((result.checks or 0) >= 35, "SelfTest ran its checks")
