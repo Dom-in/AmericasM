@@ -1678,16 +1678,21 @@ Compat._registerSideInstaller(function(installIfMissing)
         end
     end
     -- The game has no direct relative-camera setters: cut to the asked angle, keeping the other.
+    -- The cut takes radians (the game's own scripts pass pi, -pi/4, ...); scripts and the
+    -- relative-angle getters use degrees.
     local cut = Compat.MakeNamedNative(0x19A22EB794602C16, "0", "ff")
     local camHeading = Compat.MakeNamedNative(0xFB7667553B540AC9, "f", "")
     local camPitch = Compat.MakeNamedNative(0x57FC07D866552144, "f", "")
+    local function cutDegrees(heading, pitch)
+        cut(math.rad(tonumber(heading) or 0.0), math.rad(tonumber(pitch) or 0.0))
+    end
     if installIfMissing("SetGameplayCamRelativeHeading", function(heading)
-        cut(tonumber(heading) or 0.0, camPitch() or 0.0)
+        cutDegrees(heading, camPitch())
     end) then
         count = count + 1
     end
     if installIfMissing("SetGameplayCamRelativePitch", function(pitch, _scale)
-        cut(camHeading() or 0.0, tonumber(pitch) or 0.0)
+        cutDegrees(camHeading(), pitch)
     end) then
         count = count + 1
     end
