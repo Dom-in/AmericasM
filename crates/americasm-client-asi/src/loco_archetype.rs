@@ -142,6 +142,16 @@ const PROTAGONIST_MOVEMENT_FIELDS: [(usize, u32, u32); 2] = [
 ];
 const MODEL_INFO_MIN_LEN: usize = 0x22C;
 
+/// Returns `true` for MP player base models that receive protagonist movement fields (`+0x228` /
+/// `+0x11C`). NPC models (Creator `Men`/`Women` groups) and story protagonists must NOT receive the
+/// protagonist `LocoArchetypeGroup` or `default` move-context overrides, because forcing a
+/// protagonist loco group onto an unpatched NPC model record breaks weapon hip-fire.
+pub fn uses_protagonist_loco_override(model_hash: u64) -> bool {
+    model_hash == MP_BASE_MALE_MODEL
+        || model_hash == MP_BASE_FEMALE_MODEL
+        || crate::metaped_wardrobe::is_player_base_model(model_hash)
+}
+
 /// Gives an MP base model record the protagonists' movement data so its peds can sprint like
 /// Jason/Lucia. Must run before the ped is created from the record. Writes only fields that
 /// still hold the stock MP value; returns how many fields now carry the protagonist value.
@@ -149,11 +159,8 @@ const MODEL_INFO_MIN_LEN: usize = 0x22C;
 /// # Safety
 /// Main script tick thread only; `model_info` must come from the engine's model lookup.
 pub unsafe fn apply_protagonist_movement_fields(model_info: usize, model_hash: u64) -> usize {
-    // Every body the Creator offers (all MP player bases) moves like the protagonists.
-    if model_hash != MP_BASE_MALE_MODEL
-        && model_hash != MP_BASE_FEMALE_MODEL
-        && !crate::metaped_wardrobe::is_player_base_model(model_hash)
-    {
+    // Every MP player base the Creator offers moves like the protagonists.
+    if !uses_protagonist_loco_override(model_hash) {
         return 0;
     }
     if !plausible(model_info) || !is_readable_range(model_info, MODEL_INFO_MIN_LEN) {
@@ -230,6 +237,16 @@ pub unsafe fn apply_default_move_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protagonist_loco_override_matches_mp_bases_and_excludes_npc_models() {
+        assert!(uses_protagonist_loco_override(MP_BASE_MALE_MODEL));
+        assert!(uses_protagonist_loco_override(MP_BASE_FEMALE_MODEL));
+        // NPC models from Creator Men/Women groups & story protagonist must keep native loco.
+        assert!(!uses_protagonist_loco_override(0x6B13_B6B4_3F95_9856));
+        assert!(!uses_protagonist_loco_override(0x4554_DD75_44D4_916D));
+        assert!(!uses_protagonist_loco_override(0xFBF1_DAE4_1545_B75D));
+    }
 
     #[test]
     fn protagonist_movement_fields_are_the_handover_hashes() {

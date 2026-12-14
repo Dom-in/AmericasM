@@ -442,12 +442,143 @@ pub fn check_github_latest_release(
     api_url: Option<&str>,
 ) -> Result<GitHubUpdateCheck, InstallerError> {
     let url = api_url.unwrap_or(DEFAULT_GITHUB_RELEASES_URL);
-    let latest_raw = fetch_release_json(url)?;
-    resolve_github_release_check(current_version, &latest_raw, || match release_list_url_for(url) {
-        Some(list_url) => fetch_release_json(&list_url),
-        None => Err(InstallerError::Manifest(
-            "release list fallback URL is unavailable for this endpoint".to_owned(),
-        )),
+    match fetch_release_json(url) {
+        Ok(latest_raw) => {
+            resolve_github_release_check(current_version, &latest_raw, || {
+                match release_list_url_for(url) {
+                    Some(list_url) => fetch_release_json(&list_url),
+                    None => Err(InstallerError::Manifest(
+                        "release list fallback URL is unavailable for this endpoint".to_owned(),
+                    )),
+                }
+            })
+        }
+        Err(api_err) => {
+            if is_github_rate_limit_error(&api_err)
+                && let Some(direct_sig_url) = direct_latest_asi_sig_url_for(url)
+                && let Ok(sig_raw) = https_get_bytes(
+                    &direct_sig_url,
+                    GITHUB_ASSET_ALLOWED_HOSTS,
+                    "application/octet-stream",
+                    MAX_SIG_FILE_BYTES,
+                    Duration::from_secs(10),
+                )
+                && let Ok(sig_text) = String::from_utf8(sig_raw)
+                && let Ok(check) =
+                    resolve_direct_sig_release_check(current_version, url, &sig_text)
+            {
+                return Ok(check);
+            }
+            Err(api_err)
+        }
+    }
+}
+
+/// Returns `true` when `err` indicates GitHub REST API rate-limiting (`HTTP 403` or `HTTP 429`).
+pub fn is_github_rate_limit_error(err: &InstallerError) -> bool {
+    let InstallerError::Manifest(msg) = err else {
+        return false;
+    };
+    msg.contains("HTTP 403") || msg.contains("HTTP 429")
+}
+
+/// Maps `https://api.github.com/repos/<owner>/<repo>/releases/latest` to
+/// `https://github.com/<owner>/<repo>` for non-API fallback downloads.
+pub fn github_web_repo_base_for(api_latest_url: &str) -> Option<String> {
+    let rest = api_latest_url.strip_prefix("https://api.github.com/repos/")?;
+    let owner_repo = rest.strip_suffix("/releases/latest")?;
+    let mut parts = owner_repo.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some()
+        || owner.is_empty()
+        || repo.is_empty()
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}"))
+}
+
+/// Direct `github.com` release-download URL for the latest signed `americasm.asi.sig.json`
+/// sidecar, bypassing `api.github.com`'s 60 req/hr unauthenticated IP rate limit.
+pub fn direct_latest_asi_sig_url_for(api_latest_url: &str) -> Option<String> {
+    let base = github_web_repo_base_for(api_latest_url)?;
+    Some(format!("{base}/releases/latest/download/{ASI_SIDECAR_FILENAME}"))
+}
+
+/// Synthesizes a [`GitHubUpdateCheck`] from a direct-downloaded `americasm.asi.sig.json`
+/// sidecar when `api.github.com` returns `HTTP 403`/`429`. Every downloaded artifact is still
+/// verified against Ed25519 + BLAKE3 signatures before installation.
+pub fn resolve_direct_sig_release_check(
+    current_version: &str,
+    api_latest_url: &str,
+    asi_sig_json: &str,
+) -> Result<GitHubUpdateCheck, InstallerError> {
+    let repo_base = github_web_repo_base_for(api_latest_url).ok_or_else(|| {
+        InstallerError::Manifest("direct release fallback unavailable for endpoint".to_owned())
+    })?;
+    let sig = AsiReleaseSignature::from_json(asi_sig_json)?;
+    if sig.filename != ASI_FILENAME {
+        return Err(InstallerError::Manifest(format!(
+            "direct release sidecar targets unexpected artifact '{}'",
+            sig.filename
+        )));
+    }
+    let version = sig
+        .version
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(sig.version.trim())
+        .to_owned();
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return Err(InstallerError::Manifest(
+            "direct release sidecar carries invalid version".to_owned(),
+        ));
+    }
+    let tag_name = format!("v{version}");
+    let dl_base = format!("{repo_base}/releases/download/{tag_name}");
+    let asset = |name: &str| GitHubReleaseAsset {
+        name: name.to_owned(),
+        browser_download_url: format!("{dl_base}/{name}"),
+    };
+    let proxy_sig_name = format!("{}.sig.json", crate::PROXY_RELEASE_FILENAME);
+    let release = GitHubRelease {
+        tag_name: tag_name.clone(),
+        version: version.clone(),
+        old_line: false,
+        assets: vec![
+            asset(ASI_FILENAME),
+            asset(ASI_SIDECAR_FILENAME),
+            asset(SIGNATURES_TOML_FILENAME),
+            asset(SIGNATURES_TOML_SIG_FILENAME),
+            asset(crate::PROXY_RELEASE_FILENAME),
+            asset(&proxy_sig_name),
+            asset(SETUP_EXE_FILENAME),
+            asset(SETUP_EXE_SIG_FILENAME),
+        ],
+    };
+    let update_available = compare_semver(&release.version, current_version) == Ordering::Greater;
+    Ok(GitHubUpdateCheck {
+        current_version: current_version
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(current_version.trim())
+            .to_owned(),
+        latest_version: release.version.clone(),
+        tag_name,
+        update_available,
+        release,
+        skipped_incomplete_version: None,
     })
 }
 
@@ -2942,5 +3073,39 @@ mod tests {
             "verified matching delta should report bandwidth savings"
         );
         let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn rate_limit_fallback_maps_github_api_and_builds_complete_direct_release() {
+        assert!(is_github_rate_limit_error(&InstallerError::Manifest(
+            "HTTPS endpoint returned HTTP 403".to_owned()
+        )));
+        assert!(is_github_rate_limit_error(&InstallerError::Manifest(
+            "HTTPS endpoint returned HTTP 429".to_owned()
+        )));
+        assert!(!is_github_rate_limit_error(&InstallerError::Manifest(
+            "HTTPS endpoint returned HTTP 404".to_owned()
+        )));
+
+        assert_eq!(
+            direct_latest_asi_sig_url_for(DEFAULT_GITHUB_RELEASES_URL).as_deref(),
+            Some("https://github.com/Vonsek/AmericasM/releases/latest/download/americasm.asi.sig.json")
+        );
+        assert!(direct_latest_asi_sig_url_for("https://evil.example/repos/a/b/releases/latest").is_none());
+
+        let signer = PlayerIdentity::generate().unwrap();
+        let sig_json = sign_asi_bytes(b"asi-201", ASI_FILENAME, "2.0.1", &signer)
+            .unwrap()
+            .to_json();
+        let check = resolve_direct_sig_release_check("2.0.0", DEFAULT_GITHUB_RELEASES_URL, &sig_json)
+            .expect("direct sidecar fallback should synthesize a complete release");
+        assert_eq!(check.tag_name, "v2.0.1");
+        assert_eq!(check.latest_version, "2.0.1");
+        assert!(check.update_available);
+        assert!(release_is_complete(&check.release));
+        assert!(check.release.assets.iter().all(|a| {
+            a.browser_download_url
+                .starts_with("https://github.com/Vonsek/AmericasM/releases/download/v2.0.1/")
+        }));
     }
 }
