@@ -209,7 +209,8 @@ pub const EVENT_SERVER_POLICY: &str = "cta:server_policy";
 pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
 /// Encrypted post-handshake LMP3 capability negotiation reply (`server -> client`).
 pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
-/// Compact LMP3 delta/quantized telemetry event sent to negotiated V3 peers (`server -> client`).
+/// Former LMP3 telemetry event name. The server no longer sends it (no client read it); kept
+/// so code that names the constant still builds.
 pub const EVENT_LMP3_TELEMETRY: &str = "__americasm:lmp3:telemetry";
 /// Compact LMP3 OneSync Infinity scope delta event sent to negotiated V3 peers (`server -> client`).
 pub const EVENT_LMP3_SCOPE: &str = "__americasm:lmp3:scope";
@@ -13927,7 +13928,7 @@ impl Server {
         self.spatial_grid.rebuild(&self.scratch_scoped_entities);
 
         let caps = ScopeCaps::default();
-        let observers: Vec<(PlayerId, [f32; 3], [f32; 3], u32, Lmp3Capabilities)> = self
+        let observers: Vec<(PlayerId, [f32; 3], u32, Lmp3Capabilities)> = self
             .clients
             .values()
             .filter(|c| c.has_state)
@@ -13935,7 +13936,6 @@ impl Server {
                 (
                     c.player_id,
                     c.latest_state.pos,
-                    c.latest_state.vel,
                     c.routing_bucket,
                     c.negotiated_lmp3_caps,
                 )
@@ -13955,7 +13955,7 @@ impl Server {
             .has_server_hook_handler(EVENT_ENTITY_LEFT_SCOPE);
         let mut lua_dispatched = false;
 
-        for (observer, obs_pos, obs_vel, obs_bucket, lmp3_caps) in observers {
+        for (observer, obs_pos, obs_bucket, lmp3_caps) in observers {
             let delta = self.spatial_grid.compute_observer_scope(
                 observer,
                 obs_pos,
@@ -14029,33 +14029,6 @@ impl Server {
                 }
             }
 
-            // V3 peers advertising `DELTA_BITPACK` additionally receive compact quantized LMP3 telemetry.
-            if lmp3_caps.contains(Lmp3Capabilities::DELTA_BITPACK)
-                && self.server_tick.is_multiple_of(10)
-            {
-                let [qvx, qvy, qvz] = pack_vel_16(obs_vel).unwrap_or([0, 0, 0]);
-                let payload = format!(
-                    r#"{{"tick":{},"caps":"0x{:x}","scoped":{},"qvel":[{},{},{}]}}"#,
-                    self.server_tick,
-                    lmp3_caps.bits(),
-                    self.scratch_scope_entries.len(),
-                    qvx,
-                    qvy,
-                    qvz,
-                )
-                .into_bytes();
-                let _ = self.queue_client_reliable(
-                    observer,
-                    ReliableLane::Events,
-                    ReliableMsg::NetEvent {
-                        sender_id: PlayerId::NONE,
-                        target: EventTarget::Player(observer),
-                        name: EVENT_LMP3_TELEMETRY.to_owned(),
-                        payload,
-                    },
-                    now,
-                );
-            }
         }
 
         self.onesync_last_near_count = near_total;
