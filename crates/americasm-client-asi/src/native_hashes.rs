@@ -51,6 +51,9 @@ pub const SET_VEHICLE_TYRE_FIXED: u64 = 0xE96D_F8FD_94B9_3678;
 pub const SMASH_VEHICLE_WINDOW: u64 = 0x6E20_D1C3_6CF3_23AE;
 pub const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
 pub const IS_VEHICLE_ALARM_ACTIVATED: u64 = 0xBADB_A0A6_2170_658B;
+pub const GET_VEHICLE_PETROL_TANK_HEALTH: u64 = 0x92AF_6741_E1A5_64CA;
+pub const SET_VEHICLE_PETROL_TANK_HEALTH: u64 = 0x1C41_36B3_954D_6E71;
+pub const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
 
 // =============================================================================
 // 3. Vehicle Control, Seating & Appearance Customization
@@ -233,6 +236,9 @@ pub const KNOWN_NATIVE_CATALOG: &[(&str, u64)] = &[
     ("SMASH_VEHICLE_WINDOW", SMASH_VEHICLE_WINDOW),
     ("SET_VEHICLE_DOORS_LOCKED", SET_VEHICLE_DOORS_LOCKED),
     ("IS_VEHICLE_ALARM_ACTIVATED", IS_VEHICLE_ALARM_ACTIVATED),
+    ("GET_VEHICLE_PETROL_TANK_HEALTH", GET_VEHICLE_PETROL_TANK_HEALTH),
+    ("SET_VEHICLE_PETROL_TANK_HEALTH", SET_VEHICLE_PETROL_TANK_HEALTH),
+    ("SET_VEHICLE_DIRT_LEVEL", SET_VEHICLE_DIRT_LEVEL),
     // Vehicle Control, Seating & Customization (14)
     ("APPLY_VEHICLE_PRESET_BY_HASH", APPLY_VEHICLE_PRESET_BY_HASH),
     ("ADD_VEHICLE_CUSTOM_ITEM", ADD_VEHICLE_CUSTOM_ITEM),
@@ -617,6 +623,14 @@ pub fn args_set_vehicle_tyre_burst(
         .push_i32(wheel_idx)
         .push_bool(on_rim)
         .push_f32(damage);
+    a
+}
+
+/// Builds args for `SET_VEHICLE_DIRT_LEVEL(veh, level)` (`level` in the native's own scale).
+pub fn args_set_vehicle_dirt_level(veh: NativeGuid, level: f32) -> NativeCallArgs {
+    let l = if level.is_finite() { level.max(0.0) } else { 0.0 };
+    let mut a = NativeCallArgs::new();
+    a.push_guid(veh).push_f32(l);
     a
 }
 

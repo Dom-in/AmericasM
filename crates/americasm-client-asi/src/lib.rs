@@ -83,6 +83,7 @@ pub mod stall_watch;
 pub mod story_purge;
 pub mod streamer_mode;
 pub mod ui_panels;
+pub mod vehicle_condition;
 pub mod vehicle_inputs;
 pub mod wardrobe_full;
 pub mod model_sweep;

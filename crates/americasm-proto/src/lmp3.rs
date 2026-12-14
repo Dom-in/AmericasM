@@ -586,12 +586,11 @@ impl Lmp3Capabilities {
     );
 
     /// Capabilities actively wired and acted upon by the shipping `americasm-client-asi` V3.0
-    /// client (`0x2_0FD1` = legacy 2.0 `0x1D1` | `V3_SCOPED_STATE_BAGS` | `V3_OWNERSHIP_EPOCH`
-    /// | `V3_ENTITY_SPAWN_ACK` | `V3_VEHICLE_TIMESTAMP`).
+    /// client (`0x2_1FD1` = legacy 2.0 `0x1D1` | `V3_SCOPED_STATE_BAGS` | `V3_OWNERSHIP_EPOCH`
+    /// | `V3_ENTITY_SPAWN_ACK` | `V3_VEHICLE_EXTENDED` | `V3_VEHICLE_TIMESTAMP`).
     ///
-    /// Intentionally excludes `V3_VEHICLE_EXTENDED` (`1 << 12`) until all extended vehicle
-    /// engine readers/writers are live so V3.0 clients never burn that capability bit or
-    /// receive wasted server events (`R2-P1-1`).
+    /// `V3_VEHICLE_EXTENDED`: the client reads the car it drives (doors, tyres, windows, health)
+    /// and applies the server's state to every copy (`vehicle_condition`).
     pub const CLIENT_IMPLEMENTED: Self = Self(
         Self::DELTA_BITPACK.0
             | Self::SCOPE_EVENTS.0
@@ -601,6 +600,7 @@ impl Lmp3Capabilities {
             | Self::V3_SCOPED_STATE_BAGS.0
             | Self::V3_OWNERSHIP_EPOCH.0
             | Self::V3_ENTITY_SPAWN_ACK.0
+            | Self::V3_VEHICLE_EXTENDED.0
             | Self::V3_VEHICLE_TIMESTAMP.0,
     );
 
@@ -1024,8 +1024,7 @@ mod tests {
 
         // Client V3.0 capability hygiene (R2-P1-1): CLIENT_IMPLEMENTED advertises ONLY
         // client-wired V3 bits (`V3_SCOPED_STATE_BAGS | V3_OWNERSHIP_EPOCH |
-        // V3_ENTITY_SPAWN_ACK | V3_VEHICLE_TIMESTAMP`), leaving `V3_VEHICLE_EXTENDED`
-        // unburned until all extended vehicle readers/writers ship.
+        // V3_ENTITY_SPAWN_ACK | V3_VEHICLE_EXTENDED | V3_VEHICLE_TIMESTAMP`).
         assert!(!Lmp3Capabilities::CLIENT_IMPLEMENTED.intersects(burned_v2_bits));
         let neg_client_server = negotiate_capabilities(
             Lmp3Capabilities::CLIENT_IMPLEMENTED,
@@ -1035,7 +1034,9 @@ mod tests {
         assert!(neg_client_server.supports(Lmp3Capabilities::V3_OWNERSHIP_EPOCH));
         assert!(neg_client_server.supports(Lmp3Capabilities::V3_ENTITY_SPAWN_ACK));
         assert!(neg_client_server.supports(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP));
-        assert!(!neg_client_server.supports(Lmp3Capabilities::V3_VEHICLE_EXTENDED));
+        assert!(neg_client_server.supports(Lmp3Capabilities::V3_VEHICLE_EXTENDED));
+        assert!(!neg_client_server.supports(Lmp3Capabilities::V3_BINARY_ENTITIES));
+        assert!(!neg_client_server.supports(Lmp3Capabilities::V3_ZSTD_RELIABLE));
     }
 
     #[test]

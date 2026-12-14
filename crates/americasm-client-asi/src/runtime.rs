@@ -9826,6 +9826,19 @@ fn run_script_tick_inner(paused: bool) {
                     now,
                 );
             }
+            let local_drives = rt_ref.world_seat(local_veh_ptr, lp.seat_idx).drives();
+            // SAFETY: running on main script tick thread with valid `title`.
+            unsafe {
+                rt_ref.world_sync.sync_vehicle_condition(
+                    title,
+                    local_veh_ptr,
+                    local_drives,
+                    lp.veh_net_id,
+                    &rt_ref.scratch_remote_vehs,
+                    &mut rt_ref.transport,
+                    now,
+                );
+            }
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.
             let _ = flush_pending_spawn_acks_if_ready(rt_ref);

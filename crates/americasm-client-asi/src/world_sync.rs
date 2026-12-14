@@ -3164,6 +3164,12 @@ pub struct StandaloneWorldSync {
     departing_avatars: Vec<(PlayerId, RemoteAvatar)>,
     rider_positions: HashMap<PlayerId, [f32; 3]>,
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
+    /// Car condition the local driver last sent, per car (see [`Self::sync_vehicle_condition`]).
+    condition_sent: HashMap<NetEntityId, americasm_proto::vehicle_ext::VehicleExtendedState>,
+    condition_clock: crate::vehicle_condition::SenderClock,
+    /// Condition put on each copy of another player's car.
+    condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
+    condition_epoch: Option<Instant>,
     pending_ped_models: HashMap<(u64, u32), PendingPedModel>,
     /// The model the local player became last and the outfit it wears.
     local_outfit: (u64, u32),
@@ -3464,6 +3470,97 @@ impl StandaloneWorldSync {
 
     /// Queues an authoritative [`DoorState`] update to apply on the main script tick thread.
     /// Queues a shot another player fired, relayed by the server, to play on their character.
+    /// Car condition sync (doors, tyres, windows, health, dirt and repairs). The car the local
+    /// player drives is read a few times a second and what changed goes to the server, which
+    /// keeps it for late joiners. Every copy of someone else's car is brought in line with the
+    /// state the server holds, including a repair, which fixes the copy.
+    ///
+    /// # Safety
+    /// Main script thread only, while `title` is valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sync_vehicle_condition(
+        &mut self,
+        title: DiscoveredTitle,
+        local_veh_ptr: Option<usize>,
+        local_drives: bool,
+        local_veh_net_id: NetEntityId,
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use crate::vehicle_condition as vc;
+        use americasm_proto::vehicle_ext::VehicleExtendedState;
+
+        if !transport
+            .negotiated_lmp3_caps()
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V3_VEHICLE_EXTENDED)
+        {
+            return;
+        }
+        let epoch = *self.condition_epoch.get_or_insert(now);
+        let now_ms = now.saturating_duration_since(epoch).as_millis() as u64;
+        let base = title.base;
+        let cv = &title.combat_veh_sync;
+
+        // The car we drive: read it and send what changed.
+        let driving = local_veh_ptr
+            .filter(|_| local_drives && local_veh_net_id.is_valid());
+        self.condition_sent
+            .retain(|id, _| driving.is_some() && *id == local_veh_net_id);
+        if let Some(ptr) = driving
+            && self.condition_clock.due(now_ms)
+            && let Some(guid) = unsafe { entity_ptr_to_native_guid(base, cv, ptr) }
+            && let Some(sample) = unsafe { vc::read_sample(guid) }
+        {
+            let known = self
+                .condition_sent
+                .entry(local_veh_net_id)
+                .or_insert_with(|| {
+                    transport
+                        .vehicle_extended(local_veh_net_id)
+                        .cloned()
+                        .unwrap_or_else(|| VehicleExtendedState::new(local_veh_net_id))
+                });
+            if let Some(delta) = vc::observe(known, &sample)
+                && transport.send_vehicle_extended_delta(&delta).is_ok()
+            {
+                known.apply_delta(&delta);
+            }
+        }
+
+        // Copies of other players' cars: put on what differs from the server's state.
+        self.condition_copies
+            .retain(|id, _| self.vehicles.contains_key(id));
+        for (id, st) in remote_vehicles {
+            if driving.is_some() && *id == local_veh_net_id {
+                continue;
+            }
+            let Some(rv) = self.vehicles.get(id) else {
+                continue;
+            };
+            let Some(want) = transport.vehicle_extended(*id) else {
+                continue;
+            };
+            let copy = self.condition_copies.entry(*id).or_default();
+            copy.note_copy(u64::from(rv.handle));
+            copy.note_occupants(vc::occupants_signature(&st.seat_occupants), now_ms);
+            if !copy.due(want, now_ms) {
+                continue;
+            }
+            let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }) else {
+                continue;
+            };
+            let Some(have) = (unsafe { vc::read_sample(guid) }) else {
+                continue;
+            };
+            let ops = vc::plan(&have, want, copy.doors_held(now_ms), copy.dirt_applied);
+            if !ops.is_empty() {
+                unsafe { vc::apply_ops(guid, &ops) };
+            }
+            copy.applied(want, &ops);
+        }
+    }
+
     pub fn queue_remote_shot(&mut self, shot: americasm_proto::combat_sync::RemoteShot) {
         if self.pending_remote_shots.len() >= 128 {
             self.pending_remote_shots.remove(0);

@@ -1,6 +1,6 @@
 //! T-008 Sync fix batch 2 regression tests:
 //! - Vehicle sender capture timestamp gated behind `V3_VEHICLE_TIMESTAMP`
-//! - `V3_OWNERSHIP_EPOCH` enabled in `CLIENT_IMPLEMENTED` (with `V3_VEHICLE_EXTENDED` kept off)
+//! - `V3_OWNERSHIP_EPOCH` enabled in `CLIENT_IMPLEMENTED` (and `V3_VEHICLE_EXTENDED`, now that the client reads and applies car condition)
 //! - Mixed-version compatibility (new client + old server, old client + new server)
 //! - Fast driver handoff epoch fencing rejecting stale owner updates (including A -> B -> A race)
 
@@ -78,7 +78,7 @@ fn negotiate_caps(server: &mut Server, client: &mut ClientTransport, caps: Lmp3C
 }
 
 #[test]
-fn t008_client_implemented_enables_ownership_epoch_and_keeps_vehicle_extended_off() {
+fn t008_client_implemented_enables_ownership_epoch_and_vehicle_extended() {
     assert!(
         Lmp3Capabilities::CLIENT_IMPLEMENTED.contains(Lmp3Capabilities::V3_OWNERSHIP_EPOCH),
         "CLIENT_IMPLEMENTED must enable V3_OWNERSHIP_EPOCH"
@@ -88,8 +88,8 @@ fn t008_client_implemented_enables_ownership_epoch_and_keeps_vehicle_extended_of
         "CLIENT_IMPLEMENTED must enable V3_VEHICLE_TIMESTAMP"
     );
     assert!(
-        !Lmp3Capabilities::CLIENT_IMPLEMENTED.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
-        "CLIENT_IMPLEMENTED must keep V3_VEHICLE_EXTENDED disabled until engine RE is complete"
+        Lmp3Capabilities::CLIENT_IMPLEMENTED.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
+        "CLIENT_IMPLEMENTED must enable V3_VEHICLE_EXTENDED (car condition sync)"
     );
 }
 
