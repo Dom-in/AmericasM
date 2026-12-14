@@ -483,5 +483,29 @@ exports("SelfTest", function()
     check(ended == 1 and t:hasEnded(), "force end without onEnd")
     check(lib.timer(-5) == nil, "negative length refused")
 
+    -- lib.addKeybind: press/release once each, disable, duplicate names.
+    local presses, releases = 0, 0
+    local kb = lib.addKeybind({
+        name = "libselftest_kb",
+        description = "lib self test",
+        defaultKey = "F7",
+        onPressed = function() presses = presses + 1 end,
+        onReleased = function() releases = releases + 1 end,
+    })
+    check(kb ~= nil and lib.getKeybind("libselftest_kb") == kb, "keybind made")
+    check(lib.addKeybind({ name = "libselftest_kb" }) == nil, "duplicate name refused")
+    check(lib.addKeybind({ name = "bad name!" }) == nil, "bad name refused")
+    kb:_press()
+    kb:_press()
+    check(presses == 1 and kb.isPressed, "press once while held")
+    kb:_release()
+    kb:_release()
+    check(releases == 1 and not kb.isPressed, "release once")
+    kb:_press()
+    kb:disable(true)
+    check(releases == 2 and kb:isDisabled(), "disable releases a held key")
+    kb:_press()
+    check(presses == 2, "disabled ignores presses")
+
     return { ok = #failures == 0, checks = checks, failures = failures }
 end)
