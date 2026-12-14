@@ -10666,6 +10666,12 @@ fn poll_local_combat_input() -> (bool, bool) {
     (false, false)
 }
 
+/// Off Windows (unit tests) there is no game window to lose focus to.
+#[cfg(not(windows))]
+pub(crate) fn game_window_is_foreground() -> bool {
+    true
+}
+
 /// `true` when the foreground window belongs to this (game) process. `GetAsyncKeyState` is
 /// global, so key and click polls must not count input typed into another app.
 #[cfg(windows)]
