@@ -830,26 +830,31 @@ fn lmp2_handshake_aead_tamper_and_64_packet_replay_window() {
         Err(CryptoError::ReplayDetected(1))
     );
 
-    // Out-of-order delivery within 256-packet window succeeds, and >= 256 packets old is rejected!
+    // Out-of-order delivery within the 1024-packet window succeeds; >= 1024 packets old is rejected!
     let mut saved_packets: Vec<Vec<u8>> = Vec::new();
-    for i in 0..265u32 {
+    for i in 0..1033u32 {
         let mut w = Vec::new();
         client_cipher
             .encrypt_into(format!("pkt-{i}").as_bytes(), &mut w)
             .unwrap();
         saved_packets.push(w);
     }
-    // Deliver newest packet first (nonce = 266).
+    // Deliver newest packet first (nonce = 1034).
     server_cipher
-        .decrypt_into(&saved_packets[264], &mut plain)
+        .decrypt_into(&saved_packets[1032], &mut plain)
         .unwrap();
-    assert_eq!(plain, b"pkt-264");
-    // 200 packets behind (index 64, nonce = 66, diff = 200) is inside the 256-packet window -> accepted!
+    assert_eq!(plain, b"pkt-1032");
+    // 200 packets behind (index 832, nonce = 834, diff = 200) is inside the window -> accepted!
     server_cipher
-        .decrypt_into(&saved_packets[64], &mut plain)
+        .decrypt_into(&saved_packets[832], &mut plain)
         .unwrap();
-    assert_eq!(plain, b"pkt-64");
-    // Packet at index 9 (nonce = 11, diff = 255) is the oldest edge inside the 256-packet window -> accepted!
+    assert_eq!(plain, b"pkt-832");
+    // 600 packets behind (index 432, diff = 600) was outside the old 256 window -> accepted now!
+    server_cipher
+        .decrypt_into(&saved_packets[432], &mut plain)
+        .unwrap();
+    assert_eq!(plain, b"pkt-432");
+    // Packet at index 9 (nonce = 11, diff = 1023) is the oldest edge inside the window -> accepted!
     server_cipher
         .decrypt_into(&saved_packets[9], &mut plain)
         .unwrap();
@@ -859,7 +864,7 @@ fn lmp2_handshake_aead_tamper_and_64_packet_replay_window() {
         server_cipher.decrypt_into(&saved_packets[9], &mut plain),
         Err(CryptoError::ReplayDetected(11))
     );
-    // Packet at index 8 (nonce = 10, diff = 256) is OUTSIDE the 256-packet window -> rejected!
+    // Packet at index 8 (nonce = 10, diff = 1024) is OUTSIDE the window -> rejected!
     assert_eq!(
         server_cipher.decrypt_into(&saved_packets[8], &mut plain),
         Err(CryptoError::ReplayDetected(10))
