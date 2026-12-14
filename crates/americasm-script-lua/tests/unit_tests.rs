@@ -6200,10 +6200,10 @@ end)
 }
 
 #[test]
-fn fivem_backtick_hash_literals_load_as_their_hash() {
+fn backtick_hash_literals_load_as_their_hash() {
     let (dir, bundle) = make_resource(
         "lua_backtick_hash",
-        "cfx-hash",
+        "hash-literals",
         r#"
 local adder = `adder`
 assert(adder == -1216765807, "`adder` is GetHashKey('adder'), got " .. tostring(adder))
@@ -6220,7 +6220,7 @@ print("hashes ok")
         .expect("a script with backtick hashes loads");
     assert_eq!(
         host.drain_logs(),
-        vec![("cfx-hash".to_owned(), "hashes ok".to_owned())]
+        vec![("hash-literals".to_owned(), "hashes ok".to_owned())]
     );
     let _ = fs::remove_dir_all(&dir);
 }

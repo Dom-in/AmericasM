@@ -1,11 +1,12 @@
-//! FiveM's compile-time hash literals: CfxLua reads `` `adder` `` as the joaat hash of the name,
-//! the same value `GetHashKey("adder")` returns (signed 32-bit). Plain Lua has no backtick token,
-//! so a script that uses one fails to load. [`rewrite_backtick_hashes`] turns each literal outside
-//! strings and comments into its integer before the chunk is compiled. Line numbers are kept.
+//! Compile-time hash literals: many existing mod scripts write `` `adder` `` for the joaat
+//! hash of a name, the same value `GetHashKey("adder")` returns (signed 32-bit). Plain Lua has
+//! no backtick token, so a script that uses one fails to load. [`rewrite_backtick_hashes`] turns
+//! each literal outside strings and comments into its integer before the chunk is compiled.
+//! Line numbers are kept.
 
 use std::borrow::Cow;
 
-/// joaat of `name` (lower-cased), as a signed 32-bit value like FiveM's `GetHashKey`.
+/// joaat of `name` (lower-cased), as a signed 32-bit value like `GetHashKey`.
 fn joaat_i32(name: &str) -> i32 {
     let mut hash: u32 = 0;
     for b in name.bytes() {
