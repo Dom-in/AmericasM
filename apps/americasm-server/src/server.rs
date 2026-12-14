@@ -6,7 +6,7 @@ pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -1389,10 +1389,13 @@ struct CompactActorBuffers {
     far_steady_spans: Vec<(u32, u32)>,
     near_first: Vec<u8>,
     near_first_spans: Vec<(u32, u32)>,
+    /// Length of the shortest record, so a budget in bytes gives the most records that fit.
+    min_record_len: usize,
 }
 
 impl CompactActorBuffers {
     fn clear(&mut self) {
+        self.min_record_len = usize::MAX;
         self.meta.clear();
         self.near_steady.clear();
         self.near_steady_spans.clear();
@@ -1440,6 +1443,9 @@ impl CompactActorBuffers {
             routing_bucket,
             last_changed_tick,
         ));
+        self.min_record_len = self
+            .min_record_len
+            .min((ns_end - ns_start).min(fs_end - fs_start) as usize);
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
@@ -1745,12 +1751,37 @@ enum PeerDeparture {
     Disconnect,
 }
 
+/// One multiplication instead of SipHash, for tables keyed by ids the server assigns itself.
+/// The snapshot fanout looks up every player pair in them, every tick.
+#[derive(Clone, Debug, Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, id: u32) {
+        self.0 = (self.0 ^ u64::from(id)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+
 /// Compact inline bitset for O(1) zero-hash, zero-allocation first-sync tracking
-/// (covers IDs `0..1024` inline in 128 bytes, with small fallback Vec for IDs `>= 1024`).
+/// (covers IDs `0..1024` inline in 128 bytes, with a hash set for IDs `>= 1024`). Player ids
+/// are not reused until they wrap, so on a server that has seen 1024 joins every id is there.
 #[derive(Default)]
 struct SeenIdBitset {
     inline_bits: [u64; 16],
-    overflow: Vec<u32>,
+    overflow: HashSet<u32, IdBuildHasher>,
 }
 
 impl SeenIdBitset {
@@ -1769,8 +1800,8 @@ impl SeenIdBitset {
         let idx = (raw_id as usize) >> 6;
         if idx < self.inline_bits.len() {
             self.inline_bits[idx] |= 1u64 << (raw_id & 63);
-        } else if !self.overflow.contains(&raw_id) {
-            self.overflow.push(raw_id);
+        } else {
+            self.overflow.insert(raw_id);
         }
     }
 
@@ -1779,8 +1810,8 @@ impl SeenIdBitset {
         let idx = (raw_id as usize) >> 6;
         if idx < self.inline_bits.len() {
             self.inline_bits[idx] &= !(1u64 << (raw_id & 63));
-        } else if let Some(pos) = self.overflow.iter().position(|&v| v == raw_id) {
-            self.overflow.swap_remove(pos);
+        } else {
+            self.overflow.remove(&raw_id);
         }
     }
 
@@ -1838,7 +1869,7 @@ struct PeerDelivery {
 #[derive(Clone, Debug, Default)]
 struct PeerPriorityTable {
     inline: Vec<Option<PeerDelivery>>,
-    overflow: HashMap<u32, PeerDelivery>,
+    overflow: HashMap<u32, PeerDelivery, IdBuildHasher>,
 }
 
 impl PeerPriorityTable {
@@ -16347,7 +16378,9 @@ fn send_compact_snapshots_for_client(
 
     // Order highest-priority actors first, rotating equal-priority ties from `actor_cursor`.
     if max_egress_bps > 0 && candidates.len() > 1 {
-        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor);
+        let budget = client.egress_budget_bytes.max(0.0) as usize;
+        let sendable = budget / actors.min_record_len.max(1) + 1;
+        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor, sendable);
     }
 
     let mut count_offset = 0usize;
@@ -16553,22 +16586,34 @@ fn resolve_deferred_door(
 
 /// Orders actor snapshot candidates by descending accrued priority, breaking ties from
 /// `cursor % actor_count` so equal-priority actors share a saturated egress budget fairly.
+/// Only the first `sendable` are put in order. More than the budget admits need no order, and in
+/// a crowd that is most of them.
 fn sort_snapshot_candidates(
     candidates: &mut [(usize, u32, f32, bool, bool)],
     actor_count: usize,
     cursor: usize,
+    sendable: usize,
 ) {
     if candidates.len() <= 1 || actor_count == 0 {
         return;
     }
     let start = cursor % actor_count;
-    candidates.sort_unstable_by(|a, b| {
-        b.2.total_cmp(&a.2).then_with(|| {
-            let ra = (a.0 + actor_count - start) % actor_count;
-            let rb = (b.0 + actor_count - start) % actor_count;
-            ra.cmp(&rb)
-        })
-    });
+    let turn = |idx: usize| {
+        if idx >= start {
+            idx - start
+        } else {
+            idx + actor_count - start
+        }
+    };
+    let order = |a: &(usize, u32, f32, bool, bool), b: &(usize, u32, f32, bool, bool)| {
+        b.2.total_cmp(&a.2).then_with(|| turn(a.0).cmp(&turn(b.0)))
+    };
+    let mut head = candidates;
+    if sendable > 0 && sendable < head.len() {
+        head.select_nth_unstable_by(sendable, order);
+        head = &mut head[..sendable];
+    }
+    head.sort_unstable_by(order);
 }
 
 /// Finishes the open compact snapshot packet in `tx_buf`, encrypts and sends it, and charges its
@@ -20889,7 +20934,7 @@ mod tests {
 
         // Zero actor_count must not divide by zero.
         let mut empty: Vec<(usize, u32, f32, bool, bool)> = vec![(0, 1, 12.0, false, true)];
-        sort_snapshot_candidates(&mut empty, 0, 5);
+        sort_snapshot_candidates(&mut empty, 0, 5, 1);
         assert_eq!(empty[0].0, 0);
 
         // First-sync priority (1000.0) always outranks rotated ties.
@@ -20899,7 +20944,7 @@ mod tests {
             (0, 100, 1000.0, true, true),
             (1, 101, 12.0, false, true),
         ];
-        sort_snapshot_candidates(&mut mixed, 4, 2);
+        sort_snapshot_candidates(&mut mixed, 4, 2, 4);
         let order: Vec<usize> = mixed.iter().map(|c| c.0).collect();
         assert_eq!(order, vec![0, 2, 3, 1]);
 
@@ -20915,8 +20960,12 @@ mod tests {
                         .unwrap();
                     cands.push((idx, idx as u32 + 1, prio, false, true));
                 }
-                sort_snapshot_candidates(&mut cands, n, cursor);
+                let mut sorted = cands.clone();
+                sort_snapshot_candidates(&mut sorted, n, cursor, n);
+                sort_snapshot_candidates(&mut cands, n, cursor, k + 1);
                 let sent_n = k.min(cands.len());
+                let head = (k + 1).min(n);
+                assert_eq!(cands[..head], sorted[..head], "partial order differs");
                 for &(idx, _, _, _, _) in &cands[..sent_n] {
                     peers[idx].sent(tick);
                     counts[idx] += 1;
@@ -21657,6 +21706,23 @@ mod tests {
         );
         assert_eq!(c.egress_bytes_sent, 0);
         assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
+    }
+
+    #[test]
+    fn seen_ids_track_ids_past_the_inline_range() {
+        let mut seen = SeenIdBitset::default();
+        for id in (0..4096).step_by(3) {
+            seen.insert(id);
+            seen.insert(id);
+        }
+        for id in 0..4096 {
+            assert_eq!(seen.contains(id), id % 3 == 0, "id {id}");
+        }
+        seen.remove(3);
+        seen.remove(3000);
+        assert!(!seen.contains(3) && !seen.contains(3000) && seen.contains(3003));
+        seen.clear();
+        assert!((0..4096).all(|id| !seen.contains(id)));
     }
 
     #[test]
