@@ -4989,6 +4989,7 @@ impl StandaloneOverlayUi {
             OverlayScreen::Loading => self.render_loading_screen(canvas),
             OverlayScreen::InWorld => self.render_in_world_hud(canvas, hud),
         }
+        render_watermark(canvas);
         self.render_streamer_mode_overlay(canvas);
         if self.console_open {
             self.render_console_overlay(canvas);
@@ -9971,6 +9972,31 @@ fn draw_ground_ring(
 
 /// The player's own name in a small card to the right of the pause map cursor (`x`, `y` in canvas
 /// coordinates), kept on screen. Nothing is drawn without a name or a cursor position.
+/// Product name and build shown in the watermark: `AmericasM 2.0.0 · <git sha>`.
+pub fn watermark_text() -> String {
+    format!(
+        "AmericasM {} \u{b7} {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("AMERICASM_GIT_SHA")
+    )
+}
+
+/// The small see-through product and build line in the top-left corner, drawn on every frame the
+/// overlay draws: every screen, the game's own menus and photo mode included.
+fn render_watermark(canvas: &mut OverlayCanvas) {
+    // About 45% opaque: readable on any background without standing out.
+    const WATERMARK: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x73];
+    canvas.draw_text_styled(
+        10,
+        6,
+        &watermark_text(),
+        OverlayFont::SegoeUi,
+        11,
+        600,
+        WATERMARK,
+    );
+}
+
 pub fn render_map_self_label(canvas: &mut OverlayCanvas, name: &str, x: i32, y: i32) {
     let name = name.trim();
     if name.is_empty() || x < 0 || y < 0 {
