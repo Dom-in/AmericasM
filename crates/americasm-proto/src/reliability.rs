@@ -84,6 +84,30 @@ struct LaneState {
     reorder_stall: Option<(u32, Instant)>,
     /// True whenever a reliable packet arrived on this lane since the last outgoing ACK for it.
     ack_dirty: bool,
+    /// Result of the last retransmit scan that found nothing more to send.
+    idle_scan: Option<IdleScan>,
+}
+
+/// Until when a lane's unacked messages need no retransmit scan. Acknowledgements only remove
+/// messages, so they never make it wrong, only early.
+#[derive(Clone, Copy)]
+struct IdleScan {
+    /// Interval the scan ran with. A shorter one needs a new scan.
+    interval: Duration,
+    /// Earliest deadline among the messages the scan saw.
+    due: Instant,
+    /// Send time of the first message queued after the scan.
+    queued_since: Option<Instant>,
+}
+
+impl IdleScan {
+    fn covers(&self, now: Instant, interval: Duration) -> bool {
+        interval >= self.interval
+            && now < self.due
+            && self
+                .queued_since
+                .is_none_or(|t| now.saturating_duration_since(t) < interval)
+    }
 }
 
 impl LaneState {
@@ -97,7 +121,12 @@ impl LaneState {
             reorder_bytes: 0,
             reorder_stall: None,
             ack_dirty: false,
+            idle_scan: None,
         }
+    }
+
+    fn needs_resend_scan(&self, now: Instant, interval: Duration) -> bool {
+        !self.in_flight.is_empty() && !self.idle_scan.is_some_and(|s| s.covers(now, interval))
     }
 
     fn ack_pair(&self) -> (u32, u32) {
@@ -240,6 +269,9 @@ impl ReliableChannel {
                 retries: 0,
             },
         );
+        if let Some(scan) = &mut state.idle_scan {
+            scan.queued_since.get_or_insert(now);
+        }
         state.ack_dirty = false;
         let (ack, ack_bits) = state.ack_pair();
 
@@ -613,10 +645,18 @@ impl ReliableChannel {
         }
     }
 
+    /// True when a retransmit scan could find a due message. The answer comes from the last scan,
+    /// so polling it every step does not walk the unacked messages.
+    pub fn resends_may_be_due(&self, now: Instant, interval: Duration) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.needs_resend_scan(now, interval))
+    }
+
     /// Select due packets without changing retry deadlines or pending acknowledgements.
     /// Call commit_resend for each packet accepted by the transport.
     pub fn prepare_resends_into(
-        &self,
+        &mut self,
         now: Instant,
         interval: Duration,
         out: &mut Vec<Packet>,
@@ -630,11 +670,13 @@ impl ReliableChannel {
         let start = self.resend_rr_cursor % ReliableLane::COUNT;
         for offset in 0..ReliableLane::COUNT {
             let lane = ReliableLane::ALL[(start + offset) % ReliableLane::COUNT];
-            let state = &self.lanes[lane.as_index()];
-            if state.in_flight.is_empty() {
+            let state = &mut self.lanes[lane.as_index()];
+            if !state.needs_resend_scan(now, interval) {
                 continue;
             }
             let (ack, ack_bits) = state.ack_pair();
+            let found = out.len();
+            let mut next_due: Option<Instant> = None;
             for (&seq, entry) in &state.in_flight {
                 if out.len() >= limit {
                     break;
@@ -652,8 +694,16 @@ impl ReliableChannel {
                         },
                         payload: PacketPayload::Reliable(ReliableMsg::clone(&entry.msg)),
                     });
+                } else if let Some(due) = entry.last_sent.checked_add(backoff) {
+                    next_due = Some(next_due.map_or(due, |d| d.min(due)));
                 }
             }
+            // A found message stays due until the caller commits its resend: scan again then.
+            state.idle_scan = next_due.filter(|_| out.len() == found).map(|due| IdleScan {
+                interval,
+                due,
+                queued_since: None,
+            });
             if out.len() >= limit {
                 break;
             }
@@ -910,6 +960,55 @@ mod tests {
             .flat_map(|l| l.reorder_buf.values().flatten())
             .map(estimate_reliable_msg_bytes)
             .sum()
+    }
+
+    /// Remembering the last scan must not change which messages are retransmitted, or when.
+    #[test]
+    fn idle_scan_never_hides_a_due_message() {
+        let lane = ReliableLane::Events;
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut ch = ReliableChannel::new();
+        // Deadlines kept by hand: seq -> (last sent, retries).
+        let mut model: BTreeMap<u32, (Instant, u32)> = BTreeMap::new();
+        let mut scans_skipped = 0;
+        for step in 0..4_000u32 {
+            let now = t0 + ms(u64::from(step));
+            if step % 37 == 0 {
+                let hdr = ch.queue_reliable_header_on_lane(lane, ping(step), now);
+                model.insert(hdr.seq, (now, 0));
+            }
+            if step % 211 == 0
+                && let Some((&seq, _)) = model.iter().nth(1)
+            {
+                ch.process_ack_on_lane(lane, seq, 0, now);
+                model.retain(|&s, _| s > seq);
+            }
+            let interval = if step % 900 < 450 { ms(150) } else { ms(60) };
+            let expected: Vec<u32> = model
+                .iter()
+                .filter(|(_, (sent, retries))| {
+                    now.duration_since(*sent) >= interval * (1 << (*retries).min(4))
+                })
+                .map(|(&seq, _)| seq)
+                .take(MAX_RETRANSMITS_PER_TICK)
+                .collect();
+            if !ch.resends_may_be_due(now, interval) {
+                scans_skipped += 1;
+                assert!(expected.is_empty(), "step {step} hid {expected:?}");
+            }
+            let got: Vec<u32> = ch
+                .collect_resends(now, interval)
+                .iter()
+                .map(|p| p.header.seq)
+                .collect();
+            assert_eq!(got, expected, "step {step}");
+            for seq in got {
+                let entry = model.get_mut(&seq).unwrap();
+                *entry = (now, entry.1 + 1);
+            }
+        }
+        assert!(scans_skipped > 3_000, "only {scans_skipped} scans skipped");
     }
 
     /// wire-04: a peer that never sends the missing sequence cannot park megabytes of

@@ -1113,6 +1113,8 @@ impl EconomyBridge for ServerEconomyBridge {
     }
 }
 
+/// Clients with retransmits or acknowledgements to send that keep one worker thread busy.
+const BUSY_CLIENTS_PER_RESEND_WORKER: usize = 32;
 /// Minimum connected client count at which snapshot / vehicle / reliable fanout uses
 /// multi-core `std::thread::scope` parallel AEAD + UDP send workers.
 const PARALLEL_FANOUT_THRESHOLD: usize = 96;
@@ -1363,6 +1365,7 @@ const NAT_REBIND_COOLDOWN: Duration = Duration::from_millis(50);
 
 /// Per-worker reusable TX/AEAD scratch buffers for zero-allocation parallel fanout.
 struct WorkerTxScratch {
+    resends: Vec<Packet>,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
@@ -1371,6 +1374,7 @@ struct WorkerTxScratch {
 impl WorkerTxScratch {
     fn new() -> Self {
         Self {
+            resends: Vec::new(),
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             prio_candidates: Vec::with_capacity(128),
@@ -8144,61 +8148,7 @@ impl Server {
 
         phases[2] = take_lap_us(&mut lap);
         // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
-        {
-            let socket = &self.socket;
-            let tx_buf = &mut self.tx_buf;
-            let wire_tx_buf = &mut self.wire_tx_buf;
-            let tx_packets = &mut self.tx_packets;
-            let scratch_resends = &mut self.scratch_resends;
-            for client in self.clients.values_mut() {
-                if ran_tick {
-                    client.resends_remaining = americasm_proto::MAX_RETRANSMITS_PER_TICK;
-                }
-                client.reliable.prepare_resends_into(
-                    now,
-                    DEFAULT_RESEND_INTERVAL,
-                    scratch_resends,
-                    client.resends_remaining,
-                );
-                client.resends_remaining -= scratch_resends.len();
-                for pkt in scratch_resends.iter() {
-                    if let Err(err) = encode_packet_into(pkt, tx_buf) {
-                        tracing::error!(client_id = %client.player_id, %err, "failed to encode resend packet");
-                        continue;
-                    }
-                    if send_tx_buf_encrypted(
-                        socket,
-                        tx_buf,
-                        wire_tx_buf,
-                        tx_packets,
-                        client.addr,
-                        &mut client.cipher,
-                    ) {
-                        client.reliable.commit_resend(pkt.header, now);
-                        charge_non_motion_egress(client, wire_tx_buf.len());
-                    }
-                }
-                while client.reliable.needs_ack() {
-                    let hdr = client.reliable.prepare_ack_only_header();
-                    if encode_ack_only_into(hdr, tx_buf).is_ok()
-                        && send_tx_buf_encrypted(
-                            socket,
-                            tx_buf,
-                            wire_tx_buf,
-                            tx_packets,
-                            client.addr,
-                            &mut client.cipher,
-                        )
-                    {
-                        client.reliable.commit_ack(hdr);
-                        charge_non_motion_egress(client, wire_tx_buf.len());
-                    } else {
-                        // Leave the ACK dirty for a later poll without spinning here.
-                        break;
-                    }
-                }
-            }
-        }
+        self.send_resends_and_acks(now, ran_tick);
 
         phases[3] = take_lap_us(&mut lap);
         self.poll_written_clips();
@@ -8318,6 +8268,68 @@ impl Server {
                 lap.saturating_duration_since(step_started),
             );
         }
+    }
+
+    /// Sends every client's due retransmits and pending acknowledgements, on worker threads when
+    /// many clients have some: a burst of broadcasts makes the whole server retransmit at once.
+    fn send_resends_and_acks(&mut self, now: Instant, ran_tick: bool) {
+        let mut busy = 0usize;
+        for client in self.clients.values_mut() {
+            if ran_tick {
+                client.resends_remaining = americasm_proto::MAX_RETRANSMITS_PER_TICK;
+            }
+            busy += usize::from(has_resends_or_acks(client, now));
+        }
+        self.scratch_resends.clear();
+        if busy == 0 {
+            return;
+        }
+        let socket = &self.socket;
+        let clients = self.clients.as_mut_slice();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(self.worker_scratches.len())
+            .min(busy / BUSY_CLIENTS_PER_RESEND_WORKER);
+        let sent = if workers < 2 {
+            send_resends_and_acks_chunk(
+                clients,
+                now,
+                socket,
+                &mut self.tx_buf,
+                &mut self.wire_tx_buf,
+                &mut self.scratch_resends,
+            )
+        } else {
+            let chunk_size = clients.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = clients
+                    .chunks_mut(chunk_size)
+                    .zip(self.worker_scratches.iter_mut())
+                    .map(|(chunk, scratch)| {
+                        scope.spawn(move || {
+                            send_resends_and_acks_chunk(
+                                chunk,
+                                now,
+                                socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut scratch.resends,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            tracing::error!("retransmit worker panicked");
+                            0
+                        })
+                    })
+                    .sum()
+            })
+        };
+        self.tx_packets = self.tx_packets.saturating_add(sent);
     }
 
     /// Rate-limit reports for long steps and late publication starts together.
@@ -16829,6 +16841,77 @@ fn charge_non_motion_egress(client: &mut ClientSlot, wire_bytes: usize) {
     if client.egress_budget_bytes.is_finite() {
         client.egress_budget_bytes = (client.egress_budget_bytes - wire_bytes as f64).max(0.0);
     }
+}
+
+/// True when `client` has an acknowledgement to send or a retransmit that may be due.
+fn has_resends_or_acks(client: &ClientSlot, now: Instant) -> bool {
+    client.reliable.needs_ack()
+        || (client.resends_remaining > 0
+            && client
+                .reliable
+                .resends_may_be_due(now, DEFAULT_RESEND_INTERVAL))
+}
+
+/// Retransmits the due reliable messages of `clients` and sends their pending acknowledgements.
+/// Returns the number of datagrams sent.
+fn send_resends_and_acks_chunk(
+    clients: &mut [ClientSlot],
+    now: Instant,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    resends: &mut Vec<Packet>,
+) -> u64 {
+    let mut sent = 0u64;
+    for client in clients {
+        if !has_resends_or_acks(client, now) {
+            continue;
+        }
+        client.reliable.prepare_resends_into(
+            now,
+            DEFAULT_RESEND_INTERVAL,
+            resends,
+            client.resends_remaining,
+        );
+        client.resends_remaining -= resends.len();
+        for pkt in resends.iter() {
+            if let Err(err) = encode_packet_into(pkt, tx_buf) {
+                tracing::error!(client_id = %client.player_id, %err, "failed to encode resend packet");
+                continue;
+            }
+            if send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                &mut sent,
+                client.addr,
+                &mut client.cipher,
+            ) {
+                client.reliable.commit_resend(pkt.header, now);
+                charge_non_motion_egress(client, wire_tx_buf.len());
+            }
+        }
+        while client.reliable.needs_ack() {
+            let hdr = client.reliable.prepare_ack_only_header();
+            if encode_ack_only_into(hdr, tx_buf).is_ok()
+                && send_tx_buf_encrypted(
+                    socket,
+                    tx_buf,
+                    wire_tx_buf,
+                    &mut sent,
+                    client.addr,
+                    &mut client.cipher,
+                )
+            {
+                client.reliable.commit_ack(hdr);
+                charge_non_motion_egress(client, wire_tx_buf.len());
+            } else {
+                // Leave the ACK dirty for a later poll without spinning here.
+                break;
+            }
+        }
+    }
+    sent
 }
 
 fn escape_json_str(s: &str) -> String {
