@@ -679,6 +679,153 @@ Game frames since the client started reading input.
 print(GetFrameCount())
 ```
 
+## DUI
+
+### `CreateDui(url: string, width: integer, height: integer) -> integer|nil (DUI id)` (`client`)
+
+Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `url` | `string` | nui://<resource>/<path> or an https://americasm-nui.local/ URL. |
+| `width` | `integer` | Page width in CSS pixels (1..2048). |
+| `height` | `integer` | Page height in CSS pixels (1..2048). |
+
+```lua
+local dui = CreateDui('nui://my-tv/html/screen.html', 1280, 720)
+```
+
+### `DestroyDui(dui: integer) -> nil` (`client`)
+
+Removes a DUI of this resource. A stopped resource's DUIs are removed too.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+
+```lua
+DestroyDui(dui)
+```
+
+### `SetDuiUrl(dui: integer, url: string) -> boolean` (`client`)
+
+Loads another page into a DUI (same URL rules as CreateDui).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `url` | `string` | The new page. |
+
+```lua
+SetDuiUrl(dui, 'nui://my-tv/html/off.html')
+```
+
+### `SendDuiMessage(dui: integer, json: string) -> nil` (`client`)
+
+Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `json` | `string` | A JSON text. |
+
+```lua
+SendDuiMessage(dui, json.encode({ channel = 3 }))
+```
+
+### `IsDuiAvailable(dui: integer) -> boolean` (`client`)
+
+True while the DUI exists and belongs to this resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+
+```lua
+if IsDuiAvailable(dui) then ... end
+```
+
+### `GetDuiHandle(dui: integer) -> string` (`client`)
+
+The DUI's handle string, for CreateRuntimeTextureFromDuiHandle.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+
+```lua
+local handle = GetDuiHandle(dui)
+```
+
+### `CreateRuntimeTxd(name: string) -> string` (`client`)
+
+Names a runtime texture dictionary (returns the name) for CreateRuntimeTextureFromDuiHandle.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Dictionary name. |
+
+```lua
+local txd = CreateRuntimeTxd('my_tv')
+```
+
+### `CreateRuntimeTextureFromDuiHandle(txd: string, name: string, handle: string) -> string` (`client`)
+
+Binds texture <txd>/<name> to a DUI, so DrawSprite(txd, name, ...) shows that page.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `txd` | `string` | From CreateRuntimeTxd. |
+| `name` | `string` | Texture name. |
+| `handle` | `string` | From GetDuiHandle. |
+
+```lua
+CreateRuntimeTextureFromDuiHandle(txd, 'screen', GetDuiHandle(dui))
+```
+
+### `DrawSprite(txd: string, name: string, x: number, y: number, width: number, height: number, heading: number?) -> nil` (`client`)
+
+Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the screen, turned by heading degrees. Call it every tick (Wait(0) loop). Only DUI textures for now.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `txd` | `string` | Texture dictionary. |
+| `name` | `string` | Texture name. |
+| `x` | `number` | Centre x (0..1). |
+| `y` | `number` | Centre y (0..1). |
+| `width` | `number` | Width (0..1 of the screen). |
+| `height` | `number` | Height (0..1 of the screen). |
+| `heading` | `number?` | Rotation in degrees. |
+
+```lua
+DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)
+```
+
+### `SetDuiWorldQuad(dui: integer, x1, y1, z1 ... x4, y4, z4: number) -> boolean` (`client`)
+
+Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `x1, y1, z1 ... x4, y4, z4` | `number` | The 12 corner coordinates. |
+
+```lua
+SetDuiWorldQuad(dui, x-2, y, z+3, x+2, y, z+3, x+2, y, z+0.75, x-2, y, z+0.75)
+```
+
+### `ClearDuiWorldQuad(dui: integer) -> nil` (`client`)
+
+Stops showing a DUI on its world quad.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+
+```lua
+ClearDuiWorldQuad(dui)
+```
+
 ## Database
 
 ### `DbQuery(sql: string, params?: any[]) -> table[]` (`server`)

@@ -28,6 +28,13 @@ const BLIP_PARAM: ApiParamDoc = ApiParamDoc {
     description: "Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.",
 };
 
+/// The DUI id parameter of the DUI functions.
+const DUI_PARAM: ApiParamDoc = ApiParamDoc {
+    name: "dui",
+    lua_type: "integer",
+    description: "DUI id from CreateDui.",
+};
+
 /// Authoritative table of all built-in resource-based Lua 5.4 host bindings.
 pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
     ApiDocEntry {
@@ -2947,5 +2954,197 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         params: &[],
         returns: "integer",
         example: "local started = GetGameTimer() -- later: if GetGameTimer() - started > 5000 then ... end",
+    },
+    ApiDocEntry {
+        name: "CreateDui",
+        category: "DUI",
+        side: "client",
+        summary: "Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.",
+        params: &[
+            ApiParamDoc {
+                name: "url",
+                lua_type: "string",
+                description: "nui://<resource>/<path> or an https://americasm-nui.local/ URL.",
+            },
+            ApiParamDoc {
+                name: "width",
+                lua_type: "integer",
+                description: "Page width in CSS pixels (1..2048).",
+            },
+            ApiParamDoc {
+                name: "height",
+                lua_type: "integer",
+                description: "Page height in CSS pixels (1..2048).",
+            },
+        ],
+        returns: "integer|nil (DUI id)",
+        example: "local dui = CreateDui('nui://my-tv/html/screen.html', 1280, 720)",
+    },
+    ApiDocEntry {
+        name: "DestroyDui",
+        category: "DUI",
+        side: "client",
+        summary: "Removes a DUI of this resource. A stopped resource's DUIs are removed too.",
+        params: &[DUI_PARAM],
+        returns: "nil",
+        example: "DestroyDui(dui)",
+    },
+    ApiDocEntry {
+        name: "SetDuiUrl",
+        category: "DUI",
+        side: "client",
+        summary: "Loads another page into a DUI (same URL rules as CreateDui).",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "url",
+                lua_type: "string",
+                description: "The new page.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDuiUrl(dui, 'nui://my-tv/html/off.html')",
+    },
+    ApiDocEntry {
+        name: "SendDuiMessage",
+        category: "DUI",
+        side: "client",
+        summary: "Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "json",
+                lua_type: "string",
+                description: "A JSON text.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMessage(dui, json.encode({ channel = 3 }))",
+    },
+    ApiDocEntry {
+        name: "IsDuiAvailable",
+        category: "DUI",
+        side: "client",
+        summary: "True while the DUI exists and belongs to this resource.",
+        params: &[DUI_PARAM],
+        returns: "boolean",
+        example: "if IsDuiAvailable(dui) then ... end",
+    },
+    ApiDocEntry {
+        name: "GetDuiHandle",
+        category: "DUI",
+        side: "client",
+        summary: "The DUI's handle string, for CreateRuntimeTextureFromDuiHandle.",
+        params: &[DUI_PARAM],
+        returns: "string",
+        example: "local handle = GetDuiHandle(dui)",
+    },
+    ApiDocEntry {
+        name: "CreateRuntimeTxd",
+        category: "DUI",
+        side: "client",
+        summary: "Names a runtime texture dictionary (returns the name) for CreateRuntimeTextureFromDuiHandle.",
+        params: &[ApiParamDoc {
+            name: "name",
+            lua_type: "string",
+            description: "Dictionary name.",
+        }],
+        returns: "string",
+        example: "local txd = CreateRuntimeTxd('my_tv')",
+    },
+    ApiDocEntry {
+        name: "CreateRuntimeTextureFromDuiHandle",
+        category: "DUI",
+        side: "client",
+        summary: "Binds texture <txd>/<name> to a DUI, so DrawSprite(txd, name, ...) shows that page.",
+        params: &[
+            ApiParamDoc {
+                name: "txd",
+                lua_type: "string",
+                description: "From CreateRuntimeTxd.",
+            },
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Texture name.",
+            },
+            ApiParamDoc {
+                name: "handle",
+                lua_type: "string",
+                description: "From GetDuiHandle.",
+            },
+        ],
+        returns: "string",
+        example: "CreateRuntimeTextureFromDuiHandle(txd, 'screen', GetDuiHandle(dui))",
+    },
+    ApiDocEntry {
+        name: "DrawSprite",
+        category: "DUI",
+        side: "client",
+        summary: "Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the screen, turned by heading degrees. Call it every tick (Wait(0) loop). Only DUI textures for now.",
+        params: &[
+            ApiParamDoc {
+                name: "txd",
+                lua_type: "string",
+                description: "Texture dictionary.",
+            },
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Texture name.",
+            },
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "Centre x (0..1).",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "Centre y (0..1).",
+            },
+            ApiParamDoc {
+                name: "width",
+                lua_type: "number",
+                description: "Width (0..1 of the screen).",
+            },
+            ApiParamDoc {
+                name: "height",
+                lua_type: "number",
+                description: "Height (0..1 of the screen).",
+            },
+            ApiParamDoc {
+                name: "heading",
+                lua_type: "number?",
+                description: "Rotation in degrees.",
+            },
+        ],
+        returns: "nil",
+        example: "DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)",
+    },
+    ApiDocEntry {
+        name: "SetDuiWorldQuad",
+        category: "DUI",
+        side: "client",
+        summary: "Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "x1, y1, z1 ... x4, y4, z4",
+                lua_type: "number",
+                description: "The 12 corner coordinates.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDuiWorldQuad(dui, x-2, y, z+3, x+2, y, z+3, x+2, y, z+0.75, x-2, y, z+0.75)",
+    },
+    ApiDocEntry {
+        name: "ClearDuiWorldQuad",
+        category: "DUI",
+        side: "client",
+        summary: "Stops showing a DUI on its world quad.",
+        params: &[DUI_PARAM],
+        returns: "nil",
+        example: "ClearDuiWorldQuad(dui)",
     },
 ];
