@@ -334,8 +334,6 @@ pub struct ClientScriptFlush {
 pub struct ClientResourceManager {
     runtime: LuaScriptRuntime,
     host: InMemoryHostApi,
-    /// The server clock last received and when (`GetWorldTime` runs it forward).
-    clock_anchor: std::sync::Mutex<Option<(americasm_scripting::WorldEnvView, Instant)>>,
     /// Which engine ground probe `GetGroundZAt` uses (see `ensure_ground_probe`).
     ground_probe_key: Option<(usize, usize)>,
     /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
@@ -399,7 +397,6 @@ impl ClientResourceManager {
         Self {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
-            clock_anchor: std::sync::Mutex::new(None),
             ground_probe_key: None,
             screen_effects_key: None,
             vfs: MountTable::new(),
@@ -1758,17 +1755,7 @@ impl ClientResourceManager {
                 game_paused: lp.game_paused,
             };
             if let Some(env) = &lp.world_env {
-                // The server sends its clock when it changes (not every minute to every client),
-                // and the game runs it on locally: do the same from the last value received.
-                let now = Instant::now();
-                let mut slot = self.clock_anchor.lock().unwrap_or_else(|e| e.into_inner());
-                let anchor = match slot.take() {
-                    Some((base, at)) if base == *env => (base, at),
-                    _ => (env.clone(), now),
-                };
-                self.host
-                    .set_world_env_snapshot(clock_after(&anchor.0, now.duration_since(anchor.1)));
-                *slot = Some(anchor);
+                self.host.set_world_env_snapshot(env.clone());
             }
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
@@ -3938,8 +3925,12 @@ mod weather_name_tests {
             frozen: true,
             ..env.clone()
         };
-        assert_eq!(super::clock_after(&frozen, Duration::from_secs(600)), frozen);
+        assert_eq!(
+            super::clock_after(&frozen, Duration::from_secs(600)),
+            frozen
+        );
     }
+
     #[test]
     fn the_servers_weather_hash_names_its_preset() {
         assert_eq!(
