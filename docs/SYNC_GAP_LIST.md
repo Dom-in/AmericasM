@@ -18,13 +18,13 @@ Items 1–5 are on branch `claude/project-thread-5b7p59`. Nothing below has been
 
 | # | Gap | Technique | Size |
 |---|---|---|---|
-| 6 | **Explosions** (grenades, cars, gas tanks) show only for the player who saw them. | Each game asks every frame whether an explosion is within 250 m, narrows down where by halving boxes to 2 m, and tells the server once. The server checks it came from that player, within 400 m, at most 8 a second, and drops a second report of the same blast within 4 m and 1.5 s. Others play it with fire, sound and shake but no damage. | M |
+| 6 | **Explosions** (grenades, cars, gas tanks) show only for the player who saw them. **Done on the branch.** | Each game asks every frame whether an explosion is within 250 m, narrows down where by halving boxes to 2 m, and tells the server once. The server checks it came from that player, within 400 m, at most 8 a second, and drops a second report of the same blast within 4 m and 1.5 s. Others play it with fire, sound and shake but no damage. | M |
 | 7 | **Headlights and high beams** aren't synced. | Read from the car's own state store through two game functions (offsets in the 1.0.2.1 binary), set with SET_VEHICLE_LIGHTS and SET_VEHICLE_FULLBEAM. The read needs those offsets confirmed on our build. | S–M |
 | 8 | **Shared NPCs**: each player sees different pedestrians. | The nearest 24 on-foot NPCs within 120 m are owned by the game that made them and copied to everyone else. Hits on a copy go to the server and then to the owner, whose game applies the damage. Each game's own crowd is thinned near players so totals stay the same. | L |
 | 9 | **Weapons dropped and picked up** between players. | The server keeps the list of weapons on the ground. A player drops their gun on death (or with a key), others see a tag where it lies, and the first to press E within 1.5 m gets it. | M |
 | 10 | **Lower relay delay.** Our server sends positions on a 25 Hz tick, which adds 0–40 ms (20 ms on average). | Each position update goes straight on to the players who can see it, with updates batched for at most 10 ms. Measure with the existing net-feel replay before and after. | S |
 | 11 | **Per-player smoothing delay.** We use one render delay for everyone. | Each remote player gets their own delay: 90th percentile of how late their updates arrive, plus one send interval and 10 ms. It rises at 0.15 ms per ms and falls at 0.03 ms per ms. Our own frame hitches over 150 ms don't count. That helps when players have very different pings. | S |
-| 12 | **Damage to parked cars**: only the driver reports damage, so a parked car someone shoots stays whole for others. | The client also reads the cars it owns within 30 m, not just the one it drives. Our server already accepts reports from a car's owner. | S |
+| 12 | **Damage to parked cars**: only the driver reports damage, so a parked car someone shoots stays whole for others. **Done on the branch.** | The client also reads the cars it owns within 30 m, not just the one it drives. Our server already accepts reports from a car's owner. | S |
 
 ## Already covered (quick check; verify in the full sync audit)
 
@@ -44,3 +44,8 @@ Siren sound, horn and indicators: no native for them is known in this game build
 6. A does a burnout. B sees the wheels spin and the smoke.
 7. Someone gets into B's copy. The doors don't flap.
 8. Set dirt from a script (once the server API exists). Check that the 0–15 scale looks right.
+
+## In-game check for 6 and 12
+
+9. A throws a grenade or blows up a gas tank. B (within 400 m) sees, hears and feels it once, with no damage from the copy. A doesn't see a second blast.
+10. A parks a car and stays near it. B rams or shoots it. Everyone sees the dents.

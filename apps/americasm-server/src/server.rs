@@ -3051,6 +3051,8 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
+    /// Checks explosion reports before they are passed on (`explosion_sync`).
+    explosion_guard: americasm_proto::explosion_sync::RelayGuard,
     /// Optional server allowlist of validated livery archetype hashes (`V3_VEHICLE_EXTENDED`).
     /// When empty, any non-zero client livery hash from an authorized owner/driver is accepted.
     allowed_livery_hashes: BTreeSet<u64>,
@@ -4003,6 +4005,7 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
+            explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
@@ -13617,6 +13620,59 @@ impl Server {
             return;
         }
 
+        // Explosions one player saw, passed on to the players near them.
+        if target == EventTarget::Server && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
+        {
+            use americasm_proto::explosion_sync::{ExplosionReport, RELAY_RADIUS_M};
+            let Ok(report) = ExplosionReport::decode(&payload) else {
+                return;
+            };
+            let Some((sender_bucket, sender_pos)) = self
+                .clients
+                .get(&sender_id)
+                .filter(|c| c.has_state)
+                .map(|c| (c.routing_bucket, c.latest_state.pos))
+            else {
+                return;
+            };
+            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            if !self
+                .explosion_guard
+                .admit(sender_id.raw(), sender_pos, &report, now_ms)
+            {
+                return;
+            }
+            let encoded = report.encode();
+            let recipients: Vec<PlayerId> = self
+                .clients
+                .values()
+                .filter(|c| {
+                    c.player_id != sender_id
+                        && c.has_state
+                        && c.routing_bucket == sender_bucket
+                        && (0..3)
+                            .map(|k| (c.latest_state.pos[k] - report.pos[k]).powi(2))
+                            .sum::<f32>()
+                            <= RELAY_RADIUS_M * RELAY_RADIUS_M
+                })
+                .map(|c| c.player_id)
+                .collect();
+            for peer_id in recipients {
+                let _ = self.queue_client_reliable(
+                    peer_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::NONE,
+                        target: EventTarget::Player(peer_id),
+                        name: americasm_proto::explosion_sync::EVENT_EXPLOSION.to_owned(),
+                        payload: encoded.clone(),
+                    },
+                    now,
+                );
+            }
+            return;
+        }
+
         // F08 Interactive Server Rules pre-spawn gate events (always allowed while gated!).
         if target == EventTarget::Server && name == crate::server_rules::EVENT_RULES_FETCH {
             let prompt = self
@@ -16647,6 +16703,7 @@ impl Server {
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
+        self.explosion_guard.forget_player(client_id.raw());
         self.end_client_session(client_id, reason, now, false);
     }
 

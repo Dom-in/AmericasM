@@ -3173,6 +3173,10 @@ pub struct StandaloneWorldSync {
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
     condition_epoch: Option<Instant>,
+    /// Explosions seen here lately (ours reported, others' shown).
+    explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
+    /// Explosions other players saw, to show next frame.
+    pending_explosions: Vec<americasm_proto::explosion_sync::ExplosionReport>,
     /// The car the local player drove last: `(net id, pointer, handle, read until ms)`. It is
     /// still read for a few seconds after leaving the wheel, so a car that blows up as its
     /// driver dies or jumps out is told.
@@ -3508,8 +3512,7 @@ impl StandaloneWorldSync {
         {
             return;
         }
-        let epoch = *self.condition_epoch.get_or_insert(now);
-        let now_ms = now.saturating_duration_since(epoch).as_millis() as u64;
+        let now_ms = self.sync_ms(now);
         let base = title.base;
         let cv = &title.combat_veh_sync;
 
@@ -3633,8 +3636,98 @@ impl StandaloneWorldSync {
             } else {
                 let first_sight = copy.applied.is_none();
                 unsafe { vc::apply_ops(guid, &ops, first_sight) };
+                if ops.contains(&vc::ConditionOp::Explode) {
+                    // Our blast for someone else's wreck: not ours to report.
+                    self.explosions_seen.note_theirs(rv.last_pos, now_ms);
+                }
             }
             copy.applied(want, &ops);
+        }
+    }
+
+    /// Milliseconds on this sync's own clock.
+    fn sync_ms(&mut self, now: Instant) -> u64 {
+        let epoch = *self.condition_epoch.get_or_insert(now);
+        now.saturating_duration_since(epoch).as_millis() as u64
+    }
+
+    /// Queues an explosion another player saw, relayed by the server, to show next frame.
+    pub fn queue_remote_explosion(
+        &mut self,
+        report: americasm_proto::explosion_sync::ExplosionReport,
+    ) {
+        if self.pending_explosions.len() < 32 {
+            self.pending_explosions.push(report);
+        }
+    }
+
+    /// Explosion sync: shows the explosions others saw (fire, sound and shake, no damage), then
+    /// asks the game whether one is near us and reports each new one once.
+    ///
+    /// # Safety
+    /// Main script thread only.
+    pub unsafe fn sync_explosions(
+        &mut self,
+        local_pos: [f32; 3],
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use crate::native_hashes as nh;
+        use crate::native_invoker::{NativeVec3, invoke_sync_optional};
+        use americasm_proto::explosion_sync as ex;
+
+        let now_ms = self.sync_ms(now);
+        let v3 = |p: [f32; 3]| NativeVec3::new(p[0], p[1], p[2]);
+        for report in std::mem::take(&mut self.pending_explosions) {
+            let mut args = nh::args_add_explosion(
+                v3(report.pos),
+                report.kind_to_show(),
+                0.0,
+                true,
+                false,
+                1.0,
+            );
+            let _ = unsafe { invoke_sync_optional(nh::ADD_EXPLOSION, &mut args) };
+            self.explosions_seen.note_theirs(report.pos, now_ms);
+        }
+
+        if !is_valid_world_pos(local_pos) {
+            return;
+        }
+        let mut args = nh::args_is_explosion_in_sphere(-1, v3(local_pos), ex::SCAN_RADIUS_M);
+        let near = unsafe { invoke_sync_optional(nh::IS_EXPLOSION_IN_SPHERE, &mut args) }
+            .is_some_and(|r| r.as_bool());
+        if !near {
+            return;
+        }
+        let found = ex::locate(
+            local_pos,
+            ex::SCAN_RADIUS_M,
+            ex::LEAF_M,
+            ex::LOCATE_BUDGET,
+            |lo, hi| {
+                let mut args = nh::args_is_explosion_in_area(-1, v3(lo), v3(hi));
+                unsafe { invoke_sync_optional(nh::IS_EXPLOSION_IN_AREA, &mut args) }
+                    .is_some_and(|r| r.as_bool())
+            },
+        );
+        for pos in found {
+            if !self.explosions_seen.should_report(pos, now_ms) {
+                continue;
+            }
+            let kind = (0..ex::KIND_COUNT)
+                .find(|&k| {
+                    let mut args = nh::args_is_explosion_in_sphere(k, v3(pos), ex::LEAF_M * 1.5);
+                    unsafe { invoke_sync_optional(nh::IS_EXPLOSION_IN_SPHERE, &mut args) }
+                        .is_some_and(|r| r.as_bool())
+                })
+                .unwrap_or(-1);
+            let report = ex::ExplosionReport {
+                pos,
+                kind,
+                flags: 0,
+            };
+            let _ = transport.send_net_event(ex::EVENT_EXPLOSION, &report.encode());
         }
     }
 

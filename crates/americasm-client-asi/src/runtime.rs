@@ -5987,6 +5987,16 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         &payload,
                     );
                 }
+                if sender_id == PlayerId::SERVER
+                    && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
+                {
+                    if let Ok(report) =
+                        americasm_proto::explosion_sync::ExplosionReport::decode(&payload)
+                    {
+                        rt.world_sync.queue_remote_explosion(report);
+                    }
+                    continue;
+                }
                 if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
                     if let Ok(args) = decode_script_args(&payload)
                         && let Some(ScriptValue::Int(hash)) = args.first()
@@ -9840,6 +9850,9 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                rt_ref
+                    .world_sync
+                    .sync_explosions(lp.pos, &mut rt_ref.transport, now);
             }
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.
