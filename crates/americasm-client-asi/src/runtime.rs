@@ -3583,6 +3583,15 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         let gate_installed = std::env::var("AMERICASM_INPUT_GATE").as_deref() != Ok("0")
             && crate::input_gate::install();
         crate::diag_log::log("input_gate", &format!("installed={gate_installed}"));
+        if gate_installed {
+            // V (or AMERICASM_VIEW_KEY) switches larp's first-person view, as its F7 does.
+            let exe_stem = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let view_vk = crate::input_gate::enable_view_key(&exe_stem);
+            crate::diag_log::log("view_key", &format!("host={exe_stem} vk=0x{view_vk:02x}"));
+        }
 
         // Mouse look sensitivity: scales the Raw Input counts larp turns the camera with.
         let sens_installed = std::env::var("AMERICASM_MOUSE_SENS_HOOK").as_deref() != Ok("0")
