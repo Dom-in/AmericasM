@@ -101,14 +101,14 @@ Client scripts make blips the FiveM way, and they show on the pause map and the 
 
 ## Vehicles in client scripts
 
-Client scripts see the vehicles players sit in, their own included. A vehicle handle is the vehicle's network id plus `0x100000`, so it never equals a ped handle (a player server id).
+Client scripts see the vehicles the server sent, parked ones included, and the vehicles players sit in. A vehicle handle is the vehicle's network id plus `0x100000`, so it never equals a ped handle (a player server id).
 
 - `GetVehiclePedIsIn(ped, last)` (`last` keeps the local player's last vehicle after getting out), `GetVehiclePedIsUsing`, `IsPedInVehicle`, `GetPedInVehicleSeat` (-1 is the driver), `IsVehicleSeatFree`.
 - `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed` (metres per second; a ped in a vehicle reads the vehicle's speed, on foot 0), `GetEntityModel`, `DoesEntityExist`, `IsEntityAVehicle`, `IsEntityAPed`.
 - `NetworkGetNetworkIdFromEntity`, `NetworkGetEntityFromNetworkId`, `NetworkDoesNetworkIdExist`, `VehToNet`, `NetToVeh`, and `GetGamePool("CVehicle")`.
 - Under them: `GetPlayerVehicle([player])` (network id and seat, driver 0), `GetVehicleState(netId)` (model, position, heading in radians, speed, occupants by seat) and `GetKnownVehicles()`.
 
-What a vehicle reports comes from its players: its driver if it has one. A vehicle nobody sits in is not seen yet, and the vehicle setters (engine, doors, colours, ...) are not covered.
+A vehicle's place, speed and seats come from the server; a driver's own report places their car. At most 512 vehicles are listed. The vehicle setters (engine, doors, colours, ...) are not covered.
 
 ## Markers
 
