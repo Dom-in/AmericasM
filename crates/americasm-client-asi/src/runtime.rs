@@ -1898,6 +1898,8 @@ pub struct AsiRuntime {
     /// The item last put away for not being granted (logged once per item).
     unowned_holstered: u32,
     held_weapon: u32,
+    /// When the server's clock last arrived (client `GetWorldTime` runs it on from there).
+    world_env_at: Option<Instant>,
     owned_weapons_read_at: Option<Instant>,
     /// Chat and console lines typed while a join is in progress, sent once in the world.
     pending_console_commands: crate::pending_commands::PendingCommands,
@@ -2844,6 +2846,7 @@ impl AsiRuntime {
             weapon_ammo_ledger: HashMap::new(),
             unowned_holstered: 0,
             held_weapon: 0,
+            world_env_at: None,
             owned_weapons_read_at: None,
             pending_console_commands: crate::pending_commands::PendingCommands::new(),
             pending_open_creator: false,
@@ -5649,6 +5652,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.world_sync.queue_anim_sync(anim);
             }
             WorldSyncEvent::WorldEnvState(env) => {
+                rt.world_env_at = Some(Instant::now());
                 if rt.config.switches.server_controls_time_weather {
                     rt.world_sync.queue_env_state(env);
                 }
@@ -8811,14 +8815,20 @@ fn run_script_tick_inner(paused: bool) {
                     .switches
                     .server_controls_time_weather
                     .then(|| {
+                        // The server sends its clock when it changes, and the game runs it on
+                        // locally; do the same from when the last value arrived.
                         let env = rt_ref.transport.world_env();
-                        americasm_scripting::WorldEnvView {
+                        let received = americasm_scripting::WorldEnvView {
                             hour: env.hour,
                             minute: env.minute,
                             second: env.second,
                             weather: crate::client_resources::weather_preset_name(env.weather_hash),
                             frozen: env.freeze_clock,
-                        }
+                        };
+                        let since = rt_ref
+                            .world_env_at
+                            .map_or(Duration::ZERO, |at| at.elapsed());
+                        crate::client_resources::clock_after(&received, since)
                     }),
                 game_paused: crate::overlay_d3d12::is_game_paused(),
             };
