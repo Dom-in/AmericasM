@@ -1060,6 +1060,7 @@ fn fas_c_sync_and_rp_character_codec_roundtrip_and_validation() {
         steer_angle: -0.15,
         flags: vehicle_flags::HEADLIGHTS | vehicle_flags::ENGINE_ON | vehicle_flags::SIREN_LIGHTS,
         seat_occupants: vec![(0, PlayerId(7)), (1, PlayerId(8))],
+        inputs: None,
     };
 
     let app = CharacterAppearance {
@@ -1573,6 +1574,7 @@ fn compact_quantized_player_and_vehicle_snapshots_preserve_submm_precision_and_q
         steer_angle: 0.25,
         flags: vehicle_flags::ENGINE_ON,
         seat_occupants: vec![(0, PlayerId(10))],
+        inputs: None,
     };
     let vcnt_off = begin_compact_vehicle_snapshot(hdr, 55, &mut buf);
     let v_start = buf.len();
@@ -2077,6 +2079,7 @@ fn p0_01_fast_path_unreliable_encoders_preserve_lane_mask_and_prevent_cross_lane
         steer_angle: 0.1,
         flags: vehicle_flags::ENGINE_ON,
         seat_occupants: vec![(0, PlayerId(3))],
+        inputs: None,
     };
     let vf = VoiceFrame {
         speaker_id: PlayerId(3),

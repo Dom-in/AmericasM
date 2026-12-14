@@ -53,6 +53,8 @@ use americasm_proto::{
     BuildInfo, DecodedPacket, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
     protocol_version_supported,
 };
+// Drivers' inputs relayed beside the vehicle snapshots.
+use americasm_proto::{VehicleInputs, append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 // Deleted vehicles leave every client at once.
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
@@ -1459,6 +1461,8 @@ const JOIN_DRAIN_PER_TICK: usize = 24;
 struct CompactVehicleBuffers {
     /// (net_id_raw, pos, delivery, routing_bucket)
     meta: Vec<(u32, [f32; 3], VehicleDelivery, u32)>,
+    /// Driver inputs per vehicle (see [`relayed_inputs`]), index-aligned with `meta`.
+    inputs: Vec<Option<VehicleInputs>>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
@@ -1470,6 +1474,7 @@ struct CompactVehicleBuffers {
 impl CompactVehicleBuffers {
     fn clear(&mut self) {
         self.meta.clear();
+        self.inputs.clear();
         self.near_steady.clear();
         self.near_steady_spans.clear();
         self.far_steady.clear();
@@ -1505,10 +1510,18 @@ impl CompactVehicleBuffers {
 
         self.meta
             .push((veh.net_id.raw(), veh.pos, delivery, routing_bucket));
+        self.inputs.push(relayed_inputs(veh));
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
     }
+}
+
+/// The inputs observers get for `veh`: only while its owner sits in the driver seat, so a car
+/// whose driver got out never keeps the last throttle.
+fn relayed_inputs(veh: &VehicleState) -> Option<VehicleInputs> {
+    veh.inputs
+        .filter(|_| veh.owner.is_valid() && veh.seat_occupants.contains(&(0, veh.owner)))
 }
 
 #[derive(Clone, Copy)]
@@ -1609,6 +1622,7 @@ struct LastVehicleBroadcast {
     next_repeat_age: u32,
     occupied_stop: bool,
     controls: (i8, [i16; 3]),
+    inputs: Option<VehicleInputs>,
     pose: ([f32; 3], [f32; 4], [f32; 3], u16),
     owner: PlayerId,
     seats: Vec<(i8, PlayerId)>,
@@ -1620,11 +1634,16 @@ impl LastVehicleBroadcast {
             || self.owner != veh.owner
             || self.seats != veh.seat_occupants
             || self.controls != americasm_proto::codec::quantized_vehicle_controls(veh)
+            || match (self.inputs, relayed_inputs(veh)) {
+                (Some(prev), Some(cur)) => cur.differs_noticeably(prev),
+                (prev, cur) => prev != cur,
+            }
     }
 
     fn record(&mut self, veh: &VehicleState) {
         self.pose = (veh.pos, veh.rot_quat, veh.vel, veh.flags);
         self.controls = americasm_proto::codec::quantized_vehicle_controls(veh);
+        self.inputs = relayed_inputs(veh);
         self.owner = veh.owner;
         // Reuse storage as the car moves with the same passengers.
         self.seats.clone_from(&veh.seat_occupants);
@@ -16655,6 +16674,14 @@ fn send_compact_vehicles_for_client(
     let mut stopped_at: Option<usize> = None;
     let mut pkt_vehs: [(u32, bool); MAX_COMPACT_VEHICLES_PER_PACKET] =
         [(0, false); MAX_COMPACT_VEHICLES_PER_PACKET];
+    // Driver inputs follow the records of a packet, for clients whose decoder skips what it does
+    // not know. `pkt_inputs` holds the open packet's `(record index, inputs)` pairs.
+    let takes_inputs = client
+        .build_info
+        .as_ref()
+        .is_some_and(BuildInfo::tolerates_unknown);
+    let mut pkt_inputs = [(0u8, VehicleInputs::default()); MAX_COMPACT_VEHICLES_PER_PACKET];
+    let mut inputs_count = 0usize;
     let start = client.vehicle_cursor % total;
 
     for step in 0..total {
@@ -16687,11 +16714,17 @@ fn send_compact_vehicles_for_client(
             let (s, e) = vehicles.far_steady_spans[idx];
             &vehicles.far_steady[s as usize..e as usize]
         };
+        // Like the wheel angle, inputs are only worth their bytes near the observer.
+        let inputs = vehicles.inputs[idx].filter(|_| takes_inputs && is_near);
+        let new_inputs = usize::from(inputs.is_some());
 
         if pkt_count > 0
             && (pkt_count >= MAX_COMPACT_VEHICLES_PER_PACKET
-                || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
+                || tx_buf.len() + record.len() + vehicle_inputs_ext_len(inputs_count + new_inputs)
+                    > MAX_PACKET_SIZE)
         {
+            append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
+            inputs_count = 0;
             let wire_cost = tx_buf.len() as f64 + overhead;
             if limited && client.egress_budget_bytes - actor_reserve < wire_cost {
                 stopped_at = Some(pkt_start);
@@ -16722,7 +16755,8 @@ fn send_compact_vehicles_for_client(
         }
 
         if pkt_count == 0 {
-            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len()) as f64 + overhead;
+            let ext_len = vehicle_inputs_ext_len(new_inputs);
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len() + ext_len) as f64 + overhead;
             if limited && client.egress_budget_bytes - actor_reserve < min_pkt_cost {
                 stopped_at = Some(idx);
                 break;
@@ -16732,9 +16766,12 @@ fn send_compact_vehicles_for_client(
             pkt_start = idx;
         } else if limited
             && client.egress_budget_bytes - actor_reserve
-                < (tx_buf.len() + record.len()) as f64 + overhead
+                < (tx_buf.len() + record.len() + vehicle_inputs_ext_len(inputs_count + new_inputs))
+                    as f64
+                    + overhead
         {
             // Flush what already fits within the budget, then stop for this tick.
+            append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
             let sent = flush_compact_packet(
                 client,
                 socket,
@@ -16756,12 +16793,17 @@ fn send_compact_vehicles_for_client(
             pkt_count = 0;
             break;
         }
+        if let Some(inputs) = inputs {
+            pkt_inputs[inputs_count] = (pkt_count as u8, inputs);
+            inputs_count += 1;
+        }
         pkt_vehs[pkt_count] = (raw_vid, first_sync);
         tx_buf.extend_from_slice(record);
         pkt_count += 1;
     }
 
     if pkt_count > 0 {
+        append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
         let wire_cost = tx_buf.len() as f64 + overhead;
         let sent = (!limited || client.egress_budget_bytes - actor_reserve >= wire_cost)
             && flush_compact_packet(
@@ -20787,6 +20829,152 @@ mod tests {
             }
         }
         (players, vehicles)
+    }
+
+    /// Every vehicle record the peer received, inputs included, and the largest datagram.
+    fn servernet_drain_cars(
+        rx: &UdpSocket,
+        peer: &mut SessionCipher,
+    ) -> (Vec<VehicleState>, usize) {
+        let mut cars = Vec::new();
+        let mut largest = 0;
+        let mut buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
+        let mut plain = Vec::new();
+        while let Ok((len, _)) = rx.recv_from(&mut buf) {
+            peer.decrypt_into(&buf[..len], &mut plain).unwrap();
+            if let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles, .. }) =
+                americasm_proto::decode_packet(&plain).unwrap().payload
+            {
+                largest = largest.max(plain.len());
+                cars.extend(vehicles);
+            }
+        }
+        (cars, largest)
+    }
+
+    #[test]
+    fn servernet_driver_inputs_reach_observers_that_can_skip_them() {
+        let (mut server, observer, rx, mut peer) = servernet_capture_client();
+        server.clients.get_mut(&observer).unwrap().build_info = Some(BuildInfo::local());
+        let (driver, _socket) = review_connect(&mut server);
+        let now = Instant::now();
+        let pos = [1.0, 0.0, 30.0];
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 1_000,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos,
+                veh_pos: pos,
+                veh_model: 0x1234,
+                ..PlayerState::default()
+            },
+            now,
+        );
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        // A standing car, so nothing but the inputs changes.
+        let mut seq = 0;
+        let mut drive = |server: &mut Server, inputs: VehicleInputs| {
+            seq += 1;
+            let car = VehicleState {
+                net_id: car_id,
+                owner: driver,
+                model: 0x1234,
+                pos,
+                inputs: Some(inputs),
+                ..VehicleState::default()
+            };
+            server.handle_local_vehicle_state(driver, car, seq, now);
+        };
+        // Start right after an idle heartbeat slot and stay before the next one.
+        let mut tick = u32::from(observer.raw()) + car_id.raw();
+        let mut relayed = |server: &mut Server| {
+            tick += 1;
+            server.server_tick = tick;
+            server.broadcast_snapshots_and_vehicles(now);
+            let (cars, _) = servernet_drain_cars(&rx, &mut peer);
+            cars.iter().find(|c| c.net_id == car_id).map(|c| c.inputs)
+        };
+
+        let gas = VehicleInputs::from_f32(-0.5, 1.0, 0.0, 0.0);
+        drive(&mut server, gas);
+        assert_eq!(relayed(&mut server), Some(Some(gas)));
+        while relayed(&mut server).is_some() {}
+
+        let brake = VehicleInputs::from_f32(-0.5, 0.0, 1.0, 0.0);
+        drive(&mut server, brake);
+        assert_eq!(
+            relayed(&mut server),
+            Some(Some(brake)),
+            "braking a standing car is sent before the heartbeat"
+        );
+
+        // A client that never told its build may be an old one that rejects appended bytes.
+        server.clients.get_mut(&observer).unwrap().build_info = None;
+        drive(&mut server, gas);
+        assert_eq!(relayed(&mut server), Some(None));
+
+        // The driver got out: the last inputs must not keep the empty car going.
+        server.clients.get_mut(&observer).unwrap().build_info = Some(BuildInfo::local());
+        server.exit_player_vehicle(driver, now);
+        assert_eq!(relayed(&mut server), Some(None));
+        server.shutdown();
+    }
+
+    #[test]
+    fn servernet_inputs_stay_with_their_car_in_full_packets() {
+        let (mut server, pid, rx, mut peer) = servernet_capture_client();
+        let client = server.clients.get_mut(&pid).unwrap();
+        client.build_info = Some(BuildInfo::local());
+        const CARS: u32 = 120;
+        // Every third car has no driver and so no inputs.
+        let inputs_of = |v: u32| {
+            (!v.is_multiple_of(3)).then(|| VehicleInputs::from_bytes([v as u8, 127, v as u8, 255]))
+        };
+        let mut vehicles = CompactVehicleBuffers::default();
+        for v in 1..=CARS {
+            let owner = PlayerId(1_000 + v as u16);
+            let veh = VehicleState {
+                net_id: NetEntityId(v),
+                owner,
+                model: 0x1234,
+                pos: [(v % 12) as f32, (v / 12) as f32, 30.0],
+                vel: [10.0, 0.0, 0.0],
+                seat_occupants: if inputs_of(v).is_some() {
+                    vec![(0, owner)]
+                } else {
+                    Vec::new()
+                },
+                inputs: Some(VehicleInputs::from_bytes([v as u8, 127, v as u8, 255])),
+                ..VehicleState::default()
+            };
+            vehicles.push_vehicle(&veh, super::VehicleDelivery::Changed, 0);
+        }
+        let (mut tx_buf, mut wire, mut sent) = (Vec::new(), Vec::new(), 0u64);
+        send_compact_vehicles_for_client(
+            client,
+            &vehicles,
+            &CompactActorBuffers::default(),
+            1,
+            0,
+            0.04,
+            &server.socket,
+            &mut tx_buf,
+            &mut wire,
+            &mut sent,
+        );
+        let (cars, largest) = servernet_drain_cars(&rx, &mut peer);
+        assert!(sent > 1, "several packets");
+        assert!(largest <= MAX_PACKET_SIZE, "{largest} B packet");
+        assert_eq!(cars.len(), CARS as usize);
+        for car in &cars {
+            let id = car.net_id.raw();
+            assert_eq!(car.inputs, inputs_of(id), "car {id}");
+        }
+        server.shutdown();
     }
 
     #[test]

@@ -64,6 +64,9 @@ pub struct VehicleState {
     pub flags: u16,
     /// Occupied `(seat_idx, occupant_player_id)` pairs (`0` = driver, `1..` = passengers).
     pub seat_occupants: Vec<(i8, PlayerId)>,
+    /// The driver's steering, throttle, brake and handbrake, when the sender read them. Travels
+    /// as an optional extension that older decoders skip (see `codec`).
+    pub inputs: Option<VehicleInputs>,
 }
 
 impl Default for VehicleState {
@@ -79,8 +82,112 @@ impl Default for VehicleState {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         }
     }
+}
+
+/// A driver's control inputs, quantized for the wire (4 bytes).
+///
+/// Steering and throttle are signed (`-1..=1` as `-127..=127`), brake and handbrake unsigned
+/// (`0..=1` as `0..=255`). Non-finite inputs quantize to zero.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct VehicleInputs {
+    pub steer: i8,
+    pub throttle: i8,
+    pub brake: u8,
+    pub handbrake: u8,
+}
+
+impl VehicleInputs {
+    /// Encoded size in bytes.
+    pub const WIRE_SIZE: usize = 4;
+    /// Quantized steps a value must move by before a stationary car counts as changed.
+    pub const CHANGE_STEPS: i16 = 8;
+
+    /// Quantizes engine inputs.
+    pub fn from_f32(steer: f32, throttle: f32, brake: f32, handbrake: f32) -> Self {
+        Self {
+            steer: quantize_signed_unit(steer),
+            throttle: quantize_signed_unit(throttle),
+            brake: quantize_unsigned_unit(brake),
+            handbrake: quantize_unsigned_unit(handbrake),
+        }
+    }
+
+    /// Steering in `-1..=1`.
+    pub fn steer_f32(self) -> f32 {
+        (f32::from(self.steer) / 127.0).max(-1.0)
+    }
+
+    /// Throttle in `-1..=1`.
+    pub fn throttle_f32(self) -> f32 {
+        (f32::from(self.throttle) / 127.0).max(-1.0)
+    }
+
+    /// Brake in `0..=1`.
+    pub fn brake_f32(self) -> f32 {
+        f32::from(self.brake) / 255.0
+    }
+
+    /// Handbrake in `0..=1`.
+    pub fn handbrake_f32(self) -> f32 {
+        f32::from(self.handbrake) / 255.0
+    }
+
+    /// No steering, throttle or brakes.
+    pub const fn is_neutral(self) -> bool {
+        self.steer == 0 && self.throttle == 0 && self.brake == 0 && self.handbrake == 0
+    }
+
+    /// Whether observers should hear about the change from `prev`: any input pressed or let go,
+    /// or moved by at least [`Self::CHANGE_STEPS`]. Small analog noise on a parked car does not
+    /// cost a packet; a moving car is sent for its pose anyway.
+    pub fn differs_noticeably(self, prev: Self) -> bool {
+        let pairs = [
+            (i16::from(self.steer), i16::from(prev.steer)),
+            (i16::from(self.throttle), i16::from(prev.throttle)),
+            (i16::from(self.brake), i16::from(prev.brake)),
+            (i16::from(self.handbrake), i16::from(prev.handbrake)),
+        ];
+        pairs
+            .iter()
+            .any(|&(a, b)| (a == 0) != (b == 0) || (a - b).abs() >= Self::CHANGE_STEPS)
+    }
+
+    /// Wire bytes: steer, throttle, brake, handbrake.
+    pub const fn to_bytes(self) -> [u8; Self::WIRE_SIZE] {
+        [
+            self.steer as u8,
+            self.throttle as u8,
+            self.brake,
+            self.handbrake,
+        ]
+    }
+
+    /// Inverse of [`Self::to_bytes`].
+    pub const fn from_bytes(b: [u8; Self::WIRE_SIZE]) -> Self {
+        Self {
+            steer: b[0] as i8,
+            throttle: b[1] as i8,
+            brake: b[2],
+            handbrake: b[3],
+        }
+    }
+}
+
+fn quantize_signed_unit(v: f32) -> i8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(-1.0, 1.0) * 127.0).round() as i8
+}
+
+fn quantize_unsigned_unit(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Authoritative notification that network ownership of `net_id` migrated to `new_owner`.

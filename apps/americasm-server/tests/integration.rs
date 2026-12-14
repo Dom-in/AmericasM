@@ -1557,6 +1557,7 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
         steer_angle: 0.12,
         flags: vehicle_flags::HEADLIGHTS | vehicle_flags::ENGINE_ON,
         seat_occupants: vec![(0, alice_id)],
+        inputs: None,
     };
     alice.send_vehicle_state(&veh).unwrap();
 

@@ -496,6 +496,7 @@ fn soak_24_clients_chaos_and_stability() {
         steer_angle: 0.1,
         flags: 1,
         seat_occupants: vec![(0, p0_id)],
+        inputs: None,
     };
     clients[0].send_vehicle_state(&veh).expect("send veh");
     step_all(

@@ -2938,6 +2938,7 @@ struct RemoteVehicle {
     last_flags: u16,
     /// Front wheels seen turned once (logged once per car).
     steer_seen: bool,
+    inputs: crate::vehicle_inputs::RemoteInputs,
     last_plate: String,
     last_color_primary: Option<(u8, u8, u8)>,
     last_color_secondary: Option<(u8, u8, u8)>,
@@ -4761,6 +4762,7 @@ impl StandaloneWorldSync {
                     steer_angle: 0.0,
                     flags: VEHICLE_FLAG_AMBIENT_PROMOTE,
                     seat_occupants: Vec::new(),
+                    inputs: None,
                 });
             }
             if !shared.is_empty() {
@@ -7150,6 +7152,7 @@ impl StandaloneWorldSync {
                             interp,
                             last_flags: 0,
                             steer_seen: false,
+                            inputs: crate::vehicle_inputs::RemoteInputs::default(),
                             last_plate: String::new(),
                             last_color_primary: None,
                             last_color_secondary: None,
@@ -7218,6 +7221,7 @@ impl StandaloneWorldSync {
                 rv.last_pos = live_pos;
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
                 rv.was_local_driver = true;
+                rv.inputs.reset();
                 rv.driver_exit_grace_until = None;
                 rv.parked_angle = ParkedAngle::default();
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
@@ -7304,6 +7308,18 @@ impl StandaloneWorldSync {
                 .max(rv.interp.take_max_correction());
             let visuals = vehicle_visuals_at(st, sampled.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
+            // The driver's own inputs, on every tick, so the engine can work the wheels and brakes.
+            let tick = stamp.map(|frame| frame.stamp.tick);
+            if let Some(inputs) = rv.inputs.step(st.inputs, tick, moving, now)
+                // SAFETY: live tracked car on the script thread.
+                && unsafe { crate::vehicle_inputs::write_inputs(base, cv, rv.veh_ptr, inputs) }
+                && rv.inputs.first_applied(inputs)
+            {
+                crate::diag_log::log(
+                    "remote_veh_inputs",
+                    &format!("vid={} {inputs:?}", vid.raw()),
+                );
+            }
 
             let orient_delta = quat_angle_between_rad(rv.last_rot_quat, sampled.rot_quat);
             let readback = read_entity_pos(rv.veh_ptr);
@@ -7425,6 +7441,7 @@ impl StandaloneWorldSync {
                 interp,
                 last_flags: 0,
                 steer_seen: false,
+                inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
                 last_color_primary: None,
                 last_color_secondary: None,
@@ -12679,11 +12696,12 @@ const VEH_MAX_STEER_RAD: f32 = 0.9;
 /// Wheels turned at least this far are logged once per remote car.
 const VEH_STEER_LOG_RAD: f32 = 0.05;
 
-/// Address of a vehicle's front-wheel angle, or `None` when the component is missing.
+/// A vehicle's control component (`veh_comp_siren_get`): its driver inputs by key and the
+/// front-wheel angle. `None` when it is missing.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid live `veh_ptr`.
-unsafe fn vehicle_steer_angle_addr(
+pub(crate) unsafe fn vehicle_control_store(
     base: usize,
     cv: &ResolvedCombatVehicleSync,
     veh_ptr: usize,
@@ -12703,9 +12721,20 @@ unsafe fn vehicle_steer_angle_addr(
     type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
     let get_comp: GetCompFn = unsafe { std::mem::transmute(base + rva) };
     let comp_ptr = untag_ptr(unsafe { get_comp(entity_id) } as u64);
-    (is_plausible_user_ptr(comp_ptr)
-        && crate::discovery::is_writable_range(comp_ptr + VEH_STEER_ANGLE_OFF, 4))
-    .then_some(comp_ptr + VEH_STEER_ANGLE_OFF)
+    is_plausible_user_ptr(comp_ptr).then_some(comp_ptr)
+}
+
+/// Address of a vehicle's front-wheel angle, or `None` when the component is missing.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+unsafe fn vehicle_steer_angle_addr(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<usize> {
+    let addr = unsafe { vehicle_control_store(base, cv, veh_ptr) }? + VEH_STEER_ANGLE_OFF;
+    crate::discovery::is_writable_range(addr, 4).then_some(addr)
 }
 
 /// The front-wheel angle of a car the game drives (the local player's), for sending.
@@ -13997,6 +14026,7 @@ mod layout_tests {
                 interp: VehicleInterpBuffer::new(rot),
                 last_flags: 0,
                 steer_seen: false,
+                inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
                 last_color_primary: None,
                 last_color_secondary: None,
@@ -14413,6 +14443,7 @@ mod layout_tests {
             interp: VehicleInterpBuffer::default(),
             last_flags: 0,
             steer_seen: false,
+            inputs: crate::vehicle_inputs::RemoteInputs::default(),
             last_plate: String::new(),
             last_color_primary: None,
             last_color_secondary: None,

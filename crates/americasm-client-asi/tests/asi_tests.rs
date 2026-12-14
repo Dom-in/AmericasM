@@ -2941,6 +2941,9 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
     assert!(resolved.ped_warp_into_vehicle_seat.is_some());
     assert!(resolved.veh_set_custom_rgb_color.is_some());
     assert!(resolved.weapon_fire_event_site.is_some());
+    // Driver input sync (optional, outside the count).
+    assert!(resolved.veh_control_read.is_some());
+    assert!(resolved.veh_control_write.is_some());
     // v10.3 weapon and health calls (optional, outside the count).
     assert!(resolved.ped_equip_weapon_request.is_some());
     assert!(resolved.ped_weapon_manager_get.is_some());
