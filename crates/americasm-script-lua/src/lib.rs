@@ -86,6 +86,11 @@ pub use sandbox::{
 /// Maximum queued events/logs buffered inside a single VM execution turn.
 const MAX_PENDING_OPS: usize = 512;
 
+/// Maximum events queued in one VM execution turn while at least one of them is for clients.
+/// A resource that splits a large value into parts sends one event per part (a 1 MiB value is
+/// about 1,500 parts), and the server paces client events instead of sending them in one burst.
+const MAX_PENDING_CLIENT_EVENTS: usize = 8192;
+
 /// Hard cap on concurrent cooperative threads (`CreateThread` + pending `SetTimeout`) per resource VM.
 pub const MAX_THREADS_PER_VM: usize = 64;
 
@@ -379,6 +384,10 @@ struct BridgeState {
 
     // Outbound queues flushed back into `host: &dyn ScriptHostApi` after VM exit:
     outbound_events: Vec<OutboundEvent>,
+    /// Events refused by [`Self::queue_event`] since the last flush, with the first one's
+    /// resource and name, reported once by [`Self::flush_to_host`].
+    dropped_events: usize,
+    first_dropped_event: Option<(String, String)>,
     bag_writes: Vec<(Arc<str>, BagTarget, String, BagValue, bool)>,
     pending_bag_changes: Vec<(BagTarget, String, BagValue, bool)>,
     convar_writes: Vec<(Arc<str>, String, String, ConVarScope)>,
@@ -464,6 +473,8 @@ impl Default for BridgeState {
             next_watcher_id: 1,
             event_canceled: false,
             outbound_events: Vec::new(),
+            dropped_events: 0,
+            first_dropped_event: None,
             bag_writes: Vec::new(),
             pending_bag_changes: Vec::new(),
             convar_writes: Vec::new(),
@@ -733,7 +744,41 @@ impl BridgeState {
         }
     }
 
+    /// Queues an event for the host. Past the per-turn limit the event is dropped and counted,
+    /// and [`Self::flush_to_host`] logs a warning: a script that sends too much in one call must
+    /// not lose events without a trace. Returns whether the event was queued.
+    fn queue_event(&mut self, ev: OutboundEvent) -> bool {
+        let limit = if matches!(ev, OutboundEvent::Client { .. }) {
+            MAX_PENDING_CLIENT_EVENTS
+        } else {
+            MAX_PENDING_OPS
+        };
+        if self.outbound_events.len() < limit {
+            self.outbound_events.push(ev);
+            return true;
+        }
+        self.dropped_events += 1;
+        if self.first_dropped_event.is_none() {
+            let (OutboundEvent::Server { resource, name, .. }
+            | OutboundEvent::Client { resource, name, .. }
+            | OutboundEvent::Local { resource, name, .. }) = ev;
+            self.first_dropped_event = Some((resource, name));
+        }
+        false
+    }
+
     fn flush_to_host(&mut self, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
+        if self.dropped_events > 0 {
+            let (resource, event) = self.first_dropped_event.take().unwrap_or_default();
+            tracing::warn!(
+                %resource,
+                %event,
+                dropped = self.dropped_events,
+                queued = self.outbound_events.len(),
+                "dropped script events: one script call queued more events than the per-call limit"
+            );
+            self.dropped_events = 0;
+        }
         if self.logs.is_empty()
             && self.commands.is_empty()
             && self.key_mappings.is_empty()
@@ -2263,13 +2308,11 @@ impl LuaScriptRuntime {
                         encode_typed_event_envelope(1, fields)
                     };
                     let mut br = bridge.lock_recover();
-                    if br.outbound_events.len() < MAX_PENDING_OPS {
-                        br.outbound_events.push(OutboundEvent::Server {
-                            resource: res.to_string(),
-                            name,
-                            args: vec![envelope],
-                        });
-                    }
+                    br.queue_event(OutboundEvent::Server {
+                        resource: res.to_string(),
+                        name,
+                        args: vec![envelope],
+                    });
                     Ok(())
                 })?,
             )?;
@@ -2320,14 +2363,12 @@ impl LuaScriptRuntime {
                         encode_typed_event_envelope(1, fields)
                     };
                     let mut br = bridge.lock_recover();
-                    if br.outbound_events.len() < MAX_PENDING_OPS {
-                        br.outbound_events.push(OutboundEvent::Client {
-                            resource: res.to_string(),
-                            name,
-                            target: ev_target,
-                            args: vec![envelope],
-                        });
-                    }
+                    br.queue_event(OutboundEvent::Client {
+                        resource: res.to_string(),
+                        name,
+                        target: ev_target,
+                        args: vec![envelope],
+                    });
                     Ok(())
                 })?,
             )?;
@@ -3219,13 +3260,11 @@ impl LuaScriptRuntime {
                         svs.push(lua_to_script_value(a, 0)?);
                     }
                     let mut br = bridge.lock_recover();
-                    if br.outbound_events.len() < MAX_PENDING_OPS {
-                        br.outbound_events.push(OutboundEvent::Local {
-                            resource: res.clone(),
-                            name,
-                            args: svs,
-                        });
-                    }
+                    br.queue_event(OutboundEvent::Local {
+                        resource: res.clone(),
+                        name,
+                        args: svs,
+                    });
                     Ok(())
                 })?,
             )?;
@@ -3248,13 +3287,11 @@ impl LuaScriptRuntime {
                         svs.push(lua_to_script_value(a, 0)?);
                     }
                     let mut br = bridge.lock_recover();
-                    if br.outbound_events.len() < MAX_PENDING_OPS {
-                        br.outbound_events.push(OutboundEvent::Server {
-                            resource: res.clone(),
-                            name,
-                            args: svs,
-                        });
-                    }
+                    br.queue_event(OutboundEvent::Server {
+                        resource: res.clone(),
+                        name,
+                        args: svs,
+                    });
                     Ok(())
                 })?,
             )?;
@@ -3288,14 +3325,12 @@ impl LuaScriptRuntime {
                             svs.push(lua_to_script_value(a, 0)?);
                         }
                         let mut br = bridge.lock_recover();
-                        if br.outbound_events.len() < MAX_PENDING_OPS {
-                            br.outbound_events.push(OutboundEvent::Client {
-                                resource: res.clone(),
-                                name,
-                                target,
-                                args: svs,
-                            });
-                        }
+                        br.queue_event(OutboundEvent::Client {
+                            resource: res.clone(),
+                            name,
+                            target,
+                            args: svs,
+                        });
                         Ok(())
                     },
                 )?,
@@ -4422,16 +4457,12 @@ impl LuaScriptRuntime {
                             return Ok(false);
                         };
                         let mut br = bridge.lock_recover();
-                        if br.outbound_events.len() >= MAX_PENDING_OPS {
-                            return Ok(false);
-                        }
-                        br.outbound_events.push(OutboundEvent::Client {
+                        Ok(br.queue_event(OutboundEvent::Client {
                             resource: res.to_string(),
                             name: EVENT_NOTIFY.to_owned(),
                             target,
                             args: notice.to_args(),
-                        });
-                        Ok(true)
+                        }))
                     })?,
                 )?;
             }
@@ -6393,17 +6424,15 @@ impl LuaScriptRuntime {
                             let req_id = {
                                 let mut br = bridge.lock_recover();
                                 let id = br.alloc_rpc_req_id();
-                                if br.outbound_events.len() < MAX_PENDING_OPS {
-                                    br.outbound_events.push(OutboundEvent::Server {
-                                        resource: res.clone(),
-                                        name: EVENT_RPC_REQUEST.to_owned(),
-                                        args: vec![
-                                            ScriptValue::Int(i64::from(id)),
-                                            ScriptValue::Str(trimmed.to_owned()),
-                                            ScriptValue::Array(sv_args),
-                                        ],
-                                    });
-                                }
+                                br.queue_event(OutboundEvent::Server {
+                                    resource: res.clone(),
+                                    name: EVENT_RPC_REQUEST.to_owned(),
+                                    args: vec![
+                                        ScriptValue::Int(i64::from(id)),
+                                        ScriptValue::Str(trimmed.to_owned()),
+                                        ScriptValue::Array(sv_args),
+                                    ],
+                                });
                                 id
                             };
                             let key = lua.create_registry_value(cb)?;
@@ -6462,17 +6491,15 @@ impl LuaScriptRuntime {
                         }
                         let mut br = bridge.lock_recover();
                         let req_id = br.alloc_rpc_req_id();
-                        if br.outbound_events.len() < MAX_PENDING_OPS {
-                            br.outbound_events.push(OutboundEvent::Server {
-                                resource: res.clone(),
-                                name: EVENT_RPC_REQUEST.to_owned(),
-                                args: vec![
-                                    ScriptValue::Int(i64::from(req_id)),
-                                    ScriptValue::Str(trimmed.to_owned()),
-                                    ScriptValue::Array(sv_args),
-                                ],
-                            });
-                        }
+                        br.queue_event(OutboundEvent::Server {
+                            resource: res.clone(),
+                            name: EVENT_RPC_REQUEST.to_owned(),
+                            args: vec![
+                                ScriptValue::Int(i64::from(req_id)),
+                                ScriptValue::Str(trimmed.to_owned()),
+                                ScriptValue::Array(sv_args),
+                            ],
+                        });
                         Ok((i64::from(req_id), i64::try_from(timeout_ms).unwrap_or(10_000)))
                     },
                 )?;
@@ -9893,5 +9920,62 @@ mod watchdog_strike_tests {
                 .get_bag(BagTarget::Global, "world:weather"),
             Some(&BagValue::Str("CLEAR".to_owned()))
         );
+    }
+}
+
+#[cfg(test)]
+mod queue_event_tests {
+    use super::*;
+
+    fn client_part(i: i64) -> OutboundEvent {
+        OutboundEvent::Client {
+            resource: "bigpush".to_owned(),
+            name: "big:part".to_owned(),
+            target: EventTarget::Player(PlayerId(1)),
+            args: vec![ScriptValue::Int(i)],
+        }
+    }
+
+    /// A resource that splits a large value sends one client event per part: far more than the
+    /// 512 other queued operations may take. Past its own limit an event is counted, reported
+    /// by the next flush and never dropped without a trace.
+    #[test]
+    fn client_events_get_their_own_limit_and_overflow_is_reported() {
+        let mut br = BridgeState::default();
+        for i in 0..2_000 {
+            assert!(br.queue_event(client_part(i)), "part {i} is queued");
+        }
+        // Other events keep the old per-call limit.
+        assert!(!br.queue_event(OutboundEvent::Server {
+            resource: "bigpush".to_owned(),
+            name: "done".to_owned(),
+            args: Vec::new(),
+        }));
+        for i in 2_000..MAX_PENDING_CLIENT_EVENTS as i64 {
+            assert!(br.queue_event(client_part(i)));
+        }
+        assert!(!br.queue_event(client_part(-1)));
+        assert_eq!(br.dropped_events, 2);
+        assert_eq!(
+            br.first_dropped_event,
+            Some(("bigpush".to_owned(), "done".to_owned()))
+        );
+
+        let host = americasm_scripting::InMemoryHostApi::new();
+        br.flush_to_host(&host).expect("flush");
+        assert_eq!(br.dropped_events, 0);
+        assert_eq!(br.first_dropped_event, None);
+        let sent = host.drain_outbound_events();
+        assert_eq!(sent.len(), MAX_PENDING_CLIENT_EVENTS);
+        for (i, ev) in sent.iter().enumerate() {
+            let OutboundEvent::Client { args, .. } = ev else {
+                panic!("only client events were queued");
+            };
+            assert_eq!(
+                args,
+                &vec![ScriptValue::Int(i as i64)],
+                "parts keep their order"
+            );
+        }
     }
 }

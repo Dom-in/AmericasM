@@ -1165,6 +1165,14 @@ const OUTBOX_SENDS_PER_TURN: usize = 8;
 const OUTBOX_MAX_BACKLOG: usize = 64;
 /// How far the first client to be served moves with each flush (prime, so it visits them all).
 const OUTBOX_CURSOR_STRIDE: usize = 97;
+/// Script events wait in a client's `script_backlog` while half of its reliable window is in
+/// use, the same share the paced join messages leave free. Without the wait, a resource that
+/// pushes a large value as many parts overflowed the window in a single tick.
+const SCRIPT_EVENT_WINDOW_BYTES: usize = americasm_proto::MAX_IN_FLIGHT_BYTES / 2;
+const SCRIPT_EVENT_WINDOW_MSGS: usize = americasm_proto::MAX_IN_FLIGHT / 2;
+/// Most script event bytes one client may have waiting. Further events are dropped with a
+/// warning: a client that never acknowledges must not grow the server's memory without bound.
+const MAX_SCRIPT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
 /// Least and most time one step spends sending queued broadcasts.
 const OUTBOX_MIN_BUDGET: Duration = Duration::from_millis(2);
 const OUTBOX_MAX_BUDGET: Duration = Duration::from_millis(10);
@@ -2336,6 +2344,12 @@ impl DriverFrame {
 struct ClientSlot {
     /// Broadcasts in `reliable` that [`Server::flush_outboxes`] still has to send.
     outbox: VecDeque<OutboxEntry>,
+    /// Script events waiting for room in `reliable`, oldest first, and their estimated bytes.
+    /// See [`Server::queue_script_event`].
+    script_backlog: VecDeque<ReliableMsg>,
+    script_backlog_bytes: usize,
+    /// Script events dropped because `script_backlog` was full.
+    script_backlog_drops: u64,
     player_id: PlayerId,
     addr: SocketAddr,
     identity_id: PlayerIdentityId,
@@ -6289,17 +6303,26 @@ impl Server {
                 let chat_origin = americasm_scripting::resolve_outbound_script_chat_origin(
                     &name, &args, None,
                 );
-                let Ok(payload) = encode_script_args(&args) else {
-                    continue;
+                let payload = match encode_script_args(&args) {
+                    Ok(payload) => payload,
+                    Err(err) => {
+                        tracing::warn!(event = %name, %err, "dropped client script event whose arguments do not encode");
+                        continue;
+                    }
                 };
                 match target {
                     EventTarget::Broadcast => {
-                        if let Some(origin) = chat_origin
-                            && !origin.is_essential()
+                        let filtered = chat_origin.filter(|origin| !origin.is_essential());
+                        // While any client has script events waiting, a broadcast joins each
+                        // queue so it cannot overtake them.
+                        if filtered.is_some()
+                            || self.clients.values().any(|c| !c.script_backlog.is_empty())
                         {
                             let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
-                            self.player_blocks
-                                .filter_text_recipients(origin, &mut recipients);
+                            if let Some(origin) = filtered {
+                                self.player_blocks
+                                    .filter_text_recipients(origin, &mut recipients);
+                            }
                             for dest_id in recipients {
                                 let msg = ReliableMsg::NetEvent {
                                     target: EventTarget::Broadcast,
@@ -6307,16 +6330,7 @@ impl Server {
                                     name: name.clone(),
                                     payload: payload.clone(),
                                 };
-                                if !self.reliable_msg_encodes(dest_id, &msg) {
-                                    continue;
-                                }
-                                let pkt = self
-                                    .clients
-                                    .get_mut(&dest_id)
-                                    .map(|c| c.reliable.queue_reliable(msg, now));
-                                if let Some(pkt) = pkt {
-                                    self.send_to_client_id(dest_id, &pkt);
-                                }
+                                self.queue_script_event(dest_id, msg, now);
                             }
                             continue;
                         }
@@ -6344,18 +6358,7 @@ impl Server {
                             name,
                             payload,
                         };
-                        if !self.clients.contains_key(&dest_id)
-                            || !self.reliable_msg_encodes(dest_id, &msg)
-                        {
-                            continue;
-                        }
-                        let pkt = self
-                            .clients
-                            .get_mut(&dest_id)
-                            .map(|c| c.reliable.queue_reliable(msg, now));
-                        if let Some(pkt) = pkt {
-                            self.send_to_client_id(dest_id, &pkt);
-                        }
+                        self.queue_script_event(dest_id, msg, now);
                     }
                     EventTarget::Server => {}
                 }
@@ -8723,6 +8726,8 @@ impl Server {
         // for the next tick to start on time.
         let spare = self.next_broadcast_at().saturating_duration_since(lap);
         self.flush_outboxes(now, lap + spare.clamp(OUTBOX_MIN_BUDGET, OUTBOX_MAX_BUDGET));
+        // Script events that waited for acknowledgements received in this step.
+        self.drain_script_backlogs(now);
         // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
         self.send_resends_and_acks(now, ran_tick);
 
@@ -10281,6 +10286,9 @@ impl Server {
                 last_broadcast_state: None,
                 last_changed_tick: self.server_tick.max(1),
                 outbox: VecDeque::new(),
+                script_backlog: VecDeque::new(),
+                script_backlog_bytes: 0,
+                script_backlog_drops: 0,
                 acked_snapshot_tick: 0,
                 acked_bits: 0,
                 has_acked_snapshot: false,
@@ -13181,9 +13189,9 @@ impl Server {
             ])
             .unwrap_or_default(),
         };
-        let _ = self.queue_client_reliable(
+        // Behind the resource's earlier client events, like every other script message.
+        self.queue_script_event(
             dest_id,
-            ReliableLane::Events,
             ReliableMsg::NetEvent {
                 target: EventTarget::Player(dest_id),
                 sender_id: PlayerId::SERVER,
@@ -16449,6 +16457,11 @@ impl Server {
             }
         }
         for id in overflowed {
+            tracing::warn!(
+                security_event = "reliable_queue_overflow",
+                client_id = %id,
+                "disconnecting client: its reliable send window overflowed"
+            );
             self.remove_client(id, "reliable queue overflow", now);
         }
         for id in reorder_stalled {
@@ -16588,6 +16601,69 @@ impl Server {
                 );
                 self.remove_client(client_id, "reliable queue overflow", now);
                 false
+            }
+        }
+    }
+
+    /// Sends a script message to `dest_id`, or queues it behind the client's earlier script
+    /// messages while half of its reliable window is unacknowledged. [`Self::drain_script_backlogs`]
+    /// sends the queue as acknowledgements free room, so the parts of a large value keep their
+    /// order and never overflow the window. A message over the wire limit, or one that finds the
+    /// queue full, is dropped with a warning.
+    fn queue_script_event(&mut self, dest_id: PlayerId, msg: ReliableMsg, now: Instant) {
+        if !self.clients.contains_key(&dest_id) || !self.reliable_msg_encodes(dest_id, &msg) {
+            return;
+        }
+        let Some(c) = self.clients.get_mut(&dest_id) else {
+            return;
+        };
+        if c.script_backlog.is_empty() && script_window_has_room(c) {
+            let pkt = c.reliable.queue_reliable(msg, now);
+            self.send_to_client_id(dest_id, &pkt);
+            return;
+        }
+        let bytes = script_msg_bytes(&msg);
+        if c.script_backlog_bytes.saturating_add(bytes) > MAX_SCRIPT_BACKLOG_BYTES {
+            c.script_backlog_drops += 1;
+            // The 1st, 2nd, 4th, 8th... drop: loud without one line per event.
+            if c.script_backlog_drops.is_power_of_two() {
+                let event = match &msg {
+                    ReliableMsg::NetEvent { name, .. } => name.as_str(),
+                    _ => "",
+                };
+                tracing::warn!(
+                    client_id = %dest_id,
+                    %event,
+                    dropped = c.script_backlog_drops,
+                    backlog_bytes = c.script_backlog_bytes,
+                    limit_bytes = MAX_SCRIPT_BACKLOG_BYTES,
+                    "dropped client script event: the client is not acknowledging and its queue is full"
+                );
+            }
+            return;
+        }
+        c.script_backlog_bytes += bytes;
+        c.script_backlog.push_back(msg);
+    }
+
+    /// Sends queued script messages while each client's reliable window has room.
+    fn drain_script_backlogs(&mut self, now: Instant) {
+        let waiting: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| !c.script_backlog.is_empty())
+            .map(|c| c.player_id)
+            .collect();
+        for dest_id in waiting {
+            while let Some(c) = self.clients.get_mut(&dest_id)
+                && script_window_has_room(c)
+                && let Some(msg) = c.script_backlog.pop_front()
+            {
+                c.script_backlog_bytes = c
+                    .script_backlog_bytes
+                    .saturating_sub(script_msg_bytes(&msg));
+                let pkt = c.reliable.queue_reliable(msg, now);
+                self.send_to_client_id(dest_id, &pkt);
             }
         }
     }
@@ -18624,6 +18700,20 @@ fn send_compact_vehicles_for_client(
 /// Returns `true` only when the encrypted datagram was handed to the socket, so callers commit
 /// replication bookkeeping (seen sets, priorities, budget) for packets that actually left.
 #[inline]
+/// True while a client's unacknowledged reliable traffic leaves room for another script message.
+fn script_window_has_room(c: &ClientSlot) -> bool {
+    c.reliable.in_flight_bytes() < SCRIPT_EVENT_WINDOW_BYTES
+        && c.reliable.in_flight_count_lane(ReliableLane::Events) < SCRIPT_EVENT_WINDOW_MSGS
+}
+
+/// Estimated bytes a queued script message holds.
+fn script_msg_bytes(msg: &ReliableMsg) -> usize {
+    match msg {
+        ReliableMsg::NetEvent { name, payload, .. } => 24 + name.len() + payload.len(),
+        _ => 64,
+    }
+}
+
 fn send_tx_buf_encrypted(
     socket: &UdpSocket,
     plain_tx_buf: &[u8],
@@ -19496,6 +19586,80 @@ mod tests {
                 assert_eq!(server.outbox_pending, waiting);
             }
         }
+    }
+
+    /// Part `i` of a large script value, 800 bytes, its index in the first two bytes.
+    fn script_part(i: u16) -> ReliableMsg {
+        let mut payload = vec![0xA5; 800];
+        payload[..2].copy_from_slice(&i.to_le_bytes());
+        ReliableMsg::NetEvent {
+            target: EventTarget::Broadcast,
+            sender_id: PlayerId::SERVER,
+            name: "big:part".to_owned(),
+            payload,
+        }
+    }
+
+    /// About 1.2 MB of script events at once: more than the whole reliable window. The tail must
+    /// wait for acknowledgements instead of overflowing it, and every part must arrive in order.
+    #[test]
+    fn script_events_wait_for_window_room_and_arrive_in_order() {
+        let mut server = review_server();
+        let (pid, mut client) = review_connect(&mut server);
+        let now = Instant::now();
+        for i in 0..1500 {
+            server.queue_script_event(pid, script_part(i), now);
+        }
+        let c = server.clients.get(&pid).unwrap();
+        assert!(!c.script_backlog.is_empty(), "the tail waits");
+        assert!(c.reliable.in_flight_bytes() < americasm_proto::MAX_IN_FLIGHT_BYTES);
+        assert!(!c.reliable.is_overflowed());
+
+        let mut got: Vec<u16> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while got.len() < 1500 && Instant::now() < deadline {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let americasm_proto::ClientEvent::NetEvent { name, payload, .. } = ev
+                    && name == "big:part"
+                {
+                    got.push(u16::from_le_bytes([payload[0], payload[1]]));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(got, (0..1500).collect::<Vec<u16>>());
+        let c = server.clients.get(&pid).unwrap();
+        assert!(c.script_backlog.is_empty());
+        assert_eq!(c.script_backlog_bytes, 0);
+    }
+
+    /// A client that never acknowledges holds at most `MAX_SCRIPT_BACKLOG_BYTES`, and leaving
+    /// mid-transfer frees what was waiting for it.
+    #[test]
+    fn script_backlog_is_bounded_and_freed_when_the_client_leaves() {
+        let mut server = review_server();
+        let (pid, _silent_client) = review_connect(&mut server);
+        let now = Instant::now();
+        let parts = MAX_SCRIPT_BACKLOG_BYTES / 800 + 1000;
+        for i in 0..parts {
+            server.queue_script_event(pid, script_part(u16::try_from(i % 60_000).unwrap()), now);
+        }
+        let c = server.clients.get(&pid).unwrap();
+        assert!(c.script_backlog_bytes <= MAX_SCRIPT_BACKLOG_BYTES);
+        assert!(c.script_backlog.len() < parts);
+        assert!(
+            c.script_backlog_drops > 0,
+            "the overflow is counted and logged"
+        );
+        assert!(!c.reliable.is_overflowed());
+
+        server.remove_client(pid, "left mid-transfer", now);
+        assert!(server.clients.get(&pid).is_none());
+        for _ in 0..5 {
+            server.step(Instant::now());
+        }
+        assert_eq!(server.client_count(), 0);
     }
 
     /// P0-1 + P2-5 regression: mass disconnect with deferred broadcasts queued must decrement
