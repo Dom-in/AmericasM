@@ -13634,6 +13634,35 @@ impl Server {
             return;
         }
 
+        // Voice targets from client scripts (radio and phone scripts): the players this
+        // player's voice reaches at any distance. One list argument of server ids.
+        if target == EventTarget::Server && name == crate::voice_router::EVENT_VOICE_TARGETS {
+            if !self.clients.contains_key(&sender_id) {
+                return;
+            }
+            let ids: Vec<PlayerId> = match decode_script_args(&payload).ok().as_deref() {
+                Some([ScriptValue::Array(items)]) => items
+                    .iter()
+                    .take(crate::voice_router::MAX_VOICE_TARGETS * 2)
+                    .filter_map(|v| match *v {
+                        ScriptValue::Int(n) => u16::try_from(n).ok().map(PlayerId),
+                        ScriptValue::Float(f)
+                            if f.fract() == 0.0 && (0.0..65_536.0).contains(&f) =>
+                        {
+                            Some(PlayerId(f as u16))
+                        }
+                        _ => None,
+                    })
+                    .filter(|id| self.clients.contains_key(id))
+                    .collect(),
+                // An empty Lua table encodes as an empty map.
+                Some([ScriptValue::Map(m)]) if m.is_empty() => Vec::new(),
+                _ => return,
+            };
+            self.voice_router.set_voice_targets(sender_id, &ids);
+            return;
+        }
+
         // Explosions one player saw, passed on to the players near them.
         if target == EventTarget::Server && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
         {
@@ -24885,6 +24914,74 @@ mod tests {
             .unwrap();
         server.flush_script_outputs(Instant::now());
         assert_eq!(server.voice_router.radio_freq(bob), 0);
+    }
+
+    #[test]
+    fn servernet_voice_targets_from_scripts_carry_voice_past_proximity() {
+        // Radio and phone scripts name the players a speaker talks to; those hear the speaker
+        // at any distance, and nobody else beyond proximity range does.
+        let mut server = review_server();
+        let (alice, mut ca) = review_connect(&mut server);
+        let (bob, mut cb) = review_connect(&mut server);
+        let (carol, mut cc) = review_connect(&mut server);
+        for (pid, pos) in [
+            (alice, [0.0, 0.0, 30.0]),
+            (bob, [900.0, 0.0, 30.0]),
+            (carol, [800.0, 0.0, 30.0]),
+        ] {
+            let c = server.clients.get_mut(&pid).unwrap();
+            c.has_state = true;
+            c.latest_state.pos = pos;
+        }
+        let frame = |seq| VoiceFrame {
+            speaker_id: alice,
+            seq,
+            codec_id: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            range: americasm_proto::VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![0x55; 60],
+        };
+        let targets = |ids: Vec<ScriptValue>| {
+            americasm_scripting::encode_script_args(&[ScriptValue::Array(ids)]).unwrap()
+        };
+        let set = |server: &mut Server, ids: Vec<ScriptValue>| {
+            server.handle_net_event(
+                alice,
+                EventTarget::Server,
+                crate::voice_router::EVENT_VOICE_TARGETS.to_owned(),
+                targets(ids),
+                Instant::now(),
+            );
+        };
+        servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
+        let _ = (cb.drain_voice_frames(), cc.drain_voice_frames());
+
+        // An unknown id and a junk value are ignored.
+        set(
+            &mut server,
+            vec![
+                ScriptValue::Int(i64::from(bob.0)),
+                ScriptValue::Int(4_000),
+                ScriptValue::Str("x".into()),
+            ],
+        );
+        assert_eq!(server.voice_router.voice_targets(alice), [bob]);
+        server.handle_voice_frame(alice, frame(1), Instant::now());
+        servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
+        assert_eq!(cb.drain_voice_frames().len(), 1, "far voice target");
+        assert!(
+            cc.drain_voice_frames().is_empty(),
+            "far player who is no target"
+        );
+
+        // An empty list ends it.
+        set(&mut server, vec![]);
+        server.handle_voice_frame(alice, frame(2), Instant::now());
+        servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
+        assert!(cb.drain_voice_frames().is_empty());
+        let _ = carol;
     }
 
     #[test]

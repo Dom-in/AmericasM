@@ -2169,6 +2169,8 @@ pub struct AsiRuntime {
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
     scratch_speaker_cabins: HashMap<PlayerId, CabinAcousticState>,
     active_speakers: HashMap<PlayerId, SpeakerActivity>,
+    /// Players last reported to scripts as talking (`__americasm:voice:talking`), sorted.
+    last_talking: Vec<PlayerId>,
     script_to_native_blips: HashMap<u32, u32>,
     /// Native blips of an ended session, removed by the next script tick.
     native_blips_to_release: Vec<u32>,
@@ -2873,6 +2875,8 @@ impl AsiRuntime {
         self.nui_cache_dir = None;
         release_native_blips_on_game_thread(self);
         self.active_speakers.clear();
+        self.last_talking.clear();
+        crate::voice_listen::clear();
         self.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
         self.lmp3_negotiated = false;
         crate::diag_log::set_active_protocol_version(americasm_proto::PROTOCOL_VERSION);
@@ -3129,6 +3133,7 @@ impl AsiRuntime {
             scratch_speaker_positions: HashMap::new(),
             scratch_speaker_cabins: HashMap::new(),
             active_speakers: HashMap::new(),
+            last_talking: Vec::new(),
             script_to_native_blips: HashMap::new(),
             native_blips_to_release: Vec::new(),
             script_blip_sync: crate::script_blips::ScriptBlipSync::default(),
@@ -3196,6 +3201,7 @@ impl AsiRuntime {
             eng.set_radio_freq(self.voice_radio_freq);
             eng.set_vad_enabled(self.voice_open_mic);
             self.player_blocks.sync_voice_engine_all(&mut eng);
+            crate::voice_listen::apply_all(&mut eng);
             self.voice = Some(eng);
         }
     }
@@ -5848,6 +5854,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
             ClientEvent::PlayerLeft { player_id, reason } => {
                 rt.world_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
+                crate::voice_listen::forget(player_id);
                 if let Some(voice) = &mut rt.voice {
                     rt.player_blocks.on_peer_left_with_voice(
                         player_id,
@@ -9969,7 +9976,19 @@ fn run_script_tick_inner(paused: bool) {
                     rt_ref.voice_radio_freq,
                     now,
                 );
+                // Scripts (radio, phone, HUDs) read who is talking from this list.
+                let mut talking: Vec<PlayerId> = rt_ref.active_speakers.keys().copied().collect();
+                talking.sort_unstable_by_key(|p| p.0);
+                if talking != rt_ref.last_talking {
+                    let args = crate::voice_listen::talking_args(&talking);
+                    rt_ref.last_talking = talking;
+                    let talk_flush = rt_ref
+                        .resources
+                        .dispatch_local_event(crate::voice_listen::EVENT_VOICE_TALKING, args);
+                    apply_client_script_flush(rt_ref, talk_flush);
+                }
                 if let Some(ref mut voice) = rt_ref.voice {
+                    crate::voice_listen::apply_changes(voice);
                     if let Some(lid) = local_id {
                         for _ in 0..4 {
                             let Some(frame) = voice.poll_tx_frame(lid) else {

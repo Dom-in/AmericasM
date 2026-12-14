@@ -2434,6 +2434,10 @@ fn parse_hud_widget_spec_from_lua(
 fn handle_core_ui_local_bridge_event(resource: &str, name: &str, args: &[ScriptValue]) -> bool {
     let is_core_ui = resource == "americasm-core-ui";
     match name {
+        crate::voice_listen::EVENT_VOICE_LISTEN => {
+            crate::voice_listen::note_request(args);
+            true
+        }
         "am:palette:toggle" => {
             if is_core_ui {
                 crate::overlay_d3d12::toggle_command_palette();
