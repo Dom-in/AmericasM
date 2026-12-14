@@ -12623,6 +12623,30 @@ mod tests {
     }
 
     #[test]
+    fn script_events_polled_off_the_script_tick_wait_for_it_in_order() {
+        let mut rt = AsiRuntime::new();
+        let event = |name: &str| ClientEvent::NetEvent {
+            sender_id: PlayerId::SERVER,
+            name: name.to_owned(),
+            payload: americasm_scripting::encode_script_args(&[]).unwrap(),
+        };
+        // Background poll: handlers could not call natives, so the events wait.
+        handle_client_events(&mut rt, vec![event("test:a"), event("test:b")]);
+        let waiting: Vec<_> = rt
+            .deferred_script_net_events
+            .iter()
+            .map(|(_, n, _)| n.as_str())
+            .collect();
+        assert_eq!(waiting, ["test:a", "test:b"]);
+        // On the tick, later events queue behind the waiting ones, and the drain runs them all.
+        let _tick = crate::native_table::ScriptTickScope::enter(true);
+        handle_client_events(&mut rt, vec![event("test:c")]);
+        assert_eq!(rt.deferred_script_net_events.len(), 3);
+        drain_deferred_script_net_events(&mut rt);
+        assert!(rt.deferred_script_net_events.is_empty());
+    }
+
+    #[test]
     fn inventory_removal_ignores_invalid_item_ids() {
         let mut rt = runtime_with_cached_inventory();
         for payload in [
