@@ -105,7 +105,7 @@ enum Commands {
         #[arg(long)]
         resources_dir: Option<PathBuf>,
         /// After the tests, run this many idle ticks and print each loaded resource's Lua tick
-        /// cost per side (average, p99, warnings, memory).
+        /// cost per side over those ticks (mean, max), with warnings and memory.
         #[arg(long)]
         profile: Option<u32>,
     },
@@ -437,11 +437,11 @@ fn main() -> ExitCode {
             Ok(report) => {
                 for p in &report.profile {
                     println!(
-                        "PROFILE {:<6} {:<34} avg={:>8.1}us p99={:>6}us warnings={} mem={}KiB",
+                        "PROFILE {:<6} {:<34} idle avg={:>8.1}us max={:>6}us warnings={} mem={}KiB",
                         p.side,
                         p.resource,
-                        p.ema_us,
-                        p.p99_us,
+                        p.idle_avg_us,
+                        p.idle_max_us,
                         p.warnings,
                         p.memory_bytes / 1024
                     );
