@@ -6,8 +6,8 @@
 //! ours is not), the player's pad from [`crate::pad_input`]'s reading hook and the wheel from the
 //! window procedure. After the script tick [`publish_blocks`] hands the keys and pad buttons of
 //! the controls scripts disabled to the game-side filters: the `GetAsyncKeyState` filter for keys
-//! and mouse buttons, the pad hook for pad buttons and triggers. Mouse movement (look axes) is
-//! not filtered.
+//! and mouse buttons, the pad hook for pad buttons and triggers. The look axes read the mouse
+//! movement [`crate::mouse_sens`] counts and the pad sticks; mouse movement is not filtered.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -24,6 +24,8 @@ pub fn on_wheel(delta: i32) {
 /// One frame of input for the scripts. Nothing is read while another app has the focus.
 pub fn poll_frame(suppressed: bool) -> ControlFrame {
     let wheel = WHEEL.swap(0, Ordering::Relaxed);
+    // Taken every frame, so movement while another app had the focus is not saved up.
+    let mouse = crate::mouse_sens::take_script_mouse();
     let mut frame = ControlFrame {
         suppressed,
         ..ControlFrame::default()
@@ -32,6 +34,8 @@ pub fn poll_frame(suppressed: bool) -> ControlFrame {
         return frame;
     }
     frame.wheel = wheel;
+    frame.mouse = mouse;
+    frame.sticks = crate::pad_input::script_sticks();
     read_keys(&mut frame);
     let (buttons, triggers) = crate::pad_input::script_pad();
     frame.pad_buttons = buttons;

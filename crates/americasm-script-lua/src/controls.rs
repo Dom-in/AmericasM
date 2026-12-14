@@ -119,6 +119,50 @@ const KEY_AXES: &[(u16, usize, usize)] = &[
     (219, 0x57, 0x53), // SCRIPT_LEFT_AXIS_Y
 ];
 
+/// Raw mouse counts in one frame that read as 1.0 on a look axis. Faster movement reads more,
+/// as the mouse does in the game.
+pub const MOUSE_COUNTS_PER_UNIT: f32 = 40.0;
+/// Stick positions below this read 0.
+pub const STICK_DEAD_ZONE: f32 = 0.15;
+
+/// Which side of an axis a control reads.
+#[derive(Clone, Copy)]
+enum Part {
+    Both,
+    Positive,
+    Negative,
+}
+
+impl Part {
+    fn of(self, v: f32) -> f32 {
+        match self {
+            Part::Both => v,
+            Part::Positive => v.max(0.0),
+            Part::Negative => (-v).max(0.0),
+        }
+    }
+}
+
+/// Look axes: the mouse, or the right stick. Axis 0 is right positive, 1 is down positive.
+const LOOK_AXES: &[(u16, usize, Part)] = &[
+    (1, 0, Part::Both),     // LOOK_LR
+    (2, 1, Part::Both),     // LOOK_UD
+    (3, 1, Part::Negative), // LOOK_UP_ONLY
+    (4, 1, Part::Positive), // LOOK_DOWN_ONLY
+    (5, 0, Part::Negative), // LOOK_LEFT_ONLY
+    (6, 0, Part::Positive), // LOOK_RIGHT_ONLY
+    (12, 1, Part::Both),    // WEAPON_WHEEL_UD
+    (13, 0, Part::Both),    // WEAPON_WHEEL_LR
+    (66, 0, Part::Both),    // VEH_GUN_LR
+    (67, 1, Part::Both),    // VEH_GUN_UD
+    (95, 1, Part::Both),    // VEH_CINEMATIC_UD
+    (98, 0, Part::Both),    // VEH_CINEMATIC_LR
+    (220, 0, Part::Both),   // SCRIPT_RIGHT_AXIS_X
+    (221, 1, Part::Both),   // SCRIPT_RIGHT_AXIS_Y
+    (290, 0, Part::Both),   // SCALED_LOOK_LR
+    (291, 1, Part::Both),   // SCALED_LOOK_UD
+];
+
 /// The input a keyboard/mouse name of the reference stands for: `Some(None)` for names with no
 /// button (mouse movement, `(NONE)`), `None` for names this table does not know.
 fn keyboard_input(name: &str) -> Option<Option<usize>> {
@@ -330,6 +374,10 @@ pub struct ControlFrame {
     pub pad_triggers: [f32; 2],
     /// Wheel movement since the last frame (`WHEEL_DELTA` units, up positive).
     pub wheel: i32,
+    /// Mouse movement since the last frame, in raw counts (right and down positive).
+    pub mouse: [i32; 2],
+    /// Pad sticks: left X, left Y, right X, right Y, -1..1, up positive.
+    pub sticks: [f32; 4],
     /// Chat, the console, a focused NUI or another overlay owns the input.
     pub suppressed: bool,
 }
@@ -419,6 +467,12 @@ pub struct ControlState {
     all_disabled: bool,
     keyboard_last: bool,
     frames: u64,
+    /// Mouse counts and frames since the tick began, and what the current tick sees.
+    mouse_sum: [i64; 2],
+    mouse_frames: u32,
+    view_mouse: [f32; 2],
+    sticks: [f32; 4],
+    view_sticks: [f32; 4],
     tick_secs: f32,
     last_tick: Option<Instant>,
     logged: IdSet,
@@ -440,6 +494,11 @@ impl Default for ControlState {
             all_disabled: false,
             keyboard_last: true,
             frames: 0,
+            mouse_sum: [0; 2],
+            mouse_frames: 0,
+            view_mouse: [0.0; 2],
+            sticks: [0.0; 4],
+            view_sticks: [0.0; 4],
             tick_secs: 1.0 / 60.0,
             last_tick: None,
             logged: IdSet::default(),
@@ -484,6 +543,25 @@ impl ControlState {
         }
         self.rose = self.rose.or(&new);
         self.fell = self.fell.or(&self.down.and_not(&eff));
+        self.mouse_frames = self.mouse_frames.saturating_add(1);
+        if frame.suppressed {
+            self.sticks = [0.0; 4];
+        } else {
+            self.mouse_sum[0] += i64::from(frame.mouse[0]);
+            self.mouse_sum[1] += i64::from(frame.mouse[1]);
+            self.sticks = frame.sticks.map(|v| {
+                if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            });
+            if frame.mouse != [0, 0] {
+                self.keyboard_last = true;
+            } else if self.sticks.iter().any(|v| v.abs() > STICK_DEAD_ZONE) {
+                self.keyboard_last = false;
+            }
+        }
         self.down = eff;
         if !frame.suppressed {
             // A wheel step is a press and a release within the frame.
@@ -502,6 +580,13 @@ impl ControlState {
         self.view_down = self.down;
         self.view_rose = self.rose;
         self.view_fell = self.fell;
+        let frames = self.mouse_frames.max(1) as f32;
+        self.view_mouse = self
+            .mouse_sum
+            .map(|c| c as f32 / frames / MOUSE_COUNTS_PER_UNIT);
+        self.mouse_sum = [0; 2];
+        self.mouse_frames = 0;
+        self.view_sticks = self.sticks;
         self.rose = InputSet::default();
         self.fell = InputSet::default();
         self.disabled = IdSet::default();
@@ -556,6 +641,32 @@ impl ControlState {
             .is_some_and(|m| self.view_down.intersects(&m) || self.view_rose.intersects(&m))
     }
 
+    /// Look axis `axis` (0 = right, 1 = down): the mouse, or the right stick when it is out of
+    /// its dead zone.
+    fn look(&self, axis: usize) -> f32 {
+        let stick = if axis == 0 {
+            self.view_sticks[2]
+        } else {
+            -self.view_sticks[3]
+        };
+        if stick.abs() > STICK_DEAD_ZONE {
+            stick
+        } else {
+            self.view_mouse[axis]
+        }
+    }
+
+    /// The left stick for a movement axis of [`KEY_AXES`] (right and down positive).
+    fn left_stick(&self, id: i64) -> f32 {
+        let x_axis = KEY_AXES.iter().any(|a| i64::from(a.0) == id && a.1 == 0x41);
+        let v = if x_axis {
+            self.view_sticks[0]
+        } else {
+            -self.view_sticks[1]
+        };
+        if v.abs() > STICK_DEAD_ZONE { v } else { 0.0 }
+    }
+
     /// `IsDisabledControlJustPressed`: pressed since the last tick.
     pub fn raw_just_pressed(&mut self, id: i64) -> bool {
         self.inputs_of(id)
@@ -568,11 +679,21 @@ impl ControlState {
             .is_some_and(|m| self.view_fell.intersects(&m))
     }
 
-    /// `GetDisabledControlNormal`: -1..1 for the movement axes on keys, 0/1 for buttons.
+    /// `GetDisabledControlNormal`: the look axes from the mouse or right stick, -1..1 for the movement
+    /// axes on keys or the left stick, 0/1 for buttons.
     pub fn raw_normal(&mut self, id: i64) -> f32 {
+        if let Some(&(_, axis, part)) = LOOK_AXES.iter().find(|a| i64::from(a.0) == id) {
+            return part.of(self.look(axis));
+        }
         if let Some(&(_, neg, pos)) = KEY_AXES.iter().find(|a| i64::from(a.0) == id) {
             let on = |vk: usize| self.view_down.contains(vk) || self.view_rose.contains(vk);
-            return f32::from(u8::from(on(pos))) - f32::from(u8::from(on(neg)));
+            let keys = f32::from(u8::from(on(pos))) - f32::from(u8::from(on(neg)));
+            let stick = self.left_stick(id);
+            return if stick.abs() > keys.abs() {
+                stick
+            } else {
+                keys
+            };
         }
         if self.raw_pressed(id) { 1.0 } else { 0.0 }
     }
@@ -882,6 +1003,56 @@ mod tests {
         s.disable(21);
         let m = s.block_masks(t0);
         assert!(m.blocks_vk(0xA0) && m.blocks_vk(0x10));
+    }
+
+    #[test]
+    fn look_axes_read_the_mouse_per_frame_and_the_sticks() {
+        let mut s = ControlState::default();
+        let t0 = Instant::now();
+        s.begin_tick(t0);
+        // Three frames, 120 counts right and 60 up in all: 40 and -20 per frame.
+        for _ in 0..3 {
+            s.feed(&ControlFrame {
+                mouse: [40, -20],
+                ..ControlFrame::default()
+            });
+        }
+        s.begin_tick(t0 + Duration::from_millis(50));
+        assert_eq!(s.normal(1), 1.0);
+        assert_eq!(s.normal(2), -0.5);
+        assert_eq!((s.normal(6), s.normal(5)), (1.0, 0.0));
+        assert_eq!((s.normal(3), s.normal(4)), (0.5, 0.0));
+        assert!(s.using_keyboard());
+        // The tick after a still mouse reads 0; a disabled axis reads 0.
+        s.feed(&ControlFrame::default());
+        s.begin_tick(t0 + Duration::from_millis(100));
+        assert_eq!(s.normal(1), 0.0);
+        // Sticks: right stick for look (down positive), left stick for moving.
+        s.feed(&ControlFrame {
+            sticks: [0.5, 0.8, -0.6, 0.4],
+            ..ControlFrame::default()
+        });
+        s.begin_tick(t0 + Duration::from_millis(150));
+        assert_eq!((s.normal(1), s.normal(2)), (-0.6, -0.4));
+        assert_eq!((s.normal(30), s.normal(31)), (0.5, -0.8));
+        assert!(!s.using_keyboard());
+        s.disable(1);
+        assert_eq!((s.normal(1), s.raw_normal(1)), (0.0, -0.6));
+        // A key beats a stick in its dead zone; input owned by the chat reads nothing.
+        s.feed(&ControlFrame {
+            sticks: [0.1, 0.0, 0.0, 0.0],
+            ..frame(&[0x41])
+        });
+        s.begin_tick(t0 + Duration::from_millis(200));
+        assert_eq!(s.normal(30), -1.0);
+        s.feed(&ControlFrame {
+            mouse: [400, 0],
+            sticks: [1.0; 4],
+            suppressed: true,
+            ..ControlFrame::default()
+        });
+        s.begin_tick(t0 + Duration::from_millis(250));
+        assert_eq!((s.normal(1), s.normal(30)), (0.0, 0.0));
     }
 
     #[test]
