@@ -2584,6 +2584,8 @@ pub struct Server {
     allowed_build_hashes: Vec<[u8; 32]>,
     db: Option<ServerDb>,
     bans: BanList,
+    /// Bounds how often `OnSuspiciousAction` fires per player and category.
+    suspicious_hook_gate: crate::security::SuspiciousHookGate,
     whitelist: BTreeSet<String>,
     ip_guard: IpGuard,
     discover_global_bucket: TokenBucket,
@@ -3527,6 +3529,7 @@ impl Server {
             allowed_build_hashes,
             db,
             bans,
+            suspicious_hook_gate: crate::security::SuspiciousHookGate::default(),
             whitelist,
             ip_guard,
             discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
@@ -9292,6 +9295,13 @@ impl Server {
         now: Instant,
     ) {
         if self.resource_mgr.catalog().running().is_empty() {
+            return;
+        }
+        // Nobody listens: skip the dispatch and the script flush it would cost (a chat flood
+        // reports every message it sends).
+        if !self.resource_mgr.has_server_hook_handler("OnSuspiciousAction")
+            || !self.suspicious_hook_gate.admit(client_id, category, now)
+        {
             return;
         }
         let strikes = self
