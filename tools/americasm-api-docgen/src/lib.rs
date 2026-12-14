@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use americasm_resources::{ExportSignatureDoc, ResourceManifest};
 use americasm_scripting::{ApiDocEntry, BUILTIN_API_DOCS};
 
+mod csharp;
+pub use csharp::render_csharp;
+
 /// Typed `[exports]` metadata extracted from a single `resource.toml` manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceExportsEntry {
@@ -76,7 +79,7 @@ pub fn scan_resource_exports(resources_dir: &Path) -> io::Result<Vec<ResourceExp
     Ok(results)
 }
 
-/// Generates and writes `AMERICASM_LUA_API.md`, `americasm_natives.lua`, `americasm.d.ts`,
+/// Generates and writes `AMERICASM_LUA_API.md`, `americasm_natives.lua`, `americasm.d.ts`, `API.g.cs`,
 /// and legacy `CTA_LUA_API.md` / `cta_natives.lua` compatibility files into `out_dir`.
 pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result<DocgenReport> {
     fs::create_dir_all(out_dir)?;
@@ -87,11 +90,13 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
     let md = render_markdown_with_exports(BUILTIN_API_DOCS, &resource_exports);
     let lua_meta = render_luals_meta_with_exports(BUILTIN_API_DOCS, &resource_exports);
     let ts_dts = render_typescript_dts_with_exports(BUILTIN_API_DOCS, &resource_exports);
+    let cs = render_csharp(BUILTIN_API_DOCS);
 
     let files = [
         ("AMERICASM_LUA_API.md", md.as_str()),
         ("americasm_natives.lua", lua_meta.as_str()),
         ("americasm.d.ts", ts_dts.as_str()),
+        ("API.g.cs", cs.as_str()),
         ("CTA_LUA_API.md", md.as_str()),
         ("cta_natives.lua", lua_meta.as_str()),
     ];
@@ -874,7 +879,7 @@ server = [
         let report = generate_docs(&out_dir, Some(&res_dir)).expect("generate docs");
         assert_eq!(report.resource_count, 1);
         assert_eq!(report.export_count, 2);
-        assert_eq!(report.written_files.len(), 5);
+        assert_eq!(report.written_files.len(), 6);
 
         let lua_meta = fs::read_to_string(out_dir.join("americasm_natives.lua")).expect("read lua");
         assert!(lua_meta.contains("---@class AmericasmExports_sample_bank"));
