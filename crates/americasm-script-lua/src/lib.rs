@@ -7473,6 +7473,8 @@ const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
 /// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
 /// more than one tick in `WATCHDOG_STRIKE_WEIGHT + 1` keeps climbing until it is quarantined.
 const WATCHDOG_STRIKE_WEIGHT: u32 = 4;
+/// A coroutine resume this long is a runaway: quarantined at once, without strikes.
+const COROUTINE_HARD_RUNAWAY_US: u64 = 15_000;
 
 fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
     if overran {
@@ -8055,8 +8057,32 @@ impl ScriptRuntime for LuaScriptRuntime {
 
                 if !vm_quarantined && !due.is_empty() {
                     due.sort_by_key(|t| (t.wake_at_ms, t.seq));
+                    // A resume that overruns the tick's budget without the hook stopping it
+                    // (a short loop body caught by an OS preemption or a slow host call) counts
+                    // as one strike per tick, like an `OnTick` overrun: a `Wait(0)` drawing loop
+                    // survives a one-off spike, and keeps overrunning resources still quarantined.
+                    let mut struck = false;
+                    let mut strike = |vm: &mut ResourceVm| -> bool {
+                        if !struck {
+                            struck = true;
+                            vm.consecutive_watchdog_strikes =
+                                next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
+                        }
+                        watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes)
+                    };
                     for st in due {
+                        if vm_quarantined {
+                            let _ = vm.lua.remove_registry_value(st.key);
+                            continue;
+                        }
                         if spent_us >= hard_budget_us {
+                            if !strike(&mut vm) {
+                                // Out of budget for this tick: the thread runs next tick.
+                                let mut reg = vm.regs.lock_recover();
+                                reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
+                                reg.threads.push(st);
+                                continue;
+                            }
                             let _ = vm.lua.remove_registry_value(st.key);
                             vm.regs.lock_recover().in_flight_threads = 0;
                             let err = ScriptError::WatchdogTimeout {
@@ -8070,7 +8096,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }
-                            break;
+                            continue;
                         }
 
                         let thread_res = vm.lua.registry_value::<Thread>(&st.key);
@@ -8089,8 +8115,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let elapsed = vm.watchdog.last_elapsed_us();
                         spent_us = spent_us.saturating_add(elapsed);
                         let warned = vm.watchdog.warned();
-                        let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
-                        vm.record_sample(elapsed, warned, tripped);
+                        let hook_tripped = vm.watchdog.tripped();
+                        let over = spent_us >= hard_budget_us;
+                        vm.record_sample(elapsed, warned, hook_tripped || over);
                         if warned {
                             tracing::warn!(
                                 resource = %vm.name,
@@ -8100,7 +8127,10 @@ impl ScriptRuntime for LuaScriptRuntime {
                             );
                         }
 
-                        if tripped {
+                        let quarantine = hook_tripped
+                            || spent_us >= COROUTINE_HARD_RUNAWAY_US
+                            || (over && strike(&mut vm));
+                        if quarantine {
                             let _ = vm.lua.remove_registry_value(st.key);
                             vm.regs.lock_recover().in_flight_threads = 0;
                             let err = ScriptError::WatchdogTimeout {
@@ -8114,7 +8144,16 @@ impl ScriptRuntime for LuaScriptRuntime {
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }
-                            break;
+                            continue;
+                        }
+                        if over {
+                            tracing::warn!(
+                                resource = %vm.name,
+                                elapsed_us = spent_us,
+                                budget_us = hard_budget_us,
+                                strike_score = vm.consecutive_watchdog_strikes,
+                                "Lua coroutine exceeded the tick budget (transient spike; not quarantining yet)"
+                            );
                         }
 
                         match resume_res {
