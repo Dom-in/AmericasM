@@ -1668,4 +1668,300 @@ if type(Entity) ~= "function" then
     end
 end
 
+-- ============================================================================
+-- lib.points: proximity points (`onEnter`, `onExit`, `nearby` while inside)
+-- ============================================================================
+lib.points = {}
+
+local MAX_POINTS = 4096
+local POINT_IDLE_POLL_MS = 100
+local points = {}
+local pointCount = 0
+local nextPointId = 1
+local pointsInside = {}
+local closestPoint = nil
+local pointTickInstalled = false
+local pointPollAccumMs = POINT_IDLE_POLL_MS
+
+local function pointCall(fn, p)
+    if type(fn) == "function" then
+        local ok, err = pcall(fn, p)
+        if not ok and type(print) == "function" then
+            print(("[lib.points] callback error on point %s: %s"):format(tostring(p.id), tostring(err)))
+        end
+    end
+end
+
+-- Updates every point for the player at `px, py, pz`: `currentDistance`, `isClosest`,
+-- `onEnter`/`onExit` when crossing `distance`, `nearby` each step while inside.
+function lib.points.step(px, py, pz)
+    if type(px) == "table" then
+        px, py, pz = extractXYZ(px)
+    elseif px == nil and type(GetPlayerCoords) == "function" then
+        px, py, pz = GetPlayerCoords()
+    end
+    if type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
+        return nil
+    end
+    local best, bestDist = nil, math.huge
+    for id, p in pairs(points) do
+        local dx, dy, dz = p.coords.x - px, p.coords.y - py, p.coords.z - pz
+        local d = sqrt(dx * dx + dy * dy + dz * dz)
+        p.currentDistance = d
+        p.isClosest = false
+        if d <= p.distance then
+            if d < bestDist then
+                best, bestDist = p, d
+            end
+            if not pointsInside[id] then
+                pointsInside[id] = p
+                pointCall(p.onEnter, p)
+            end
+        elseif pointsInside[id] then
+            pointsInside[id] = nil
+            pointCall(p.onExit, p)
+        end
+    end
+    closestPoint = best
+    if best then
+        best.isClosest = true
+    end
+    for id, p in pairs(pointsInside) do
+        if points[id] then
+            pointCall(p.nearby, p)
+        end
+    end
+    return best
+end
+
+local function ensurePointTick()
+    if pointTickInstalled or type(OnTick) ~= "function" or type(GetPlayerCoords) ~= "function" then
+        return
+    end
+    pointTickInstalled = true
+    OnTick(function(dtMs)
+        if pointCount == 0 then
+            return
+        end
+        -- Every tick while inside a point (for `nearby`), else every 100 ms.
+        if next(pointsInside) == nil then
+            local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or POINT_IDLE_POLL_MS
+            pointPollAccumMs = pointPollAccumMs + stepMs
+            if pointPollAccumMs < POINT_IDLE_POLL_MS then
+                return
+            end
+            pointPollAccumMs = 0
+        end
+        lib.points.step()
+    end)
+end
+
+-- `lib.points.new({ coords = vec3, distance = number, onEnter?, onExit?, nearby?, ... })`:
+-- the other fields stay on the point. Returns the point (`point:remove()`), or nil.
+function lib.points.new(data)
+    if type(data) ~= "table" or pointCount >= MAX_POINTS then
+        return nil
+    end
+    local x, y, z = extractXYZ(data.coords)
+    local distance = tonumber(data.distance)
+    if not distance or distance ~= distance or distance <= 0 or distance > 5000 then
+        return nil
+    end
+    local p = {}
+    for k, v in pairs(data) do
+        p[k] = v
+    end
+    p.id = nextPointId
+    p.coords = { x = x, y = y, z = z }
+    p.distance = distance
+    p.currentDistance = nil
+    p.isClosest = false
+    p.remove = function(self)
+        return lib.points.remove(self)
+    end
+    nextPointId = nextPointId + 1
+    points[p.id] = p
+    pointCount = pointCount + 1
+    ensurePointTick()
+    return p
+end
+
+-- Removes a point (or point id); calls its `onExit` when the player was inside.
+function lib.points.remove(point)
+    local id = type(point) == "table" and point.id or point
+    local p = points[id]
+    if not p then
+        return false
+    end
+    points[id] = nil
+    pointCount = pointCount - 1
+    if pointsInside[id] then
+        pointsInside[id] = nil
+        pointCall(p.onExit, p)
+    end
+    if closestPoint == p then
+        closestPoint = nil
+    end
+    return true
+end
+
+function lib.points.getAllPoints()
+    return points
+end
+
+-- The points the player is inside, as a list.
+function lib.points.getNearbyPoints()
+    local out = {}
+    for _, p in pairs(pointsInside) do
+        out[#out + 1] = p
+    end
+    return out
+end
+
+function lib.points.getClosestPoint()
+    return closestPoint
+end
+
+function lib.points.count()
+    return pointCount
+end
+
+function lib.points.clear()
+    for id in pairs(points) do
+        lib.points.remove(id)
+    end
+    nextPointId = 1
+end
+
+-- ============================================================================
+-- lib.timer: a countdown with pause, play, restart and an end callback
+-- ============================================================================
+local timers = {}
+local timerTickInstalled = false
+
+local function nowMs()
+    return (type(GetGameTimer) == "function" and GetGameTimer()) or floor(os.clock() * 1000)
+end
+
+-- Ends due timers at `now` (ms, default GetGameTimer()); returns how many ended.
+local function stepTimers(now)
+    now = tonumber(now) or nowMs()
+    local ended = 0
+    for t in pairs(timers) do
+        if not t.paused and now >= t.endsAt then
+            timers[t] = nil
+            t.ended = true
+            ended = ended + 1
+            if type(t.onEnd) == "function" then
+                local ok, err = pcall(t.onEnd)
+                if not ok and type(print) == "function" then
+                    print("[lib.timer] onEnd error: " .. tostring(err))
+                end
+            end
+        end
+    end
+    return ended
+end
+
+local function ensureTimerTick()
+    if timerTickInstalled or type(OnTick) ~= "function" then
+        return
+    end
+    timerTickInstalled = true
+    OnTick(function()
+        if next(timers) ~= nil then
+            stepTimers()
+        end
+    end)
+end
+
+local Timer = {}
+Timer.__index = Timer
+
+-- `lib.timer(ms, onEnd?, autoStart?)`: starts at once unless `autoStart` is false.
+function lib.timer(ms, onEnd, autoStart)
+    local length = tonumber(ms)
+    if not length or length ~= length or length < 0 then
+        return nil
+    end
+    local t = setmetatable({
+        length = length,
+        onEnd = onEnd,
+        paused = true,
+        left = length,
+        endsAt = 0,
+        ended = false,
+    }, Timer)
+    if autoStart ~= false then
+        t:play()
+    end
+    return t
+end
+
+function Timer:play(now)
+    if self.ended or not self.paused then
+        return self
+    end
+    self.paused = false
+    self.endsAt = (tonumber(now) or nowMs()) + self.left
+    timers[self] = true
+    ensureTimerTick()
+    return self
+end
+
+function Timer:pause(now)
+    if self.ended or self.paused then
+        return self
+    end
+    self.left = max(0, self.endsAt - (tonumber(now) or nowMs()))
+    self.paused = true
+    return self
+end
+
+function Timer:restart(now)
+    self.ended = false
+    self.paused = true
+    self.left = self.length
+    return self:play(now)
+end
+
+-- Ends it now; `triggerOnEnd` (default true) runs `onEnd`.
+function Timer:forceEnd(triggerOnEnd)
+    if self.ended then
+        return self
+    end
+    timers[self] = nil
+    self.ended = true
+    self.paused = true
+    self.left = 0
+    if triggerOnEnd ~= false and type(self.onEnd) == "function" then
+        pcall(self.onEnd)
+    end
+    return self
+end
+
+function Timer:isPaused()
+    return self.paused
+end
+
+function Timer:hasEnded()
+    return self.ended
+end
+
+-- Time left in ms, or with `format`: "s" seconds, "m" minutes, "h" hours (2 decimals).
+function Timer:getTimeLeft(format, now)
+    local left = self.ended and 0 or (self.paused and self.left or max(0, self.endsAt - (tonumber(now) or nowMs())))
+    if format == "s" then
+        return lib.math.round(left / 1000, 2)
+    elseif format == "m" then
+        return lib.math.round(left / 60000, 2)
+    elseif format == "h" then
+        return lib.math.round(left / 3600000, 2)
+    end
+    return left
+end
+
+lib.timers = { step = stepTimers }
+
+
 return lib

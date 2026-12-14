@@ -42,4 +42,5 @@ client = [
     { name = "FindNearestZone", params = ["px: number", "py: number", "pz: number"], returns = "table?", description = "Finds the nearest legacy V1 interact zone." },
     { name = "Notify", params = ["text: string"], returns = "boolean", description = "Shows a client toast notification." },
     { name = "HelpText", params = ["text: string"], returns = "boolean", description = "Shows a client contextual help prompt." },
+    { name = "SelfTest", params = [], returns = "table", description = "Runs the lib.points and lib.timer checks and returns { ok, checks, failures }." },
 ]
