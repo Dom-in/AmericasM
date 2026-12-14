@@ -91,7 +91,7 @@ use crate::entity_authority::{
 use crate::interest::{
     CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
     EVENT_ENTITY_LEFT_SCOPE, LodTier, ScopeCaps, ScopeEntry, ScopedEntity, ScopedEntityKind,
-    SpatialHashGrid, ZonePopulationOwner,
+    SpatialHashGrid, ZonePopulationOwner, scope_refresh_ticks,
 };
 use crate::lag_comp::{FireRateVerdict, LagCompensator, weapon_profile};
 use crate::log_buffer::LogRingBuffer;
@@ -2717,6 +2717,8 @@ pub struct Server {
     onesync_scope_leaves_total: u64,
     onesync_epoch_migrations_total: u64,
     onesync_stale_epoch_rejects_total: u64,
+    /// Near, mid and far scope entries counted so far in the current refresh cycle.
+    onesync_scope_counts: [usize; 3],
     onesync_last_near_count: usize,
     onesync_last_mid_count: usize,
     onesync_last_far_count: usize,
@@ -3635,6 +3637,7 @@ impl Server {
             onesync_scope_leaves_total: 0,
             onesync_epoch_migrations_total: 0,
             onesync_stale_epoch_rejects_total: 0,
+            onesync_scope_counts: [0; 3],
             onesync_last_near_count: 0,
             onesync_last_mid_count: 0,
             onesync_last_far_count: 0,
@@ -13927,10 +13930,18 @@ impl Server {
         self.spatial_grid.rebuild(&self.scratch_scoped_entities);
 
         let caps = ScopeCaps::default();
+        // With many players each tick updates the scope of only a share of them.
+        let refresh_ticks = scope_refresh_ticks(self.clients.len());
+        let tick = self.server_tick;
         let observers: Vec<(PlayerId, [f32; 3], [f32; 3], u32, Lmp3Capabilities)> = self
             .clients
             .values()
-            .filter(|c| c.has_state)
+            .filter(|c| {
+                c.has_state
+                    && tick
+                        .wrapping_add(u32::from(c.player_id.raw()))
+                        .is_multiple_of(refresh_ticks)
+            })
             .map(|c| {
                 (
                     c.player_id,
@@ -13942,9 +13953,7 @@ impl Server {
             })
             .collect();
 
-        let mut near_total = 0usize;
-        let mut mid_total = 0usize;
-        let mut far_total = 0usize;
+        let [mut near_total, mut mid_total, mut far_total] = self.onesync_scope_counts;
         // Each hook dispatch locks the bridge and every VM; only dispatch scope hooks a resource
         // actually handles (scope-01).
         let has_enter_hook = self
@@ -14030,8 +14039,9 @@ impl Server {
             }
 
             // V3 peers advertising `DELTA_BITPACK` additionally receive compact quantized LMP3 telemetry.
+            // The first `refresh_ticks` (at most 8) ticks of every 10 hold one turn of each observer.
             if lmp3_caps.contains(Lmp3Capabilities::DELTA_BITPACK)
-                && self.server_tick.is_multiple_of(10)
+                && self.server_tick % 10 < refresh_ticks
             {
                 let [qvx, qvy, qvz] = pack_vel_16(obs_vel).unwrap_or([0, 0, 0]);
                 let payload = format!(
@@ -14058,9 +14068,15 @@ impl Server {
             }
         }
 
-        self.onesync_last_near_count = near_total;
-        self.onesync_last_mid_count = mid_total;
-        self.onesync_last_far_count = far_total;
+        // The published totals cover one whole cycle, so every observer counts once.
+        if tick.wrapping_add(1).is_multiple_of(refresh_ticks) {
+            self.onesync_last_near_count = near_total;
+            self.onesync_last_mid_count = mid_total;
+            self.onesync_last_far_count = far_total;
+            self.onesync_scope_counts = [0; 3];
+        } else {
+            self.onesync_scope_counts = [near_total, mid_total, far_total];
+        }
 
         if lua_dispatched {
             self.flush_script_outputs(now);

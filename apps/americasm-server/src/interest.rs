@@ -419,6 +419,22 @@ impl ScopeDelta {
     }
 }
 
+/// Observers whose scope is recomputed in one tick before the work is spread over several.
+const SCOPE_OBSERVERS_PER_TICK: usize = 64;
+
+/// Longest time between two scope updates of one observer, in ticks (0.32 s at 25 Hz).
+pub const MAX_SCOPE_REFRESH_TICKS: u32 = 8;
+
+/// In how many ticks every observer's scope is recomputed once. Comparing each observer with
+/// each entity costs the square of the player count, so with many observers each tick takes
+/// only a share of them. Up to 127 observers all are updated every tick.
+#[inline]
+pub fn scope_refresh_ticks(observers: usize) -> u32 {
+    u32::try_from(observers / SCOPE_OBSERVERS_PER_TICK)
+        .unwrap_or(MAX_SCOPE_REFRESH_TICKS)
+        .clamp(1, MAX_SCOPE_REFRESH_TICKS)
+}
+
 /// Fast 2D 80 m spatial hash grid with 4-tier LOD, priority-ranked hard entity caps,
 /// and per-observer deterministic scope enter/leave tracking.
 #[derive(Clone, Debug, Default)]
@@ -570,13 +586,18 @@ impl SpatialHashGrid {
                 .then_with(|| a.2.entity_id.cmp(&b.2.entity_id))
         };
 
-        ped_candidates.sort_unstable_by(cmp_candidate);
-        veh_candidates.sort_unstable_by(cmp_candidate);
-        prop_candidates.sort_unstable_by(cmp_candidate);
-
-        ped_candidates.truncate(caps.max_peds);
-        veh_candidates.truncate(caps.max_vehicles);
-        prop_candidates.truncate(caps.max_props);
+        // Only the capped best have to be in order: in a crowd most candidates are cut.
+        for (candidates, cap) in [
+            (&mut ped_candidates, caps.max_peds),
+            (&mut veh_candidates, caps.max_vehicles),
+            (&mut prop_candidates, caps.max_props),
+        ] {
+            if candidates.len() > cap {
+                candidates.select_nth_unstable_by(cap, cmp_candidate);
+                candidates.truncate(cap);
+            }
+            candidates.sort_unstable_by(cmp_candidate);
+        }
 
         let mut new_set = BTreeSet::new();
         for (_, _, entry) in ped_candidates
@@ -772,6 +793,55 @@ mod tests {
         assert!(visible.is_empty());
         assert!(delta2.entered.is_empty());
         assert_eq!(delta2.left.len(), 128);
+    }
+
+    #[test]
+    fn scope_refresh_covers_every_observer_once_per_cycle() {
+        assert_eq!(scope_refresh_ticks(0), 1);
+        assert_eq!(scope_refresh_ticks(127), 1);
+        assert_eq!(scope_refresh_ticks(128), 2);
+        assert_eq!(scope_refresh_ticks(256), 4);
+        assert_eq!(scope_refresh_ticks(1028), MAX_SCOPE_REFRESH_TICKS);
+        assert_eq!(scope_refresh_ticks(usize::MAX), MAX_SCOPE_REFRESH_TICKS);
+    }
+
+    /// The capped scope of a crowd is the nearest entities, as a full sort would pick them.
+    #[test]
+    fn crowd_scope_keeps_the_nearest_entities() {
+        let entities: Vec<ScopedEntity> = (0..1024u32)
+            .map(|i| ScopedEntity {
+                entity_id: i,
+                kind: ScopedEntityKind::Player,
+                // A scrambled order, so the input is not already sorted by distance.
+                pos: [((i * 389) % 1024) as f32 * 0.05, 0.0, 10.0],
+                routing_bucket: DEFAULT_ROUTING_BUCKET,
+                voice_active: false,
+                combat_relevant: false,
+                owner_player: None,
+            })
+            .collect();
+        let mut grid = SpatialHashGrid::new();
+        grid.rebuild(&entities);
+        let mut visible = Vec::new();
+        grid.compute_observer_scope(
+            PlayerId(1),
+            [0.0, 0.0, 10.0],
+            DEFAULT_ROUTING_BUCKET,
+            ScopeCaps::default(),
+            &mut visible,
+        );
+        let mut expected: Vec<(u32, u32)> = entities
+            .iter()
+            .map(|e| ((e.entity_id * 389) % 1024, e.entity_id))
+            .collect();
+        expected.sort_unstable();
+        let mut expected: Vec<u32> = expected[..DEFAULT_MAX_SCOPED_PEDS]
+            .iter()
+            .map(|e| e.1)
+            .collect();
+        expected.sort_unstable();
+        let got: Vec<u32> = visible.iter().map(|e| e.entity_id).collect();
+        assert_eq!(got, expected);
     }
 
     #[test]
