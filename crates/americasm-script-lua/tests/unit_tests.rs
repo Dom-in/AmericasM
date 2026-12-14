@@ -6969,3 +6969,193 @@ GlobalState.host_mts_sealed = true
         );
     }
 }
+
+#[test]
+fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
+    use americasm_script_lua::{NativeArg, NativeResult};
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+    use std::sync::{Arc, Mutex};
+    const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+    const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+    const GET_GROUND_Z_AND_NORMAL: u64 = 0x9CE6_1954_D5D6_3565;
+    const GET_ACTUAL_SCREEN_RESOLUTION: u64 = 0xB7AE_79EB_148B_BA50;
+    const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
+    const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+    const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+
+    let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_named_natives_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"named-natives\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/d.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/natives_named.lua", "client/c.lua"),
+        ("client/install.lua", "client/d.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local found, ground, normal = GetGroundZAndNormalFor_3dCoord(1.0, 2, 3.5)
+    local w, h = GetActualScreenResolution()
+    local burst = IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 1, false)
+    local strangerBurst = IsVehicleTyreBurst(999, 2, false)
+    local nothing = AddExplosion(vector3(4.0, 5.0, 6.0), 2, 1, true, false, 0)
+    local cam = GetGameplayCamCoord()
+    return {
+        found = found, groundZ = ground.z, normalZ = normal.z, w = w, h = h, burst = burst, strangerBurst = strangerBurst,
+        nothingIsNil = nothing == nil, camZ = cam.z, camIsVector = type(cam) ~= "number",
+        installed = Compat.NamedNativesInstalled,
+        shimKept = GetEntityCoords == Compat.GetEntityCoordsVec,
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let calls: Arc<Mutex<Vec<(u64, Vec<NativeArg>)>>> = Arc::default();
+    let seen = Arc::clone(&calls);
+    let rt_host: americasm_script_lua::NativeHost =
+        Arc::new(move |hash, args: &[NativeArg], _want_str, _n| {
+            seen.lock().unwrap().push((hash, args.to_vec()));
+            let mut res = NativeResult::default();
+            match hash {
+                PLAYER_PED_ID => res.ret[..2].copy_from_slice(&[0x11, 0x22]),
+                GET_VEHICLE_PED_IS_USING => res.ret[..2].copy_from_slice(&[0x33, 0x44]),
+                GET_GROUND_Z_AND_NORMAL => {
+                    res.ret[0] = 1;
+                    res.outs = vec![
+                        [0, u64::from(0.25f32.to_bits())],
+                        [0, u64::from(0.75f32.to_bits())],
+                    ];
+                }
+                GET_ACTUAL_SCREEN_RESOLUTION => res.outs = vec![[1920, 0], [1080, 0]],
+                IS_VEHICLE_TYRE_BURST => res.ret[0] = 1,
+                GET_GAMEPLAY_CAM_COORD => {
+                    res.ret[0] = u64::from(1.0f32.to_bits()) | (u64::from(2.0f32.to_bits()) << 32);
+                    res.ret[1] = u64::from(9.5f32.to_bits());
+                }
+                _ => {}
+            }
+            Ok(res)
+        });
+
+    let host = InMemoryHostApi::new();
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        in_vehicle: true,
+        vehicles: vec![ScriptVehicle {
+            net_id: 77,
+            model: 0x1234,
+            pos: [0.0; 3],
+            heading: 0.0,
+            speed: 0.0,
+            occupants: vec![(-1, PlayerId(4))],
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.set_native_host(Some(rt_host), None, 1);
+    rt.sync_local_player_snapshot(snap);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    rt.reset_native_tick_budget();
+    let m = match rt
+        .call_export("named-natives", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let float = |k: &str| match m.get(k) {
+        Some(ScriptValue::Float(f)) => *f,
+        Some(ScriptValue::Int(n)) => *n as f64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let flag = |k: &str| m.get(k) == Some(&ScriptValue::Bool(true));
+    // Out-parameters come back after the result, as FiveM returns them.
+    assert!(flag("found"));
+    assert_eq!((float("groundZ"), float("normalZ")), (0.25, 0.75));
+    assert_eq!(
+        (float("w"), float("h")),
+        (1920.0, 1080.0),
+        "a void native returns its outs"
+    );
+    assert!(flag("burst") && flag("strangerBurst"));
+    assert!(flag("nothingIsNil"), "a void native returns nothing");
+    assert!(flag("camIsVector"));
+    assert_eq!(float("camZ"), 9.5);
+    assert!(
+        float("installed") > 1500.0,
+        "most named natives are installed"
+    );
+    assert!(flag("shimKept"), "hand-written shims keep their names");
+
+    let calls = calls.lock().unwrap();
+    let args_of = |hash: u64| -> Vec<Vec<NativeArg>> {
+        calls
+            .iter()
+            .filter(|(h, _)| *h == hash)
+            .map(|(_, a)| a.clone())
+            .collect()
+    };
+    // Three numbers become one vector; out-parameters are added by the wrapper.
+    assert_eq!(
+        args_of(GET_GROUND_Z_AND_NORMAL),
+        vec![vec![
+            NativeArg::Vector([1.0, 2.0, 3.5]),
+            NativeArg::OutVector,
+            NativeArg::OutVector
+        ]]
+    );
+    assert_eq!(
+        args_of(GET_ACTUAL_SCREEN_RESOLUTION),
+        vec![vec![NativeArg::OutInt, NativeArg::OutInt]]
+    );
+    // The local player's car number becomes the game's handle for it; a stranger's number is
+    // passed as no entity.
+    let tyre = args_of(IS_VEHICLE_TYRE_BURST);
+    assert_eq!(
+        tyre[0],
+        vec![
+            NativeArg::Handle([0x33, 0x44]),
+            NativeArg::Int(1),
+            NativeArg::Int(0)
+        ]
+    );
+    assert_eq!(tyre[1][0], NativeArg::Handle([0, 0]));
+    assert_eq!(
+        args_of(GET_VEHICLE_PED_IS_USING)[0],
+        vec![NativeArg::Handle([0x11, 0x22]), NativeArg::Int(0)]
+    );
+    // Integers given for float parameters are sent as floats.
+    assert_eq!(
+        args_of(ADD_EXPLOSION),
+        vec![vec![
+            NativeArg::Vector([4.0, 5.0, 6.0]),
+            NativeArg::Int(2),
+            NativeArg::Float(1.0),
+            NativeArg::Int(1),
+            NativeArg::Int(0),
+            NativeArg::Float(0.0),
+        ]]
+    );
+    drop(calls);
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1180,6 +1180,196 @@ Compat._registerSideInstaller(function(installIfMissing)
     return added
 end)
 
+-- Named game natives (client/natives_named.lua): each entry (name, hash, codes) becomes a
+-- FiveM-style global that calls the native by hash. Registered after the hand-written shims
+-- above, so those keep their names; a name a script or AmericasM already defines is kept too.
+--
+-- Arguments follow FiveM: a vector parameter takes a vector or three numbers, a hash parameter
+-- takes a name or a number, and out-parameters are left out of the call and returned after the
+-- result. Entity parameters take a handle a native returned; the compat ped and vehicle numbers
+-- (PlayerPedId(), GetVehiclePedIsIn()) work for the local player and the car they are in, and
+-- any other number is passed as no entity. A native that returns no entity gives 0.
+local PLAYER_PED_ID = 0x6471F11FF69D8A77
+local GET_VEHICLE_PED_IS_USING = 0xE5D157829F6B52FE
+local NO_ENTITY = 0
+
+local function nativeHandle(hash, ...)
+    local h = InvokeNativeHandle(hash, ...)
+    if type(h) == "table" and h[1] == 0 and h[2] == 0 then
+        return NO_ENTITY
+    end
+    return h
+end
+
+local function toEntity(value)
+    if type(value) == "table" then
+        return value
+    end
+    local n = math.tointeger(tonumber(value))
+    if not n or n <= 0 then
+        return nil
+    end
+    local h
+    if n == Compat.LocalServerId() then
+        h = nativeHandle(PLAYER_PED_ID)
+    elseif n > Compat.VEHICLE_HANDLE_BASE and n == Compat.GetVehiclePedIsIn(Compat.LocalServerId(), false) then
+        local ped = nativeHandle(PLAYER_PED_ID)
+        if ped ~= NO_ENTITY then
+            h = nativeHandle(GET_VEHICLE_PED_IS_USING, ped, false)
+        end
+    end
+    -- Always a handle table: an entity parameter takes two argument slots.
+    return type(h) == "table" and h or nil
+end
+
+local function zeroHandle()
+    return { __americasm_native_handle = true, 0, 0 }
+end
+
+local function asVector(t)
+    if type(t) ~= "table" then
+        return t
+    end
+    if type(Compat.vector3) == "function" then
+        return Compat.vector3(t.x or 0.0, t.y or 0.0, t.z or 0.0)
+    end
+    return t
+end
+
+local outMakers = { I = "PointerValueInt", F = "PointerValueFloat", B = "PointerValueInt", V = "PointerValueVector" }
+local invokers = {
+    ["0"] = "InvokeNative", i = "InvokeNative", f = "InvokeNativeFloat", b = "InvokeNativeBool",
+    v = "InvokeNativeVector", s = "InvokeNativeString", e = "InvokeNativeHandle",
+}
+
+local function parseCodes(params)
+    local codes, outs = {}, {}
+    for i = 1, #params do
+        local c = params:sub(i, i)
+        codes[i] = c
+        if outMakers[c] then
+            outs[#outs + 1] = c
+        end
+    end
+    return { codes, outs }
+end
+
+-- Calls one native: `spec` is parseCodes() of its parameter codes, `ret` its return code.
+local function callNamedNative(hash, ret, spec, ...)
+    local codes, outs = spec[1], spec[2]
+    local invokerName = invokers[ret]
+    local given = table.pack(...)
+    local args = {}
+    local g = 1
+    for i = 1, #codes do
+        local c = codes[i]
+        local maker = outMakers[c]
+        if maker then
+            args[i] = _G[maker]()
+        elseif c == "v" then
+            local first = given[g]
+            if type(first) == "table" then
+                args[i] = first
+                g = g + 1
+            else
+                args[i] = { x = tonumber(first) or 0.0, y = tonumber(given[g + 1]) or 0.0, z = tonumber(given[g + 2]) or 0.0 }
+                g = g + 3
+            end
+        else
+            local v = given[g]
+            g = g + 1
+            if c == "f" then
+                v = (tonumber(v) or 0) + 0.0
+            elseif c == "i" then
+                if type(v) == "boolean" then
+                    v = v and 1 or 0
+                elseif v ~= nil then
+                    local n = tonumber(v) or 0
+                    v = math.tointeger(n) or math.floor(n)
+                end
+            elseif c == "h" then
+                if type(v) == "string" then
+                    v = Compat.GetHashKey(v)
+                elseif v ~= nil then
+                    local n = tonumber(v) or 0
+                    v = math.tointeger(n) or math.floor(n)
+                end
+            elseif c == "b" then
+                if v ~= nil and type(v) ~= "boolean" then
+                    v = (tonumber(v) or 0) ~= 0
+                end
+            elseif c == "e" then
+                v = toEntity(v) or zeroHandle()
+            elseif c == "s" and v ~= nil then
+                v = tostring(v)
+            end
+            args[i] = v
+        end
+    end
+    local res = table.pack(_G[invokerName](hash, table.unpack(args, 1, #codes)))
+    local first = res[1]
+    if ret == "e" then
+        if type(first) == "table" and first[1] == 0 and first[2] == 0 then
+            first = NO_ENTITY
+        end
+    elseif ret == "v" then
+        first = asVector(first)
+    end
+    for i = 1, #outs do
+        local o = res[i + 1]
+        if outs[i] == "B" then
+            o = o ~= nil and o ~= 0
+        elseif outs[i] == "V" then
+            o = asVector(o)
+        end
+        res[i + 1] = o
+    end
+    if ret == "0" then
+        return table.unpack(res, 2, #outs + 1)
+    end
+    return first, table.unpack(res, 2, #outs + 1)
+end
+
+--- Builds the Lua function for one native from its hash, return code and parameter codes (see
+--- tools/gen_named_natives.py).
+function Compat.MakeNamedNative(hash, ret, params)
+    local spec = parseCodes(params or "")
+    return function(...)
+        return callNamedNative(hash, ret, spec, ...)
+    end
+end
+
+-- Returns no names: the count goes to Compat.NamedNativesInstalled instead of a list of 2,000.
+Compat.NamedNativesInstalled = 0
+Compat._registerSideInstaller(function(installIfMissing)
+    if type(InvokeNative) ~= "function" then
+        return {}
+    end
+    local count = 0
+    local list = Compat._namedNatives or {}
+    -- Each global is a small closure over its index; codes are parsed on first call.
+    local specs = {}
+    for i = 1, #list - 3, 4 do
+        local name = list[i]
+        if _G[name] == nil then
+            local fn = function(...)
+                local spec = specs[i]
+                if spec == nil then
+                    local params = list[i + 3]
+                    spec = parseCodes(params == "-" and "" or params)
+                    specs[i] = spec
+                end
+                return callNamedNative(list[i + 1], list[i + 2], spec, ...)
+            end
+            if installIfMissing(name, fn) then
+                count = count + 1
+            end
+        end
+    end
+    Compat.NamedNativesInstalled = Compat.NamedNativesInstalled + count
+    return {}
+end)
+
 -- Cross-resource exports
 if type(exports) == "function" or type(exports) == "table" then
     exports("GetPlayerPed", Compat.GetPlayerPed)
