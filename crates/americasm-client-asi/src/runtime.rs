@@ -1643,7 +1643,7 @@ pub fn spawn_transport_poll_thread() -> bool {
                 if !should_bg_poll && !should_keepalive {
                     continue;
                 }
-                drain_overlay_commands();
+                drain_overlay_commands(false);
                 if let Ok(mut rt) = runtime_lock().try_lock() {
                     if should_keepalive {
                         let _ = rt.transport.send_keepalive_heartbeat(Instant::now());
@@ -4402,7 +4402,10 @@ fn take_requeued_overlay_commands() -> Vec<OverlayCommand> {
         .unwrap_or_default()
 }
 
-fn drain_overlay_commands() {
+/// Runs the overlay's queued commands. `in_script_tick` is false on the background poll thread
+/// (script tick stalled): `/`-commands then wait for the next script tick, where client scripts
+/// handling them may call game natives.
+fn drain_overlay_commands(in_script_tick: bool) {
     if !crate::overlay_d3d12::is_overlay_active() {
         return;
     }
@@ -4476,6 +4479,10 @@ fn drain_overlay_commands() {
                 std::process::exit(0);
             }
             OverlayCommand::SendChat(text) => {
+                if !in_script_tick && text.trim_start().starts_with('/') {
+                    requeue_overlay_command(OverlayCommand::SendChat(text));
+                    continue;
+                }
                 if let Ok(mut rt) = runtime_lock().lock() {
                     send_chat_line(&mut rt, &text, true);
                 }
@@ -5936,7 +5943,7 @@ fn run_script_tick_inner(paused: bool) {
 
     // Cached `VirtualQuery` answers live at most one tick (see `bump_page_cache_epoch`).
     crate::discovery::bump_page_cache_epoch();
-    drain_overlay_commands();
+    drain_overlay_commands(true);
 
     let Ok(mut rt) = runtime_lock().try_lock() else {
         return;
