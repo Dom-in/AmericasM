@@ -7,8 +7,8 @@
 //!
 //! `AMERICASM_VEH_INPUTS=0` turns both sides off, to compare in game.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use americasm_proto::VehicleInputs;
@@ -141,6 +141,33 @@ unsafe fn with_store<R>(
     }
 }
 
+/// `AMERICASM_VEH_INPUT_TRACE=1` logs the driver's inputs on every change, at most ten times a second.
+fn trace_change(inputs: VehicleInputs) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<(VehicleInputs, Instant)>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("AMERICASM_VEH_INPUT_TRACE").as_deref() == Ok("1")) {
+        return;
+    }
+    let now = Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|(prev, at)| {
+        prev == inputs || now.saturating_duration_since(at) < Duration::from_millis(100)
+    }) {
+        return;
+    }
+    *last = Some((inputs, now));
+    crate::diag_log::log(
+        "veh_input_trace",
+        &format!(
+            "steer={:.2} throttle={:.2} brake={:.2} handbrake={:.2}",
+            inputs.steer_f32(),
+            inputs.throttle_f32(),
+            inputs.brake_f32(),
+            inputs.handbrake_f32()
+        ),
+    );
+}
+
 /// The inputs of the car the local player drives, or `None` when a signature is missing.
 ///
 /// # Safety
@@ -170,6 +197,7 @@ pub unsafe fn read_driver_inputs(
             )
         })
     }?;
+    trace_change(inputs);
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !inputs.is_neutral() && !LOGGED.swap(true, Ordering::Relaxed) {
         crate::diag_log::log("local_veh_inputs", &format!("{inputs:?}"));
