@@ -1486,7 +1486,14 @@ mod d3d12_backend {
         device_raw: usize,
         device: ID3D12Device,
         cmd_allocs: Vec<ID3D12CommandAllocator>,
+        /// Fences of `cmd_allocs`, slot by slot.
         slots: super::GpuSlotTracker<RetiredOverlayBatch>,
+        /// Overlay submits so far: picks the command allocator (see [`super::alloc_slot`]).
+        submits: usize,
+        /// Fences of `upload_bufs`, walked only on frames that upload.
+        upload_fences: super::FenceRing,
+        /// Boxes holding pixels in `overlay_tex`: the canvas content at its last upload.
+        uploaded_content: crate::overlay_ui::RectSet,
         last_inworld_upload_at: Option<std::time::Instant>,
         cmd_list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
@@ -1697,6 +1704,10 @@ mod d3d12_backend {
     /// Longest wait on our own fence. Windows resets a hung GPU (TDR) after about 2 s, which
     /// completes the fence; never block the game's render thread forever.
     const FENCE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Command allocators beyond the swapchain's buffer count. The overlay walks its allocators
+    /// in its own order, so with two spare ones a frame finds its allocator busy only when the
+    /// GPU is more frames behind than the swapchain itself lets the game get ahead.
+    const EXTRA_ALLOCATORS: usize = 2;
 
     fn renderer_lock() -> &'static Mutex<RendererSlot> {
         RENDERER.get_or_init(|| Mutex::new(RendererSlot::default()))
@@ -1926,6 +1937,8 @@ mod d3d12_backend {
         entry: PresentEntryKind,
         stack_addr: usize,
     ) -> bool {
+        use crate::perf_stats::{PresentPart, record_present_part};
+        let hook_started = std::time::Instant::now();
         let Some(_reentrancy) = try_enter_present_guard() else {
             return false;
         };
@@ -2073,7 +2086,9 @@ mod d3d12_backend {
             {
                 return true;
             }
-            let upload_slots = comp.cmd_allocs.len().max(2);
+            // As many full-canvas upload buffers as before the allocator ring grew: at 4K each
+            // one is 33 MB, and frames that upload nothing never wait on them.
+            let upload_slots = (desc.BufferCount as usize).max(2);
             if (comp.tex_width != desc.Width
                 || comp.tex_height != desc.Height
                 || comp.overlay_tex.is_none()
@@ -2084,26 +2099,33 @@ mod d3d12_backend {
             }
 
             let bb_idx = bb_idx_u32 as usize;
+            // The command allocator and the upload buffer follow the overlay's own counters,
+            // not the backbuffer index: the backbuffer index repeats every `BufferCount` frames,
+            // so a GPU running that far behind made every such frame skip the overlay.
+            let Some(alloc_idx) = super::alloc_slot(comp.submits, comp.cmd_allocs.len()) else {
+                return true;
+            };
+            let upload_idx = comp.upload_fences.current();
             if bb_idx >= comp.backbuffers.len()
-                || bb_idx >= comp.cmd_allocs.len()
-                || comp.slots.slot_fence(bb_idx).is_none()
-                || bb_idx >= comp.upload_bufs.len()
-                || bb_idx >= comp.upload_mapped.len()
+                || comp.slots.slot_fence(alloc_idx).is_none()
+                || upload_idx >= comp.upload_bufs.len()
+                || upload_idx >= comp.upload_mapped.len()
             {
                 return true;
             }
-            let upload_ptr = comp.upload_mapped[bb_idx];
+            let upload_ptr = comp.upload_mapped[upload_idx];
             if upload_ptr.is_null() {
                 return true;
             }
 
-            // Nonblocking per-backbuffer slot check (U06): NEVER stall `Present()` on a 5-second
+            // Nonblocking allocator slot check (U06): NEVER stall `Present()` on a 5-second
             // fence wait! Reap retired uploads whose fences have completed, recover any failed
             // prior signal, and immediately skip occupied slots until the GPU finishes them.
+            record_present_part(PresentPart::Setup, hook_started.elapsed());
             let completed_fence = comp.fence.GetCompletedValue();
             match comp
                 .slots
-                .poll_slot_nonblocking(bb_idx, completed_fence, false)
+                .poll_slot_nonblocking(alloc_idx, completed_fence, false)
             {
                 super::SlotPollDecision::Ready => {}
                 super::SlotPollDecision::NeedsSignalRecovery => {
@@ -2112,20 +2134,26 @@ mod d3d12_backend {
                         return true;
                     }
                     comp.slots.record_signal_recovered(recovery_fence);
+                    comp.upload_fences.fill(recovery_fence);
                     crate::diag_log::log(
                         "overlay_gpu_signal",
                         "recovered after a failed fence signal",
                     );
                     if comp.slots.poll_slot_nonblocking(
-                        bb_idx,
+                        alloc_idx,
                         comp.fence.GetCompletedValue(),
                         false,
                     ) != super::SlotPollDecision::Ready
                     {
+                        crate::perf_stats::record_busy_skip();
                         return true;
                     }
                 }
-                super::SlotPollDecision::BusySkip | super::SlotPollDecision::InvalidSlot => {
+                super::SlotPollDecision::BusySkip => {
+                    crate::perf_stats::record_busy_skip();
+                    return true;
+                }
+                super::SlotPollDecision::InvalidSlot => {
                     return true;
                 }
             }
@@ -2166,8 +2194,10 @@ mod d3d12_backend {
             // Render Design #2 software canvas ONLY when eligible and the UI dirty-fingerprint
             // changed; check eligibility BEFORE cloning any HUD text/arrays, and keep CPU-to-GPU
             // upload copies completely OUTSIDE `overlay_state_lock()` (U07).
+            let ui_started = std::time::Instant::now();
             let (want_cursor, is_inworld) = {
                 let Ok(mut st) = overlay_state_lock().try_lock() else {
+                    crate::perf_stats::record_state_lock_miss();
                     return true;
                 };
                 st.drain_messages();
@@ -2206,11 +2236,20 @@ mod d3d12_backend {
                     ui.screen == crate::overlay_ui::OverlayScreen::InWorld,
                 )
             };
+            record_present_part(PresentPart::Ui, ui_started.elapsed());
 
             // CPU-to-upload-buffer copy runs strictly OUTSIDE `overlay_state_lock()` (U07).
             let mut upload_rect = None;
             let pending = render_canvas.pending_upload_rects();
-            if let Some(bounds) = pending.bounds() {
+            let upload_free = comp
+                .upload_fences
+                .current_free(comp.fence.GetCompletedValue());
+            if pending.bounds().is_some() && !upload_free {
+                // The GPU still reads the next upload buffer: keep the changes pending for the
+                // next frame and blend what the texture already holds, instead of dropping the
+                // whole overlay from this frame.
+                crate::perf_stats::record_upload_deferred();
+            } else if let Some(bounds) = pending.bounds() {
                 let w = render_canvas.phys_width as usize;
                 let h = render_canvas.phys_height as usize;
                 let src_stride = w * 4;
@@ -2226,6 +2265,7 @@ mod d3d12_backend {
                 {
                     // Only the changed boxes, at the same place in the buffer, so the GPU
                     // copies below can take each box out of the full footprint.
+                    let copy_started = std::time::Instant::now();
                     for r in pending.as_slice() {
                         let col_off = r.x0 as usize * 4;
                         let span = r.width() as usize * 4;
@@ -2237,6 +2277,7 @@ mod d3d12_backend {
                             );
                         }
                     }
+                    record_present_part(PresentPart::Copy, copy_started.elapsed());
                     render_canvas.ack_upload();
                     crate::perf_stats::record_overlay_upload(pending.area() * 4);
                     upload_rect = Some(pending);
@@ -2251,6 +2292,9 @@ mod d3d12_backend {
             } else {
                 render_canvas.content_rects()
             };
+            if upload_rect.is_some() {
+                comp.uploaded_content = content_rect;
+            }
             sync_cursor_visibility(
                 want_cursor
                     || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire)
@@ -2261,8 +2305,9 @@ mod d3d12_backend {
                 // Nothing uploaded yet: the texture holds no pixels and is not in a readable state.
                 return true;
             }
-            // Clip the blend to the boxes the canvas holds (and to the swapchain).
-            let draw_rects = content_rect.clipped(desc.Width, desc.Height);
+            // Clip the blend to the boxes the texture holds (and to the swapchain): the canvas
+            // content, or the content of the last upload while a deferred one waits.
+            let draw_rects = comp.uploaded_content.clipped(desc.Width, desc.Height);
             let qa_capture_req = poll_qa_capture_request();
             if !do_gpu_upload && draw_rects.is_empty() && qa_capture_req.is_none() {
                 // A fully transparent overlay with nothing new: no GPU work at all this frame.
@@ -2270,13 +2315,14 @@ mod d3d12_backend {
                 return true;
             }
             crate::perf_stats::record_overlay_blend(draw_rects.area());
+            let gpu_started = std::time::Instant::now();
 
             let bb = &comp.backbuffers[bb_idx];
-            let cmd_alloc = &comp.cmd_allocs[bb_idx];
+            let cmd_alloc = &comp.cmd_allocs[alloc_idx];
             let Some(ref tex) = comp.overlay_tex else {
                 return true;
             };
-            let upload = &comp.upload_bufs[bb_idx];
+            let upload = &comp.upload_bufs[upload_idx];
 
             if cmd_alloc.Reset().is_err() {
                 return true;
@@ -2499,14 +2545,22 @@ mod d3d12_backend {
 
             // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
             let fence_val = comp.slots.next_fence_value();
-            if queue.Signal(&comp.fence, fence_val).is_err() {
+            let signalled = queue.Signal(&comp.fence, fence_val).is_ok();
+            record_present_part(PresentPart::Gpu, gpu_started.elapsed());
+            // Both rings move on even when the signal failed: no new work is submitted until
+            // a recovery signal (the same fence value) covers every slot.
+            comp.submits = comp.submits.wrapping_add(1);
+            if do_gpu_upload {
+                comp.upload_fences.commit(fence_val);
+            }
+            if !signalled {
                 comp.slots.record_submit_signal_failed();
                 crate::diag_log::log(
                     "overlay_gpu_signal",
                     "fence signal failed after submit: holding new overlay work",
                 );
             } else {
-                comp.slots.record_submit_signaled(bb_idx, fence_val);
+                comp.slots.record_submit_signaled(alloc_idx, fence_val);
                 if let Some((rb, rw, rh, pitch, fmt, out_path)) = qa_readback
                     && wait_for_fence_value(&comp.fence, comp.fence_event, fence_val)
                 {
@@ -2794,7 +2848,7 @@ mod d3d12_backend {
         rtv_format: DXGI_FORMAT,
         buffer_count: u32,
     ) -> Option<GpuCompositor> {
-        let alloc_count = buffer_count.max(2) as usize;
+        let alloc_count = buffer_count.max(2) as usize + EXTRA_ALLOCATORS;
         let mut cmd_allocs = Vec::with_capacity(alloc_count);
         for _ in 0..alloc_count {
             let alloc: ID3D12CommandAllocator = unsafe {
@@ -2958,6 +3012,9 @@ mod d3d12_backend {
             device: device.clone(),
             cmd_allocs,
             slots: super::GpuSlotTracker::new(alloc_count),
+            submits: 0,
+            upload_fences: super::FenceRing::new(0),
+            uploaded_content: crate::overlay_ui::RectSet::default(),
             last_inworld_upload_at: None,
             cmd_list,
             fence,
@@ -2985,7 +3042,7 @@ mod d3d12_backend {
         buffer_count: u32,
     ) -> bool {
         comp.backbuffers.clear();
-        let needed = buffer_count as usize;
+        let needed = buffer_count as usize + EXTRA_ALLOCATORS;
         while comp.cmd_allocs.len() < needed {
             let Ok(alloc): Result<ID3D12CommandAllocator, _> = (unsafe {
                 comp.device
@@ -3199,6 +3256,9 @@ mod d3d12_backend {
         }
 
         comp.overlay_tex = Some(tex);
+        // New buffers: no GPU work uses them yet, and the new texture holds nothing.
+        comp.upload_fences = super::FenceRing::new(upload_bufs.len());
+        comp.uploaded_content = crate::overlay_ui::RectSet::default();
         comp.upload_bufs = upload_bufs;
         comp.upload_mapped = upload_mapped;
         comp.tex_width = width;
@@ -4173,6 +4233,112 @@ mod u06_gpu_slot_tests {
         assert_eq!(tracker.reap_retired(0, true), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(!tracker.unsignaled_submit());
+    }
+}
+
+/// The overlay's upload buffers, used in turn, each with the fence value the GPU must pass
+/// before the CPU may write it again (`0`: free).
+///
+/// The ring moves only on frames that upload, so the many frames that only blend never touch
+/// it, and it is independent of the swapchain's backbuffer index.
+#[derive(Debug, Default)]
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+struct FenceRing {
+    values: Vec<u64>,
+    next: usize,
+}
+
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+impl FenceRing {
+    fn new(len: usize) -> Self {
+        Self {
+            values: vec![0; len],
+            next: 0,
+        }
+    }
+
+    /// The slot the next upload writes.
+    fn current(&self) -> usize {
+        self.next.checked_rem(self.values.len()).unwrap_or(0)
+    }
+
+    /// `true` when the current slot may be written: the GPU passed its last fence.
+    fn current_free(&self, completed_fence: u64) -> bool {
+        self.values
+            .get(self.current())
+            .is_some_and(|&pending| completed_fence >= pending)
+    }
+
+    /// The current slot was submitted with `fence_value`: move on to the next one.
+    fn commit(&mut self, fence_value: u64) {
+        let cur = self.current();
+        if let Some(v) = self.values.get_mut(cur) {
+            *v = fence_value;
+            self.next = (cur + 1) % self.values.len();
+        }
+    }
+
+    /// Every slot waits for `fence_value` (after a recovered fence signal).
+    fn fill(&mut self, fence_value: u64) {
+        self.values.fill(fence_value);
+    }
+}
+
+/// Command allocator slot for the `submit`-th overlay submit: the overlay's own counter, not
+/// the backbuffer index, so a slot comes back only after `alloc_count` submits.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn alloc_slot(submit: usize, alloc_count: usize) -> Option<usize> {
+    submit.checked_rem(alloc_count)
+}
+
+#[cfg(test)]
+mod fence_ring_tests {
+    use super::{FenceRing, alloc_slot};
+
+    #[test]
+    fn upload_ring_walks_only_on_commit_and_wraps() {
+        let mut ring = FenceRing::new(3);
+        assert_eq!(ring.current(), 0);
+        assert!(ring.current_free(0));
+        // A frame that uploads nothing does not move the ring.
+        assert_eq!(ring.current(), 0);
+        ring.commit(5);
+        assert_eq!(ring.current(), 1);
+        ring.commit(6);
+        ring.commit(7);
+        // Back at slot 0, which waits for fence 5.
+        assert_eq!(ring.current(), 0);
+        assert!(!ring.current_free(4));
+        assert!(ring.current_free(5));
+        ring.commit(8);
+        assert_eq!(ring.current(), 1);
+        assert!(!ring.current_free(5));
+        assert!(ring.current_free(6));
+    }
+
+    #[test]
+    fn recovered_signal_makes_every_upload_slot_wait_for_it() {
+        let mut ring = FenceRing::new(2);
+        ring.commit(3);
+        ring.fill(9);
+        assert!(!ring.current_free(8));
+        assert!(ring.current_free(9));
+    }
+
+    #[test]
+    fn empty_ring_is_never_free_and_never_panics() {
+        let mut ring = FenceRing::new(0);
+        assert_eq!(ring.current(), 0);
+        assert!(!ring.current_free(u64::MAX));
+        ring.commit(1);
+        assert_eq!(ring.current(), 0);
+    }
+
+    #[test]
+    fn alloc_slots_cycle_through_the_whole_ring() {
+        let slots: Vec<_> = (0..7).filter_map(|i| alloc_slot(i, 5)).collect();
+        assert_eq!(slots, [0, 1, 2, 3, 4, 0, 1]);
+        assert_eq!(alloc_slot(3, 0), None);
     }
 }
 
