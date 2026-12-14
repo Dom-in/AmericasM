@@ -153,8 +153,8 @@ fn real_americasm_lib_resource_passes_once_strict_csp_audit() {
     let report = run_workbench(&cfg).expect("americasm-lib strict CSP workbench run");
     assert_eq!(report.resource_name, "americasm-lib");
     assert_eq!(report.nui_page, "ui/index.html");
-    // index.html, style.css, app.js + the three bundled Inter font files.
-    assert_eq!(report.files_audited, 6);
+    // index.html, style.css, app.js, theme.js and the three Inter font files.
+    assert_eq!(report.files_audited, 7);
     assert_eq!(report.csp_error_count, 0);
     assert_eq!(report.messages_sent, 1);
     assert!(report.snapshot_json.contains(r#""preset":"21:9""#));

@@ -362,6 +362,9 @@ pub struct ClientResourceManager {
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
+    /// Last `ui:theme` sent to the web UIs and how many frames were mounted then: a new frame
+    /// or a changed server theme sends it again.
+    theme_sent: Option<(String, usize)>,
     /// Client scripts' DUIs (`CreateDui`) and where they are placed.
     duis: crate::dui_place::DuiPlacer,
     nui_attached_hwnd: usize,
@@ -433,6 +436,7 @@ impl ClientResourceManager {
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
+            theme_sent: None,
             duis: Default::default(),
             nui_attached_hwnd: 0,
             nui_attached_dir: None,
@@ -1311,6 +1315,19 @@ impl ClientResourceManager {
         self.last_lua_tick = Some(now);
 
         self.sync_host_snapshot(players, state_bags, shop_zones, local_native);
+
+        // Per-server UI theme (`ui_*` ConVars): the overlay draws with it and every web UI frame
+        // gets it, again whenever a frame mounts.
+        let theme = crate::ui_theme::UiTheme::from_state_bags(state_bags);
+        let json = theme.to_nui_json();
+        let frames = self.nui.mounted_frame_count();
+        if self.theme_sent.as_ref() != Some(&(json.clone(), frames)) {
+            crate::ui_theme::set_current(theme);
+            if frames > 0 {
+                let _ = self.nui.send_nui_message(&json);
+            }
+            self.theme_sent = Some((json, frames));
+        }
 
         // Drain up to MAX_NUI_CALLBACKS_PER_TICK (8) inbound JS->Lua NUI callbacks per 20 Hz tick,
         // each executed inside the 480 us client Lua watchdog budget so excess traffic backpressures cleanly.

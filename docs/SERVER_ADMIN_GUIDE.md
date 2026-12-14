@@ -113,6 +113,19 @@ setr police_chatter false
   - `downtown_clothing_1` (`[-5333, 3481, 66.8]`, r = 12 m), `midtown_clothing_1` (`[125, -220, 54]`, r = 15 m), and `westside_clothing_1` (`[-1190, -770, 17]`, r = 15 m): **Clothing only**
   - `harbor_barber_1` (`[-5361, 3451, 66.5]`, r = 12 m), `midtown_barber_1` (`[-815, -184, 37.5]`, r = 12 m), and `westside_barber_1` (`[136, -1708, 29.3]`, r = 12 m): **Hair & beard only**
 
+### Your server's look
+
+Every in-game UI follows four replicated ConVars. Set them in `server.cfg` or type them in the server console; players see the change within a second, without reconnecting. A missing or invalid value keeps the AmericasM default.
+
+```cfg
+setr ui_brand "#C0392B"              # accent colour: buttons, highlights, the talking dot
+setr ui_radius 8                     # corner radius in px at 1080p, 0 to 24 (default 14)
+setr ui_font "Segoe UI"              # font for the web UIs, if players have it installed
+setr ui_hide "core:scoreboard,core:voice"  # HUD widgets hidden for everyone
+```
+
+`ui_hide` accepts `core:voice`, `core:health_armor`, `core:chat`, `core:scoreboard` and `core:weapon_ammo`. Players can still move and resize the rest with the HUD editor (F12). The overlay keeps its built-in font.
+
 ---
 
 ## 4. Economy, admin commands and audit history

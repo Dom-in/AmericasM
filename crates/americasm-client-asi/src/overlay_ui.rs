@@ -1522,6 +1522,7 @@ impl OverlayCanvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
+        let color = crate::ui_theme::recolor(color);
         if w <= 0 || h <= 0 {
             return;
         }
@@ -1575,6 +1576,7 @@ impl OverlayCanvas {
     /// Like [`Self::fill_rect`] in physical pixels `[x0, x1) x [y0, y1)`, but blends a
     /// see-through `color` over what is already there (script `DrawRect`).
     pub fn blend_rect_phys(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+        let color = crate::ui_theme::recolor(color);
         let x0 = x0.clamp(0, self.phys_width as i32) as u32;
         let y0 = y0.clamp(0, self.phys_height as i32) as u32;
         let x1 = x1.clamp(0, self.phys_width as i32) as u32;
@@ -1614,6 +1616,14 @@ impl OverlayCanvas {
         if w <= 0 || h <= 0 || (fill.is_none() && border.is_none()) {
             return;
         }
+        // The server theme recolours the accent and rescales corners; pills and dots stay round.
+        let fill = fill.map(crate::ui_theme::recolor);
+        let border = border.map(crate::ui_theme::recolor);
+        let radius = if radius * 2 < w.min(h) {
+            crate::ui_theme::radius(radius)
+        } else {
+            radius
+        };
         let fx0 = self.to_phys(x) as f32;
         let fy0 = self.to_phys(y) as f32;
         let fx1 = self.to_phys(x.saturating_add(w)) as f32;
@@ -1687,6 +1697,7 @@ impl OverlayCanvas {
         thickness: i32,
         color: [u8; 4],
     ) {
+        let color = crate::ui_theme::recolor(color);
         let t = thickness.max(1);
         let dx = (x1 - x0).abs();
         let dy = -(y1 - y0).abs();
@@ -1993,6 +2004,7 @@ impl OverlayCanvas {
         if text.is_empty() || max_w <= 0 || color[3] == 0 {
             return;
         }
+        let color = crate::ui_theme::recolor(color);
         let phys_x = self.to_phys(x);
         let phys_y = self.to_phys(y);
         let phys_clip_right = self
@@ -7529,11 +7541,16 @@ impl StandaloneOverlayUi {
         let mut resolved_hud = Vec::new();
         self.hud_layout
             .resolve_into(live_vp, live_hud_ctx, &mut resolved_hud);
+        // A widget the server hid for everyone (`ui_hide`) resolves as not visible.
         let find_core_widget = |id: &str| -> Option<crate::hud_layout::ResolvedWidget> {
             resolved_hud
                 .iter()
                 .find(|rw| self.hud_layout.spec_by_index(rw.spec_idx).id == id)
                 .copied()
+                .map(|mut rw| {
+                    rw.visible &= !crate::ui_theme::is_hidden(id);
+                    rw
+                })
         };
 
         // 1b. Top-Right Weapon & Ammo HUD (`HUD-AMMO-01`): visible during live gameplay whenever
@@ -7581,7 +7598,8 @@ impl StandaloneOverlayUi {
         // 2. Proximity Voice Indicator (`N` PTT), positioned via F04 `core:voice` layout.
         if hud.voice_enabled && show_status {
             let voice_layout = find_core_widget(crate::hud_layout::WIDGET_VOICE);
-            let draw_voice = voice_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            let draw_voice = voice_layout.is_none_or(|rw| rw.visible && !rw.collapsed)
+                && !crate::ui_theme::is_hidden(crate::hud_layout::WIDGET_VOICE);
             if draw_voice {
                 let (vx, vy, vw, vh, v_opacity) = if let Some(rw) = voice_layout {
                     (rw.rect.x, rw.rect.y, rw.rect.w, rw.rect.h, rw.opacity)
@@ -7683,7 +7701,8 @@ impl StandaloneOverlayUi {
         //     Only the local player's own: nobody sees another player's health.
         if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && show_status) {
             let hp_layout = find_core_widget(crate::hud_layout::WIDGET_HEALTH_ARMOR);
-            let draw_hp = hp_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            let draw_hp = hp_layout.is_none_or(|rw| rw.visible && !rw.collapsed)
+                && !crate::ui_theme::is_hidden(crate::hud_layout::WIDGET_HEALTH_ARMOR);
             if draw_hp {
                 let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
                 let min_hh = if armor.is_some() { 30 } else { 22 };
@@ -7767,7 +7786,9 @@ impl StandaloneOverlayUi {
         let chat_layout_rw = find_core_widget(crate::hud_layout::WIDGET_CHAT);
         let sb_layout = find_core_widget(crate::hud_layout::WIDGET_SCOREBOARD);
         let chat_allowed_by_layout =
-            self.chat_open || chat_layout_rw.is_none_or(|rw| rw.visible && !rw.collapsed);
+            self.chat_open
+                || (chat_layout_rw.is_none_or(|rw| rw.visible && !rw.collapsed)
+                    && !crate::ui_theme::is_hidden(crate::hud_layout::WIDGET_CHAT));
         let show_chat = chat_allowed_by_layout
             && ((!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open);
         let help_bottom = self.render_help(canvas, show_chat && w < 1400);
@@ -7789,7 +7810,8 @@ impl StandaloneOverlayUi {
 
         // 4. Scoreboard (`Z` held), positioned via F04 `core:scoreboard` layout.
         if self.scoreboard_open {
-            let draw_sb = sb_layout.is_none_or(|rw| rw.visible && !rw.collapsed);
+            let draw_sb = sb_layout.is_none_or(|rw| rw.visible && !rw.collapsed)
+                && !crate::ui_theme::is_hidden(crate::hud_layout::WIDGET_SCOREBOARD);
             if draw_sb {
                 let rows = hud.peers.len().min(16) as i32;
                 let natural_sh = 90 + rows * 26;

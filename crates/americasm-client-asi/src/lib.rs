@@ -86,6 +86,7 @@ pub mod ui_panels;
 pub mod vehicle_condition;
 pub mod vehicle_look;
 pub mod voice_listen;
+pub mod ui_theme;
 pub mod vehicle_inputs;
 pub mod wardrobe_full;
 pub mod model_sweep;
