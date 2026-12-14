@@ -3166,7 +3166,10 @@ pub struct StandaloneWorldSync {
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     /// Car condition the local driver last sent, per car (see [`Self::sync_vehicle_condition`]).
     condition_sent: HashMap<NetEntityId, americasm_proto::vehicle_ext::VehicleExtendedState>,
-    condition_clock: crate::vehicle_condition::SenderClock,
+    condition_clocks: HashMap<NetEntityId, crate::vehicle_condition::SenderClock>,
+    /// Cars the server made ours (parked, nobody at the wheel) whose copy here already matches
+    /// the server's state, so what happens to them here is now ours to report.
+    condition_owned_synced: HashSet<NetEntityId>,
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
     condition_epoch: Option<Instant>,
@@ -3477,7 +3480,9 @@ impl StandaloneWorldSync {
     /// Car condition sync (doors, tyres, windows, health, dirt and repairs). The car the local
     /// player drives is read a few times a second and what changed goes to the server, which
     /// keeps it for late joiners. Every copy of someone else's car is brought in line with the
-    /// state the server holds, including a repair, which fixes the copy.
+    /// state the server holds, including a repair, which fixes the copy. Cars the server made
+    /// ours while nobody drives them (parked near us) are reported by us too, once our copy has
+    /// caught up with the server's state, so damage to a parked car reaches everyone.
     ///
     /// # Safety
     /// Main script thread only, while `title` is valid.
@@ -3485,6 +3490,8 @@ impl StandaloneWorldSync {
     pub unsafe fn sync_vehicle_condition(
         &mut self,
         title: DiscoveredTitle,
+        local_player_id: Option<PlayerId>,
+        local_pos: [f32; 3],
         local_veh_ptr: Option<usize>,
         local_drives: bool,
         local_veh_net_id: NetEntityId,
@@ -3527,13 +3534,53 @@ impl StandaloneWorldSync {
         if reading.is_none() {
             self.condition_last_driven = None;
         }
+        // Cars to report: the one we drive, and parked ones the server made ours nearby.
+        let mut senders: Vec<(NetEntityId, usize)> = reading.into_iter().collect();
+        let mut owned_near: Vec<(f32, NetEntityId)> = Vec::new();
+        for (id, st) in remote_vehicles {
+            if local_player_id.is_some_and(|pid| st.owner == pid)
+                && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
+                && reading.is_none_or(|(rid, _)| rid != *id)
+                && self.vehicles.contains_key(id)
+            {
+                let d2 = (0..3)
+                    .map(|k| (st.pos[k] - local_pos[k]).powi(2))
+                    .sum::<f32>();
+                if d2 <= vc::OWNED_READ_RADIUS_M * vc::OWNED_READ_RADIUS_M {
+                    owned_near.push((d2, *id));
+                }
+            }
+        }
+        owned_near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        owned_near.truncate(vc::OWNED_READ_MAX);
+        self.condition_owned_synced
+            .retain(|id| owned_near.iter().any(|&(_, oid)| oid == *id));
+        for &(_, id) in &owned_near {
+            if self.condition_owned_synced.contains(&id)
+                && let Some(rv) = self.vehicles.get(&id)
+            {
+                senders.push((id, rv.veh_ptr));
+            }
+        }
         self.condition_sent
-            .retain(|id, _| reading.is_some_and(|(rid, _)| rid == *id));
-        if let Some((read_id, ptr)) = reading
-            && self.condition_clock.due(now_ms)
-            && let Some(guid) = unsafe { entity_ptr_to_native_guid(base, cv, ptr) }
-            && let Some(sample) = unsafe { vc::read_sample(guid) }
-        {
+            .retain(|id, _| senders.iter().any(|&(sid, _)| sid == *id));
+        self.condition_clocks
+            .retain(|id, _| senders.iter().any(|&(sid, _)| sid == *id));
+        for &(read_id, ptr) in &senders {
+            if !self
+                .condition_clocks
+                .entry(read_id)
+                .or_default()
+                .due(now_ms)
+            {
+                continue;
+            }
+            let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
+                continue;
+            };
+            let Some(sample) = (unsafe { vc::read_sample(guid) }) else {
+                continue;
+            };
             let known = self.condition_sent.entry(read_id).or_insert_with(|| {
                 transport
                     .vehicle_extended(read_id)
@@ -3547,17 +3594,23 @@ impl StandaloneWorldSync {
             }
         }
 
-        // Copies of other players' cars: put on what differs from the server's state.
+        // Copies of other players' cars (and our parked ones until they catch up): put on what
+        // differs from the server's state.
         self.condition_copies
             .retain(|id, _| self.vehicles.contains_key(id));
         for (id, st) in remote_vehicles {
-            if reading.is_some_and(|(rid, _)| rid == *id) {
+            if senders.iter().any(|&(sid, _)| sid == *id) {
                 continue;
             }
+            let catching_up = owned_near.iter().any(|&(_, oid)| oid == *id);
             let Some(rv) = self.vehicles.get(id) else {
                 continue;
             };
             let Some(want) = transport.vehicle_extended(*id) else {
+                if catching_up {
+                    // Nothing on the server yet: our copy is the state.
+                    self.condition_owned_synced.insert(*id);
+                }
                 continue;
             };
             let copy = self.condition_copies.entry(*id).or_default();
@@ -3573,7 +3626,11 @@ impl StandaloneWorldSync {
                 continue;
             };
             let ops = vc::plan(&have, want, copy.doors_held(now_ms), copy.dirt_applied);
-            if !ops.is_empty() {
+            if ops.is_empty() {
+                if catching_up {
+                    self.condition_owned_synced.insert(*id);
+                }
+            } else {
                 let first_sight = copy.applied.is_none();
                 unsafe { vc::apply_ops(guid, &ops, first_sight) };
             }

@@ -9831,6 +9831,8 @@ fn run_script_tick_inner(paused: bool) {
             unsafe {
                 rt_ref.world_sync.sync_vehicle_condition(
                     title,
+                    local_pid,
+                    lp.pos,
                     local_veh_ptr,
                     local_drives,
                     lp.veh_net_id,
