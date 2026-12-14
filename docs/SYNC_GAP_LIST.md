@@ -32,6 +32,9 @@ Clock and weather, seat requests and jacking, cars handed to a new driver, parke
 
 ## Blocked
 
+Fuel level: no fuel native is known in this game build, so neither reading nor setting the in-game fuel is possible yet. Scripts can keep fuel per car in an entity state bag in the meantime.
+
+
 Siren sound, horn and indicators: no native for them is known in this game build. That needs reverse engineering first.
 
 ## In-game check for 1–5 (two clients)
@@ -49,3 +52,13 @@ Siren sound, horn and indicators: no native for them is known in this game build
 
 9. A throws a grenade or blows up a gas tank. B (within 400 m) sees, hears and feels it once, with no damage from the copy. A doesn't see a second blast.
 10. A parks a car and stays near it. B rams or shoots it. Everyone sees the dents.
+
+## Beyond sync
+
+| # | Gap | Technique | Status |
+|---|---|---|---|
+| 13 | FiveM `explosionEvent(sender, ev)` server hook, cancellable. | Explosions now pass through the server, so scripts can see and veto them. | Done on the branch. |
+| 14 | FiveM `weaponDamageEvent(sender, data)` server hook. | Every validated hit also goes to it after `OnWeaponDamage`; CancelEvent in either cancels. | Done on the branch. |
+| 15 | pma-voice runs unchanged. We tell owners to remove it. | The client keeps what scripts set through the Mumble voice natives (channel, listened channels, voice targets, proximity, per-speaker volume and radio submix, talking state) and hands it to the voice engine; the server routes frames by channel, target and range. | Next. |
+| 16 | Client scripts can call about 1,500 game natives by FiveM-style name. We have about 90 named wrappers plus calls by hash. | A generated table of names, hashes and argument types for this game build. | Needs a licence decision: the public name list is CC BY 4.0 and requires a credit line. |
+| 17 | A network bench: N simulated players over lan/good/bad/awful network profiles, reporting what players would see (position error, late frames), with a fixed seed so two options can be compared. | Runs the real server with no socket and protocol clients on a simulated network. | Queued; useful for checking 10 and 11. |
