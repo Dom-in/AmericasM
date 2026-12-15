@@ -458,6 +458,16 @@ impl SignedHeartbeat {
 
 /// Serializes a slice of [`ServerListing`]s to JSON (`GET /v1/servers` body).
 pub fn encode_server_listings_json(servers: &[ServerListing]) -> String {
+    encode_server_listings_json_verified(servers, &|_| false)
+}
+
+/// Like [`encode_server_listings_json`], adding `"verified":true` to every listing the
+/// directory owner has verified (`is_verified`). Only the directory can set the field: nothing a
+/// server sends in its heartbeat ends up in it.
+pub fn encode_server_listings_json_verified(
+    servers: &[ServerListing],
+    is_verified: &dyn Fn(&ServerListing) -> bool,
+) -> String {
     let mut out = String::from("[");
     for (idx, s) in servers.iter().enumerate() {
         if idx > 0 {
@@ -498,10 +508,66 @@ pub fn encode_server_listings_json(servers: &[ServerListing]) -> String {
         if let Some(ref v) = s.discord {
             push_kv_str(&mut out, "discord", v, false);
         }
+        if is_verified(s) {
+            out.push_str(",\"verified\":true");
+        }
         out.push('}');
     }
     out.push(']');
     out
+}
+
+/// Endpoints of the listings a `GET /v1/servers` body marks `"verified":true`. A body that does
+/// not parse yields none.
+pub fn parse_verified_endpoints_json(text: &str) -> Vec<String> {
+    fn inner(text: &str) -> Result<Vec<String>, String> {
+        let mut p = JsonReader::new(text);
+        let mut out = Vec::new();
+        p.skip_ws();
+        p.expect('[')?;
+        p.skip_ws();
+        if p.peek() == Some(']') {
+            return Ok(out);
+        }
+        loop {
+            p.skip_ws();
+            p.expect('{')?;
+            let mut endpoint = String::new();
+            let mut verified = false;
+            p.skip_ws();
+            if p.peek() != Some('}') {
+                loop {
+                    p.skip_ws();
+                    let key = p.read_string()?;
+                    p.skip_ws();
+                    p.expect(':')?;
+                    p.skip_ws();
+                    match key.as_str() {
+                        "endpoint" => endpoint = p.read_string()?,
+                        "verified" => verified = p.read_bool()?,
+                        _ => p.skip_value()?,
+                    }
+                    p.skip_ws();
+                    match p.peek() {
+                        Some(',') => p.advance(),
+                        Some('}') => break,
+                        other => return Err(format!("expected ',' or '}}', got {other:?}")),
+                    }
+                }
+            }
+            p.expect('}')?;
+            if verified && !endpoint.is_empty() && out.len() < 4096 {
+                out.push(endpoint);
+            }
+            p.skip_ws();
+            match p.peek() {
+                Some(',') => p.advance(),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+    inner(text).unwrap_or_default()
 }
 
 /// Parses a JSON array of [`ServerListing`]s returned by `GET /v1/servers`.

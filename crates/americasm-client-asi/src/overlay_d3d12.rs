@@ -793,6 +793,14 @@ pub fn notify_loading_download(download: Option<crate::join_gate::LoadingDownloa
     }
 }
 
+/// Shows (`Some`) or clears the Loading screen's question about the server's own game files.
+pub fn notify_stream_consent(prompt: Option<crate::stream_consent::Prompt>) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.set_loading_stream_consent(prompt);
+        sync_overlay_ui_flags(&st.ui);
+    }
+}
+
 /// Shows (non-empty) or clears the Loading screen's "resources did not load" panel.
 pub fn notify_loading_failures(failures: Vec<(String, String)>) {
     if let Ok(mut st) = overlay_state_lock().lock() {

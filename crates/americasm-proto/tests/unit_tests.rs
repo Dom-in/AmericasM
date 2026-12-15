@@ -2764,3 +2764,21 @@ fn story_switch_bits_round_trip_and_tolerate_other_versions() {
         vec![37, 85]
     );
 }
+
+#[test]
+fn only_the_directory_can_mark_a_listing_verified() {
+    use americasm_proto::browser::{
+        encode_server_listings_json, encode_server_listings_json_verified,
+        parse_server_listings_json, parse_verified_endpoints_json,
+    };
+    let plain = r#"[{"server_id":"cta:a","name":"A","endpoint":"203.0.113.5:30120","profile":"high","players":1,"max_players":64,"tags":["verified"],"whitelisted":false,"last_seen_unix":5},{"server_id":"cta:b","name":"B \"verified\":true","endpoint":"203.0.113.6:30120","profile":"high","players":0,"max_players":64,"tags":[],"whitelisted":false,"last_seen_unix":5}]"#;
+    let list = parse_server_listings_json(plain).unwrap();
+    // A tag or a name that says "verified" is not the field.
+    assert!(parse_verified_endpoints_json(&encode_server_listings_json(&list)).is_empty());
+    let marked = encode_server_listings_json_verified(&list, &|s| s.server_id == "cta:b");
+    assert_eq!(parse_verified_endpoints_json(&marked), vec!["203.0.113.6:30120".to_owned()]);
+    // Older clients still read the marked list.
+    assert_eq!(parse_server_listings_json(&marked).unwrap(), list);
+    assert!(parse_verified_endpoints_json("not json").is_empty());
+    assert!(parse_verified_endpoints_json("[]").is_empty());
+}

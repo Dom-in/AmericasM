@@ -35,7 +35,7 @@ measures the bots, not the server: say so and do not count it).
 
 ## What you get
 
-All in `tools/loadtest/` on the branch `dev/3.0` of
+All in `tools/loadtest/` on the branch `dev` of
 `https://github.com/Vonsek/AmericasM` (public, MIT). Plain source and scripts, nothing prebuilt.
 Read the scripts before running them; they only touch the paths described here.
 
@@ -70,7 +70,7 @@ cores before trusting that run.
 
 Work through the steps without stopping to ask anyone. Every choice below is decided:
 
-- **Branch:** `dev/3.0`.
+- **Branch:** `dev`.
 - **VPS operating system:** Linux (Ubuntu 22.04 or 24.04). On another Debian-based distro, the same
   commands work. On a Windows VPS, install WSL2 Ubuntu 24.04, set `networkingMode=mirrored` in
   `%USERPROFILE%\.wslconfig`, restart WSL, and run everything inside it. On a Red Hat family distro,
@@ -132,7 +132,7 @@ Work through the steps without stopping to ask anyone. Every choice below is dec
 ### 1. VPS setup (about 10 minutes)
 
 ```bash
-git clone --branch dev/3.0 https://github.com/Vonsek/AmericasM.git
+git clone --branch dev https://github.com/Vonsek/AmericasM.git
 cd AmericasM/tools/loadtest/vps
 sudo ./setup.sh        # must end with "SETUP OK"
 ```
@@ -235,7 +235,7 @@ The game PC writes `%USERPROFILE%\americasm-loadtest-client\client-<time>.zip` w
 ### 6. The pull request
 
 1. Fork `Vonsek/AmericasM` (or push directly if you have access), branch from
-   `dev/3.0`, name it `loadtest/results-<date>`.
+   `dev`, name it `loadtest/results-<date>`.
 2. Put everything under `loadtest-results/<date>/`:
    - every `suite-*.tar.gz` (split files over 95 MB with `split -b 90m`);
    - the extracted `SUITE.md` and each run's `report.md`, `report.html`, `stages.csv`;
@@ -245,9 +245,9 @@ The game PC writes `%USERPROFILE%\americasm-loadtest-client\client-<time>.zip` w
    sizing table as a Markdown table), with the
    numbers that back each answer (stage, metric, value, file). Line up the game's `netfeel.csv`
    times with `stages/marks.txt` to say what the player felt at each player count.
-4. Open the PR against `dev/3.0` titled `Load test results: 1024 players (<date>)`.
+4. Open the PR against `dev` titled `Load test results: 1024 players (<date>)`.
 5. Fixes are welcome but optional: one commit per fix in the same PR, each with a before/after run
-   of the same scenario. Never push to `dev/3.0` or `main` directly.
+   of the same scenario. Never push to `dev` or `main` directly.
 
 Repo rules that still apply: no secrets, server addresses or private chat in Git
 (`collect.sh` already strips them; check `git diff --stat` and grep for your VPS IP before pushing);

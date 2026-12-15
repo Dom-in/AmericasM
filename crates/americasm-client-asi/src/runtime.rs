@@ -804,7 +804,19 @@ fn poll_gameplay_control_edges(prev_mask: &mut u16, suppressed: bool) -> BTreeSe
 /// check. Main script thread only.
 fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
     for plan in rt.resources.take_stream_plans() {
-        rt.engine_stream.queue(plan);
+        // Nothing is handed to the game's loader unless the player allowed it for this server.
+        if rt.stream_answer_for_session() == Some(crate::stream_consent::Choice::Allow) {
+            rt.engine_stream.queue(plan);
+        } else {
+            crate::diag_log::log(
+                "stream_skipped",
+                &format!(
+                    "resource={} files={} (not allowed by the player for this server)",
+                    plan.resource,
+                    plan.files.len()
+                ),
+            );
+        }
     }
     let proof = rt.stream_proof_requested.take();
     if proof.is_none() && !rt.engine_stream.has_pending() {
@@ -2434,6 +2446,14 @@ pub struct AsiRuntime {
     join_ready: bool,
     join_last_step: Option<crate::join_gate::JoinStep>,
     join_failures_shown: Vec<(String, String)>,
+    /// Remembered answers to "load this server's own game files?" (read on first use).
+    stream_consent: Option<crate::stream_consent::ConsentStore>,
+    /// The answer for the server this session is connected to.
+    stream_answer: Option<crate::stream_consent::Choice>,
+    /// The question the loading screen shows right now.
+    stream_prompt_shown: Option<crate::stream_consent::Prompt>,
+    /// The saved server list was already checked for this connection's server.
+    stream_verified_checked: bool,
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
@@ -3441,6 +3461,10 @@ impl AsiRuntime {
             join_ready: false,
             join_last_step: None,
             join_failures_shown: Vec::new(),
+            stream_consent: None,
+            stream_answer: None,
+            stream_prompt_shown: None,
+            stream_verified_checked: false,
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
@@ -3493,6 +3517,37 @@ impl AsiRuntime {
             last_restart_notice_key: None,
             pending_reconnect_priority_token: None,
         }
+    }
+
+    fn stream_consent_store(&mut self) -> &mut crate::stream_consent::ConsentStore {
+        if self.stream_consent.is_none() {
+            let dir = self.data_mp_dir();
+            self.stream_consent = Some(crate::stream_consent::ConsentStore::load(&dir));
+        }
+        self.stream_consent.get_or_insert_with(Default::default)
+    }
+
+    /// The player's answer for the connected server: this session's, else the remembered one.
+    fn stream_answer_for_session(&mut self) -> Option<crate::stream_consent::Choice> {
+        if self.stream_answer.is_none() {
+            let endpoint = self.last_connected_endpoint.clone();
+            self.stream_answer = self.stream_consent_store().get(&endpoint);
+        }
+        if self.stream_answer.is_none() && !self.stream_verified_checked {
+            // Servers the directory owner verified load their files without the question. The
+            // saved server list is read once per connection, never per tick.
+            self.stream_verified_checked = true;
+            let cache = self.data_mp_dir().join("masterlist_cache.txt");
+            let verified = americasm_browser::cached_verified_endpoints(&cache);
+            if crate::stream_consent::is_verified(&self.last_connected_endpoint, &verified) {
+                crate::diag_log::log(
+                    "stream_consent",
+                    &format!("server={} verified by the directory", self.last_connected_endpoint),
+                );
+                self.stream_answer = Some(crate::stream_consent::Choice::Allow);
+            }
+        }
+        self.stream_answer
     }
 
     fn data_mp_dir(&self) -> PathBuf {
@@ -5356,6 +5411,23 @@ fn drain_overlay_commands(in_script_tick: bool) {
                     );
                 }
             }
+            OverlayCommand::AnswerStreamContent(allow) => {
+                if let Ok(mut rt) = runtime_lock().lock() {
+                    let choice = if allow {
+                        crate::stream_consent::Choice::Allow
+                    } else {
+                        crate::stream_consent::Choice::Skip
+                    };
+                    let endpoint = rt.last_connected_endpoint.clone();
+                    rt.stream_consent_store().set(&endpoint, choice);
+                    rt.stream_answer = Some(choice);
+                    rt.stream_prompt_shown = None;
+                    crate::diag_log::log(
+                        "stream_consent",
+                        &format!("server={endpoint} answer={choice:?}"),
+                    );
+                }
+            }
             OverlayCommand::Disconnect => {
                 let _ = disconnect("console disconnect");
             }
@@ -6265,6 +6337,9 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 crate::boot_guard::mark(crate::boot_guard::Stage::Connected);
                 rt.connected_at = Some(Instant::now());
                 rt.last_connected_server_name = server_info.name.clone();
+                rt.stream_answer = None;
+                rt.stream_prompt_shown = None;
+                rt.stream_verified_checked = false;
                 rt.entered_world_notified = false;
                 rt.join.reset(Instant::now());
                 rt.join_ready = false;
@@ -7240,6 +7315,24 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
         rt.join_failures_shown = failures;
     }
 
+    // A server that sends its own game files waits for the player's answer before the world.
+    let asking = if step == JoinStep::ResourceList {
+        None
+    } else {
+        let prompt = rt.resources.stream_prompt();
+        (prompt.files > 0 && rt.stream_answer_for_session().is_none()).then_some(prompt)
+    };
+    if asking != rt.stream_prompt_shown {
+        if let Some(p) = &asking {
+            crate::diag_log::log(
+                "stream_consent_asked",
+                &format!("files={} bytes={}", p.files, p.bytes),
+            );
+        }
+        crate::overlay_d3d12::notify_stream_consent(asking.clone());
+        rt.stream_prompt_shown = asking.clone();
+    }
+
     if rt.join_last_step != Some(step) {
         match step {
             JoinStep::ResourceList | JoinStep::Downloading | JoinStep::ResourcesFailed => {
@@ -7270,7 +7363,7 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
             stalled_secs,
         }));
     }
-    step == JoinStep::Enter
+    step == JoinStep::Enter && asking.is_none()
 }
 
 /// Hands the session's native blips to the next script tick, which removes them from the
