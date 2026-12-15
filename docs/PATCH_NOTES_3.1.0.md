@@ -10,6 +10,13 @@
 - **Motel rooms and other story-locked doors open.** Doors the story keeps shut, such as the Starlet Motel rooms, can be opened in multiplayer. Server owners can keep them shut with `disable_open_interiors = true` under `[story]`.
 - **Invisible players fixed.** A player whose nametag you could see without a body, or whose car drove with an empty driver's seat, now shows up.
 - **Crowds.** In a crowd, the players around you no longer pop in and out.
+- **Spawning.** You no longer fall through the ground or walk off and die right after loading in: the spawn holds until the ground under you has loaded.
+- **Cars at rest.** A car standing still with someone inside no longer jitters on other screens, and parked cars stay put.
+- **Shared street cars.** A street car that becomes a server car opens normally unless a script locked it.
+- **Server loading screens.** Servers can show their own loading screen while the world and your spawn load.
+- **Downloads stay.** Server files you already downloaded stay cached between joins, so rejoining is quick.
+- **Earrings and piercings** in the Creator's Accessory slot.
+- **Large script uploads.** A client script that sends a large value in parts no longer loses parts or disconnects you.
 - **Install folder.** Installing into a new folder now moves your Play shortcut and join links there, and updates no longer move them back to an older AmericasM folder.
 
 ## Script makers
@@ -29,6 +36,7 @@
 - **`americasm-server --check-config` and `--version`.** Check a config without starting the server.
 - **`--json` for `americasm-cli validate`, `asset-check` and `doctor`**, for CI pipelines.
 - **Discord Rich Presence natives** for client scripts, and more server car, seat and health natives and client fades for converted resources.
+- **Fuel and number plate natives** for client scripts and converted resources.
 - **Voice.** Voice targets stay inside the speaker's instance, and voice routing does less work per listener.
 - **Fixes and speed-ups.** An HTTP response from an allowed host can no longer crash a resource's web requests, fewer bytes are re-encoded per player each tick, and typed network events cost less when no script listens for them. The stress tool judges movement by the time between samples.
 
