@@ -461,11 +461,7 @@ impl VoiceRouter {
         let max_dist = range.max_distance_m();
         let max_dist_sq = max_dist * max_dist;
         for &(lid, lpos_opt, l_bucket) in listeners {
-            if lid == speaker_id
-                || l_bucket != speaker_bucket
-                || self.is_listener_muting(lid, speaker_id)
-                || out.contains(&lid)
-            {
+            if lid == speaker_id || l_bucket != speaker_bucket {
                 continue;
             }
             let Some(lpos) = lpos_opt else {
@@ -475,7 +471,11 @@ impl VoiceRouter {
             let dy = lpos[1] - spos[1];
             let dz = lpos[2] - spos[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            if dist_sq <= max_dist_sq {
+            // Range test first: the mute hash lookup and `out` scan only run for in-range peers.
+            if dist_sq <= max_dist_sq
+                && !self.is_listener_muting(lid, speaker_id)
+                && !out.contains(&lid)
+            {
                 out.push(lid);
             }
         }
