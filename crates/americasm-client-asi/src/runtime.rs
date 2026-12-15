@@ -5129,6 +5129,75 @@ pub fn try_attach_host(base: usize, size: usize) -> bool {
     attach_discovered(title)
 }
 
+/// A script tick at least this long gets a `slow_tick` line naming the slow steps.
+const SLOW_TICK: Duration = Duration::from_millis(250);
+/// How many `slow_tick` lines one process writes.
+const SLOW_TICK_LINES: u32 = 40;
+/// Steps shorter than this are left out of a `slow_tick` line.
+const SLOW_TICK_PART: Duration = Duration::from_millis(5);
+static SLOW_TICK_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// The current script tick's checkpoints: source line and the time it was reached.
+    static TICK_MARKS: std::cell::RefCell<Vec<(u32, Instant)>> =
+        std::cell::RefCell::new(Vec::with_capacity(64));
+}
+
+/// Starts the checkpoint list for a script tick entered at `entered`.
+fn tick_marks_begin(entered: Instant) {
+    TICK_MARKS.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            m.clear();
+            m.push((0, entered));
+        }
+    });
+}
+
+/// Notes that the script tick reached source line `line` (`tick_mark(line!())`). Cheap: one
+/// clock read and a push into a list that keeps its capacity.
+#[inline]
+fn tick_mark(line: u32) {
+    TICK_MARKS.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut()
+            && m.len() < 256
+        {
+            m.push((line, Instant::now()));
+        }
+    });
+}
+
+/// A tick that took `spent` ends. A slow one logs each step of 5 ms or more as
+/// `from_line-to_line:ms`, so the log names the code that held the game's main thread.
+fn tick_marks_end(spent: Duration, paused: bool) {
+    if spent < SLOW_TICK || SLOW_TICK_LOGGED.load(Ordering::Relaxed) >= SLOW_TICK_LINES {
+        return;
+    }
+    let parts = TICK_MARKS.with(|m| {
+        let Ok(m) = m.try_borrow() else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for w in m.windows(2) {
+            let d = w[1].1.saturating_duration_since(w[0].1);
+            if d >= SLOW_TICK_PART {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(&format!("{}-{}:{:.0}", w[0].0, w[1].0, d.as_secs_f32() * 1000.0));
+            }
+        }
+        out
+    });
+    let n = SLOW_TICK_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::diag_log::log(
+        "slow_tick",
+        &format!(
+            "ms={:.0} paused={paused} n={n} parts=[{parts}]",
+            spent.as_secs_f32() * 1000.0
+        ),
+    );
+}
+
 /// Captures `CTheScripts::UpdateAll`'s `cl` argument before the call runs (`cl != 0` = active
 /// gameplay tick, `cl == 0` = paused/loading).
 extern "C" fn on_script_tick_before(regs: *mut HookRegs, _user: usize) {
@@ -5150,21 +5219,27 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_script_tick_after", (), || {
         let entered = Instant::now();
         record_script_tick_heartbeat();
+        tick_marks_begin(entered);
         let paused = !ACTIVE_SCRIPT_TICK.load(Ordering::Relaxed);
         if !paused {
             // SAFETY: running on the live RAGE9 main script thread; 1 ns fast-path when queue empty.
             let _ = unsafe { crate::native_invoker::drain_on_script_thread() };
+            tick_mark(line!());
             // SAFETY: as above, outside any native.
             unsafe { crate::native_notify::drain_on_script_thread() };
+            tick_mark(line!());
         }
         // Client scripts may call game natives only inside an active (non-paused) script tick on
         // this thread; during loading screens / pause menu (`paused == true`) natives are refused.
         let native_scope = crate::native_table::ScriptTickScope::enter(!paused);
         run_script_tick_inner(paused);
         drop(native_scope);
+        tick_mark(line!());
+        let spent = entered.elapsed();
         if !paused {
-            crate::perf_stats::record_tick(entered.elapsed());
+            crate::perf_stats::record_tick(spent);
         }
+        tick_marks_end(spent, paused);
     });
 }
 
@@ -7123,9 +7198,11 @@ fn run_script_tick_inner(paused: bool) {
         return;
     }
 
+    tick_mark(line!());
     // Cached `VirtualQuery` answers live at most one tick (see `bump_page_cache_epoch`).
     crate::discovery::bump_page_cache_epoch();
     drain_overlay_commands(true);
+    tick_mark(line!());
 
     let Ok(mut rt) = runtime_lock().try_lock() else {
         return;
@@ -7135,14 +7212,17 @@ fn run_script_tick_inner(paused: bool) {
         return;
     };
     release_pending_native_blips(&mut rt, &title);
+    tick_mark(line!());
 
     if !paused {
         drain_deferred_script_net_events(&mut rt);
     }
+    tick_mark(line!());
     poll_transport_and_events(&mut rt);
     if !paused {
         drain_deferred_script_net_events(&mut rt);
     }
+    tick_mark(line!());
     // A disconnect seen by this poll is released on this same game-thread tick.
     release_pending_native_blips(&mut rt, &title);
     sync_voice_channel_from_bags(&mut rt);
@@ -7151,6 +7231,7 @@ fn run_script_tick_inner(paused: bool) {
     let now = Instant::now();
     rt.frame_times.tick(now);
 
+    tick_mark(line!());
     // Advance the Save-Free Native RAGE9 Boot state machine on the main script tick thread
     // BEFORE `if paused { return; }` so it can stream collision, spawn/unfreeze `LOCAL_PLAYER`,
     // dismiss `CLoadingScreens`, fade in layers 0 & 2, and clear stuck pause flags on an empty `data-mp\`.
@@ -7168,13 +7249,16 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    tick_mark(line!());
     // Which pause screens are up, for the mouse on the pause map and menu.
     crate::pad_input::sync_from_tick(title.base, title.base + title.resolved.g_blip_pool);
+    tick_mark(line!());
     // What the trimmed pause menu hid, once per menu build.
     if crate::pause_trim::installed() {
         crate::pause_trim::tick(crate::pause_ui::pause_menu_visible(title.base));
     }
 
+    tick_mark(line!());
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
         crate::overlay_d3d12::set_game_paused(true);
@@ -7192,10 +7276,12 @@ fn run_script_tick_inner(paused: bool) {
         return;
     }
 
+    tick_mark(line!());
     // Safely read LOCAL_PLAYER (untagged) and verify `in_play` (not on loading/frontend/pause UI
     // + present in `PED_POOL`). When Save-Free Boot has reached `Ready`, enter `world_ready`
     // immediately; otherwise wait `WORLD_READY_SETTLE` (5 s) as safe fallback.
     let frontend_or_paused = is_frontend_or_paused(title.base, &title.extended_sync);
+    tick_mark(line!());
     // The overlay also steps aside while the pause menu, map or settings are open: in MP the
     // game keeps running under them, so its own pause flags stay off.
     let pause_menu_visible = crate::pause_ui::pause_menu_visible(title.base);
@@ -7366,11 +7452,13 @@ fn run_script_tick_inner(paused: bool) {
         unsafe { crate::hud_script_probe::tick(title.base, &title.combat_veh_sync, now) };
     }
 
+    tick_mark(line!());
     // Custom content: mount each resource's stream folder and register its files with the
     // engine streamer, here on the main thread once the engine's own content is mounted.
     if rt.world_ready {
         process_engine_stream(&mut rt, &title);
     }
+    tick_mark(line!());
     // No idle cinematic zoom: it cut to a blurred close-up after about 75 s without input, in the
     // Creator and in the world. Zero the gameplay camera's no-input timer every frame.
     if rt.world_ready
@@ -7382,6 +7470,7 @@ fn run_script_tick_inner(paused: bool) {
         // SAFETY: the live camera director; the u32 was checked writable just above.
         unsafe { ((dir + GAMEPLAY_DIR_IDLE_MS_OFF) as *mut u32).write_unaligned(0) };
     }
+    tick_mark(line!());
     // The server's story switches (`server.toml` `[story]`) win over the local config, so every
     // player on a server runs the same rules.
     let story_bits = match rt.transport.state_bags().get(
@@ -7405,6 +7494,7 @@ fn run_script_tick_inner(paused: bool) {
             crate::story_purge::sync_switches(true, &switches);
         }
     }
+    tick_mark(line!());
     // The server's `[characters]` rules for the Creator's character list.
     if crate::overlay_d3d12::is_creator_open()
         && let Some(americasm_proto::state_bag::BagValue::Str(rules)) =
@@ -7416,6 +7506,7 @@ fn run_script_tick_inner(paused: bool) {
         let (game, locked) = americasm_proto::ped_catalog::decode_character_rules(rules);
         crate::overlay_d3d12::set_creator_character_rules(game, locked);
     }
+    tick_mark(line!());
     // Server-owner police switches: scanner chatter (police_chatter, off by default) and the
     // wanted level (nable_wanted_police). Without them the singleplayer police arrest players.
     if rt.world_ready && in_play {
@@ -7479,6 +7570,7 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    tick_mark(line!());
     // A ped fresh from a model swap that starts at its dead line reads as dead: give it the
     // player's health (a downed player's held-down health) before anything reads its state.
     if let Some(until) = rt.local_swap_health_until {
@@ -7527,6 +7619,7 @@ fn run_script_tick_inner(paused: bool) {
     } else {
         (None, None)
     };
+    tick_mark(line!());
     // The server's highlight and focus mode switches, on the player's own character.
     if rt.world_ready && in_play {
         let switches = rt.config.switches;
@@ -7542,6 +7635,7 @@ fn run_script_tick_inner(paused: bool) {
             });
         }
     }
+    tick_mark(line!());
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.
     if rt.world_ready && in_play && crate::ability_probe::active() {
         let cv = &title.combat_veh_sync;
@@ -7560,6 +7654,7 @@ fn run_script_tick_inner(paused: bool) {
             crate::ability_probe::tick(input, now);
         }
     }
+    tick_mark(line!());
     // L9 Streamer Mode Car-Radio Suppression: cleanly suppress/mute in-car radio while Streamer
     // Mode (`Page Down`) is active and restore radio state when turned off, leaving game SFX and
     // `americasm-voice` 100% live (NEVER touching `process_audio` WASAPI session mute!).
@@ -7710,6 +7805,7 @@ fn run_script_tick_inner(paused: bool) {
         });
         rt.dead_threshold_at = Some(now);
     }
+    tick_mark(line!());
     // Server health is the engine's alive band (above the dead line, up to full) on 0..=100,
     // counted from our last write in case the engine does not read back exactly what we wrote.
     let engine_hp = crate::world_sync::EngineHealthScale {
@@ -7723,6 +7819,7 @@ fn run_script_tick_inner(paused: bool) {
     health_ref.capture(engine_hp, now);
     let ref_health = health_ref.server_health(engine_hp, SERVER_FULL_HEALTH);
     rt.local_health_server = if rt.local_downed { 0.0 } else { ref_health };
+    tick_mark(line!());
     // Own health to the server: damage it never saw (falls, crashes, NPCs). On change at most
     // four times a second, and every 5 s regardless.
     if in_play
@@ -7761,6 +7858,7 @@ fn run_script_tick_inner(paused: bool) {
             rt.last_vitals_sent = Some((now, hp));
         }
     }
+    tick_mark(line!());
     // Which seat the game puts us in, and what the car's seat list holds (the other players
     // see the seat we send).
     let seat_key = local_veh_ptr.zip(local_state.as_ref().map(|s| s.seat_idx));
@@ -7801,6 +7899,7 @@ fn run_script_tick_inner(paused: bool) {
             );
         }
     }
+    tick_mark(line!());
     // Another player holds the seat the game just put us in: pressing F at a car someone drives
     // makes the game pull their character out on this screen, while the server keeps them in
     // the seat and rejects ours. Move over to a free seat (or out) so both screens agree.
@@ -7883,6 +7982,7 @@ fn run_script_tick_inner(paused: bool) {
     } else {
         rt.seat_yield = None;
     }
+    tick_mark(line!());
     // A ped that is still engine-dead right after a server respawn will not come back (seen
     // after being teleported into a car): each respawn ended in a new death. Recreate the
     // player ped instead and put the new one on the respawn spot.
@@ -7919,6 +8019,7 @@ fn run_script_tick_inner(paused: bool) {
             ),
         );
     }
+    tick_mark(line!());
     // A death in the Creator stays local: the server's respawn would take the player out of it.
     // The ped is made again from its model, which gives it full health.
     let in_creator = crate::overlay_d3d12::is_creator_open();
@@ -7937,6 +8038,7 @@ fn run_script_tick_inner(paused: bool) {
             &format!("recreating ped model=0x{:016x}", lp.ped_model),
         );
     }
+    tick_mark(line!());
     // Environmental death (fall, crash, NPC): the engine reports the ped dead while no server
     // kill put us in the downed state. Report it once so the server's death-respawn flow runs,
     // and hold the ped downed instead of letting the singleplayer flow revive it on the spot.
@@ -8036,6 +8138,7 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    tick_mark(line!());
     // Execute queued authoritative server spawn, teleport, health, downed/revive, and weapon directives!
     if rt.world_ready && in_play {
         // The game itself killed the ped (a car, a fall): its own death runs on the body until the
@@ -9357,6 +9460,7 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    tick_mark(line!());
     // Detect local weapon fire (via `weapon_fire_event_site` hook or fallback trigger edge)
     // and emit `ReliableMsg::WeaponFire(WeaponFireEvent)` to server `LagCompensator`.
     // Strictly suppressed whenever Chat, F8 Console, focused NUI, or Pause Menu has focus!
@@ -9367,6 +9471,7 @@ fn run_script_tick_inner(paused: bool) {
         PENDING_LOCAL_SHOTS.store(0, Ordering::Release);
         rt.prev_fire_key_down = false;
     }
+    tick_mark(line!());
     // Save-free boot skips the title's "press A" engage: attach the keyboard pad to user 0.
     if rt.world_ready {
         let foreground = game_window_is_foreground();
@@ -9425,9 +9530,11 @@ fn run_script_tick_inner(paused: bool) {
             crate::diag_log::log("emote_local", "stopped by a move key");
         }
     }
+    tick_mark(line!());
     // No Space tap train: with the movement context reset above, holding Shift sprints as in
     // singleplayer, and the train only made the player hop. Space stays a plain jump.
     crate::sprint_assist::set_allowed(false);
+    tick_mark(line!());
     // UI owns the keyboard (chat, console, Creator, browser, focused NUI): the game's own
     // pause menu is not UI of ours, so it keeps its keys.
     let (_, nui_owns_keys, overlay_owns_keys) =
@@ -9556,6 +9663,7 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    tick_mark(line!());
     // Bug #2: Cleanly reset local ped state (weapons, vehicle seat, position, health, freeze)
     // after `end_session_state()` before any state is transmitted to a new server.
     let mut ran_local_session_reset = false;
@@ -9840,6 +9948,7 @@ fn run_script_tick_inner(paused: bool) {
         let _ = rt.transport.send_local_state(state);
     }
 
+    tick_mark(line!());
     // Standalone AOB-resolved remote-ped, remote-vehicle 6-DOF, and server clock/weather sync!
     if rt.world_ready && in_play {
         if rt.pending_despawn_all {
@@ -10916,6 +11025,7 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    tick_mark(line!());
     // Periodic non-destructive World Map story-blip sweep (1 Hz) when enabled.
     if rt.world_ready
         && in_play
