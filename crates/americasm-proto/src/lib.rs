@@ -174,6 +174,7 @@ pub use shared_npc::{
     LocalNpcEntry, MAX_NPC_ASSIGNS_PER_EVENT, MAX_NPC_COORD_ABS, MAX_NPC_DESPAWNS_PER_EVENT,
     MAX_NPC_SPEED_MPS, MAX_NPCS_PER_LOCAL_BATCH, MAX_NPCS_PER_SNAPSHOT_PACKET,
     MAX_OWNED_NPCS_PER_PLAYER, NpcAssignment, NpcDamageWire, SHARED_NPC_MIGRATION_HYSTERESIS_M,
+    SHARED_NPC_OWNER_STALE_SECS,
     SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, decode_npc_assignments, decode_npc_despawns,
     encode_npc_assignments, encode_npc_despawns, npc_flags, npc_vel_is_nonzero,
     pack_npc_heading_i16, pack_npc_pos_9b, pack_npc_vel_6b, unpack_npc_heading_i16,

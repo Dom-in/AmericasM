@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use americasm_proto::{
     LocalNpcBatch, LocalNpcEntry, MAX_OWNED_NPCS_PER_PLAYER, NetEntityId, NpcAssignment,
     NpcDamageWire, OwnershipEpochWire, PlayerId, SHARED_NPC_MIGRATION_HYSTERESIS_M,
-    SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, lerp_angle, npc_flags,
+    SHARED_NPC_OWNER_STALE_SECS, SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, lerp_angle, npc_flags,
 };
 
 /// Maximum remote shared NPC copies spawned simultaneously on one client.
@@ -31,10 +31,20 @@ pub const OWNED_NPC_RANK_HYSTERESIS_M: f32 = 8.0;
 /// migration hysteresis) so peds oscillating around 120 m are not dropped and re-registered.
 pub const OWNED_NPC_KEEP_RADIUS_M: f32 =
     SHARED_NPC_SCOPE_RADIUS_M + SHARED_NPC_MIGRATION_HYSTERESIS_M;
-/// Retention window for dormant owned bindings pushed past the 24-NPC edge (matches server
-/// `NPC_OWNER_STALE_SECS = 6 s`) so a ped re-entering keeps its `local_id`, `net_id`, and
-/// `owner_epoch` instead of spawning a duplicate ghost or freezing for 6 s.
-pub const OWNED_NPC_BINDING_GRACE: Duration = Duration::from_secs(6);
+/// Retention window for dormant owned bindings pushed past the 24-NPC edge, so a ped re-entering
+/// keeps its `local_id`, `net_id`, and `owner_epoch` instead of spawning a duplicate ghost.
+///
+/// It must end well before the server gives up on an NPC nobody reports
+/// ([`SHARED_NPC_OWNER_STALE_SECS`]). A binding that outlived the server's record would go back
+/// to reporting an id the server no longer knows, and every later update would be thrown away.
+pub const OWNED_NPC_BINDING_GRACE: Duration = Duration::from_secs(4);
+/// Least time the binding grace must end before the server's stale timeout, covering one batch
+/// interval, the trip to the server and a late server tick.
+pub const OWNED_NPC_BINDING_GRACE_MARGIN_SECS: u64 = 2;
+const _: () = assert!(
+    OWNED_NPC_BINDING_GRACE.as_secs() + OWNED_NPC_BINDING_GRACE_MARGIN_SECS
+        <= SHARED_NPC_OWNER_STALE_SECS
+);
 /// Hard cap on total retained owned bindings (active + dormant) to bound memory strictly.
 const MAX_RETAINED_OWNED_BINDINGS: usize = 64;
 /// Distance threshold (meters) beyond which a remote NPC copy snaps instead of interpolating.
@@ -205,6 +215,10 @@ pub struct OwnedNpcBinding {
     pub active: bool,
     /// Last instant this ped was selected in the active owned set.
     pub last_selected_at: Instant,
+    /// The server finished with this NPC while it lay dead here (its corpse time ran out). The
+    /// body is still in the local pool, so the binding stays to keep it from being registered
+    /// again as a new NPC, but it is no longer reported.
+    pub retired: bool,
 }
 
 /// Locally spawned copy of a remote-owned shared NPC.
@@ -460,6 +474,7 @@ impl SharedNpcClient {
                         last_pos: pos,
                         active: true,
                         last_selected_at: Instant::now(),
+                        retired: false,
                     };
                     let was_active = self
                         .owned_by_handle
@@ -527,10 +542,19 @@ impl SharedNpcClient {
                     continue;
                 }
                 let d2 = dist_sq_3d(local_pos, p.pos);
-                let is_active_owned = self
-                    .owned_by_handle
-                    .get(&p.handle)
-                    .is_some_and(|b| b.active);
+                let mut is_active_owned = false;
+                if let Some(b) = self.owned_by_handle.get_mut(&p.handle) {
+                    if b.retired {
+                        let still_dead = (p.flags & npc_flags::DEAD) != 0 || p.health == 0;
+                        if still_dead {
+                            // The body is still around: keep remembering it, report nothing.
+                            b.last_selected_at = now;
+                            continue;
+                        }
+                        b.retired = false;
+                    }
+                    is_active_owned = b.active;
+                }
                 let max_sq = if is_active_owned { keep_sq } else { enter_sq };
                 if d2 > max_sq {
                     continue;
@@ -553,8 +577,9 @@ impl SharedNpcClient {
         }
 
         // Hysteresis retention: keep bindings that drop past the 24-NPC edge dormant for
-        // `OWNED_NPC_BINDING_GRACE` (6 s) so re-entering peds preserve their `local_id`, `net_id`,
-        // and `owner_epoch` instead of triggering duplicate registration / 6 s frozen ghosts.
+        // `OWNED_NPC_BINDING_GRACE` so re-entering peds preserve their `local_id`, `net_id`,
+        // and `owner_epoch` instead of triggering duplicate registration. The grace ends before
+        // the server's stale timeout, so a kept binding never names an NPC the server dropped.
         let selected_handles = &self.scratch_selected_handles;
         let owned_by_net_id = &mut self.owned_by_net_id;
         self.owned_by_handle.retain(|&handle, binding| {
@@ -605,6 +630,7 @@ impl SharedNpcClient {
                         last_pos: ped.pos,
                         active: true,
                         last_selected_at: now,
+                        retired: false,
                     };
                     self.owned_by_handle.insert(ped.handle, b);
                     b
@@ -691,11 +717,22 @@ impl SharedNpcClient {
                 plan.to_despawn
                     .push((id, copy.ped_ptr, copy.handle, copy.vtable));
             }
-            if let Some(&handle) = self.owned_by_net_id.get(&id)
-                && self.owned_by_handle.get(&handle).is_some_and(|b| !b.active)
-            {
-                self.owned_by_net_id.remove(&id);
-                self.owned_by_handle.remove(&handle);
+            // The server no longer has an NPC we own. A dormant binding is simply forgotten.
+            // One we still report loses its id and registers again on the next batch, because
+            // the server throws away every update that names an id it does not know. A body
+            // whose corpse time ran out is not registered again.
+            if let Some(handle) = self.owned_by_net_id.remove(&id) {
+                let still_reported = self.owned_by_handle.get(&handle).is_some_and(|b| b.active);
+                if !still_reported {
+                    self.owned_by_handle.remove(&handle);
+                } else if let Some(binding) = self.owned_by_handle.get_mut(&handle) {
+                    binding.net_id = NetEntityId::NONE;
+                    binding.owner_epoch = 0;
+                    binding.retired =
+                        (binding.last_flags & npc_flags::DEAD) != 0 || binding.last_health == 0;
+                    self.last_scan_at = None;
+                    self.last_batch_sent_at = None;
+                }
             }
         }
 
@@ -1248,7 +1285,7 @@ mod tests {
             "decisively closer intruder should take the 24th active slot"
         );
 
-        // 3. 1 s later (< 6 s grace), intruder departs and ped #23 re-enters top 24.
+        // 3. 1 s later (inside the grace), intruder departs and ped #23 re-enters top 24.
         //    Its original binding (local_id, net_id, owner_epoch) MUST be preserved — never NONE!
         let t3 = t2 + Duration::from_secs(1);
         let batch4 = cli
@@ -1263,14 +1300,14 @@ mod tests {
         assert_eq!(restored.owner_epoch, edge_orig.owner_epoch);
         assert_eq!(restored.model, 0, "known net_id must not re-send model for re-registration");
 
-        // 4. Push ped #23 out again and let > 6 s elapse: stale dormant binding is pruned.
+        // 4. Push ped #23 out again and let the grace run out: the dormant binding is pruned.
         let t4 = t3 + Duration::from_millis(120);
         let _ = cli.prepare_owned_batch(local_pos, &with_close_intruder, &excluded, t4, 1460);
         let t5 = t4 + Duration::from_secs(7);
         let _ = cli.prepare_owned_batch(local_pos, &with_close_intruder, &excluded, t5, 8460);
         assert!(
             cli.owned_binding_by_net_id(edge_orig.net_id).is_none(),
-            "dormant binding must be pruned once past the 6 s server stale window"
+            "dormant binding must be pruned once its grace has run out"
         );
     }
 
@@ -1339,5 +1376,248 @@ mod tests {
         };
         assert!(cli.apply_incoming_owner_damage(&dmg).is_some());
         assert!(cli.should_scan_owned_batch(t1 + Duration::from_millis(16)));
+    }
+
+    /// Registers `count` peds at 10, 13, 16... m and hands each a server id (`100 + index`).
+    fn register_peds(
+        cli: &mut SharedNpcClient,
+        count: u32,
+        t0: Instant,
+    ) -> (Vec<ScannedAmbientPed>, LocalNpcBatch) {
+        let scanned: Vec<ScannedAmbientPed> = (0..count)
+            .map(|i| make_scanned(i, 10.0 + (i as f32) * 3.0))
+            .collect();
+        let batch = cli
+            .prepare_owned_batch([0.0, 0.0, 20.0], &scanned, &HashSet::new(), t0, 100)
+            .expect("initial batch");
+        let assigns: Vec<NpcAssignment> = batch
+            .npcs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| NpcAssignment {
+                local_id: e.local_id,
+                net_id: NetEntityId(100 + i as u32),
+                owner_epoch: 1,
+            })
+            .collect();
+        cli.apply_assignments(&assigns);
+        (scanned, batch)
+    }
+
+    #[test]
+    fn t021_reentry_at_server_stale_time_registers_again_instead_of_reporting_a_dropped_id() {
+        let local_pos = [0.0, 0.0, 20.0];
+        let excluded = HashSet::new();
+        let stale = Duration::from_secs(SHARED_NPC_OWNER_STALE_SECS);
+
+        // Walk back into the nearest 24 just before, exactly at and after the moment the server
+        // gives up on an NPC nobody reports.
+        for back_after in [
+            stale - Duration::from_millis(100),
+            stale,
+            stale + Duration::from_millis(100),
+        ] {
+            let t0 = Instant::now();
+            let mut cli = SharedNpcClient::new();
+            let (scanned, _) = register_peds(&mut cli, 24, t0);
+            let edge = *cli
+                .owned_by_handle
+                .get(&scanned[23].handle)
+                .expect("edge binding");
+            assert!(edge.net_id.is_valid());
+
+            // A much closer ped takes the 24th slot: the edge ped is no longer reported.
+            let mut crowded = scanned.clone();
+            crowded.push(make_scanned(24, 20.0));
+            let t1 = t0 + Duration::from_millis(120);
+            let pushed_out = cli
+                .prepare_owned_batch(local_pos, &crowded, &excluded, t1, 220)
+                .expect("batch without the edge ped");
+            assert!(pushed_out.npcs.iter().all(|e| e.net_id != edge.net_id));
+
+            // Scans keep running at 10 Hz while the edge ped stays outside.
+            let mut t = t1;
+            while t + OWNED_NPC_BATCH_INTERVAL < t1 + back_after {
+                t += OWNED_NPC_BATCH_INTERVAL;
+                let _ = cli.prepare_owned_batch(local_pos, &crowded, &excluded, t, 0);
+            }
+
+            // By now the server has dropped the NPC. The ped walks back in.
+            let back = cli
+                .prepare_owned_batch(local_pos, &scanned, &excluded, t1 + back_after, 9_000)
+                .expect("batch with the edge ped back");
+            assert!(
+                back.npcs.iter().all(|e| e.net_id != edge.net_id),
+                "back after {back_after:?}: must not report the id the server already dropped"
+            );
+            let fresh = back
+                .npcs
+                .iter()
+                .find(|e| !e.net_id.is_valid())
+                .expect("the returning ped registers as a new NPC");
+            assert_ne!(fresh.local_id, edge.local_id);
+            assert_eq!(
+                fresh.model, scanned[23].model,
+                "registration carries the model"
+            );
+            assert!(cli.owned_binding_by_net_id(edge.net_id).is_none());
+        }
+    }
+
+    #[test]
+    fn t021_binding_grace_ends_before_the_server_stale_timeout() {
+        let t0 = Instant::now();
+        let mut cli = SharedNpcClient::new();
+        let local_pos = [0.0, 0.0, 20.0];
+        let excluded = HashSet::new();
+        let (scanned, _) = register_peds(&mut cli, 24, t0);
+        let edge_id = cli.owned_by_handle[&scanned[23].handle].net_id;
+
+        let mut crowded = scanned.clone();
+        crowded.push(make_scanned(24, 20.0));
+        let t1 = t0 + Duration::from_millis(120);
+        let _ = cli.prepare_owned_batch(local_pos, &crowded, &excluded, t1, 220);
+
+        // Still inside the grace (counted from the last scan that selected the ped): the
+        // binding and its id are kept for a quick return.
+        let inside = t0 + OWNED_NPC_BINDING_GRACE - Duration::from_millis(50);
+        let _ = cli.prepare_owned_batch(local_pos, &crowded, &excluded, inside, 0);
+        assert!(cli.owned_binding_by_net_id(edge_id).is_some());
+
+        // Forgotten with the full safety margin left before the server times the NPC out.
+        let last_safe = t0
+            + Duration::from_secs(
+                SHARED_NPC_OWNER_STALE_SECS - OWNED_NPC_BINDING_GRACE_MARGIN_SECS,
+            );
+        let _ = cli.prepare_owned_batch(local_pos, &crowded, &excluded, last_safe, 0);
+        assert!(
+            cli.owned_binding_by_net_id(edge_id).is_none(),
+            "a dormant binding must be gone before the server can drop its NPC"
+        );
+    }
+
+    #[test]
+    fn t021_server_dropping_a_reported_npc_makes_the_owner_register_it_again() {
+        let t0 = Instant::now();
+        let mut cli = SharedNpcClient::new();
+        let local_pos = [0.0, 0.0, 20.0];
+        let excluded = HashSet::new();
+        let (scanned, first) = register_peds(&mut cli, 3, t0);
+        let dropped_id = NetEntityId(101);
+        let local_id = first.npcs[1].local_id;
+
+        // The server says it no longer has NPC 101, which this client still reports.
+        let plan = cli.reconcile_remote_targets(
+            PlayerId(1),
+            local_pos,
+            &BTreeMap::new(),
+            &[dropped_id],
+            t0 + Duration::from_millis(40),
+        );
+        assert!(
+            plan.to_despawn.is_empty(),
+            "our own pedestrian is never destroyed"
+        );
+        assert!(cli.owned_binding_by_net_id(dropped_id).is_none());
+        assert!(
+            cli.should_scan_owned_batch(t0 + Duration::from_millis(41)),
+            "the next scan must not wait for the 10 Hz slot"
+        );
+
+        // The very next batch registers the same ped again: same local id, no net id, with model.
+        let again = cli
+            .prepare_owned_batch(
+                local_pos,
+                &scanned,
+                &excluded,
+                t0 + Duration::from_millis(50),
+                150,
+            )
+            .expect("batch after the drop");
+        assert_eq!(again.npcs.len(), 3);
+        let entry = again
+            .npcs
+            .iter()
+            .find(|e| e.local_id == local_id)
+            .expect("the dropped ped is still reported");
+        assert!(
+            !entry.net_id.is_valid(),
+            "the dropped id must not be reported again"
+        );
+        assert_eq!(entry.owner_epoch, 0);
+        assert_eq!(entry.model, scanned[1].model);
+        // The other two keep their ids.
+        assert_eq!(again.npcs.iter().filter(|e| e.net_id.is_valid()).count(), 2);
+
+        // The server answers with a new id, and updates flow under it from then on.
+        cli.apply_assignments(&[NpcAssignment {
+            local_id,
+            net_id: NetEntityId(555),
+            owner_epoch: 1,
+        }]);
+        let synced = cli
+            .prepare_owned_batch(
+                local_pos,
+                &scanned,
+                &excluded,
+                t0 + Duration::from_millis(200),
+                300,
+            )
+            .expect("batch after the new assignment");
+        let entry = synced
+            .npcs
+            .iter()
+            .find(|e| e.local_id == local_id)
+            .expect("entry");
+        assert_eq!(entry.net_id, NetEntityId(555));
+        assert_eq!(entry.owner_epoch, 1);
+        assert_eq!(entry.model, 0);
+
+        // A repeat of the old notice changes nothing.
+        let _ = cli.reconcile_remote_targets(
+            PlayerId(1),
+            local_pos,
+            &BTreeMap::new(),
+            &[dropped_id],
+            t0 + Duration::from_millis(220),
+        );
+        assert!(cli.owned_binding_by_net_id(NetEntityId(555)).is_some());
+    }
+
+    #[test]
+    fn t021_server_dropping_a_dead_npc_does_not_register_the_body_again() {
+        let t0 = Instant::now();
+        let mut cli = SharedNpcClient::new();
+        let local_pos = [0.0, 0.0, 20.0];
+        let excluded = HashSet::new();
+        let (mut scanned, first) = register_peds(&mut cli, 2, t0);
+        let dead_local_id = first.npcs[0].local_id;
+
+        // Ped 0 dies and the death is reported.
+        scanned[0].health = 0;
+        scanned[0].flags = npc_flags::DEAD;
+        let t1 = t0 + Duration::from_millis(120);
+        let _ = cli.prepare_owned_batch(local_pos, &scanned, &excluded, t1, 220);
+
+        // The server's corpse time runs out and it drops the NPC.
+        let _ = cli.reconcile_remote_targets(
+            PlayerId(1),
+            local_pos,
+            &BTreeMap::new(),
+            &[NetEntityId(100)],
+            t1 + Duration::from_secs(8),
+        );
+
+        // The body stays in the local pool for a long time. It is never reported again, neither
+        // under the old id nor as a new NPC.
+        let mut t = t1 + Duration::from_secs(8);
+        for _ in 0..200 {
+            t += OWNED_NPC_BATCH_INTERVAL;
+            if let Some(batch) = cli.prepare_owned_batch(local_pos, &scanned, &excluded, t, 0) {
+                assert_eq!(batch.npcs.len(), 1, "only the living ped is reported");
+                assert_ne!(batch.npcs[0].local_id, dead_local_id);
+            }
+        }
+        assert_eq!(cli.owned_count(), 1);
     }
 }

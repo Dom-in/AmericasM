@@ -995,3 +995,110 @@ fn t021_fix6_server_rejects_dead_attacker_and_caps_damage_by_held_weapon() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn t021_owner_returning_after_the_stale_timeout_syncs_the_npc_again() {
+    let tmp = unique_temp_dir("stale_reentry");
+    let mut server = test_server(&tmp, 32);
+    let addr = server.local_addr();
+
+    let mut owner = connect_client(&mut server, addr, "EdgeOwner");
+    let mut viewer = connect_client(&mut server, addr, "EdgeViewer");
+    negotiate_caps(&mut server, &mut owner, Lmp3Capabilities::IMPLEMENTED);
+    // The viewer sees shared NPCs but, without a state packet, cannot take one over, so a stale
+    // NPC is removed instead of handed on.
+    negotiate_caps(&mut server, &mut viewer, Lmp3Capabilities::IMPLEMENTED);
+    let owner_state = PlayerState {
+        pos: [0.0, 0.0, 20.0],
+        ..PlayerState::default()
+    };
+    let _ = owner.send_local_state(&owner_state);
+    step_all(&mut server, &mut [&mut owner, &mut viewer], 10, 5);
+
+    owner
+        .send_local_npc_batch(&LocalNpcBatch {
+            tick_ms: 100,
+            npcs: vec![make_local_npc(1, 0xCAFE_0001, 10.0, 0.0)],
+        })
+        .expect("send batch");
+    step_all(&mut server, &mut [&mut owner, &mut viewer], 20, 10);
+    let assigns = owner.drain_npc_assignments();
+    assert_eq!(assigns.len(), 1);
+    let old_id = assigns[0].net_id;
+    assert_eq!(server.shared_npc_count(), 1);
+
+    // The pedestrian drops out of the owner's nearest 24: no update for the whole stale
+    // timeout. The owner itself stays connected and keeps sending its own state.
+    let quiet_until = Instant::now() + Duration::from_secs(6) + Duration::from_millis(400);
+    while Instant::now() < quiet_until {
+        let _ = owner.send_local_state(&owner_state);
+        step_all(&mut server, &mut [&mut owner, &mut viewer], 5, 10);
+    }
+    assert_eq!(
+        server.shared_npc_count(),
+        0,
+        "the unreported NPC is removed"
+    );
+    let _ = owner.drain_npc_despawns();
+
+    // The pedestrian walks back in and the owner still reports it under the old id.
+    let mut told = false;
+    for i in 0..30u32 {
+        owner
+            .send_local_npc_batch(&LocalNpcBatch {
+                tick_ms: 7_000 + i * 100,
+                npcs: vec![LocalNpcEntry {
+                    net_id: old_id,
+                    owner_epoch: 1,
+                    model: 0,
+                    ..make_local_npc(1, 0, 11.0, 0.0)
+                }],
+            })
+            .expect("send dead id");
+        step_all(&mut server, &mut [&mut owner, &mut viewer], 3, 10);
+        if owner.drain_npc_despawns().contains(&old_id) {
+            told = true;
+            break;
+        }
+    }
+    assert!(
+        told,
+        "the owner must be told that the server dropped the NPC it still reports"
+    );
+    assert_eq!(server.shared_npc_count(), 0);
+
+    // Told so, the owner registers the pedestrian again, and it syncs from then on.
+    owner
+        .send_local_npc_batch(&LocalNpcBatch {
+            tick_ms: 11_000,
+            npcs: vec![make_local_npc(1, 0xCAFE_0001, 11.5, 0.0)],
+        })
+        .expect("send registration");
+    step_all(&mut server, &mut [&mut owner, &mut viewer], 20, 10);
+    let assigns = owner.drain_npc_assignments();
+    assert_eq!(assigns.len(), 1, "the pedestrian is registered again");
+    let new_id = assigns[0].net_id;
+    assert_ne!(new_id, old_id);
+
+    owner
+        .send_local_npc_batch(&LocalNpcBatch {
+            tick_ms: 11_200,
+            npcs: vec![LocalNpcEntry {
+                net_id: new_id,
+                owner_epoch: assigns[0].owner_epoch,
+                model: 0,
+                ..make_local_npc(1, 0, 13.0, 0.0)
+            }],
+        })
+        .expect("send update");
+    step_all(&mut server, &mut [&mut owner, &mut viewer], 20, 10);
+    let npc = server
+        .shared_npc(new_id)
+        .expect("npc is back on the server");
+    assert!(
+        (npc.pos[0] - 13.0).abs() < 0.05,
+        "updates are applied again"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

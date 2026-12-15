@@ -17547,6 +17547,34 @@ impl Server {
             )
         };
         self.next_vehicle_id = next_id;
+        // The owner still reports NPCs this server has already dropped: tell it, so it forgets
+        // those ids and registers the pedestrians again.
+        if !outcome.dropped_net_ids.is_empty() {
+            let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
+            let may_notify = self
+                .clients
+                .get_mut(&client_id)
+                .is_some_and(|c| c.viewer_npcs.allow_dropped_notice(server_tick, tick_rate_hz));
+            if may_notify {
+                for payload in encode_npc_despawns(&outcome.dropped_net_ids) {
+                    let bytes = payload.len() as u64;
+                    if self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::NetEvent {
+                            sender_id: PlayerId::SERVER,
+                            target: EventTarget::Player(client_id),
+                            name: EVENT_LMP3_NPC_DESPAWN.to_owned(),
+                            payload,
+                        },
+                        now,
+                    ) {
+                        self.shared_npc_egress_bytes =
+                            self.shared_npc_egress_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+        }
         if !outcome.assignments.is_empty() {
             for payload in encode_npc_assignments(&outcome.assignments) {
                 let bytes = payload.len() as u64;

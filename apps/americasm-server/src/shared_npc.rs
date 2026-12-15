@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use americasm_proto::{
     LocalNpcBatch, MAX_NPC_COORD_ABS, MAX_NPCS_PER_SNAPSHOT_PACKET, MAX_OWNED_NPCS_PER_PLAYER,
     NetEntityId, NpcAssignment, NpcDamageWire, PlayerId, SHARED_NPC_MIGRATION_HYSTERESIS_M,
-    SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, npc_flags, npc_vel_is_nonzero,
+    SHARED_NPC_OWNER_STALE_SECS, SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, npc_flags,
+    npc_vel_is_nonzero,
 };
 
 use crate::entity_authority::{EntityAuthority, EpochOwnershipTransfer, VehicleAuthError};
@@ -27,11 +28,14 @@ pub const MAX_GLOBAL_SHARED_NPCS: usize = 1024;
 /// Seconds a dead shared NPC lingers so nearby viewers observe the death before despawn cleanup.
 pub const NPC_CORPSE_LINGER_SECS: u64 = 8;
 /// Seconds without owner updates before migrating or pruning a stale shared NPC.
-pub const NPC_OWNER_STALE_SECS: u64 = 6;
+pub const NPC_OWNER_STALE_SECS: u64 = SHARED_NPC_OWNER_STALE_SECS;
 /// Maximum distance (meters) between attacker and target NPC accepted for routed damage.
 pub const MAX_NPC_DAMAGE_RANGE_M: f32 = 160.0;
 /// Maximum damage reports accepted per attacker per second (anti-spam).
 pub const MAX_NPC_DAMAGE_REPORTS_PER_SEC: u32 = 16;
+/// Least time (milliseconds) between two "the server no longer has this NPC" notices to one
+/// owner. The owner keeps reporting until the notice arrives, so a skipped one is sent again.
+pub const NPC_DROPPED_NOTICE_INTERVAL_MS: u64 = 400;
 
 const SCOPE_RADIUS_SQ: f32 = SHARED_NPC_SCOPE_RADIUS_M * SHARED_NPC_SCOPE_RADIUS_M;
 const MIGRATE_RADIUS_M: f32 = SHARED_NPC_SCOPE_RADIUS_M + SHARED_NPC_MIGRATION_HYSTERESIS_M;
@@ -75,6 +79,7 @@ pub struct ViewerNpcState {
     known: HashMap<NetEntityId, ViewerNpcTrack>,
     damage_window_tick: u64,
     damage_window_count: u32,
+    last_dropped_notice_tick: Option<u64>,
 }
 
 impl ViewerNpcState {
@@ -82,10 +87,26 @@ impl ViewerNpcState {
         self.known.clear();
         self.damage_window_tick = 0;
         self.damage_window_count = 0;
+        self.last_dropped_notice_tick = None;
     }
 
     pub fn known_count(&self) -> usize {
         self.known.len()
+    }
+
+    /// Returns `true`, and starts the wait for the next one, when this owner may be told now
+    /// that the server no longer has NPCs it still reports.
+    pub fn allow_dropped_notice(&mut self, server_tick: u64, tick_rate_hz: u32) -> bool {
+        let hz = u64::from(tick_rate_hz.max(1));
+        let min_ticks = (hz.saturating_mul(NPC_DROPPED_NOTICE_INTERVAL_MS) / 1_000).max(1);
+        if self
+            .last_dropped_notice_tick
+            .is_some_and(|last| server_tick.saturating_sub(last) < min_ticks)
+        {
+            return false;
+        }
+        self.last_dropped_notice_tick = Some(server_tick);
+        true
     }
 }
 
@@ -97,6 +118,10 @@ pub struct NpcIngestOutcome {
     pub stale_epoch_rejects: usize,
     pub non_owner_rejects: usize,
     pub dedup_skips: usize,
+    /// Ids the owner still reports although the server no longer has that NPC (it was pruned
+    /// as stale or its corpse time ran out). The owner is told, so it stops naming a dead id
+    /// and registers the pedestrian again instead of having every update thrown away.
+    pub dropped_net_ids: Vec<NetEntityId>,
 }
 
 /// Outcome returned by [`SharedNpcManager::migrate_and_prune`] or [`SharedNpcManager::on_owner_disconnect`].
@@ -320,6 +345,11 @@ impl SharedNpcManager {
             }
 
             if resolved_net_id.is_valid() {
+                if !self.npcs.contains_key(&resolved_net_id) {
+                    out.non_owner_rejects += 1;
+                    out.dropped_net_ids.push(resolved_net_id);
+                    continue;
+                }
                 // Epoch-fenced authoritative owner update.
                 match auth.validate_owner_epoch(resolved_net_id, owner, resolved_epoch) {
                     Ok(cur_epoch) => {
@@ -612,13 +642,19 @@ impl SharedNpcManager {
         scratch.in_scope.truncate(MAX_NPCS_PER_SNAPSHOT_PACKET);
 
         // `in_scope.len() <= 24`: linear scan over u32 IDs avoids per-viewer `HashSet` builds.
+        // An NPC that left the list because this viewer now owns it is not a despawn: the
+        // viewer's game keeps simulating it, and a despawn would make it drop the id it was
+        // just handed.
         let in_scope = &scratch.in_scope;
         let despawns = &mut scratch.despawns;
+        let npcs = &self.npcs;
         viewer_state.known.retain(|&nid, _| {
             if in_scope.iter().any(|&(_, id)| id == nid) {
                 true
             } else {
-                despawns.push(nid);
+                if npcs.get(&nid).is_none_or(|npc| npc.owner != viewer_id) {
+                    despawns.push(nid);
+                }
                 false
             }
         });
@@ -1286,5 +1322,203 @@ mod tests {
             );
             assert_eq!(fwd.weapon_hash, held_weapon);
         }
+    }
+
+    #[test]
+    fn t021_owner_reporting_a_pruned_npc_is_told_and_registers_it_again() {
+        let mut mgr = SharedNpcManager::with_max_players(32);
+        let mut auth = EntityAuthority::with_max_players(32);
+        let mut next_id = 400u32;
+        let mut alloc = |_: &EntityAuthority| {
+            let id = NetEntityId(next_id);
+            next_id += 1;
+            id
+        };
+        let hz = 25u32;
+        let owner = PlayerId(1);
+        let owner_pos = [0.0, 0.0, 20.0];
+        let peers = [(owner, owner_pos, 0u32, true)];
+
+        // The owner registers one pedestrian at tick 10.
+        let res = mgr.ingest_local_batch(
+            owner,
+            0,
+            owner_pos,
+            &LocalNpcBatch {
+                tick_ms: 100,
+                npcs: vec![make_entry(7, 0x5555_1111, 10.0)],
+            },
+            10,
+            &mut auth,
+            &mut alloc,
+        );
+        let old_id = res.assignments[0].net_id;
+
+        // The pedestrian falls out of the owner's nearest 24, so no update arrives. One tick
+        // before the stale timeout the NPC is still kept, at the timeout it is removed (nobody
+        // else is near enough to take it over).
+        let stale_tick = 10 + u64::from(hz) * NPC_OWNER_STALE_SECS;
+        let early = mgr.migrate_and_prune(stale_tick - 1, hz, &peers, &mut auth);
+        assert!(early.despawned.is_empty());
+        let maint = mgr.migrate_and_prune(stale_tick, hz, &peers, &mut auth);
+        assert_eq!(maint.despawned, vec![old_id]);
+        assert!(mgr.is_empty());
+
+        // At that moment the pedestrian walks back in and the owner reports it under the old
+        // id. The update cannot be used, and the owner must hear that the id is gone.
+        let dead_report = LocalNpcBatch {
+            tick_ms: 6_100,
+            npcs: vec![LocalNpcEntry {
+                net_id: old_id,
+                owner_epoch: 1,
+                model: 0,
+                ..make_entry(7, 0, 11.0)
+            }],
+        };
+        let res = mgr.ingest_local_batch(
+            owner,
+            0,
+            owner_pos,
+            &dead_report,
+            stale_tick + 1,
+            &mut auth,
+            &mut alloc,
+        );
+        assert_eq!(res.updated, 0);
+        assert!(res.assignments.is_empty());
+        assert_eq!(res.dropped_net_ids, vec![old_id]);
+
+        // Told so, the owner registers the pedestrian again and gets a new id.
+        let res = mgr.ingest_local_batch(
+            owner,
+            0,
+            owner_pos,
+            &LocalNpcBatch {
+                tick_ms: 6_200,
+                npcs: vec![make_entry(7, 0x5555_1111, 11.5)],
+            },
+            stale_tick + 3,
+            &mut auth,
+            &mut alloc,
+        );
+        assert!(res.dropped_net_ids.is_empty());
+        assert_eq!(res.assignments.len(), 1);
+        let new_id = res.assignments[0].net_id;
+        assert_ne!(new_id, old_id);
+
+        // From then on its updates are applied again.
+        let res = mgr.ingest_local_batch(
+            owner,
+            0,
+            owner_pos,
+            &LocalNpcBatch {
+                tick_ms: 6_300,
+                npcs: vec![LocalNpcEntry {
+                    net_id: new_id,
+                    owner_epoch: res.assignments[0].owner_epoch,
+                    model: 0,
+                    ..make_entry(7, 0, 12.0)
+                }],
+            },
+            stale_tick + 5,
+            &mut auth,
+            &mut alloc,
+        );
+        assert_eq!(res.updated, 1);
+        assert!(res.dropped_net_ids.is_empty());
+        assert!((mgr.get(new_id).expect("npc").pos[0] - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn t021_update_for_an_npc_handed_to_someone_else_is_not_reported_as_dropped() {
+        let mut mgr = SharedNpcManager::with_max_players(32);
+        let mut auth = EntityAuthority::with_max_players(32);
+        let mut next_id = 500u32;
+        let mut alloc = |_: &EntityAuthority| {
+            let id = NetEntityId(next_id);
+            next_id += 1;
+            id
+        };
+        let hz = 25u32;
+        let res = mgr.ingest_local_batch(
+            PlayerId(1),
+            0,
+            [0.0, 0.0, 20.0],
+            &LocalNpcBatch {
+                tick_ms: 100,
+                npcs: vec![make_entry(7, 0x5555_1111, 10.0)],
+            },
+            10,
+            &mut auth,
+            &mut alloc,
+        );
+        let nid = res.assignments[0].net_id;
+
+        // Player 2 stands next to the NPC and already has it on screen.
+        let mut viewer = ViewerNpcState::default();
+        let first =
+            mgr.build_viewer_snapshot(PlayerId(2), [12.0, 0.0, 20.0], 0, 11, hz, &mut viewer);
+        assert_eq!(first.updates.len(), 1);
+        assert_eq!(viewer.known_count(), 1);
+
+        // The owner goes quiet for the stale timeout: the NPC is handed to player 2.
+        let peers = [
+            (PlayerId(1), [0.0, 0.0, 20.0], 0u32, true),
+            (PlayerId(2), [12.0, 0.0, 20.0], 0u32, true),
+        ];
+        let stale_tick = 10 + u64::from(hz) * NPC_OWNER_STALE_SECS;
+        let maint = mgr.migrate_and_prune(stale_tick, hz, &peers, &mut auth);
+        assert_eq!(maint.transfers.len(), 1);
+        assert_eq!(mgr.get(nid).expect("npc").owner, PlayerId(2));
+
+        // The new owner's next snapshot must not carry a despawn for the NPC it now simulates:
+        // its game would drop the id it was just handed.
+        let after = mgr.build_viewer_snapshot(
+            PlayerId(2),
+            [12.0, 0.0, 20.0],
+            0,
+            stale_tick + 1,
+            hz,
+            &mut viewer,
+        );
+        assert!(after.despawns.is_empty(), "despawns: {:?}", after.despawns);
+        assert!(after.updates.is_empty());
+        assert_eq!(viewer.known_count(), 0);
+
+        // The old owner's late update is refused, but the NPC still exists, so this is not a
+        // "dropped" notice: the ownership transfer already told that client.
+        let late = mgr.ingest_local_batch(
+            PlayerId(1),
+            0,
+            [0.0, 0.0, 20.0],
+            &LocalNpcBatch {
+                tick_ms: 6_200,
+                npcs: vec![LocalNpcEntry {
+                    net_id: nid,
+                    owner_epoch: 2,
+                    model: 0,
+                    ..make_entry(7, 0, 10.5)
+                }],
+            },
+            stale_tick + 2,
+            &mut auth,
+            &mut alloc,
+        );
+        assert_eq!(late.updated, 0);
+        assert_eq!(late.non_owner_rejects, 1);
+        assert!(late.dropped_net_ids.is_empty());
+    }
+
+    #[test]
+    fn t021_dropped_notice_is_paced_per_owner() {
+        let mut state = ViewerNpcState::default();
+        let hz = 25u32;
+        assert!(state.allow_dropped_notice(100, hz));
+        // 400 ms at 25 Hz is 10 ticks.
+        assert!(!state.allow_dropped_notice(101, hz));
+        assert!(!state.allow_dropped_notice(109, hz));
+        assert!(state.allow_dropped_notice(110, hz));
+        state.clear();
+        assert!(state.allow_dropped_notice(111, hz));
     }
 }

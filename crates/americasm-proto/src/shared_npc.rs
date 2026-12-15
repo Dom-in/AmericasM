@@ -18,6 +18,11 @@ pub const SHARED_NPC_SCOPE_RADIUS_M: f32 = 120.0;
 /// Distance hysteresis (meters) beyond [`SHARED_NPC_SCOPE_RADIUS_M`] before migrating ownership.
 pub const SHARED_NPC_MIGRATION_HYSTERESIS_M: f32 = 15.0;
 
+/// Seconds without an owner update before the server hands a shared NPC to another player or
+/// removes it. Clients must forget an NPC they stopped reporting well before this runs out, so
+/// they never go back to reporting an id the server has already dropped.
+pub const SHARED_NPC_OWNER_STALE_SECS: u64 = 6;
+
 /// Maximum NPC records per unreliable `LocalNpcBatch` packet (fits comfortably within 1200 B MTU).
 pub const MAX_NPCS_PER_LOCAL_BATCH: usize = 24;
 
