@@ -5237,14 +5237,14 @@ impl Server {
 
     /// Runs a console line that is not a built-in command as a resource command
     /// (`RegisterCommand`), the way the FiveM server console does. `true` when a resource took it.
-    pub fn dispatch_console_script_command(&mut self, line: &str) -> bool {
+    /// `Err` holds the script's error when the command exists but failed.
+    pub fn dispatch_console_script_command(&mut self, line: &str) -> Result<bool, String> {
         let mut parts = line.split_whitespace();
         let Some(name) = parts.next() else {
-            return false;
+            return Ok(false);
         };
         let args: Vec<String> = parts.map(str::to_owned).collect();
         self.dispatch_player_command(PlayerId::SERVER, name, &args, line)
-            .unwrap_or(false)
     }
 
     fn persist_ace(&self) {
@@ -6942,25 +6942,37 @@ impl Server {
                         ),
                     )
                 }
-                Err(_) if self.dispatch_console_script_command(&command) => {
-                    self.audit_log.record(
-                        "admin_http",
-                        "console",
-                        &command,
-                        "resource command",
-                    );
-                    (
-                        200,
-                        format!(
-                            r#"{{"ok":true,"command":"{}","output":"","lines":[]}}"#,
-                            escape_json_str(&command)
-                        ),
-                    )
-                }
-                Err(err) => (
-                    400,
-                    format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
-                ),
+                Err(unknown) => match self.dispatch_console_script_command(&command) {
+                    Ok(false) => (
+                        400,
+                        format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&unknown)),
+                    ),
+                    ran => {
+                        self.audit_log.record(
+                            "admin_http",
+                            "console",
+                            &command,
+                            if ran.is_ok() {
+                                "resource command"
+                            } else {
+                                "resource command failed"
+                            },
+                        );
+                        match ran {
+                            Ok(_) => (
+                                200,
+                                format!(
+                                    r#"{{"ok":true,"command":"{}","output":"","lines":[]}}"#,
+                                    escape_json_str(&command)
+                                ),
+                            ),
+                            Err(err) => (
+                                500,
+                                format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
+                            ),
+                        }
+                    }
+                },
             },
             AdminApiRequest::Announce { message } => {
                 self.broadcast_server_chat(&message);
@@ -9871,8 +9883,11 @@ impl Server {
             let quit = rcon.poll(now, |line| match ServerCommand::parse(line) {
                 Ok(Some(cmd)) => self.execute_command(cmd),
                 Ok(None) => (String::new(), false),
-                Err(_) if self.dispatch_console_script_command(line) => (String::new(), false),
-                Err(err) => (format!("Error: {err}"), false),
+                Err(unknown) => match self.dispatch_console_script_command(line) {
+                    Ok(true) => (String::new(), false),
+                    Ok(false) => (format!("Error: {unknown}"), false),
+                    Err(err) => (format!("Error: {err}"), false),
+                },
             });
             if quit {
                 self.quit_requested = true;
@@ -21351,6 +21366,58 @@ mod tests {
         });
         assert!(server.is_whitelist_only());
         server.shutdown();
+    }
+
+    /// A resource command that throws reports the script's error, not "unknown command".
+    #[test]
+    fn console_reports_a_failing_resource_command() {
+        use super::{Server, ServerConfig};
+        use crate::admin_http::AdminApiRequest;
+        let root =
+            std::env::temp_dir().join(format!("americasm_console_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("con-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"con-test\"\nversion = \"1.0.0\"\napi_version = 2\n\n[scripts]\nserver = [\"server.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("server.lua"),
+            "RegisterCommand('con_ok', function() end, false)\n\
+             RegisterCommand('con_bad', function() error('spawn refused') end, false)",
+        )
+        .unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            resources_dir: root.clone(),
+            ensured_resources: vec!["con-test".to_owned()],
+            ..ServerConfig::default()
+        })
+        .expect("bind server");
+
+        assert_eq!(server.dispatch_console_script_command("con_ok"), Ok(true));
+        assert_eq!(server.dispatch_console_script_command("con_none"), Ok(false));
+        let err = server
+            .dispatch_console_script_command("con_bad")
+            .unwrap_err();
+        assert!(err.contains("spawn refused"), "{err}");
+
+        let mut web = |command: &str| {
+            server.handle_admin_api_request(AdminApiRequest::Console {
+                command: command.to_owned(),
+            })
+        };
+        assert_eq!(web("con_ok").0, 200);
+        let (status, body) = web("con_none");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("unknown command"), "{body}");
+        let (status, body) = web("con_bad");
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("spawn refused"), "{body}");
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -514,10 +514,15 @@ fn run_server() -> std::result::Result<(), String> {
                     }
                 }
                 Ok(None) => {}
-                Err(_) if server.dispatch_console_script_command(&line) => {}
-                Err(err) => {
-                    let _ = writeln!(io::stdout(), "Error: {err}");
-                }
+                Err(unknown) => match server.dispatch_console_script_command(&line) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = writeln!(io::stdout(), "Error: {unknown}");
+                    }
+                    Err(err) => {
+                        let _ = writeln!(io::stdout(), "Error: {err}");
+                    }
+                },
             }
         }
 
