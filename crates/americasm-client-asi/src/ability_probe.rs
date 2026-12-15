@@ -82,15 +82,21 @@ pub const NATIVE_NAMES: &[(&str, u64)] = &[
     ("fullbeam", SET_VEHICLE_FULLBEAM),
 ];
 
-/// The steps `AMERICASM_ABILITY_PROBE=1` runs: both sticks as the game stands, then again with
-/// both abilities enabled and charged, then each ability started by a call, then 15 seconds in
-/// which keys pressed from outside show up as pad buttons.
+/// The steps `AMERICASM_ABILITY_PROBE=1` runs: both sticks as the game stands, again with both
+/// abilities enabled and charged, and again later, once the game's own scripts have had time
+/// to start; then ability 1 started by a call, called again and disabled, ability 0 started by
+/// a call, and 15 seconds in which keys pressed from outside show up as pad buttons.
 pub const DEFAULT_STEPS: &str = "wait:8000;state;\
 mark:sticks as is;pad:ls+rs:1500;watch:4000;\
 n:disabled:p,i0,b0;n:disabled:p,i1,b0;state;\
 n:charge:p,i0,f20,b1,b0;n:charge:p,i1,f20,b1,b0;state;\
 mark:sticks after enable and charge;pad:ls+rs:1500;watch:4000;\
+wait:15000;\
+mark:sticks late;pad:ls+rs:1500;watch:4000;\
+mark:sticks tap;pad:ls+rs:250;watch:4000;\
 mark:activate 1;n:activate:p,i1;watch:5000;\
+mark:activate 1 again;n:activate:p,i1;watch:5000;\
+mark:disable 1;n:disabled:p,i1,b1;watch:4000;n:disabled:p,i1,b0;\
 mark:activate 0;n:activate:p,i0;watch:5000;\
 mark:keys by hand now;watch:15000;\
 mark:done;state";
@@ -801,6 +807,23 @@ pub unsafe fn read_vehicle_lights(
     Some(unsafe { ((comp + LIGHTS_FLAGS_OFF) as *const u32).read_unaligned() })
 }
 
+/// Ticks in a row that came on another thread than the game's script thread.
+static OFF_THREAD_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// After this many in a row the probe runs anyway, so a game that never ticks us on the script
+/// thread still gets its marks and pad steps.
+const OFF_THREAD_LIMIT: u32 = 240;
+
+/// Whether this tick may run steps. The client's tick comes on more than one thread and natives
+/// only answer on the game's script thread: a step run elsewhere would log a native as not
+/// called and a reading as unknown, so those ticks are skipped.
+pub fn thread_ok(on_script_thread: bool) -> bool {
+    if on_script_thread {
+        OFF_THREAD_TICKS.store(0, Ordering::Relaxed);
+        return true;
+    }
+    OFF_THREAD_TICKS.fetch_add(1, Ordering::Relaxed) >= OFF_THREAD_LIMIT
+}
+
 struct MpGame {
     input: TickInput,
 }
@@ -845,7 +868,7 @@ impl Game for MpGame {
 /// # Safety
 /// Main thread only, inside the script tick. The handles in `input` are the local player's.
 pub unsafe fn tick(input: TickInput, now: Instant) {
-    if !active() {
+    if !active() || !thread_ok(crate::native_invoker::is_on_script_main_thread()) {
         return;
     }
     let Ok(mut g) = MP.lock() else { return };
@@ -989,6 +1012,8 @@ pub const TRACED: &[(&str, u64, bool)] = &[
     ("mask_add", 0xEACA_FCDC_3907_E032, true),
     ("mask_add_intensity", 0xCAC3_F6CA_6A72_1426, true),
     ("mask_remove", 0x800A_CB87_A958_7917, true),
+    ("focus_preset_off", 0xBDA0_EE0E_3985_B6EF, false),
+    ("free_focusing", IS_PLAYER_FREE_FOCUSING, false),
 ];
 
 /// Most cells of a traced call that are logged.
@@ -1420,6 +1445,19 @@ mod tests {
     }
 
     #[test]
+    fn steps_wait_for_the_script_thread_but_not_for_ever() {
+        assert!(thread_ok(true));
+        for _ in 0..OFF_THREAD_LIMIT {
+            assert!(!thread_ok(false));
+        }
+        assert!(thread_ok(false));
+        assert!(thread_ok(true));
+        assert!(!thread_ok(false));
+        // Leave the count as a fresh start for any other test.
+        assert!(thread_ok(true));
+    }
+
+    #[test]
     fn keys_are_letters_digits_or_codes() {
         assert_eq!(parse_key("h"), Some(0x48));
         assert_eq!(parse_key(" Q "), Some(0x51));
@@ -1506,8 +1544,14 @@ mod tests {
                 .iter()
                 .filter(|s| **s == Step::Pad(sticks, 1500))
                 .count(),
-            2
+            3
         );
+        assert!(steps.contains(&Step::Pad(sticks, 250)));
+        assert!(steps.contains(&Step::Native {
+            hash: SPECIAL_ABILITY_SET_DISABLED,
+            args: vec![Arg::Ped, Arg::Int(1), Arg::Bool(true)],
+            ret: Ret::Nothing,
+        }));
         assert!(steps.contains(&Step::Native {
             hash: SPECIAL_ABILITY_SET_DISABLED,
             args: vec![Arg::Ped, Arg::Int(1), Arg::Bool(false)],
