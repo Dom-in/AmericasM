@@ -1702,6 +1702,19 @@ declare function GivePlayerWeapon(targetId: number, weaponHash: number | string,
 declare function RemovePlayerWeapon(targetId: number, weaponHash: number | string): boolean;
 
 /**
+ * [shared] The vehicle's number plate text from its replicated veh:plate state bag, or an empty string when it has none.
+ * @param vehicleId Network ID of the vehicle.
+ */
+declare function GetVehiclePlate(vehicleId: number): string;
+
+/**
+ * [server] Sets the vehicle's number plate: keeps up to 8 of A-Z, 0-9, space and '-', in upper case, and stores it in the replicated veh:plate state bag. Clients apply it, and persisted vehicles keep it. Returns false for an invalid vehicle ID.
+ * @param vehicleId Network ID of the vehicle.
+ * @param text The new plate text.
+ */
+declare function SetVehiclePlate(vehicleId: number, text: string): boolean;
+
+/**
  * [server] Spawns an authoritative server vehicle with optional plate, RGB colors, health, lock state, and persistence; auto-disposed on resource stop unless opts.persist == true.
  * @param modelHash Vehicle model hash.
  * @param x World X coordinate.

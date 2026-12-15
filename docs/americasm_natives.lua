@@ -104,7 +104,6 @@ lib = {}
 ---@field GetPlayerIdentifiers fun(src: integer): string[] Returns a list containing the player's verified cta:<hex> identity (empty if offline).
 ---@field GetPlayerPed fun(playerId?: integer): integer Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID.
 ---@field GetPlayers fun(): integer[] Returns an ordered list of currently connected player IDs tracked by the compat adapter.
----@field GetVehicleNumberPlateText fun(netId: integer): string Plate text in the vehicle's veh:plate state bag, or an empty string.
 ---@field IsAceAllowed fun(src: integer, object: string): boolean Evaluates native AmericasM ACE permission for a player ID and permission object.
 ---@field IsEntityDead fun(entity: integer): boolean Returns true if the specified entity handle is dead.
 ---@field IsPedDeadOrDying fun(ped: integer, checkMelee?: boolean): boolean Returns true if the specified ped handle is dead or dying.
@@ -116,7 +115,6 @@ lib = {}
 ---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
 ---@field SetGameType fun(name: string): boolean Sets the server gametype ServerInfo ConVar.
 ---@field SetMapName fun(name: string): boolean Sets the server mapname ServerInfo ConVar.
----@field SetVehicleNumberPlateText fun(netId: integer, text: string): boolean Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag.
 
 ---@class AmericasmExports_americasm_compat_framework
 ---@field AddItem fun(src: integer, item: string, count?: integer): boolean Gives items (through americasm-inventory when it runs).
@@ -1169,6 +1167,17 @@ function GivePlayerWeapon(targetId, weaponHash, ammo) end
 ---@param weaponHash integer|string Weapon hash or name.
 ---@return boolean
 function RemovePlayerWeapon(targetId, weaponHash) end
+
+--- [shared] The vehicle's number plate text from its replicated veh:plate state bag, or an empty string when it has none.
+---@param vehicleId integer Network ID of the vehicle.
+---@return string
+function GetVehiclePlate(vehicleId) end
+
+--- [server] Sets the vehicle's number plate: keeps up to 8 of A-Z, 0-9, space and '-', in upper case, and stores it in the replicated veh:plate state bag. Clients apply it, and persisted vehicles keep it. Returns false for an invalid vehicle ID.
+---@param vehicleId integer Network ID of the vehicle.
+---@param text string The new plate text.
+---@return boolean
+function SetVehiclePlate(vehicleId, text) end
 
 --- [server] Spawns an authoritative server vehicle with optional plate, RGB colors, health, lock state, and persistence; auto-disposed on resource stop unless opts.persist == true.
 ---@param modelHash integer|string Vehicle model hash.

@@ -154,6 +154,10 @@ public static class ServerNatives
     /// <param name="name">Switch name, for example 'disable_native_weapon_wheel'.</param>
     public static bool? GetStorySwitch(string name) => Natives.Call<bool?>("GetStorySwitch", name);
 
+    /// <summary>The vehicle's number plate text from its replicated veh:plate state bag, or an empty string when it has none.</summary>
+    /// <param name="vehicleId">Network ID of the vehicle.</param>
+    public static string? GetVehiclePlate(long vehicleId) => Natives.Call<string>("GetVehiclePlate", vehicleId);
+
     /// <summary>The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock.</summary>
     public static List<object?> GetWorldTime() => Natives.Invoke("GetWorldTime");
 
@@ -321,6 +325,11 @@ public static class ServerNatives
     /// <param name="key">KVP key (1..=128 bytes, no NUL).</param>
     /// <param name="value">Signed 64-bit integer value.</param>
     public static void SetResourceKvpInt(string key, long value) => Natives.Call("SetResourceKvpInt", key, value);
+
+    /// <summary>Sets the vehicle's number plate: keeps up to 8 of A-Z, 0-9, space and '-', in upper case, and stores it in the replicated veh:plate state bag. Clients apply it, and persisted vehicles keep it. Returns false for an invalid vehicle ID.</summary>
+    /// <param name="vehicleId">Network ID of the vehicle.</param>
+    /// <param name="text">The new plate text.</param>
+    public static bool SetVehiclePlate(long vehicleId, string text) => Natives.Call<bool>("SetVehiclePlate", vehicleId, text)!;
 
     /// <summary>Sets the world clock for every player. Returns false for a time out of range.</summary>
     /// <param name="hour">Hour, 0-23.</param>
