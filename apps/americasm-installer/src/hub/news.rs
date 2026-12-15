@@ -115,7 +115,7 @@ pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
             date: "2026-12-15".to_owned(),
             tag: "Major Update".to_owned(),
             title: "AmericasM 3.0: One city, the same for everyone".to_owned(),
-            summary: "Cars, damage, seats, gunfire and pedestrians now look the same on every screen. Built-in voice with radio and phone calls, faster joining, a bigger Character Creator, a customizable interface, and a full roleplay framework with jobs, banking, shops, cars and apartments.".to_owned(),
+            summary: "Cars, damage, seats, gunfire and pedestrians now look the same on every screen. Upgraded voice with radio and phone calls, faster joining, a bigger Character Creator, a customizable interface, and a full roleplay framework with jobs, banking, shops, cars and apartments.".to_owned(),
             sections: vec![
                 NewsSection {
                     heading: "What's New".to_owned(),
@@ -126,7 +126,7 @@ pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
                         "Headlights and high beams now sync to other players.".to_owned(),
                         "Shared pedestrians: the people walking the streets near you are the same for everyone, and shooting one counts on every screen.".to_owned(),
                         "Dropped weapons: a player who goes down drops their gun, everyone sees it on the ground, and the first to grab it gets it.".to_owned(),
-                        "Built-in voice chat: whisper, talk or shout, use the radio with /radio and make phone calls with /call. Pick your microphone, headphones and push-to-talk key in the new Voice tab in Settings.".to_owned(),
+                        "Voice upgrade: whisper, talk or shout, the radio with /radio and phone calls with /call, now routed by the server. Pick your microphone, headphones and push-to-talk key in the Voice tab in Settings.".to_owned(),
                         "Story features in multiplayer: the radio wheel, highlight mode and focus mode now work, and each server decides whether they are on.".to_owned(),
                         "A bigger Character Creator with its own private world, so you can build your look without anyone walking through it.".to_owned(),
                         "Customizable interface: a new dark look for the HUD, chat, scoreboard, shops and menus that stays sharp from 1080p to 4K and ultrawide, laid out the way you like.".to_owned(),
