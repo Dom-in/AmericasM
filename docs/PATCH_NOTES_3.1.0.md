@@ -1,6 +1,6 @@
-# AmericasM 3.0.1
+# AmericasM 3.1
 
-3.0.1 is a free update for 3.0.0. Players update on their own the next time they start AmericasM. 3.0.1 servers still accept 3.0.0, 2.0.x and 1.1.x clients.
+3.1 is a free update. Players update on their own the next time they start AmericasM. 3.1 servers still accept 3.0.0, 2.0.x and 1.1.x clients.
 
 ## Players
 
@@ -12,8 +12,18 @@
 - **Crowds.** In a crowd, the players around you no longer pop in and out.
 - **Install folder.** Installing into a new folder now moves your Play shortcut and join links there, and updates no longer move them back to an older AmericasM folder.
 
+## Script makers
+
+- **Node.js for server JavaScript (opt-in).** Resources listed in `allow_node_resources` run their server `.js`, `.mjs` and `.cjs` files on Node.js 22 or newer, with npm packages and the familiar `on`, `onNet`, `emit`, `emitNet`, `exports`, `setTick` and `source`. Other JavaScript resources stay on the sandboxed runtime.
+- **Editor types.** Type stubs for all 2,111 named client natives and typed handlers for the 26 built-in events in Lua and TypeScript, plus a VS Code extension that sets them up for you.
+- **Readable script errors.** Errors name the file and line and give a hint on the usual cause, for Lua, JavaScript and C#.
+- **Coming from FiveM.** A new guide, MIGRATING_FROM_FIVEM.md, covers languages, server.cfg, the panel, natives, editor setup and what is not supported.
+
 ## Server owners
 
+- **Recipes.** One click in the panel turns a server into a ready roleplay (ASX), freeroam or race server. Your name, ports and admins are kept, and the old config is saved as `server.toml.before-recipe`.
+- **Reload on save.** With `hot_reload`, the `--dev` flag or the Reload on save switch in the panel, a running resource restarts by itself shortly after you save one of its files.
+- **Install from the Scripts page.** Search americasm.tech/scripts from the panel, look at the repository and its files, and install in one step.
 - **Restaurant food and camping props** for ASX servers: food with a shelf life that goes off, and chairs, lamps, tents and plants players can place and pick up.
 - **Server list.** Servers that listen on every address (the default `bind`) without `public_endpoint` now show up on the server list.
 - **`americasm-server --check-config` and `--version`.** Check a config without starting the server.
