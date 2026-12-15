@@ -4916,6 +4916,7 @@ impl StandaloneWorldSync {
             sanitize_f32(pos[2]),
             0.0,
         ]);
+        crate::story_moves::note_own_move(Some(pos));
         unsafe { tp(local_ped as *mut u8, &v) };
         // A teleport keeps the ped's velocity: one out of a fall lands at full fall speed.
         Self::zero_local_ped_velocity(title, local_ped);

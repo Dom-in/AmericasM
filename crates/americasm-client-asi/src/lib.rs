@@ -86,6 +86,7 @@ pub mod stability_hooks;
 pub mod stall_watch;
 pub mod story_abilities;
 pub mod story_guard;
+pub mod story_moves;
 pub mod story_purge;
 pub mod streamer_mode;
 pub mod ui_panels;

@@ -155,6 +155,9 @@ pub fn invoke(
     // its active script tick (checked above), where the VM calls handlers the same way.
     unsafe {
         let f: Handler = std::mem::transmute::<usize, Handler>(handler);
+        // A resource's call is the client's own: a hook on the native must not take it for a
+        // game script's.
+        let _own = crate::native_invoker::OwnCall::enter();
         f(&mut ctx);
     }
     let string = if want_string {

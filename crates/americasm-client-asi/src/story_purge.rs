@@ -468,9 +468,15 @@ fn on_account_picker_before(regs: &mut HookRegs, _user: usize) {
 }
 
 fn on_anim_scene_before(regs: &mut HookRegs, _user: usize) {
-    if !PURGE_ACTIVE.load(Ordering::Relaxed)
-        || !ANIM_SCENE_PURGE_ARMED.load(Ordering::Relaxed)
-        || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
+    // A scene of the main story script never starts in multiplayer, from the first frame on.
+    // Seen live with the script running, the player was held off their spot until their
+    // character was made anew, and carried to the story's start later: what a scene does
+    // with its actors.
+    let story = crate::story_guard::drops_scene();
+    if !story
+        && (!PURGE_ACTIVE.load(Ordering::Relaxed)
+            || !ANIM_SCENE_PURGE_ARMED.load(Ordering::Relaxed)
+            || !DISABLE_STORY_HUD.load(Ordering::Relaxed))
     {
         return;
     }

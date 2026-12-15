@@ -114,7 +114,61 @@ pub const GUARDED: &[Guarded] = &[
     watch("set_ped_into_vehicle", 0x61E3_F9C2_08A4_F29D),
     watch("resurrect_ped", 0x7463_9FCA_8E43_717C),
     watch("new_load_scene_start_sphere", 0x40D0_E830_AEC0_755A),
+    // How the story's own character comes and goes, and what else may carry the player along.
+    watch("change_player_to_ped", 0x0AB7_68C9_0340_657C),
+    watch("force_spawn_perschar", 0x8866_8B8D_F352_3C56),
+    watch("force_despawn_perschar", 0x093C_2D78_84DF_B077),
+    watch("delete_perschar", 0xB2A0_083F_0388_3A4B),
+    watch("delete_ped", 0x066C_9A3A_33F1_0EBF),
+    watch("task_enter_anim_scene", 0xF9BD_99BB_3DCD_64FD),
+    watch("play_entity_scripted_anim", 0xB818_030E_885E_113A),
+    watch("attach_entity_to_entity", 0x54F8_6920_9464_42C7),
+    watch("place_entity_on_ground_properly", 0x6188_D2D6_6A78_6EC4),
+    watch("update_player_teleport", 0x8D34_043E_3C62_31B9),
+    watch("task_go_straight_to_coord", 0xB0E1_9074_2894_A84B),
 ];
+
+/// What a call of the client's own to a guarded native does to where the player is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OwnMove {
+    /// Nothing.
+    None,
+    /// Moves an entity to the place in the call.
+    To([f32; 3]),
+    /// Moves a character, the call does not say where to.
+    Somewhere,
+}
+
+/// What a call to the guarded native `name` with the arguments `cells` does to where the
+/// player is, when the client or a server script makes it (`story_moves` then lets the jump be).
+pub fn own_move(name: &str, cells: &[u64]) -> OwnMove {
+    if name.starts_with("set_entity_coords") {
+        // (entity, entity, x|y, z, ...): the entity takes two cells, the place two.
+        return match (cells.get(2), cells.get(3)) {
+            (Some(xy), Some(z)) => {
+                let to = [
+                    f32::from_bits(*xy as u32),
+                    f32::from_bits((*xy >> 32) as u32),
+                    f32::from_bits(*z as u32),
+                ];
+                if to.iter().all(|c| c.is_finite()) {
+                    OwnMove::To(to)
+                } else {
+                    OwnMove::Somewhere
+                }
+            }
+            _ => OwnMove::Somewhere,
+        };
+    }
+    match name {
+        "start_player_teleport"
+        | "update_player_teleport"
+        | "network_resurrect_local_player"
+        | "resurrect_ped"
+        | "change_player_to_ped" => OwnMove::Somewhere,
+        _ => OwnMove::None,
+    }
+}
 
 /// What the guard does with one call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +209,39 @@ thread_local! {
 /// The script run hook, on a game script thread: the script about to run there.
 pub fn note_running_script(prog_hash: u32) {
     RUNNING.with(|c| c.set(prog_hash));
+}
+
+/// True while the story script is the one making a call on this thread: it is the script
+/// running here, and the call is not one the client or a server script makes.
+pub fn story_is_calling() -> bool {
+    RUNNING.with(std::cell::Cell::get) == STORY_MAIN_SCRIPT && !crate::native_invoker::in_own_call()
+}
+
+/// Test only (`AMERICASM_STORY_SCENES=on`): the story script's scenes start after all.
+static SCENES_ALLOWED: AtomicBool = AtomicBool::new(false);
+static SCENES_DROPPED: AtomicU32 = AtomicU32::new(0);
+/// How many dropped scenes get a log line.
+const SCENE_LINES: u32 = 20;
+
+/// Whether the test setting `AMERICASM_STORY_SCENES` lets the story script's scenes start.
+pub fn scenes_allowed(env: Option<&str>) -> bool {
+    env.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("on") || v == "1"
+    })
+}
+
+/// The scene start hook, on a game script thread: true when the scene about to start is the
+/// story script's and must not start. Counts and logs the scenes dropped.
+pub fn drops_scene() -> bool {
+    if !story_is_calling() || SCENES_ALLOWED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let n = SCENES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= SCENE_LINES {
+        crate::diag_log::log("story_guard", &format!("scene dropped n={n}"));
+    }
+    true
 }
 
 /// Set once every hook the story script may not run without is in place.
@@ -223,8 +310,9 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         return;
     };
     let running = RUNNING.with(std::cell::Cell::get);
-    // The usual case, as cheap as it gets: not the story script's call.
-    if running != STORY_MAIN_SCRIPT || crate::native_invoker::in_own_call() {
+    let own = crate::native_invoker::in_own_call();
+    // The usual case, as cheap as it gets: not the story script's call, and no move of ours.
+    if (running != STORY_MAIN_SCRIPT && !own) || (own && own_move(g.name, &[]) == OwnMove::None) {
         return;
     }
     let mut cells = [0u64; MAX_CELLS];
@@ -246,6 +334,15 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
             }
             n = want;
         }
+    }
+    if own {
+        // The client's or a server script's own move: the place it sends the player to is theirs.
+        match own_move(g.name, &cells[..n]) {
+            OwnMove::None => {}
+            OwnMove::To(to) => crate::story_moves::note_own_move(Some(to)),
+            OwnMove::Somewhere => crate::story_moves::note_own_move(None),
+        }
+        return;
     }
     let hidden = HIDDEN_SLOTS.load(Ordering::Relaxed);
     let mut v = verdict(g.rule, running, false, hidden, &cells[..n]);
@@ -320,6 +417,10 @@ pub unsafe fn install() {
         if bits != 0 {
             LET_THROUGH.store(bits, Ordering::Relaxed);
             crate::diag_log::log("story_guard", &format!("let_through={allow}"));
+        }
+        if scenes_allowed(std::env::var("AMERICASM_STORY_SCENES").ok().as_deref()) {
+            SCENES_ALLOWED.store(true, Ordering::Relaxed);
+            crate::diag_log::log("story_guard", "scenes allowed");
         }
         if crate::native_invoker::native_index_len() == 0 {
             crate::diag_log::log("story_guard", "no native index: story script stays off");
@@ -476,6 +577,53 @@ mod tests {
             let_through_bits(" SET_PLAYER_MODEL , set_entity_coords,"),
             (1 << model) | (1 << coords)
         );
+    }
+
+    #[test]
+    fn a_move_of_our_own_is_told_from_the_call() {
+        // (entity, entity, x|y, z, ...) as the story script's own call showed it in a game run.
+        let cells = [
+            0xd7c2_18da_9f38_34fa,
+            0x0002_00a0_6b21_1f7f,
+            0x4531_7513_c599_b49a,
+            0xc599_b49a_4206_bcc1,
+            0,
+            0,
+            1,
+            0xbf80_0000,
+        ];
+        match own_move("set_entity_coords_no_offset", &cells) {
+            OwnMove::To([x, y, z]) => {
+                assert!((x + 4918.6).abs() < 0.1, "x={x}");
+                assert!((y - 2839.3).abs() < 0.1, "y={y}");
+                assert!((z - 33.7).abs() < 0.1, "z={z}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Every native that sets an entity's place is one, with or without its arguments read.
+        for g in GUARDED
+            .iter()
+            .filter(|g| g.name.starts_with("set_entity_coords"))
+        {
+            assert_eq!(own_move(g.name, &[]), OwnMove::Somewhere, "{}", g.name);
+        }
+        assert_eq!(own_move("start_player_teleport", &[]), OwnMove::Somewhere);
+        assert_eq!(own_move("resurrect_ped", &cells), OwnMove::Somewhere);
+        // Seating is not: a seated player is left alone anyway, and other players are seated
+        // all the time.
+        assert_eq!(own_move("set_ped_into_vehicle", &cells), OwnMove::None);
+        assert_eq!(own_move("set_time_scale", &cells), OwnMove::None);
+        assert_eq!(own_move("freeze_entity_position", &cells), OwnMove::None);
+    }
+
+    #[test]
+    fn the_story_scripts_scenes_start_only_under_the_test_setting() {
+        assert!(!scenes_allowed(None));
+        assert!(!scenes_allowed(Some("")));
+        assert!(!scenes_allowed(Some("off")));
+        assert!(scenes_allowed(Some("on")));
+        assert!(scenes_allowed(Some(" ON ")));
+        assert!(scenes_allowed(Some("1")));
     }
 
     #[test]

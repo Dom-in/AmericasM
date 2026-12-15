@@ -866,7 +866,11 @@ where
         scratch_ptrs: [0; 4],
         scratch_vecs: [[0.0; 4]; 4],
     };
-    exec_fn(handler_addr, &mut ctx);
+    {
+        // Every caller's handler call is the client's own, whatever closure makes it.
+        let _own = OwnCall::enter();
+        exec_fn(handler_addr, &mut ctx);
+    }
     Ok(NativeReturnValue([ret_buf.0[0], ret_buf.0[1], ret_buf.0[2]]))
 }
 
@@ -1001,7 +1005,10 @@ impl NativeCallQueue {
                 scratch_ptrs: [0; 4],
                 scratch_vecs: [[0.0; 4]; 4],
             };
-            exec_fn(item.handler_addr, &mut ctx);
+            {
+                let _own = OwnCall::enter();
+                exec_fn(item.handler_addr, &mut ctx);
+            }
             executed += 1;
             if let Ok(mut slot) = item.result_slot.lock() {
                 *slot = Some(NativeCallOutcome::Ok([

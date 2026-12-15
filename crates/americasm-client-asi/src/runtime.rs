@@ -2265,6 +2265,8 @@ pub struct AsiRuntime {
     /// Set by the session reset: checks on the next ticks that the player really left the last
     /// server's spot, and holds their state back from the next server until they have.
     session_placement: Option<crate::session_switch::SessionPlacement>,
+    /// Undoes a move of the player that the game's story script made (see `story_moves`).
+    move_keeper: crate::story_moves::MoveKeeper,
     creator_ped_yaw: f32,
     creator_face_zoom: bool,
     /// QA wardrobe sweep in the Creator (only with `AMERICASM_QA_CAPTURE_DIR`).
@@ -3160,6 +3162,7 @@ impl AsiRuntime {
         self.creator_return = None;
         // The next script tick runs a fresh reset and placement.
         self.session_placement = None;
+        self.move_keeper.reset();
         self.boot_protagonist_reswap_done = false;
         self.world_env_at = None;
         self.local_health = 100.0;
@@ -3304,6 +3307,7 @@ impl AsiRuntime {
             creator_return: None,
             server_join_spawn: None,
             session_placement: None,
+            move_keeper: crate::story_moves::MoveKeeper::default(),
             creator_ped_yaw: 0.0,
             creator_face_zoom: false,
             wardrobe_sweep: None,
@@ -5042,6 +5046,7 @@ pub fn detach() {
         rt.creator_anchor = None;
         rt.creator_return = None;
         rt.session_placement = None;
+        rt.move_keeper.reset();
         rt.clear_session_intents();
         rt.creator_frozen_ped = 0;
         rt.creator_preview_appearance = None;
@@ -5108,6 +5113,8 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
         // Client scripts may call game natives only inside an active (non-paused) script tick on
         // this thread; during loading screens / pause menu (`paused == true`) natives are refused.
         let native_scope = crate::native_table::ScriptTickScope::enter(!paused);
+        // What the client does from here on is no game script's doing.
+        crate::story_guard::note_running_script(0);
         run_script_tick_inner(paused);
         drop(native_scope);
         if !paused {
@@ -7253,6 +7260,28 @@ fn run_script_tick_inner(paused: bool) {
                     rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
                 ),
             );
+            // The story script makes its own character where its story starts, tens of metres
+            // from the server's spawn and at times under the ground. The player arrives on the
+            // spawn all the same.
+            rt.move_keeper.reset();
+            if savefree_ready
+                && crate::boot_spawn::story_script_wanted()
+                && let Some(spawn) = rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
+                && let Some(ped) = crate::world_sync::read_entity_pos(local_ped)
+                && spawn_guard_spot(ped, spawn).is_none()
+            {
+                // SAFETY: main script tick thread with a valid `title` and the live local ped.
+                let ok = unsafe {
+                    StandaloneWorldSync::teleport_local_ped(title, local_ped, spawn, f32::NAN)
+                };
+                crate::diag_log::log(
+                    "spawn_put_back",
+                    &format!(
+                        "ok={ok} from=[{:.1},{:.1},{:.1}] to=[{:.1},{:.1},{:.1}]",
+                        ped[0], ped[1], ped[2], spawn[0], spawn[1], spawn[2]
+                    ),
+                );
+            }
             // The boot gives up waiting for collision after a few seconds; watch the spawn spot
             // so a fall through ground that was not streamed in yet puts the player back.
             if savefree_ready
@@ -8736,6 +8765,74 @@ fn run_script_tick_inner(paused: bool) {
                 capture_ms,
             );
             synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+        }
+
+        // The story script can still place its character (a scene's marks, a respawn of its
+        // own). A jump the client did not make is undone here, before the server hears of it.
+        if rt.world_ready
+            && crate::boot_spawn::story_script_wanted()
+            && let Some(pos) = local_state.as_ref().map(|lp| lp.pos)
+        {
+            let ours = crate::story_moves::own_move_to(pos, now);
+            match rt.move_keeper.step(pos, local_veh_ptr.is_some(), ours, now) {
+                crate::story_moves::Step::Fine | crate::story_moves::Step::Ours { .. } => {}
+                crate::story_moves::Step::Foreign {
+                    back_to,
+                    dist,
+                    speed,
+                } => {
+                    let undo = story_moves_undo();
+                    // SAFETY: main script tick thread with a valid `title` and the live local ped.
+                    let ok = undo
+                        && unsafe {
+                            StandaloneWorldSync::teleport_local_ped(
+                                title,
+                                local_ped,
+                                back_to,
+                                f32::NAN,
+                            )
+                        };
+                    let mut held = false;
+                    if ok {
+                        rt.reset_foot_motion();
+                        if dist > STORY_MOVE_FAR_M {
+                            // Far enough for the ground at the old spot to have been let go.
+                            let heading =
+                                crate::world_sync::read_entity_heading(local_ped).unwrap_or(0.0);
+                            start_landing_guard(&mut rt, title, back_to, heading, now);
+                        }
+                        let capture_ms = rt.transport.local_tick_ms();
+                        (local_state, local_veh_ptr) = read_local_player_state_with_vehicle(
+                            title.base,
+                            &title.extended_sync,
+                            &title.combat_veh_sync,
+                            local_ped,
+                            rt.local_downed,
+                            &rt.world_sync,
+                            capture_ms,
+                        );
+                        synced_ptr_nid =
+                            local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+                        // Still not back: something holds the character where it was put.
+                        held = local_state.as_ref().is_some_and(|lp| {
+                            let (dx, dy) = (lp.pos[0] - back_to[0], lp.pos[1] - back_to[1]);
+                            dx * dx + dy * dy
+                                > crate::story_moves::JUMP_M * crate::story_moves::JUMP_M
+                        });
+                    }
+                    let n = rt.move_keeper.undone();
+                    if n <= STORY_MOVE_LOG_FIRST || n % 100 == 0 {
+                        crate::diag_log::log(
+                            "story_move_undone",
+                            &format!(
+                                "n={n} ok={ok} held={held} dist={dist:.1} speed={speed:.0} \
+                                 to=[{:.1},{:.1},{:.1}] back=[{:.1},{:.1},{:.1}]",
+                                pos[0], pos[1], pos[2], back_to[0], back_to[1], back_to[2]
+                            ),
+                        );
+                    }
+                }
+            }
         }
 
         if let Some(ref lp) = local_state
@@ -11049,6 +11146,20 @@ fn is_frontend_or_paused(base: usize, ext: &ResolvedExtendedSync) -> bool {
         || flag_active(ext.user_pause)
         || flag_active(ext.menu_pause)
         || flag_active(ext.sys_pause)
+}
+
+/// A story move undone from further than this also has its landing watched.
+const STORY_MOVE_FAR_M: f32 = 100.0;
+/// How many undone story moves are logged one by one; after that every hundredth.
+const STORY_MOVE_LOG_FIRST: u32 = 40;
+
+/// Whether a move of the player that the story script made is undone (the default) or only
+/// logged (test setting `AMERICASM_STORY_MOVES=log`). Read once.
+fn story_moves_undo() -> bool {
+    static UNDO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNDO.get_or_init(|| {
+        crate::story_moves::undo_on(std::env::var("AMERICASM_STORY_MOVES").ok().as_deref())
+    })
 }
 
 /// Reads `weapon_hash` from the console `giveweapon` payload `{"weapon_hash":N}`.

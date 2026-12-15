@@ -578,6 +578,42 @@ fn observe_mode_logs_each_script_once() {
     assert!(!note_script_seen(0));
 }
 
+/// A hook on a native's entry drops the story script's calls and lets the client's through. It
+/// tells them apart by a mark the client sets around every call of its own, whichever way the
+/// call is made: seen live, a server script's seating call was taken for the story script's.
+#[test]
+fn every_call_the_client_makes_is_marked_as_its_own() {
+    use americasm::native_invoker::{NativeCallArgs, NativeIndex, in_own_call, invoke_sync_with};
+
+    let handler_addr = 0x0000_0001_4300_0000usize;
+    let hash: u64 = 0x61E3_F9C2_08A4_F29D;
+    assert!(!in_own_call());
+
+    // A direct call, with whatever closure the caller brings.
+    let index = NativeIndex::from_map(0x0001_4000_0000, HashMap::from([(hash, handler_addr)]));
+    let mut args = NativeCallArgs::new();
+    args.push_u64(7);
+    let mut seen = false;
+    invoke_sync_with(hash, &mut args, &index, true, 11, 11, |_addr, _ctx| {
+        seen = in_own_call();
+    })
+    .expect("call");
+    assert!(seen, "a direct call is the client's own");
+    assert!(!in_own_call());
+
+    // A queued call, run later on the script thread.
+    let mem = FakeMemory::new();
+    let mut q = NativeCallQueue::new();
+    q.enqueue_native(true, handler_addr, None, &[1]).expect("enqueue");
+    let mut seen = false;
+    let ran = q.drain_with(true, MAX_DRAIN_PER_TICK, &mem, |_addr, _ctx| {
+        seen = in_own_call();
+    });
+    assert_eq!(ran, 1);
+    assert!(seen, "a queued call is the client's own");
+    assert!(!in_own_call());
+}
+
 #[test]
 fn the_main_story_script_runs_behind_its_guard_unless_the_test_setting_turns_it_off() {
     use americasm::boot_spawn::{
