@@ -20,6 +20,9 @@
 //!   separated by `,` (`p` the player's ped, `i5` an int, `f1.5` a float, `b1` a bool, `hABCD` a
 //!   hash), and what it returns (`i`, `f`, `b`; nothing when left out).
 //! - `mark:TEXT` logs the text, to line a screenshot up with the log.
+//! - `expect:FIELD=0|1` logs `PASS` or `FAIL`: whether `enabled0`, `enabled1`, `active0`,
+//!   `active1` or `focusing` had that value at any reading of the last `watch` (or at the last
+//!   `state`). This is what a scripted check of a server switch ends with.
 //!
 //! `AMERICASM_SP_PROBE=<file>` (singleplayer, where the rest of the client stays off): writes to
 //! that file each game script the first time it runs, a reading each time it changes, and each
@@ -113,6 +116,23 @@ pub enum Step {
     Pad(PadHold, u64),
     Native { hash: u64, args: Vec<Arg>, ret: Ret },
     Mark(String),
+    Expect { field: usize, value: bool },
+}
+
+/// The flags an `expect` step can name, in the order of [`Reading::flags`].
+pub const FIELDS: [&str; 5] = ["enabled0", "enabled1", "active0", "active1", "focusing"];
+
+fn parse_expect(raw: &str) -> Option<Step> {
+    let (field, value) = raw.split_once('=')?;
+    let field = field.trim();
+    Some(Step::Expect {
+        field: FIELDS.iter().position(|f| f.eq_ignore_ascii_case(field))?,
+        value: match value.trim() {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
+    })
 }
 
 fn parse_hex_u64(raw: &str) -> Option<u64> {
@@ -233,6 +253,7 @@ pub fn parse_steps(raw: &str) -> Result<Vec<Step>, String> {
             }),
             "n" => parse_native(rest),
             "mark" if !rest.trim().is_empty() => Some(Step::Mark(rest.trim().to_owned())),
+            "expect" => parse_expect(rest),
             _ => None,
         };
         steps.push(step.ok_or_else(|| format!("bad step `{part}`"))?);
@@ -265,6 +286,17 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// The flags in the order of [`FIELDS`].
+    pub fn flags(&self) -> [Option<bool>; 5] {
+        [
+            self.enabled[0],
+            self.enabled[1],
+            self.active[0],
+            self.active[1],
+            self.focusing,
+        ]
+    }
+
     /// Whether `other` differs enough to log: any flag, the pad, or an amount by a tenth.
     pub fn differs(&self, other: &Self) -> bool {
         self.enabled != other.enabled
@@ -354,6 +386,10 @@ pub struct Runner {
     watching: bool,
     watch_lines: u32,
     last: Option<Reading>,
+    /// Which flags read true, and which false, since the last `watch` or `state` began: one
+    /// bit per entry of [`FIELDS`].
+    seen_true: u8,
+    seen_false: u8,
 }
 
 impl Runner {
@@ -365,6 +401,18 @@ impl Runner {
             watching: false,
             watch_lines: 0,
             last: None,
+            seen_true: 0,
+            seen_false: 0,
+        }
+    }
+
+    fn note(&mut self, r: &Reading) {
+        for (k, f) in r.flags().iter().enumerate() {
+            match f {
+                Some(true) => self.seen_true |= 1 << k,
+                Some(false) => self.seen_false |= 1 << k,
+                None => {}
+            }
         }
     }
 
@@ -372,9 +420,12 @@ impl Runner {
         self.next >= self.steps.len() && self.until.is_none()
     }
 
+    /// Logs a reading and starts a new span for `expect`.
     fn log_reading(&mut self, game: &mut dyn Game, why: &str) {
         let r = read(game);
         game.log(&format!("{why} {r}"));
+        (self.seen_true, self.seen_false) = (0, 0);
+        self.note(&r);
         self.last = Some(r);
     }
 
@@ -382,9 +433,10 @@ impl Runner {
     /// next one that takes time.
     pub fn step(&mut self, now_ms: u64, game: &mut dyn Game) {
         if let Some(until) = self.until {
-            if self.watching && self.watch_lines < WATCH_MAX_LINES {
+            if self.watching {
                 let r = read(game);
-                if self.last.is_none_or(|l| l.differs(&r)) {
+                self.note(&r);
+                if self.watch_lines < WATCH_MAX_LINES && self.last.is_none_or(|l| l.differs(&r)) {
                     self.watch_lines += 1;
                     game.log(&format!("change {r}"));
                     self.last = Some(r);
@@ -432,6 +484,20 @@ impl Runner {
                     game.log(&format!("native {hash:#018x} {args:?} -> {shown}"));
                 }
                 Step::Mark(text) => game.log(&format!("mark {text}")),
+                Step::Expect { field, value } => {
+                    let seen = if value {
+                        self.seen_true
+                    } else {
+                        self.seen_false
+                    };
+                    let ok = seen & (1 << field) != 0;
+                    game.log(&format!(
+                        "{} expect {}={}",
+                        if ok { "PASS" } else { "FAIL" },
+                        FIELDS[field],
+                        u8::from(value)
+                    ));
+                }
             }
         }
         if self.next >= self.steps.len() && self.until.is_none() {
@@ -1137,6 +1203,52 @@ mod tests {
         assert!(run.done());
         run.step(500, &mut game);
         assert_eq!(game.lines.len(), 10, "nothing after the end");
+    }
+
+    #[test]
+    fn expect_passes_on_a_value_seen_at_any_time_in_the_last_watch() {
+        let steps = parse_steps(
+            "watch:300;expect:active1=1;expect:active1=0;expect:active0=1;expect:enabled0=0;\
+             state;expect:active1=1;expect:Focusing=0",
+        )
+        .unwrap();
+        assert_eq!(
+            steps[1],
+            Step::Expect {
+                field: 3,
+                value: true
+            }
+        );
+        let mut run = Runner::new(steps);
+        let mut game = Fake::default();
+        run.step(0, &mut game);
+        // The ability is on for a moment in the middle of the watch, and off again at its end.
+        game.active[1] = true;
+        run.step(100, &mut game);
+        game.active[1] = false;
+        run.step(200, &mut game);
+        run.step(300, &mut game);
+        let verdicts: Vec<&str> = game
+            .lines
+            .iter()
+            .filter(|l| l.contains(" expect "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            verdicts,
+            vec![
+                "PASS expect active1=1",
+                "PASS expect active1=0",
+                "FAIL expect active0=1",
+                "PASS expect enabled0=0",
+                // A `state` starts a new span: the earlier moment no longer counts.
+                "FAIL expect active1=1",
+                "PASS expect focusing=0",
+            ]
+        );
+        for bad in ["expect:active2=1", "expect:active1", "expect:active1=yes"] {
+            assert!(parse_steps(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
