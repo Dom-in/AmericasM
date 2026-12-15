@@ -199,3 +199,13 @@ fn cli_init_supports_freeroam_and_roleplay_templates() {
     let _ = fs::remove_dir_all(&freeroam_dir);
     let _ = fs::remove_dir_all(&rp_dir);
 }
+
+#[test]
+fn checks_to_json_reports_failure_and_escapes() {
+    use americasm_cli::doctor::{checks_to_json, run_server_doctor};
+    let checks = run_server_doctor(std::path::Path::new("definitely/missing\"dir"));
+    let js = checks_to_json(&checks);
+    assert!(js.starts_with("{\"ok\":false,"), "{js}");
+    assert!(js.contains("\"status\":\"fail\",\"name\":\"server-dir\""), "{js}");
+    assert!(js.contains("missing\\\"dir"), "{js}");
+}
