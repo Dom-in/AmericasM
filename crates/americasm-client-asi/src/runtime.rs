@@ -6817,9 +6817,6 @@ fn sync_and_tick_restart_hold_with(
     false
 }
 
-/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
-/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
-/// entity mutations occur here).
 /// Attaches the live WebView2 NUI compositor to the captured game HWND with the isolated
 /// `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if the runtime is absent).
 fn attach_nui(rt: &mut AsiRuntime) {
@@ -6858,6 +6855,9 @@ pub(crate) fn attach_nui_on_ui_thread() {
     }
 }
 
+/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
+/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
+/// entity mutations occur here).
 pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     crate::boot_guard::apply_deferred_marks();
     let (poll_out, life_events) = rt.transport.poll_with_life_events();
