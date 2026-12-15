@@ -7579,10 +7579,7 @@ impl StandaloneOverlayUi {
             if let Some(rw) = find_core_widget(crate::hud_layout::WIDGET_WEAPON_AMMO) {
                 if rw.visible && !rw.collapsed {
                     let r = rw.rect;
-                    let surface = apply_hud_opacity(COL_BG_SURFACE, rw.opacity);
-                    let border = apply_hud_opacity(COL_BORDER, rw.opacity);
-                    canvas.fill_rect(r.x, r.y, r.w, r.h, surface);
-                    canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, border);
+                    hud_glass_panel(canvas, r.x, r.y, r.w, r.h, rw.opacity);
                     draw_weapon_ammo_content(
                         canvas,
                         r,
@@ -7594,8 +7591,7 @@ impl StandaloneOverlayUi {
                 }
             } else {
                 let r = crate::hud_layout::HudRect::new(w - 210 - 20, 20, 210, 48);
-                canvas.fill_rect(r.x, r.y, r.w, r.h, COL_BG_SURFACE);
-                canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, COL_BORDER);
+                hud_glass_panel(canvas, r.x, r.y, r.w, r.h, 1.0);
                 draw_weapon_ammo_content(
                     canvas,
                     r,
@@ -12714,6 +12710,30 @@ pub(crate) fn apply_hud_opacity(mut col: [u8; 4], opacity: f32) -> [u8; 4] {
     col
 }
 
+/// Side view of a pistol, `size` px tall and 1.5x as wide, facing right, at (`x`, `y`).
+fn draw_pistol_icon(canvas: &mut OverlayCanvas, x: i32, y: i32, size: i32, color: [u8; 4]) {
+    let (x, y, u) = (x as f32, y as f32, size as f32 / 16.0);
+    let p = |px: f32, py: f32| (x + px * u, y + py * u);
+    // Slide and barrel.
+    canvas.fill_polygon(&[p(1.0, 3.0), p(23.0, 3.0), p(23.0, 7.5), p(1.0, 7.5)], color);
+    // Frame under the slide and the grip.
+    canvas.fill_polygon(
+        &[
+            p(3.0, 7.5),
+            p(14.0, 7.5),
+            p(14.0, 9.5),
+            p(9.5, 9.5),
+            p(8.0, 15.0),
+            p(2.5, 15.0),
+            p(4.5, 9.5),
+            p(3.0, 9.5),
+        ],
+        color,
+    );
+    // Trigger guard.
+    canvas.fill_polygon(&[p(9.5, 9.5), p(14.0, 9.5), p(13.0, 12.0), p(9.0, 12.0)], color);
+}
+
 /// Renders the Flat Industrial top-right Weapon & Ammo card content inside `r` (`HUD-AMMO-01`).
 pub(crate) fn draw_weapon_ammo_content(
     canvas: &mut OverlayCanvas,
@@ -12728,12 +12748,16 @@ pub(crate) fn draw_weapon_ammo_content(
     let low_amber = apply_hud_opacity([245, 158, 11, 255], opacity);
     let empty_red = apply_hud_opacity([239, 68, 68, 255], opacity);
 
-    // Top-left: uppercase weapon display name.
+    // Left: a pistol pictogram; the weapon name sits to its right.
+    let icon = (r.h - 16).clamp(14, 32);
+    draw_pistol_icon(canvas, r.x + 10, r.y + (r.h - icon) / 2, icon, txt_primary);
+    let text_x = r.x + 10 + icon * 3 / 2 + 8;
+
     let label_y = r.y + 6;
     canvas.draw_text_clipped(
-        r.x + 10,
+        text_x,
         label_y,
-        (r.w - 20).max(0),
+        (r.x + r.w - 10 - text_x).max(0),
         weapon_name,
         OverlayFont::SegoeUi,
         12,
@@ -12755,7 +12779,7 @@ pub(crate) fn draw_weapon_ammo_content(
         .as_deref()
         .map_or(0, |s| OverlayCanvas::measure_text(s, OverlayFont::Consolas, 13, 600).0);
     let total_w = clip_w + reserve_w;
-    let start_x = (r.x + r.w - 12 - total_w).max(r.x + 10);
+    let start_x = (r.x + r.w - 12 - total_w).max(text_x);
 
     canvas.draw_text_styled(
         start_x,
