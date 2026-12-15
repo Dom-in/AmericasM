@@ -12349,7 +12349,7 @@ pub fn sample_shot_targets_from_peers<'a>(
         .into_iter()
         .filter_map(|(pid, rp)| {
             let ist = match render_ms {
-                Some(t) => rp.sample_at_server_time(t),
+                Some(t) => rp.sample_rendered(t),
                 None => rp.sample(fallback_local_ms),
             }?;
             if americasm_proto::on_creator_stage(ist.pos) {
