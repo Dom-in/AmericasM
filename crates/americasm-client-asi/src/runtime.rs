@@ -6887,6 +6887,9 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         };
     }
     if rt.transport.status() == ConnectionStatus::Connected {
+        // Downloads end long before the game's script thread starts: take the batch now so a
+        // server loading page covers the world and the spawn.
+        rt.resources.receive_sync_batch();
         let stage = loading_screen_stage(rt);
         rt.resources
             .tick_loading_screen(stage, rt.entered_world_notified, Instant::now());
