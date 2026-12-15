@@ -7438,6 +7438,7 @@ fn run_script_tick_inner(paused: bool) {
         && local_ped != 0
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
+    crate::story_guard::set_local_player_slot(title.base + title.resolved.local_player);
     crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
     if rt.world_ready
         && in_play

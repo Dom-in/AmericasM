@@ -432,11 +432,13 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     }
     if v == Verdict::Skip
         && acts_on_one_entity(g.name)
+        && !others_held()
         && let Ok(local_ref) = LOCAL_REF.lock().map(|r| *r)
         && story_call_spares_player(
             g.name,
             &cells[..n],
             LOCAL_PED.load(Ordering::Relaxed),
+            live_local_ped(),
             local_ref,
             LOCAL_SEATED.load(Ordering::Relaxed),
         )
@@ -518,6 +520,45 @@ pub fn set_local_seated(seated: bool) {
     LOCAL_SEATED.store(seated, Ordering::Relaxed);
 }
 
+/// Where the game keeps its pointer to the local player's character (0: unknown). Read at the
+/// call itself: a model swap makes a new character between two client ticks, and the story
+/// script places it at once, before the tick has learned its reference (3.1.0: a player in the
+/// Creator was moved out of it on every swap).
+static LOCAL_PLAYER_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// When the local player's character last changed ([`guard_ms`]; 0: never).
+static LAST_LOCAL_SWAP_MS: AtomicU64 = AtomicU64::new(0);
+/// No story call on another entity runs this soon after the player's character changed.
+const AFTER_SWAP_HOLD_MS: u64 = 5_000;
+
+/// Tells the guard where the game keeps its pointer to the local player's character.
+pub fn set_local_player_slot(addr: usize) {
+    LOCAL_PLAYER_SLOT.store(addr, Ordering::Relaxed);
+}
+
+/// Tells the guard the local player's character was just swapped for a new one.
+pub fn note_local_swap() {
+    LAST_LOCAL_SWAP_MS.store(guard_ms().max(1), Ordering::Relaxed);
+}
+
+/// The local player's character as the game has it right now (0: unknown).
+fn live_local_ped() -> usize {
+    let slot = LOCAL_PLAYER_SLOT.load(Ordering::Relaxed);
+    if slot == 0 {
+        return 0;
+    }
+    crate::world_sync::read_u64_safe(slot).map_or(0, crate::runtime::untag_ptr)
+}
+
+/// True while no story call on another entity may run: the Creator is open, or the player's
+/// character changed lately.
+fn others_held() -> bool {
+    if crate::overlay_d3d12::is_creator_open() {
+        return true;
+    }
+    let swapped = LAST_LOCAL_SWAP_MS.load(Ordering::Relaxed);
+    swapped != 0 && guard_ms().saturating_sub(swapped) < AFTER_SWAP_HOLD_MS
+}
+
 /// Natives whose first two cells name the one entity they act on.
 fn acts_on_one_entity(name: &str) -> bool {
     name.starts_with("set_entity_coords")
@@ -532,14 +573,22 @@ fn acts_on_one_entity(name: &str) -> bool {
 /// they die; dropping that left one standing on the spawn, where players landed on it and
 /// killed it, and the story's failure screen followed. Never while the player is seated, never
 /// before the player's reference is known, and never for the player.
+/// `local_ped` is the character the client tick knows, `live_ped` the one the game has right
+/// now: they differ just after a model swap, and then nothing runs.
 pub fn story_call_spares_player(
     name: &str,
     cells: &[u64],
     local_ped: usize,
+    live_ped: usize,
     local_ref: (usize, [u64; 2]),
     seated: bool,
 ) -> bool {
-    if seated || local_ped == 0 || local_ref.0 != local_ped || local_ref.1 == [0, 0] {
+    if seated
+        || local_ped == 0
+        || live_ped != local_ped
+        || local_ref.0 != local_ped
+        || local_ref.1 == [0, 0]
+    {
         return false;
     }
     if !acts_on_one_entity(name) {
@@ -960,19 +1009,22 @@ mod tests {
         let other = [0x1e6f_1a2f_9f27_54a3, 0x2_008d_6b21_859c];
         let at = [other[0], other[1], 0xc5ac_e398_c512_dfa3, 0x40df_eb6c];
         let name = "set_entity_coords_no_offset";
-        assert!(story_call_spares_player(name, &at, 7, (7, me), false));
-        assert!(story_call_spares_player("resurrect_ped", &other, 7, (7, me), false));
+        assert!(story_call_spares_player(name, &at, 7, 7, (7, me), false));
+        assert!(story_call_spares_player("resurrect_ped", &other, 7, 7, (7, me), false));
         // The player, a seated player, an unknown or stale reference, other natives.
         let mine = [me[0], me[1], at[2], at[3]];
-        assert!(!story_call_spares_player(name, &mine, 7, (7, me), false));
-        assert!(!story_call_spares_player(name, &at, 7, (7, me), true));
-        assert!(!story_call_spares_player(name, &at, 7, (0, [0; 2]), false));
-        assert!(!story_call_spares_player(name, &at, 8, (7, me), false));
-        assert!(!story_call_spares_player(name, &at, 0, (0, me), false));
-        assert!(!story_call_spares_player(name, &[0, 0, 1, 2], 7, (7, me), false));
-        assert!(!story_call_spares_player("set_time_scale", &at, 7, (7, me), false));
-        assert!(!story_call_spares_player("network_resurrect_local_player_b", &at, 7, (7, me), false));
-        assert!(!story_call_spares_player(name, &[other[0]], 7, (7, me), false));
+        assert!(!story_call_spares_player(name, &mine, 7, 7, (7, me), false));
+        assert!(!story_call_spares_player(name, &at, 7, 7, (7, me), true));
+        assert!(!story_call_spares_player(name, &at, 7, 7, (0, [0; 2]), false));
+        assert!(!story_call_spares_player(name, &at, 8, 8, (7, me), false));
+        assert!(!story_call_spares_player(name, &at, 0, 0, (0, me), false));
+        assert!(!story_call_spares_player(name, &[0, 0, 1, 2], 7, 7, (7, me), false));
+        assert!(!story_call_spares_player("set_time_scale", &at, 7, 7, (7, me), false));
+        assert!(!story_call_spares_player("network_resurrect_local_player_b", &at, 7, 7, (7, me), false));
+        assert!(!story_call_spares_player(name, &[other[0]], 7, 7, (7, me), false));
+        // Just after a model swap: the game already has a new character the tick hasn't seen.
+        assert!(!story_call_spares_player(name, &at, 7, 9, (7, me), false));
+        assert!(!story_call_spares_player(name, &at, 7, 0, (7, me), false));
     }
 
     #[test]

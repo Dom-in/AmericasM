@@ -5194,6 +5194,7 @@ impl StandaloneWorldSync {
             self.last_friendly_attack_local_ped = 0;
             self.local_appearance_ped_ptr = 0;
             self.local_outfit = (swap.model_hash, outfit_hash);
+            crate::story_guard::note_local_swap();
             crate::diag_log::log(
                 "local_swap_ok",
                 &format!(
