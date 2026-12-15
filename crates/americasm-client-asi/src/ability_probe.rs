@@ -13,6 +13,8 @@
 //! - `waitveh:MS` waits until the player sits in a vehicle, that long at most.
 //! - `state` logs one reading.
 //! - `watch:MS` logs a reading each time it changes, for that long.
+//! - `watchon:MS` does the same without starting a new span for `expect` and `never`, so one
+//!   verdict can cover several presses.
 //! - `pad:BUTTONS:MS` holds pad buttons down inside the game for that long without waiting for
 //!   it, so a `watch` after it sees the press. Buttons are joined by `+`: `ls`, `rs`, `a`, `b`,
 //!   `x`, `y`, `lb`, `rb`, `lt`, `rt`, `up`, `down`, `left`, `right`, `view`, `menu`, or a hex
@@ -30,6 +32,15 @@
 //! - `expect:FIELD=0|1` logs `PASS` or `FAIL`: whether `enabled0`, `enabled1`, `active0`,
 //!   `active1` or `focusing` had that value at any reading of the last `watch` (or at the last
 //!   `state`). This is what a scripted check of a server switch ends with.
+//! - `never:FIELD=0|1` is the opposite: `PASS` when no reading in that span had the value.
+//! - `pace:PERCENT` logs `PASS` or `FAIL`: whether the game's own clock ran at that share of
+//!   real time or more through the last `watch` or `watchon`. Each of those ends with a line
+//!   `pace game_ms=.. wall_ms=.. percent=.. ticks=..` (`ticks` counts script frames), so slow
+//!   motion and a drop in frame rate both show.
+//!
+//! `AMERICASM_ABILITY_PROBE=highlight-on` runs [`HIGHLIGHT_ON_STEPS`], the scripted check that
+//! highlight mode answers both sticks; `highlight-off` runs [`HIGHLIGHT_OFF_STEPS`], the check
+//! that a server with `disable_highlight_mode = true` keeps it off.
 //!
 //! `AMERICASM_ABILITY_PROBE=car` runs [`CAR_STEPS`]: the headlight and radio wheel buttons, by
 //! pad and by key, then the lights set by a call. A reading in a vehicle ends with `lights=`,
@@ -64,6 +75,8 @@ pub const FILL_SPECIAL_ABILITY_PART: u64 = 0xFBAE_C255_4BC0_3245;
 pub const SET_SPECIAL_ABILITY_TYPE: u64 = 0x5FA5_23DC_FF45_CCC2;
 pub const IS_PLAYER_FREE_FOCUSING: u64 = 0xF8F7_1B7D_E5AE_4019;
 pub const MODIFY_INFINITE_TRAIL_VISION: u64 = 0x4FA3_C27C_D75E_C409;
+/// The game's clock in milliseconds. It runs slower in slow motion.
+pub const GET_GAME_TIMER: u64 = 0x582C_0998_B098_1713;
 
 /// Short names a step list can use in place of a hash.
 pub const NATIVE_NAMES: &[(&str, u64)] = &[
@@ -103,6 +116,32 @@ mark:done;state";
 
 pub const SET_VEHICLE_LIGHTS: u64 = 0x6AD3_5182_9D60_F5F1;
 pub const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
+
+/// A wait that gives the game's story script time to hand the abilities out and start reading
+/// the buttons, a five second measure of the game's clock with nothing going on, then three
+/// short presses of both sticks, each watched for four seconds, as one span.
+macro_rules! highlight_presses {
+    () => {
+        "wait:30000;mark:clock at rest;watch:5000;pace:90;\
+mark:sticks tap 1;pad:ls+rs:250;watch:4000;\
+mark:sticks tap 2;pad:ls+rs:250;watchon:4000;\
+mark:sticks tap 3;pad:ls+rs:120;watchon:4000;"
+    };
+}
+
+/// The scripted check of highlight mode with the server's defaults: a press of both sticks
+/// turns ability 1 on, and with the ability held on for six seconds the game's clock keeps
+/// running at full speed (no slow motion in multiplayer). It ends with the ability off.
+pub const HIGHLIGHT_ON_STEPS: &str = concat!(
+    highlight_presses!(),
+    "expect:active1=1;\
+mark:held on;n:activate:p,i1;watch:6000;expect:active1=1;pace:90;\
+n:disabled:p,i1,b1;wait:500;n:disabled:p,i1,b0;mark:done"
+);
+
+/// The scripted check of `disable_highlight_mode = true`: no press of both sticks turns
+/// ability 1 on.
+pub const HIGHLIGHT_OFF_STEPS: &str = concat!(highlight_presses!(), "never:active1=1;mark:done");
 
 /// The steps `AMERICASM_ABILITY_PROBE=car` runs once the player sits in a vehicle (two minutes
 /// to get in): the headlight button as a tap and as a hold, the radio wheel button held, the
@@ -181,22 +220,40 @@ pub enum Step {
         field: usize,
         value: bool,
     },
+    /// Like `Watch`, but the span `Expect` and `Never` look at goes on.
+    WatchOn(u64),
+    /// Passes when no reading of the span had `value` in `field`.
+    Never {
+        field: usize,
+        value: bool,
+    },
+    /// Passes when the game's clock ran at this percent of real time or more in the last watch.
+    Pace(u32),
 }
 
 /// The flags an `expect` step can name, in the order of [`Reading::flags`].
 pub const FIELDS: [&str; 5] = ["enabled0", "enabled1", "active0", "active1", "focusing"];
 
-fn parse_expect(raw: &str) -> Option<Step> {
+/// Reads `FIELD=0|1` as (place in [`FIELDS`], value).
+fn parse_field_value(raw: &str) -> Option<(usize, bool)> {
     let (field, value) = raw.split_once('=')?;
     let field = field.trim();
-    Some(Step::Expect {
-        field: FIELDS.iter().position(|f| f.eq_ignore_ascii_case(field))?,
-        value: match value.trim() {
+    Some((
+        FIELDS.iter().position(|f| f.eq_ignore_ascii_case(field))?,
+        match value.trim() {
             "0" => false,
             "1" => true,
             _ => return None,
         },
-    })
+    ))
+}
+
+fn parse_expect(raw: &str) -> Option<Step> {
+    parse_field_value(raw).map(|(field, value)| Step::Expect { field, value })
+}
+
+fn parse_never(raw: &str) -> Option<Step> {
+    parse_field_value(raw).map(|(field, value)| Step::Never { field, value })
 }
 
 fn parse_hex_u64(raw: &str) -> Option<u64> {
@@ -346,6 +403,14 @@ pub fn parse_steps(raw: &str) -> Result<Vec<Step>, String> {
             "hud" => crate::hud_parts::parse_mask(rest).map(Step::Hud),
             "mark" if !rest.trim().is_empty() => Some(Step::Mark(rest.trim().to_owned())),
             "expect" => parse_expect(rest),
+            "never" => parse_never(rest),
+            "watchon" => rest.trim().parse().ok().map(Step::WatchOn),
+            "pace" => rest
+                .trim()
+                .parse()
+                .ok()
+                .filter(|p| (1..=100).contains(p))
+                .map(Step::Pace),
             _ => None,
         };
         steps.push(step.ok_or_else(|| format!("bad step `{part}`"))?);
@@ -363,6 +428,8 @@ pub fn steps_for(value: Option<&str>) -> Option<Result<Vec<Step>, String>> {
         "" | "0" => None,
         "1" => Some(parse_steps(DEFAULT_STEPS)),
         _ if v.eq_ignore_ascii_case("car") => Some(parse_steps(CAR_STEPS)),
+        _ if v.eq_ignore_ascii_case("highlight-on") => Some(parse_steps(HIGHLIGHT_ON_STEPS)),
+        _ if v.eq_ignore_ascii_case("highlight-off") => Some(parse_steps(HIGHLIGHT_OFF_STEPS)),
         _ if v.eq_ignore_ascii_case("all") => {
             Some(parse_steps(DEFAULT_STEPS).and_then(|mut steps| {
                 steps.push(Step::Mark("get in a vehicle now".to_owned()));
@@ -511,6 +578,22 @@ pub struct Runner {
     /// bit per entry of [`FIELDS`].
     seen_true: u8,
     seen_false: u8,
+    /// Script frames so far: one per [`Runner::step`].
+    ticks: u32,
+    /// Where the running watch began: real time, the game's clock, and `ticks`.
+    pace_from: Option<(u64, u32, u32)>,
+    /// The last finished watch: the game's milliseconds and the real ones.
+    pace: Option<(u64, u64)>,
+}
+
+/// The share of real time the game's clock covered, in percent.
+pub fn pace_percent(game_ms: u64, wall_ms: u64) -> u64 {
+    game_ms * 100 / wall_ms.max(1)
+}
+
+/// The game's clock, through `game`.
+fn game_clock(game: &mut dyn Game) -> Option<u32> {
+    game.call(GET_GAME_TIMER, &[], Ret::Int).map(|v| v as u32)
 }
 
 impl Runner {
@@ -525,7 +608,34 @@ impl Runner {
             last: None,
             seen_true: 0,
             seen_false: 0,
+            ticks: 0,
+            pace_from: None,
+            pace: None,
         }
+    }
+
+    /// Starts measuring the game's clock against real time for a watch.
+    fn pace_start(&mut self, now_ms: u64, game: &mut dyn Game) {
+        self.pace = None;
+        self.pace_from = game_clock(game).map(|g| (now_ms, g, self.ticks));
+    }
+
+    /// Ends the measure a watch began, and logs it.
+    fn pace_end(&mut self, now_ms: u64, game: &mut dyn Game) {
+        let Some((from_ms, from_game, from_ticks)) = self.pace_from.take() else {
+            return;
+        };
+        let Some(game_now) = game_clock(game) else {
+            return;
+        };
+        let game_ms = u64::from(game_now.wrapping_sub(from_game));
+        let wall_ms = now_ms.saturating_sub(from_ms);
+        game.log(&format!(
+            "pace game_ms={game_ms} wall_ms={wall_ms} percent={} ticks={}",
+            pace_percent(game_ms, wall_ms),
+            self.ticks.wrapping_sub(from_ticks)
+        ));
+        self.pace = Some((game_ms, wall_ms));
     }
 
     fn note(&mut self, r: &Reading) {
@@ -554,6 +664,7 @@ impl Runner {
     /// One tick at `now_ms`: finishes a wait, logs a watched change, then runs steps until the
     /// next one that takes time.
     pub fn step(&mut self, now_ms: u64, game: &mut dyn Game) {
+        self.ticks = self.ticks.wrapping_add(1);
         if let Some(until) = self.until {
             if self.watching {
                 let r = read(game);
@@ -576,6 +687,9 @@ impl Runner {
                 });
             } else if now_ms < until {
                 return;
+            }
+            if self.watching {
+                self.pace_end(now_ms, game);
             }
             self.until = None;
             self.watching = false;
@@ -603,10 +717,37 @@ impl Runner {
                 }
                 Step::Watch(ms) => {
                     self.log_reading(game, "watch");
+                    self.pace_start(now_ms, game);
                     self.until = Some(now_ms + ms);
                     self.watching = true;
                     self.watch_lines = 0;
                     return;
+                }
+                Step::WatchOn(ms) => {
+                    let r = read(game);
+                    game.log(&format!("watch {r}"));
+                    self.note(&r);
+                    self.last = Some(r);
+                    self.pace_start(now_ms, game);
+                    self.until = Some(now_ms + ms);
+                    self.watching = true;
+                    self.watch_lines = 0;
+                    return;
+                }
+                Step::Pace(min) => {
+                    let line = match self.pace {
+                        Some((game_ms, wall_ms)) => {
+                            let got = pace_percent(game_ms, wall_ms);
+                            let verdict = if got >= u64::from(min) {
+                                "PASS"
+                            } else {
+                                "FAIL"
+                            };
+                            format!("{verdict} pace>={min} got={got}")
+                        }
+                        None => format!("FAIL pace>={min} got=?"),
+                    };
+                    game.log(&line);
                 }
                 Step::State => self.log_reading(game, "state"),
                 Step::Pad(hold, ms) => {
@@ -639,6 +780,20 @@ impl Runner {
                     let ok = seen & (1 << field) != 0;
                     game.log(&format!(
                         "{} expect {}={}",
+                        if ok { "PASS" } else { "FAIL" },
+                        FIELDS[field],
+                        u8::from(value)
+                    ));
+                }
+                Step::Never { field, value } => {
+                    let seen = if value {
+                        self.seen_true
+                    } else {
+                        self.seen_false
+                    };
+                    let ok = seen & (1 << field) == 0;
+                    game.log(&format!(
+                        "{} never {}={}",
                         if ok { "PASS" } else { "FAIL" },
                         FIELDS[field],
                         u8::from(value)
@@ -965,8 +1120,21 @@ pub fn sp_start() -> bool {
                 // The hook points into this module for the rest of the session.
                 crate::runtime::pin_self_module();
                 sp_log("probe thread started");
+                let mut tries = 0u32;
                 while !crate::runtime::is_detaching() {
                     let Some(title) = crate::discovery::discover_title_in_process() else {
+                        // Say why once in a while: without the signatures file next to the
+                        // mod the game is never found.
+                        if tries % 120 == 20 {
+                            let dir = crate::runtime::loaded_dll_dir();
+                            let sigs =
+                                crate::discovery::load_external_signatures_toml(dir.as_deref());
+                            sp_log(&format!(
+                                "game not found yet tries={tries} signatures_file={}",
+                                sigs.is_some()
+                            ));
+                        }
+                        tries = tries.wrapping_add(1);
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
                     };
@@ -1331,6 +1499,8 @@ mod tests {
         hud: Vec<u64>,
         calls: Vec<(u64, Vec<Arg>)>,
         lines: Vec<String>,
+        /// The game's clock; `None` stands for a game that does not answer.
+        game_ms: Option<u32>,
     }
 
     impl Game for Fake {
@@ -1344,6 +1514,7 @@ mod tests {
                 IS_SPECIAL_ABILITY_ACTIVE => Some(u64::from(self.active[k])),
                 GET_SPECIAL_ABILITY_AMOUNT => Some(u64::from(self.amount[k].to_bits())),
                 IS_PLAYER_FREE_FOCUSING => Some(0),
+                GET_GAME_TIMER => self.game_ms.map(u64::from),
                 SPECIAL_ABILITY_SET_ACTIVATE => {
                     self.active[k] = true;
                     self.calls.push((hash, args.to_vec()));
@@ -1759,6 +1930,132 @@ mod tests {
         for bad in ["expect:active2=1", "expect:active1", "expect:active1=yes"] {
             assert!(parse_steps(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn never_passes_only_when_no_reading_of_the_span_had_the_value() {
+        let steps = parse_steps(
+            "watch:200;never:active1=1;watch:200;watchon:200;never:active1=1;never:active0=1;\
+             expect:active1=1",
+        )
+        .unwrap();
+        assert_eq!(steps[2], Step::Watch(200));
+        assert_eq!(steps[3], Step::WatchOn(200));
+        let mut run = Runner::new(steps);
+        let mut game = Fake::default();
+        // First span: the ability stays off.
+        run.step(0, &mut game);
+        run.step(100, &mut game);
+        run.step(200, &mut game);
+        // Second span: on for a moment in its first watch, off through the `watchon`.
+        game.active[1] = true;
+        run.step(300, &mut game);
+        game.active[1] = false;
+        run.step(400, &mut game);
+        run.step(500, &mut game);
+        run.step(600, &mut game);
+        let verdicts: Vec<&str> = game
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("PASS") || l.starts_with("FAIL"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            verdicts,
+            vec![
+                "PASS never active1=1",
+                // `watchon` kept the span, so the earlier moment still counts.
+                "FAIL never active1=1",
+                "PASS never active0=1",
+                "PASS expect active1=1",
+            ]
+        );
+        for bad in ["never:active2=1", "never:active1", "watchon:x"] {
+            assert!(parse_steps(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pace_compares_the_games_clock_with_real_time_over_the_last_watch() {
+        let steps = parse_steps("pace:90;watch:1000;pace:90;watch:1000;pace:90;pace:40").unwrap();
+        assert_eq!(steps[0], Step::Pace(90));
+        let mut run = Runner::new(steps);
+        let mut game = Fake {
+            game_ms: Some(u32::MAX - 100),
+            ..Fake::default()
+        };
+        // First watch: the game's clock keeps up, and wraps on the way.
+        run.step(0, &mut game);
+        game.game_ms = Some(399);
+        run.step(500, &mut game);
+        game.game_ms = Some(889);
+        run.step(1000, &mut game);
+        // Second watch: slow motion, half speed.
+        game.game_ms = Some(889 + 500);
+        run.step(2000, &mut game);
+        let lines: Vec<&str> = game
+            .lines
+            .iter()
+            .filter(|l| l.contains("pace"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "FAIL pace>=90 got=?",
+                "pace game_ms=990 wall_ms=1000 percent=99 ticks=2",
+                "PASS pace>=90 got=99",
+                "pace game_ms=500 wall_ms=1000 percent=50 ticks=1",
+                "FAIL pace>=90 got=50",
+                "PASS pace>=40 got=50",
+            ]
+        );
+        for bad in ["pace:0", "pace:101", "pace:x"] {
+            assert!(parse_steps(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_game_without_a_clock_gets_no_pace_line_and_a_failed_verdict() {
+        let mut run = Runner::new(parse_steps("watch:100;pace:90").unwrap());
+        let mut game = Fake::default();
+        run.step(0, &mut game);
+        run.step(100, &mut game);
+        assert!(!game.lines.iter().any(|l| l.starts_with("pace ")));
+        assert!(game.lines.contains(&"FAIL pace>=90 got=?".to_owned()));
+    }
+
+    #[test]
+    fn the_highlight_checks_press_three_times_and_end_in_one_verdict() {
+        let on = steps_for(Some("highlight-on")).unwrap().unwrap();
+        let off = steps_for(Some("Highlight-Off")).unwrap().unwrap();
+        let presses = |steps: &[Step]| steps.iter().filter(|s| matches!(s, Step::Pad(..))).count();
+        assert_eq!(presses(&on), 3);
+        assert_eq!(presses(&off), 3);
+        // The presses are one span: a `watch`, then only `watchon`.
+        assert_eq!(
+            off.iter().filter(|s| matches!(s, Step::WatchOn(_))).count(),
+            2
+        );
+        assert_eq!(
+            on.iter().filter(|s| matches!(s, Step::WatchOn(_))).count(),
+            2
+        );
+        // Both measure the clock at rest; the "on" check measures it again with the ability on.
+        assert_eq!(
+            off.iter().filter(|s| matches!(s, Step::Pace(90))).count(),
+            1
+        );
+        assert_eq!(on.iter().filter(|s| matches!(s, Step::Pace(90))).count(), 2);
+        assert!(on.contains(&Step::Expect {
+            field: 3,
+            value: true
+        }));
+        assert!(off.contains(&Step::Never {
+            field: 3,
+            value: true
+        }));
+        assert!(!off.iter().any(|s| matches!(s, Step::Expect { .. })));
     }
 
     #[test]
