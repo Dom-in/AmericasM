@@ -2093,6 +2093,16 @@ offset = 0
 tier = "optional"
 
 [[signatures]]
+# The ped job queue's owner, read by the worker that runs the jobs (read index +0x668, write
+# index +0x66c). The local model swap waits for it to be empty before destroying the old ped.
+name = "g_ped_job_queue"
+pattern = "48 8B 35 ?? ?? ?? ?? 0F B7 96 68 06 00 00 0F B7 86 6C 06 00 00 66 39 C2"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
 name = "g_default_spawn_pos"
 pattern = "C5 F8 28 05 ?? ?? ?? ?? 34 01 48 8D 4C 24 20 0F B6 C0"
 resolve = "rip_rel32"
