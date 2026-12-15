@@ -34,6 +34,8 @@ server = [
     { name = "OnPlayerConnecting", params = ["handler: function"], returns = "boolean", description = "Registers a playerConnecting handler with normalized deferrals (defer/update/done)." },
     { name = "SafeExport", params = ["resourceName: string", "exportName: string", "...: any"], returns = "boolean, any", description = "Invokes another resource's export inside pcall and returns (ok, resultOrError)." },
     { name = "SelfTest", params = [], returns = "table", description = "Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }." },
+    { name = "GetVehicleNumberPlateText", params = ["netId: integer"], returns = "string", description = "Plate text in the vehicle's veh:plate state bag, or an empty string." },
+    { name = "SetVehicleNumberPlateText", params = ["netId: integer", "text: string"], returns = "boolean", description = "Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag." },
 ]
 client = [
     { name = "GetPlayerPed", params = ["playerId?: integer"], returns = "integer", description = "Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID." },
@@ -41,6 +43,7 @@ client = [
     { name = "IsPedDeadOrDying", params = ["ped: integer", "checkMelee?: boolean"], returns = "boolean", description = "Returns true if the specified ped handle is dead or dying." },
     { name = "IsPlayerDead", params = ["playerId?: integer"], returns = "boolean", description = "Returns true if the specified player (-1 or omitted for local player) is dead." },
     { name = "DrawMarker", params = ["markerType: integer", "x: number", "y: number", "z: number", "...: any"], returns = "nil", description = "FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn." },
+    { name = "GetVehicleNumberPlateText", params = ["vehicle: integer"], returns = "string", description = "Plate text the server set for this vehicle handle, or an empty string." },
     { name = "DrawnMarkerCount", params = [], returns = "integer", description = "Number of markers DrawMarker is currently showing for this resource." },
     { name = "SafeExport", params = ["resourceName: string", "exportName: string", "...: any"], returns = "boolean, any", description = "Invokes another resource's client export inside pcall and returns (ok, resultOrError)." },
     { name = "SelfTest", params = [], returns = "table", description = "Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }." },

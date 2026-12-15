@@ -2950,6 +2950,8 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
+| `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(netId: integer)` | `string` | Plate text in the vehicle's veh:plate state bag, or an empty string. |
+| `exports["americasm-compat-fivem"].SetVehicleNumberPlateText` | `(netId: integer, text: string)` | `boolean` | Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. |
 
 #### Client Exports
 
@@ -2960,6 +2962,7 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].IsPedDeadOrDying` | `(ped: integer, checkMelee?: boolean)` | `boolean` | Returns true if the specified ped handle is dead or dying. |
 | `exports["americasm-compat-fivem"].IsPlayerDead` | `(playerId?: integer)` | `boolean` | Returns true if the specified player (-1 or omitted for local player) is dead. |
 | `exports["americasm-compat-fivem"].DrawMarker` | `(markerType: integer, x: number, y: number, z: number, ...: any)` | `nil` | FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn. |
+| `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(vehicle: integer)` | `string` | Plate text the server set for this vehicle handle, or an empty string. |
 | `exports["americasm-compat-fivem"].DrawnMarkerCount` | `()` | `integer` | Number of markers DrawMarker is currently showing for this resource. |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |

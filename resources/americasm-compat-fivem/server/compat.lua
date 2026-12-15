@@ -434,6 +434,22 @@ function Compat.GetEntityModel(entity)
     return rec and rec.model or 0
 end
 
+--- `GetVehicleNumberPlateText(vehicle)`: the plate in the vehicle's `veh:plate` state bag.
+function Compat.GetVehicleNumberPlateTextServer(vehicle)
+    return Compat.PlateForNetId(vehicle)
+end
+
+--- `SetVehicleNumberPlateText(vehicle, text)`: stores the cleaned plate in the vehicle's
+--- replicated `veh:plate` state bag. Clients apply it, and persisted vehicles keep it.
+function Compat.SetVehicleNumberPlateTextServer(vehicle, text)
+    local nid = math.tointeger(tonumber(vehicle))
+    if nid == nil or nid <= 0 or type(SetStateBag) ~= "function" then
+        return false
+    end
+    SetStateBag("entity:" .. tostring(nid), "veh:plate", Compat.SanitizePlate(text), true)
+    return true
+end
+
 --- Server ped handle of a player (the player ID itself).
 function Compat.GetPlayerPedServer(src)
     return toPlayerId(src) or 0
@@ -836,6 +852,8 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "DoesEntityExist", Compat.DoesEntityExist },
         { "GetEntityType", Compat.GetEntityType },
         { "GetEntityModel", Compat.GetEntityModel },
+        { "GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateTextServer },
+        { "SetVehicleNumberPlateText", Compat.SetVehicleNumberPlateTextServer },
         { "NetworkGetEntityFromNetworkId", function(netId) return math.tointeger(tonumber(netId)) or 0 end },
         { "NetworkGetNetworkIdFromEntity", function(entity) return math.tointeger(tonumber(entity)) or 0 end },
         { "GetEntityRoutingBucket", Compat.GetEntityRoutingBucket },
@@ -924,4 +942,6 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("RegisterDataVehicles", Compat.RegisterDataVehicles)
     exports("GetDataVehicles", Compat.GetDataVehicles)
     exports("FindDataVehicle", Compat.FindDataVehicle)
+    exports("GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateTextServer)
+    exports("SetVehicleNumberPlateText", Compat.SetVehicleNumberPlateTextServer)
 end
