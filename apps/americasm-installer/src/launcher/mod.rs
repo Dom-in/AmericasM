@@ -2311,7 +2311,7 @@ impl State {
         self.start_preflight();
         if inspect_install(&picked, None).is_ok_and(|st| st.installed) {
             self.toast(
-                "Switched host build folder. Checking your build...",
+                "Switched launcher folder. Checking your build...",
                 ToastKind::Success,
             );
         } else {
@@ -2327,7 +2327,7 @@ impl State {
         let Some(picked) = super::pick_folder_titled(
             self.hwnd,
             self.target_dir.as_deref(),
-            "Select your host build folder (e.g. larp, VODKA)",
+            "Select your launcher folder (e.g. larp, VODKA)",
         ) else {
             return;
         };
@@ -2338,7 +2338,7 @@ impl State {
 
     fn apply_selected_game_dir(&mut self, chosen: PathBuf) -> bool {
         let Some(target_dir) = self.target_dir.clone() else {
-            self.toast("Choose your host build folder first.", ToastKind::Error);
+            self.toast("Choose your launcher folder first.", ToastKind::Error);
             self.invalidate();
             return false;
         };
@@ -2371,7 +2371,7 @@ impl State {
 
     fn change_game_files(&mut self) {
         if self.target_dir.is_none() {
-            self.toast("Choose your host build folder first.", ToastKind::Error);
+            self.toast("Choose your launcher folder first.", ToastKind::Error);
             self.invalidate();
             return;
         }
@@ -3988,7 +3988,7 @@ mod render_tests {
         );
         let toast = st.toasts.last().expect("toast set for installed folder");
         assert!(
-            toast.text.contains("Switched host build folder"),
+            toast.text.contains("Switched launcher folder"),
             "unexpected toast: {}",
             toast.text
         );
@@ -4054,7 +4054,7 @@ mod render_tests {
             GameDirFile::Valid(game_b.clone())
         );
 
-        // Settings page paints both Host build folder and Game files folder Change buttons.
+        // Settings page paints both Launcher folder and Game files folder Change buttons.
         let _com = crate::gui::ComGuard::init();
         let mut g = Gfx::new().unwrap();
         let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();

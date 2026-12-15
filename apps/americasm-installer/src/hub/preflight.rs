@@ -2,7 +2,7 @@
 //!
 //! Evaluates four clear player-facing checks without ever blocking the Play button:
 //! 1. **Host Runtime** (detected host/fork such as LARP, VODKA, OceanDrive)
-//! 2. **Game & Install** (installed module, game folder link, and host runtime libraries)
+//! 2. **Game & Install** (installed module, game files folder link, and host runtime libraries)
 //! 3. **Pipeline Cache** (stream/resource/shader cache readiness)
 //! 4. **Updates** (installed version and automatic update preference)
 //!
@@ -75,7 +75,7 @@ impl PreflightReport {
                     kind: PreflightKind::HostRuntime,
                     label: "Host Runtime".to_owned(),
                     value: "Checking...".to_owned(),
-                    detail: "Looking for your game host folder.".to_owned(),
+                    detail: "Looking for your launcher folder.".to_owned(),
                     tone: PreflightTone::Info,
                 },
                 PreflightCheck {
@@ -191,7 +191,7 @@ pub fn evaluate_preflight(
                     kind: PreflightKind::HostRuntime,
                     label: "Host Runtime".to_owned(),
                     value: "Not selected".to_owned(),
-                    detail: "Pick your game folder in Settings.".to_owned(),
+                    detail: "Pick your launcher folder (VODKA, larp, ...) in Settings.".to_owned(),
                     tone: PreflightTone::Warn,
                 },
                 PreflightCheck {
@@ -253,7 +253,7 @@ pub fn evaluate_preflight(
             kind: PreflightKind::HostRuntime,
             label: "Host Runtime".to_owned(),
             value: "Not detected".to_owned(),
-            detail: "Choose a folder containing your game host in Settings.".to_owned(),
+            detail: "Choose your launcher folder (VODKA, larp, ...) in Settings.".to_owned(),
             tone: PreflightTone::Warn,
         },
     };
@@ -277,14 +277,14 @@ pub fn evaluate_preflight(
             kind: PreflightKind::InstallFiles,
             label: "Game & Install".to_owned(),
             value: "Verified".to_owned(),
-            detail: "Game folder and AmericasM files are in place.".to_owned(),
+            detail: "Game files folder and AmericasM files are in place.".to_owned(),
             tone: PreflightTone::Ready,
         },
         (true, GameDirFile::Missing) => PreflightCheck {
             kind: PreflightKind::InstallFiles,
             label: "Game & Install".to_owned(),
             value: "Installed".to_owned(),
-            detail: "AmericasM is installed; game folder will be linked on first launch."
+            detail: "AmericasM is installed; the game files folder is linked on first launch."
                 .to_owned(),
             tone: PreflightTone::Ready,
         },
@@ -292,7 +292,7 @@ pub fn evaluate_preflight(
             kind: PreflightKind::InstallFiles,
             label: "Game & Install".to_owned(),
             value: "Check game path".to_owned(),
-            detail: "Saved game folder link looks outdated. Verify in Settings.".to_owned(),
+            detail: "Saved game files folder looks outdated. Check it in Settings.".to_owned(),
             tone: PreflightTone::Warn,
         },
         (false, _) => PreflightCheck {

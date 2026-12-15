@@ -25,7 +25,7 @@
 The installer above (`AmericasM-Setup.exe`, **~5.3 MB**) is a native Direct2D/DirectWrite launcher for **Windows 10 or 11 (64-bit)**. You need your own copy of the game. Your singleplayer saves and settings stay separate in an isolated `data-mp` folder.
 
 1. Run [AmericasM-Setup.exe](https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe) and follow the **3-step Get ready to play** checklist on Home:
-   - **Step 1 — Host build folder:** Choose your host runtime folder (auto-detects **74/74 reachable PC host forks**, including `larp`, `VODKA`, `HyperPort`, `Ravana`, `Delphinium`, and single-folder Xbox/OceanDrive layouts).
+   - **Step 1 — Launcher folder:** Choose the folder of your host runtime, such as VODKA or larp (auto-detects **74/74 reachable PC host forks**, including `larp`, `VODKA`, `HyperPort`, `Ravana`, `Delphinium`, and single-folder Xbox/OceanDrive layouts).
    - **Step 2 — Game files folder:** Choose the folder holding `game_scarlett_master.exe` (auto-detected when present).
    - **Step 3 — Install AmericasM:** Verifies and installs the signed client files into your isolated multiplayer folder.
 2. Open **Servers**, pick a community server from **All**, **Favorites**, **Recent**, or **LAN**, inspect its profile/banner/whitelist status, and select **Join server**.

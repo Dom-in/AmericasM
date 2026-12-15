@@ -110,7 +110,7 @@ fn folder_check_speaks_plainly() {
 
     let v = validate_install_folder(&game);
     assert!(v.can_proceed());
-    assert_eq!(v.summary(), "Found your game (larp). Ready to install.");
+    assert_eq!(v.summary(), "Found your launcher (larp). Ready to install.");
 
     // Picking the singleplayer save folder points one level up.
     fs::create_dir_all(game.join("data")).unwrap();
@@ -127,6 +127,55 @@ fn folder_check_speaks_plainly() {
 
     let v = validate_install_folder(Path::new(""));
     assert!(matches!(v, FolderValidation::Invalid { .. }));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Issue 153: Setup installs into the launcher (host runtime) folder, so it must not call that
+/// folder the game folder, and it must tell it apart from the game files folder.
+#[test]
+fn setup_names_the_launcher_folder_and_the_game_files_folder_apart() {
+    use americasm_installer::wizard::{
+        LAUNCHER_FOLDER_HINT, LAUNCHER_FOLDER_LABEL, NO_FOLDER_SUMMARY,
+    };
+    assert_eq!(LAUNCHER_FOLDER_LABEL, "Launcher folder");
+    assert!(LAUNCHER_FOLDER_HINT.contains("VODKA") && LAUNCHER_FOLDER_HINT.contains("larp"));
+    assert!(LAUNCHER_FOLDER_HINT.contains("not the game files folder"));
+    assert!(NO_FOLDER_SUMMARY.contains("VODKA"), "{NO_FOLDER_SUMMARY}");
+
+    let root = temp_dir("naming");
+    let game_files = root.join("Game");
+    fs::create_dir_all(&game_files).unwrap();
+    fs::write(game_files.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let plain = root.join("Plain");
+    fs::create_dir_all(&plain).unwrap();
+    let launcher = fake_game(&root, "Launcher");
+    fs::create_dir_all(launcher.join("data")).unwrap();
+
+    let summaries = [
+        validate_install_folder(Path::new("")).summary().to_owned(),
+        validate_install_folder(&game_files).summary().to_owned(),
+        validate_install_folder(&plain).summary().to_owned(),
+        validate_install_folder(&launcher).summary().to_owned(),
+        validate_install_folder(&launcher.join("data"))
+            .summary()
+            .to_owned(),
+    ];
+    for s in &summaries {
+        let lower = s.to_ascii_lowercase();
+        assert!(!lower.contains("game folder"), "{s}");
+        assert!(!lower.contains("your game"), "{s}");
+    }
+    // The game files folder is named as such and the player is sent to the launcher folder.
+    assert!(
+        summaries[1].contains("game files folder"),
+        "{}",
+        summaries[1]
+    );
+    assert!(summaries[1].contains("launcher folder"), "{}", summaries[1]);
+    assert!(summaries[4].contains("launcher folder"), "{}", summaries[4]);
+
+    let fe = friendly_error("no host runtime found in 'C:\\x' or 'C:\\y'");
+    assert!(fe.hint.contains("launcher folder"), "{}", fe.hint);
     let _ = fs::remove_dir_all(&root);
 }
 

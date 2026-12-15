@@ -913,7 +913,7 @@ fn onboarding_card(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     let steps: [(bool, &str, &str, bool, Id, &str, Icon); 3] = [
         (
             s1,
-            "Choose host build",
+            "Choose launcher",
             &step1_sub,
             s1,
             Id::ChangeFolder,
@@ -3908,13 +3908,13 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let rr = R::new(x, y, w, 84.0);
     row_card(g, rr);
     g.text(
-        "Host build folder",
+        "Launcher folder",
         R::new(rr.x + 22.0, rr.y + 16.0, 220.0, 22.0),
         left(ts::BODY_M),
         TEXT,
     );
     if let Some(h) = &host {
-        let (lw, _) = g.measure("Host build folder", ts::BODY_M, 300.0);
+        let (lw, _) = g.measure("Launcher folder", ts::BODY_M, 300.0);
         let (c, b) = if h.tone == PreflightTone::Ready {
             (OK, OK.a(0.14))
         } else {

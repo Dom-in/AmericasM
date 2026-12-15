@@ -155,13 +155,13 @@ VODKA's zip has no `configure.cmd`, no `D3D12\` runtime, and its program lacks t
 AmericasM looks for before it sends `--console`. Three things make it play like larp
 (`apps/americasm-installer/src/game_dir.rs`, `host.rs`):
 
-**The game folder.** Starting the game needs `<install folder>\game-dir.txt`: its first line is
+**The game files folder.** Starting the game needs `<install folder>\game-dir.txt`: its first line is
 the folder that holds `game_scarlett_master.exe`. larp's `configure.cmd` writes it; for a folder
 with a detected host Setup and Play write it when it is missing. A folder counts only if it
 holds `game_scarlett_master.exe` (and, from the environment or a config file, is an absolute
 path). The sources, first match wins:
 
-1. an existing `game-dir.txt` that points to a game folder (never rewritten);
+1. an existing `game-dir.txt` that points to a game files folder (never rewritten);
 2. VODKA's launcher config, `paths.gameDir` in `launcher-config.json`: in the install folder,
    beside the host program (portable), then `%APPDATA%\app.skuza.vodka\`. It is the player's
    current choice, so it comes before the variables;

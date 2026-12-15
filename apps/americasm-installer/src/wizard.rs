@@ -543,8 +543,8 @@ pub fn friendly_error(message: &str) -> FriendlyError {
         }
     } else if has(&["no host runtime", "no host program"]) {
         FriendlyError {
-            title: "The game wasn't found",
-            hint: "Pick the folder that contains your game host (bin\\larp.exe, vodka.exe, ...) and game-dir.txt.",
+            title: "The launcher wasn't found",
+            hint: "Pick your launcher folder: the one with bin\\larp.exe, vodka.exe, ... and game-dir.txt.",
         }
     } else if has(&[
         "winhttp",
@@ -571,8 +571,8 @@ pub fn friendly_error(message: &str) -> FriendlyError {
         }
     } else if has(&["unusable game folder"]) {
         FriendlyError {
-            title: "That game folder can't be used",
-            hint: "Its path is not a normal Windows path (for example D:\\Games\\GTA). Choose the game folder again.",
+            title: "That game files folder can't be used",
+            hint: "Its path is not a normal Windows path (for example D:\\Games\\GTA). Choose the game files folder again.",
         }
     } else {
         FriendlyError {
@@ -582,7 +582,17 @@ pub fn friendly_error(message: &str) -> FriendlyError {
     }
 }
 
-const NO_FOLDER_SUMMARY: &str = "Choose the folder of your launcher (VODKA, larp, ...).";
+/// What Setup calls the folder it installs into: the host runtime (VODKA, larp, ...) that holds
+/// `game-dir.txt`. The folder with `game_scarlett_master.exe` is the game files folder.
+pub const LAUNCHER_FOLDER_LABEL: &str = "Launcher folder";
+
+/// One line telling players which folder that is.
+pub const LAUNCHER_FOLDER_HINT: &str =
+    "The VODKA, larp, Hyperport, OceanDrive or Ravana folder, not the game files folder.";
+
+/// Shown while no launcher folder is chosen.
+pub const NO_FOLDER_SUMMARY: &str =
+    "Choose your VODKA, larp, Hyperport, OceanDrive or Ravana folder.";
 
 /// How a detected host is named to players.
 pub fn host_display_name(name: &str) -> String {
@@ -611,8 +621,9 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
         && is_likely_host_runtime_dir(parent)
     {
         return FolderValidation::Invalid {
-            summary: "This is your singleplayer save folder. Choose the launcher folder one level up."
-                .to_owned(),
+            summary:
+                "This is your singleplayer save folder. Choose the launcher folder one level up."
+                    .to_owned(),
         };
     }
 
@@ -636,8 +647,8 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
     let host = crate::host::detect_host(dir);
     let host_label = host
         .as_ref()
-        .map(|h| format!("Found your game ({})", host_display_name(&h.name)))
-        .unwrap_or_else(|| "Found your game".to_owned());
+        .map(|h| format!("Found your launcher ({})", host_display_name(&h.name)))
+        .unwrap_or_else(|| "Found your launcher".to_owned());
     let has_larp_exe = host.is_some();
     let has_game_dir_txt = dir.join("game-dir.txt").is_file();
     let existing_status = inspect_install(dir, None).ok();
@@ -683,13 +694,13 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
 
     if crate::game_dir::is_game_dir(dir) {
         return FolderValidation::NeedsAttention {
-            summary: "This folder holds game_scarlett_master.exe (game files), not a host runtime. Pick your larp or VODKA folder instead."
+            summary: "This is the game files folder (it holds game_scarlett_master.exe). Pick your launcher folder (VODKA, larp, ...) instead."
                 .to_owned(),
         };
     }
 
     FolderValidation::NeedsAttention {
-        summary: "No game was found in this folder. You can still install here, but multiplayer may not start."
+        summary: "No launcher was found in this folder. You can still install here, but multiplayer may not start."
             .to_owned(),
     }
 }

@@ -243,7 +243,7 @@ fn an_unusable_game_folder_path_has_its_own_message_not_configure_cmd() {
     let fe = americasm_installer::friendly_error(
         "record the game folder: unusable game folder path: it is not valid Unicode",
     );
-    assert_eq!(fe.title, "That game folder can't be used");
+    assert_eq!(fe.title, "That game files folder can't be used");
     assert!(!fe.hint.contains("configure.cmd") && fe.hint.len() <= 140);
 }
 
