@@ -24,6 +24,12 @@ const MAX_DISPLAY_CHARS: usize = 128;
 /// Maximum sanitized length for join button URLs.
 const MAX_URL_CHARS: usize = 256;
 
+/// Longest button label Discord shows.
+const MAX_BUTTON_LABEL_CHARS: usize = 32;
+
+/// Longest image key or image URL accepted.
+const MAX_ASSET_KEY_CHARS: usize = 256;
+
 /// Discord IPC frame opcodes.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -152,6 +158,59 @@ pub struct DiscordPresenceInput {
     /// **Mandatory `L9` Streamer Mode flag:** when `true`, strips server name, endpoint, party
     /// fingerprint, join secret, and join button URL cleanly.
     pub streamer_mode: bool,
+    /// What the server's client scripts set (`SetRichPresence` and friends). Dropped whole in
+    /// Streamer Mode, since a script can put anything in it.
+    pub script: Option<ScriptPresence>,
+}
+
+/// Rich Presence set by client scripts, as raw script text; [`build_presence_state`] checks it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScriptPresence {
+    pub text: String,
+    pub large_image: String,
+    pub large_text: String,
+    pub small_image: String,
+    pub small_text: String,
+    /// Buttons 0 and 1 as `(label, url)`.
+    pub buttons: [Option<(String, String)>; 2],
+}
+
+impl ScriptPresence {
+    /// Applies one script change. `AppId` is kept by the caller, not here.
+    pub fn apply(&mut self, op: &americasm_scripting::DiscordPresenceOp) {
+        use americasm_scripting::DiscordPresenceOp as Op;
+        match op {
+            Op::AppId(_) => {}
+            Op::Text(t) => self.text.clone_from(t),
+            Op::LargeImage(t) => self.large_image.clone_from(t),
+            Op::LargeText(t) => self.large_text.clone_from(t),
+            Op::SmallImage(t) => self.small_image.clone_from(t),
+            Op::SmallText(t) => self.small_text.clone_from(t),
+            Op::Button { index, label, url } => {
+                if let Some(slot) = self.buttons.get_mut(usize::from(*index)) {
+                    *slot = (!label.trim().is_empty()).then(|| (label.clone(), url.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// The images of an activity, each checked.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PresenceAssets {
+    pub large_image: Option<String>,
+    pub large_text: Option<String>,
+    pub small_image: Option<String>,
+    pub small_text: Option<String>,
+}
+
+impl PresenceAssets {
+    fn is_empty(&self) -> bool {
+        self.large_image.is_none()
+            && self.large_text.is_none()
+            && self.small_image.is_none()
+            && self.small_text.is_none()
+    }
 }
 
 /// Optional sanitized clickable button attached to a Discord activity.
@@ -170,6 +229,9 @@ pub struct RedactedPresenceState {
     pub started_unix: Option<u64>,
     pub join_secret: Option<String>,
     pub join_button: Option<DiscordButton>,
+    /// Up to two buttons from scripts; they take the place of `join_button`.
+    pub script_buttons: Vec<DiscordButton>,
+    pub assets: PresenceAssets,
     pub redacted_for_streamer: bool,
 }
 
@@ -212,6 +274,33 @@ fn sanitize_join_url(raw: &str) -> Option<String> {
     }
 }
 
+/// A script button's URL: `https://` or `americasm://` as they are, and another platform's
+/// `<scheme>://connect/<address>` join link as our own `americasm://connect/<address>`.
+fn sanitize_button_url(raw: &str) -> Option<String> {
+    let clean = sanitize_display_text(raw, MAX_URL_CHARS)?;
+    if clean.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(url) = sanitize_join_url(&clean) {
+        return Some(url);
+    }
+    let (scheme, rest) = clean.split_once("://")?;
+    let address = rest.strip_prefix("connect/")?;
+    let valid = !scheme.is_empty()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && !address.is_empty()
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']'));
+    valid.then(|| format!("americasm://connect/{address}"))
+}
+
+/// An image key from the application's art assets, or an `https://` image URL.
+fn sanitize_asset_key(raw: &str) -> Option<String> {
+    let clean = sanitize_display_text(raw, MAX_ASSET_KEY_CHARS)?;
+    (!clean.chars().any(char::is_whitespace)).then_some(clean)
+}
+
 /// Builds a sanitized [`RedactedPresenceState`] enforcing mandatory `L9` Streamer Mode redaction.
 pub fn build_presence_state(input: &DiscordPresenceInput) -> RedactedPresenceState {
     if input.streamer_mode {
@@ -222,9 +311,32 @@ pub fn build_presence_state(input: &DiscordPresenceInput) -> RedactedPresenceSta
             started_unix: input.started_unix,
             join_secret: None,
             join_button: None,
+            script_buttons: Vec::new(),
+            assets: PresenceAssets::default(),
             redacted_for_streamer: true,
         };
     }
+    let script = input.script.as_ref();
+    let script_text = |pick: fn(&ScriptPresence) -> &str| {
+        script.and_then(|s| sanitize_display_text(pick(s), MAX_DISPLAY_CHARS))
+    };
+    let script_key = |pick: fn(&ScriptPresence) -> &str| script.and_then(|s| sanitize_asset_key(pick(s)));
+    let assets = PresenceAssets {
+        large_image: script_key(|s| &s.large_image),
+        large_text: script_text(|s| &s.large_text),
+        small_image: script_key(|s| &s.small_image),
+        small_text: script_text(|s| &s.small_text),
+    };
+    let script_buttons: Vec<DiscordButton> = script
+        .into_iter()
+        .flat_map(|s| s.buttons.iter().flatten())
+        .filter_map(|(label, url)| {
+            Some(DiscordButton {
+                label: sanitize_display_text(label, MAX_BUTTON_LABEL_CHARS)?,
+                url: sanitize_button_url(url)?,
+            })
+        })
+        .collect();
 
     let server_label = input
         .server_name
@@ -254,12 +366,14 @@ pub fn build_presence_state(input: &DiscordPresenceInput) -> RedactedPresenceSta
         });
 
     RedactedPresenceState {
-        details: "Playing AmericasM".to_owned(),
+        details: script_text(|s| &s.text).unwrap_or_else(|| "Playing AmericasM".to_owned()),
         state,
         party_size,
         started_unix: input.started_unix,
         join_secret,
         join_button,
+        script_buttons,
+        assets,
         redacted_for_streamer: false,
     }
 }
@@ -312,6 +426,27 @@ pub fn encode_set_activity_json(pid: u32, nonce: &str, state: &RedactedPresenceS
     if let Some(ts) = state.started_unix {
         out.push_str(&format!(r#","timestamps":{{"start":{ts}}}"#));
     }
+    if !state.assets.is_empty() {
+        out.push_str(r#","assets":{"#);
+        let mut first = true;
+        for (key, value) in [
+            ("large_image", &state.assets.large_image),
+            ("large_text", &state.assets.large_text),
+            ("small_image", &state.assets.small_image),
+            ("small_text", &state.assets.small_text),
+        ] {
+            if let Some(value) = value {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                push_json_escaped(&mut out, key);
+                out.push(':');
+                push_json_escaped(&mut out, value);
+            }
+        }
+        out.push('}');
+    }
     if let Some((cur, max)) = state.party_size {
         out.push_str(&format!(
             r#","party":{{"id":"americasm-session","size":[{cur},{max}]}}"#
@@ -321,13 +456,27 @@ pub fn encode_set_activity_json(pid: u32, nonce: &str, state: &RedactedPresenceS
         out.push_str(r#","secrets":{"join":"#);
         push_json_escaped(&mut out, secret);
         out.push('}');
-    } else if let Some(ref btn) = state.join_button {
+    } else {
         // Discord rejects combining `secrets` and `buttons` on the same activity.
-        out.push_str(r#","buttons":[{"label":"#);
-        push_json_escaped(&mut out, &btn.label);
-        out.push_str(r#","url":"#);
-        push_json_escaped(&mut out, &btn.url);
-        out.push_str("}]");
+        let buttons: Vec<&DiscordButton> = if state.script_buttons.is_empty() {
+            state.join_button.iter().collect()
+        } else {
+            state.script_buttons.iter().take(2).collect()
+        };
+        if !buttons.is_empty() {
+            out.push_str(r#","buttons":["#);
+            for (i, btn) in buttons.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(r#"{"label":"#);
+                push_json_escaped(&mut out, &btn.label);
+                out.push_str(r#","url":"#);
+                push_json_escaped(&mut out, &btn.url);
+                out.push('}');
+            }
+            out.push(']');
+        }
     }
 
     out.push_str(r#"}},"nonce":"#);
@@ -682,6 +831,7 @@ mod tests {
             join_url: Some("https://americasm.tech/join/coastal".to_owned()),
             started_unix: Some(1_735_000_000),
             streamer_mode: false,
+            script: None,
         };
         let state = build_presence_state(&input);
         assert!(!state.redacted_for_streamer);
@@ -719,6 +869,7 @@ mod tests {
             join_url: Some("americasm://connect/198.51.100.77:30120".to_owned()),
             started_unix: Some(1_735_000_123),
             streamer_mode: true,
+            script: None,
         };
         let state = build_presence_state(&input);
         assert!(state.redacted_for_streamer);
@@ -738,6 +889,67 @@ mod tests {
         assert!(!json.contains(r#""secrets""#));
         assert!(!json.contains(r#""buttons""#));
         assert!(!json.contains(r#""party""#));
+    }
+
+    fn script_presence() -> ScriptPresence {
+        use americasm_scripting::DiscordPresenceOp as Op;
+        let mut script = ScriptPresence::default();
+        for op in [
+            Op::Text("Jake Miller [12]".into()),
+            Op::LargeImage("LargeIcon".into()),
+            Op::LargeText("Coastal Roleplay".into()),
+            Op::Button { index: 0, label: "Join".into(), url: "other://connect/203.0.113.9:30120".into() },
+            Op::Button { index: 1, label: "Website".into(), url: "https://example.com".into() },
+        ] {
+            script.apply(&op);
+        }
+        script
+    }
+
+    #[test]
+    fn script_presence_sets_text_images_and_two_buttons() {
+        let state = build_presence_state(&DiscordPresenceInput {
+            server_name: Some("Coastal RP".into()),
+            join_url: Some("https://americasm.tech/join/coastal".into()),
+            script: Some(script_presence()),
+            ..DiscordPresenceInput::default()
+        });
+        assert_eq!(state.details, "Jake Miller [12]");
+        assert_eq!(state.state, "Coastal RP");
+        assert_eq!(state.assets.large_image.as_deref(), Some("LargeIcon"));
+        assert_eq!(state.assets.large_text.as_deref(), Some("Coastal Roleplay"));
+        assert_eq!(state.assets.small_image, None);
+        // A join link in another platform's form becomes our own join link.
+        assert_eq!(state.script_buttons[0].url, "americasm://connect/203.0.113.9:30120");
+        assert_eq!(state.script_buttons[1].url, "https://example.com");
+        let json = encode_set_activity_json(1, "n", &state);
+        assert!(json.contains(r#""assets":{"large_image":"LargeIcon","large_text":"Coastal Roleplay"}"#));
+        assert!(json.contains(r#""buttons":[{"label":"Join","url":"americasm://connect/203.0.113.9:30120"},{"label":"Website","url":"https://example.com"}]"#));
+        // Script buttons take the place of the built-in join button.
+        assert!(!json.contains("Join Server"));
+    }
+
+    #[test]
+    fn script_presence_rejects_bad_buttons_and_images_and_is_cleared_by_streamer_mode() {
+        use americasm_scripting::DiscordPresenceOp as Op;
+        let mut script = script_presence();
+        script.apply(&Op::Button { index: 0, label: "Bad".into(), url: "javascript:alert(1)".into() });
+        script.apply(&Op::Button { index: 1, label: String::new(), url: String::new() });
+        script.apply(&Op::LargeImage("two words".into()));
+        let state = build_presence_state(&DiscordPresenceInput {
+            script: Some(script.clone()),
+            ..DiscordPresenceInput::default()
+        });
+        assert!(state.script_buttons.is_empty());
+        assert_eq!(state.assets.large_image, None);
+        let hidden = build_presence_state(&DiscordPresenceInput {
+            streamer_mode: true,
+            script: Some(script_presence()),
+            ..DiscordPresenceInput::default()
+        });
+        let json = encode_set_activity_json(1, "n", &hidden);
+        assert_eq!(hidden.details, "Playing AmericasM");
+        assert!(!json.contains("Jake") && !json.contains("assets") && !json.contains("buttons"));
     }
 
     #[test]

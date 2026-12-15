@@ -361,6 +361,27 @@ pub enum ClientWorldOp {
     SelectWeapon {
         item: u32,
     },
+    /// A change to the player's Discord Rich Presence (`SetRichPresence` and friends).
+    DiscordPresence(DiscordPresenceOp),
+}
+
+/// One Discord Rich Presence change from a client script. The client checks lengths and URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscordPresenceOp {
+    /// `SetDiscordAppId`: the Discord application whose name and images the presence shows.
+    AppId(String),
+    /// `SetRichPresence`: the presence's first line of text.
+    Text(String),
+    /// `SetDiscordRichPresenceAsset`: the large image's key in the application's art assets.
+    LargeImage(String),
+    /// `SetDiscordRichPresenceAssetText`: the large image's hover text.
+    LargeText(String),
+    /// `SetDiscordRichPresenceAssetSmall`: the small image's key.
+    SmallImage(String),
+    /// `SetDiscordRichPresenceAssetSmallText`: the small image's hover text.
+    SmallText(String),
+    /// `SetDiscordRichPresenceAction`: button 0 or 1. An empty label removes it.
+    Button { index: u8, label: String, url: String },
 }
 
 /// Optional metadata supplied to server Lua `SpawnWorldProp(modelHash, x, y, z, heading, opts)`.
@@ -2163,6 +2184,18 @@ impl ScriptHostApi for InMemoryHostApi {
                 .push(ClientWorldOp::SelectWeapon { item });
         }
         Ok(true)
+    }
+
+    fn set_discord_presence(
+        &self,
+        _resource: &str,
+        op: DiscordPresenceOp,
+    ) -> Result<(), ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops.push(ClientWorldOp::DiscordPresence(op));
+        }
+        Ok(())
     }
 
     fn submit_shop_appearance(

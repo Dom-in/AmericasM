@@ -2500,6 +2500,14 @@ pub struct AsiRuntime {
     /// V3.0 opt-in Discord Rich Presence IPC client (strictly Streamer-Mode redacted).
     discord_ipc: Option<crate::discord_ipc::DiscordIpcClient>,
     discord_last_update: Option<Instant>,
+    /// The application id `discord_ipc` connected with.
+    discord_ipc_app_id: String,
+    /// Rich Presence the server's client scripts set; cleared when the session ends.
+    discord_script: Option<crate::discord_ipc::ScriptPresence>,
+    /// `SetDiscordAppId` from the server's client scripts; cleared when the session ends.
+    discord_script_app_id: Option<String>,
+    /// A script changed the presence since it was last sent.
+    discord_presence_dirty: bool,
     /// Deduplicates processed graceful `ServerRestarting` notices by `(token_nonce, countdown_s)`.
     last_restart_notice_key: Option<([u8; 16], u16)>,
     /// Signed V3.0 priority reconnect token preserved across graceful-restart disconnect for
@@ -3210,6 +3218,9 @@ impl AsiRuntime {
         if let Some(ref mut ipc) = self.discord_ipc {
             let _ = ipc.clear_presence();
         }
+        self.discord_script = None;
+        self.discord_script_app_id = None;
+        self.discord_presence_dirty = false;
     }
 
     /// Swaps in a freshly connected transport. A session still running on the old one is ended
@@ -3472,6 +3483,10 @@ impl AsiRuntime {
             session_switch: crate::session_switch::SessionSwitchCoordinator::new(),
             discord_ipc: None,
             discord_last_update: None,
+            discord_ipc_app_id: String::new(),
+            discord_script: None,
+            discord_script_app_id: None,
+            discord_presence_dirty: false,
             last_restart_notice_key: None,
             pending_reconnect_priority_token: None,
         }
@@ -6064,6 +6079,14 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
                 if listed {
                     rt.pending_local_weapon = Some(item);
                 }
+            }
+            ClientWorldOp::DiscordPresence(op) => {
+                if let americasm_scripting::DiscordPresenceOp::AppId(id) = &op {
+                    rt.discord_script_app_id = Some(id.clone());
+                } else {
+                    rt.discord_script.get_or_insert_with(Default::default).apply(&op);
+                }
+                rt.discord_presence_dirty = true;
             }
         }
     }
@@ -10781,17 +10804,33 @@ fn run_script_tick_inner(paused: bool) {
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.
             let _ = flush_pending_spawn_acks_if_ready(rt_ref);
-            // Opt-in Discord Rich Presence IPC (strictly rate-limited & Streamer-Mode redacted).
-            if let Some(app_id) = discord_app_id()
-                && rt_ref
-                    .discord_last_update
-                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
+            // Discord Rich Presence IPC (strictly rate-limited & Streamer-Mode redacted). On when
+            // the player sets `AMERICASM_DISCORD_APP_ID` or a server script calls
+            // `SetDiscordAppId`; `AMERICASM_DISCORD_PRESENCE=0` turns it off.
+            if discord_presence_due(
+                rt_ref.discord_last_update,
+                rt_ref.discord_presence_dirty,
+                now,
+            ) && let Some(app_id) = presence_app_id(
+                discord_presence_allowed(),
+                rt_ref.discord_script_app_id.as_deref(),
+                discord_app_id(),
+            )
+            .map(str::to_owned)
             {
                 rt_ref.discord_last_update = Some(now);
+                rt_ref.discord_presence_dirty = false;
+                // Another application id needs a new handshake.
+                if rt_ref.discord_ipc_app_id != app_id
+                    && let Some(mut old) = rt_ref.discord_ipc.take()
+                {
+                    let _ = old.clear_presence();
+                }
                 if rt_ref.discord_ipc.is_none()
-                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(app_id)
+                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(&app_id)
                 {
                     rt_ref.discord_ipc = Some(client);
+                    rt_ref.discord_ipc_app_id = app_id;
                 }
                 if let Some(ref mut ipc) = rt_ref.discord_ipc {
                     let sum = rt_ref.transport.summary();
@@ -10806,6 +10845,7 @@ fn run_script_tick_inner(paused: bool) {
                         join_url: None,
                         started_unix: None,
                         streamer_mode: crate::overlay_d3d12::is_streamer_mode_enabled(),
+                        script: rt_ref.discord_script.clone(),
                     };
                     if ipc.update_presence(&input).is_err() {
                         rt_ref.discord_ipc = None;
@@ -11697,6 +11737,40 @@ fn poll_local_combat_input() -> (bool, bool) {
     (false, false)
 }
 
+/// Regular presence refresh; Discord allows 5 updates in 20 s.
+const DISCORD_PRESENCE_REFRESH: Duration = Duration::from_secs(15);
+/// Soonest a script's change is sent after the last update.
+const DISCORD_PRESENCE_MIN_GAP: Duration = Duration::from_secs(4);
+
+/// Whether the presence should be sent now: every 15 s, or 4 s after the last one when a script
+/// changed it.
+fn discord_presence_due(last: Option<Instant>, dirty: bool, now: Instant) -> bool {
+    last.is_none_or(|t| {
+        let since = now.saturating_duration_since(t);
+        since >= DISCORD_PRESENCE_REFRESH || (dirty && since >= DISCORD_PRESENCE_MIN_GAP)
+    })
+}
+
+/// The Discord application to show: the server script's (its images belong to it), else the
+/// player's own, unless the player turned presence off.
+fn presence_app_id<'a>(
+    allowed: bool,
+    script: Option<&'a str>,
+    player: Option<&'a str>,
+) -> Option<&'a str> {
+    allowed.then(|| script.or(player)).flatten()
+}
+
+/// `AMERICASM_DISCORD_PRESENCE=0` (or `off`, `false`) turns Discord presence off, read once.
+fn discord_presence_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var("AMERICASM_DISCORD_PRESENCE").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// `AMERICASM_DISCORD_APP_ID`, read once: the script tick asks every frame, and an environment
 /// lookup takes the process environment lock and allocates.
 fn discord_app_id() -> Option<&'static str> {
@@ -12235,6 +12309,20 @@ fn needs_returning_player_model_swap(
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[test]
+    fn discord_presence_uses_the_script_app_and_respects_opt_out_and_rate() {
+        assert_eq!(presence_app_id(true, Some("111"), Some("222")), Some("111"));
+        assert_eq!(presence_app_id(true, None, Some("222")), Some("222"));
+        assert_eq!(presence_app_id(true, None, None), None);
+        assert_eq!(presence_app_id(false, Some("111"), Some("222")), None);
+        let t0 = Instant::now();
+        assert!(discord_presence_due(None, false, t0));
+        assert!(!discord_presence_due(Some(t0), true, t0 + Duration::from_secs(3)));
+        assert!(discord_presence_due(Some(t0), true, t0 + Duration::from_secs(4)));
+        assert!(!discord_presence_due(Some(t0), false, t0 + Duration::from_secs(14)));
+        assert!(discord_presence_due(Some(t0), false, t0 + Duration::from_secs(15)));
+    }
 
     #[test]
     fn rider_label_and_voice_follow_the_body_in_the_displayed_car() {
